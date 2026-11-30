@@ -3027,4 +3027,68 @@ describe("SqliteOverlayStore thread pricing summaries", () => {
     const grokPricing = await store.readThreadPricing({ backend: "acp:grok", threadId: "grok-thread" });
     expect(grokPricing.summaries[0]?.omittedSubAgentCount).toBeUndefined();
   });
+
+  it("preserves omittedSubAgentCount before any parent usage summary commits, including live Token Miser merges and family reads", async () => {
+    const at = Date.UTC(2026, 10, 29);
+    await store.upsertThreadSubAgents({
+      backend: "acp:antigravity",
+      threadId: "ag-first-turn",
+      subAgents: [
+        { monitorId: "acp-native:early-1", backend: "acp:antigravity", task: "Early worker 1", status: "running", createdAt: at, updatedAt: at + 10 },
+        { monitorId: "acp-native:early-2", backend: "acp:antigravity", task: "Early worker 2", status: "running", createdAt: at + 1, updatedAt: at + 11 },
+      ],
+    });
+
+    // Family pricing sees a zero-cost USD summary carrying omittedSubAgentCount.
+    const familySummaries = await store.readThreadPricingSummaries([
+      { backend: "acp:antigravity", threadId: "ag-first-turn" },
+    ]);
+    expect(familySummaries).toHaveLength(1);
+    expect(familySummaries[0]).toMatchObject({
+      backend: "acp:antigravity",
+      currency: "USD",
+      omittedSubAgentCount: 2,
+      threadId: "ag-first-turn",
+      totalCostMicros: 0,
+      usageLineCount: 0,
+    });
+    const family = summarizeThreadFamilyPricing({
+      root: { backend: "acp:antigravity", threadId: "ag-first-turn" },
+      members: [{ backend: "acp:antigravity", threadId: "ag-first-turn", title: "First turn", threadStatus: "active" }],
+      summaries: familySummaries,
+      readAt: at + 20,
+    });
+    expect(family.members[0]?.omittedSubAgentCount).toBe(2);
+
+    // Ledger read carries omittedSubAgentCount even when summaries are empty,
+    // so live Token Miser merges and evaluation.pricing preserve it.
+    const emptyPricing = await store.readThreadPricing({ backend: "acp:antigravity", threadId: "ag-first-turn" });
+    expect(emptyPricing.summaries).toEqual([]);
+    expect(emptyPricing.omittedSubAgentCount).toBe(2);
+
+    const evalBeforeGate = toThreadReadEvaluation({
+      backend: "acp:antigravity",
+      fetchedAt: at + 25,
+      pricing: emptyPricing,
+      replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      threadId: "ag-first-turn",
+    });
+    expect(evalBeforeGate.pricing?.omittedSubAgentCount).toBe(2);
+
+    const liveGate = buildUsageLine({
+      backend: "acp:antigravity",
+      createdAt: at + 30,
+      model: "gpt-6-luna",
+      provider: "openai",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "system:token-miser:gate-early",
+      threadId: "ag-first-turn",
+      totalCostMicros: 4_000,
+      usageLineId: "live-gate-early",
+    });
+    const mergedWithGate = mergeThreadPricingLines(emptyPricing, [liveGate]);
+    expect(mergedWithGate.summaries).toHaveLength(1);
+    expect(mergedWithGate.summaries[0]?.omittedSubAgentCount).toBe(2);
+  });
 });

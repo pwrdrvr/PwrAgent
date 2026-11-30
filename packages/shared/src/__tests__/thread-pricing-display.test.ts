@@ -280,4 +280,66 @@ describe("Antigravity omitted sub-agent provenance", () => {
     });
     expect(nonAntigravity.summary?.omittedSubAgentCount).toBeUndefined();
   });
+
+  it("ignores superseded monitor lines in fallback count and skips fallback when historyPage is authoritative", () => {
+    const parentLine: ThreadUsageLineRecord = {
+      ...line("turn-1", 1_000, { totalCostMicros: 1_367_000 }),
+      backend: "acp:antigravity",
+      provider: "google",
+      threadId: "ag-thread",
+    };
+    const supersededMonitorLine: ThreadUsageLineRecord = {
+      ...line("sub-superseded", 1_100, { totalCostMicros: 50_000 }),
+      backend: "acp:antigravity",
+      provider: "google",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "acp-native:worker-1",
+      status: "superseded",
+      threadId: "ag-thread",
+    };
+    const subAgents: ThreadSubAgentSummary[] = [
+      { monitorId: "acp-native:worker-1", backend: "acp:antigravity", task: "Worker 1", status: "success", createdAt: 1, updatedAt: 2 },
+    ];
+
+    // A superseded monitor line does not count as reporting that sub-agent.
+    const withSuperseded = buildThreadPricingDisplay({
+      pricing: { lines: [parentLine, supersededMonitorLine], summaries: [] },
+      subAgents,
+    });
+    expect(withSuperseded.summary?.omittedSubAgentCount).toBe(1);
+
+    // When an authoritative paginated historyPage omits omittedSubAgentCount (because
+    // worker-1's covering usage line lives on another page), do not falsely re-derive it.
+    const paginatedDisplay = buildThreadPricingDisplay({
+      historyPage: {
+        revision: "rev-1",
+        lines: [parentLine],
+        compactions: [],
+        lineTotals: new Map(),
+        totals: { hasEstimatedRows: false, totalCreditMicros: 0 },
+        spendByModel: [],
+        summary: {
+          backend: "acp:antigravity",
+          cachedInputTokens: 0,
+          currency: "USD",
+          inputTokens: 1_000,
+          outputTokens: 100,
+          pricedUsageLineCount: 2,
+          provider: "google",
+          reasoningOutputTokens: 0,
+          threadId: "ag-thread",
+          totalCostMicros: 1_417_000,
+          totalTokens: 1_100,
+          uncachedInputTokens: 1_000,
+          unpricedUsageLineCount: 0,
+          updatedAt: 1_100,
+          usageLineCount: 2,
+        },
+        totalRows: 2,
+      },
+      subAgents,
+    });
+    expect(paginatedDisplay.summary?.omittedSubAgentCount).toBeUndefined();
+  });
 });

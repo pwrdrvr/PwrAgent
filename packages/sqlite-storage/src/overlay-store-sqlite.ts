@@ -295,6 +295,7 @@ type ThreadSpendRead = ThreadPricingReadParams & {
 
 type ThreadPricingLedgerRead = {
   lines: ThreadUsageLineRecord[];
+  omittedSubAgentCount?: number;
   summaries: ThreadPricingSummary[];
 };
 // A live usage flush stamps one `updated_at` per batch, one line per turn
@@ -4197,12 +4198,33 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     );
     return threads.flatMap((thread) => {
       const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(thread);
-      return (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
+      const rows = (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
         .map((row) => ({
           ...threadPricingSummaryFromRow(row),
           ...(row.has_assumed_pricing ? { hasAssumedPricing: true as const } : {}),
           ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
         }));
+      if (rows.length > 0 || omittedSubAgentCount <= 0) {
+        return rows;
+      }
+      return [{
+        backend: thread.backend,
+        cachedInputTokens: 0,
+        currency: "USD",
+        inputTokens: 0,
+        omittedSubAgentCount,
+        outputTokens: 0,
+        pricedUsageLineCount: 0,
+        provider: "google",
+        reasoningOutputTokens: 0,
+        threadId: thread.threadId,
+        totalCostMicros: 0,
+        totalTokens: 0,
+        uncachedInputTokens: 0,
+        unpricedUsageLineCount: 0,
+        updatedAt: 0,
+        usageLineCount: 0,
+      }];
     });
   }
 
@@ -4257,7 +4279,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     params: { backend: ThreadOverlayState["backend"]; threadId: string },
     pricing: ThreadPricingLedgerRead,
   ): ThreadPricingLedgerRead {
-    if (params.backend !== "acp:antigravity" || pricing.summaries.length === 0) {
+    if (params.backend !== "acp:antigravity") {
       return pricing;
     }
     const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(params);
@@ -4266,6 +4288,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }
     return {
       ...pricing,
+      omittedSubAgentCount,
       summaries: pricing.summaries.map((summary) => ({
         ...summary,
         omittedSubAgentCount,

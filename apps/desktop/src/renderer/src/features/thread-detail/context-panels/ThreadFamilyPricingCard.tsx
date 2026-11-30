@@ -107,8 +107,13 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const unpricedRows = unpriced.reduce((sum, member) => sum + member.unpricedUsageLineCount, 0);
   const unreachable = members.filter((member) => member.unavailable);
   const omittedSubAgents = members.reduce((sum, member) => sum + (member.omittedSubAgentCount ?? 0), 0);
+  const isMemberPartial = (member: ThreadFamilyPricingMember) =>
+    Boolean(member.unavailable)
+    || member.unpricedUsageLineCount > 0
+    || (member.omittedSubAgentCount ?? 0) > 0;
   // Any gap makes the total a floor, not the whole bill.
   const partial = unpricedRows > 0 || unreachable.length > 0 || omittedSubAgents > 0;
+  const subThreadsPartial = subThreads.some(isMemberPartial);
   const machineName = (member: ThreadFamilyPricingMember): string | undefined => member.ownerInstanceId
     ? instanceNames(member.ownerInstanceId, member.instanceLabel ?? "Another machine").label
     : "This machine";
@@ -119,6 +124,7 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const named = subThreads.slice(0, NAMED_SUB_THREADS);
   const folded = subThreads.slice(NAMED_SUB_THREADS);
   const foldedMicros = folded.reduce((sum, member) => sum + member.totalCostMicros, 0);
+  const foldedPartial = folded.some(isMemberPartial);
   const listed = expanded ? subThreads : named;
   const share = (micros: number) => (totalMicros > 0 ? micros / totalMicros : 0);
 
@@ -148,7 +154,7 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
           {formatTokenUsageMicrosAsUsd(totalMicros)}{partial ? "+" : ""}
         </span>
         <span className="rail-summary-card__secondary">
-          sub-threads {formatTokenUsageMicrosAsUsd(subThreadMicros)}
+          sub-threads {formatTokenUsageMicrosAsUsd(subThreadMicros)}{subThreadsPartial ? "+" : ""}
         </span>
       </div>
       {totalMicros > 0 ? (
@@ -207,7 +213,9 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
               {expanded ? "Show fewer" : `${folded.length.toLocaleString()} more sub-thread${folded.length === 1 ? "" : "s"}`}
             </span>
             {expanded ? null : (
-              <span className="thread-family-pricing__cost">{formatTokenUsageMicrosAsUsd(foldedMicros)}</span>
+              <span className="thread-family-pricing__cost">
+                {formatTokenUsageMicrosAsUsd(foldedMicros)}{foldedPartial ? "+" : ""}
+              </span>
             )}
           </button>
         ) : null}

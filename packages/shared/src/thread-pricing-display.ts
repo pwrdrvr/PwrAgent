@@ -27,7 +27,7 @@ function withFallbackOmittedAntigravitySubAgentCount(
   }
   const reportedIds = new Set<string>();
   for (const line of lines) {
-    if (line.scope === "monitor" && line.sourceItemId) {
+    if (line.status !== "superseded" && line.scope === "monitor" && line.sourceItemId) {
       reportedIds.add(line.sourceItemId);
     }
   }
@@ -588,8 +588,13 @@ export function buildThreadPricingDisplay(params: {
   const subAgentsById = new Map((page?.cards ?? params.subAgents ?? []).map((agent) => [agent.monitorId, agent]));
   const partition = page ? undefined : partitionTokenMiserGateLines(allDisplayLines, subAgentsById);
   const displayLines = partition?.displayLines ?? allDisplayLines;
-  const baseSummary = page ? page.summary : buildPricingDisplaySummary(summaries, allDisplayLines);
-  const summary = withFallbackOmittedAntigravitySubAgentCount(baseSummary, params.subAgents, allDisplayLines);
+  const summary = page
+    ? page.summary
+    : withFallbackOmittedAntigravitySubAgentCount(
+        buildPricingDisplaySummary(summaries, allDisplayLines),
+        params.subAgents,
+        allDisplayLines,
+      );
   const totals = page ? { ...page.totals, byLineId: page.lineTotals } : buildPricingRunningTotals(allDisplayLines);
   const compactionsByRow = groupCompactionsByRow(page?.compactions ?? params.pricing?.compactions ?? []);
   const claimedCompactionTurns = new Set<string>();
