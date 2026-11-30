@@ -19,6 +19,7 @@ import {
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { findModelOption } from "@pwragent/shared/model-menu";
 import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
@@ -12040,7 +12041,7 @@ function useComposerController(props: ComposerProps) {
       ? `This thread runs on ${threadProviderLabel}. To use another provider, hand it off to a new thread.`
       : undefined;
     const selectedModelOption: BackendModelOption | undefined =
-      modelOptions.find((option) => option.id === currentSettings?.model) ??
+      findModelOption(modelOptions, currentSettings?.model) ??
       (currentSettings?.model
         ? { id: currentSettings.model, label: currentSettings.model }
         : getDefaultModelOption(modelBackend));
