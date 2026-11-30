@@ -106,7 +106,15 @@ const trackDepcruise = runSequence("dependency-boundaries", [
   {
     label: "Dependency boundaries (depcruise)",
     command: "pnpm",
-    args: ["exec", "depcruise", "--config", ".dependency-cruiser.cjs", "--output-type", "json", "--output-to", "cruise-result.json", "packages/", "apps/desktop/src/"],
+    args: [
+      "exec", "depcruise",
+      "--config", ".dependency-cruiser.cjs",
+      "--cache", ".local/ci/depcruise-cache",
+      "--cache-strategy", "content",
+      "--output-type", "json",
+      "--output-to", "cruise-result.json",
+      "packages/", "apps/desktop/src/",
+    ],
   },
   {
     label: "Dependency boundaries (format)",

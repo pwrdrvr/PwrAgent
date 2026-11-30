@@ -6,7 +6,7 @@ import {
   MACOS_VISUAL_E2E_SPECS,
   WINDOWS_NATIVE_E2E_SPECS,
 } from "./platform-test-scope.mjs";
-import { a11ySpec, playwrightListPath, scheduleImpact } from "./pr-test-impact.mjs";
+import { a11ySpec, playwrightListPath, scheduleImpact, unitGroups } from "./pr-test-impact.mjs";
 
 const full = { mode: "full", reason: "fixture" };
 const unit = (main, renderer) => ({
@@ -66,7 +66,7 @@ it("schedules exactly the work the suites and platform policy require", () => {
     };
     const expected = expectedSlices(samples).filter(({ kind, platform, lane }) => {
       if (kind === "unit") return Object.hasOwn(counts, `unit-${platform}`)
-        && (fullUnit || (lane - 1) * 150 < counts[`unit-${platform}`]);
+        && (fullUnit || (lane - 1) * unitGroups[platform].laneSize < counts[`unit-${platform}`]);
       if (platform === "linux-a11y") return auditRequested || (fullE2e ? allPlatforms : audit);
       if (platform === "windows") return windowsFull || diagnostics
         || ((allPlatforms || e2eOnly || windowsNative) && fullE2e)
@@ -105,7 +105,7 @@ it("scopes macOS and Windows native lanes on main pushes without losing native o
   expect(portableMain.lanes["e2e-macos"]).toEqual([]);
   expect(portableMain.lanes["e2e-windows"]).toEqual([]);
   expect(portableMain.lanes["e2e-linux-a11y"]).toEqual([]);
-  expect(portableMain.lanes["unit-windows-main"]).toEqual([1]);
+  expect(portableMain.lanes["unit-windows-main"]).toEqual([1, 2]);
   expect(portableMain.lanes["unit-windows-renderer"]).toEqual([]);
   expect(portableMain.lanes["e2e-linux"]).toEqual([1, 2, 3, 4, 5, 6]);
 

@@ -511,11 +511,11 @@ it("splits a narrowed unit plan into lanes that cover every selected file once",
   const windows = [...unitGroupFiles(selected, "windows-main"), ...unitGroupFiles(selected, "windows-renderer")];
   expect(windows).toHaveLength(selected.length);
   expect(new Set(windows).size).toBe(selected.length);
-  for (const [group, { lanes }] of Object.entries(unitGroups)) {
+  for (const [group, { lanes, laneSize }] of Object.entries(unitGroups)) {
     expect(unitLaneCount(0, group)).toBe(0);
     expect(unitLaneCount(1, group)).toBe(1);
-    expect(unitLaneCount(150, group)).toBe(1);
-    expect(unitLaneCount(151, group)).toBe(2);
+    expect(unitLaneCount(laneSize, group)).toBe(1);
+    expect(unitLaneCount(laneSize + 1, group)).toBe(2);
     // A selection of any size uses no more lanes than the full suite.
     expect(unitLaneCount(100_000, group)).toBe(lanes);
   }

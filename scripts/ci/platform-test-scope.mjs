@@ -55,7 +55,7 @@ const DIRECT_MAIN_SHELL_IMPORT = /from\s+["'][^"']*\/shell\/|from\s+["']\.\.\/sh
 // `evals` have zero runtime `process.platform` reads; real-FS/Git `owner-core`
 // and OS-touching `desktop-main` tests remain covered on Windows.
 const WIN_UNIT_CODE =
-  /process\.platform\s*[!=]==?\s*["']win32["']|["']win32["']|windows-job-launcher|pwragent-windows-job|powershell|cmd\.exe|git\.exe|bash\.exe|path\.win32|mcp-ipc-relay|node-pty|@napi-rs\/canvas|better-sqlite3|dugite/;
+  /process\.platform\s*[!=]==?\s*["']win32["']|["']win32["']|windows-job-launcher|pwragent-windows-job|powershell|cmd\.exe|git\.exe|bash\.exe|path\.win32|mcp-ipc-relay|node-pty|@napi-rs\/canvas|dugite|StateDb/;
 
 const UNMOCKED_CHILD_PROCESS = /from\s+["'](?:node:)?child_process["']|require\(\s*["'](?:node:)?child_process["']\s*\)/;
 const MOCKED_CHILD_PROCESS = /vi\.mock\(\s*["'](?:node:)?child_process["']/;
