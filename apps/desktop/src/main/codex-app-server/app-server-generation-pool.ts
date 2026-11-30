@@ -4,6 +4,11 @@ import {
   type CodexExecutableIdentity,
   type CodexInstallationChangeReason,
 } from "@pwragent/owner-core/codex-app-server/app-server-installation";
+import {
+  codexAppServerRecycleCheckIntervalMs,
+  decideCodexAppServerRssDrain,
+  type CodexAppServerRecycleSettings,
+} from "@pwragent/owner-core/codex-app-server/app-server-recycle-policy";
 import type { CodexAppServerClient } from "./desktop-client";
 import { readCodexExecutableIdentity } from "./executable-identity";
 import { CODEX_CLIENT_ROUTES, record, threadIdOf } from "./provider-runtime-client";
@@ -56,6 +61,8 @@ export type CodexAppServerGenerationPoolOptions = {
   isThreadPinned: (threadId: string) => boolean;
   /** Test seam: what the launched command names now. */
   readExecutable?: (launched: CodexExecutableIdentity) => Promise<CodexExecutableIdentity>;
+  /** Own-RSS ceiling and accepted-turn silent-hang watchdog policy. */
+  resolveRecycleSettings?: () => CodexAppServerRecycleSettings;
   /** A new generation became current. */
   onGenerationPromoted?: (event: CodexAppServerGenerationPromotion) => void;
   logger?: {
@@ -73,7 +80,11 @@ export type CodexAppServerGenerationPoolOptions = {
 };
 
 /** Why a new generation replaced the current one. */
-export type CodexAppServerRolloverReason = CodexInstallationChangeReason | "selection-changed";
+export type CodexAppServerRolloverReason =
+  | CodexInstallationChangeReason
+  | "selection-changed"
+  | "own-rss"
+  | "silent-hang";
 
 export type CodexAppServerGenerationPromotion = {
   generation: number;
@@ -92,6 +103,14 @@ export type CodexAppServerGenerationStatus = {
 export type CodexAppServerGenerationControls = {
   /** Start a new generation when the running installation changed. Never throws. */
   checkAppServerInstallation(): Promise<void>;
+  /**
+   * Check own-RSS ceiling drain and accepted-turn silent-hang watchdog.
+   * Own-RSS drain rolls over onto a fresh generation without interrupting
+   * active turns; silent-hang rolls over and retires a wedged generation only
+   * when no progress, pending server request, or process activity occurred.
+   * Never throws.
+   */
+  checkAppServerHealth(settingsOverride?: CodexAppServerRecycleSettings): Promise<void>;
   /**
    * Move new work onto the Codex now selected. `selection` increases with
    * each selection change; a request this pool already applied is `current`,
@@ -126,6 +145,12 @@ const TERMINAL_EVENTS = new Set([
   "thread/closed", "item/completed", "serverRequest/resolved",
 ]);
 
+function isInstallationChangeReason(reason: CodexAppServerRolloverReason): boolean {
+  return reason === "executable-missing"
+    || reason === "executable-moved"
+    || reason === "executable-replaced";
+}
+
 export function createCodexAppServerGenerationPool(
   create: () => CodexAppServerClient,
   options: CodexAppServerGenerationPoolOptions,
@@ -144,7 +169,10 @@ export function createCodexAppServerGenerationPool(
   // Bumped by close(): a rollover that started earlier must not promote.
   let epoch = 0;
   let checkedAt = Number.NEGATIVE_INFINITY;
+  let lastRssSampleAt = Number.NEGATIVE_INFINITY;
+  let rssSampleGenerationId = -1;
   let check: Promise<void> | undefined;
+  let healthCheck: Promise<void> | undefined;
   let rollover: Promise<CodexAppServerRolloverOutcome> | undefined;
   let failures = 0;
   let retryAt = 0;
@@ -374,7 +402,9 @@ export function createCodexAppServerGenerationPool(
     } catch (error) {
       options.logger?.warn("Codex generation promotion listener failed", { error: String(error) });
     }
-    void tryRetire(replaced);
+    // A silent-hang rollover retires the wedged generation through
+    // `retireHungAppServer` without sending a doomed `thread/loaded/list` RPC.
+    if (reason !== "silent-hang") void tryRetire(replaced);
   };
 
   const startRollover = (
@@ -395,11 +425,12 @@ export function createCodexAppServerGenerationPool(
           return { kind: "failed", error: "the Codex app server pool closed during the rollover" };
         }
         // A misread (a transient stat failure) can report a change that is
-        // not there. A candidate running the very same file replaces nothing.
-        // A selection change is its own evidence: the same file may now run
-        // with other arguments, environment or model providers.
+        // not there. A candidate running the very same file replaces nothing
+        // for an installation-change rollover. Selection changes, own-RSS
+        // drains, and silent-hang rollovers intentionally start a fresh
+        // process of the same executable.
         const started = candidate.client.readAppServerExecutable?.();
-        if (selection === undefined && launched && started
+        if (isInstallationChangeReason(reason) && launched && started
           && !decideCodexInstallationChange(launched, { ...started, command: launched.command })) {
           throw new Error("the new app server runs the same executable as the one it would replace");
         }
@@ -487,6 +518,92 @@ export function createCodexAppServerGenerationPool(
     return check;
   };
 
+  const checkHealth = async (settingsOverride?: CodexAppServerRecycleSettings): Promise<void> => {
+    const settings = settingsOverride ?? options.resolveRecycleSettings?.();
+    if (!settings?.enabled) return;
+
+    // Retire any draining generation whose accepted turn silently wedged.
+    for (const generation of live()) {
+      if (generation === current || generation.state !== "draining") continue;
+      const watchdog = generation.client.inspectAppServerSilentWatchdog?.({
+        timeoutMs: settings.turnSilentWatchdogMs,
+      });
+      if (watchdog?.kind !== "silent-hang") continue;
+      const retired = await generation.client.retireHungAppServer?.({
+        timeoutMs: settings.turnSilentWatchdogMs,
+        markRetired: true,
+      }).catch(() => undefined);
+      if (retired?.kind === "retired") {
+        finalize(generation, "retired");
+      }
+    }
+
+    if (rollover) {
+      await rollover;
+      return;
+    }
+    if (now() < retryAt) return;
+    const generation = current;
+    if (!generation.client.hasAppServerProcess?.()) return;
+
+    // Accepted-turn silent hang on the current generation: roll over onto a
+    // fresh generation for new work, then retire the wedged process once
+    // verified still silently hung.
+    const watchdog = generation.client.inspectAppServerSilentWatchdog?.({
+      timeoutMs: settings.turnSilentWatchdogMs,
+    });
+    if (watchdog?.kind === "silent-hang") {
+      const outcome = await startRollover("silent-hang", generation, generation.client.readAppServerExecutable?.());
+      if (outcome.kind === "promoted" && generation.state !== "retired") {
+        const retired = await generation.client.retireHungAppServer?.({
+          timeoutMs: settings.turnSilentWatchdogMs,
+          markRetired: true,
+        }).catch(() => undefined);
+        if (retired?.kind === "retired") {
+          finalize(generation, "retired");
+        } else {
+          // The replaced generation resumed activity during candidate startup;
+          // drain it normally without interrupting its active work.
+          void tryRetire(generation);
+        }
+      }
+      return;
+    }
+
+    // Own-RSS ceiling drain: throttle OS process sampling to the recycle cadence
+    // (including when invoked with an explicit settings override right after
+    // `maybeRecycleIdleAppServer`) and skip descendant process-table scans +
+    // pre-minUptime subprocesses so steady-state overhead stays bounded.
+    const sampleIntervalMs = codexAppServerRecycleCheckIntervalMs(settings);
+    const shouldSampleRss = generation.id !== rssSampleGenerationId
+      || now() - lastRssSampleAt >= sampleIntervalMs;
+    if (!shouldSampleRss) return;
+    rssSampleGenerationId = generation.id;
+    lastRssSampleAt = now();
+    const sample = await generation.client.readAppServerProcessSample?.({
+      includeDescendants: false,
+      minUptimeMs: settings.minUptimeMs,
+    }).catch(() => undefined);
+    if (!sample || generation !== current || !decideCodexAppServerRssDrain(settings, sample)) return;
+    options.logger?.info("Codex app server exceeded own-RSS ceiling; draining onto a new generation", {
+      generation: generation.id,
+      pid: sample.pid,
+      ownRssBytes: sample.ownRssBytes,
+      maxOwnRssBytes: settings.maxOwnRssBytes,
+      uptimeMs: sample.uptimeMs,
+    });
+    await startRollover("own-rss", generation, generation.client.readAppServerExecutable?.());
+  };
+
+  const checkAppServerHealth = (settingsOverride?: CodexAppServerRecycleSettings): Promise<void> => {
+    healthCheck ??= checkHealth(settingsOverride)
+      .catch((error) => options.logger?.warn("Codex app server health check failed", { error: String(error) }))
+      .finally(() => {
+        healthCheck = undefined;
+      });
+    return healthCheck;
+  };
+
   const beforeNewWork = async (): Promise<void> => {
     if (selecting) await selecting;
     if (rollover) {
@@ -505,12 +622,18 @@ export function createCodexAppServerGenerationPool(
   const ensureTimer = (): void => {
     if (intervalMs <= 0 || timer) return;
     timer = setInterval(() => {
-      if (!rollover && live().length === 1 && !current.client.readAppServerExecutable?.()) {
+      if (
+        !rollover
+        && live().length === 1
+        && !current.client.hasAppServerProcess?.()
+        && !current.client.readAppServerExecutable?.()
+      ) {
         clearInterval(timer);
         timer = undefined;
         return;
       }
       void checkAppServerInstallation();
+      if (options.resolveRecycleSettings) void checkAppServerHealth();
     }, intervalMs);
     timer.unref?.();
   };
@@ -555,6 +678,7 @@ export function createCodexAppServerGenerationPool(
 
   const controls: CodexAppServerGenerationControls = {
     checkAppServerInstallation,
+    checkAppServerHealth,
     rolloverAppServer,
     readAppServerGenerationStatus: () => ({
       current: current.id,
@@ -566,8 +690,12 @@ export function createCodexAppServerGenerationPool(
 
   return new Proxy(current.client, {
     get(_target, property) {
-      if (property === "checkAppServerInstallation" || property === "rolloverAppServer"
-        || property === "readAppServerGenerationStatus") {
+      if (
+        property === "checkAppServerInstallation"
+        || property === "checkAppServerHealth"
+        || property === "rolloverAppServer"
+        || property === "readAppServerGenerationStatus"
+      ) {
         return controls[property];
       }
       const target = current.client;
@@ -588,6 +716,16 @@ export function createCodexAppServerGenerationPool(
         };
       };
       if (method === "close") return (...args: unknown[]) => closeAll(args);
+      if (method === "maybeRecycleIdleAppServer") return async (...args: unknown[]) => {
+        const generation = current;
+        const outcome = await invoke(generation.client, method, args);
+        const kind = record(outcome)?.kind;
+        if (kind === "healthy" || kind === "recycled") {
+          rssSampleGenerationId = generation.id;
+          lastRssSampleAt = now();
+        }
+        return outcome;
+      };
       if (route === "all") return (...args: unknown[]) => {
         if (CURRENT_ONLY_ALL.has(method)) return invoke(current.client, method, args);
         const results = serving().map((generation) => invoke(generation.client, method, args));

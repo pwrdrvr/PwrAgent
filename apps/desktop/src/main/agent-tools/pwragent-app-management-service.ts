@@ -297,6 +297,7 @@ export function toCodexAppServerStatus(
             ? { childProcessCount: process.childProcessCount }
             : {}),
           ...(process.openFdCount !== undefined ? { openFdCount: process.openFdCount } : {}),
+          ...(process.ownRssBytes !== undefined ? { ownRssBytes: process.ownRssBytes } : {}),
         }
       : {}),
     recycle: {
@@ -305,6 +306,8 @@ export function toCodexAppServerStatus(
       maxUptimeHours: settings.maxUptimeMs / 3_600_000,
       maxChildProcesses: settings.maxChildProcesses,
       maxOpenFds: settings.maxOpenFds,
+      maxOwnRssMb: Math.round(settings.maxOwnRssBytes / (1024 * 1024)),
+      turnSilentTimeoutSeconds: Math.round(settings.turnSilentWatchdogMs / 1_000),
       recycleCount: recycle.recycleCount,
       ...(last
         ? {
@@ -317,6 +320,7 @@ export function toCodexAppServerStatus(
                 ? { childProcessCount: last.childProcessCount }
                 : {}),
               ...(last.openFdCount !== undefined ? { openFdCount: last.openFdCount } : {}),
+              ...(last.ownRssBytes !== undefined ? { ownRssBytes: last.ownRssBytes } : {}),
               ...(last.orphansReaped !== undefined ? { orphansReaped: last.orphansReaped } : {}),
             },
           }

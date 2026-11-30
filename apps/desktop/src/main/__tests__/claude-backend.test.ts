@@ -5604,4 +5604,44 @@ describe("Claude history turn ends", () => {
     // The fork's copy is self-contained: each entry carries the stamp.
     expect((await historyLines(f.root, threadId)).every((line) => line.type !== "pwragent_turn_end")).toBe(true);
   });
+
+  it("prioritizes explicit API authMethod over stale planLimits and rejects expired/unauthenticated sessions in promptCacheTier", async () => {
+    const f = await fixture();
+    const internals = f.backend as unknown as {
+      installation: { authStatus: string; authMethod?: string };
+      authObservation: { expired: boolean };
+      planLimits: { snapshot: (provider: string) => { plan?: string } | undefined };
+    };
+    const snapshotSpy = vi.spyOn(internals.planLimits, "snapshot");
+
+    // Explicit API/gateway/external authMethod must return "api" even when stale planLimits exist.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.authObservation.expired = false;
+    for (const authMethod of ["api-key", "gateway", "external"] as const) {
+      internals.installation = { authStatus: "signed-in", authMethod };
+      expect(f.backend.promptCacheTier()).toBe("api");
+    }
+
+    // Explicit claude-account returns "subscription".
+    snapshotSpy.mockReturnValue(undefined);
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    // Sign-in-required or expired session must return undefined even with planLimits/authMethod present.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.installation = { authStatus: "sign-in-required", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    internals.authObservation.expired = true;
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    // Absent authMethod falls back to planLimits only while signed in and not expired.
+    internals.authObservation.expired = false;
+    internals.installation = { authStatus: "signed-in" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    snapshotSpy.mockReturnValue(undefined);
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+  });
 });

@@ -11,6 +11,7 @@ import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-s
 import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
 import {
   AUTO_COMPACTION_CONTINUATION_TEXT,
+  AUTO_COMPACTION_IDLE_RETRY_MS,
   AUTO_COMPACTION_ORIGIN,
   createRegistryAutoCompactionMonitor,
   readCodexContextFill,
@@ -1047,5 +1048,234 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
       refusals: 1,
     });
     refusedMonitor.dispose();
+  });
+
+  it("schedules Claude prompt-cache-aware idle compaction 2m before expiry for subscription (58m) and API (3m), and skips if the clock jumped past expiry", async () => {
+    const MINUTE = 60_000;
+    const claudeRule: DesktopAutoCompactionRule = {
+      provider: "claude",
+      model: "*",
+      enabled: true,
+      idleBeforeCacheExpiry: true,
+    };
+
+    const runScenario = async (tier: "subscription" | "api", wakeOffsetMs?: number) => {
+      let now = 10_000;
+      const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+      let nextTimerId = 1;
+      const world = fakeRegistry({
+        backend: "claude",
+        model: "claude-sonnet-5-5",
+        canSteer: false,
+      });
+      const registry: AutoCompactionRegistry = {
+        ...world.registry,
+        resolveAutoCompactionPromptCacheTier: () => tier,
+      };
+      const monitor = createRegistryAutoCompactionMonitor({
+        registry,
+        resolveSavedRules: () => [claudeRule],
+        log: { info: vi.fn(), warn: vi.fn() },
+        now: () => now,
+        setTimer: (callback, ms) => {
+          const id = nextTimerId++;
+          scheduled.set(id, { fireAt: now + ms, callback });
+          return id;
+        },
+        clearTimer: (timer) => {
+          scheduled.delete(timer as number);
+        },
+      });
+      monitor.start();
+      try {
+        world.turnStarted("turn-1");
+        world.fill(110_000, 200_000);
+        world.turnCompleted("turn-1");
+        await monitor.idle();
+
+        expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+        expect(scheduled.size).toBe(1);
+        const [timerId, pending] = [...scheduled.entries()][0]!;
+        const expectedDelay = tier === "subscription" ? 58 * MINUTE : 3 * MINUTE;
+        expect(pending.fireAt).toBe(10_000 + expectedDelay);
+
+        now = wakeOffsetMs !== undefined ? 10_000 + wakeOffsetMs : pending.fireAt;
+        scheduled.delete(timerId);
+        pending.callback();
+        await monitor.idle();
+        return {
+          startCalls: world.registry.startAutoCompaction.mock.calls.length,
+          state: monitor.stateFor("claude", "thread-1"),
+        };
+      } finally {
+        monitor.dispose();
+      }
+    };
+
+    // Subscription: fires at 58m while warm.
+    const sub = await runScenario("subscription");
+    expect(sub.startCalls).toBe(1);
+    expect(sub.state).toMatchObject({ phase: "compacting", reason: "idle-cache-expiry" });
+
+    // API: fires at 3m while warm.
+    const api = await runScenario("api");
+    expect(api.startCalls).toBe(1);
+    expect(api.state).toMatchObject({ phase: "compacting", reason: "idle-cache-expiry" });
+
+    // Sleep past 60m expiry: timer wakes up late, cache is already cold -> skip compaction.
+    const slept = await runScenario("subscription", 65 * MINUTE);
+    expect(slept.startCalls).toBe(0);
+    expect(slept.state).toMatchObject({ phase: "armed" });
+    expect(slept.state?.lastActivityAt).toBeUndefined();
+  });
+
+  // Counterexample F1: blocked / busy-without-ready idle ticks back off instead of spinning at 0ms.
+  it("backs off blocked or busy idle compaction retries by AUTO_COMPACTION_IDLE_RETRY_MS and stops before expiry", async () => {
+    let now = 0;
+    const scheduled = new Map<number, { fireAt: number; delayMs: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      canSteer: false,
+    });
+    // Return busy without a readiness promise (e.g. a hold lock).
+    world.registry.startAutoCompaction.mockResolvedValue({ status: "busy" });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => "api" },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, delayMs: ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    try {
+      world.turnStarted("turn-1");
+      world.fill(100_000, 200_000);
+      world.turnCompleted("turn-1");
+      await monitor.idle();
+
+      // Drain every scheduled timer across the 2-minute warm window (3m..5m).
+      let ticks = 0;
+      const retryDelays: number[] = [];
+      while (scheduled.size > 0) {
+        const [[id, next]] = [...scheduled.entries()].sort((a, b) => a[1].fireAt - b[1].fireAt);
+        scheduled.delete(id);
+        now = next.fireAt;
+        if (ticks > 0) retryDelays.push(next.delayMs);
+        ticks += 1;
+        next.callback();
+        await monitor.idle();
+        if (ticks > 20) throw new Error("idle compaction spun without backoff");
+      }
+      // Every retry waited the full backoff (never 0ms) and stopped before 5m expiry.
+      expect(retryDelays.length).toBeGreaterThan(0);
+      expect(retryDelays.every((delay) => delay === AUTO_COMPACTION_IDLE_RETRY_MS)).toBe(true);
+      expect(world.registry.startAutoCompaction.mock.calls.length).toBeLessThanOrEqual(8);
+    } finally {
+      monitor.dispose();
+    }
+  });
+
+  // Scaling bound F7: Claude-only idle rule performs zero model lookups or allocations on unrelated Codex turns.
+  it("does not allocate entries or read thread models for unrelated Codex turns when only Claude enables idle compaction", async () => {
+    const world = fakeRegistry({ backend: "codex", model: "gpt-5", canSteer: false });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => undefined },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    monitor.start();
+    try {
+      for (let index = 0; index < 100; index += 1) {
+        world.emit({
+          method: "turn/completed",
+          params: {
+            threadId: `codex-thread-${index}`,
+            turnId: `turn-${index}`,
+            turn: { id: `turn-${index}`, status: "completed" },
+          },
+        } as AgentEvent["notification"]);
+      }
+      await monitor.idle();
+      expect(world.registry.resolveAutoCompactionModel).not.toHaveBeenCalled();
+      expect(monitor.stateFor("codex", "codex-thread-0")).toBeUndefined();
+      expect(monitor.stateFor("codex", "codex-thread-99")).toBeUndefined();
+    } finally {
+      monitor.dispose();
+    }
+  });
+
+  // Counterexample (review P1): Claude emits thread/compacted before /compact's own turn/completed;
+  // completing the compaction turn must not re-arm another idle timer on the untouched thread.
+  it("does not re-arm idle compaction when Claude emits thread/compacted before the compaction turn ends", async () => {
+    let now = 0;
+    const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      canSteer: false,
+    });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => "api" },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    try {
+      world.turnStarted("turn-1");
+      world.fill(100_000, 200_000);
+      world.turnCompleted("turn-1");
+      await monitor.idle();
+
+      // Fire the scheduled 3-minute warm pre-expiry timer.
+      expect(scheduled.size).toBe(1);
+      const [[id, firstTimer]] = [...scheduled.entries()];
+      scheduled.delete(id);
+      now = firstTimer.fireAt;
+      firstTimer.callback();
+      await monitor.idle();
+      expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+
+      // Claude's /compact turn emits thread/compacted before turn/completed without updating fill.
+      now += 2_000;
+      world.emit({ method: "thread/compacted", params: { threadId: "t1" } } as AgentEvent["notification"]);
+      await monitor.idle();
+      now += 1_000;
+      world.turnCompleted("compact-1");
+      await monitor.idle();
+
+      // Must NOT re-arm lastActivityAt or schedule a second idle compaction timer.
+      expect(monitor.stateFor("claude", "t1")?.lastActivityAt).toBeUndefined();
+      expect(scheduled.size).toBe(0);
+    } finally {
+      monitor.dispose();
+    }
   });
 });

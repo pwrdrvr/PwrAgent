@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   AUTO_COMPACTION_MAX_REFUSALS,
   INITIAL_AUTO_COMPACTION_STATE,
+  evaluateIdleCompactionWindow,
   stepAutoCompaction,
   type AutoCompactionCommand,
   type AutoCompactionContext,
   type AutoCompactionInput,
   type AutoCompactionState,
+  type IdleCompactionPolicy,
 } from "../auto-compaction-lifecycle";
 
 const TRIGGER = 1_000;
@@ -628,5 +630,493 @@ describe("auto-compaction lifecycle examples", () => {
     // t3's own summarization fill must not falsely transition to held("no-shrink").
     step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 425_000, threshold, context: agyRunningT3 });
     expect(step.state.phase).toBe("compacting");
+  });
+});
+
+describe("prompt-cache-aware idle compaction", () => {
+  const MINUTE = 60_000;
+  const idle: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+  const running: AutoCompactionContext = { turnRunning: true, turnId: "t1", canSteer: false, canStart: "yes" };
+  const subscriptionPolicy: IdleCompactionPolicy = {
+    cacheTtlMs: 60 * MINUTE,
+    leadMs: 2 * MINUTE,
+    minTokens: 50_000,
+  };
+  const apiPolicy: IdleCompactionPolicy = {
+    cacheTtlMs: 5 * MINUTE,
+    leadMs: 2 * MINUTE,
+    minTokens: 50_000,
+  };
+
+  it("partitions wall-clock time strictly into wait, warm due window [ttl - lead, ttl), and expired", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 100_000 }),
+      fc.integer({ min: 3 * MINUTE, max: 120 * MINUTE }),
+      fc.integer({ min: 1_000, max: 200_000 }),
+      fc.integer({ min: 0, max: 250_000 }),
+      fc.integer({ min: -MINUTE, max: 150 * MINUTE }),
+      (lastActivityAt, cacheTtlMs, minTokens, usedTokens, offsetMs) => {
+        const leadMs = Math.min(2 * MINUTE, cacheTtlMs - 1);
+        const now = lastActivityAt + offsetMs;
+        const result = evaluateIdleCompactionWindow({
+          lastActivityAt,
+          usedTokens,
+          now,
+          policy: { cacheTtlMs, leadMs, minTokens },
+        });
+        if (usedTokens < minTokens) {
+          expect(result.kind).toBe("too-small");
+          return;
+        }
+        const expiresAt = lastActivityAt + cacheTtlMs;
+        const compactAt = expiresAt - leadMs;
+        if (now < compactAt) {
+          expect(result).toEqual({ kind: "wait", compactAt, expiresAt, delayMs: compactAt - now });
+        } else if (now >= expiresAt) {
+          expect(result).toEqual({ kind: "expired", expiresAt });
+        } else {
+          expect(result).toEqual({ kind: "due", compactAt, expiresAt, remainingWarmMs: expiresAt - now });
+        }
+      },
+    ));
+  });
+
+  type IdleOp =
+    | { kind: "start-turn" }
+    | { kind: "end-turn"; outcome: "completed" | "failed" | "cancelled" }
+    | { kind: "fill"; used: number }
+    | { kind: "advance"; ms: number }
+    | { kind: "scheduled-idle-tick"; offsetMs: number }
+    | { kind: "idle-tick" }
+    | { kind: "accept" }
+    | { kind: "defer" }
+    | { kind: "refuse" }
+    | { kind: "provider-compaction" };
+
+  const idleOpArb: fc.Arbitrary<IdleOp> = fc.oneof(
+    { weight: 3, arbitrary: fc.constant({ kind: "start-turn" as const }) },
+    {
+      weight: 4,
+      arbitrary: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "completed", "failed", "cancelled")
+        .map((outcome) => ({ kind: "end-turn" as const, outcome })),
+    },
+    { weight: 4, arbitrary: fc.integer({ min: 10_000, max: 140_000 }).map((used) => ({ kind: "fill" as const, used })) },
+    {
+      weight: 2,
+      arbitrary: fc.integer({ min: 0, max: 7 * MINUTE }).map((ms) => ({ kind: "advance" as const, ms })),
+    },
+    {
+      // Simulate the monitor's scheduled one-shot timer firing just before, inside, or at expiry.
+      weight: 6,
+      arbitrary: fc.constantFrom(-1, 0, 1_000, MINUTE, 2 * MINUTE - 1, 2 * MINUTE)
+        .map((offsetMs) => ({ kind: "scheduled-idle-tick" as const, offsetMs })),
+    },
+    { weight: 3, arbitrary: fc.constant({ kind: "idle-tick" as const }) },
+    { weight: 6, arbitrary: fc.constant({ kind: "accept" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "defer" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "refuse" as const }) },
+    { weight: 3, arbitrary: fc.constant({ kind: "provider-compaction" as const }) },
+  );
+
+  it("compacts idle threads only inside the warm pre-expiry window and at most once per idle period", () => {
+    const idleOpsArb = fc.array(idleOpArb, { minLength: 15, maxLength: 60, size: "max" });
+    let totalAccepted = 0;
+    fc.assert(fc.property(idleOpsArb, (ops) => {
+      let state = INITIAL_AUTO_COMPACTION_STATE;
+      let now = 0;
+      let turnRunning = false;
+      let turnId: string | undefined;
+      let nextTurn = 1;
+      let openCompact = false;
+      let idleCompactionsSinceActivity = 0;
+
+      const ctx = (): AutoCompactionContext => ({
+        turnRunning,
+        ...(turnId ? { turnId } : {}),
+        canSteer: false,
+        canStart: "yes",
+      });
+
+      for (const op of ops) {
+        switch (op.kind) {
+          case "start-turn":
+            if (turnRunning || openCompact) break;
+            turnRunning = true;
+            turnId = `u-${nextTurn++}`;
+            state = stepAutoCompaction(state, { kind: "turn-started", turnId }).state;
+            break;
+          case "end-turn": {
+            if (!turnRunning) break;
+            const endedTurn = turnId;
+            turnRunning = false;
+            turnId = undefined;
+            const wasCompacting = endedTurn?.startsWith("c-") === true;
+            state = stepAutoCompaction(state, {
+              kind: "turn-ended",
+              turnId: endedTurn,
+              outcome: op.outcome,
+              now,
+              context: ctx(),
+            }).state;
+            if (wasCompacting) {
+              // A compaction turn's own completion must never re-arm idle compaction.
+              expect(state.lastActivityAt).toBeUndefined();
+            } else if (op.outcome === "completed") {
+              idleCompactionsSinceActivity = 0;
+            }
+            break;
+          }
+          case "fill":
+            state = stepAutoCompaction(state, {
+              kind: "fill",
+              usedTokens: op.used,
+              threshold: { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" },
+              context: ctx(),
+            }).state;
+            break;
+          case "advance":
+            now += op.ms;
+            break;
+          case "scheduled-idle-tick":
+          case "idle-tick": {
+            if (op.kind === "scheduled-idle-tick" && state.lastActivityAt !== undefined) {
+              const target = state.lastActivityAt + (apiPolicy.cacheTtlMs - apiPolicy.leadMs) + op.offsetMs;
+              if (target > now) now = target;
+            }
+            const before = state;
+            const step = stepAutoCompaction(state, {
+              kind: "idle-tick",
+              now,
+              policy: apiPolicy,
+              context: ctx(),
+            });
+            state = step.state;
+            if (step.command?.kind === "start-compact") {
+              // Must only fire while idle, above minTokens, and strictly inside [ttl - lead, ttl).
+              expect(turnRunning).toBe(false);
+              expect(openCompact).toBe(false);
+              expect(step.command.reason).toBe("idle-cache-expiry");
+              expect(before.lastFill ?? 0).toBeGreaterThanOrEqual(apiPolicy.minTokens);
+              expect(before.lastActivityAt).toBeDefined();
+              const elapsed = now - before.lastActivityAt!;
+              expect(elapsed).toBeGreaterThanOrEqual(apiPolicy.cacheTtlMs - apiPolicy.leadMs);
+              expect(elapsed).toBeLessThan(apiPolicy.cacheTtlMs);
+              openCompact = true;
+            }
+            break;
+          }
+          case "accept": {
+            if (!openCompact) break;
+            openCompact = false;
+            const compactTurnId = `c-${nextTurn++}`;
+            turnRunning = true;
+            turnId = compactTurnId;
+            state = stepAutoCompaction(state, { kind: "turn-started", turnId: compactTurnId }).state;
+            state = stepAutoCompaction(state, {
+              kind: "dispatch-accepted",
+              turnId: compactTurnId,
+              context: ctx(),
+            }).state;
+            idleCompactionsSinceActivity += 1;
+            totalAccepted += 1;
+            expect(idleCompactionsSinceActivity).toBeLessThanOrEqual(1);
+            break;
+          }
+          case "defer":
+            if (!openCompact) break;
+            openCompact = false;
+            state = stepAutoCompaction(state, { kind: "dispatch-deferred" }).state;
+            break;
+          case "refuse":
+            if (!openCompact) break;
+            openCompact = false;
+            state = stepAutoCompaction(state, { kind: "dispatch-refused", context: ctx() }).state;
+            break;
+          case "provider-compaction":
+            state = stepAutoCompaction(state, { kind: "compaction-observed", context: ctx() }).state;
+            break;
+        }
+      }
+    }));
+    expect(totalAccepted).toBeGreaterThan(0);
+  });
+
+  it("compacts a Claude subscription thread at 58m while warm, and skips before 58m or at/after 60m", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 110_000,
+      threshold: { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" },
+      context: running,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: idle,
+    });
+    // 57m59s: too early, keep warm cache intact.
+    const tooEarly = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE - 1,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(tooEarly.command).toBeUndefined();
+    expect(tooEarly.state.lastActivityAt).toBe(0);
+
+    // 60m00s (e.g. after laptop sleep): cache already expired, do NOT compact cold cache.
+    const expired = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 60 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(expired.command).toBeUndefined();
+    expect(expired.state.lastActivityAt).toBeUndefined();
+
+    // 58m00s: inside the 2-minute pre-expiry warm window -> compact once!
+    const due = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(due.command).toEqual({
+      kind: "start-compact",
+      usedTokens: 110_000,
+      triggerTokens: 50_000,
+      reason: "idle-cache-expiry",
+    });
+    // After compaction completes (even if still >= minTokens and its own turn-ended arrives
+    // after settling via lowered fill), another idle tick does not re-arm or loop.
+    let next = stepAutoCompaction(due.state, { kind: "dispatch-accepted", turnId: "c1", context: { ...running, turnId: "c1" } });
+    next = stepAutoCompaction(next.state, { kind: "fill", usedTokens: 60_000, context: { ...running, turnId: "c1" } });
+    expect(next.state.phase).toBe("armed");
+    expect(next.state.lastActivityAt).toBeUndefined();
+    next = stepAutoCompaction(next.state, {
+      kind: "turn-ended",
+      turnId: "c1",
+      outcome: "completed",
+      now: 58 * MINUTE + 5_000,
+      context: idle,
+    });
+    expect(next.state.phase).toBe("armed");
+    expect(next.state.lastActivityAt).toBeUndefined();
+    const repeat = stepAutoCompaction(next.state, {
+      kind: "idle-tick",
+      now: 116 * MINUTE + 5_000,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(repeat.command).toBeUndefined();
+  });
+
+  it("does not re-arm idle compaction when Claude emits compaction-observed before the compaction turn ends", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 110_000,
+      threshold: { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" },
+      context: running,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: idle,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(step.command).toMatchObject({ kind: "start-compact", reason: "idle-cache-expiry" });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c1" });
+    step = stepAutoCompaction(step.state, {
+      kind: "dispatch-accepted",
+      turnId: "c1",
+      context: { ...running, turnId: "c1" },
+    });
+    // Claude emits thread/compacted (compact_boundary) before the /compact turn ends.
+    step = stepAutoCompaction(step.state, {
+      kind: "compaction-observed",
+      context: { ...running, turnId: "c1" },
+    });
+    expect(step.state.phase).toBe("armed");
+    // Even an intermediate fill report before turn/completed must preserve turn-end suppression.
+    step = stepAutoCompaction(step.state, {
+      kind: "fill",
+      usedTokens: 65_000,
+      threshold: { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" },
+      context: { ...running, turnId: "c1" },
+    });
+    // Now /compact's own turn/completed arrives: must NOT set lastActivityAt.
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "c1",
+      outcome: "completed",
+      now: 58 * MINUTE + 3_000,
+      context: idle,
+    });
+    expect(step.state.lastActivityAt).toBeUndefined();
+    const repeat = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 116 * MINUTE + 3_000,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(repeat.command).toBeUndefined();
+
+    // A later real user turn re-arms idle compaction normally.
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "u2" });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "u2",
+      outcome: "completed",
+      now: 120 * MINUTE,
+      context: idle,
+    });
+    expect(step.state.lastActivityAt).toBe(120 * MINUTE);
+    const rearmed = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 178 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(rearmed.command).toMatchObject({ kind: "start-compact", reason: "idle-cache-expiry" });
+  });
+
+  it("does not re-arm idle compaction after a manual compaction turn observes compaction-observed before turn-ended", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 90_000,
+      context: { ...running, turnId: "m1" },
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "compaction-observed",
+      context: { ...running, turnId: "m1" },
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "m1",
+      outcome: "completed",
+      now: 10_000,
+      context: idle,
+    });
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  it("compacts a Claude API thread at 3m while warm (5m TTL - 2m lead)", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 80_000,
+      context: running,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 1_000,
+      context: idle,
+    });
+    expect(stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 1_000 + 3 * MINUTE - 1,
+      policy: apiPolicy,
+      context: idle,
+    }).command).toBeUndefined();
+
+    const due = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 1_000 + 3 * MINUTE,
+      policy: apiPolicy,
+      context: idle,
+    });
+    expect(due.command).toEqual({
+      kind: "start-compact",
+      usedTokens: 80_000,
+      triggerTokens: 50_000,
+      reason: "idle-cache-expiry",
+    });
+  });
+
+  // Counterexample F5: deferred-fill idle compaction must re-arm directly instead of falsely holding later threshold turns.
+  it("does not falsely hold a thread as no-shrink after a deferred-fill idle compaction when a later user turn crosses the threshold", () => {
+    const deferredIdle: AutoCompactionContext = { ...idle, reportsFillOnNextTurn: true };
+    const deferredRunning: AutoCompactionContext = { ...running, reportsFillOnNextTurn: true };
+    const threshold = { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" as const };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 100_000,
+      threshold,
+      context: deferredRunning,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: deferredIdle,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: deferredIdle,
+    });
+    expect(step.command).toMatchObject({ kind: "start-compact", reason: "idle-cache-expiry" });
+    step = stepAutoCompaction(step.state, {
+      kind: "dispatch-accepted",
+      turnId: "c1",
+      context: { ...deferredRunning, turnId: "c1" },
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "c1",
+      outcome: "completed",
+      now: 58 * MINUTE + 5_000,
+      context: deferredIdle,
+    });
+    expect(step.state.phase).toBe("armed");
+    // Next user turn grows past threshold -> must queue threshold compaction, not hold("no-shrink").
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t2" });
+    step = stepAutoCompaction(step.state, {
+      kind: "fill",
+      usedTokens: 170_000,
+      threshold,
+      context: { ...deferredRunning, turnId: "t2" },
+    });
+    expect(step.state.phase).toBe("due");
+    expect(step.state.heldReason).toBeUndefined();
+  });
+
+  // Counterexample F6: a user turn winning the race while idle start-compact is in flight clears lastActivityAt on defer.
+  it("drops the stale idle activity anchor when another turn starts before an idle compaction is deferred", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 100_000,
+      context: running,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: idle,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(step.state.phase).toBe("starting");
+    // Competing user turn wins before startCompact answers busy/deferred.
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t-user" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-deferred" });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastActivityAt).toBeUndefined();
   });
 });

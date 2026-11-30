@@ -65897,6 +65897,30 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   word-break: break-word;
 }
 
+.transcript-reasoning__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: calc(var(--transcript-text-size) - 1.5px);
+}
+
+.transcript-reasoning__retry {
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.transcript-reasoning__retry:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
 /* Codex imageGeneration metadata */
 .transcript-activity__image-button--transparent {
   border: 1px solid var(--border-subtle);

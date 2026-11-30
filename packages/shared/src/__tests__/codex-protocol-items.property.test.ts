@@ -251,4 +251,99 @@ describe("codex-protocol-items properties", () => {
     expect(lateDelta).toBe(completed);
     expect(lateDelta.summary).toEqual(["Final plan"]);
   });
+
+  it("preserves deferred reasoning metadata on late deltas and empty item/completed echoes", () => {
+    const nonEmptyLineArb = fc.stringMatching(/^[A-Za-z0-9 .,:/_-]{1,32}$/);
+    const deferredEntryArb: fc.Arbitrary<AppServerThreadReasoningEntry> = fc.record({
+      type: fc.constant("reasoning" as const),
+      id: fc.constant("reason-deferred"),
+      createdAt: fc.constant(1_000),
+      status: fc.constantFrom("completed" as const, undefined),
+      summary: fc.constant([] as string[]),
+      content: fc.constant([] as string[]),
+      preview: fc.constant("Checking diff before editing"),
+      bodyDeferred: fc.constant(true as const),
+      bodyRef: fc.constant({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        turnId: "turn-1",
+        entryId: "reason-deferred",
+        revision: "rev-1",
+      }),
+      turn: fc.constant({ id: "turn-1", status: "completed" as const }),
+    });
+    const deltaArb: fc.Arbitrary<CodexReasoningDeltaNotification> = fc.oneof(
+      fc.record({
+        method: fc.constant("item/reasoning/summaryPartAdded" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          summaryIndex: fc.integer({ min: 0, max: 3 }),
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/summaryTextDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          summaryIndex: fc.integer({ min: 0, max: 3 }),
+          delta: nonEmptyLineArb,
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/textDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          contentIndex: fc.integer({ min: 0, max: 3 }),
+          delta: nonEmptyLineArb,
+        }),
+      }),
+    );
+
+    fc.assert(
+      fc.property(
+        deferredEntryArb,
+        deltaArb,
+        fc.array(nonEmptyLineArb, { minLength: 0, maxLength: 2, size: "max" }),
+        (deferred, delta, incomingSummary) => {
+          // Late delta onto any deferred entry (even when status is omitted) is a no-op.
+          expect(applyCodexReasoningDelta(deferred, delta, { now: 2_000 })).toBe(deferred);
+
+          // Empty or whitespace-only item/completed echoes must preserve deferred metadata so text is not lost.
+          for (const emptyEcho of [
+            { summary: [], content: [] },
+            { summary: [""], content: [] },
+            { summary: ["   \n\t "], content: ["  "] },
+          ]) {
+            const afterEmptyComplete = buildCodexReasoningEntry(
+              { id: deferred.id, ...emptyEcho },
+              { completedAt: 2_000, status: "completed", existing: deferred },
+            );
+            expect(afterEmptyComplete).toBeDefined();
+            expect(afterEmptyComplete?.summary).toEqual([]);
+            expect(afterEmptyComplete?.content).toEqual([]);
+            expect(afterEmptyComplete?.bodyDeferred).toBe(true);
+            expect(afterEmptyComplete?.bodyRef).toEqual(deferred.bodyRef);
+            expect(afterEmptyComplete?.preview).toBe(deferred.preview);
+            expect(hasReasoningEntryText(afterEmptyComplete!)).toBe(true);
+          }
+
+          // Non-whitespace item/completed replaces deferred body cleanly and clears deferral flags;
+          // whitespace-only incoming arrays preserve the deferred metadata.
+          const afterIncomingComplete = buildCodexReasoningEntry(
+            { id: deferred.id, summary: incomingSummary, content: [] },
+            { completedAt: 2_000, status: "completed", existing: deferred },
+          );
+          if (incomingSummary.some((part) => /\S/.test(part))) {
+            expect(afterIncomingComplete?.summary).toEqual(incomingSummary);
+            expect(afterIncomingComplete?.bodyDeferred).toBeUndefined();
+            expect(afterIncomingComplete?.bodyRef).toBeUndefined();
+          } else {
+            expect(afterIncomingComplete?.summary).toEqual([]);
+            expect(afterIncomingComplete?.bodyDeferred).toBe(true);
+            expect(afterIncomingComplete?.bodyRef).toEqual(deferred.bodyRef);
+          }
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
 });

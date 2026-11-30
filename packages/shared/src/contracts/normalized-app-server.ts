@@ -1290,6 +1290,14 @@ export type AppServerThreadReviewEntry = {
   turn?: AppServerThreadTurnMetadata;
 };
 
+export type AppServerThreadReasoningBodyRef = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  turnId?: string;
+  entryId: string;
+  revision: string;
+};
+
 export type AppServerThreadReasoningEntry = {
   type: "reasoning";
   id: string;
@@ -1299,6 +1307,12 @@ export type AppServerThreadReasoningEntry = {
   status?: AppServerThreadActivityStatus;
   summary: string[];
   content: string[];
+  /** Bounded 1-line preview (<= 96 chars) supplied when the full body is deferred. */
+  preview?: string;
+  /** True when `summary` and `content` were stripped on the owner side and hydrate on expand. */
+  bodyDeferred?: boolean;
+  /** Owner-prepared collapsed reasoning history; resolve before expanding its body. */
+  bodyRef?: AppServerThreadReasoningBodyRef;
   turn?: AppServerThreadTurnMetadata;
 };
 
@@ -1826,9 +1840,11 @@ export const THREAD_DISPLAY_LEGACY_MAX_PAGE_ROWS = 50;
 /** Display resources have independent pages. Transcript loads never carry accounting ledgers. */
 export type ThreadDisplayRead = {
   subAgentLens?: SubAgentLens;
-  resource: "transcript" | "activity" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
+  resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
   /** Opt in only when the viewer supports resolving collapsed activity details. */
   deferActivityDetails?: boolean;
+  /** Opt in only when the viewer supports resolving collapsed reasoning bodies on expand. */
+  deferReasoningBodies?: boolean;
   /** New viewers load folded Pricing gate cards only on expansion. */
   deferPricingGates?: boolean;
   pricingGateGroup?: { usageLineId: string; filter: "primary" | "small" };
@@ -1838,6 +1854,11 @@ export type ThreadDisplayRead = {
     itemIds?: string[];
     /** Returns toolInvocationDetails only; the invocation's transcript group is unknown. */
     invocationItemId?: string;
+  };
+  /** Targeted single-entry reasoning body hydration (`resource: "reasoning"`). */
+  reasoning?: {
+    turnId?: string;
+    entryId: string;
   };
   firstWarningAt?: number;
   largeOutputThresholdChars?: number;

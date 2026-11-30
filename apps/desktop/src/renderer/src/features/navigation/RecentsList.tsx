@@ -624,8 +624,12 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   // Its recovery control must still show with no pin loaded: the list below
   // never carries a pin, so without it every pin would stay hidden.
   const pinnedFooter = pinnedResource && (pinnedResource.state.rebaselineRequired
-    || pinnedResource.state.page?.nextCursor) ? (
+    || pinnedResource.state.page?.nextCursor
+    || (pinnedResource.state.page?.rangeStart ?? 0) > 0) ? (
     <div role="listitem">
+      {(pinnedResource.state.page?.rangeStart ?? 0) > 0 && !pinnedResource.state.rebaselineRequired ? (
+        <SidebarShowMore kind="reload" busy={Boolean(pinnedResource.loadingMore)} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
+      ) : null}
       {pinnedResource.state.rebaselineRequired ? (
         <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
       ) : pinnedResource.state.page?.nextCursor ? (
