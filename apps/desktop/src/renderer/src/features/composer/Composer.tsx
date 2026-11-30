@@ -3381,6 +3381,7 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetrying,
     setEnvironmentSetupRetrying,
     threadEnvSelecting,
+    threadEnvFailure,
     threadEnvSelections,
     agentThreadSaving,
     setAgentThreadSaving,
@@ -3743,23 +3744,16 @@ function useComposerController(props: ComposerProps) {
       setError: setJobMonitorCreationError,
       clearError: clearJobMonitorCreationError,
     } = useScopedComposerError(composerScopeKey);
-    // `selectedEnvironmentId` marks a failed environment selection, so the
-    // setup row can claim the one failure it already reports.
+    // A Run command's failure. A failed environment choice is the thread's
+    // (`threadEnvFailure`), shared with Details › Thread › Environment.
     const {
-      active: environmentErrorActive,
+      active: environmentError,
       setError: setEnvironmentErrorSlot,
       clearError: clearEnvironmentError,
-    } = useScopedComposerError<string | undefined>(composerScopeKey);
-    const environmentError = environmentErrorActive
-      ? {
-          message: environmentErrorActive.message,
-          occurrence: environmentErrorActive.occurrence,
-          selectedEnvironmentId: environmentErrorActive.meta,
-        }
-      : undefined;
+    } = useScopedComposerError(composerScopeKey);
     const setEnvironmentError = useCallback(
-      (next?: { message: string; selectedEnvironmentId?: string }) => {
-        setEnvironmentErrorSlot(next?.message, next?.selectedEnvironmentId);
+      (next?: { message: string }) => {
+        setEnvironmentErrorSlot(next?.message);
       },
       [setEnvironmentErrorSlot],
     );
@@ -3768,6 +3762,7 @@ function useComposerController(props: ComposerProps) {
     // choice; the hook drops it once the thread's runtime catches up.
     const {
       selection: threadEnvSelecting,
+      failure: threadEnvFailure,
       store: threadEnvSelections,
     } = useEnvironmentSelection(props.thread);
     const [agentThreadSaving, setAgentThreadSaving] = useState(false);
@@ -4142,6 +4137,7 @@ function useComposerController(props: ComposerProps) {
       environmentSetupRetrying,
       setEnvironmentSetupRetrying,
       threadEnvSelecting,
+      threadEnvFailure,
       threadEnvSelections,
       agentThreadSaving,
       setAgentThreadSaving,
@@ -11690,6 +11686,9 @@ function useComposerController(props: ComposerProps) {
     const startingKey = { actionId: action.id, backend: thread.source, threadId: thread.id };
     const cwd = workspaceOpenPath;
     setEnvironmentError(undefined);
+    // Running a command moves on from the thread's failed choice, here and
+    // in Details.
+    threadEnvSelections.dismiss(thread);
     props.onPendingStatusChange?.(`Starting ${action.name}`);
     showThreadEnvActionStarting(startingKey);
     const startedAt = Date.now();
@@ -11753,11 +11752,12 @@ function useComposerController(props: ComposerProps) {
       // Only this call's own marker: a later selection owns the chip now.
       threadEnvSelections.apply(selecting);
     } catch (error) {
-      threadEnvSelections.fail(selecting);
-      setEnvironmentError({
-        message: error instanceof Error ? error.message : String(error),
-        selectedEnvironmentId: environmentId,
-      });
+      // Kept with the thread: Details reports it too, and so does this
+      // composer when the choice was made there.
+      threadEnvSelections.fail(
+        selecting,
+        error instanceof Error ? error.message : String(error),
+      );
     } finally {
       props.onPendingStatusChange?.(undefined);
     }
@@ -13417,6 +13417,16 @@ function useComposerController(props: ComposerProps) {
       {
         id: "environment",
         label: "Environment error",
+        message: environmentError?.message,
+        occurrence: environmentError?.occurrence,
+        onDismiss: clearEnvironmentError,
+      },
+      {
+        // The thread's failed environment choice, from this composer or
+        // Details › Thread › Environment. Its own entry, so a Run command's
+        // failure neither hides it nor dismisses it.
+        id: "environment-selection",
+        label: "Environment error",
         // A failed setup command rejects `setCodexThreadEnvironment`, and the
         // setup row already shows that failure with its full output: one
         // surface per error. Only a failure for the same environment is
@@ -13426,12 +13436,16 @@ function useComposerController(props: ComposerProps) {
         // is the only report and stays.
         message:
           environmentSetup?.status === "failed"
-          && environmentError?.selectedEnvironmentId !== undefined
-          && environmentError.selectedEnvironmentId === environmentSetup.environmentId
+          && threadEnvFailure?.environmentId !== undefined
+          && threadEnvFailure.environmentId === environmentSetup.environmentId
             ? undefined
-            : environmentError?.message,
-        occurrence: environmentError?.occurrence,
-        onDismiss: clearEnvironmentError,
+            : threadEnvFailure?.message,
+        occurrence: threadEnvFailure?.occurrence,
+        onDismiss: () => {
+          if (props.thread && threadEnvFailure) {
+            threadEnvSelections.dismiss(props.thread, threadEnvFailure);
+          }
+        },
       },
       {
         id: "agent-thread",
@@ -17541,10 +17555,11 @@ function useComposerController(props: ComposerProps) {
           onDismiss: environmentSetup.onDismiss
             ? () => {
                 if (
-                  environmentError?.selectedEnvironmentId
-                  === environmentSetup.environmentId
+                  props.thread
+                  && threadEnvFailure
+                  && threadEnvFailure.environmentId === environmentSetup.environmentId
                 ) {
-                  setEnvironmentError(undefined);
+                  threadEnvSelections.dismiss(props.thread, threadEnvFailure);
                 }
                 environmentSetup.onDismiss?.();
               }

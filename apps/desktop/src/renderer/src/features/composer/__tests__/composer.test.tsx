@@ -4614,6 +4614,490 @@ describe("Composer", () => {
       },
     );
 
+    // A failed choice is the thread's, not the surface's that made it: both
+    // pickers return to the recorded environment, so both must say why, and
+    // only on that thread.
+    it.each(["Details", "the composer"] as const)(
+      "reports a choice that failed in %s on both surfaces, for its thread only",
+      async (chooser) => {
+        const message = "Selected environment is not available for this thread.";
+        let failSelection: () => void = () => undefined;
+        const setCodexThreadEnvironment = vi.fn(
+          () =>
+            new Promise<{ backend: "codex"; threadId: string }>((_resolve, reject) => {
+              failSelection = () => reject(new Error(message));
+            }),
+        );
+        const desktopApi = { setCodexThreadEnvironment };
+        const surfaces = (thread: NavigationThreadSummary) => (
+          <>
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={thread}
+            />
+            <section aria-label="Details">
+              <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+                <DetailsEnvironmentSection
+                  actionRuns={[]}
+                  desktopApi={desktopApi as unknown as DesktopApi}
+                  thread={thread}
+                />
+              </EnvironmentSelectionStoreContext.Provider>
+            </section>
+          </>
+        );
+        const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+        const expectReported = (reported: boolean): void => {
+          if (reported) {
+            expect(screen.getByLabelText("Environment error")).toHaveTextContent(message);
+            expect(within(details()).getByRole("alert")).toHaveTextContent(message);
+          } else {
+            expect(screen.queryByLabelText("Environment error")).not.toBeInTheDocument();
+            expect(within(details()).queryByRole("alert")).not.toBeInTheDocument();
+          }
+        };
+        const thread1 = buildEnvironmentThread();
+        const { rerender } = render(surfaces(thread1));
+
+        if (chooser === "Details") {
+          fireEvent.click(within(details()).getByRole("combobox", { name: "Environment" }));
+          fireEvent.click(screen.getByRole("option", { name: /^PwrAgnt/ }));
+        } else {
+          chooseDropdownOption("Environment", "PwrAgnt");
+        }
+        expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
+        expectReported(false);
+
+        await act(async () => {
+          failSelection();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+        expectReported(true);
+
+        // Another thread shows neither; back on the failed one, both do.
+        rerender(surfaces({ ...buildEnvironmentThread(), id: "thread-2" }));
+        expectReported(false);
+        rerender(surfaces(thread1));
+        expectReported(true);
+
+        // Dismissing it in the composer acknowledges it for the thread.
+        fireEvent.click(
+          within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+        );
+        expectReported(false);
+      },
+    );
+
+    // A Run command's failure and a failed choice are separate reports: an
+    // older Run failure must not hide a newer failed choice, and dismissing
+    // one must not dismiss the other. Running moves on from a failed choice.
+    it("keeps a failed choice beside an older Run failure on both surfaces", async () => {
+      const choiceFailure = "Selected environment is not available for this thread.";
+      const runFailure = "Command could not start.";
+      const setCodexThreadEnvironment = vi.fn(async () => {
+        throw new Error(choiceFailure);
+      });
+      const runCodexEnvironmentAction = vi.fn(async () => {
+        throw new Error(runFailure);
+      });
+      const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction };
+      const thread: NavigationThreadSummary = {
+        ...buildEnvironmentThread({
+          environmentId: "environment",
+          environmentName: "PwrAgnt",
+          executionTarget: "local",
+          actions: [],
+        }),
+        codexEnvironmentOptions: [{
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/.codex/environments/environment.toml",
+          actions: [{ id: "test", name: "Test", command: "pnpm test" }],
+        }],
+      };
+      render(
+        <>
+          <Composer
+            backends={[backendSummary("codex")]}
+            desktopApi={desktopApi}
+            disabled={false}
+            skills={[]}
+            thread={thread}
+          />
+          <section aria-label="Details">
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={thread}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </section>
+        </>,
+      );
+      const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+      const detailsAlerts = (): string[] =>
+        within(details()).queryAllByRole("alert").map((alert) => alert.textContent ?? "");
+      const composerRows = (): string[] =>
+        screen.queryAllByLabelText("Environment error").map((row) => row.textContent ?? "");
+
+      // Details' Run fails first: its own report.
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+
+      // Then a choice made in the composer fails: both surfaces report it,
+      // and Details keeps its older Run failure beside it.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]));
+      expect(detailsAlerts()).toEqual([choiceFailure, runFailure]);
+
+      // Dismissing the choice failure in the composer leaves Details' Run failure.
+      fireEvent.click(
+        within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+      );
+      expect(composerRows()).toEqual([]);
+      expect(detailsAlerts()).toEqual([runFailure]);
+
+      // A new failed choice, then a Run from Details moves on from it on both.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(detailsAlerts()).toEqual([choiceFailure, runFailure]));
+      expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]);
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+      expect(composerRows()).toEqual([]);
+    });
+
+    // Both surfaces on one store, against a model of what each reports for
+    // the shown thread: a failed choice on both until the next choice, a Run
+    // command or a Dismiss; each surface's own Run failure beside it. The
+    // operations are what a window sees: choices from either surface, calls
+    // returning or failing in any order, late runtime events, another
+    // window's change, Run commands, dismissals and thread switches. The
+    // setup row's claim on a failure is the thread-view tests'.
+    type SurfaceName = "composer" | "details";
+    type ModelThread = "thread-1" | "thread-2";
+    type SurfaceCommand =
+      | { kind: "show"; thread: ModelThread }
+      | { kind: "choose"; surface: SurfaceName; environment: "environment" | "none" }
+      | { kind: "settle"; index: number; outcome: "return" | "fail" }
+      | { kind: "deliver"; index: number }
+      | { kind: "otherWindow"; thread: ModelThread; environment: "environment" | "none" }
+      | { kind: "run"; surface: SurfaceName; outcome: "ok" | "fail" }
+      | { kind: "dismissChoice" }
+      | { kind: "dismissRun" };
+    const modelThreadArb = fc.constantFrom<ModelThread>("thread-1", "thread-2");
+    const surfaceArb = fc.constantFrom<SurfaceName>("composer", "details");
+    const modelEnvironmentArb = fc.constantFrom<"environment" | "none">("environment", "none");
+    const surfaceCommandArb: fc.Arbitrary<SurfaceCommand> = fc.oneof(
+      modelThreadArb.map((thread) => ({ kind: "show" as const, thread })),
+      fc.record({ surface: surfaceArb, environment: modelEnvironmentArb })
+        .map((command) => ({ kind: "choose" as const, ...command })),
+      fc.record({ index: fc.nat(), outcome: fc.constantFrom<"return" | "fail">("return", "fail") })
+        .map((command) => ({ kind: "settle" as const, ...command })),
+      fc.nat().map((index) => ({ kind: "deliver" as const, index })),
+      fc.record({ thread: modelThreadArb, environment: modelEnvironmentArb })
+        .map((command) => ({ kind: "otherWindow" as const, ...command })),
+      fc.record({ surface: surfaceArb, outcome: fc.constantFrom<"ok" | "fail">("ok", "fail") })
+        .map((command) => ({ kind: "run" as const, ...command })),
+      fc.constant({ kind: "dismissChoice" as const }),
+      fc.constant({ kind: "dismissRun" as const }),
+    );
+
+    async function replaySurfaces(commands: readonly SurfaceCommand[]): Promise<void> {
+      type ModelCall = {
+        thread: ModelThread;
+        environment: "environment" | "none";
+        outcome?: "return" | "fail";
+        delivered: boolean;
+        /** The runtime when it was chosen. */
+        previous: "environment" | "none";
+        /** The store let go: the runtime reported it, or moved on (#4827's rule). */
+        released: boolean;
+        settle: (outcome: "return" | "fail") => void;
+      };
+      const runtime: Record<ModelThread, "environment" | "none"> = {
+        "thread-1": "environment",
+        "thread-2": "environment",
+      };
+      const failure: Record<ModelThread, string | undefined> = {
+        "thread-1": undefined,
+        "thread-2": undefined,
+      };
+      let composerRunError: { thread: ModelThread; message: string } | undefined;
+      let detailsRunError: { thread: ModelThread; message: string } | undefined;
+      const calls: ModelCall[] = [];
+      let runs = 0;
+      let shown: ModelThread = "thread-1";
+      const latest = (thread: ModelThread): ModelCall | undefined =>
+        calls.filter((call) => call.thread === thread).at(-1);
+      const busy = (thread: ModelThread): boolean => {
+        const call = latest(thread);
+        return call !== undefined && call.outcome === undefined;
+      };
+      /** What both pickers name: an applied choice until the store lets go, else the runtime. */
+      const displayed = (thread: ModelThread): "environment" | "none" => {
+        const call = latest(thread);
+        if (call && call.outcome === undefined) return call.environment;
+        if (call && call.outcome === "return" && !call.released) return call.environment;
+        return runtime[thread];
+      };
+      /** Surfaces showing a thread settle its returned choice on render. */
+      const release = (): void => {
+        const call = latest(shown);
+        if (
+          call?.outcome === "return"
+          && (runtime[shown] === call.environment || runtime[shown] !== call.previous)
+        ) {
+          call.released = true;
+        }
+      };
+      let pendingSettle: ((outcome: "return" | "fail") => void) | undefined;
+      const setCodexThreadEnvironment = vi.fn(
+        () =>
+          new Promise<{ backend: "codex"; threadId: string }>((resolve, reject) => {
+            const index = calls.length;
+            pendingSettle = (outcome) => {
+              if (outcome === "fail") reject(new Error(`choice ${index} failed`));
+              else resolve({ backend: "codex", threadId: shown });
+            };
+          }),
+      );
+      let nextRunOutcome: "ok" | "fail" = "ok";
+      const runCodexEnvironmentAction = vi.fn(async () => {
+        const run = runs;
+        runs += 1;
+        if (nextRunOutcome === "fail") throw new Error(`run ${run} failed`);
+        return {
+          backend: "codex" as const,
+          threadId: shown,
+          codexEnvironmentRuntime: {
+            environmentId: "environment",
+            environmentName: "PwrAgnt",
+            executionTarget: "local" as const,
+          },
+        };
+      });
+      const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction };
+      const threadFor = (thread: ModelThread): NavigationThreadSummary => ({
+        ...buildEnvironmentThread(runtime[thread] === "environment"
+          ? { environmentId: "environment", environmentName: "PwrAgnt", executionTarget: "local", actions: [] }
+          : undefined),
+        id: thread,
+        codexEnvironmentOptions: [{
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/.codex/environments/environment.toml",
+          actions: [{ id: "test", name: "Test", command: "pnpm test" }],
+        }],
+      });
+      const surfaces = () => (
+        <>
+          <section aria-label="Composer surface">
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={threadFor(shown)}
+            />
+          </section>
+          <section aria-label="Details">
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={threadFor(shown)}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </section>
+        </>
+      );
+      const composerRegion = (): HTMLElement => screen.getByRole("region", { name: "Composer surface" });
+      const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+      const flush = async (): Promise<void> => {
+        await act(async () => {
+          for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+        });
+      };
+      const { rerender, unmount } = render(surfaces());
+      const refresh = async (): Promise<void> => {
+        rerender(surfaces());
+        await flush();
+      };
+      const check = (label: string): void => {
+        const rows = within(composerRegion()).queryAllByLabelText("Environment error")
+          .map((row) => row.textContent ?? "");
+        const alerts = within(details()).queryAllByRole("alert").map((alert) => alert.textContent ?? "");
+        const observed = {
+          label,
+          composerChoice: rows.filter((row) => row.includes("choice")).map((row) => row.match(/choice \d+ failed/)?.[0]),
+          composerRun: rows.filter((row) => row.includes("run")).map((row) => row.match(/run \d+ failed/)?.[0]),
+          details: alerts,
+        };
+        expect(observed).toEqual({
+          label,
+          composerChoice: failure[shown] ? [failure[shown]] : [],
+          composerRun: composerRunError?.thread === shown ? [composerRunError.message] : [],
+          details: [
+            ...(failure[shown] ? [failure[shown]] : []),
+            ...(detailsRunError?.thread === shown ? [detailsRunError.message] : []),
+          ],
+        });
+      };
+
+      try {
+        await flush();
+        for (const [step, command] of commands.entries()) {
+          switch (command.kind) {
+            case "show":
+              if (command.thread !== shown && composerRunError && composerRunError.thread !== command.thread) {
+                // The composer's error slot keeps only the shown thread's error.
+                composerRunError = undefined;
+              }
+              shown = command.thread;
+              await refresh();
+              break;
+            case "choose": {
+              if (busy(shown) || displayed(shown) === command.environment) break;
+              const name = command.environment === "environment" ? "PwrAgnt" : "No environment";
+              if (command.surface === "composer") {
+                chooseDropdownOption("Environment", name);
+                if (composerRunError?.thread === shown) composerRunError = undefined;
+              } else {
+                fireEvent.click(within(details()).getByRole("combobox", { name: "Environment" }));
+                fireEvent.click(screen.getByRole("option", { name: new RegExp(`^${name}`) }));
+                detailsRunError = undefined;
+              }
+              expect(pendingSettle, `${step}: the choice made a call`).toBeDefined();
+              calls.push({
+                thread: shown,
+                environment: command.environment,
+                delivered: false,
+                previous: runtime[shown],
+                released: false,
+                settle: pendingSettle!,
+              });
+              pendingSettle = undefined;
+              failure[shown] = undefined;
+              await flush();
+              break;
+            }
+            case "settle": {
+              if (calls.length === 0) break;
+              const call = calls[command.index % calls.length]!;
+              if (call.outcome) break;
+              call.outcome = command.outcome;
+              call.settle(command.outcome);
+              if (command.outcome === "fail" && latest(call.thread) === call) {
+                failure[call.thread] = `choice ${calls.indexOf(call)} failed`;
+              }
+              await flush();
+              break;
+            }
+            case "deliver": {
+              if (calls.length === 0) break;
+              const call = calls[command.index % calls.length]!;
+              if (call.outcome !== "return" || call.delivered) break;
+              call.delivered = true;
+              runtime[call.thread] = call.environment;
+              await refresh();
+              break;
+            }
+            case "otherWindow":
+              // Another window changes a thread whose choice is not in flight here.
+              if (busy(command.thread)) break;
+              runtime[command.thread] = command.environment;
+              await refresh();
+              break;
+            case "run": {
+              const scope = command.surface === "composer" ? composerRegion() : details();
+              const button = within(scope).queryByRole("button", { name: /^Run / });
+              if (!button || (button as HTMLButtonElement).disabled) break;
+              nextRunOutcome = command.outcome;
+              const message = `run ${runs} failed`;
+              fireEvent.click(button);
+              failure[shown] = undefined;
+              if (command.surface === "composer") {
+                composerRunError = command.outcome === "fail" ? { thread: shown, message } : undefined;
+              } else {
+                detailsRunError = command.outcome === "fail" ? { thread: shown, message } : undefined;
+              }
+              await flush();
+              break;
+            }
+            case "dismissChoice": {
+              const row = within(composerRegion()).queryAllByLabelText("Environment error")
+                .find((candidate) => candidate.textContent?.includes("choice"));
+              if (!row) break;
+              fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+              failure[shown] = undefined;
+              await flush();
+              break;
+            }
+            case "dismissRun": {
+              const row = within(composerRegion()).queryAllByLabelText("Environment error")
+                .find((candidate) => candidate.textContent?.includes("run"));
+              if (!row) break;
+              fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
+              composerRunError = undefined;
+              await flush();
+              break;
+            }
+          }
+          release();
+          check(`${step}: ${JSON.stringify(command)}`);
+        }
+      } finally {
+        unmount();
+      }
+    }
+
+    // Caught a failed choice made in the composer that Details never
+    // reported (before this store kept failures).
+    it("reports a composer choice's failure in Details, then lets a Run move on", async () => {
+      await replaySurfaces([
+        { kind: "choose", surface: "composer", environment: "none" },
+        { kind: "settle", index: 0, outcome: "fail" },
+        { kind: "dismissChoice" },
+        { kind: "run", surface: "composer", outcome: "ok" },
+        { kind: "deliver", index: 0 },
+        { kind: "run", surface: "composer", outcome: "ok" },
+      ]);
+    });
+
+    // Caught an older composer Run failure hiding a newer failed choice made
+    // in Details, when each surface showed one environment message.
+    it("shows a failed Details choice beside an older composer Run failure", async () => {
+      await replaySurfaces([
+        { kind: "run", surface: "composer", outcome: "fail" },
+        { kind: "choose", surface: "details", environment: "none" },
+        { kind: "settle", index: 0, outcome: "fail" },
+        { kind: "dismissChoice" },
+        { kind: "otherWindow", thread: "thread-1", environment: "environment" },
+        { kind: "deliver", index: 0 },
+        { kind: "show", thread: "thread-1" },
+      ]);
+    });
+
+    it("both surfaces report what the model says, for the shown thread", async () => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(surfaceCommandArb, { minLength: 4, maxLength: 24, size: "max" }),
+          async (commands) => {
+            environmentSelections = createEnvironmentSelectionStore();
+            cleanup();
+            await replaySurfaces(commands);
+          },
+        ),
+        { numRuns: 5 },
+      );
+    });
+
     it("keeps a thread's applied choice across a switch to another thread and back", async () => {
       const setCodexThreadEnvironment = vi.fn(async () => ({
         backend: "codex" as const,
