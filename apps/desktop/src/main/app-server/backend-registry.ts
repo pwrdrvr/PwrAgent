@@ -5158,8 +5158,18 @@ export class DesktopBackendRegistry {
         return cached;
       }
       // Once a fresh, complete active Codex listing has been searched without
-      // a match, other cached listings (such as aggregate "all") cannot hold it.
-      if (params.backend === "codex" && !staleCodex && state.completeCodexInventory && !state.archived) {
+      // a match, other cached active listings (such as aggregate "all") cannot
+      // hold it. Only short-circuit when the caller specifically asked for a
+      // fresh active entry; unrestricted lookups (e.g. getCachedThreadSummary)
+      // must continue checking archived and newer partial/search entries.
+      if (
+        options?.archived === false
+        && now !== undefined
+        && params.backend === "codex"
+        && !staleCodex
+        && state.completeCodexInventory
+        && !state.archived
+      ) {
         return undefined;
       }
     }
@@ -20353,7 +20363,33 @@ export class DesktopBackendRegistry {
       // provider title and status metadata.
       const retained = retainPendingStartedThreadWorkspace(thread, pendingThread);
       if (params.archived !== true) {
-        this.pendingStartedThreads.set(pendingThreadKey, retained);
+        // `thread` is a raw pre-overlay provider row: preserve the pending
+        // entry's locally configured metadata and any explicit/observed rename
+        // while refreshing non-explicit placeholder titles and provider status.
+        const preservePendingTitle =
+          pendingThread.titleSource === "explicit"
+          || this.observedThreadNames.has(pendingThreadKey);
+        this.pendingStartedThreads.set(pendingThreadKey, {
+          ...pendingThread,
+          ...retained,
+          ...(preservePendingTitle
+            ? { title: pendingThread.title, titleSource: pendingThread.titleSource }
+            : {}),
+          ...(pendingThread.executionMode !== undefined
+            ? { executionMode: pendingThread.executionMode }
+            : {}),
+          ...(pendingThread.model !== undefined ? { model: pendingThread.model } : {}),
+          ...(pendingThread.reasoningEffort !== undefined
+            ? { reasoningEffort: pendingThread.reasoningEffort }
+            : {}),
+          ...(pendingThread.serviceTier !== undefined
+            ? { serviceTier: pendingThread.serviceTier }
+            : {}),
+          ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.acpRuntime !== undefined
+            ? { acpRuntime: pendingThread.acpRuntime }
+            : {}),
+        });
       }
       return retained;
     });

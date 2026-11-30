@@ -147,6 +147,10 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
       );
 
       for (const size of [25, 50, 100]) {
+        // Clear cached inventories between sizes so every n, 2n, 4n step exercises
+        // fresh cold-cache sections (1-3) and a size-accurate warm cache (section 4).
+        (registry as unknown as { invalidateThreadListCache(): void }).invalidateThreadListCache();
+
         // Grow profile thread inventory to size per backend (n, 2n, 4n).
         codexThreads.length = 0;
         for (let i = 0; i < size; i += 1) {
@@ -384,8 +388,11 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
         expect(codexListSpy).not.toHaveBeenCalled();
 
         // 4. Codex warm-cache active and absent/archived queries: strict O(1), zero inventory scan.
-        await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: true });
+        const warmed = await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: true });
+        const expectedCodexRows = size + 2; // size background + codex-active + codex-managed (codex-tombstoned hidden)
+        expect(warmed.filter((row) => row.source === "codex")).toHaveLength(expectedCodexRows);
         const scannedBackendSets: Array<Set<AppServerBackendKind>> = [];
+        const scannedRowCounts: number[] = [];
         const findRowSpy = vi.spyOn(
           registry as unknown as {
             findThreadListRow(
@@ -402,6 +409,7 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
           backend?: AppServerBackendKind,
         ) {
           scannedBackendSets.push(new Set(threads.map((row) => row.source)));
+          scannedRowCounts.push(threads.length);
           return (Object.getPrototypeOf(registry) as {
             findThreadListRow(
               threads: AppServerThreadSummary[],
@@ -422,8 +430,10 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
           backend: "codex",
           threadId: "codex-missing",
         })).todos).toEqual([]);
-        // Must check only the Codex-specific cached list (never Claude-only or the 3T aggregate "all" list).
+        // Must check only the Codex-specific cached list (never Claude-only or the 3T aggregate "all" list),
+        // and each size iteration must inspect its own fresh size-grown Codex cache.
         expect(scannedBackendSets).toEqual([new Set(["codex"]), new Set(["codex"])]);
+        expect(scannedRowCounts).toEqual([expectedCodexRows, expectedCodexRows]);
         findRowSpy.mockRestore();
         expect(fullManagedScanSpy).not.toHaveBeenCalled();
         expect(managedSqlRowsRead).toBe(0);

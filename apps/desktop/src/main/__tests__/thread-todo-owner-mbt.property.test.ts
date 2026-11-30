@@ -786,6 +786,154 @@ describe("To-do owner resolution cross-layer MBT", () => {
     });
   });
 
+  // Pinned regression for review finding #1: getCachedThreadSummary (unrestricted
+  // archived/requireFresh) must still find archived and newer cached Codex rows even
+  // when a complete active Codex entry appears earlier in threadListCache.
+  it("getCachedThreadSummary finds archived and newer cached Codex rows behind an active complete cache", async () => {
+    const state = StateDb.open(":memory:");
+    const overlayStore = new SqliteOverlayStore(state);
+    const activeThreads: AppServerThreadSummary[] = [{
+      id: CODEX_ID,
+      source: "codex",
+      title: "Active Codex",
+      titleSource: "derived",
+      createdAt: 1,
+      updatedAt: 100,
+      linkedDirectories: [],
+    }];
+    const archivedThreads: AppServerThreadSummary[] = [{
+      id: "codex-archived-search",
+      source: "codex",
+      title: "Archived Search Hit",
+      titleSource: "explicit",
+      createdAt: 1,
+      updatedAt: 90,
+      archivedAt: 95,
+      linkedDirectories: [],
+    }];
+    const codexClient = new MockBackendClient({ threads: activeThreads });
+    vi.spyOn(codexClient, "listThreads").mockImplementation(async (params) => (
+      params?.archived ? archivedThreads : activeThreads
+    ));
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      providerThreadSnapshotStore: null,
+      retainedOwnerThreadStorage: null,
+      messagingStore: null,
+      threadTitleGenerationService: null,
+      pdfToolMcpServer: null,
+      discoverLocalAcpAgents: async () => [],
+    });
+    try {
+      // Populate complete active Codex cache first.
+      await registry.listThreads({ backend: "codex", enrichDirectories: false });
+      // Populate an archived Codex search cache entry (which does not write to threadInfoStore).
+      await registry.listThreadSearchCandidates({ backend: "codex", archived: true });
+      expect(registry.getCachedThreadSummary({
+        backend: "codex",
+        threadId: "codex-archived-search",
+      })?.title).toBe("Archived Search Hit");
+
+      // Expire the active complete cache entry and add a newer active search entry
+      // whose observationSequence did not advance latestCompleteCodexInventory.
+      const cacheMap = (registry as unknown as {
+        threadListCache: Map<string, { archived: boolean; completeCodexInventory?: boolean; expiresAt?: number }>;
+      }).threadListCache;
+      for (const entry of cacheMap.values()) {
+        if (!entry.archived && entry.completeCodexInventory) {
+          entry.expiresAt = Date.now() - 1_000;
+        }
+      }
+      activeThreads.push({
+        id: "codex-newer-search",
+        source: "codex",
+        title: "Newer Search Hit",
+        titleSource: "explicit",
+        createdAt: 2,
+        updatedAt: 200,
+        linkedDirectories: [],
+      });
+      await registry.listThreadSearchCandidates({ backend: "codex", archived: false });
+      expect(registry.getCachedThreadSummary({
+        backend: "codex",
+        threadId: "codex-newer-search",
+      })?.title).toBe("Newer Search Hit");
+    } finally {
+      vi.restoreAllMocks();
+      await registry.close();
+      state.close();
+    }
+  });
+
+  // Pinned regression for review finding #2: refreshing a lingering pendingStartedThreads
+  // entry during listThreads must preserve locally configured metadata and explicit/observed renames.
+  it("preserves pending-start local metadata and renames when withPendingStartedThreads sees a raw provider row", async () => {
+    const state = StateDb.open(":memory:");
+    const overlayStore = new SqliteOverlayStore(state);
+    const codexClient = new MockBackendClient({
+      threads: [{
+        id: CODEX_ID,
+        source: "codex",
+        title: "Lagging Provider Title",
+        titleSource: "derived",
+        createdAt: 1,
+        updatedAt: 250,
+        linkedDirectories: [{ id: "/parent-old", path: "/parent-old", kind: "local", label: "parent-old" }],
+      }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      providerThreadSnapshotStore: null,
+      retainedOwnerThreadStorage: null,
+      messagingStore: null,
+      threadTitleGenerationService: null,
+      pdfToolMcpServer: null,
+      discoverLocalAcpAgents: async () => [],
+    });
+    try {
+      const pendingMap = (registry as unknown as {
+        pendingStartedThreads: Map<string, AppServerThreadSummary>;
+      }).pendingStartedThreads;
+      const key = buildThreadIdentityKey("codex", CODEX_ID);
+      const tokenMiserOverride = true;
+      pendingMap.set(key, {
+        id: CODEX_ID,
+        source: "codex",
+        title: "Operator Fork Rename",
+        titleSource: "explicit",
+        createdAt: 1,
+        updatedAt: 100,
+        executionMode: "auto",
+        model: "gpt-5.4",
+        reasoningEffort: "high",
+        serviceTier: "fast",
+        fastMode: true,
+        ...(tokenMiserOverride !== undefined ? { tokenMiserEnabled: tokenMiserOverride } : {}),
+        linkedDirectories: [{ id: "/expected", path: "/expected", kind: "local", label: "expected" }],
+      });
+
+      await registry.listThreads({ backend: "codex", enrichDirectories: false });
+
+      const stored = pendingMap.get(key);
+      expect(stored).toMatchObject({
+        title: "Operator Fork Rename",
+        titleSource: "explicit",
+        executionMode: "auto",
+        model: "gpt-5.4",
+        reasoningEffort: "high",
+        serviceTier: "fast",
+        fastMode: true,
+        tokenMiserEnabled: true,
+      });
+    } finally {
+      vi.restoreAllMocks();
+      await registry.close();
+      state.close();
+    }
+  });
+
   it("matches full-inventory listing across renames, archives, tombstones, managed membership, and cache variants", async () => {
     await fc.assert(fc.asyncProperty(scenarioArb, replay), {
       numRuns: 5,
