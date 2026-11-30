@@ -8589,6 +8589,12 @@ export class DesktopBackendRegistry {
           turnId: reasoning.turnId,
         }).catch(() => undefined);
         found = turnReplay?.entries.find(matchesReasoningTarget);
+      } else if (backend === "claude" && !parseClaudeSubAgentTranscriptThreadId(request.threadId)) {
+        found = await this.claudeBackend.readReasoningEntry?.(
+          request.threadId,
+          entryId,
+          reasoning?.turnId,
+        ).catch(() => undefined);
       }
       if (!found) {
         const fullThread = await this.readThreadData({
