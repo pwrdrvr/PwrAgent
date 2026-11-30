@@ -18,6 +18,7 @@ const computedLoader = /\bimport\s*\(\s*(?:[^"'`\s)]|`[^`]*\$\{)|\brequire\s*\(\
 const bundlesSource = /(?:\bfrom\s*|\bimport\(\s*|\brequire\(\s*)["'](?:esbuild|vite|electron-vite|rollup|rolldown)["']/;
 const loadsSource = /\bnew Worker\(|["'`]tsx["'`/]|--experimental-(?:strip|transform)-types/;
 const e2eDirectory = "apps/desktop/e2e/";
+const rendererLayoutDirectory = "apps/desktop/renderer-layout/";
 const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
 function hasOpaqueImport(source) {
@@ -252,6 +253,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         const owners = literalOwners(file);
         if (owners.length) reference(owners);
         else if (file.startsWith(e2eDirectory)) ignored.push({ file, reason: "Playwright-only input" });
+        else if (file.startsWith(rendererLayoutDirectory)) ignored.push({ file, reason: "Renderer layout Playwright input" });
         else if (file.startsWith(scalingAuditDirectory) && (optInAuditFiles ??= unownedScalingAuditInputs(root, diff)).includes(file)) {
           ignored.push({ file, reason: "verified opt-in scaling audit input" });
         } else {
@@ -263,7 +265,8 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         if (!explained.has(file)) add(file, { reason: "Vitest related input" });
       }
       const product = changes.some(({ status, file }) => !testSidePath.test(file) && !specFiles.has(file)
-        && !file.startsWith(e2eDirectory) && (status === "D" || !isTypeOnly(root, file)));
+        && !file.startsWith(e2eDirectory) && !file.startsWith(rendererLayoutDirectory)
+        && (status === "D" || !isTypeOnly(root, file)));
       for (const file of edges.keys()) {
         const testSide = testSidePath.test(file) || specFiles.has(file);
         const content = testSide || product ? text(file) : "";
@@ -285,7 +288,8 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       if (loaded.full) return false;
       const specFiles = new Set(specs.map(fileOf));
       return [...dependents(loaded.importers, file)].every((dependent) => testSidePath.test(dependent)
-        || specFiles.has(dependent) || dependent.startsWith(e2eDirectory));
+        || specFiles.has(dependent) || dependent.startsWith(e2eDirectory)
+        || dependent.startsWith(rendererLayoutDirectory));
     };
     select.allSpecs = () => specs
       .map((spec) => ({ project: spec.project.name, file: fileOf(spec) }))

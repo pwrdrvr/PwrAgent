@@ -671,3 +671,33 @@ it("keeps recursive directory readers and preserves literal, fixture and product
     }, "fixture.config.mjs");
   });
 }, 30_000);
+
+it("treats apps/desktop/renderer-layout inputs as Playwright-owned without widening unit or Electron E2E plans", async () => {
+  await temporaryTree(async (root, write) => {
+    const layoutFixture = "apps/desktop/renderer-layout/picker-fixture.tsx";
+    const layoutSpec = "apps/desktop/renderer-layout/pickers.spec.ts";
+    const component = `${source}picker.ts`;
+    const componentTest = `${source}picker.test.ts`;
+    const unrelatedTest = `${source}unrelated.test.ts`;
+    write("fixture.config.mjs", 'export default { test: { include: ["**/*.test.ts"] } };');
+    write(layoutFixture, "export const fixture = 1;");
+    write(layoutSpec, "export const spec = 1;");
+    write(component, "export const height = 240;");
+    write(componentTest, 'import { height } from "./picker"; export default height;');
+    write(unrelatedTest, "export default 1;");
+
+    await withVitestImpact(root, async (unit) => {
+      const e2e = { inventory: () => [spec], affected: () => [], testOnly: unit.testOnly };
+      const layoutOnly = await planImpact(changes(layoutFixture, layoutSpec), { unit, e2e });
+      expect(layoutOnly.unit.mode).toBe("selected");
+      expect(layoutOnly.unit.selected).toEqual([]);
+      expect(layoutOnly.e2e.mode).toBe("selected");
+      expect(layoutOnly.e2e.selected).toEqual([]);
+
+      const mixed = await planImpact(changes(component, layoutFixture), { unit, e2e });
+      expect(mixed.unit.mode).toBe("selected");
+      expect(mixed.unit.selected?.map(({ file }) => file)).toEqual([componentTest]);
+      expect(mixed.e2e.mode).toBe("full");
+    }, "fixture.config.mjs");
+  });
+}, 30_000);

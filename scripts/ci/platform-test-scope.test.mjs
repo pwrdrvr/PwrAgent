@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import {
   classifyNativeImpact,
+  DARWIN_IMPACTING_PATH,
+  DARWIN_SHELL_MODULES,
+  isDarwinOnlyRuntimeUnitFile,
   isMacosNativeUnitFile,
   isMacosRelevantE2eSpec,
   isWindowsSensitiveUnitFile,
@@ -29,8 +32,11 @@ function walkFiles(dir, predicate) {
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
-      } else if (predicate(full)) {
-        results.push(path.relative(root, full).split(path.sep).join("/"));
+      } else {
+        const relative = path.relative(root, full).split(path.sep).join("/");
+        if (predicate(relative)) {
+          results.push(relative);
+        }
       }
     }
   }
@@ -109,6 +115,77 @@ it("captures every Darwin-branching and Windows-branching unit test in desktop-m
   }
   expect(missedDarwin).toEqual([]);
   expect(missedWindows).toEqual([]);
+
+  // Regression: portable shell helpers (`testing/test-harness`, `linux-password-store`)
+  // and CI planner meta-tests must not trigger macOS unit runs, while both static
+  // and dynamic imports of Darwin shell modules must remain selected.
+  expect(isMacosNativeUnitFile("apps/desktop/src/main/__tests__/acp-backend-adapter.test.ts", "desktop-main", root, cache)).toBe(false);
+  expect(isMacosNativeUnitFile("scripts/ci/pr-test-impact.property.test.mjs", "desktop-main", root, cache)).toBe(false);
+  expect(isMacosNativeUnitFile("apps/desktop/src/main/__tests__/menu.test.ts", "desktop-main", root, cache)).toBe(true);
+  expect(isMacosNativeUnitFile("apps/desktop/src/main/__tests__/main-window-chrome.test.ts", "desktop-main", root, cache)).toBe(true);
+  expect(isMacosNativeUnitFile("apps/desktop/src/main/__tests__/auxiliary-window-chrome.test.ts", "desktop-main", root, cache)).toBe(true);
+  expect(isMacosNativeUnitFile("apps/desktop/src/main/__tests__/federation-window.test.ts", "desktop-main", root, cache)).toBe(true);
+
+  // Regression: Darwin-only guarded tests (which skip on Linux) are detected
+  // so Vitest-impacted dependency changes still run them on macOS.
+  expect(isDarwinOnlyRuntimeUnitFile("apps/desktop/src/main/__tests__/antigravity-catalog-upgrade.property.test.ts", "desktop-main", root, cache)).toBe(true);
+  expect(isDarwinOnlyRuntimeUnitFile("apps/desktop/src/main/__tests__/integrated-terminal-service.test.ts", "desktop-main", root, cache)).toBe(true);
+  expect(isDarwinOnlyRuntimeUnitFile("scripts/ci/benchmark-dev-checks.oracle.test.mjs", "desktop-main", root, cache)).toBe(true);
+  expect(isDarwinOnlyRuntimeUnitFile("apps/desktop/src/main/__tests__/acp-backend-adapter.test.ts", "desktop-main", root, cache)).toBe(false);
+});
+
+// Oracle: every non-test `apps/desktop/src/main/shell/` module with Darwin or
+// macOS behavior must be listed in `DARWIN_SHELL_MODULES`, and every listed
+// entry must exist. This guarantees portable shell modules can be excluded
+// safely without silently dropping Darwin shell tests.
+it("keeps DARWIN_SHELL_MODULES synchronized with Darwin-bearing files in apps/desktop/src/main/shell", () => {
+  const shellRoot = resolve(root, "apps/desktop/src/main/shell");
+  const shellFiles = walkFiles(shellRoot, (full) =>
+    /\.[cm]?[jt]sx?$/.test(full) && !/\.test\.|\.spec\./.test(full));
+  const darwinShellPattern =
+    /darwin|macos|app\.dock|dock-tile|osascript|NSApplication|vibrancy|trafficLight|titleBarStyle|apple|keychain/i;
+  const presentModules = new Set();
+  const missingFromInventory = [];
+  for (const file of shellFiles) {
+    const moduleKey = file.replace(/^apps\/desktop\/src\/main\/shell\//, "").replace(/\.[cm]?[jt]sx?$/, "");
+    presentModules.add(moduleKey);
+    const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+    if (darwinShellPattern.test(code) && !DARWIN_SHELL_MODULES.has(moduleKey)) {
+      missingFromInventory.push(moduleKey);
+    }
+  }
+  const staleEntries = [...DARWIN_SHELL_MODULES].filter((entry) => !presentModules.has(entry));
+  expect(missingFromInventory).toEqual([]);
+  expect(staleEntries).toEqual([]);
+});
+
+// Oracle: every non-test product source or script file under `apps/desktop/src/`,
+// `packages/`, or `scripts/` that contains a Darwin runtime branch (direct
+// `process.platform`/`platform()` comparisons or `.includes(...)`) or macOS tool
+// call must match `DARWIN_IMPACTING_PATH`.
+it("covers every Darwin-branching product source file in DARWIN_IMPACTING_PATH", () => {
+  const isSource = (relative) =>
+    /\.[cm]?[jt]sx?$/.test(relative) && !/(?:(?:^|\/)(?:__tests__|test-setup)\/|\.test\.|\.spec\.)/.test(relative);
+  const productSources = [
+    ...walkFiles(resolve(root, "apps/desktop/src"), isSource),
+    ...walkFiles(resolve(root, "packages"), isSource),
+    ...walkFiles(resolve(root, "scripts"), isSource),
+  ];
+  const platformExpr = "(?:process\\.platform|(?:os\\.)?platform\\s*\\(\\s*\\))";
+  const darwinRuntimePattern = new RegExp(
+    `${platformExpr}\\s*[!=]==?\\s*["']darwin["']`
+    + `|["']darwin["']\\s*[!=]==?\\s*${platformExpr}`
+    + `|\\[[^\\]]*["']darwin["'][^\\]]*\\]\\.includes\\(\\s*${platformExpr}\\s*\\)`
+    + "|\\bapp\\.dock\\b|\\bactool\\b|\\bosascript\\b|\\bcodesign\\b",
+  );
+  const missedSources = [];
+  for (const file of productSources) {
+    const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+    if (darwinRuntimePattern.test(code) && !DARWIN_IMPACTING_PATH.test(file)) {
+      missedSources.push(file);
+    }
+  }
+  expect(missedSources).toEqual([]);
 });
 
 // Oracle: every Desktop E2E spec with a Darwin-only or Windows-only guard must
