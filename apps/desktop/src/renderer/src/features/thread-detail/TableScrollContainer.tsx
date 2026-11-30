@@ -8,6 +8,7 @@ import {
 } from "react";
 import { ExpandIcon, PinIcon } from "../../icons";
 import {
+  SCROLL_EDGE_TOLERANCE_PX,
   canOfferColumnPin,
   computeHorizontalScrollEdges,
   computePinnedFirstColumnState,
@@ -203,7 +204,11 @@ function applyBooleanAttribute(
 // Engines without `view-timeline` (such as jsdom) fall back to JS `--table-sticky-y`.
 
 type StickyRegistration = {
+  cachedHeaderHeight: number | undefined;
+  cachedTopInset: number | undefined;
+  mayHaveStickyInset: boolean;
   scroller: HTMLDivElement;
+  timelineActive: boolean;
   wrap: HTMLDivElement;
 };
 
@@ -213,7 +218,10 @@ type ScrollAncestorCoordinator = {
   intersectionObserver?: IntersectionObserver;
   resizeObserver?: ResizeObserver;
   scrollAncestor: HTMLElement;
-  syncGeometry: () => void;
+  syncGeometry: (
+    targetSubset?: Iterable<StickyRegistration>,
+    exitedWraps?: ReadonlyArray<HTMLDivElement>,
+  ) => void;
   teardown: () => void;
   visibleTables: Set<StickyRegistration>;
   wrapToRegistration: Map<Element, StickyRegistration>;
@@ -227,6 +235,9 @@ const scrollAncestorCoordinators = new WeakMap<
 // Matches `--transcript-pin-step: 28px` in app.css for expanded pinned
 // work-phase/activity headers inside `.transcript-list__items`.
 const TRANSCRIPT_PIN_STEP_PX = 28;
+
+const STICKY_INSET_ANCESTOR_SELECTOR =
+  ".transcript-work-phase-group, .transcript-activity:not(.transcript-activity--warning), .transcript-activity__detail";
 
 const INACTIVE_STICKY_TIMELINE_STATE: StickyHeaderTimelineState = {
   active: false,
@@ -349,16 +360,30 @@ function getOrCreateScrollAncestorCoordinator(
   const allTables = new Set<StickyRegistration>();
   const visibleTables = new Set<StickyRegistration>();
   const wrapToRegistration = new Map<Element, StickyRegistration>();
+  let lastKnownCanScrollY: boolean | undefined;
 
-  const measureViewport = (): { bottom: number; height: number; top: number } => {
+  const measureViewport = (): {
+    bottom: number;
+    canScrollY: boolean;
+    height: number;
+    top: number;
+  } => {
     const ancestorRect = scrollAncestor.getBoundingClientRect();
     const clientTop = scrollAncestor.clientTop || 0;
     const top = ancestorRect.top + clientTop;
-    const height = scrollAncestor.clientHeight > 0
-      ? scrollAncestor.clientHeight
+    const clientHeight = scrollAncestor.clientHeight;
+    const height = clientHeight > 0
+      ? clientHeight
       : ancestorRect.bottom - top;
+    // In non-scrollable containers (short transcripts or non-overflowing
+    // blockquotes), avoid arming `view-timeline` animations so Blink neither
+    // allocates idle GPU layers nor logs inactive-timeline composite failures.
+    const canScrollY =
+      clientHeight <= 0
+      || scrollAncestor.scrollHeight - clientHeight > SCROLL_EDGE_TOLERANCE_PX;
     return {
       bottom: top + height,
+      canScrollY,
       height,
       top,
     };
@@ -371,14 +396,23 @@ function getOrCreateScrollAncestorCoordinator(
         ? allTables
         : visibleTables;
 
-  const syncGeometry = (): void => {
-    const targets = resolveTargets();
-    if (targets.size === 0) {
+  const syncGeometry = (
+    targetSubset?: Iterable<StickyRegistration>,
+    exitedWraps?: ReadonlyArray<HTMLDivElement>,
+  ): void => {
+    const targets = targetSubset ? Array.from(targetSubset) : Array.from(resolveTargets());
+    if (targets.length === 0) {
+      if (exitedWraps) {
+        for (const wrap of exitedWraps) {
+          clearStickyHeader(wrap);
+        }
+      }
       return;
     }
 
     // Phase 1: batch all DOM geometry reads together (no interleaved writes).
     const viewport = measureViewport();
+    lastKnownCanScrollY = viewport.canScrollY;
     const pending: Array<{
       state: StickyHeaderState;
       timeline?: StickyHeaderTimelineState;
@@ -387,6 +421,9 @@ function getOrCreateScrollAncestorCoordinator(
     for (const registration of targets) {
       const table = registration.scroller.firstElementChild;
       if (!(table instanceof HTMLTableElement) || !table.tHead) {
+        registration.cachedHeaderHeight = undefined;
+        registration.cachedTopInset = undefined;
+        registration.timelineActive = false;
         pending.push({
           state: { active: false, offsetY: 0 },
           timeline: useViewTimeline ? INACTIVE_STICKY_TIMELINE_STATE : undefined,
@@ -396,10 +433,9 @@ function getOrCreateScrollAncestorCoordinator(
       }
       const tableRect = table.getBoundingClientRect();
       const headRect = table.tHead.getBoundingClientRect();
-      const stickyTopInset = measureStickyAncestorInset(
-        registration.wrap,
-        scrollAncestor,
-      );
+      const stickyTopInset = registration.mayHaveStickyInset
+        ? measureStickyAncestorInset(registration.wrap, scrollAncestor)
+        : 0;
       const state = computeStickyHeaderState({
         headerHeight: headRect.height,
         stickyTopInset,
@@ -411,19 +447,28 @@ function getOrCreateScrollAncestorCoordinator(
       if (useViewTimeline) {
         const wrapRect = registration.wrap.getBoundingClientRect();
         const timeline = computeStickyHeaderTimelineState({
+          canScrollY: viewport.canScrollY,
           headerHeight: headRect.height,
           stickyTopInset,
           tableHeight: tableRect.height,
           tableStartOffset: tableRect.top - wrapRect.top,
           viewportHeight: viewport.height,
         });
+        registration.cachedHeaderHeight = headRect.height;
+        registration.cachedTopInset = stickyTopInset;
+        registration.timelineActive = timeline.active;
         pending.push({ state, timeline, wrap: registration.wrap });
       } else {
         pending.push({ state, wrap: registration.wrap });
       }
     }
 
-    // Phase 2: apply changed attributes and CSS variables only.
+    // Phase 2: apply exited clears and changed attributes/CSS variables only.
+    if (exitedWraps) {
+      for (const wrap of exitedWraps) {
+        clearStickyHeader(wrap);
+      }
+    }
     for (const { state, timeline, wrap } of pending) {
       if (useViewTimeline) {
         const activeTimeline = timeline ?? INACTIVE_STICKY_TIMELINE_STATE;
@@ -436,73 +481,98 @@ function getOrCreateScrollAncestorCoordinator(
     }
   };
 
-  const syncOnScroll = (): void => {
-    if (!useViewTimeline) {
-      syncGeometry();
-      return;
-    }
-
-    const targets = resolveTargets();
-    if (targets.size === 0) {
+  const syncScrollShadow = (
+    targetSubset?: Iterable<StickyRegistration>,
+    preMeasuredViewport?: { bottom: number; canScrollY: boolean; height: number; top: number },
+    forceFullGeometry?: ReadonlySet<StickyRegistration>,
+  ): void => {
+    const targets = targetSubset ? Array.from(targetSubset) : Array.from(resolveTargets());
+    if (targets.length === 0) {
       return;
     }
 
     // Phase 1: read-only visibility & active-shadow check. The compositor
-    // `view-timeline` handles `translateY(...)`; scroll only toggles the
-    // boolean `data-sticky-header` shadow/z-index attribute on boundary entry
-    // and exit (plus lazy arming if a table had 0px layout at mount time).
-    const viewport = measureViewport();
+    // `view-timeline` handles `translateY(...)`; steady-state scroll reads only
+    // `table.getBoundingClientRect()` using cached header height and inset.
+    const viewport = preMeasuredViewport ?? measureViewport();
+    if (
+      lastKnownCanScrollY !== undefined
+      && lastKnownCanScrollY !== viewport.canScrollY
+    ) {
+      syncGeometry();
+      return;
+    }
+    lastKnownCanScrollY = viewport.canScrollY;
+
     const pending: Array<{
       active: boolean;
+      clearAll?: boolean;
       timeline?: StickyHeaderTimelineState;
       wrap: HTMLDivElement;
     }> = [];
     for (const registration of targets) {
       const table = registration.scroller.firstElementChild;
       if (!(table instanceof HTMLTableElement) || !table.tHead) {
-        pending.push({ active: false, wrap: registration.wrap });
+        registration.cachedHeaderHeight = undefined;
+        registration.cachedTopInset = undefined;
+        registration.timelineActive = false;
+        pending.push({ active: false, clearAll: true, wrap: registration.wrap });
         continue;
       }
       const tableRect = table.getBoundingClientRect();
-      const headRect = table.tHead.getBoundingClientRect();
-      const stickyTopInset = measureStickyAncestorInset(
-        registration.wrap,
-        scrollAncestor,
-      );
-      const state = computeStickyHeaderState({
-        headerHeight: headRect.height,
-        stickyTopInset,
-        tableBottom: tableRect.bottom,
-        tableTop: tableRect.top,
-        viewportBottom: viewport.bottom,
-        viewportTop: viewport.top,
-      });
+      const stickyTopInset = registration.mayHaveStickyInset
+        ? measureStickyAncestorInset(registration.wrap, scrollAncestor)
+        : 0;
+      const insetChanged =
+        registration.cachedTopInset !== undefined
+        && registration.cachedTopInset !== stickyTopInset;
+      const needsFullGeometry =
+        Boolean(forceFullGeometry?.has(registration))
+        || registration.cachedHeaderHeight === undefined
+        || registration.cachedTopInset === undefined
+        || insetChanged;
+
+      let headerHeight = registration.cachedHeaderHeight;
       let timeline: StickyHeaderTimelineState | undefined;
-      if (!registration.wrap.hasAttribute("data-sticky-timeline")) {
+      if (needsFullGeometry || headerHeight === undefined) {
+        const headRect = table.tHead.getBoundingClientRect();
         const wrapRect = registration.wrap.getBoundingClientRect();
-        const candidate = computeStickyHeaderTimelineState({
-          headerHeight: headRect.height,
+        headerHeight = headRect.height;
+        timeline = computeStickyHeaderTimelineState({
+          canScrollY: viewport.canScrollY,
+          headerHeight,
           stickyTopInset,
           tableHeight: tableRect.height,
           tableStartOffset: tableRect.top - wrapRect.top,
           viewportHeight: viewport.height,
         });
-        if (candidate.active) {
-          timeline = candidate;
-        }
+        registration.cachedHeaderHeight = headerHeight;
+        registration.cachedTopInset = stickyTopInset;
+        registration.timelineActive = timeline.active;
       }
-      const timelineArmed =
-        Boolean(timeline?.active)
-        || registration.wrap.hasAttribute("data-sticky-timeline");
+      const state = registration.timelineActive
+        ? computeStickyHeaderState({
+            headerHeight,
+            stickyTopInset,
+            tableBottom: tableRect.bottom,
+            tableTop: tableRect.top,
+            viewportBottom: viewport.bottom,
+            viewportTop: viewport.top,
+          })
+        : { active: false, offsetY: 0 };
       pending.push({
-        active: timelineArmed && state.active,
+        active: registration.timelineActive && state.active,
         timeline,
         wrap: registration.wrap,
       });
     }
 
     // Phase 2: apply only boundary attribute flips (no `--table-sticky-y` writes).
-    for (const { active, timeline, wrap } of pending) {
+    for (const { active, clearAll, timeline, wrap } of pending) {
+      if (clearAll) {
+        clearStickyHeader(wrap);
+        continue;
+      }
       if (timeline) {
         applyStickyTimelineState(wrap, timeline);
       }
@@ -510,27 +580,46 @@ function getOrCreateScrollAncestorCoordinator(
     }
   };
 
+  const syncOnScroll = (): void => {
+    if (!useViewTimeline) {
+      syncGeometry();
+      return;
+    }
+    syncScrollShadow();
+  };
+
   let intersectionObserver: IntersectionObserver | undefined;
   if (typeof IntersectionObserver !== "undefined") {
     intersectionObserver = new IntersectionObserver(
       (entries) => {
-        let shouldSync = false;
+        // Fold multiple chronological entries for the same table in one batch
+        // so `[exit, enter]` does not destroy and recreate its animation.
+        const latestState = new Map<StickyRegistration, boolean>();
         for (const entry of entries) {
           const registration = wrapToRegistration.get(entry.target);
           if (!registration) {
             continue;
           }
-          if (entry.isIntersecting) {
+          latestState.set(registration, entry.isIntersecting);
+        }
+
+        const entered: StickyRegistration[] = [];
+        const exitedWraps: HTMLDivElement[] = [];
+        for (const [registration, isIntersecting] of latestState) {
+          if (isIntersecting) {
             visibleTables.add(registration);
-            shouldSync = true;
+            entered.push(registration);
           } else {
             visibleTables.delete(registration);
-            clearStickyHeader(registration.wrap);
+            registration.cachedHeaderHeight = undefined;
+            registration.cachedTopInset = undefined;
+            registration.timelineActive = false;
+            exitedWraps.push(registration.wrap);
           }
         }
-        if (shouldSync) {
-          syncGeometry();
-        }
+        // Pass both entered reads and exited writes to one read-then-write
+        // pass so exiting clears never trigger interleaved W->R layout thrash.
+        syncGeometry(entered, exitedWraps);
       },
       { root: scrollAncestor, rootMargin: "120px 0px" },
     );
@@ -539,13 +628,58 @@ function getOrCreateScrollAncestorCoordinator(
   let resizeObserver: ResizeObserver | undefined;
   let observedContentRoot: Element | null = null;
   if (typeof ResizeObserver !== "undefined") {
-    resizeObserver = new ResizeObserver(() => {
-      syncGeometry();
+    resizeObserver = new ResizeObserver((entries) => {
+      if (!useViewTimeline) {
+        syncGeometry();
+        return;
+      }
+
+      let viewportResized = false;
+      let contentRootResized = false;
+      const resizedVisible = new Set<StickyRegistration>();
+      for (const entry of entries) {
+        if (entry.target === scrollAncestor) {
+          viewportResized = true;
+        } else if (entry.target === observedContentRoot) {
+          contentRootResized = true;
+        } else {
+          const registration = wrapToRegistration.get(entry.target);
+          if (registration && visibleTables.has(registration)) {
+            resizedVisible.add(registration);
+          }
+        }
+      }
+
+      if (viewportResized) {
+        syncGeometry();
+        return;
+      }
+
+      if (contentRootResized) {
+        const targets = resolveTargets();
+        if (targets.size === 0) {
+          return;
+        }
+        const viewport = measureViewport();
+        if (lastKnownCanScrollY !== viewport.canScrollY) {
+          syncGeometry();
+          return;
+        }
+        // Single read-then-write pass: tables that resized themselves (or whose
+        // disclosure inset changed) re-measure timeline geometry, while ordinary
+        // unchanged tables only check whether shifted content crossed the top.
+        syncScrollShadow(targets, viewport, resizedVisible);
+        return;
+      }
+
+      if (resizedVisible.size > 0) {
+        syncGeometry(resizedVisible);
+      }
     });
     resizeObserver.observe(scrollAncestor);
     // Also observe the scroll ancestor's content container (e.g.
     // `.transcript-list__content`) so expanding/collapsing work phases or
-    // streaming content above a visible table re-syncs sticky geometry
+    // streaming content above a visible table re-syncs sticky state
     // even when `scrollAncestor`'s own box and `scrollTop` do not change.
     const firstChild = scrollAncestor.firstElementChild;
     if (firstChild && firstChild !== scrollAncestor) {
@@ -607,7 +741,18 @@ function registerStickyTable(
   }
 
   const coordinator = getOrCreateScrollAncestorCoordinator(scrollAncestor);
-  const registration: StickyRegistration = { scroller, wrap };
+  const mayHaveStickyInset = Boolean(
+    scrollAncestor.classList.contains("transcript-list__items")
+    && wrap.closest(STICKY_INSET_ANCESTOR_SELECTOR),
+  );
+  const registration: StickyRegistration = {
+    cachedHeaderHeight: undefined,
+    cachedTopInset: undefined,
+    mayHaveStickyInset,
+    scroller,
+    timelineActive: false,
+    wrap,
+  };
   coordinator.allTables.add(registration);
   coordinator.wrapToRegistration.set(wrap, registration);
   coordinator.ensureContentRootObserved();
@@ -616,8 +761,8 @@ function registerStickyTable(
     coordinator.intersectionObserver.observe(wrap);
   } else {
     coordinator.visibleTables.add(registration);
+    coordinator.syncGeometry([registration]);
   }
-  coordinator.syncGeometry();
 
   return () => {
     clearStickyHeader(wrap);

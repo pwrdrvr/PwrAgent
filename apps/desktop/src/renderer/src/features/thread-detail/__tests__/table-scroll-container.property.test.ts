@@ -499,6 +499,7 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
         fc.double({ min: 16, max: 400, noNaN: true }),
         fc.double({ min: 0, max: 16, noNaN: true }),
         fc.integer({ min: 0, max: 120 }),
+        fc.boolean(),
         (
           viewportTop,
           viewportHeight,
@@ -507,10 +508,12 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
           headerHeight,
           tableStartOffset,
           stickyTopInset,
+          canScrollY,
         ) => {
           const viewportBottom = viewportTop + viewportHeight;
           const tableBottom = tableTop + tableHeight;
           const timeline = computeStickyHeaderTimelineState({
+            canScrollY,
             headerHeight,
             stickyTopInset,
             tableHeight,
@@ -525,6 +528,16 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
             viewportBottom,
             viewportTop,
           });
+
+          if (!canScrollY) {
+            expect(timeline).toEqual({
+              active: false,
+              maxOffsetY: 0,
+              startOffsetY: 0,
+              topInset: 0,
+            });
+            return;
+          }
 
           if (!timeline.active) {
             expect(timeline).toEqual({

@@ -18,6 +18,11 @@ test("drives sticky markdown table headers on the compositor thread without JS s
   const ltrWrap = page.locator('[data-section="ltr-table"] .thread-markdown__table-wrap');
   await expect(ltrWrap).toHaveAttribute("data-sticky-timeline", "true");
 
+  // A table inside a short, non-scrollable container must NOT arm view-timeline
+  // so Blink never allocates idle layers or emits compositeFailed: 65536.
+  const nonScrollWrap = page.locator('[data-section="non-scrollable-table"] .thread-markdown__table-wrap');
+  await expect(nonScrollWrap).not.toHaveAttribute("data-sticky-timeline", "true");
+
   // Scroll into the middle of the wide LTR table and scroll horizontally to exercise
   // simultaneous compositor vertical sticky + native horizontal column-0 pinning.
   const ltrMid = await page.evaluate(async () => {

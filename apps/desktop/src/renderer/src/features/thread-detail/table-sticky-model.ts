@@ -20,6 +20,7 @@ export type StickyHeaderState = {
 };
 
 export type StickyHeaderTimelineMetrics = {
+  canScrollY?: boolean;
   headerHeight: number;
   stickyTopInset?: number;
   tableHeight: number;
@@ -176,6 +177,9 @@ export function computeStickyHeaderState(
 export function computeStickyHeaderTimelineState(
   metrics: StickyHeaderTimelineMetrics,
 ): StickyHeaderTimelineState {
+  if (metrics.canScrollY === false) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
   const stickyTopInset = metrics.stickyTopInset ?? 0;
   if (
     !Number.isFinite(metrics.viewportHeight)

@@ -3442,6 +3442,326 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     }
   });
 
+  it("handles IntersectionObserver exit+enter batches without W->R thrash, non-scrollable ancestors, tHead removal, and work-phase inset changes", () => {
+    const ioRecords: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
+    const roRecords: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("CSS", {
+      supports: (property: string, value?: string) =>
+        (property === "animation-timeline" && value === "view()")
+        || (property === "view-timeline-name" && value === "--table-sticky-y")
+        || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private readonly record: { callback: IntersectionObserverCallback; targets: Set<Element> };
+        constructor(callback: IntersectionObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          ioRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          roRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+
+    try {
+      let scrollable = true;
+      const trace: Array<"R" | "W"> = [];
+      let recording = false;
+
+      const { container } = render(
+        <div className="transcript-list__items" style={{ overflowY: "auto", height: "400px" }}>
+          <div className="transcript-list__content">
+            <div className="transcript-work-phase-group" data-expanded="false">
+              <ThreadMarkdown text={comparisonMatrixMarkdown} />
+            </div>
+            <ThreadMarkdown text={comparisonMatrixMarkdown} />
+          </div>
+        </div>,
+      );
+
+      const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+      const group = container.querySelector<HTMLDivElement>(".transcript-work-phase-group")!;
+      const wraps = Array.from(container.querySelectorAll<HTMLDivElement>(".thread-markdown__table-wrap"));
+      expect(wraps).toHaveLength(2);
+
+      Object.defineProperties(ancestor, {
+        clientHeight: { configurable: true, get: () => 400 },
+        scrollHeight: { configurable: true, get: () => (scrollable ? 2000 : 400) },
+      });
+      ancestor.getBoundingClientRect = () => {
+        if (recording) trace.push("R");
+        return { top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) } as DOMRect;
+      };
+
+      for (const wrap of wraps) {
+        const origSetAttr = wrap.setAttribute.bind(wrap);
+        const origRemoveAttr = wrap.removeAttribute.bind(wrap);
+        wrap.setAttribute = (name: string, value: string) => {
+          if (recording) trace.push("W");
+          return origSetAttr(name, value);
+        };
+        wrap.removeAttribute = (name: string) => {
+          if (recording) trace.push("W");
+          return origRemoveAttr(name);
+        };
+        const table = wrap.querySelector<HTMLTableElement>("table")!;
+        const thead = table.querySelector("thead")!;
+        wrap.getBoundingClientRect = () => {
+          if (recording) trace.push("R");
+          return { top: 59, bottom: 581, left: 0, right: 800, width: 800, height: 522, x: 0, y: 59, toJSON: () => ({}) } as DOMRect;
+        };
+        table.getBoundingClientRect = () => {
+          if (recording) trace.push("R");
+          return { top: 60, bottom: 580, left: 0, right: 800, width: 800, height: 520, x: 0, y: 60, toJSON: () => ({}) } as DOMRect;
+        };
+        thead.getBoundingClientRect = () => {
+          if (recording) trace.push("R");
+          return { top: 60, bottom: 100, left: 0, right: 800, width: 800, height: 40, x: 0, y: 60, toJSON: () => ({}) } as DOMRect;
+        };
+      }
+
+      const io = ioRecords[0]!;
+      const stickyRo = roRecords.find((entry) => entry.targets.has(ancestor))!;
+      expect(io).toBeDefined();
+      expect(stickyRo).toBeDefined();
+
+      // Counterexample 1: duplicate [exit, enter] + mixed exit/enter in one IO batch
+      // must keep all reads before all writes (zero W->R layout thrash).
+      act(() => {
+        io.callback(
+          [{ isIntersecting: true, target: wraps[0]! } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      trace.length = 0;
+      recording = true;
+      act(() => {
+        io.callback(
+          [
+            { isIntersecting: false, target: wraps[0]! } as unknown as IntersectionObserverEntry,
+            { isIntersecting: true, target: wraps[0]! } as unknown as IntersectionObserverEntry,
+            { isIntersecting: true, target: wraps[1]! } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+      recording = false;
+      const firstWrite = trace.indexOf("W");
+      const lastRead = trace.lastIndexOf("R");
+      expect(firstWrite).toBeGreaterThan(-1);
+      expect(lastRead).toBeLessThan(firstWrite);
+      expect(wraps[0]).toHaveAttribute("data-sticky-timeline", "true");
+      expect(wraps[1]).toHaveAttribute("data-sticky-timeline", "true");
+
+      // Counterexample 2: becoming non-scrollable disarms data-sticky-timeline so
+      // Blink does not log inactive-timeline composite failures; becoming scrollable
+      // again re-arms it cleanly.
+      scrollable = false;
+      act(() => {
+        stickyRo.callback(
+          [{ target: ancestor } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(wraps[0]).not.toHaveAttribute("data-sticky-timeline");
+      expect(wraps[0]).not.toHaveAttribute("data-sticky-header");
+
+      scrollable = true;
+      act(() => {
+        stickyRo.callback(
+          [{ target: ancestor } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(wraps[0]).toHaveAttribute("data-sticky-timeline", "true");
+      expect(wraps[0]!.style.getPropertyValue("--table-sticky-top-inset")).toBe("0px");
+
+      // Counterexample 4: toggling an enclosing work-phase disclosure updates
+      // --table-sticky-top-inset on scroll even without a contentRoot resize.
+      group.setAttribute("data-expanded", "true");
+      fireEvent.scroll(ancestor);
+      expect(wraps[0]!.style.getPropertyValue("--table-sticky-top-inset")).toBe("28px");
+
+      // Counterexample 3: removing thead while visible disarms data-sticky-timeline
+      // and clears custom properties on scroll instead of leaving stale timeline vars.
+      wraps[1]!.querySelector("thead")?.remove();
+      fireEvent.scroll(ancestor);
+      expect(wraps[1]).not.toHaveAttribute("data-sticky-timeline");
+      expect(wraps[1]).not.toHaveAttribute("data-sticky-header");
+      expect(wraps[1]!.style.getPropertyValue("--table-sticky-max-y")).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps scroll and streaming content-resize layout reads O(visible) with zero style writes in view-timeline mode", () => {
+    const ioRecords: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
+    const roRecords: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("CSS", {
+      supports: (property: string, value?: string) =>
+        (property === "animation-timeline" && value === "view()")
+        || (property === "view-timeline-name" && value === "--table-sticky-y")
+        || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private readonly record: { callback: IntersectionObserverCallback; targets: Set<Element> };
+        constructor(callback: IntersectionObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          ioRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          roRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+
+    try {
+      const { container } = render(
+        <div className="transcript-list__items" style={{ overflowY: "auto", height: "500px" }}>
+          <div className="transcript-list__content">
+            {Array.from({ length: 12 }, (_, index) => (
+              <div key={index}>
+                <ThreadMarkdown text={comparisonMatrixMarkdown} />
+              </div>
+            ))}
+          </div>
+        </div>,
+      );
+
+      const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+      const contentRoot = container.querySelector<HTMLDivElement>(".transcript-list__content")!;
+      const wraps = Array.from(container.querySelectorAll<HTMLDivElement>(".thread-markdown__table-wrap"));
+      const io = ioRecords[0]!;
+      const stickyRo = roRecords.find((entry) => entry.targets.has(ancestor))!;
+
+      let gcrReads = 0;
+      let styleWrites = 0;
+      Object.defineProperties(ancestor, {
+        clientHeight: { configurable: true, get: () => 500 },
+        scrollHeight: { configurable: true, get: () => 5000 },
+      });
+      ancestor.getBoundingClientRect = () => {
+        gcrReads += 1;
+        return { top: 0, bottom: 500, left: 0, right: 800, width: 800, height: 500, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      };
+
+      wraps.forEach((wrap, index) => {
+        const origSetProp = wrap.style.setProperty.bind(wrap.style);
+        wrap.style.setProperty = (name: string, value: string | null) => {
+          styleWrites += 1;
+          return origSetProp(name, value);
+        };
+        const table = wrap.querySelector<HTMLTableElement>("table")!;
+        const thead = table.querySelector("thead")!;
+        const top = index < 2 ? -60 + index * 260 : 1200 + index * 300;
+        wrap.getBoundingClientRect = () => {
+          gcrReads += 1;
+          return { top: top - 1, bottom: top + 401, left: 0, right: 800, width: 800, height: 402, x: 0, y: top - 1, toJSON: () => ({}) } as DOMRect;
+        };
+        table.getBoundingClientRect = () => {
+          gcrReads += 1;
+          return { top, bottom: top + 400, left: 0, right: 800, width: 800, height: 400, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+        };
+        thead.getBoundingClientRect = () => {
+          gcrReads += 1;
+          return { top, bottom: top + 40, left: 0, right: 800, width: 800, height: 40, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+        };
+      });
+
+      // Mark only 2 of 12 tables visible in the viewport.
+      act(() => {
+        io.callback(
+          wraps.map((wrap, index) => ({
+            isIntersecting: index < 2,
+            target: wrap,
+          }) as unknown as IntersectionObserverEntry),
+          {} as IntersectionObserver,
+        );
+      });
+
+      // 20 scroll ticks: at most (1 ancestor + 2 visible tables) = 3 reads/tick
+      // and 0 CSS custom property writes (pre-fix read thead every tick = 5 reads/tick).
+      gcrReads = 0;
+      styleWrites = 0;
+      for (let tick = 0; tick < 20; tick += 1) {
+        fireEvent.scroll(ancestor);
+      }
+      expect(gcrReads).toBeLessThanOrEqual(60);
+      expect(styleWrites).toBe(0);
+
+      // 20 streaming prose contentRoot resizes: at most 3 reads/chunk and 0 style
+      // writes (pre-fix re-measured wrap + thead + table for all visible tables = 7 reads/chunk).
+      gcrReads = 0;
+      styleWrites = 0;
+      for (let chunk = 0; chunk < 20; chunk += 1) {
+        act(() => {
+          stickyRo.callback(
+            [{ target: contentRoot } as unknown as ResizeObserverEntry],
+            {} as ResizeObserver,
+          );
+        });
+      }
+      expect(gcrReads).toBeLessThanOrEqual(60);
+      expect(styleWrites).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders a syntax-highlighted code block header with language label, wrap toggle, and copy", async () => {
     const copyText = vi.fn(async () => undefined);
     const code = [

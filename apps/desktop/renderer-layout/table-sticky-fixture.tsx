@@ -30,6 +30,14 @@ const wideRtlMarkdown = [
   ),
 ].join("\n");
 
+const compactNonScrollableMarkdown = [
+  "| Metric | Value |",
+  "| --- | --- |",
+  "| Latency | 12ms |",
+  "| Memory | 42MB |",
+  "| Status | Ready |",
+].join("\n");
+
 declare global {
   interface Window {
     tableStickyFixture?: {
@@ -45,34 +53,55 @@ function renderFixture(options?: { ltrRows?: number }): void {
 
   flushSync(() => {
     root.render(
-      <div
-        className="transcript-panel"
-        style={{ height: "460px", width: "760px", display: "flex", flexDirection: "column" }}
-      >
+      <div>
         <div
-          className="transcript-list"
-          style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+          className="transcript-panel"
+          style={{ height: "460px", width: "760px", display: "flex", flexDirection: "column", marginBottom: "16px" }}
         >
-          <div className="transcript-list__items" role="list">
-            <div className="transcript-list__content">
-              <div style={{ height: "220px", flexShrink: 0 }} data-testid="top-spacer" />
-              <div className="transcript-message transcript-message--assistant transcript-message--table-wide" data-section="ltr-table">
-                <ThreadMarkdown text={buildWideLtrMarkdown(ltrRows)} />
-              </div>
-              <div style={{ height: "180px", flexShrink: 0 }} data-testid="mid-spacer" />
-              <div
-                className="transcript-work-phase-group"
-                data-expanded="true"
-                data-section="rtl-group"
-              >
-                <div className="transcript-work-phase-group__header" style={{ height: "28px" }}>
-                  Expanded work phase
+          <div
+            className="transcript-list"
+            style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+          >
+            <div className="transcript-list__items" role="list">
+              <div className="transcript-list__content">
+                <div style={{ height: "220px", flexShrink: 0 }} data-testid="top-spacer" />
+                <div className="transcript-message transcript-message--assistant transcript-message--table-wide" data-section="ltr-table">
+                  <ThreadMarkdown text={buildWideLtrMarkdown(ltrRows)} />
                 </div>
-                <div className="transcript-message transcript-message--assistant transcript-message--table-wide" data-section="rtl-table">
-                  <ThreadMarkdown text={wideRtlMarkdown} />
+                <div style={{ height: "180px", flexShrink: 0 }} data-testid="mid-spacer" />
+                <div
+                  className="transcript-work-phase-group"
+                  data-expanded="true"
+                  data-section="rtl-group"
+                >
+                  <div className="transcript-work-phase-group__header" style={{ height: "28px" }}>
+                    Expanded work phase
+                  </div>
+                  <div className="transcript-message transcript-message--assistant transcript-message--table-wide" data-section="rtl-table">
+                    <ThreadMarkdown text={wideRtlMarkdown} />
+                  </div>
+                </div>
+                <div style={{ height: "720px", flexShrink: 0 }} data-testid="bottom-spacer" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
+          className="transcript-panel"
+          data-section="non-scrollable-panel"
+          style={{ height: "360px", width: "760px", display: "flex", flexDirection: "column" }}
+        >
+          <div
+            className="transcript-list"
+            style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}
+          >
+            <div className="transcript-list__items" role="list">
+              <div className="transcript-list__content">
+                <div className="transcript-message transcript-message--assistant" data-section="non-scrollable-table">
+                  <ThreadMarkdown text={compactNonScrollableMarkdown} />
                 </div>
               </div>
-              <div style={{ height: "720px", flexShrink: 0 }} data-testid="bottom-spacer" />
             </div>
           </div>
         </div>
