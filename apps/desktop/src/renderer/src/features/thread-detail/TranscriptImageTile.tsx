@@ -83,8 +83,12 @@ export function TranscriptImageGrid(props: {
       style={
         mosaic
           ? {
+              // The gallery keeps its full-size proportions and its rows
+              // share its height, so in a column narrower than maxWidth the
+              // whole mosaic scales down instead of stretching tiles tall.
               width: `${layout.maxWidth}px`,
-              gridAutoRows: `${layout.tileSize}px`,
+              aspectRatio: `${layout.maxWidth} / ${layout.reservedHeight}`,
+              gridTemplateRows: `repeat(${layout.rowCount}, minmax(0, 1fr))`,
             }
           : undefined
       }

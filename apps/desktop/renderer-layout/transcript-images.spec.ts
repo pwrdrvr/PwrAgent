@@ -4,15 +4,15 @@ import { expect, test, type Page } from "@playwright/test";
 // The realistic image gallery (transcript-images-fixture.tsx): every message
 // shape that carries images, with the captures operators actually paste.
 
-async function openGallery(page: Page, theme: "dark" | "light") {
+async function openGallery(page: Page, theme: "dark" | "light", width?: number) {
   // Keep every lazy image within the viewport so the whole gallery decodes.
   await page.setViewportSize({ width: 900, height: 5800 });
   await page.goto("/transcript-images.html");
   await page.waitForFunction(() => Boolean(window.transcriptImages));
-  await page.evaluate((theme) => {
+  await page.evaluate(({ theme, width }) => {
     window.transcriptImages.setTheme(theme);
-    window.transcriptImages.render();
-  }, theme);
+    window.transcriptImages.render({ width });
+  }, { theme, width });
   const content = page.locator(".transcript-list__content");
   const imageCount = await content.locator("img[alt]").count();
   await expect.poll(() => content.locator("img").evaluateAll((images: HTMLImageElement[]) =>
@@ -73,6 +73,42 @@ test("every image frame hugs its picture and every user-role gallery sits outsid
   });
 
   expect(report.buttons).toBeGreaterThan(20);
+  expect(report.problems).toEqual([]);
+});
+
+test("a mosaic in a narrow transcript shrinks as a whole and keeps its tiles' shape", async ({ page }) => {
+  // 420px is the transcript column of a 1280px window with the right rail
+  // open: the 82% user-turn column is narrower than a mosaic's full width.
+  const content = await openGallery(page, "dark", 420);
+  const report = await content.evaluate((content) => {
+    const problems: string[] = [];
+    const grids = [...content.querySelectorAll<HTMLElement>(
+      ".transcript-message__image-grid:is([data-grid-mode='grid-2'], [data-grid-mode='grid-3'])",
+    )];
+    for (const grid of grids) {
+      const fullWidth = Number.parseFloat(grid.style.width);
+      const gridRect = grid.getBoundingClientRect();
+      const scale = gridRect.width / fullWidth;
+      const fullTile = grid.dataset.gridMode === "grid-2" ? 180 : 128;
+      const name = `${grid.dataset.gridMode} of ${grid.children.length}`;
+      for (const tile of grid.querySelectorAll<HTMLElement>("button")) {
+        const rect = tile.getBoundingClientRect();
+        // Every row is the full-size row scaled by the same factor as the
+        // gallery's width; a fixed row height stretches the tiles tall.
+        if (Math.abs(rect.height - fullTile * scale) > 1.5) {
+          problems.push(`${name}: tile ${rect.width.toFixed(1)}×${rect.height.toFixed(1)} at scale ${scale.toFixed(3)}`);
+        }
+        if (rect.right > gridRect.right + 0.5 || rect.bottom > gridRect.bottom + 0.5) {
+          problems.push(`${name}: tile overflows its gallery`);
+        }
+      }
+    }
+    return { problems, grids: grids.length, scales: grids.map((grid) => grid.getBoundingClientRect().width) };
+  });
+
+  expect(report.grids).toBeGreaterThan(3);
+  // The column really is narrower than a full mosaic.
+  expect(Math.min(...report.scales)).toBeLessThan(364);
   expect(report.problems).toEqual([]);
 });
 

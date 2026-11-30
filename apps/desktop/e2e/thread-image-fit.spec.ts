@@ -313,7 +313,7 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(Math.abs(metrics.renderedHeight - metrics.buttonHeight)).toBeLessThan(1);
     });
 
-    await test.step("keep the small image at intrinsic size inside its fixed 2-col tile", async () => {
+    await test.step("keep the small image at intrinsic size inside its square 2-col tile", async () => {
       const image = app.window.getByAltText("Small intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -322,11 +322,14 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(40);
       expect(metrics.renderedWidth).toBeCloseTo(80, 0);
       expect(metrics.renderedHeight).toBeCloseTo(40, 0);
-      expect(metrics.buttonWidth).toBeCloseTo(180, 0);
-      expect(metrics.buttonHeight).toBeCloseTo(180, 0);
+      // A 2-col tile is a 180px square, scaled down with the whole gallery
+      // when the transcript column is narrower (as with the right rail open).
+      expect(metrics.buttonWidth).toBeLessThanOrEqual(180.5);
+      expect(metrics.buttonWidth).toBeGreaterThan(120);
+      expect(Math.abs(metrics.buttonHeight - metrics.buttonWidth)).toBeLessThan(1);
     });
 
-    await test.step("keep the tiny image intrinsic inside its fixed 2-col tile", async () => {
+    await test.step("keep the tiny image intrinsic inside its square 2-col tile", async () => {
       const image = app.window.getByAltText("Tiny intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -335,8 +338,11 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(8);
       expect(metrics.renderedWidth).toBeCloseTo(12, 0);
       expect(metrics.renderedHeight).toBeCloseTo(8, 0);
-      expect(metrics.buttonWidth).toBeCloseTo(180, 0);
-      expect(metrics.buttonHeight).toBeCloseTo(180, 0);
+      // A 2-col tile is a 180px square, scaled down with the whole gallery
+      // when the transcript column is narrower (as with the right rail open).
+      expect(metrics.buttonWidth).toBeLessThanOrEqual(180.5);
+      expect(metrics.buttonWidth).toBeGreaterThan(120);
+      expect(Math.abs(metrics.buttonHeight - metrics.buttonWidth)).toBeLessThan(1);
     });
   } finally {
     await app.close();

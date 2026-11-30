@@ -34161,9 +34161,10 @@ a.transcript-message__messaging-origin:focus-visible {
 /* Transcript image galleries (see transcript-image-layout.ts). A single
    image is one frame that hugs the picture: a fixed 280px row whose width
    follows the image's aspect ratio, so there are no letterbox bars. Two or
-   more images form a mosaic of fixed-height rows on a 6-track grid; a short
-   last row stretches its tiles to the full width, so the gallery is always
-   a clean rectangle. Width and row height are set inline from the model. */
+   more images form a mosaic of equal rows on a 6-track grid; a short last
+   row stretches its tiles to the full width, so the gallery is always a
+   clean rectangle. Width, aspect ratio and row count are set inline from the
+   model, so a narrow column scales the whole mosaic down. */
 .transcript-message__image-grid,
 .transcript-activity__images {
   display: flex;
@@ -34184,6 +34185,9 @@ a.transcript-message__messaging-origin:focus-visible {
   grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: stretch;
   gap: 4px;
+  /* The inline aspect ratio sets the height; without this, the automatic
+     minimum lets a tile's picture push its row taller than the ratio. */
+  min-height: 0;
 }
 
 .transcript-message__image-grid[data-grid-align="end"]:is([data-grid-mode="grid-2"], [data-grid-mode="grid-3"]) {
