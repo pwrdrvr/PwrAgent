@@ -15940,4 +15940,91 @@ describe("main selected detail authority", () => {
     expect(hook.result.current.selectedThread?.id).toBe("off-page");
     expect(hook.result.current.selectedThreadKey).toBe("remote:peer:acp:kimi:off-page");
   });
+
+  it("archives sequential descendant-first batches in order and skips ancestors when a descendant fails", async () => {
+    const parent: NavigationThreadSummary = {
+      id: "settled-parent",
+      source: "codex",
+      title: "Settled parent",
+      titleSource: "explicit",
+      executionMode: "default",
+      createdAt: 1_000,
+      updatedAt: 2_000,
+      settledAt: 2_000,
+      threadStatus: "idle",
+      inbox: { inInbox: false, reason: "new-thread" },
+      linkedDirectories: [{ id: "dir-alpha", label: "alpha", path: "/projects/alpha", kind: "local" }],
+    };
+    const child: NavigationThreadSummary = {
+      ...parent,
+      id: "settled-child",
+      title: "Settled child",
+      settledAt: undefined,
+      parentThreadId: parent.id,
+      parentThreadBackend: parent.source,
+    };
+    const independent: NavigationThreadSummary = {
+      ...parent,
+      id: "settled-other",
+      title: "Independent settled thread",
+    };
+
+    const readPopulation = vi.fn(async () => ({
+      backends: [],
+      threads: [parent, child, independent],
+      directories: [{
+        key: "directory:/projects/alpha",
+        kind: "directory" as const,
+        label: "alpha",
+        path: "/projects/alpha",
+        threadKeys: ["codex:settled-parent", "codex:settled-child", "codex:settled-other"],
+        needsAttentionCount: 0,
+        latestUpdatedAt: 2_000,
+      }],
+      launchpadDefaults: { backend: "codex" as const, executionMode: "default" as const },
+    }));
+
+    const calls: string[] = [];
+    const archiveThread = vi.fn(async (input: { backend: string; threadId: string }) => {
+      calls.push(input.threadId);
+      if (input.threadId === child.id) {
+        throw new Error("Child started working");
+      }
+      return {
+        backend: "codex" as const,
+        threadId: input.threadId,
+        archivedAt: 5_000,
+        cleanup: [],
+        cleanupPending: false,
+      };
+    });
+
+    const api = {
+      archiveThread,
+      readPopulation,
+      logRendererDiagnostic: vi.fn(async () => undefined),
+    } as unknown as DesktopApi;
+
+    const hook = renderHook(() => useThreadNavigation(api));
+    await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+    const readsBefore = readPopulation.mock.calls.length;
+
+    let archivedRefs: Awaited<ReturnType<typeof hook.result.current.archiveThreads>> = [];
+    await act(async () => {
+      archivedRefs = await hook.result.current.archiveThreads(
+        [child, parent, independent],
+        {
+          includeSubthreads: false,
+          sequential: true,
+          prerequisiteKeysByThreadKey: new Map([["codex:settled-parent", ["codex:settled-child"]]]),
+        },
+      );
+    });
+
+    // Child failed -> parent was never archived (stays settled with its child); independent still archived.
+    expect(calls).toEqual(["settled-child", "settled-other"]);
+    expect(archivedRefs.map((ref) => ref.threadId)).toEqual(["settled-other"]);
+    // All sequential archives coalesced into a single navigation refresh.
+    expect(readPopulation.mock.calls.length - readsBefore).toBe(1);
+  });
 });

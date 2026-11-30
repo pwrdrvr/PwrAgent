@@ -9,10 +9,46 @@ import type { DesktopApi } from "./desktop-api";
 
 export type NavigationArchiveMember = Pick<NavigationThreadSummary, "id" | "source" | "federation"> & {
   federationTarget?: FederationTarget;
-} & Partial<Pick<NavigationThreadSummary, "title" | "titleSource" | "linkedDirectories" | "gitBranch">>;
-type Member = { ref: NavigationIdentity; parent?: NavigationIdentity;
+  /** True when the owner reported one or more queued turns (without carrying prompt text). */
+  hasQueuedTurns?: boolean;
+} & Partial<Pick<
+  NavigationThreadSummary,
+  | "title"
+  | "titleSource"
+  | "linkedDirectories"
+  | "gitBranch"
+  | "threadStatus"
+  | "hasActiveSubAgent"
+  | "hasBackgroundTasks"
+  | "archivedAt"
+  | "codexNativeSubAgent"
+  | "parentThreadId"
+  | "parentThreadBackend"
+  | "parentThreadInstanceId"
+>>;
+type MemberMetadata = Partial<Pick<
+  NavigationThreadSummary,
+  | "title"
+  | "titleSource"
+  | "linkedDirectories"
+  | "gitBranch"
+  | "threadStatus"
+  | "hasActiveSubAgent"
+  | "hasBackgroundTasks"
+  | "archivedAt"
+  | "codexNativeSubAgent"
+  | "parentThreadId"
+  | "parentThreadBackend"
+  | "parentThreadInstanceId"
+>> & { hasQueuedTurns?: boolean };
+type Member = {
+  ref: NavigationIdentity;
+  parent?: NavigationIdentity;
   instanceLabel?: string;
-  metadata: Pick<NavigationThreadSummary, "title" | "titleSource" | "linkedDirectories" | "gitBranch"> };
+  peerStatus?: NonNullable<NavigationThreadSummary["federation"]>["peerStatus"];
+  capabilities?: NonNullable<NavigationThreadSummary["federation"]>["capabilities"];
+  metadata: MemberMetadata;
+};
 let nextGroupRead = 0;
 
 /** Snapshot identities from the viewer and owners; owner relationships determine order, not membership. */
@@ -93,7 +129,7 @@ export async function readNavigationArchiveGroup(params: {
         if (!viewer && owner && !entry.row.federation?.capabilities?.includes("turn_control")) {
           throw new Error(`The owner ${owner} has not granted thread control. No threads were archived.`);
         }
-        admit(ref, viewer ? undefined : member(entry, ref));
+        admit(ref, viewer ? undefined : member(entry, ref, owner));
       }
       cursor = page.nextCursor;
       if (!cursor && !page.complete) throw new Error("Thread group membership is incomplete. No threads were archived.");
@@ -101,10 +137,31 @@ export async function readNavigationArchiveGroup(params: {
       if (cursor) cursors.add(cursor);
     } while (cursor);
   };
-  const member = (entry: NavigationQueryEntry, ref: NavigationIdentity): Member => ({ ref,
+  const member = (entry: NavigationQueryEntry, ref: NavigationIdentity, owner?: string): Member => ({
+    ref,
     instanceLabel: entry.row.federation?.instanceLabel,
-    metadata: { title: entry.row.title, titleSource: entry.row.titleSource, linkedDirectories: entry.row.linkedDirectories, gitBranch: entry.row.gitBranch },
-    parent: entry.placement.kind === "child" ? normalize(entry.placement.parent) : undefined });
+    ...(entry.row.federation?.peerStatus !== undefined || owner
+      ? { peerStatus: entry.row.federation?.peerStatus ?? "connected" }
+      : {}),
+    ...(entry.row.federation?.capabilities !== undefined
+      ? { capabilities: entry.row.federation.capabilities }
+      : {}),
+    metadata: {
+      title: entry.row.title,
+      titleSource: entry.row.titleSource,
+      linkedDirectories: entry.row.linkedDirectories,
+      ...(entry.row.gitBranch !== undefined ? { gitBranch: entry.row.gitBranch } : {}),
+      ...(entry.row.threadStatus !== undefined ? { threadStatus: entry.row.threadStatus } : {}),
+      ...(entry.row.hasActiveSubAgent !== undefined ? { hasActiveSubAgent: entry.row.hasActiveSubAgent } : {}),
+      ...(entry.row.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: entry.row.hasBackgroundTasks } : {}),
+      ...(entry.row.queueCount > 0 ? { hasQueuedTurns: true } : {}),
+      ...(entry.row.archivedAt !== undefined ? { archivedAt: entry.row.archivedAt } : {}),
+      ...(entry.row.parentThreadId !== undefined ? { parentThreadId: entry.row.parentThreadId } : {}),
+      ...(entry.row.parentThreadBackend !== undefined ? { parentThreadBackend: entry.row.parentThreadBackend } : {}),
+      ...(entry.row.parentThreadInstanceId !== undefined ? { parentThreadInstanceId: entry.row.parentThreadInstanceId } : {}),
+    },
+    parent: entry.placement.kind === "child" ? normalize(entry.placement.parent) : undefined,
+  });
   try {
     while (true) {
       const pending = [...discovered].filter(([id]) => !queried.has(id));
@@ -145,6 +202,8 @@ export async function readNavigationArchiveGroup(params: {
       result.push({ ...value.metadata, source: value.ref.backend, id: value.ref.threadId,
         federationTarget: value.ref.ownerInstanceId ? { scope: "remote", instanceId: value.ref.ownerInstanceId } : { scope: "local" },
         ...(value.ref.ownerInstanceId ? { federation: { instanceLabel: value.instanceLabel ?? value.ref.ownerInstanceId,
+          ...(value.peerStatus !== undefined ? { peerStatus: value.peerStatus } : {}),
+          ...(value.capabilities !== undefined ? { capabilities: value.capabilities } : {}),
           ref: buildFederatedThreadRef({ backend: value.ref.backend, threadId: value.ref.threadId, instanceId: value.ref.ownerInstanceId }) } } : {}) });
     };
     // A viewer mount can name a flattened or older parent. The owner may name

@@ -153,11 +153,12 @@ import {
 import { AutomationsButton } from "../chrome/AutomationsButton";
 import { NewThreadButton } from "../chrome/NewThreadButton";
 import { SidebarShowMore } from "./SidebarShowMore";
-import type {
-  ArchivedThreadRef,
-  ArchiveThreadOptions,
-  BrowseMode,
-  ThreadWorkspaceMode,
+import {
+  runSequentialArchiveBatch,
+  type ArchivedThreadRef,
+  type ArchiveThreadOptions,
+  type BrowseMode,
+  type ThreadWorkspaceMode,
 } from "../../lib/useThreadNavigation";
 import {
   formatRuntimeGitRef,
@@ -201,8 +202,10 @@ import { applyDirectoryDrop, type DirectoryDrop } from "./directory-pin-drop";
 import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
+import { SidebarArchiveSettledOverlays, useSidebarArchiveSettled } from "./ArchiveSettledDialog";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
 import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
+import { buildThreadCardSettleAction } from "./thread-card-settle";
 import { bulkSettleTargets } from "./bulk-settle";
 import {
   threadSettleOffered,
@@ -1215,6 +1218,12 @@ function SidebarContent(props: SidebarProps) {
   const [projectCheckoutsDirectory, setProjectCheckoutsDirectory] = useState<NavigationDirectorySummary>();
   /** The project whose Settle Unpinned… confirmation is open. */
   const [settleUnpinnedDirectory, setSettleUnpinnedDirectory] = useState<Pick<NavigationDirectorySummary, "key" | "label">>();
+  const archiveSettled = useSidebarArchiveSettled(() => {
+    setContextMenu(undefined);
+    setDirectoryContextMenu(undefined);
+    setDirectoryTargetMenu(undefined);
+    setSubthreadDraftMenu(undefined);
+  });
   /** The thread(s) whose custom Snooze time dialog is open. */
   const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */
@@ -2477,7 +2486,7 @@ function SidebarContent(props: SidebarProps) {
   const archiveThreads = async (
     threads: NavigationThreadSummary[],
     options?: ArchiveThreadOptions,
-  ): Promise<void> => {
+  ): Promise<number> => {
     const openKey = props.selectedItemKey;
     const archivingKeys = new Set(threads.map(threadSummaryIdentityKey));
     if (options?.includeSubthreads) {
@@ -2505,17 +2514,32 @@ function SidebarContent(props: SidebarProps) {
         );
     const archiveOptions: ArchiveThreadOptions | undefined =
       nextSelectionKey === undefined ? options : { ...options, nextSelectionKey };
-    const archived = props.onArchiveThreads
-      ? await props.onArchiveThreads(threads, archiveOptions)
-      : (await Promise.all(threads.map((thread) =>
-          archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread))))
-        .flatMap((result) => result ?? []);
+    let archivedCount = 0;
+    let archived: ArchivedThreadRef[];
+    if (props.onArchiveThreads) {
+      archived = await props.onArchiveThreads(threads, archiveOptions);
+      archivedCount = archived.length;
+    } else if (options?.sequential) {
+      const batch = await runSequentialArchiveBatch(
+        threads,
+        archiveOptions?.prerequisiteKeysByThreadKey,
+        (thread) => (archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)),
+      );
+      archived = batch.archived;
+      archivedCount = batch.archivedCount;
+    } else {
+      const results = await Promise.all(threads.map((thread) =>
+        archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)));
+      archived = results.flatMap((result) => result ?? []);
+      archivedCount = results.reduce((sum, result) => sum + (result ? result.length : 1), 0);
+    }
     if (archived.length > 0) {
       props.onThreadsArchived?.(archived, {
         title: threads.length === 1 ? threads[0]!.title : undefined,
         reopenKey,
       });
     }
+    return archivedCount;
   };
 
   const archiveFromContextMenu = (
@@ -2837,13 +2861,15 @@ function SidebarContent(props: SidebarProps) {
   ): SidebarThreadCardActions => threadCardActionsFor(thread, row));
   const threadCardOptions = useMemo((): SidebarThreadCardOptions => ({
     contextWindows: props.contextWindows,
+    snoozeClockNow: props.snoozeClockNow,
     readThread: readThreadForCard,
     rowFacts: threadCardRowFacts,
     actionsFor: threadCardActions,
-    // Refresh the open card when the row, its owner backend, or the Stop handler changes.
+    // Refresh the open card when the row, its owner backend, snooze clock, or handlers change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [
-    presentedByKey, props.contextWindows, props.backends, props.remoteBackends, props.onStopThread,
+    presentedByKey, props.contextWindows, props.snoozeClockNow, props.backends, props.remoteBackends,
+    props.onStopThread, props.onSetThreadSettled, props.onSetThreadSnooze, props.federationOwnerSettle,
     readThreadForCard, threadCardActions, threadCardRowFacts,
   ]);
 
@@ -4098,6 +4124,29 @@ function SidebarContent(props: SidebarProps) {
       // The card closes with the menu open; focus goes back to the row.
       contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
     };
+    const settle = buildThreadCardSettleAction(
+      live,
+      props.snoozeClockNow ?? Date.now(),
+      {
+        windowOwnerTakesSettle: federationTarget ? props.federationOwnerSettle === true : undefined,
+        canSettle: Boolean(props.onSetThreadSettled),
+        canSnooze: Boolean(props.onSetThreadSnooze),
+        descendants: loadedDescendants(live, navigationThreadByKey),
+        hasSettledAncestor: hasSettledAncestor(live, navigationThreadByKey),
+      },
+      {
+        onSetSettled: (target, settled) => {
+          void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(target, settled));
+        },
+        onSetSnooze: (target, until) => {
+          void revealHoverStableSnapshot(() => props.onSetThreadSnooze?.(target, until));
+        },
+        onOpenCustomSnooze: (target) => {
+          contextMenuOpenerRef.current = row.querySelector<HTMLElement>(".thread-row__open");
+          setSnoozeCustomTargets([target]);
+        },
+      },
+    );
     return {
       ...(peerTarget && openApplication && folder && !thread.workspaceMissing ? {
         peerTerminal: {
@@ -4147,6 +4196,7 @@ function SidebarContent(props: SidebarProps) {
             },
           }
         : {}),
+      ...(settle ? { settle } : {}),
       openMenu,
     };
   }
@@ -4542,6 +4592,13 @@ function SidebarContent(props: SidebarProps) {
                 onSetDirectorySettledCollapsed={
                   hoverReleasedListHandlers.setDirectorySettledCollapsed
                 }
+                onOpenArchiveSettledMenu={
+                  (props.onArchiveThreads || props.onArchiveThread)
+                  && (!federationTarget || props.federationOwnerSettle === true)
+                    ? archiveSettled.openMenu
+                    : undefined
+                }
+                openArchiveSettledMenuDirectoryKey={archiveSettled.menu?.directory.key}
                 onSetDirectorySnoozedCollapsed={
                   hoverReleasedListHandlers.setDirectorySnoozedCollapsed
                 }
@@ -5879,6 +5936,21 @@ function SidebarContent(props: SidebarProps) {
             onClose={() => setSettleUnpinnedDirectory(undefined)}
           />
         ) : null}
+
+        <SidebarArchiveSettledOverlays
+          controller={archiveSettled}
+          loadedThreads={navigationThreads}
+          canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
+          archive={(threads, prerequisiteKeysByThreadKey) =>
+            revealHoverStableSnapshot(() =>
+              archiveThreads(threads, {
+                includeSubthreads: false,
+                sequential: true,
+                prerequisiteKeysByThreadKey,
+              }),
+            )
+          }
+        />
 
         <SidebarSnoozeCustomDialog
           targets={snoozeCustomTargets}

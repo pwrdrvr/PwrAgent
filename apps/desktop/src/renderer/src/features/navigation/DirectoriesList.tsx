@@ -277,6 +277,14 @@ type DirectoriesListProps = {
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  /** Opens (or toggles) the "Archive Settled ▸" menu anchored to the Settled section header. */
+  onOpenArchiveSettledMenu?: (
+    directory: NavigationDirectorySummary,
+    position: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ) => void;
+  /** Directory key whose Archive Settled menu is currently open, if any. */
+  openArchiveSettledMenuDirectoryKey?: string;
   /** Folds or opens a project's Snoozed section. */
   onSetDirectorySnoozedCollapsed?: (
     directory: NavigationDirectorySummary,
@@ -374,6 +382,14 @@ type DirectoryThreadSection = "unpinned" | "snoozed" | "settled";
 
 function sectionDivider(row: Element | null | undefined, section: DirectoryThreadSection): HTMLElement | null {
   return row?.querySelector<HTMLElement>(`.directory-row__thread-divider[data-section="${section}"]`) ?? null;
+}
+
+function sectionDividerExpanded(divider: HTMLElement | null): string | null {
+  if (!divider) return null;
+  return divider.getAttribute("aria-expanded")
+    ?? divider.dataset.expanded
+    ?? divider.querySelector<HTMLElement>("[aria-expanded]")?.getAttribute("aria-expanded")
+    ?? null;
 }
 
 /**
@@ -679,7 +695,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     }
     const divider = sectionDivider(projectHeaders.current.get(anchor.directoryKey)
       ?.closest(".directory-row"), anchor.section);
-    if (!divider || divider.getAttribute("aria-expanded") !== "false") return;
+    if (!divider || sectionDividerExpanded(divider) !== "false") return;
     directoryThreadsCollapseAnchorRef.current = undefined;
     list.scrollTop += divider.getBoundingClientRect().top - anchor.top;
   });
@@ -718,7 +734,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     }
     const divider = sectionDivider(projectHeaders.current.get(request.directoryKey)
       ?.closest(".directory-row"), request.section);
-    if (!divider || divider.getAttribute("aria-expanded") !== "true") return;
+    if (!divider || sectionDividerExpanded(divider) !== "true") return;
     directoryThreadsOpenFromBottomRef.current = undefined;
     scrollToDirectoryThreads(divider);
   });
@@ -1887,97 +1903,155 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       const ariaLabel = wakeLabel
         ? `${collapsed ? "Show" : "Hide"} ${section} threads for ${directory.label}, next wake ${wakeLabel}`
         : `${collapsed ? "Show" : "Hide"} ${section} threads for ${directory.label}`;
+      const openArchiveSettledMenu = settled && !directoryUnconfigured ? props.onOpenArchiveSettledMenu : undefined;
+      const handleDividerPointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
+        directoryDividerBarPressRef.current =
+          event.button === 0
+          && (event.target as Element).closest(
+            ".directory-row__thread-divider-label",
+          ) === null
+            ? event.currentTarget
+            : undefined;
+      };
+      const handleDividerClick = (event: MouseEvent<HTMLButtonElement>): void => {
+        // `detail` 0 is the keyboard, even after a stray
+        // press that never became a click.
+        const pressedBar = event.detail > 0
+          && directoryDividerBarPressRef.current === event.currentTarget;
+        directoryDividerBarPressRef.current = undefined;
+        if (
+          directoryUnconfigured
+          || Date.now() - lastDirectoryThreadDropAtRef.current <
+            POST_DRAG_CLICK_SUPPRESS_MS
+        ) {
+          return;
+        }
+        const stickyDivider = event.currentTarget.closest<HTMLElement>(".directory-row__thread-divider")
+          ?? event.currentTarget;
+        // The label (chevron, name, count) toggles the
+        // list. A pointer press on the rest of the bar,
+        // the rules either side, scrolls back to the
+        // start of the section: from deep in a
+        // long list that is the other way out.
+        if (pressedBar) {
+          scrollToDirectoryThreads(stickyDivider);
+          return;
+        }
+        directoryThreadsOpenFromBottomRef.current =
+          collapsed && isStuckToListBottom(stickyDivider)
+            ? { directoryKey: directory.key, section, at: Date.now() }
+            : undefined;
+        directoryThreadsCollapseAnchorRef.current = collapsed
+          ? undefined
+          : {
+              directoryKey: directory.key,
+              section,
+              top: stickyDivider.getBoundingClientRect().top,
+              at: Date.now(),
+            };
+        void setCollapsed?.(directory, !collapsed);
+      };
+      const labelNode = (
+        <span className="directory-row__thread-divider-label">
+          <span
+            aria-hidden="true"
+            className={`directory-row__thread-divider-chevron${
+              collapsed ? "" : " is-open"
+            }`}
+          />
+          <span>{sectionLabel}</span>
+          {/* Open or closed: hiding it while open made
+              the label, and the rules beside it, change
+              width on every toggle. Drawn by CSS from
+              `data-count`: the aria-label names the action,
+              and WCAG 2.5.3 wants every visible text word
+              in it, so a text-node count would have to
+              rename the button. It was never in the name. */}
+          <span
+            aria-hidden="true"
+            className="directory-row__thread-divider-count"
+            data-count={sectionCount}
+          />
+          {wakeLabel ? (
+            <span
+              aria-hidden="true"
+              className="directory-row__thread-divider-wake"
+              data-wake={`· ${wakeLabel}`}
+            />
+          ) : null}
+        </span>
+      );
       return (
         <div className="directory-row__threads-slot" data-divider-section={section} role="listitem">
           <span className="directory-row__thread-divider-origin" aria-hidden="true" />
-          <button
-            type="button"
-            className="recents-pinned-divider directory-row__thread-divider"
-            data-section={section}
-            aria-expanded={!collapsed}
-            aria-label={ariaLabel}
-            disabled={directoryUnconfigured || !setCollapsed}
-            // Unpinned's menu is the project's, which holds Settle Unpinned….
-            onContextMenu={openSectionMenu ? (event) => {
-              event.preventDefault();
-              const rect = event.currentTarget.getBoundingClientRect();
-              openSectionMenu(directory, { x: event.clientX, y: event.clientY, anchorTop: rect.top });
-            } : undefined}
-            onPointerDown={(event) => {
-              directoryDividerBarPressRef.current =
-                event.button === 0
-                && (event.target as Element).closest(
-                  ".directory-row__thread-divider-label",
-                ) === null
-                  ? event.currentTarget
-                  : undefined;
-            }}
-            onClick={(event) => {
-              // `detail` 0 is the keyboard, even after a stray
-              // press that never became a click.
-              const pressedBar = event.detail > 0
-                && directoryDividerBarPressRef.current === event.currentTarget;
-              directoryDividerBarPressRef.current = undefined;
-              if (
-                directoryUnconfigured
-                || Date.now() - lastDirectoryThreadDropAtRef.current <
-                  POST_DRAG_CLICK_SUPPRESS_MS
-              ) {
-                return;
-              }
-              // The label (chevron, name, count) toggles the
-              // list. A pointer press on the rest of the bar,
-              // the rules either side, scrolls back to the
-              // start of the section: from deep in a
-              // long list that is the other way out.
-              if (pressedBar) {
-                scrollToDirectoryThreads(event.currentTarget);
-                return;
-              }
-              directoryThreadsOpenFromBottomRef.current =
-                collapsed && isStuckToListBottom(event.currentTarget)
-                  ? { directoryKey: directory.key, section, at: Date.now() }
-                  : undefined;
-              directoryThreadsCollapseAnchorRef.current = collapsed
-                ? undefined
-                : {
-                    directoryKey: directory.key,
-                    section,
-                    top: event.currentTarget.getBoundingClientRect().top,
-                    at: Date.now(),
-                  };
-              void setCollapsed?.(directory, !collapsed);
-            }}
-          >
-            <span className="directory-row__thread-divider-label">
-              <span
-                aria-hidden="true"
-                className={`directory-row__thread-divider-chevron${
-                  collapsed ? "" : " is-open"
-                }`}
-              />
-              <span>{sectionLabel}</span>
-              {/* Open or closed: hiding it while open made
-                  the label, and the rules beside it, change
-                  width on every toggle. Drawn by CSS from
-                  `data-count`: the aria-label names the action,
-                  and WCAG 2.5.3 wants every visible text word
-                  in it, so a text-node count would have to
-                  rename the button. It was never in the name. */}
-              <span
-                aria-hidden="true"
-                className="directory-row__thread-divider-count"
-                data-count={sectionCount}
-              />
-              {wakeLabel ? (
-                <span
-                  aria-hidden="true"
-                  className="directory-row__thread-divider-wake"
-                  data-wake={`· ${wakeLabel}`}
-                />
-              ) : null}
-            </span>
-          </button>
+          {openArchiveSettledMenu ? (
+            <div
+              className="recents-pinned-divider directory-row__thread-divider directory-row__thread-divider--with-action"
+              data-section={section}
+              data-expanded={String(!collapsed)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                openArchiveSettledMenu(directory, { x: event.clientX, y: event.clientY, anchorTop: rect.top });
+              }}
+            >
+              <button
+                type="button"
+                className="directory-row__thread-divider-toggle"
+                aria-expanded={!collapsed}
+                aria-label={ariaLabel}
+                disabled={directoryUnconfigured || !setCollapsed}
+                onPointerDown={handleDividerPointerDown}
+                onClick={handleDividerClick}
+              >
+                {labelNode}
+              </button>
+              <button
+                type="button"
+                className="directory-row__thread-divider-action"
+                aria-haspopup="menu"
+                aria-expanded={props.openArchiveSettledMenuDirectoryKey === directory.key}
+                aria-label={`Archive Settled in ${directory.label}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  openArchiveSettledMenu(
+                    directory,
+                    {
+                      x: rect.right,
+                      y: rect.bottom + 4,
+                      anchorTop: rect.top,
+                      anchorLeft: rect.left,
+                      anchorRight: rect.right,
+                    },
+                    { toggle: true },
+                  );
+                }}
+              >
+                <span>Archive Settled</span>
+                <span aria-hidden="true" className="directory-row__thread-divider-action-caret">▸</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="recents-pinned-divider directory-row__thread-divider"
+              data-section={section}
+              aria-expanded={!collapsed}
+              aria-label={ariaLabel}
+              disabled={directoryUnconfigured || !setCollapsed}
+              // Unpinned's menu is the project's, which holds Settle Unpinned….
+              onContextMenu={openSectionMenu ? (event) => {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                openSectionMenu(directory, { x: event.clientX, y: event.clientY, anchorTop: rect.top });
+              } : undefined}
+              onPointerDown={handleDividerPointerDown}
+              onClick={handleDividerClick}
+            >
+              {labelNode}
+            </button>
+          )}
         </div>
       );
     };

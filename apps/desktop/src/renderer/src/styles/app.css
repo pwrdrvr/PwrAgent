@@ -10958,13 +10958,185 @@ button.stack-display__thread,
   opacity: 0.72;
 }
 
+.sidebar-thread-card__footer {
+  margin: 10px -4px 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sidebar-thread-card__footer--settle {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-thread-card__settle-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.sidebar-thread-card__settle-note {
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sidebar-thread-card__settle-note--snoozed {
+  color: var(--text-secondary);
+}
+
+.sidebar-thread-card__settle-split {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  min-height: 26px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.sidebar-thread-card__settle-split--settled,
+.sidebar-thread-card__settle-split--snoozed {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.sidebar-thread-card__settle-primary,
+.sidebar-thread-card__settle-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.sidebar-thread-card__settle-primary {
+  padding: 0 10px;
+}
+
+.sidebar-thread-card__settle-caret {
+  width: 24px;
+  padding: 0;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.sidebar-thread-card__settle-split--settled .sidebar-thread-card__settle-primary,
+.sidebar-thread-card__settle-split--settled .sidebar-thread-card__settle-caret,
+.sidebar-thread-card__settle-split--snoozed .sidebar-thread-card__settle-primary,
+.sidebar-thread-card__settle-split--snoozed .sidebar-thread-card__settle-caret {
+  color: var(--accent-bright);
+  border-left-color: var(--accent-border);
+}
+
+.sidebar-thread-card__settle-caret svg {
+  transition: transform 120ms ease;
+}
+
+.sidebar-thread-card__settle-split.is-open .sidebar-thread-card__settle-caret svg {
+  transform: rotate(180deg);
+}
+
+.sidebar-thread-card__settle-primary:hover:not(.is-disabled),
+.sidebar-thread-card__settle-caret:hover,
+.sidebar-thread-card__settle-split.is-open .sidebar-thread-card__settle-caret {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.sidebar-thread-card__settle-split--settled .sidebar-thread-card__settle-primary:hover:not(.is-disabled),
+.sidebar-thread-card__settle-split--settled .sidebar-thread-card__settle-caret:hover,
+.sidebar-thread-card__settle-split--settled.is-open .sidebar-thread-card__settle-caret,
+.sidebar-thread-card__settle-split--snoozed .sidebar-thread-card__settle-primary:hover:not(.is-disabled),
+.sidebar-thread-card__settle-split--snoozed .sidebar-thread-card__settle-caret:hover,
+.sidebar-thread-card__settle-split--snoozed.is-open .sidebar-thread-card__settle-caret {
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.sidebar-thread-card__settle-primary.is-disabled {
+  color: var(--text-muted);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.sidebar-thread-card__snooze-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 2px;
+  padding: 6px 0 4px;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sidebar-thread-card__snooze-list > .pr-status-card__section-title {
+  margin: 0 6px 2px;
+}
+
+.sidebar-thread-card__snooze-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar-thread-card__snooze-choice:hover {
+  background: var(--accent-soft);
+}
+
+.sidebar-thread-card__snooze-choice--custom {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0 0 4px 4px;
+  color: var(--text-secondary);
+}
+
+.sidebar-thread-card__snooze-choice--custom:hover {
+  color: var(--text-primary);
+}
+
+.sidebar-thread-card__snooze-detail {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
 .sidebar-thread-card__actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin: 10px -4px 0;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
 }
 
 .sidebar-thread-card__actions-spacer {
@@ -12189,7 +12361,7 @@ button.stack-display__thread,
    The bottom edge is the list's `scroll-padding-bottom`. The section
    dividers are left out: one stuck under the header already shows, and
    this margin would read it as hidden and scroll the list 29px on focus. */
-.directory-row__threads :is(button, a[href], [tabindex]:not([tabindex="-1"])):not(.directory-row__thread-divider) {
+.directory-row__threads :is(button, a[href], [tabindex]:not([tabindex="-1"])):not(.directory-row__thread-divider):not(.directory-row__thread-divider-toggle):not(.directory-row__thread-divider-action) {
   scroll-margin-top: calc(var(--directory-focus-stuck-dock, 0px) + var(--directory-row-header-height)
     + var(--directory-focus-stuck-divider, 0px) + 5px);
 }
@@ -12612,6 +12784,127 @@ button.stack-display__thread,
 
 .directory-row__thread-divider-chevron.is-open {
   transform: rotate(90deg);
+}
+
+/* Settled divider with the trailing "Archive Settled ▸" menu trigger: keep the
+   exact 24px sticky pitch and hairline grammar without nesting buttons. */
+.directory-row__thread-divider--with-action {
+  gap: 6px;
+  cursor: default;
+}
+
+.directory-row__thread-divider--with-action::before,
+.directory-row__thread-divider--with-action::after {
+  display: none;
+}
+
+.directory-row__thread-divider-toggle {
+  appearance: none;
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+
+.directory-row__thread-divider-toggle::before,
+.directory-row__thread-divider-toggle::after {
+  content: "";
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.directory-row__thread-divider-toggle::before {
+  flex: 0 1 16px;
+  min-width: 6px;
+}
+
+.directory-row__thread-divider-toggle::after {
+  flex: 1 1 8px;
+  min-width: 4px;
+}
+
+:root:not([data-native-drag-active]) .directory-row__thread-divider-toggle:hover:not(:disabled) {
+  color: var(--text-secondary);
+}
+
+.directory-row__thread-divider-toggle:focus-visible,
+.directory-row__thread-divider-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+.directory-row__thread-divider-toggle:disabled {
+  cursor: default;
+}
+
+.directory-row__thread-divider-action {
+  appearance: none;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  min-height: 24px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:root:not([data-native-drag-active]) .directory-row__thread-divider-action:hover,
+.directory-row__thread-divider-action[aria-expanded="true"] {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.directory-row__thread-divider-action-caret {
+  font-size: 10px;
+  opacity: 0.85;
+}
+
+.archive-settled-dialog__list {
+  list-style: none;
+  padding-left: 0;
+}
+
+.archive-settled-dialog__item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.archive-settled-dialog__item-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-settled-dialog__item-meta {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 /* The Directories lens draws rows as stacked cards: title line, then chips.

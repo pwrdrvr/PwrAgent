@@ -213,6 +213,72 @@ export function lockedWorktreesKeptBy(cleanup: readonly ArchiveThreadCleanupResu
 }
 
 /**
+ * Effective `settledAt` for a candidate: its own `overlay.settledAt`, or its
+ * nearest settled local ancestor's `settledAt` (a settled parent files its
+ * whole tray away). Bounded to 32 levels so a parent loop cannot spin.
+ */
+export function effectiveCandidateSettledAt(
+  candidate: Pick<ThreadArchiveCandidate, "thread" | "overlay">,
+  byKey: ReadonlyMap<string, Pick<ThreadArchiveCandidate, "thread" | "overlay">>,
+): number | undefined {
+  let current: Pick<ThreadArchiveCandidate, "thread" | "overlay"> | undefined = candidate;
+  const seen = new Set<string>();
+  for (let depth = 0; depth < 32 && current; depth += 1) {
+    const settledAt = current.overlay?.settledAt;
+    if (settledAt !== undefined && Number.isFinite(settledAt)) return settledAt;
+    const parentId = current.overlay?.parentThreadId?.trim();
+    if (!parentId || current.overlay?.parentThreadInstanceId) return undefined;
+    const parentKey = buildThreadIdentityKey(
+      current.overlay?.parentThreadBackend ?? current.thread.source,
+      parentId,
+    );
+    if (seen.has(parentKey)) return undefined;
+    seen.add(parentKey);
+    current = byKey.get(parentKey);
+  }
+  return undefined;
+}
+
+/**
+ * Keep-order comparator for `count` mode (`keepPerProject`): unsettled threads
+ * stay ahead of settled threads, so settled threads are offered first as
+ * archive candidates. Within each group, newer activity (or more recent
+ * settle) stays first so the oldest candidates drop past the keep limit first.
+ */
+export function compareMaintenanceKeepPriority(
+  left: { settledAt?: number; lastActivityAt: number; threadId: string },
+  right: { settledAt?: number; lastActivityAt: number; threadId: string },
+): number {
+  const leftSettled = left.settledAt !== undefined;
+  const rightSettled = right.settledAt !== undefined;
+  if (leftSettled !== rightSettled) return leftSettled ? 1 : -1;
+  if (leftSettled && rightSettled && left.settledAt !== right.settledAt) {
+    return right.settledAt! - left.settledAt!;
+  }
+  return right.lastActivityAt - left.lastActivityAt
+    || left.threadId.localeCompare(right.threadId);
+}
+
+/**
+ * Offer-order comparator for `project.idle` archive candidates: settled
+ * threads appear first (oldest settled first, then longest idle), followed by
+ * unsettled threads (longest idle first).
+ */
+export function compareMaintenanceIdleOfferOrder(
+  left: Pick<ThreadMaintenanceIdleThread, "settledAt" | "lastActivityAt" | "threadId">,
+  right: Pick<ThreadMaintenanceIdleThread, "settledAt" | "lastActivityAt" | "threadId">,
+): number {
+  const leftSettled = left.settledAt !== undefined;
+  const rightSettled = right.settledAt !== undefined;
+  if (leftSettled !== rightSettled) return leftSettled ? -1 : 1;
+  if (leftSettled && rightSettled && left.settledAt !== right.settledAt) {
+    return left.settledAt! - right.settledAt!;
+  }
+  return left.lastActivityAt - right.lastActivityAt
+    || left.threadId.localeCompare(right.threadId);
+}
+
+/**
  * The reviewed counterpart of the hourly sweep, used by the Thread maintenance
  * dialog and the agent tool. A scan reads state and changes nothing. An apply
  * acts only on items from one retained scan, re-checks each item first, and
@@ -377,9 +443,15 @@ export class ThreadMaintenanceService {
       result.kept[reason] = (result.kept[reason] ?? 0) + 1;
       if (project) project.kept[reason] = (project.kept[reason] ?? 0) + 1;
     };
+    const candidateByKey = new Map(
+      candidates.map((candidate) => [
+        buildThreadIdentityKey(candidate.thread.source, candidate.thread.id),
+        candidate,
+      ]),
+    );
     const roots = candidates.filter((candidate) => !candidate.thread.codexNativeSubAgent);
     type Evaluated = { root: ThreadArchiveCandidate; family: ThreadArchiveCandidate[]; project?: string;
-      reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
+      settledAt?: number; reason?: string; workspace?: ThreadMaintenanceWorkspace; worktreePath?: string };
     progress.check("threads", roots.length);
     const evaluated = await mapLimit(roots, INSPECT_CONCURRENCY, progress.track((root) => root.thread.title, async (root): Promise<Evaluated | undefined> => {
       if (this.abort.signal.aborted) return undefined;
@@ -398,7 +470,8 @@ export class ThreadMaintenanceService {
       try {
         const inspection = await this.inspectFamily(family, rules);
         if (inspection.keep !== undefined) return { root, family, project, reason: inspection.keep };
-        return { root, family, project, workspace: inspection.workspace, worktreePath: inspection.worktreePath };
+        const settledAt = effectiveCandidateSettledAt(root, candidateByKey);
+        return { root, family, project, ...(settledAt !== undefined ? { settledAt } : {}), workspace: inspection.workspace, worktreePath: inspection.worktreePath };
       } catch (error) {
         fail("threads", error, { threadId: root.thread.id });
         return undefined;
@@ -418,8 +491,11 @@ export class ThreadMaintenanceService {
     }
     for (const [key, group] of eligible) {
       const project = projectFor(key);
-      group.sort((a, b) => archiveCandidateLastActivity(b.root) - archiveCandidateLastActivity(a.root)
-        || a.root.thread.id.localeCompare(b.root.thread.id));
+      // Offer settled threads ahead of unsettled threads when slicing to keepPerProject.
+      group.sort((a, b) => compareMaintenanceKeepPriority(
+        { settledAt: a.settledAt, lastActivityAt: archiveCandidateLastActivity(a.root), threadId: a.root.thread.id },
+        { settledAt: b.settledAt, lastActivityAt: archiveCandidateLastActivity(b.root), threadId: b.root.thread.id },
+      ));
       const idle = rules.mode === "count" ? group.slice(rules.keepPerProject) : group;
       if (rules.mode === "count") {
         for (let index = 0; index < Math.min(group.length, rules.keepPerProject); index++) keep(project, "Within the per-project limit");
@@ -433,6 +509,7 @@ export class ThreadMaintenanceService {
           ...(directory?.gitBranch ? { branch: directory.gitBranch } : {}),
           ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
           lastActivityAt: archiveCandidateLastActivity(item.root),
+          ...(item.settledAt !== undefined ? { settledAt: item.settledAt } : {}),
           subThreads: item.family.length - 1,
           workspace: item.workspace!,
         };
@@ -456,7 +533,7 @@ export class ThreadMaintenanceService {
     result.projects = [...projects.values()]
       .filter((project) => project.idle.length || Object.keys(project.kept).length)
       .sort((a, b) => b.idle.length - a.idle.length || a.label.localeCompare(b.label));
-    for (const project of result.projects) project.idle.sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+    for (const project of result.projects) project.idle.sort(compareMaintenanceIdleOfferOrder);
     return result;
   }
 
