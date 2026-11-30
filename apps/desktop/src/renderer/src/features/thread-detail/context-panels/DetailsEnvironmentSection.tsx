@@ -26,7 +26,12 @@ export type DetailsEnvironmentSectionProps = {
   onEditEnvironments?: (workspacePath: string) => void;
   /** A setup streaming for this thread, and the environment it sets up. */
   environmentSetup?: { environmentId?: string };
+  /** The thread's configuration has not loaded: nothing here may change it. */
+  configurationReadOnly?: boolean;
 };
+
+/** Run and error state outlives a thread switch; it shows on its own thread only. */
+type ThreadScoped<T> = { threadKey: string; value: T };
 
 /**
  * Details › Thread › Environment: the thread's environment picker, then each
@@ -35,9 +40,12 @@ export type DetailsEnvironmentSectionProps = {
  */
 export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps) {
   const { thread } = props;
+  const threadKey = `${thread.source}:${thread.id}`;
   const [selection, setSelection] = useState<EnvironmentSelection>();
-  const [starting, setStarting] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [startingState, setStarting] = useState<ThreadScoped<string>>();
+  const [errorState, setError] = useState<ThreadScoped<string>>();
+  const starting = startingState?.threadKey === threadKey ? startingState.value : undefined;
+  const error = errorState?.threadKey === threadKey ? errorState.value : undefined;
   const model = deriveThreadEnvironmentModel(thread);
   const choice = deriveEnvironmentChoice({
     thread,
@@ -47,19 +55,21 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
   });
   // A settled choice is dropped, so a later runtime change (another window
   // returning the thread to its old environment) is not read as this choice
-  // still catching up.
+  // still catching up. Another thread's choice is kept: it may still be in
+  // flight when its thread is shown again.
   const pending = choice.pending;
+  const selectionOnScreen = selection?.backend === thread.source && selection.threadId === thread.id;
   useEffect(() => {
-    if (selection && !pending) {
+    if (selection && selectionOnScreen && !pending) {
       setSelection((current) => current === selection ? undefined : current);
     }
-  }, [pending, selection]);
+  }, [pending, selection, selectionOnScreen]);
   const runs = latestRunByAction(props.actionRuns);
   const setEnvironment = props.desktopApi?.setCodexThreadEnvironment;
   const runAction = props.desktopApi?.runCodexEnvironmentAction;
   if (model.options.length === 0 && !thread.codexEnvironmentRuntime) return null;
   const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
-  const busy = choice.busy;
+  const busy = choice.busy || props.configurationReadOnly === true;
   const workspacePath = props.workspaceActionsBlocked ? undefined : getThreadWorkspace(thread)?.sourcePath;
   // Environments are edited on the machine that runs them.
   const editPath = props.onEditEnvironments
@@ -96,12 +106,13 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
       await props.onRefreshNavigation?.();
     } catch (reason) {
       setSelection((current) => current === next ? undefined : current);
-      setError(ipcErrorMessage(reason));
+      setError({ threadKey, value: ipcErrorMessage(reason) });
     }
   };
   const run = async (actionId: string): Promise<void> => {
     if (!runAction) return;
-    setStarting(actionId);
+    const runStarting = { threadKey, value: actionId };
+    setStarting(runStarting);
     setError(undefined);
     try {
       await runAction({
@@ -113,9 +124,9 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
       });
       await props.onRefreshNavigation?.();
     } catch (reason) {
-      setError(ipcErrorMessage(reason));
+      setError({ threadKey, value: ipcErrorMessage(reason) });
     } finally {
-      setStarting(undefined);
+      setStarting((current) => current === runStarting ? undefined : current);
     }
   };
   const onEdit = props.onEditEnvironments;

@@ -187,6 +187,91 @@ describe("DetailsEnvironmentSection", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Selected environment is not available for this thread.");
   });
 
+  // The rail is not remounted per thread, so its state outlives a switch.
+  it.each(["before", "after"] as const)(
+    "holds a thread's choice across a switch away and back, the call resolving %s the return",
+    async (resolveWhen) => {
+      const { setCodexThreadEnvironment, settle } = deferredSetEnvironment();
+      const desktopApi = { setCodexThreadEnvironment } as unknown as DesktopApi;
+      const threadOne = buildThread();
+      const threadTwo = buildThread(undefined, { id: "thread-2" });
+      const { rerender } = render(section({ thread: threadOne, desktopApi }));
+      const resolve = async () => {
+        await act(async () => {
+          settle();
+          await Promise.resolve();
+        });
+      };
+
+      choose("PwrAgnt");
+      rerender(section({ thread: threadTwo, desktopApi }));
+      expect(picker()).toHaveTextContent("No environment");
+      expect(picker()).toBeEnabled();
+
+      if (resolveWhen === "before") await resolve();
+      rerender(section({ thread: threadOne, desktopApi }));
+      expect(picker()).toHaveTextContent("PwrAgnt");
+      if (resolveWhen === "after") {
+        expect(picker()).toBeDisabled();
+        await resolve();
+      }
+      expect(picker()).toBeEnabled();
+      expect(picker()).toHaveTextContent("PwrAgnt");
+
+      // The runtime catches up and the choice lets go.
+      rerender(section({ thread: buildThread(runtime({ actions: [] })), desktopApi }));
+      rerender(section({ thread: threadOne, desktopApi }));
+      expect(picker()).toHaveTextContent("No environment");
+    },
+  );
+
+  it("shows a run starting, and an error, on their own thread only", async () => {
+    const { setCodexThreadEnvironment, settle } = deferredSetEnvironment("reject");
+    let started: () => void = () => undefined;
+    const runCodexEnvironmentAction = vi.fn(
+      () => new Promise<{ backend: "codex"; threadId: string }>((resolve) => {
+        started = () => resolve({ backend: "codex", threadId: "thread-1" });
+      }),
+    );
+    const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction } as unknown as DesktopApi;
+    const threadOne = buildThread(runtime());
+    const threadTwo = buildThread(runtime(), { id: "thread-2" });
+    const { rerender } = render(section({ thread: threadOne, desktopApi }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Run Test" }));
+    expect(screen.getByRole("button", { name: "Run Test" })).toBeDisabled();
+    rerender(section({ thread: threadTwo, desktopApi }));
+    expect(screen.getByRole("button", { name: "Run Test" })).toBeEnabled();
+    await act(async () => {
+      started();
+      await Promise.resolve();
+    });
+
+    rerender(section({ thread: threadOne, desktopApi }));
+    choose("Other");
+    await act(async () => {
+      settle();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Selected environment is not available for this thread.");
+    rerender(section({ thread: threadTwo, desktopApi }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    rerender(section({ thread: threadOne, desktopApi }));
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("changes nothing while the thread's configuration has not loaded", () => {
+    render(section({
+      thread: buildThread(runtime()),
+      desktopApi: { setCodexThreadEnvironment: vi.fn(), runCodexEnvironmentAction: vi.fn() } as unknown as DesktopApi,
+      configurationReadOnly: true,
+    }));
+    expect(picker()).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Run Dev" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Run Test" })).toBeDisabled();
+  });
+
   it("stays busy on a running setup's environment for a run it did not start", () => {
     render(section({
       thread: buildThread(),

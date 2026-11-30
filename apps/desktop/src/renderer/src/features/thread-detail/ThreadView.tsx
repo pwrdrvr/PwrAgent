@@ -3769,6 +3769,7 @@ export function ThreadView(props: ThreadViewProps) {
               && selectedThreadEnvironmentSetup.status === "running"
               ? selectedThreadEnvironmentSetup
               : undefined,
+            configurationReadOnly: props.threadConfigurationReady === false,
             directories: props.directories,
             autoFix: {
               backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,

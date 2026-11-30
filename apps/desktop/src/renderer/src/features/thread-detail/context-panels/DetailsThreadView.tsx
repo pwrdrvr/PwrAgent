@@ -54,6 +54,8 @@ export type DetailsThreadControls = {
   onEditEnvironments?: (workspacePath: string) => void;
   /** An environment setup streaming for this thread, and what it sets up. */
   environmentSetup?: { environmentId?: string };
+  /** The thread's configuration has not loaded, as the composer's read-only state. */
+  configurationReadOnly?: boolean;
   autoFix?: DetailsAutoFixSettings;
   /** Tracked projects, offered by Attach folder before the disk picker. */
   directories?: readonly NavigationDirectoryView[];
@@ -142,6 +144,7 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
         workspaceActionsBlocked={controls?.workspaceActionsBlocked}
         onEditEnvironments={controls?.onEditEnvironments}
         environmentSetup={controls?.environmentSetup}
+        configurationReadOnly={controls?.configurationReadOnly}
       />
       <DetailsAgentSection
         thread={thread}
