@@ -33,6 +33,12 @@ import { buildWorktreeLinkedDirectory, toDirectoryId } from "./linked-directory-
  * repositories persist their primary checkout, and other folders persist
  * the selected path (issue #1750).
  */
+export type MacRegisteredProjectLookup = {
+  hasPath: (candidate: string) => Promise<boolean>;
+  findByInode: (dev: bigint, ino: bigint) => Promise<readonly string[]>;
+  rememberPath: (registeredPath: string, stat?: { dev: bigint; ino: bigint }) => void;
+};
+
 export type DirectoryRegistrationDeps = {
   ensureDirectoryLaunchpad: (request: {
     directoryKey: string;
@@ -50,6 +56,8 @@ export type DirectoryRegistrationDeps = {
   statPath?: (target: string) => Promise<{ isDirectory: () => boolean }>;
   /** macOS desktop: paths from the active profile's registered directory keys. */
   listRegisteredProjectPaths?: () => Promise<readonly string[]>;
+  /** Optional indexed macOS registered-path lookup used during batch imports to avoid O(n^2) scans. */
+  macRegisteredProjectLookup?: MacRegisteredProjectLookup;
 };
 
 type ListDirectoryLaunchpads = () => Promise<readonly { directoryKey: string }[]>;
@@ -198,7 +206,7 @@ export async function resolveDirectoryRegistrationRoot(
 }
 
 export async function registerDirectoryFromDisk(
-  request: { path: string; preferredBackend?: AppServerBackendKind },
+  request: { path: string; preferredBackend?: AppServerBackendKind; registeredAt?: number },
   deps: DirectoryRegistrationDeps,
 ): Promise<RegisterDirectoryFromDiskResponse> {
   const resolved = await resolveDirectoryRegistrationRoot(request.path, deps);
@@ -223,9 +231,12 @@ export async function registerDirectoryFromDisk(
     }
   }
 
-  const directoryPath = deps.listRegisteredProjectPaths
-    ? await macDirectoryRegistrationPath(resolved.directoryPath, deps.listRegisteredProjectPaths)
-    : resolved.directoryPath;
+  const macResolution = deps.macRegisteredProjectLookup
+    ? await macDirectoryRegistrationPathIndexed(resolved.directoryPath, deps.macRegisteredProjectLookup)
+    : deps.listRegisteredProjectPaths
+      ? { directoryPath: await macDirectoryRegistrationPath(resolved.directoryPath, deps.listRegisteredProjectPaths) }
+      : { directoryPath: resolved.directoryPath };
+  const directoryPath = macResolution.directoryPath;
   const directoryKey = await resolveDirectoryRegistrationKey(directoryPath, deps.listDirectoryLaunchpads);
   const directoryLabel = path.basename(directoryPath) || directoryPath;
   const ensured = await deps.ensureDirectoryLaunchpad({
@@ -235,8 +246,9 @@ export async function registerDirectoryFromDisk(
     directoryPath,
     currentBranch,
     preferredBackend: request.preferredBackend,
-    registeredAt: Date.now(),
+    registeredAt: request.registeredAt ?? Date.now(),
   });
+  deps.macRegisteredProjectLookup?.rememberPath(directoryPath, macResolution.stat);
 
   return {
     ok: true,
@@ -248,6 +260,26 @@ export async function registerDirectoryFromDisk(
     launchpad: ensured.launchpad,
     defaults: ensured.defaults,
   };
+}
+
+async function macDirectoryRegistrationPathIndexed(
+  folder: string,
+  lookup: MacRegisteredProjectLookup,
+): Promise<{ directoryPath: string; stat?: { dev: bigint; ino: bigint } }> {
+  if (await lookup.hasPath(folder)) return { directoryPath: folder };
+  const spelling = await macDirectorySpelling(folder);
+  if (spelling === undefined) return { directoryPath: folder };
+  if (await lookup.hasPath(spelling)) return { directoryPath: spelling };
+
+  const current = await fsStat(spelling, { bigint: true }).catch(() => undefined);
+  if (!current) return { directoryPath: spelling };
+  const candidates = await lookup.findByInode(current.dev, current.ino);
+  for (const candidate of [...candidates].sort()) {
+    if (await macDirectorySpelling(candidate) === spelling) {
+      return { directoryPath: candidate, stat: { dev: current.dev, ino: current.ino } };
+    }
+  }
+  return { directoryPath: spelling, stat: { dev: current.dev, ino: current.ino } };
 }
 
 async function macDirectoryRegistrationPath(

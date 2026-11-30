@@ -9184,7 +9184,7 @@ describe("useThreadNavigation", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       preferredBackend: undefined,
     });
@@ -9280,7 +9280,7 @@ describe("useThreadNavigation", () => {
         federationTarget,
         directoryKey: "workspace:new-thread",
         directoryKind: "workspace",
-        directoryLabel: "Workspaces",
+        directoryLabel: "Scratch",
         directoryPath: undefined,
         preferredBackend: undefined,
       });
@@ -9691,7 +9691,7 @@ describe("useThreadNavigation", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       currentBranch: undefined,
       preferredBackend: undefined,

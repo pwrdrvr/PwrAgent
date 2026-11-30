@@ -70,9 +70,8 @@ describe("ThreadView machine chip", () => {
     expect(picker.closest(".thread-header__machine")).not.toBeNull();
     const settings = screen.getByLabelText("New thread settings");
     expect(within(settings).queryByRole("button", { name: /^Machine(?::|$)/ })).toBeNull();
-    fireEvent.click(within(settings).getByRole("button", { name: /^Where: Example/ }));
-    const panel = screen.getByRole("dialog", { name: "Where this thread runs" });
-    expect(within(panel).queryByRole("button", { name: /^Machine(?::|$)/ })).toBeNull();
+    const workspaceBar = screen.getByRole("group", { name: "New thread workspace" });
+    expect(within(workspaceBar).queryByRole("button", { name: /^Machine(?::|$)/ })).toBeNull();
   });
 
   it("keeps the machine chip in the title rail while a new thread is starting", () => {

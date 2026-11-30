@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from "@playwright/test";
-import { openLaunchpadWherePanel } from "./launchpad-where";
+import { launchpadWorkspaceBar, openLaunchpadWherePanel } from "./launchpad-where";
 import { tolerateTransientRpcFailure } from "./transient-rpc-poll";
 
 /**
@@ -103,7 +103,7 @@ async function openRunSplitMenu(page: Page): Promise<Locator> {
 export async function chooseComposerOption(page: Page, control: RegExp, option: string): Promise<void> {
   if (await isLaunchpadRow(page)) {
     await openLaunchpadWherePanel(page);
-    await page.getByRole("dialog", { name: "Where this thread runs" })
+    await launchpadWorkspaceBar(page)
       .getByRole("button", { name: control }).click();
     await page.getByRole("option", { name: option, exact: true }).click();
     return;
@@ -124,7 +124,7 @@ export async function chooseComposerOption(page: Page, control: RegExp, option: 
 export async function expectComposerOption(page: Page, control: RegExp, option: string): Promise<void> {
   if (await isLaunchpadRow(page)) {
     await openLaunchpadWherePanel(page);
-    await expect(page.getByRole("dialog", { name: "Where this thread runs" })
+    await expect(launchpadWorkspaceBar(page)
       .getByRole("button", { name: control })).toContainText(option);
     return;
   }

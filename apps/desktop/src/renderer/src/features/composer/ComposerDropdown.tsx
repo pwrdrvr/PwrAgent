@@ -203,7 +203,9 @@ export function ComposerDropdown(props: {
   }, [belowMenuOpen, placeBelowMenu]);
   const Icon = props.icon;
   const getTooltipHorizontalBounds = useCallback((target: HTMLElement) => {
-    const composerSetup = target.closest<HTMLElement>(".composer__setup");
+    const composerSetup = target.closest<HTMLElement>(
+      ".composer__setup, .composer__launchpad-bar",
+    );
     if (!composerSetup) {
       return undefined;
     }

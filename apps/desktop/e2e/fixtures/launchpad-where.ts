@@ -1,12 +1,18 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
 /**
- * Opens the new-thread Where panel, which holds the project picker, the
- * workspace mode and base branch, and the environment. A no-op while it is open.
+ * The visible workspace bar at the top of a new-thread launchpad composer,
+ * holding the project picker, Local / New worktree toggle, base branch, and
+ * environment controls.
+ */
+export function launchpadWorkspaceBar(page: Page): Locator {
+  return page.getByRole("group", { name: "New thread workspace" });
+}
+
+/**
+ * Ensures the new-thread workspace controls are visible. On launchpads they
+ * sit directly at the top of the composer rather than behind a Where panel.
  */
 export async function openLaunchpadWherePanel(page: Page): Promise<void> {
-  const panel = page.getByRole("dialog", { name: "Where this thread runs" });
-  if (await panel.isVisible()) return;
-  await page.getByLabel("New thread settings").getByRole("button", { name: /^Where:/ }).click();
-  await expect(panel).toBeVisible();
+  await expect(launchpadWorkspaceBar(page)).toBeVisible();
 }

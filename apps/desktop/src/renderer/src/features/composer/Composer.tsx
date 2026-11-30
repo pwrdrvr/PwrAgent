@@ -183,6 +183,7 @@ import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
 import { ComposerRunSplit } from "./ComposerRunSplit";
 import { ComposerWhere, ComposerWhereSection } from "./ComposerWhere";
+import { LaunchpadWorkspaceBar } from "./LaunchpadWorkspaceBar";
 import type { ScheduledThreadAction, ScheduledThreadReviewPayload } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
@@ -420,7 +421,6 @@ import {
 import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
-import { ProjectPicker } from "./ProjectPicker";
 import {
   LaunchpadMachineChip,
   type LaunchpadMachineControl,
@@ -16075,24 +16075,6 @@ function useComposerController(props: ComposerProps) {
       && filesystemFederationTarget?.scope !== "remote" ? props.launchpad : undefined;
   }
 
-  /** "new worktree from main", "local checkout on fix/x" or "same worktree". */
-  function launchpadCheckoutLabel(): string | undefined {
-    if (!props.launchpad) return undefined;
-    if (props.directory?.kind !== "directory" && !isSubthreadLaunchpadKey(props.launchpad.directoryKey)) {
-      return undefined;
-    }
-    if (launchpadWorkspaceValue === "worktree") {
-      const base = normalizeSelectableLaunchpadBranch(props.launchpad.branchName)
-        ?? normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch)
-        ?? props.directory?.gitStatus?.defaultBranch;
-      return base ? `new worktree from ${base}` : "new worktree";
-    }
-    const local = launchpadWorkspaceOptions.find((option) => option.value === "local")?.label;
-    if (local === "Same worktree") return "same worktree";
-    const branch = props.directory?.gitStatus?.currentBranch;
-    return branch ? `local checkout on ${branch}` : "local checkout";
-  }
-
   function renderLaunchpadMachineChip(): ReactNode {
     if (!props.launchpad || !launchpadMachine) return null;
     return (
@@ -16121,161 +16103,101 @@ function useComposerController(props: ComposerProps) {
     );
   }
 
-  function renderLaunchpadWhere(): ReactNode {
+  function renderLaunchpadWorkspaceBar(): ReactNode {
     if (!props.launchpad) return null;
     const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
-    const projectLabel = props.directory?.kind === "directory"
-      ? props.directory.label
-      : props.launchpad.directoryLabel || "No selected project";
-    const checkoutLabel = launchpadCheckoutLabel();
     return (
-      <ComposerWhere
-        disabled={launchpadSubmitting}
-        label={checkoutLabel ? `Where: ${projectLabel}, ${checkoutLabel}` : `Where: ${projectLabel}`}
-        mode={launchpadWorkspaceValue === "worktree" && checkoutLabel ? "worktree" : "local"}
-        panelLabel="Where this thread runs"
-      >
-        {hasProjectPicker ? (
-          <ComposerWhereSection label="Project">
-            <ProjectPicker
-              value={
-                props.directory && props.directory.kind === "directory"
-                  ? props.directory
-                  : undefined
-              }
-              directories={props.directories ?? []}
-              disabled={launchpadSubmitting}
-              nativePickingDisabled={Boolean(filesystemFederationTarget)}
-              pickError={props.pickDirectoryError}
-              picking={props.pickingDirectory}
-              onSelect={(directory) => {
-                props.onClearPickDirectoryError?.();
-                prepareDraftRetarget(
-                  directory.key,
-                  props.launchpad?.federationTarget,
-                );
-                props.onSelectDirectoryFromPicker?.(directory);
-              }}
-              onSelectNoDirectory={
-                props.onSelectNoDirectoryFromPicker
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onSelectNoDirectoryFromPicker?.();
-                    }
-                  : undefined
-              }
-              onPickFromDisk={
-                props.onPickAndRegisterDirectory
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onPickAndRegisterDirectory?.();
-                    }
-                  : undefined
-              }
-            />
-          </ComposerWhereSection>
-        ) : null}
-        <ComposerWhereSection label="Checkout">
-          <ComposerDropdown
-            ariaLabel="Workspace mode"
-            compact
-            disabled={
-              launchpadSubmitting ||
-              !props.onUpdateLaunchpad ||
-              launchpadWorkspaceOptions.length <= 1
-            }
-            value={launchpadWorkspaceValue}
-            options={launchpadWorkspaceOptions.map((option) => ({
-              label: option.label,
-              value: option.value,
-            }))}
-            tooltip={
-              props.directory?.gitStatus?.worktreeCreationAvailable === false
-                ? props.directory.gitStatus.worktreeCreationUnavailableReason
-                : undefined
-            }
-            onPointerEnter={
-              props.directory?.gitStatus?.worktreeCreationAvailable === false
-              && props.desktopApi?.refreshDirectoryGitStatuses
-                ? () => {
-                    void props.desktopApi?.refreshDirectoryGitStatuses?.({
-                      directoryKeys: [props.launchpad!.directoryKey],
-                      federationTarget: filesystemFederationTarget,
-                      force: true,
-                    });
-                  }
-                : undefined
-            }
-            onChange={(value) => {
-              handleLaunchpadPatch({
-                workMode: value as NavigationLaunchpadDraft["workMode"],
-              });
-            }}
-          />
-          {launchpadWorkspaceValue === "worktree" && launchpadBranchPickerOptions.length > 0 ? (
-            <div className="composer-where__branch">
-              <BranchPicker
-                ariaLabel="Base branch"
-                id="launchpad-branch"
-                disabled={launchpadSubmitting}
-                projectLabel={props.directory?.label}
-                value={
-                  normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
-                  normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
-                  props.directory?.gitStatus?.defaultBranch ??
-                  ""
-                }
-                options={launchpadBranchPickerOptions}
-                onChange={(value) => {
-                  handleLaunchpadPatch({ branchName: value || undefined });
-                }}
-              />
-            </div>
-          ) : null}
-        </ComposerWhereSection>
-        {launchpadMachine && props.launchpadMachineChipHost === undefined ? (
-          <ComposerWhereSection label="Machine">
-            {renderLaunchpadMachineChip()}
-          </ComposerWhereSection>
-        ) : null}
-        {launchpadCodexEnvironmentOptions.length > 0 ? (
-          // The environment's setup script runs in the checkout chosen
-          // above, so it is chosen here too.
-          <ComposerWhereSection label="Environment">
-            <ComposerDropdown
-              ariaLabel="Environment"
-              busy={
-                props.environmentSetup?.phase === "setup"
-                && props.environmentSetup.status === "running"
-              }
-              compact
-              disabled={launchpadSubmitting}
-              menuAction={environmentMenuAction}
-              icon={FileCodeIcon}
-              value={props.launchpad.codexEnvironmentId ?? ""}
-              options={[
-                { label: "No environment", value: "" },
-                ...launchpadCodexEnvironmentOptions.map((environment) => ({
-                  label: environment.name,
-                  value: environment.id,
-                })),
-              ]}
-              onChange={(value) => {
-                const environment = launchpadCodexEnvironmentOptions.find(
-                  (candidate) => candidate.id === value,
-                );
-                handleLaunchpadPatch({
-                  codexEnvironmentId: environment?.id,
-                  codexEnvironmentExecutionTarget: environment
-                    ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
-                    : undefined,
-                  codexEnvironmentActionId: undefined,
+      <LaunchpadWorkspaceBar
+        launchpad={props.launchpad}
+        directory={props.directory}
+        directories={props.directories ?? []}
+        disabled={launchpadSubmitting || preparingSend}
+        canUpdateLaunchpad={Boolean(props.onUpdateLaunchpad)}
+        isSameWorktreeSubthread={isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey)}
+        workspaceValue={launchpadWorkspaceValue}
+        workspaceOptions={launchpadWorkspaceOptions}
+        worktreeUnavailableReason={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+            ? props.directory.gitStatus.worktreeCreationUnavailableReason
+            : undefined
+        }
+        onRefreshWorktreeAvailability={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+          && props.desktopApi?.refreshDirectoryGitStatuses
+            ? () => {
+                void props.desktopApi?.refreshDirectoryGitStatuses?.({
+                  directoryKeys: [props.launchpad!.directoryKey],
+                  federationTarget: filesystemFederationTarget,
+                  force: true,
                 });
-              }}
-            />
-          </ComposerWhereSection>
-        ) : null}
-      </ComposerWhere>
+              }
+            : undefined
+        }
+        onChangeWorkMode={(workMode) => {
+          handleLaunchpadPatch({ workMode });
+        }}
+        branchValue={
+          normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
+          normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
+          props.directory?.gitStatus?.defaultBranch ??
+          ""
+        }
+        branchOptions={launchpadBranchPickerOptions}
+        onChangeBranch={(branchName) => {
+          handleLaunchpadPatch({ branchName });
+        }}
+        environmentOptions={launchpadCodexEnvironmentOptions}
+        environmentBusy={
+          props.environmentSetup?.phase === "setup"
+          && props.environmentSetup.status === "running"
+        }
+        environmentMenuAction={environmentMenuAction}
+        onChangeEnvironment={(value) => {
+          const environment = launchpadCodexEnvironmentOptions.find(
+            (candidate) => candidate.id === value,
+          );
+          handleLaunchpadPatch({
+            codexEnvironmentId: environment?.id,
+            codexEnvironmentExecutionTarget: environment
+              ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
+              : undefined,
+            codexEnvironmentActionId: undefined,
+          });
+        }}
+        hasProjectPicker={hasProjectPicker}
+        nativePickingDisabled={Boolean(filesystemFederationTarget)}
+        pickDirectoryError={props.pickDirectoryError}
+        pickingDirectory={props.pickingDirectory}
+        onSelectDirectory={(directory) => {
+          props.onClearPickDirectoryError?.();
+          prepareDraftRetarget(
+            directory.key,
+            props.launchpad?.federationTarget,
+          );
+          props.onSelectDirectoryFromPicker?.(directory);
+        }}
+        onSelectNoDirectory={
+          props.onSelectNoDirectoryFromPicker
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onSelectNoDirectoryFromPicker?.();
+              }
+            : undefined
+        }
+        onPickDirectoryFromDisk={
+          props.onPickAndRegisterDirectory
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onPickAndRegisterDirectory?.();
+              }
+            : undefined
+        }
+        machineChip={
+          launchpadMachine && props.launchpadMachineChipHost === undefined
+            ? renderLaunchpadMachineChip()
+            : undefined
+        }
+      />
     );
   }
 
@@ -16492,7 +16414,6 @@ function useComposerController(props: ComposerProps) {
             />
           ) : null}
 
-          {renderLaunchpadWhere()}
           {props.launchpadMachineChipHost
             ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
             : null}
@@ -17687,6 +17608,7 @@ function useComposerController(props: ComposerProps) {
               : "",
           ].filter(Boolean).join(" ")}
         >
+        {renderLaunchpadWorkspaceBar()}
         <fieldset className="composer__pending-controls" disabled={preparingSend}>
         <div className="composer__input-wrap" ref={inputWrapRef}>
           {isReviewComposerOpen ? (

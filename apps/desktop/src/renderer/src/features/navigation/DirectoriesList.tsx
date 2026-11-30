@@ -7,6 +7,7 @@ import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationW
 import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
   memo,
@@ -2209,7 +2210,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               ) : null}
               <span className="directory-row__title-wrap">
                 <span className="thread-row__title directory-row__title">
-                  {directory.label}
+                  {formatDirectoryDisplayLabel(directory) ?? directory.label}
                 </span>
               </span>
             </span>
