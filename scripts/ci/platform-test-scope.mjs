@@ -48,7 +48,53 @@ const DARWIN_UNIT_NAME =
 const DARWIN_UNIT_CODE =
   /process\.platform\s*[!=]==?\s*["']darwin["']|["']darwin["']\s*[!=]==?\s*process\.platform|\bactool\b|PWRAGENT_REQUIRE_ACTOOL|\bswiftc?\b|\bcodesign\b|\bosascript\b|\bxcrun\b|dock-tile|mcp-ipc-relay|node-pty|@napi-rs\/canvas/;
 
-const DIRECT_MAIN_SHELL_IMPORT = /from\s+["'][^"']*\/shell\/|from\s+["']\.\.\/shell\//;
+// Audited `apps/desktop/src/main/shell/` modules that execute Darwin/macOS
+// behavior. Enforced by repo-wide oracle in `platform-test-scope.test.mjs` so
+// portable shell helpers (`testing/*`, `window-channels`, `diagnostics/*`,
+// `linux-password-store`, etc.) do not trigger macOS unit runs.
+export const DARWIN_SHELL_MODULES = new Set([
+  "app-menu-bridge",
+  "auto-updater",
+  "auxiliary-window-chrome",
+  "federation/federation-window",
+  "index",
+  "ipc/app-icon-drag",
+  "ipc/app-server",
+  "ipc/applications",
+  "ipc/image-normalization",
+  "ipc/profiles",
+  "ipc/receiving-folder",
+  "macos-window-chrome",
+  "main-window-chrome",
+  "main-window-startup-watchdog",
+  "main-window-title",
+  "menu",
+  "notifications/desktop-notification-service",
+  "owner-host-services",
+  "quit-confirmation-dialog",
+  "quit-retry",
+  "star-map-window",
+  "system-shutdown",
+  "terminal/integrated-terminal-context-menu",
+  "themed-dock-icon",
+  "update-install-state",
+  "window",
+  "window-activation-restore",
+  "window-controls-bridge",
+  "window-frame-sync",
+  "window-fullscreen-sync",
+  "window-open-settings",
+]);
+
+const MAIN_SHELL_IMPORT = /from\s+["'][^"']*\/shell\/([^"']+)["']/g;
+
+function importsDarwinShellModule(code) {
+  for (const match of code.matchAll(MAIN_SHELL_IMPORT)) {
+    const normalized = match[1].replace(/\.[cm]?[jt]sx?$/, "").replace(/\/index$/, "");
+    if (DARWIN_SHELL_MODULES.has(normalized)) return true;
+  }
+  return false;
+}
 
 // Windows-sensitive unit test rules.
 // `desktop-renderer`, `desktop-renderer-node`, `shared`, `messaging`, and
@@ -71,8 +117,9 @@ const NON_PRODUCT_PATH =
   /^(?:docs\/(?!desktop-e2e-shard-durations\.json$)|\.agents\/skills\/)|\.md$/i;
 
 // Product paths that execute Darwin-specific behavior, native helpers, or packaging.
+// Enforced by repo-wide source oracle in `platform-test-scope.test.mjs`.
 export const DARWIN_IMPACTING_PATH =
-  /^(?:pnpm-lock\.yaml$|package\.json$|vitest\.workspace\.mts$|\.github\/workflows\/ci\.yml$|apps\/desktop\/package\.json$|apps\/desktop\/playwright\.config\.ts$|apps\/desktop\/native\/(?:dock-tile-plugin|mcp-ipc-relay)\/|apps\/desktop\/build\/|apps\/desktop\/scripts\/|scripts\/release\/|scripts\/ci\/macos-|apps\/desktop\/e2e\/(?:macos-|visual-regression\.spec\.ts|get-started\.spec\.ts|fixtures\/detached-profile-instances\.ts|fixtures\/electron-app\.ts|global-setup\.ts)|apps\/desktop\/src\/main\/shell\/|apps\/desktop\/src\/main\/(?:bundled-git|managed-git-verify|managed-runtime-signature|codex-managed-runtime|codex-openai-runtime)\.ts$|apps\/desktop\/src\/main\/acp\/(?:acp-platform-distribution|antigravity-managed-runtime|antigravity-sign-in|antigravity-usage|grok-managed-runtime)\.ts$|apps\/desktop\/src\/main\/claude\/claude-bundled-executable\.ts$|apps\/desktop\/src\/main\/codex-app-server\/computer-use-runtime\.ts$|apps\/desktop\/src\/main\/federation\/(?:cloudflare-connector|federation-available-memory|federation-instance-label|federation-local-network|federation-runtime|federation-virtual-machine)\.ts$|apps\/desktop\/src\/main\/mcp-connections\/(?:mcp-ipc-http|pwrsuite-installer-service|pwrsuite-relay)\.ts$|apps\/desktop\/src\/main\/onboarding\/recent-project-discovery\.ts$|apps\/desktop\/src\/main\/resource-checkouts\/checkout-machine-evidence\.ts$|apps\/desktop\/src\/main\/settings\/(?:application-discovery|code-signature|desktop-secret-store|profile-secret-service|secret-encryption-envelope)\.ts$|apps\/desktop\/src\/main\/state\/secret-store-sqlite\.ts$|apps\/desktop\/src\/main\/terminal\/integrated-terminal-service\.ts$)/;
+  /^(?:pnpm-lock\.yaml$|package\.json$|vitest\.workspace\.mts$|\.github\/workflows\/ci\.yml$|apps\/desktop\/package\.json$|apps\/desktop\/playwright\.config\.ts$|apps\/desktop\/native\/(?:dock-tile-plugin|mcp-ipc-relay)\/|apps\/desktop\/build\/|apps\/desktop\/scripts\/|scripts\/release\/|scripts\/ci\/macos-|apps\/desktop\/e2e\/(?:macos-|visual-regression\.spec\.ts|get-started\.spec\.ts|fixtures\/detached-profile-instances\.ts|fixtures\/electron-app\.ts|global-setup\.ts)|apps\/desktop\/src\/main\/shell\/|apps\/desktop\/src\/main\/(?:bundled-git|managed-git-verify|managed-runtime-signature|codex-managed-runtime|codex-openai-runtime)\.ts$|apps\/desktop\/src\/main\/acp\/(?:acp-platform-distribution|antigravity-managed-runtime|antigravity-sign-in|antigravity-usage|grok-managed-runtime)\.ts$|apps\/desktop\/src\/main\/app-server\/(?:backend-registry-wiring|desktop-app-server-service)\.ts$|apps\/desktop\/src\/main\/claude\/claude-bundled-executable\.ts$|apps\/desktop\/src\/main\/codex-app-server\/computer-use-runtime\.ts$|apps\/desktop\/src\/main\/factory\/factory-branch-evidence\.ts$|apps\/desktop\/src\/main\/federation\/(?:cloudflare-connector|federation-available-memory|federation-instance-label|federation-local-network|federation-runtime|federation-virtual-machine)\.ts$|apps\/desktop\/src\/main\/mcp-connections\/(?:mcp-ipc-http|pwrsuite-installer-service|pwrsuite-relay)\.ts$|apps\/desktop\/src\/main\/onboarding\/recent-project-discovery\.ts$|apps\/desktop\/src\/main\/resource-checkouts\/checkout-machine-evidence\.ts$|apps\/desktop\/src\/main\/settings\/(?:application-discovery|code-signature|desktop-secret-store|profile-secret-service|secret-encryption-envelope)\.ts$|apps\/desktop\/src\/main\/state\/secret-store-sqlite\.ts$|apps\/desktop\/src\/main\/terminal\/integrated-terminal-service\.ts$|packages\/federation\/src\/(?:receiving-folder-error|thread-workspace-archive)\.ts$)/;
 
 // Product paths that execute Windows-specific desktop runtime/E2E behavior.
 export const WINDOWS_E2E_IMPACTING_PATH =
@@ -103,9 +150,11 @@ function readSource(root, file, cache) {
 
 export function isMacosNativeUnitFile(file, project, root = process.cwd(), cache = undefined) {
   if (project !== "desktop-main") return false;
-  if (DARWIN_UNIT_PATH.test(file) || DARWIN_UNIT_NAME.test(file)) return true;
+  if (DARWIN_UNIT_PATH.test(file)) return true;
+  if (file.startsWith("scripts/ci/")) return false;
+  if (DARWIN_UNIT_NAME.test(file)) return true;
   const code = readSource(root, file, cache);
-  return DARWIN_UNIT_CODE.test(code) || DIRECT_MAIN_SHELL_IMPORT.test(code);
+  return DARWIN_UNIT_CODE.test(code) || importsDarwinShellModule(code);
 }
 
 export function isWindowsSensitiveUnitFile(file, project, root = process.cwd(), cache = undefined) {

@@ -14,6 +14,7 @@ const codeFile = /\.[cm]?[jt]sx?$/;
 // Unit-test inputs that the application bundle never loads.
 export const testSidePath = /(?:^|\/)(?:__tests__|test-setup)\/|\.test\.[cm]?[jt]sx?$/;
 const e2eDirectory = "apps/desktop/e2e/";
+const rendererLayoutDirectory = "apps/desktop/renderer-layout/";
 const e2eSpec = /^apps\/desktop\/e2e\/(?!.*\.inspect\.spec\.ts$).+\.(?:spec|test)\.[cm]?[jt]sx?$/;
 const full = (reason, file) => ({ mode: "full", reason, ...(file ? { file } : {}) });
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
@@ -238,9 +239,10 @@ export async function planE2e(changes, { inventory, affected, testOnly = () => f
   const select = (file, reason) => reasons.set(file, [...new Set([...reasons.get(file) ?? [], reason])]);
   for (const { status, file } of changes) {
     const inside = file.startsWith(e2eDirectory);
+    const insideLayout = file.startsWith(rendererLayoutDirectory);
     if (inside && (status === "D" || !codeFile.test(file))) return full("deleted or non-module Playwright input", file);
     if (inside && /(?:^|\/)global-(?:setup|teardown)\./.test(file)) return full("Playwright suite setup or configuration input", file);
-    if (!inside && (!testSidePath.test(file) || !await testOnly(file))) {
+    if (!inside && !insideLayout && (!testSidePath.test(file) || !await testOnly(file))) {
       return full("application impact has no recorded Playwright spec owner", file);
     }
     if (e2eSpec.test(file)) {
@@ -478,9 +480,9 @@ export function listAffectedE2eFiles(root, base, config = "apps/desktop/playwrig
 // The jobs that run unit tests. Windows splits the projects it collects
 // across two jobs; Linux runs every project in one.
 export const unitGroups = {
-  linux: { config: "vitest.linux-ci.mts", lanes: 4, laneSize: 150 },
+  linux: { config: "vitest.linux-ci.mts", lanes: 6, laneSize: 150 },
   macos: { config: "vitest.workspace.mts", lanes: 4, laneSize: 150 },
-  "windows-main": { config: "vitest.workspace.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
+  "windows-main": { config: "vitest.linux-ci.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
     config: "vitest.workspace.mts", lanes: 2, laneSize: 150,
     projects: ["desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"],

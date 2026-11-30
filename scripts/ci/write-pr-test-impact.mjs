@@ -113,14 +113,19 @@ if (!allPlatforms && verifiedFiles && allSpecs?.length) {
         isDirectSelection(entry) && isWindowsSensitiveUnitFile(entry.file, entry.project, root, sourceCache))
       : baseUnitPool.filter(({ project, file }) => isWindowsSensitiveUnitFile(file, project, root, sourceCache)));
   if (macosNative) {
-    plan.unit.macosSelected = docsOnlyMainPush
-      ? []
-      : (mainPush && !nativeImpact.darwinNative && plan.unit.mode === "selected"
-        ? plan.unit.selected.filter((entry) =>
-          isDirectSelection(entry) && isMacosNativeUnitFile(entry.file, entry.project, root, sourceCache))
-        : (mainPush && !nativeImpact.darwinNative
-          ? []
-          : baseUnitPool.filter(({ project, file }) => isMacosNativeUnitFile(file, project, root, sourceCache))));
+    if (docsOnlyMainPush) {
+      plan.unit.macosSelected = [];
+    } else if (mainPush && !nativeImpact.darwinNative) {
+      // Every Darwin-branching product source file is oracle-enforced in
+      // `DARWIN_IMPACTING_PATH`. When a `main` push touches no Darwin source
+      // file, only run macOS unit tests directly edited in the push.
+      const changedFiles = new Set(verifiedFiles.map(({ file }) => file));
+      plan.unit.macosSelected = baseUnitPool.filter(({ project, file }) =>
+        changedFiles.has(file) && isMacosNativeUnitFile(file, project, root, sourceCache));
+    } else {
+      plan.unit.macosSelected = baseUnitPool.filter(({ project, file }) =>
+        isMacosNativeUnitFile(file, project, root, sourceCache));
+    }
   }
 }
 
