@@ -19,6 +19,22 @@ export type StickyHeaderState = {
   offsetY: number;
 };
 
+export type StickyHeaderTimelineMetrics = {
+  canScrollY?: boolean;
+  headerHeight: number;
+  stickyTopInset?: number;
+  tableHeight: number;
+  tableStartOffset: number;
+  viewportHeight: number;
+};
+
+export type StickyHeaderTimelineState = {
+  active: boolean;
+  maxOffsetY: number;
+  startOffsetY: number;
+  topInset: number;
+};
+
 export type TableHorizontalDirection = "ltr" | "rtl";
 
 export type PinnedColumnMetrics = {
@@ -149,6 +165,64 @@ export function computeStickyHeaderState(
   return {
     active: roundedOffset > STICKY_HEADER_ACTIVATION_EPSILON_PX,
     offsetY: roundedOffset > STICKY_HEADER_ACTIVATION_EPSILON_PX ? roundedOffset : 0,
+  };
+}
+
+/**
+ * Computes the static geometry parameters for a CSS `view-timeline` sticky
+ * header animation on `.thread-markdown__table-wrap`. Updating these values on
+ * mount/resize (rather than per scroll tick) lets Chromium evaluate
+ * `translateY(...)` on the compositor thread without main-thread scroll lag.
+ */
+export function computeStickyHeaderTimelineState(
+  metrics: StickyHeaderTimelineMetrics,
+): StickyHeaderTimelineState {
+  if (metrics.canScrollY === false) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+  const stickyTopInset = metrics.stickyTopInset ?? 0;
+  if (
+    !Number.isFinite(metrics.viewportHeight)
+    || !Number.isFinite(metrics.tableHeight)
+    || !Number.isFinite(metrics.headerHeight)
+    || !Number.isFinite(metrics.tableStartOffset)
+    || !Number.isFinite(stickyTopInset)
+  ) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+
+  const topInset = Math.max(0, stickyTopInset);
+  const availableViewportHeight = metrics.viewportHeight - topInset;
+  if (
+    availableViewportHeight <= 0
+    || metrics.tableHeight <= 0
+    || metrics.headerHeight <= 0
+  ) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+
+  if (metrics.headerHeight >= availableViewportHeight * STICKY_HEADER_MAX_VIEWPORT_SHARE) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+
+  const maxOffset = metrics.tableHeight - metrics.headerHeight;
+  if (maxOffset <= SCROLL_EDGE_TOLERANCE_PX) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+
+  // Floor to 0.5px increments so the animated header never overhangs the bottom
+  // of the table or introduces vertical overflow inside `.table-scroll`.
+  const maxOffsetY = Math.floor(maxOffset * 2) / 2;
+  if (maxOffsetY <= STICKY_HEADER_ACTIVATION_EPSILON_PX) {
+    return { active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 };
+  }
+
+  const startOffsetY = Math.max(0, Math.round(metrics.tableStartOffset * 2) / 2);
+  return {
+    active: true,
+    maxOffsetY,
+    startOffsetY,
+    topInset: Math.round(topInset * 2) / 2,
   };
 }
 
