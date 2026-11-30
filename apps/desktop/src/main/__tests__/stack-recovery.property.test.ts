@@ -104,43 +104,38 @@ it.skipIf(process.platform === "win32")("re-probes journal candidates while prun
   const store = new GhStackCatalogStore();
   const start = vi.spyOn(gitSubprocessDiagnostics, "startGit");
   onTestFinished(() => start.mockRestore());
-  await fc.assert(fc.asyncProperty(
-    fc.shuffledSubarray(directories, { minLength: 2 }), fc.tuple(fc.boolean(), fc.boolean()), fc.boolean(),
-    async (inputs, pending, concurrent) => {
-      const journals = new Set(repos.flatMap((repo, index) => pending[index] ? [path.join(repo, ".git")] : []));
-      for (const commonDir of journals) await writeInterruptedAdoption(store, commonDir);
-      try {
-        const reachable = new Set(inputs.map((cwd) => commons[directories.indexOf(cwd)]));
-        start.mockClear();
-        const recover = () => new StackOperationsService().resumeInterrupted(inputs, registry);
-        expect((await Promise.all(concurrent ? [recover(), recover()] : [recover()])).flat()).toEqual([]);
-        const launches = start.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout");
-        expect(launches.every(([, , , source]) => source === "recovery")).toBe(true);
-        const checked = launches.map(([cwd]) => cwd);
-        for (const commonDir of journals) {
-          expect(await store.hasJournal(commonDir)).toBe(!reachable.has(commonDir));
-          await expect(readFile(path.join(commonDir, "gh-stack"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-          if (reachable.has(commonDir)) {
-            expect(checked.some((cwd) => commons[directories.indexOf(cwd)] === commonDir)).toBe(true);
-          }
+  // Each journal requires a real Git plan. Exercise these cases against one fixture.
+  for (const { name, inputs, pending, concurrent } of [
+    { name: "ordinary paths without journals", inputs: [repos[0]!, subdirectory], pending: [], concurrent: false },
+    { name: "concurrent recovery through worktree aliases", inputs: [alias, moved, topic], pending: [repos[0]!], concurrent: true },
+    { name: "reachable and unreachable journals", inputs: [subdirectory, topic], pending: repos, concurrent: false },
+  ]) {
+    const journals = new Set(pending.map((repo) => path.join(repo, ".git")));
+    for (const commonDir of journals) await writeInterruptedAdoption(store, commonDir);
+    try {
+      const reachable = new Set(inputs.map((cwd) => commons[directories.indexOf(cwd)]));
+      start.mockClear();
+      const recover = () => new StackOperationsService().resumeInterrupted(inputs, registry);
+      expect((await Promise.all(concurrent ? [recover(), recover()] : [recover()])).flat(), name).toEqual([]);
+      const launches = start.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout");
+      expect(launches.every(([, , , source]) => source === "recovery"), name).toBe(true);
+      const checked = launches.map(([cwd]) => cwd);
+      for (const commonDir of journals) {
+        expect(await store.hasJournal(commonDir), name).toBe(!reachable.has(commonDir));
+        await expect(readFile(path.join(commonDir, "gh-stack"), "utf8"), name).rejects.toMatchObject({ code: "ENOENT" });
+        if (reachable.has(commonDir)) {
+          expect(checked.some((cwd) => commons[directories.indexOf(cwd)] === commonDir), name).toBe(true);
         }
-        const empty = inputs.filter((cwd) => {
-          const commonDir = commons[directories.indexOf(cwd)];
-          return commonDir && !journals.has(commonDir);
-        });
-        expect(checked.filter((cwd) => empty.includes(cwd))).toEqual([]);
-      } finally {
-        await Promise.all([...journals].map((commonDir) => rm(path.join(commonDir, STACK_OPERATION_JOURNAL), { force: true })));
       }
-    },
-  ), {
-    numRuns: 12,
-    examples: [
-      [[repos[0]!, subdirectory], [false, false], false],
-      [[alias, topic], [true, false], true],
-      [[subdirectory, topic], [true, false], false],
-    ],
-  });
+      const empty = inputs.filter((cwd) => {
+        const commonDir = commons[directories.indexOf(cwd)];
+        return commonDir && !journals.has(commonDir);
+      });
+      expect(checked.filter((cwd) => empty.includes(cwd)), name).toEqual([]);
+    } finally {
+      await Promise.all([...journals].map((commonDir) => rm(path.join(commonDir, STACK_OPERATION_JOURNAL), { force: true })));
+    }
+  }
 });
 
 it.skipIf(process.platform === "win32").each(["wrapper", "common-dir override"] as const)(

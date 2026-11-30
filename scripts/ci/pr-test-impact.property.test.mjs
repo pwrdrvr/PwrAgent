@@ -121,15 +121,7 @@ execFileSync("python3", ["-c", "import ${module}; assert ${module}.measurement =
 
 it("retains status and path identity from Git and plans from the tested merge when main advances beyond the PR fork", async () => {
   await temporaryTree(async (root, write) => {
-    const git = (...args) => execFileSync("git", [
-      "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args,
-    ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const commit = (name) => {
-      git("add", "-A");
-      git("commit", "-m", name);
-      return git("rev-parse", "HEAD");
-    };
-    git("init", "-b", "main");
+    const { git, commit } = initGitTree(root);
     write("old file", "rename target");
     write("base-only", "good");
     const fork = commit("fork");
@@ -147,8 +139,7 @@ it("retains status and path identity from Git and plans from the tested merge wh
     expect(getPrDiff(root, { base: fork, head, changedFiles: 2 }, api).fallback).toMatch(/incomplete/);
     expect(getPrDiff(root, { base: fork, head, changedFiles: 1 }, [{ ...api[0], previous_filename: "wrong" }]).fallback).toMatch(/disagree/);
 
-    git("branch", "advanced", fork);
-    git("checkout", "advanced");
+    git("checkout", "-b", "advanced", fork);
     write("base-only", "broke on main");
     const base = commit("advance base");
     git("merge", "--no-ff", "feature");
@@ -173,14 +164,17 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("reset", "--hard", merge);
     git("commit", "--allow-empty", "-m", "not a merge");
     expect(getPrDiff(root, { base, head, changedFiles: 1 }, api).fallback).toMatch(/not the merge/);
-    git("reset", "--hard", "HEAD~1");
+  });
+});
 
+it("accepts an automatic merge when main advances in the same file and rejects an amended tree", async () => {
+  await temporaryTree(async (root, write) => {
+    const { git, commit } = initGitTree(root);
     // When main advances on an unrelated line of the SAME file edited by the
     // PR, patch(fork..head) differs from patch(base..merge) due to shifted
     // hunk line numbers and blob hashes, even though git merge-tree confirms
     // the merge is a clean auto-merge. Keep selection in that case while still
     // failing closed if the merge was amended.
-    git("checkout", "-b", "shared-base", fork);
     write("shared.ts", ["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8"].join("\n") + "\n");
     const sharedFork = commit("shared base");
     git("checkout", "-b", "shared-pr", sharedFork);
@@ -201,9 +195,16 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("commit", "--amend", "--no-edit");
     expect(getPrDiff(root, { base: sharedFork, head: sharedHead, changedFiles: 1 }, sharedApi).fallback)
       .toBe("advanced base changed the tested PR patch");
-    git("checkout", "advanced");
-    git("reset", "--hard", merge);
+  });
+});
 
+it("isolates the child patch when the tested merge includes a stacked PR's parent", async () => {
+  await temporaryTree(async (root, write) => {
+    const { git, commit } = initGitTree(root);
+    write("base-only", "fork");
+    const fork = commit("fork");
+    write("base-only", "advanced on main");
+    const base = commit("advance base");
     // GitHub can merge the declared parent into trunk before testing the
     // child. Only the incremental child patch should feed its selection.
     git("checkout", "-b", "stack-parent", fork);
@@ -218,10 +219,11 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("merge", "--no-ff", "stack-child");
     const stackApi = [{ filename: "child-only", status: "added" }];
     const event = { base: stackBase, head: stackHead, changedFiles: 1 };
-    expect(getPrDiff(root, event, stackApi)).toMatchObject({
+    const stack = getPrDiff(root, event, stackApi);
+    expect(stack).toMatchObject({
       stacked: true, testedBase, mergeFiles: [{ status: "A", file: "child-only" }],
     });
-    expect(getPrDiff(root, event, stackApi).fallback).toBeUndefined();
+    expect(stack.fallback).toBeUndefined();
     write("child-only", "different contents");
     git("add", "child-only");
     git("commit", "--amend", "--no-edit");

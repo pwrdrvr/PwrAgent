@@ -226,8 +226,11 @@ test("renders collapsible bounded ACP reasoning blocks alongside split interject
 });
 
 test("reserves exact height across image grids, extreme aspects, and real canvas alpha probing", async ({ page }) => {
+  // Keep every lazy image within the viewport while measuring this fixture.
+  const height = 2000;
+  await page.setViewportSize({ ...page.viewportSize()!, height });
   await open(page);
-  const result = await page.evaluate(async () => {
+  const beforeContentHeight = await page.evaluate((height) => {
     function makePngDataUrl(width: number, height: number, transparent: boolean): string {
       const canvas = document.createElement("canvas");
       canvas.width = width;
@@ -312,44 +315,43 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
         role: "assistant",
         text: "Tail anchor message",
       },
-    ], { height: 2000 });
+    ], { height });
 
-    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    const beforeScrollHeight = scroller.scrollHeight;
+    return document.querySelector(".transcript-list__content")!.getBoundingClientRect().height;
+  }, height);
 
-    // Wait for every image to load and run its alpha + aspect classification.
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      const images = [...scroller.querySelectorAll<HTMLImageElement>("img")];
-      if (images.length === 10 && images.every((img) => img.complete && img.naturalWidth > 0)) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const content = page.locator(".transcript-list__content");
+  const tile = (alt: string) => content.getByRole("button").filter({
+    has: page.getByAltText(alt, { exact: true }),
+  });
+  // The browser can finish loading an image before React commits its metadata.
+  await expect.poll(() => content.locator("img").evaluateAll((images: HTMLImageElement[]) =>
+    images.filter((image) => image.complete && image.naturalWidth > 0).length,
+  )).toBe(10);
+  await expect(tile("Ultra tall strip")).toHaveAttribute("data-aspect-class", "ultra-tall");
+  await expect(tile("Ultra wide strip")).toHaveAttribute("data-aspect-class", "ultra-wide");
+  await expect(tile("Transparent PNG")).toHaveAttribute("data-has-alpha", "true");
+  await expect(tile("Image only opaque")).toHaveAttribute("data-aspect-class", "small");
+  await expect(tile("Image only opaque")).not.toHaveAttribute("data-has-alpha");
 
-    const afterScrollHeight = scroller.scrollHeight;
+  const result = await content.evaluate((content) => {
     const tile = (alt: string) =>
-      scroller.querySelector<HTMLButtonElement>(`img[alt="${alt}"]`)!.closest<HTMLButtonElement>("button")!;
+      content.querySelector<HTMLImageElement>(`img[alt="${alt}"]`)!.closest<HTMLButtonElement>("button")!;
     const grid5 = tile("Grid 1").parentElement!;
     const grid5Tile3 = tile("Grid 3").getBoundingClientRect();
     const grid5Tile5 = tile("Grid 5").getBoundingClientRect();
 
     return {
-      verticalDelta: Math.abs(afterScrollHeight - beforeScrollHeight),
+      contentHeight: content.getBoundingClientRect().height,
       singleHeight: tile("Single normal").getBoundingClientRect().height,
       tallRect: {
         width: tile("Ultra tall strip").getBoundingClientRect().width,
         height: tile("Ultra tall strip").getBoundingClientRect().height,
-        aspectClass: tile("Ultra tall strip").dataset.aspectClass,
       },
       wideRect: {
         width: tile("Ultra wide strip").getBoundingClientRect().width,
         height: tile("Ultra wide strip").getBoundingClientRect().height,
-        aspectClass: tile("Ultra wide strip").dataset.aspectClass,
       },
-      transparentHasAlpha: tile("Transparent PNG").dataset.hasAlpha ?? null,
-      opaqueHasAlpha: tile("Image only opaque").dataset.hasAlpha ?? null,
       grid5TrailingRightAligned: Math.abs(grid5Tile5.right - grid5Tile3.right) < 1,
       grid5TileWidth: tile("Grid 1").getBoundingClientRect().width,
       grid5TileHeight: tile("Grid 1").getBoundingClientRect().height,
@@ -357,12 +359,10 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
     };
   });
 
-  expect(result.verticalDelta).toBeLessThan(1);
+  expect(Math.abs(result.contentHeight - beforeContentHeight)).toBeLessThan(1);
   expect(result.singleHeight).toBeCloseTo(240, 0);
-  expect(result.tallRect).toEqual({ width: 180, height: 240, aspectClass: "ultra-tall" });
-  expect(result.wideRect).toEqual({ width: 380, height: 240, aspectClass: "ultra-wide" });
-  expect(result.transparentHasAlpha).toBe("true");
-  expect(result.opaqueHasAlpha).toBeNull();
+  expect(result.tallRect).toEqual({ width: 180, height: 240 });
+  expect(result.wideRect).toEqual({ width: 380, height: 240 });
   expect(result.grid5Mode).toBe("grid-3");
   expect(result.grid5TileWidth).toBeCloseTo(112, 0);
   expect(result.grid5TileHeight).toBeCloseTo(112, 0);
