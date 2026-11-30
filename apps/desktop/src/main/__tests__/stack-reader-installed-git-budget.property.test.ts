@@ -353,6 +353,54 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     expect((await reader.read(unrelatedRows, [])).stacks[0]?.repository).toBe("github.com:fixture/unrelated");
   });
 
+  it("prunes unrelated and absent sidebar checkouts with a configured Git", async () => {
+    const { sandbox, executable } = await packagedGitFixture();
+    const stacked = path.join(sandbox, "stacked");
+    const unrelated = path.join(sandbox, "unrelated");
+    const missing = path.join(sandbox, "missing");
+    for (const cwd of [stacked, unrelated]) {
+      await mkdir(cwd);
+      initialize(cwd);
+    }
+    await writeCatalog(stacked, "stacked");
+    // An explicit Git selection in development is external to any package.
+    configureBundledGit(undefined);
+    vi.stubEnv("PWRAGENT_GIT_PATH", executable);
+    const rows = [stacked, unrelated, missing].map((cwd) => ({ ...row(cwd, cwd), gitBranch: "feat" }));
+    const oracle = await new StackReader().read(rows, []);
+    expect(oracle.stacks.map((stack) => stack.repository)).toEqual(["github.com:fixture/stacked"]);
+
+    const starts = vi.spyOn(gitExecutable, "runGitCommand");
+    onTestFinished(() => starts.mockRestore());
+    const checkouts = () => starts.mock.calls.flatMap(([cwd, args]) =>
+      args.includes("--show-toplevel") ? [cwd] : []);
+    const reader = new StackReader();
+    const sidebar = () => reader.read(rows, [], undefined, undefined, new StackReadObservation({}, { source: "sidebar" }));
+    expect(await sidebar()).toEqual(oracle);
+    expect(checkouts()).toEqual([stacked]);
+    starts.mockClear();
+    expect(await sidebar()).toEqual(oracle);
+    expect(checkouts()).toEqual([]);
+
+    // A previous negative observation must not hide a newly created catalog.
+    await writeCatalog(unrelated, "unrelated");
+    expect((await sidebar()).stacks.map((stack) => stack.repository).sort()).toEqual([
+      "github.com:fixture/stacked", "github.com:fixture/unrelated",
+    ]);
+    expect(checkouts()).toEqual([unrelated]);
+
+    starts.mockClear();
+    await reader.read(rows, [], [missing]);
+    expect(checkouts()).toEqual([missing]);
+
+    // An explicit common directory still overrides the filesystem candidate.
+    vi.stubEnv("GIT_COMMON_DIR", path.join(stacked, ".git"));
+    starts.mockClear();
+    const overridden = await reader.read([rows[1]!], [], undefined, undefined, new StackReadObservation({}, { source: "sidebar" }));
+    expect(overridden.stacks.map((stack) => stack.repository)).toEqual(["github.com:fixture/stacked"]);
+    expect(checkouts()).toContain(unrelated);
+  });
+
   it.skipIf(process.platform === "win32")("admits a nested inferred stack only in the clone found by Git", async () => {
     const { sandbox, executable } = await packagedGitFixture();
     const outer = path.join(sandbox, "outer");
@@ -378,10 +426,11 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     const wrapper = path.join(sandbox, "git-wrapper");
     const quoted = "'" + executable.replaceAll("'", "'\\''") + "'";
     await writeFile(wrapper, `#!/bin/sh\nexec ${quoted} "$@"\n`, { mode: 0o700 });
-    const read = async (command: string) => {
-      process.env.PWRAGENT_GIT_PATH = command;
+    const read = async (command: string | undefined, source: "sidebar" | "unknown" = "unknown") => {
+      vi.stubEnv("PWRAGENT_GIT_PATH", command);
       const validated: string[] = [];
-      const projection = await new StackReader().read(rows, [], undefined, undefined, undefined, async (candidate) => {
+      const observation = new StackReadObservation({}, { source });
+      const projection = await new StackReader().read(rows, [], undefined, undefined, observation, async (candidate) => {
         validated.push(candidate.id);
         return candidate.prs;
       });
@@ -400,6 +449,11 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     expect(await read(executable)).toEqual(live);
     expect(starts.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout")
       .map(([cwd]) => cwd)).toEqual([inner]);
+    starts.mockClear();
+    expect(await read(wrapper, "sidebar")).toEqual(live);
+    expect(starts.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout")
+      .map(([cwd]) => cwd)).toEqual([inner]);
+    expect(await read(undefined, "sidebar")).toEqual(await read(undefined));
   });
 
   it("revalidates attachment checkouts without repeating Git on unrelated repositories", async () => {

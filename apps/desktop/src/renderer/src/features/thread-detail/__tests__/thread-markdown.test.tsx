@@ -130,8 +130,8 @@ describe("ThreadMarkdown", () => {
       "file:///Users/fixture-user/PwrAgent/AGENTS.md"
     );
     expect(screen.getByRole("link", { name: "AGENTS.md" })).toHaveAttribute(
-      "title",
-      "/Users/fixture-user/PwrAgent/AGENTS.md"
+      "data-tooltip",
+      "Open /Users/fixture-user/PwrAgent/AGENTS.md"
     );
     expect(
       screen.getByRole("link", { name: "AGENTS.md" }).querySelector('[role="button"]')
@@ -164,8 +164,8 @@ describe("ThreadMarkdown", () => {
       );
 
       expect(screen.getByRole("link", { name: "AGENTS.md" })).toHaveAttribute(
-        "title",
-        "~/PwrAgent/AGENTS.md"
+        "data-tooltip",
+        "Open ~/PwrAgent/AGENTS.md"
       );
     } finally {
       windowWithHomeDir.__pwragentHomeDir = previousHomeDir;
@@ -516,7 +516,7 @@ describe("ThreadMarkdown", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: AGENTS.md" }));
+    fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -779,13 +779,12 @@ describe("ThreadMarkdown", () => {
     );
 
     expect(screen.getByRole("link", { name: fileName })).toHaveAttribute(
-      "title",
-      `/repo/PwrAgent/${fileName}`
+      "data-tooltip",
+      `Preview /repo/PwrAgent/${fileName} (Alt+Click to open in Zed)`
     );
+    expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: `Open file in Zed: ${fileName}` })
-    );
+    fireEvent.click(screen.getByRole("link", { name: fileName }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -903,23 +902,32 @@ describe("ThreadMarkdown", () => {
       />
     );
 
+    expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: ".env" }));
-    fireEvent.click(screen.getByRole("link", { name: "main.py" }));
-
     expect(openPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/.env" });
-    expect(openPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/main.py" });
     expect(openApplication).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: .env" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: main.py" }));
-    await waitFor(() => expect(openApplication).toHaveBeenCalledTimes(2));
     expect(readMarkdownFile).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Source code opens in the in-app viewer on plain click.
+    fireEvent.click(screen.getByRole("link", { name: "main.py" }));
+    expect(await screen.findByRole("dialog", { name: "Code document: main.py" }))
+      .toBeInTheDocument();
+    expect(readMarkdownFile).toHaveBeenCalledWith({ path: "/repo/PwrAgent/main.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    // Alt+Click opens either file directly in the configured editor.
+    fireEvent.click(screen.getByRole("link", { name: ".env" }), { altKey: true });
+    fireEvent.click(screen.getByRole("link", { name: "main.py" }), { altKey: true });
+    await waitFor(() => expect(openApplication).toHaveBeenCalledTimes(2));
   });
 
-  it("passes local file link line and column metadata to the configured editor", async () => {
+  it("passes local file link line and column metadata to the configured editor via Alt+Click and context menu", async () => {
     const openApplication = vi.fn(async () => ({ opened: true as const }));
+    const revealPath = vi.fn(async () => ({ opened: true as const }));
+    const copyText = vi.fn(async () => undefined);
 
-    render(
+    const { container } = render(
       <ThreadMarkdown
         applications={{
           editors: [
@@ -945,12 +953,14 @@ describe("ThreadMarkdown", () => {
             discovery: { candidates: [] },
           },
         }}
-        desktopApi={{ openApplication }}
+        desktopApi={{ openApplication, revealPath, copyText, platform: "darwin" }}
         text={"Open [source](/repo/PwrAgent/src/main.ts:12:4)."}
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in VS Code: source" }));
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
+    const link = screen.getByRole("link", { name: "source" });
+    fireEvent.click(link, { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -961,6 +971,78 @@ describe("ThreadMarkdown", () => {
         targetColumn: 4,
       });
     });
+
+    openApplication.mockClear();
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const menu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
+    expect(openApplication).toHaveBeenCalledWith({
+      applicationId: "vscode",
+      kind: "editor",
+      targetPath: "/repo/PwrAgent/src/main.ts",
+      targetLine: 12,
+      targetColumn: 4,
+    });
+
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const revealMenu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(revealMenu).getByRole("menuitem", { name: "Reveal in Finder" }));
+    expect(revealPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/src/main.ts" });
+
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const copyMenu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(copyMenu).getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("/repo/PwrAgent/src/main.ts"));
+  });
+
+  it("renders a summary with many source-code links without per-link inline editor badges", async () => {
+    const readMarkdownFile = vi.fn(async ({ path }: { path: string }) => ({
+      path,
+      content: "line 1\nline 2\nline 3\nline 4\nline 5\n",
+    }));
+    const files = Array.from({ length: 16 }, (_, index) =>
+      `[module-${index}.tsx](/repo/src/module-${index}.tsx#L2-L4)`
+    ).join(", ");
+    const { container } = render(
+      <ThreadMarkdown
+        applications={{
+          editors: [
+            {
+              id: "vscode",
+              kind: "editor",
+              name: "VS Code",
+              source: "application",
+              appPath: "/Applications/Visual Studio Code.app",
+              canOpenWorkspace: true,
+            },
+          ],
+          terminals: [],
+          preferredEditorId: { value: "vscode", source: "config" },
+          preferredTerminalId: { value: "", source: "default" },
+          gh: {
+            enabled: { value: false, source: "default" },
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+          git: {
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+        }}
+        desktopApi={{ readMarkdownFile, openApplication: vi.fn(async () => ({ opened: true as const })) }}
+        text={`Updated ${files}.`}
+      />,
+    );
+
+    expect(container.querySelectorAll(".thread-markdown__editor-link")).toHaveLength(0);
+    expect(container.querySelectorAll(".app-icon")).toHaveLength(0);
+    expect(screen.getAllByRole("link")).toHaveLength(16);
+
+    fireEvent.click(screen.getByRole("link", { name: "module-3.tsx" }));
+    const dialog = await screen.findByRole("dialog", { name: "Code document: module-3.tsx" });
+    expect(
+      [...dialog.querySelectorAll('[data-state="target"]')].map((line) => line.getAttribute("data-line")),
+    ).toEqual(["2", "3", "4"]);
   });
 
   it("keeps bare repo paths and domain-like markdown filenames as plain text", () => {
@@ -1624,6 +1706,8 @@ describe("ThreadMarkdown", () => {
 
     const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
     expect(inlineCopyButton.tagName).toBe("SPAN");
+    fireEvent.focus(inlineCopyButton);
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
     fireEvent.keyDown(inlineCopyButton, { key: "Enter" });
 
     await waitFor(() => {
@@ -1631,6 +1715,69 @@ describe("ThreadMarkdown", () => {
     });
     expect(screen.getByRole("button", { name: "Copied inline code" }))
       .toBeInTheDocument();
+  });
+
+  it("clears focus on pointer click of inline code and ignores non-collapsed text selections", async () => {
+    const desktopCopyText = vi.fn(async () => undefined);
+
+    render(
+      <ThreadMarkdown
+        desktopApi={{ copyText: desktopCopyText }}
+        text={"Inspect `test/transcript-scroll-detach-base` carefully."}
+      />,
+    );
+
+    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+    const codeNode = screen.getByText("test/transcript-scroll-detach-base", { selector: "code" });
+
+    // A non-collapsed text drag selection across inline code must not trigger click-to-copy.
+    const range = document.createRange();
+    range.setStart(codeNode.firstChild!, 0);
+    range.setEnd(codeNode.firstChild!, 4);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent.click(inlineCopyButton, { detail: 1 });
+    expect(desktopCopyText).not.toHaveBeenCalled();
+
+    // A normal pointer click copies and immediately blurs so no sticky focus state remains.
+    selection?.removeAllRanges();
+    fireEvent.pointerDown(inlineCopyButton);
+    inlineCopyButton.focus();
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "pointer");
+    fireEvent.click(inlineCopyButton, { detail: 1 });
+
+    await waitFor(() => {
+      expect(desktopCopyText).toHaveBeenCalledWith("test/transcript-scroll-detach-base");
+    });
+    expect(document.activeElement).not.toBe(inlineCopyButton);
+  });
+
+  it("preserves keyboard focus origin after right-click or cancelled touch on copy controls", () => {
+    render(
+      <ThreadMarkdown
+        desktopApi={{ copyText: vi.fn(async () => undefined) }}
+        text={"Inspect `test/right-click-focus` carefully."}
+      />,
+    );
+
+    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+
+    // Right-clicking an unfocused control must not taint a subsequent Tab focus.
+    fireEvent.pointerDown(inlineCopyButton, { button: 2, pointerType: "mouse" });
+    inlineCopyButton.focus();
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
+
+    // Right-clicking an already keyboard-focused control keeps keyboard focus origin.
+    fireEvent.pointerDown(inlineCopyButton, { button: 2, pointerType: "mouse" });
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
+
+    // A cancelled touch gesture must clear pointer state before the next Tab focus.
+    inlineCopyButton.blur();
+    fireEvent.pointerDown(inlineCopyButton, { button: 0, pointerType: "touch" });
+    fireEvent.pointerCancel(inlineCopyButton, { pointerType: "touch" });
+    inlineCopyButton.focus();
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
   });
 
   it("renders long fenced code blocks without expand controls", () => {
@@ -3063,5 +3210,223 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     });
     expect(getCachedSyntaxHighlight(`${prefix2}\n`, "typescript")).toBeUndefined();
     expect(getCachedSyntaxHighlight(`${finalCode}\n`, "typescript")).toBeUndefined();
+  });
+
+  it("applies RTL/auto block directionality to Arabic and Hebrew prose while keeping code LTR-isolated", () => {
+    const markdown = [
+      "# عنوان رئيسي",
+      "",
+      "## כותרת משנית",
+      "",
+      "استخدم الأمر `pnpm lint:oxlint` للتحقق من القواعد.[^1]",
+      "",
+      "`npm test` يفشل عند تشغيل الاختبار.",
+      "",
+      "> هذا اقتباس عربي طويل",
+      ">",
+      "> مع فقرة ثانية",
+      "",
+      "- عنصر أول",
+      "- عنصر ثاني",
+      "",
+      "1. שלב ראשון",
+      "2. שלב שני",
+      "",
+      "- [x] مهمة مكتملة",
+      "- [ ] مهمة قيد التنفيذ",
+      "",
+      "| المعرّف | الحالة | الوصف |",
+      "| --- | --- | --- |",
+      "| 1 | جاهز | نص عربي مع `code()` |",
+      "",
+      "| Script | Sample |",
+      "| --- | --- |",
+      "| Arabic | مرحبا بالعالم |",
+      "| Hebrew | שלום עולם |",
+      "| CJK | 日本語のテキスト |",
+      "",
+      "```ts",
+      "const value = 42;",
+      "```",
+      "",
+      "[^1]: نص الحاشية العربية.",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(container.querySelector("h1")).toHaveAttribute("dir", "auto");
+    expect(container.querySelector("h2")).toHaveAttribute("dir", "auto");
+
+    const paragraphs = Array.from(container.querySelectorAll("p.transcript-message__paragraph"));
+    expect(paragraphs.length).toBeGreaterThanOrEqual(4);
+    for (const paragraph of paragraphs) {
+      expect(paragraph).toHaveAttribute("dir", "auto");
+    }
+
+    const blockquote = container.querySelector("blockquote.transcript-message__blockquote");
+    expect(blockquote).toHaveAttribute("dir", "rtl");
+
+    const lists = Array.from(container.querySelectorAll("ul.transcript-message__list"));
+    expect(lists).toHaveLength(2);
+    expect(lists[0]).toHaveAttribute("dir", "rtl");
+    expect(lists[1]).toHaveAttribute("dir", "rtl");
+
+    const orderedLists = Array.from(container.querySelectorAll("ol.transcript-message__list"));
+    expect(orderedLists.length).toBeGreaterThanOrEqual(2);
+    expect(orderedLists[0]).toHaveAttribute("dir", "rtl");
+    // Footnotes <ol> and its loose <li><p>...</p></li> also resolve to RTL.
+    const footnoteList = container.querySelector("section[data-footnotes] ol");
+    expect(footnoteList).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("section[data-footnotes] li")).toHaveAttribute("dir", "rtl");
+
+    // Tight list items keep dir="auto".
+    expect(lists[0]?.querySelector("li")).toHaveAttribute("dir", "auto");
+
+    // Inline code wrappers and <code> elements stay isolated LTR so leading code
+    // spans never hijack an RTL paragraph's base direction.
+    const inlineCodeWrappers = Array.from(
+      container.querySelectorAll(".transcript-message__inline-code"),
+    );
+    expect(inlineCodeWrappers.length).toBeGreaterThanOrEqual(3);
+    for (const wrapper of inlineCodeWrappers) {
+      expect(wrapper).toHaveAttribute("dir", "ltr");
+      expect(wrapper.querySelector("code.transcript-message__code")).toHaveAttribute("dir", "ltr");
+    }
+
+    // Pure Arabic table resolves its wrapper to RTL; English-header multi-script
+    // table keeps its wrapper LTR while every <th>/<td> uses dir="auto".
+    const tableWraps = Array.from(container.querySelectorAll(".thread-markdown__table-wrap"));
+    expect(tableWraps).toHaveLength(2);
+    expect(tableWraps[0]).toHaveAttribute("dir", "rtl");
+    expect(tableWraps[1]).toHaveAttribute("dir", "ltr");
+
+    for (const cell of container.querySelectorAll("th.thread-markdown__th, td.thread-markdown__td")) {
+      expect(cell).toHaveAttribute("dir", "auto");
+    }
+  });
+
+  it("re-syncs RTL table scroll edges when streaming direction changes and skips getComputedStyle on explicit-dir scrolls", () => {
+    let scrollLeft = 0;
+    const neutralTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | 30 |",
+    ].join("\n");
+    const arabicTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | مرحبا |",
+    ].join("\n");
+
+    const { container, rerender } = render(<ThreadMarkdown text={neutralTable} />);
+    const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+    const scroller = container.querySelector<HTMLDivElement>(".thread-markdown__table-scroll")!;
+    expect(wrap).toHaveAttribute("dir", "auto");
+
+    Object.defineProperties(scroller, {
+      clientWidth: { configurable: true, get: () => 300 },
+      scrollWidth: { configurable: true, get: () => 640 },
+      scrollLeft: { configurable: true, get: () => scrollLeft },
+    });
+
+    // Establish initial overflow edges while the table is still direction-neutral.
+    fireEvent.scroll(scroller);
+    expect(wrap).not.toHaveAttribute("data-scroll-left");
+    expect(wrap).toHaveAttribute("data-scroll-right", "true");
+
+    // When Arabic text arrives mid-stream, dir flips to "rtl" and horizontal
+    // edges must re-sync immediately without waiting for a scroll/resize event.
+    rerender(<ThreadMarkdown text={arabicTable} />);
+    expect(wrap).toHaveAttribute("dir", "rtl");
+    expect(wrap).toHaveAttribute("data-scroll-left", "true");
+    expect(wrap).not.toHaveAttribute("data-scroll-right");
+
+    // Subsequent scrolls on an explicit dir="rtl" table must not invoke getComputedStyle.
+    const getComputedStyleSpy = vi.spyOn(window, "getComputedStyle");
+    try {
+      for (let step = 1; step <= 8; step += 1) {
+        scrollLeft = -step * 20;
+        fireEvent.scroll(scroller);
+      }
+      expect(getComputedStyleSpy).not.toHaveBeenCalled();
+      expect(wrap).toHaveAttribute("data-scroll-right", "true");
+    } finally {
+      getComputedStyleSpy.mockRestore();
+    }
+  });
+
+  it("isolates skill chips and directory chips as LTR inside RTL sentences", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={[
+          `[$release](${skillPath}) نفّذ خطوات الإطلاق في`,
+          "[@PwrAgnt](/Users/fixture-user/pwrdrvr/PwrAgnt).",
+        ].join(" ")}
+      />,
+    );
+
+    const paragraph = container.querySelector("p.transcript-message__paragraph");
+    const skillChip = container.querySelector("[data-skill-chip]");
+    const dirChip = container.querySelector(".directory-chip");
+    expect(paragraph).toHaveAttribute("dir", "auto");
+    expect(skillChip).toHaveAttribute("dir", "ltr");
+    expect(dirChip).toHaveAttribute("dir", "ltr");
+  });
+
+  it("resolves enclosing blockquote, list, and table containers to RTL when starting with skill or directory chips", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const markdown = [
+      `> [$release](${skillPath}) نفّذ خطوات الإطلاق.`,
+      "",
+      `- [@PwrAgnt](~/pwrdrvr/PwrAgnt) راجع تغييرات المستودع`,
+      "",
+      "| المعرّف | الوصف |",
+      "| --- | --- |",
+      `| [$release](${skillPath}) إطلاق | جاهز |`,
+    ].join("\n");
+
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={markdown}
+      />,
+    );
+
+    expect(container.querySelector("blockquote.transcript-message__blockquote"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".thread-markdown__table-wrap"))
+      .toHaveAttribute("dir", "rtl");
+  });
+
+  it("resolves a tight list item with a leading fenced code block to RTL while keeping the code block LTR", () => {
+    const markdown = [
+      "- ```ts",
+      "  const x = 1;",
+      "  ```",
+      "  مرحبا بالعالم",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+    expect(container.querySelector("ul.transcript-message__list")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list > li")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".transcript-codeblock")).toHaveAttribute("dir", "ltr");
   });
 });

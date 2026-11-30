@@ -39,16 +39,18 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
   const configuredGit = gitCommandPreference(process.env);
   const discoveryOverrides = hasGitDiscoveryOverrides();
   const requiresGitDiscovery = Boolean(configuredGit || discoveryOverrides);
+  const hasLoaderOverrides = () => Object.keys(process.env).some((key) => /^(?:DYLD_|LD_|GIT_TEST_)/.test(key));
   // An explicit selection of this package's Git can use the same negative
-  // discovery evidence as the default. A custom executable may redirect
-  // even missing paths, so keep probing every path for custom selections.
+  // discovery evidence as the default during recovery. A custom executable
+  // may redirect even missing paths to a repository with a journal.
   const selectsPackagedGit = () => configuredGit !== undefined && isPackagedBundledGit(configuredGit)
-    && gitCommandPreference(process.env) === configuredGit && !hasGitDiscoveryOverrides()
-    && !Object.keys(process.env).some((key) => /^(?:DYLD_|LD_|GIT_TEST_)/.test(key));
+    && gitCommandPreference(process.env) === configuredGit && !hasGitDiscoveryOverrides() && !hasLoaderOverrides();
   const usePackagedDiscoveryHints = process.platform !== "win32" && selectsPackagedGit();
   const usePackagedRecoveryHints = purpose === "recovery" && usePackagedDiscoveryHints;
-  // A selected executable can be a wrapper. Its Git result is required on
-  // the first read and retained only while the environment and disk agree.
+  const usesBundledRecovery = () => purpose === "recovery" && process.platform !== "win32"
+    && (requiresGitDiscovery ? usePackagedRecoveryHints && selectsPackagedGit() : !getSelectedManagedGit())
+    && !hasLoaderOverrides();
+  // Keep Git-backed checkout facts only while the environment and disk agree.
   const installedGitVersion = configuredGit && !discoveryOverrides && !Object.keys(process.env).some((key) =>
     /^GIT_(?:CONFIG(?:_|$)|TEST_|NAMESPACE$|OBJECT_DIRECTORY$)/i.test(key))
     ? createHash("sha256").update(JSON.stringify([configuredGit, Object.entries(process.env).sort()])).digest("hex")
@@ -60,7 +62,7 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
   function possiblyLossyPath(value: string): boolean {
     // Git reads POSIX pointer paths as bytes. A replacement character can
     // represent an invalid UTF-8 byte sequence in a different path.
-    return usePackagedDiscoveryHints && value.includes("\uFFFD");
+    return value.includes("\uFFFD");
   }
 
   async function probe<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -177,6 +179,8 @@ export function createStackCheckoutHints(demand: PrMetadataDemand, purpose: "rea
     installedGitVersion,
     gitEnvironmentVersion,
     packagedDiscoveryHintVersion: () => usePackagedDiscoveryHints && selectsPackagedGit() ? gitEnvironmentVersion() : undefined,
+    sidebarDiscoveryHintVersion: () => configuredGit !== undefined && !hasLoaderOverrides() ? gitEnvironmentVersion() : undefined,
+    recoveryGroupingVersion: () => usesBundledRecovery() ? gitEnvironmentVersion() : undefined,
     async checkoutIdentity(cwd: string) {
       const env = process.env;
       if (!gitEnvironmentVersion()) return undefined;

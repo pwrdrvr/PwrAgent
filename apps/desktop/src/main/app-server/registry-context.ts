@@ -21,7 +21,7 @@ export type RegistryUsageStore = Pick<BackendRegistryOverlayStoreLike,
   | "readThreadTurnUsageLines"
   | "readPricingHistoryRevision"
   | "readThreadSpendMicros"
-  | "listThreadCompactions" | "readLatestThreadCompactionAt" | "recordThreadCompaction" | "readLatestThreadUsageModel"
+  | "listThreadCompactions" | "readLatestThreadCompactionAt" | "readThreadContextWindow" | "recordThreadCompaction" | "readLatestThreadUsageModel"
   | "readThreadTokenMiserGateTotals" | "readThreadUsageSettings" | "readThreadUsageTurnTimeRepairCandidates"
   | "readTokenMiserGatePricingLines" | "repairThreadUsageTurnTimes" | "repairUnfinishedThreadUsageTurns"
 > & Partial<Pick<BackendRegistryOverlayStoreLike, "upsertThreadUsageLine" | "readThreadPricing">>;

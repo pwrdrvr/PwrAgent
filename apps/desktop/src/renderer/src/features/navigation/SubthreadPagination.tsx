@@ -23,14 +23,24 @@ export function SubthreadPagination(props: {
 }): ReactElement | null {
   const { resource } = props;
   const initialLoad = resource.loading && !resource.state.page;
+  const fromStart = (resource.state.page?.rangeStart ?? 0) > 0 && !resource.state.rebaselineRequired;
   const nothingToShow =
     !initialLoad
+    && !fromStart
     && !resource.state.rebaselineRequired
     && !resource.state.page?.nextCursor;
   if (nothingToShow) return null;
   return (
     <div role="listitem">
       {initialLoad ? <p className="sidebar-empty">Loading sub-threads…</p> : null}
+      {fromStart ? (
+        <SidebarShowMore
+          kind="reload"
+          busy={Boolean(resource.loadingMore)}
+          label={resource.id.endsWith(":viewer") ? "Show sub-threads on this machine from beginning" : "Show sub-threads from beginning"}
+          onClick={() => void props.pagedNavigation?.restart(resource.id)}
+        />
+      ) : null}
       {resource.state.rebaselineRequired ? (
         <SidebarShowMore
           kind="reload"
@@ -39,7 +49,7 @@ export function SubthreadPagination(props: {
         />
       ) : resource.state.page?.nextCursor ? (
         <SidebarShowMore
-          busy={resource.loading}
+          busy={Boolean(resource.loadingMore)}
           label={resource.id.endsWith(":viewer") ? "Load more sub-threads on this machine" : "Load more sub-threads"}
           onClick={() => void props.pagedNavigation?.loadMore(resource.id)}
         />

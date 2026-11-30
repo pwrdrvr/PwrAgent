@@ -1240,6 +1240,7 @@ const NO_THREAD_TODOS: ThreadTodo[] = [];
 
 export function ThreadView(props: ThreadViewProps) {
   const incrementalMarkdownRenderer = useIncrementalMarkdownRenderer();
+  const [launchpadMachineSlot, setLaunchpadMachineSlot] = useState<HTMLSpanElement | null>(null);
   const [pendingActivityEntry, setPendingActivityEntry] =
     useState<AppServerThreadActivityEntry>();
   // MCP status, warnings and model routing: one row per kind of notice, so
@@ -2820,6 +2821,28 @@ export function ThreadView(props: ThreadViewProps) {
         return;
       }
 
+      if (event.notification.method === "hook/completed") {
+        const notice: ProtocolActivityNotice = {
+          method: "hook/completed",
+          params: event.notification.params as unknown as Record<string, unknown>,
+        };
+        const turn = buildLiveTurnMetadata({
+          turnId: liveNotificationTurnId(
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : undefined,
+          ),
+          activeTurnStartedAt: props.activeTurnStartedAt,
+        });
+        updatePendingProtocolActivityEntries((current) =>
+          applyProtocolActivityNotice(current, notice, {
+            threadId: selectedThread.id,
+            ...(turn ? { turn } : {}),
+          })
+        );
+        return;
+      }
+
       if (
         event.notification.method === "turn/modelRerouted"
         || event.notification.method === "turn/verificationRequested"
@@ -3049,6 +3072,7 @@ export function ThreadView(props: ThreadViewProps) {
           onProviderSelected: props.onProviderSelected,
           launchpad: composerLaunchpad,
           launchpadMachine: props.launchpadMachine,
+          launchpadMachineChipHost: launchpadMachineSlot,
           launchpadComposerScopeKey: props.pendingLaunchpadCreation?.composerScopeKey,
           launchpadMaterializing,
           launchpadError: props.launchpadError,
@@ -3282,6 +3306,7 @@ export function ThreadView(props: ThreadViewProps) {
     contextRailPinned,
     onToggleSidebar,
     onContextRailPinnedChange,
+    setLaunchpadMachineSlot,
     integratedTerminal,
     rewind: threadRewindSupport ? {
       disabledReason: rewindDisabledReason
@@ -4010,6 +4035,7 @@ function renderThreadViewHeader({
   contextRailPinned,
   onToggleSidebar,
   onContextRailPinnedChange,
+  setLaunchpadMachineSlot,
   rewind,
   integratedTerminal,
 }: {
@@ -4022,6 +4048,7 @@ function renderThreadViewHeader({
   contextRailPinned: boolean;
   onToggleSidebar: () => void;
   onContextRailPinnedChange: (pinned: boolean) => void;
+  setLaunchpadMachineSlot: (element: HTMLSpanElement | null) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
   integratedTerminal: ComposerTerminalToggleProps | undefined;
 }) {
@@ -4117,6 +4144,7 @@ function renderThreadViewHeader({
       // The composer's source row names the parent; the breadcrumb only says
       // what is being made.
       title={composerLaunchpad.parentThreadId ? "New sub-thread" : "New thread"}
+      machineSlotRef={props.launchpadMachine ? setLaunchpadMachineSlot : undefined}
     />
   ) : (
     <ThreadHeader

@@ -5,6 +5,10 @@ import type {
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
+import type {
   ResourceCheckoutActionRequest, ResourceCheckoutActionResult, ResourceCheckoutsSnapshot, ResourceCheckoutsChangedEvent, ResourceCheckoutsWindowFocus, ResourceThreadRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -107,16 +111,34 @@ import type {
 import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
+  AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+  AGENT_LIST_CODEX_HOOKS_CHANNEL,
 } from "../shared/ipc";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import {
+  THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
+  THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
+  THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL,
+  THREAD_GIT_SWITCH_BRANCH_CHANNEL,
+} from "../shared/ipc";
 import type {
   ReadWorktreeReflinkCapabilitiesRequest,
   ReadWorktreeReflinkCapabilitiesResponse,
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL, NATIVE_VOICE_STOP_CHANNEL,
   NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
@@ -341,6 +363,10 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  ListCodexHooksResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -1350,6 +1376,7 @@ import {
   NAVIGATION_SET_THREAD_PIN_CHANNEL,
   NAVIGATION_SET_THREAD_SETTLED_CHANNEL,
   NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL,
+  NAVIGATION_SET_THREAD_SNOOZE_CHANNEL,
   NAVIGATION_SET_THREAD_REACTION_CHANNEL,
   NAVIGATION_SET_THREAD_LOCK_CHANNEL,
   NAVIGATION_SET_THREAD_CHECKOUT_HIBERNATION_CHANNEL,
@@ -3270,6 +3297,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL, request),
   terminateBackgroundTerminal: async (request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> =>
     await ipcRenderer.invoke(AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL, request),
+  approveGuardianDeniedAction: async (
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> =>
+    await ipcRenderer.invoke(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL, request),
+  listCodexHooks: async (
+    request?: ListCodexHooksRequest,
+  ): Promise<ListCodexHooksResponse> =>
+    await ipcRenderer.invoke(AGENT_LIST_CODEX_HOOKS_CHANNEL, request),
   stopCodexEnvironmentAction: async (
     request: StopCodexEnvironmentActionRequest,
   ): Promise<StopCodexEnvironmentActionResponse> =>
@@ -3431,6 +3466,10 @@ const desktopApi = Object.freeze({
     request: SettleDirectoryUnpinnedRequest,
   ): Promise<SettleDirectoryUnpinnedResponse> =>
     await ipcRenderer.invoke(NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL, request),
+  setThreadSnooze: async (
+    request: SetThreadSnoozeRequest,
+  ): Promise<SetThreadSnoozeResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_SET_THREAD_SNOOZE_CHANNEL, request),
   accessAgentMemory: async (request: AgentMemoryRequest): Promise<AgentMemoryResult> =>
     await ipcRenderer.invoke(AGENT_MEMORY_CHANNEL, request),
   setThreadAgent: async (
@@ -3656,6 +3695,22 @@ const desktopApi = Object.freeze({
     request: RunWorktreeReflinkRequest,
   ): Promise<RunWorktreeReflinkResponse> =>
     await ipcRenderer.invoke(WORKTREE_REFLINK_RUN_CHANNEL, request),
+  switchThreadBranch: async (
+    request: SwitchThreadBranchRequest,
+  ): Promise<SwitchThreadBranchResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_SWITCH_BRANCH_CHANNEL, request),
+  readThreadCommitPushPlan: async (
+    request: ReadThreadCommitPushPlanRequest,
+  ): Promise<ReadThreadCommitPushPlanResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL, request),
+  draftThreadCommitMessage: async (
+    request: DraftThreadCommitMessageRequest,
+  ): Promise<DraftThreadCommitMessageResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL, request),
+  commitAndPushThread: async (
+    request: CommitAndPushThreadRequest,
+  ): Promise<CommitAndPushThreadResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_COMMIT_AND_PUSH_CHANNEL, request),
   getGhStatus: async (request?: GetGhStatusRequest): Promise<GhStatus> =>
     await invokeWithStartupProfileTiming(
       "getGhStatus",
@@ -4299,6 +4354,10 @@ const desktopApi = Object.freeze({
     ipcRenderer.send(APP_MENU_POPUP_CHANNEL, request);
   },
   platform: process.platform,
+  systemVersion:
+    typeof process.getSystemVersion === "function"
+      ? process.getSystemVersion()
+      : undefined,
   versions: {
     chrome: process.versions.chrome,
     electron: process.versions.electron,

@@ -1,3 +1,4 @@
+import { splitGraphemes } from "@pwragent/shared/text-graphemes";
 import type { DiffRow } from "../../../../shared/unified-diff";
 import type { SyntaxToken } from "./syntax-highlight";
 
@@ -45,6 +46,53 @@ export function computeIntralineSpans(
     return undefined;
   }
 
+  const boundaries = isSimpleAscii(removedText) && isSimpleAscii(addedText)
+    ? computeAsciiDiffBounds(removedText, addedText)
+    : computeGraphemeDiffBounds(removedText, addedText);
+  if (!boundaries) {
+    return undefined;
+  }
+
+  const { removedChangeStart, removedChangeEnd, addedChangeStart, addedChangeEnd } = boundaries;
+  const unchangedChars = removedChangeStart + (removedText.length - removedChangeEnd);
+  if (unchangedChars === 0) {
+    return undefined;
+  }
+
+  const removedChangedLen = removedChangeEnd - removedChangeStart;
+  const addedChangedLen = addedChangeEnd - addedChangeStart;
+  const maxLen = Math.max(removedText.length, addedText.length);
+  if (
+    removedChangedLen / maxLen > MAX_CHANGED_RATIO
+    && addedChangedLen / maxLen > MAX_CHANGED_RATIO
+  ) {
+    return undefined;
+  }
+
+  return {
+    removed: buildSpans(removedText, removedChangeStart, removedChangeEnd),
+    added: buildSpans(addedText, addedChangeStart, addedChangeEnd),
+  };
+}
+
+type DiffBounds = {
+  removedChangeStart: number;
+  removedChangeEnd: number;
+  addedChangeStart: number;
+  addedChangeEnd: number;
+};
+
+function isSimpleAscii(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0x80 || code === 0x0d || code === 0x0a) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeAsciiDiffBounds(removedText: string, addedText: string): DiffBounds {
   let prefix = 0;
   const minLen = Math.min(removedText.length, addedText.length);
   while (prefix < minLen && removedText.charCodeAt(prefix) === addedText.charCodeAt(prefix)) {
@@ -60,40 +108,52 @@ export function computeIntralineSpans(
     suffix += 1;
   }
 
-  // Avoid splitting surrogate pairs at prefix/suffix boundaries in either string.
-  if (
-    prefix > 0
-    && (isLowSurrogate(removedText.charCodeAt(prefix))
-      || isLowSurrogate(addedText.charCodeAt(prefix)))
+  return {
+    removedChangeStart: prefix,
+    removedChangeEnd: removedText.length - suffix,
+    addedChangeStart: prefix,
+    addedChangeEnd: addedText.length - suffix,
+  };
+}
+
+function computeGraphemeDiffBounds(
+  removedText: string,
+  addedText: string,
+): DiffBounds | undefined {
+  const removedClusters = splitGraphemes(removedText);
+  const addedClusters = splitGraphemes(addedText);
+  const minClusters = Math.min(removedClusters.length, addedClusters.length);
+
+  let prefixClusters = 0;
+  let prefixChars = 0;
+  while (
+    prefixClusters < minClusters
+    && removedClusters[prefixClusters] === addedClusters[prefixClusters]
   ) {
-    prefix -= 1;
-  }
-  if (
-    suffix > 0
-    && (isLowSurrogate(removedText.charCodeAt(removedText.length - suffix))
-      || isLowSurrogate(addedText.charCodeAt(addedText.length - suffix)))
-  ) {
-    suffix -= 1;
+    prefixChars += removedClusters[prefixClusters]!.length;
+    prefixClusters += 1;
   }
 
-  const unchangedChars = prefix + suffix;
-  if (unchangedChars === 0) {
-    return undefined;
+  let suffixClusters = 0;
+  let suffixChars = 0;
+  while (
+    suffixClusters < minClusters - prefixClusters
+    && removedClusters[removedClusters.length - 1 - suffixClusters]
+      === addedClusters[addedClusters.length - 1 - suffixClusters]
+  ) {
+    suffixChars += removedClusters[removedClusters.length - 1 - suffixClusters]!.length;
+    suffixClusters += 1;
   }
 
-  const removedChangedLen = removedText.length - unchangedChars;
-  const addedChangedLen = addedText.length - unchangedChars;
-  const maxLen = Math.max(removedText.length, addedText.length);
-  if (
-    removedChangedLen / maxLen > MAX_CHANGED_RATIO
-    && addedChangedLen / maxLen > MAX_CHANGED_RATIO
-  ) {
+  if (prefixChars === 0 && suffixChars === 0) {
     return undefined;
   }
 
   return {
-    removed: buildSpans(removedText, prefix, removedText.length - suffix),
-    added: buildSpans(addedText, prefix, addedText.length - suffix),
+    removedChangeStart: prefixChars,
+    removedChangeEnd: removedText.length - suffixChars,
+    addedChangeStart: prefixChars,
+    addedChangeEnd: addedText.length - suffixChars,
   };
 }
 
@@ -109,10 +169,6 @@ function buildSpans(text: string, changeStart: number, changeEnd: number): Intra
     spans.push({ text: text.slice(changeEnd), changed: false });
   }
   return spans;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /**
@@ -258,18 +314,25 @@ export function mergeSyntaxAndIntraline(
   intralineSpans: readonly IntralineSpan[] | undefined,
   fallbackText: string,
 ): MergedDiffToken[] {
-  if (!syntaxTokens || syntaxTokens.length === 0) {
-    if (!intralineSpans || intralineSpans.length === 0) {
+  const validSyntax = syntaxTokens && syntaxTokens.length > 0 && tokensMatchText(syntaxTokens, fallbackText)
+    ? syntaxTokens
+    : undefined;
+  const validSpans = intralineSpans && intralineSpans.length > 0 && spansMatchText(intralineSpans, fallbackText)
+    ? intralineSpans
+    : undefined;
+
+  if (!validSyntax) {
+    if (!validSpans) {
       return [{ content: fallbackText }];
     }
-    return intralineSpans.map((span) => ({
+    return validSpans.map((span) => ({
       content: span.text,
       ...(span.changed ? { changed: true } : {}),
     }));
   }
 
-  if (!intralineSpans || intralineSpans.length === 0) {
-    return syntaxTokens.map((token) => ({ ...token }));
+  if (!validSpans) {
+    return validSyntax.map((token) => ({ ...token }));
   }
 
   const merged: MergedDiffToken[] = [];
@@ -278,9 +341,9 @@ export function mergeSyntaxAndIntraline(
   let spanIndex = 0;
   let spanOffset = 0;
 
-  while (tokenIndex < syntaxTokens.length && spanIndex < intralineSpans.length) {
-    const token = syntaxTokens[tokenIndex]!;
-    const span = intralineSpans[spanIndex]!;
+  while (tokenIndex < validSyntax.length && spanIndex < validSpans.length) {
+    const token = validSyntax[tokenIndex]!;
+    const span = validSpans[spanIndex]!;
     const tokenRemaining = token.content.length - tokenOffset;
     const spanRemaining = span.text.length - spanOffset;
 
@@ -308,20 +371,29 @@ export function mergeSyntaxAndIntraline(
     spanOffset += take;
   }
 
-  // Drain any remaining syntax tokens if lengths differed defensively.
-  while (tokenIndex < syntaxTokens.length) {
-    const token = syntaxTokens[tokenIndex]!;
-    if (tokenOffset < token.content.length) {
-      merged.push({
-        content: token.content.slice(tokenOffset),
-        ...(token.color ? { color: token.color } : {}),
-        ...(token.italic ? { italic: true } : {}),
-        ...(token.bold ? { bold: true } : {}),
-      });
-    }
-    tokenIndex += 1;
-    tokenOffset = 0;
-  }
-
   return merged;
+}
+
+function tokensMatchText(tokens: readonly SyntaxToken[], expected: string): boolean {
+  let offset = 0;
+  for (const token of tokens) {
+    const { content } = token;
+    if (offset + content.length > expected.length || !expected.startsWith(content, offset)) {
+      return false;
+    }
+    offset += content.length;
+  }
+  return offset === expected.length;
+}
+
+function spansMatchText(spans: readonly IntralineSpan[], expected: string): boolean {
+  let offset = 0;
+  for (const span of spans) {
+    const { text } = span;
+    if (offset + text.length > expected.length || !expected.startsWith(text, offset)) {
+      return false;
+    }
+    offset += text.length;
+  }
+  return offset === expected.length;
 }

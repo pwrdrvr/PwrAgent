@@ -64,7 +64,7 @@ export type PanelPosition = {
   top: number;
   left: number;
   width: number;
-  maxHeight: number;
+  height: number;
   /** Pinned by its bottom edge above the trigger, so it grows upward. */
   flipped: boolean;
 };
@@ -98,21 +98,21 @@ export function placePanel(trigger: DOMRect): PanelPosition {
   // drop-down reads more naturally than a drop-up.
   const flip = below < 240 && above > below;
   const available = Math.max(PANEL_MIN_USEFUL_HEIGHT, flip ? above : below);
-  const maxHeight = Math.min(PANEL_MAX_HEIGHT, available);
+  const height = Math.min(PANEL_MAX_HEIGHT, available);
   // Clamp the anchor into view as well as the size. `reposition` runs on every
   // scroll, so a trigger scrolled out of its pane would otherwise drag the
   // panel off-screen while it is still open and holding focus. The clamp is
-  // against `maxHeight`, not `available`: a trigger far above the viewport
+  // against `height`, not `available`: a trigger far above the viewport
   // leaves a huge `available`, and clamping to `floor - available` would park
   // the panel thousands of pixels off the top.
   //
   // A flipped panel is pinned by its BOTTOM edge at `top` and grows upward, so
-  // its bounds are [top - maxHeight, top]; an unflipped one occupies
-  // [top, top + maxHeight]. Hence the two different clamps.
+  // its bounds are [top - height, top]; an unflipped one occupies
+  // [top, top + height]. Hence the two different clamps.
   const top = flip
-    ? Math.min(Math.max(trigger.top - PANEL_GAP, ceiling + maxHeight), floor)
-    : Math.max(Math.min(trigger.bottom + PANEL_GAP, floor - maxHeight), ceiling);
-  return { width, left, top, maxHeight, flipped: flip };
+    ? Math.min(Math.max(trigger.top - PANEL_GAP, ceiling + height), floor)
+    : Math.max(Math.min(trigger.bottom + PANEL_GAP, floor - height), ceiling);
+  return { width, left, top, height, flipped: flip };
 }
 
 type SurfaceSection = "configured" | "channel" | "dm" | "topic" | "thread" | "other";
@@ -415,7 +415,10 @@ export function MessagingSurfacePicker(props: {
             top: position.top,
             left: position.left,
             width: position.width,
-            maxHeight: position.maxHeight,
+            // A fixed height, not a cap: a flipped panel is pinned by its
+            // bottom edge, so a panel that shrank to its filtered rows moved
+            // the search field on every keystroke. The list fills the rest.
+            height: position.height,
             // A flipped panel is pinned by its BOTTOM edge to the gap above the
             // trigger, so it grows upward as rows are added. `placePanel`
             // decided this from the rect it measured — recomputing it here

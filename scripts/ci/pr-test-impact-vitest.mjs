@@ -282,7 +282,28 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       return [...dependents(loaded.importers, file)].every((dependent) => testSidePath.test(dependent)
         || specFiles.has(dependent) || dependent.startsWith(e2eDirectory));
     };
+    select.allSpecs = () => specs
+      .map((spec) => ({ project: spec.project.name, file: fileOf(spec) }))
+      .sort((a, b) => keyOfEntry(a).localeCompare(keyOfEntry(b), "en"));
     return await callback(select);
+  } finally {
+    await ctx.close();
+  }
+}
+
+export async function listVitestSpecs(root, config = "vitest.linux-ci.mts") {
+  const ctx = await createVitest("test", {
+    root,
+    config: path.resolve(root, config),
+    watch: false,
+    run: true,
+  });
+  try {
+    const relative = (file) => path.relative(root, file).split(path.sep).join("/");
+    const specs = await ctx.globTestSpecifications();
+    return specs
+      .map((spec) => ({ project: spec.project.name, file: relative(spec.moduleId) }))
+      .sort((a, b) => keyOfEntry(a).localeCompare(keyOfEntry(b), "en"));
   } finally {
     await ctx.close();
   }

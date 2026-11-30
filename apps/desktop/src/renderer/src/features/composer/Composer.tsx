@@ -92,12 +92,13 @@ import {
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
-  QueuedThreadReferencePreview,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "./QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "./queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -469,6 +470,13 @@ import {
   useQueueSteerTooltip,
 } from "./steer-shortcut";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
+import {
+  BranchPicker,
+  buildLaunchpadBranchPickerOptions,
+  formatBranchRelativeTime,
+  normalizeSelectableLaunchpadBranch,
+  type LaunchpadBranchOption,
+} from "./BranchPicker";
 import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
@@ -628,6 +636,13 @@ export type ComposerProps = {
   launchpad?: NavigationLaunchpadDraft;
   /** Which machine the launchpad starts its thread on, and how to move it. */
   launchpadMachine?: LaunchpadMachineControl;
+  /**
+   * Title-rail slot for the launchpad machine chip. When provided as an
+   * element, the chip portals beside the backend chip where ThreadHeader
+   * names the machine afterwards; `null` waits for that slot to attach;
+   * `undefined` falls back to the Where panel.
+   */
+  launchpadMachineChipHost?: HTMLSpanElement | null;
   launchpadError?: string;
   launchpadConfigurationError?: string;
   onReloadLaunchpadConfiguration?: () => Promise<void>;
@@ -2737,309 +2752,7 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
-type LaunchpadBranchOption = {
-  name: string;
-  /** Last commit time on the branch tip, in unix seconds. */
-  lastCommitAt?: number;
-  /** Checked out by another worktree. */
-  inUse?: boolean;
-  /** The repository's currently checked-out branch. */
-  current?: boolean;
-  /** The repository's default branch (origin/HEAD, or main/master/...). */
-  isDefault?: boolean;
-  /**
-   * Display text for rows whose `name` is a sentinel rather than a branch
-   * (the handoff dialog's `"HEAD"` → "Detached HEAD"). Falls back to `name`.
-   */
-  label?: string;
-  /**
-   * Hold the row above the recency-ordered list no matter what is selected.
-   * A sentinel row has no commit date, so recency ordering would drop it in
-   * an arbitrary spot once the operator picks a real branch.
-   */
-  pinned?: boolean;
-};
-
-/**
- * Searchable branch picker for the worktree launchpad. Replaces the plain
- * dropdown with a filterable list that shows each branch's recency ("2m ago")
- * and whether it is the current branch or already in use by a worktree.
- *
- * Preserves the dropdown's a11y contract — trigger labelled "Base branch" with
- * `value`/`data-value`, a `composer-dropdown--branch` wrapper, and a
- * `role="listbox"` of `role="option"` rows — so existing tests and e2e specs
- * keep targeting it the same way.
- */
-function BranchPicker(props: {
-  ariaLabel: string;
-  className?: string;
-  disabled?: boolean;
-  id?: string;
-  onChange: (value: string) => void;
-  options: LaunchpadBranchOption[];
-  projectLabel?: string;
-  value: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const listboxId = useId();
-  const inputRef = useRef<HTMLInputElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
-
-  const normalizedQuery = query.trim().toLowerCase();
-  // Pin the anchor branches — caller-pinned sentinels, the one you'll branch
-  // off (selected), the repo default, and the checked-out branch — to the top,
-  // deduped in that priority order. Everything else follows in recency order.
-  // When the three anchors are the same branch (the common case) this is a
-  // single pinned row.
-  const { pinnedOptions, restOptions } = useMemo(() => {
-    const byName = new Map(props.options.map((option) => [option.name, option]));
-    const pinnedNames = new Set<string>();
-    const pinned: LaunchpadBranchOption[] = [];
-    const addPin = (option?: LaunchpadBranchOption): void => {
-      if (option && !pinnedNames.has(option.name)) {
-        pinnedNames.add(option.name);
-        pinned.push(option);
-      }
-    };
-    for (const option of props.options) {
-      if (option.pinned) {
-        addPin(option);
-      }
-    }
-    addPin(byName.get(props.value));
-    addPin(props.options.find((option) => option.isDefault));
-    addPin(props.options.find((option) => option.current));
-    const rest = props.options.filter((option) => !pinnedNames.has(option.name));
-    return { pinnedOptions: pinned, restOptions: rest };
-  }, [props.options, props.value]);
-
-  const matchesQuery = (option: LaunchpadBranchOption): boolean =>
-    !normalizedQuery
-    || option.name.toLowerCase().includes(normalizedQuery)
-    || Boolean(option.label?.toLowerCase().includes(normalizedQuery));
-  const visiblePinned = pinnedOptions.filter(matchesQuery);
-  const visibleRest = restOptions.filter(matchesQuery);
-  const flatVisible = [...visiblePinned, ...visibleRest];
-
-  useEffect(() => {
-    if (!open) {
-      setQuery("");
-      return;
-    }
-    setActiveIndex(0);
-    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
-
-  // The popover is anchored to the trigger, which sits near the right edge of
-  // the composer toolbar. In the launchpad, keep it inside the settings row so
-  // it cannot extend beneath the thread sidebar; dialog uses fall back to the
-  // viewport gutters. Runs before paint so there's no visible jump, and
-  // re-clamps on resize while open.
-  const menuStyle = useComposerPopoverClamp(open, menuRef);
-
-  const nowMs = Date.now();
-  const selectedOption =
-    props.options.find((option) => option.name === props.value) ??
-    props.options[0];
-
-  const commit = (name: string): void => {
-    setOpen(false);
-    setQuery("");
-    if (name !== props.value) {
-      props.onChange(name);
-    }
-  };
-
-  const handleInputKeyDown = (
-    event: ReactKeyboardEvent<HTMLInputElement>,
-  ): void => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setActiveIndex((current) =>
-        flatVisible.length === 0
-          ? 0
-          : Math.min(flatVisible.length - 1, current + 1),
-      );
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActiveIndex((current) => Math.max(0, current - 1));
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      const option = flatVisible[activeIndex];
-      if (option) {
-        commit(option.name);
-      }
-    }
-  };
-
-  const renderOption = (
-    option: LaunchpadBranchOption,
-    flatIndex: number,
-  ): ReactNode => {
-    const isSelected = option.name === props.value;
-    const relativeTime = formatBranchRelativeTime(option.lastCommitAt, nowMs);
-    return (
-      <button
-        aria-label={option.label ?? option.name}
-        aria-selected={isSelected}
-        className={[
-          "branch-picker__option",
-          flatIndex === activeIndex ? "is-active" : "",
-          isSelected ? "is-selected" : "",
-        ]
-          .filter(Boolean)
-          .join(" ")}
-        key={option.name}
-        role="option"
-        type="button"
-        onClick={() => commit(option.name)}
-        onMouseEnter={() => setActiveIndex(flatIndex)}
-      >
-        <span aria-hidden="true" className="branch-picker__option-check">
-          {isSelected ? "✓" : ""}
-        </span>
-        <span aria-hidden="true" className="branch-picker__option-icon">
-          <BranchIcon size={12} />
-        </span>
-        <span className="branch-picker__option-name">
-          {option.label ?? option.name}
-        </span>
-        {option.current ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--current"
-          >
-            Current
-          </span>
-        ) : null}
-        {option.isDefault ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--default"
-          >
-            Default
-          </span>
-        ) : null}
-        {option.inUse ? (
-          <span
-            aria-hidden="true"
-            className="branch-picker__badge branch-picker__badge--in-use"
-          >
-            In use
-          </span>
-        ) : null}
-        {relativeTime ? (
-          <span aria-hidden="true" className="branch-picker__option-time">
-            {relativeTime}
-          </span>
-        ) : null}
-      </button>
-    );
-  };
-
-  return (
-    <div
-      className={[
-        "composer-dropdown composer-dropdown--compact composer-dropdown--branch branch-picker",
-        open ? "composer-dropdown--open" : "",
-        props.className ?? "",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-      ref={ref}
-    >
-      <button
-        aria-controls={open ? listboxId : undefined}
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-label={`${props.ariaLabel}: ${selectedOption?.label ?? selectedOption?.name ?? props.value}`}
-        className="composer-dropdown__button"
-        data-value={props.value}
-        disabled={props.disabled || props.options.length === 0}
-        id={props.id}
-        type="button"
-        value={props.value}
-        onClick={() => setOpen((current) => !current)}
-      >
-        <span aria-hidden="true" className="composer-dropdown__icon">
-          <BranchIcon size={13} />
-        </span>
-        <span className="composer-dropdown__label">
-          {selectedOption?.label ?? selectedOption?.name ?? props.value}
-        </span>
-        <span aria-hidden="true" className="composer-dropdown__chevron">
-          ⌄
-        </span>
-      </button>
-      {open ? (
-        <div
-          className="branch-picker__menu"
-          ref={menuRef}
-          style={menuStyle}
-        >
-          <div className="branch-picker__search">
-            <span aria-hidden="true" className="branch-picker__search-icon">
-              <SearchIcon size={13} />
-            </span>
-            <input
-              aria-label="Find a branch"
-              className="branch-picker__search-input"
-              placeholder="Find a branch"
-              ref={inputRef}
-              type="text"
-              value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setActiveIndex(0);
-              }}
-              onKeyDown={handleInputKeyDown}
-            />
-          </div>
-          {props.projectLabel ? (
-            <div aria-hidden="true" className="branch-picker__eyebrow">
-              Branch off from <span>{props.projectLabel}</span>
-            </div>
-          ) : null}
-          <div
-            // Not bare `ariaLabel` — that name belongs to the trigger, and
-            // duplicating it makes every by-name query ambiguous while the
-            // menu is open. Mirrors ReviewBranchPicker.
-            aria-label={`${props.ariaLabel} options`}
-            className="branch-picker__list"
-            id={listboxId}
-            role="listbox"
-          >
-            {flatVisible.length === 0 ? (
-              <p className="branch-picker__empty">No branches match your filter.</p>
-            ) : (
-              <>
-                {visiblePinned.map((option, index) =>
-                  renderOption(option, index),
-                )}
-                {visiblePinned.length > 0 && visibleRest.length > 0 ? (
-                  <div
-                    aria-hidden="true"
-                    className="branch-picker__divider"
-                    role="presentation"
-                  />
-                ) : null}
-                {visibleRest.map((option, index) =>
-                  renderOption(option, visiblePinned.length + index),
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ReviewBranchPicker(props: {
+export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
@@ -4917,11 +4630,11 @@ function useComposerController(props: ComposerProps) {
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued): QueuedReorderRow => ({
       id: queued.id,
-      title: queued.title ?? formatDraftPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, scheduleNow, ownerCanMoveQueuedTurns),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns],
+    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -13996,6 +13709,7 @@ function useComposerController(props: ComposerProps) {
       {pendingSteer ? (
         <div
           className="composer__queued composer__queued--steer"
+          role="group"
           aria-label="Pending steer message"
         >
           <div className="composer__queued-copy">
@@ -14009,7 +13723,7 @@ function useComposerController(props: ComposerProps) {
                     : "Pending steer"}
             </span>
             <span className="composer__queued-text">
-              <QueuedThreadReferencePreview text={formatDraftPreview(pendingSteer)} />
+              <QueuedMessagePreview text={formatDraftPreview(pendingSteer)} />
             </span>
           </div>
           <QueuedImageAttachments
@@ -14055,6 +13769,7 @@ function useComposerController(props: ComposerProps) {
       {queuedPermissionLabel ? (
         <div
           className="composer__queued composer__queued--permissions"
+          role="group"
           aria-label="Queued permissions change"
         >
           <div className="composer__queued-copy">
@@ -14092,6 +13807,7 @@ function useComposerController(props: ComposerProps) {
       {prAutoDispatchPending ? (
         <div
           className="composer__queued composer__queued--scheduled"
+          role="group"
           aria-label="Scheduled PR auto-fix"
         >
           <div className="composer__queued-copy">
@@ -14182,7 +13898,11 @@ function useComposerController(props: ComposerProps) {
           : undefined;
         const failed = Boolean(queued.errorMessage || queued.manualReleaseRequired);
         const movable = queuedReorder.canMove(queued.id);
-        const queuedTitle = queued.title ?? formatDraftPreview(queued);
+        const queuedRawPreview = formatDraftPreview(queued);
+        const queuedTitle =
+          queuedReorderRows[index]?.title
+          ?? queued.title
+          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview, threadLinks);
 
         return (
           <div
@@ -14205,6 +13925,7 @@ function useComposerController(props: ComposerProps) {
             data-queued-reorder-id={queued.id}
             onKeyDown={(event) => queuedReorder.onKeyDown(event, queued.id)}
             onPointerDown={(event) => queuedReorder.onPointerDown(event, queued.id)}
+            role="group"
             aria-label={
               queued.paused && queued.holdReason
                 ? index === 0
@@ -14471,7 +14192,7 @@ function useComposerController(props: ComposerProps) {
                   queued.title ? "" : "composer__queued-text--raw",
                 ].filter(Boolean).join(" ")}
               >
-                {queued.title ?? <QueuedThreadReferencePreview text={queuedTitle} />}
+                {queued.title ?? <QueuedMessagePreview text={queuedRawPreview} />}
               </span>
             </QueuedMessageInspector>
           </div>
@@ -14511,6 +14232,7 @@ function useComposerController(props: ComposerProps) {
       hasVisibleAttachments ? (
         <div
           className="composer__attachments"
+          role="group"
           aria-label={
             visibleFileAttachments.length > 0 || pdfPreviewReferences.length > 0
               ? "Attachments"
@@ -16377,6 +16099,34 @@ function useComposerController(props: ComposerProps) {
     return branch ? `local checkout on ${branch}` : "local checkout";
   }
 
+  function renderLaunchpadMachineChip(): ReactNode {
+    if (!props.launchpad || !launchpadMachine) return null;
+    return (
+      <LaunchpadMachineChip
+        control={launchpadMachine}
+        disabled={launchpadSubmitting}
+        menuPlacement="below"
+        onRetarget={(instanceId) => {
+          void (async () => {
+            const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
+            const plan = await launchpadMachine.planRetarget?.(instanceId);
+            // The peer read can take a while. A draft only follows the
+            // operator if they are still on the launchpad it came from.
+            if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
+              return;
+            }
+            // The draft moves to the picked machine's launchpad.
+            prepareDraftRetarget(
+              plan.directoryKey,
+              instanceId ? { scope: "remote", instanceId } : undefined,
+            );
+            await plan.open();
+          })();
+        }}
+      />
+    );
+  }
+
   function renderLaunchpadWhere(): ReactNode {
     if (!props.launchpad) return null;
     const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
@@ -16489,30 +16239,9 @@ function useComposerController(props: ComposerProps) {
             </div>
           ) : null}
         </ComposerWhereSection>
-        {launchpadMachine ? (
+        {launchpadMachine && props.launchpadMachineChipHost === undefined ? (
           <ComposerWhereSection label="Machine">
-            <LaunchpadMachineChip
-              control={launchpadMachine}
-              disabled={launchpadSubmitting}
-              menuPlacement="below"
-              onRetarget={(instanceId) => {
-                void (async () => {
-                  const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
-                  const plan = await launchpadMachine.planRetarget?.(instanceId);
-                  // The peer read can take a while. A draft only follows the
-                  // operator if they are still on the launchpad it came from.
-                  if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
-                    return;
-                  }
-                  // The draft moves to the picked machine's launchpad.
-                  prepareDraftRetarget(
-                    plan.directoryKey,
-                    instanceId ? { scope: "remote", instanceId } : undefined,
-                  );
-                  await plan.open();
-                })();
-              }}
-            />
+            {renderLaunchpadMachineChip()}
           </ComposerWhereSection>
         ) : null}
         {launchpadCodexEnvironmentOptions.length > 0 ? (
@@ -16703,7 +16432,7 @@ function useComposerController(props: ComposerProps) {
             // A thread's pill never names its provider, and without a model
             // list the pill (if any) holds only effort, so the provider
             // stays as a plain fact.
-            <span className="composer__fixed-value" aria-label="Provider">
+            <span className="composer__fixed-value">
               {formatOwnerProviderLabel(props.thread.source, props.thread.model, props.backends)}
             </span>
           ) : null}
@@ -16770,6 +16499,9 @@ function useComposerController(props: ComposerProps) {
           ) : null}
 
           {renderLaunchpadWhere()}
+          {props.launchpadMachineChipHost
+            ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
+            : null}
 
           {(props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length
             ? renderFoldSlot("details", (
@@ -17039,7 +16771,7 @@ function useComposerController(props: ComposerProps) {
    */
   function renderComposerDirectoryReferences(): ReactNode {
     return referencedDirectories.length > 0 ? (
-      <div className="composer__directory-references" aria-label="Referenced folders">
+      <div className="composer__directory-references" role="group" aria-label="Referenced folders">
         {referencedDirectories.map((directory) => (
           <span
             key={directory.key}
@@ -17085,6 +16817,7 @@ function useComposerController(props: ComposerProps) {
         data-folded-tiers={hasSetup ? composerRowFold.foldedTierCount : undefined}
         data-overflowing={hasSetup && composerRowFold.overflows ? "" : undefined}
         ref={hasSetup ? composerRowFold.rowRef : undefined}
+        role={hasSetup ? "group" : undefined}
         aria-label={
           props.launchpad
             ? "New thread settings"
@@ -17095,7 +16828,7 @@ function useComposerController(props: ComposerProps) {
       >
         {renderComposerToolbar()}
         {hasApplicationActions ? (
-          <div className="composer__application-actions" aria-label="Composer tools" data-composer-row-group="">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools" data-composer-row-group="">
             <fieldset
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
@@ -18121,6 +17854,7 @@ function ComposerUnavailableRow({
         "composer__queued--unavailable",
         unavailableReason ? "composer__queued--failed" : "",
       ].filter(Boolean).join(" ")}
+      role="group"
       aria-label={label}
     >
       <div className="composer__queued-copy">
@@ -18165,6 +17899,7 @@ function ComposerQueuedAgentRow({
   return (
     <div
       className="composer__queued composer__queued--permissions"
+      role="group"
       aria-label="Queued Agent change"
     >
       <div className="composer__queued-copy">
@@ -18702,13 +18437,15 @@ function ContextWindowUsageCard({
           ) : null}
         </div>
       ) : null}
-      {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+      {typeof contextWindow.cumulativeTotalTokens === "number" || contextWindow.cost ? (
         <div className="context-usage-card__section">
           <span className="context-usage-card__section-title">Session total</span>
-          <ContextUsageRow
-            label="Tokens"
-            value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
-          />
+          {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+            <ContextUsageRow
+              label="Tokens"
+              value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
+            />
+          ) : null}
           {typeof contextWindow.cumulativeCachedInputTokens === "number" ? (
             <ContextUsageCacheMeter
               cachedTokens={contextWindow.cumulativeCachedInputTokens}
@@ -18727,6 +18464,12 @@ function ContextWindowUsageCard({
               value={formatCompactNumber(contextWindow.cumulativeReasoningOutputTokens)}
             />
           ) : null}
+          {contextWindow.cost ? (
+            <ContextUsageRow
+              label="Cost"
+              value={formatContextUsageCost(contextWindow.cost)}
+            />
+          ) : null}
         </div>
       ) : null}
       {opensUsage ? (
@@ -18736,6 +18479,19 @@ function ContextWindowUsageCard({
       ) : null}
     </>
   );
+}
+
+function formatContextUsageCost(cost: { amount: number; currency: string }): string {
+  const formattedAmount =
+    cost.amount >= 0.1
+      ? cost.amount.toFixed(2)
+      : (() => {
+          const precise = cost.amount.toFixed(3);
+          return precise.endsWith("0") ? cost.amount.toFixed(2) : precise;
+        })();
+  return cost.currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${cost.currency}`;
 }
 
 function ContextUsageRow({ label, value }: { label: string; value: string }) {
@@ -18948,67 +18704,6 @@ function buildLaunchpadWorkspaceOptions(
   return options;
 }
 
-function normalizeSelectableLaunchpadBranch(branch?: string): string | undefined {
-  const value = branch?.trim();
-  if (!value || value.toUpperCase() === "HEAD") {
-    return undefined;
-  }
-  return value;
-}
-
-/**
- * Builds the recency-ordered, metadata-enriched branch list for the worktree
- * launchpad picker. Git branches (already sorted most-recently-touched first)
- * come first, then the selected/current/default branches as fallbacks so the
- * picker still functions before directory git status has loaded.
- */
-function buildLaunchpadBranchPickerOptions(
-  selectedBranch: string | undefined,
-  directory?: NavigationDirectorySummary,
-): LaunchpadBranchOption[] {
-  const details =
-    directory?.gitStatus?.baseBranchDetails ??
-    directory?.gitStatus?.branchDetails ??
-    [];
-  const detailByName = new Map(details.map((detail) => [detail.name, detail]));
-  const currentBranch = normalizeSelectableLaunchpadBranch(
-    directory?.gitStatus?.currentBranch,
-  );
-  const defaultBranch = normalizeSelectableLaunchpadBranch(
-    directory?.gitStatus?.defaultBranch,
-  );
-  const ordered: LaunchpadBranchOption[] = [];
-  const seen = new Set<string>();
-  const push = (candidate?: string): void => {
-    const name = normalizeSelectableLaunchpadBranch(candidate);
-    if (!name || seen.has(name)) {
-      return;
-    }
-    seen.add(name);
-    const detail = detailByName.get(name);
-    ordered.push({
-      name,
-      lastCommitAt: detail?.lastCommitAt,
-      inUse: detail?.inUse,
-      current: currentBranch ? name === currentBranch : false,
-      isDefault: defaultBranch ? name === defaultBranch : false,
-    });
-  };
-  // Recency-ordered branches: prefer the enriched details, fall back to the
-  // plain name list when details are unavailable (older snapshots, fixtures).
-  const orderedNames =
-    details.length > 0
-      ? details.map((detail) => detail.name)
-      : (directory?.gitStatus?.baseBranches ?? directory?.gitStatus?.branches ?? []);
-  for (const name of orderedNames) {
-    push(name);
-  }
-  push(selectedBranch);
-  push(directory?.gitStatus?.currentBranch);
-  push(directory?.gitStatus?.defaultBranch);
-  return ordered;
-}
-
 /**
  * The fresh-worktree base the handoff dialog selects first: the remote copy of
  * the default branch when it is listed, since it is usually the newest.
@@ -19023,47 +18718,6 @@ function pickFreshHandoffBaseRef(
     if (names.has(candidate)) return candidate;
   }
   return options.find((option) => option.isDefault)?.name ?? options[0]?.name ?? "";
-}
-
-/**
- * Formats a branch tip's last-commit time as a compact "touched ago" label
- * ("just now", "2m ago", "yesterday", "3w ago"). Returns undefined when the
- * timestamp is missing so the picker can omit the column.
- */
-function formatBranchRelativeTime(
-  lastCommitAt: number | undefined,
-  nowMs: number,
-): string | undefined {
-  if (!lastCommitAt || !Number.isFinite(lastCommitAt)) {
-    return undefined;
-  }
-  const deltaSeconds = Math.round((nowMs - lastCommitAt * 1000) / 1000);
-  if (deltaSeconds < 45) {
-    return "just now";
-  }
-  const minutes = Math.round(deltaSeconds / 60);
-  if (minutes < 60) {
-    return `${minutes}m ago`;
-  }
-  const hours = Math.round(deltaSeconds / 3600);
-  if (hours < 24) {
-    return `${hours}h ago`;
-  }
-  const days = Math.round(deltaSeconds / 86400);
-  if (days === 1) {
-    return "yesterday";
-  }
-  if (days < 7) {
-    return `${days}d ago`;
-  }
-  if (days < 30) {
-    return `${Math.round(days / 7)}w ago`;
-  }
-  const months = Math.round(days / 30);
-  if (months < 12) {
-    return `${months}mo ago`;
-  }
-  return `${Math.round(days / 365)}y ago`;
 }
 
 /**

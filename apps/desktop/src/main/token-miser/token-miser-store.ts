@@ -13,6 +13,8 @@ import {
   TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN,
   TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
   estimateTokenCount,
+  tokenMiserMetadataBackend,
+  tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
   type TokenMiserHelperUsage,
   type TokenMiserCodeModeObservation,
@@ -20,6 +22,7 @@ import {
   type TokenMiserObjectMetadata,
   type TokenMiserSummary,
 } from "./token-miser-types.js";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 
 const OUTPUT_HANDLE = /^o[1-9][0-9]*$/u;
 const OBSERVATION_DIRECTORY = "code-mode-observations";
@@ -244,6 +247,7 @@ export type TokenMiserStoreOptions = {
 export type TokenMiserStoreParams = {
   handle?: string;
   objectId?: string;
+  backend?: AppServerBackendKind;
   threadId: string;
   turnId: string;
   toolUseId: string;
@@ -290,18 +294,26 @@ export class TokenMiserStore {
   private handlesRemaining = 0;
   private readonly updateLocks = new Map<string, Promise<void>>();
   private readonly pendingRetrievalDeliveries =
-    new Map<string, { createdAt: number; threadId: string; turnId: string }>();
+    new Map<string, { createdAt: number; backend: AppServerBackendKind; threadId: string; turnId: string }>();
   private readonly replayUpdates = new Map<string, PendingReplayUpdate>();
   private readonly captureReads = new Map<string, Map<string, PendingCaptureReads>>();
   private readonly parentRequestUsage = new Map<string, {
+    threadId: string;
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
+    uncachedInputTokens?: number;
+    outputTokens?: number;
+    charged: boolean;
+  }>();
+  private readonly parentContextTokens = new Map<string, {
+    threadId: string;
+    usedTokens: number;
     charged: boolean;
   }>();
   private readonly outputGenerations = new Map<string, string>();
   private readonly currentTurns = new Map<string, string>();
-  private readonly outputTurns = new Map<string, { threadId: string; turnId: string }>();
+  private readonly outputTurns = new Map<string, { backend: AppServerBackendKind; threadId: string; turnId: string }>();
   private readonly owners = new Map<string, string>();
 
   constructor(
@@ -309,24 +321,32 @@ export class TokenMiserStore {
     private readonly options: TokenMiserStoreOptions,
   ) {}
 
+  private turnScopeKey(threadId: string, backend: AppServerBackendKind = "codex"): string {
+    return `${backend}:${threadId}`;
+  }
+
   /** Release only this thread's previous originals; duplicate starts are harmless. */
-  startTurn(threadId: string, turnId: string): void {
-    if (this.currentTurns.get(threadId) === turnId) return;
-    this.parentRequestUsage.delete(threadId);
-    this.currentTurns.set(threadId, turnId);
+  startTurn(threadId: string, turnId: string, backend: AppServerBackendKind = "codex"): void {
+    const scopeKey = this.turnScopeKey(threadId, backend);
+    if (this.currentTurns.get(scopeKey) === turnId) return;
+    this.parentRequestUsage.delete(scopeKey);
+    this.parentContextTokens.delete(scopeKey);
+    this.currentTurns.set(scopeKey, turnId);
     for (const [id, owner] of this.outputTurns) {
-      if (owner.threadId !== threadId || owner.turnId === turnId) continue;
+      if (owner.backend !== backend || owner.threadId !== threadId || owner.turnId === turnId) continue;
       this.outputs.remove(id);
       this.outputGenerations.delete(id);
       this.outputTurns.delete(id);
     }
     for (const [id, pending] of this.pendingRetrievalDeliveries) {
-      if (pending.threadId === threadId && pending.turnId !== turnId) this.abandonRetrievalDelivery(id);
+      if (pending.backend === backend && pending.threadId === threadId && pending.turnId !== turnId) {
+        this.abandonRetrievalDelivery(id);
+      }
     }
   }
 
-  private isCurrentTurn(threadId: string, turnId: string): boolean {
-    const current = this.currentTurns.get(threadId);
+  private isCurrentTurn(threadId: string, turnId: string, backend: AppServerBackendKind = "codex"): boolean {
+    const current = this.currentTurns.get(this.turnScopeKey(threadId, backend));
     return current === undefined || current === turnId;
   }
 
@@ -378,6 +398,9 @@ export class TokenMiserStore {
     if (await this.readMetadata(objectId, params.threadId)) throw new Error("Token Miser object id already exists.");
     const originalCharacters =
       params.baselineCharacters ?? utf8ByteLength(params.output);
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(
+      params.backend ?? "codex",
+    );
     const metadata: TokenMiserObjectMetadata = {
       version: 1,
       objectId,
@@ -385,11 +408,14 @@ export class TokenMiserStore {
       turnId: params.turnId,
       toolUseId: params.toolUseId,
       toolName: params.toolName,
+      ...(params.backend && params.backend !== "codex"
+        ? { backend: params.backend }
+        : {}),
       createdAt: params.now ?? Date.now(),
       originalCharacters,
       baselineParentTokens: Math.min(
         estimateTokenCount(
-          Math.min(originalCharacters, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES),
+          Math.min(originalCharacters, providerCapBytes),
         ),
         normalizePositiveInteger(
           params.baselineParentTokenCap,
@@ -419,8 +445,9 @@ export class TokenMiserStore {
         ? { parentServiceTier: params.parentServiceTier }
         : {}),
     };
+    const backend = tokenMiserMetadataBackend(metadata);
     if (this.owners.has(objectId)) throw new Error("Token Miser object id already reserved.");
-    if (!this.isCurrentTurn(params.threadId, params.turnId)) {
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend)) {
       throw new Error("Token Miser original output expired or unavailable.");
     }
     // Reserve before returning a replacement. The closure retains no raw text.
@@ -436,7 +463,7 @@ export class TokenMiserStore {
     if (!retained) throw new Error("Token Miser temporary output capacity exceeded.");
     this.owners.set(objectId, this.threadKey(params.threadId));
     this.outputGenerations.set(objectId, generation);
-    this.outputTurns.set(objectId, { threadId: params.threadId, turnId: params.turnId });
+    this.outputTurns.set(objectId, { backend, threadId: params.threadId, turnId: params.turnId });
     let persisted = false;
     let committed = false;
     let discarded = false;
@@ -448,7 +475,7 @@ export class TokenMiserStore {
     const persist = async (): Promise<void> => {
       await serialize(async () => {
         if (!await this.isCurrentRetention(metadata.threadId, generation)
-          || !this.isCurrentTurn(metadata.threadId, metadata.turnId)) {
+          || !this.isCurrentTurn(metadata.threadId, metadata.turnId, backend)) {
           this.outputs.remove(objectId);
           throw new Error("Token Miser original output expired or unavailable.");
         }
@@ -470,7 +497,7 @@ export class TokenMiserStore {
             return;
           }
           if (!await this.isCurrentRetention(metadata.threadId, generation)
-            || !this.isCurrentTurn(metadata.threadId, metadata.turnId)) {
+            || !this.isCurrentTurn(metadata.threadId, metadata.turnId, backend)) {
             this.outputs.remove(objectId);
             throw new Error("Token Miser original output expired or unavailable.");
           }
@@ -514,12 +541,13 @@ export class TokenMiserStore {
     memberId?: string;
     groupId?: string;
     threadId: string;
+    backend?: AppServerBackendKind;
   }): Promise<{ text: string; turnId: string; objectId: string; memberId?: string } | undefined> {
     const objectId = params.groupId
       ? await this.groupObjectId(params.threadId, params.groupId)
       : params.objectId;
     if (!objectId) return undefined;
-    const stored = await this.readAuthorizedObject(objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(objectId, params.threadId, params.backend);
     if (!stored) return undefined;
     const memberId = params.groupId ? params.objectId : params.memberId;
     if (memberId) {
@@ -537,9 +565,9 @@ export class TokenMiserStore {
     return { text: stored.output, turnId: stored.metadata.turnId, objectId: this.outputs.publicReference(stored.metadata.objectId) };
   }
 
-  async readBytes(params: { objectId: string; threadId: string; byteOffset: number }) {
+  async readBytes(params: { objectId: string; threadId: string; byteOffset: number; backend?: AppServerBackendKind }) {
     if (!Number.isSafeInteger(params.byteOffset) || params.byteOffset < 0) throw new Error("Invalid byte offset.");
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) return undefined;
     return this.outputs.bytePage(stored.metadata.objectId, params.byteOffset);
   }
@@ -549,8 +577,9 @@ export class TokenMiserStore {
     threadId: string;
     startLine?: number;
     endLine?: number;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserReadResult | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -601,8 +630,9 @@ export class TokenMiserStore {
   async readAll(params: {
     objectId: string;
     threadId: string;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserReadResult | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -622,8 +652,9 @@ export class TokenMiserStore {
     threadId: string;
     query: string;
     maxResults?: number;
+    backend?: AppServerBackendKind;
   }): Promise<{ objectId: string; totalLines: number; matches: TokenMiserSearchMatch[] } | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -656,9 +687,10 @@ export class TokenMiserStore {
     threadId: string;
     operations: TokenMiserGroupBatchOperation[];
     maxOutputChars?: number;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserGroupBatchResult | undefined> {
     const id = await this.groupObjectId(params.threadId, params.groupId);
-    const stored = id && await this.readAuthorizedObject(id, params.threadId);
+    const stored = id && await this.readAuthorizedObject(id, params.threadId, params.backend);
     if (!stored || !stored.metadata.groupId || !stored.metadata.groupMembers?.length) {
       return undefined;
     }
@@ -693,6 +725,7 @@ export class TokenMiserStore {
     threadId: string;
     visibleText: string;
     kind?: "summary" | "source";
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserRetrievalDelivery | undefined> {
     const objectId = this.outputs.resolveId(params.objectId);
     const generation = this.outputGenerations.get(objectId);
@@ -701,13 +734,20 @@ export class TokenMiserStore {
     if (
       !metadata
       || metadata.threadId !== params.threadId
+      || (params.backend !== undefined && tokenMiserMetadataBackend(metadata) !== params.backend)
       || metadata.disposition === "passed_through"
       || this.outputs.get(objectId) === undefined
       || this.outputGenerations.get(objectId) !== generation
     ) {
       return undefined;
     }
-    return this.prepareExactDelivery({ ...params, objectId, generation, turnId: metadata.turnId });
+    return this.prepareExactDelivery({
+      ...params,
+      backend: tokenMiserMetadataBackend(metadata),
+      objectId,
+      generation,
+      turnId: metadata.turnId,
+    });
   }
 
   /** Host-issued schemas and bounded command excerpts can pass through Code Mode together.
@@ -720,15 +760,18 @@ export class TokenMiserStore {
     visibleText: string;
     allowJsonString?: boolean;
     capture?: BoundedCommandReceipt;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserRetrievalDelivery | undefined> {
-    if (!this.isCurrentTurn(params.threadId, params.turnId) || await this.isArchived(params.threadId)) return undefined;
+    const backend = params.backend ?? "codex";
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend) || await this.isArchived(params.threadId)) return undefined;
     const generation = await this.readRetentionGeneration(params.threadId);
-    if (!this.isCurrentTurn(params.threadId, params.turnId)) return undefined;
-    return this.prepareExactDelivery({ ...params, generation });
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend)) return undefined;
+    return this.prepareExactDelivery({ ...params, backend, generation });
   }
 
   private prepareExactDelivery(params: {
     objectId?: string;
+    backend?: AppServerBackendKind;
     threadId: string;
     turnId: string;
     visibleText: string;
@@ -758,7 +801,12 @@ export class TokenMiserStore {
       allowJsonString: params.allowJsonString,
       capture: params.capture,
     }))) return undefined;
-    this.pendingRetrievalDeliveries.set(deliveryId, { createdAt: now, threadId: params.threadId, turnId: params.turnId });
+    this.pendingRetrievalDeliveries.set(deliveryId, {
+      createdAt: now,
+      backend: params.backend ?? "codex",
+      threadId: params.threadId,
+      turnId: params.turnId,
+    });
     return { deliveryId, text: wrappedText };
   }
 
@@ -916,11 +964,18 @@ export class TokenMiserStore {
   }
 
   private withPendingAccounting(entry: TokenMiserObjectMetadata): TokenMiserObjectMetadata {
-    if (!entry.captureBackend) return mergeReplayUpdate(entry, this.replayUpdates.get(entry.objectId));
+    const providerCapTokens = estimateTokenCount(
+      tokenMiserProviderModelVisibleCapBytes(tokenMiserMetadataBackend(entry)),
+    );
+    if (!entry.captureBackend) {
+      const merged = mergeReplayUpdate(entry, this.replayUpdates.get(entry.objectId));
+      const capped = Math.min(merged.baselineParentTokens, providerCapTokens);
+      return capped === merged.baselineParentTokens
+        ? merged
+        : { ...merged, baselineParentTokens: capped };
+    }
     const pending = this.captureReads.get(entry.threadId)?.get(entry.objectId);
-    const baselineParentTokens = entry.captureBackend === "codex"
-      ? Math.min(entry.baselineParentTokens, estimateTokenCount(TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES))
-      : entry.baselineParentTokens;
+    const baselineParentTokens = Math.min(entry.baselineParentTokens, providerCapTokens);
     if (!pending?.bytes && baselineParentTokens === entry.baselineParentTokens) return entry;
     return { ...entry, baselineParentTokens, retrievedCharacters: entry.retrievedCharacters + (pending?.bytes ?? 0) };
   }
@@ -940,9 +995,8 @@ export class TokenMiserStore {
       }
       return;
     }
-    const baselineBytes = caller.backend === "codex"
-      ? Math.min(originalBytes, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES, maxVisibleBytes ?? Infinity)
-      : originalBytes;
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(caller.backend);
+    const baselineBytes = Math.min(originalBytes, providerCapBytes, maxVisibleBytes ?? Infinity);
     const baselineParentTokens = estimateTokenCount(baselineBytes);
     // The file and the summary stay with the live capture. Only byte counts persist.
     this.storage.writeMetadata({
@@ -1241,7 +1295,12 @@ export class TokenMiserStore {
   }
 
   async archiveThread(threadId: string): Promise<void> {
-    this.parentRequestUsage.delete(threadId);
+    for (const [scopeKey, entry] of this.parentRequestUsage) {
+      if (entry.threadId === threadId) this.parentRequestUsage.delete(scopeKey);
+    }
+    for (const [scopeKey, entry] of this.parentContextTokens) {
+      if (entry.threadId === threadId) this.parentContextTokens.delete(scopeKey);
+    }
     const key = this.threadKey(threadId);
     this.archivedThreads.add(threadId);
     for (const [objectId, owner] of this.owners) {
@@ -1379,6 +1438,7 @@ export class TokenMiserStore {
   private async readAuthorizedObject(
     reference: string,
     threadId: string,
+    backend?: AppServerBackendKind,
   ): Promise<TokenMiserStoredObject | undefined> {
     const objectId = this.outputs.resolveId(reference);
     if (!await this.isCurrentRetention(threadId, this.outputGenerations.get(objectId))) return undefined;
@@ -1386,12 +1446,37 @@ export class TokenMiserStore {
     if (
       !metadata
       || metadata.threadId !== threadId
+      || (backend !== undefined && tokenMiserMetadataBackend(metadata) !== backend)
       || metadata.disposition === "passed_through"
     ) {
       return undefined;
     }
     const output = this.outputs.get(objectId);
     return output === undefined ? undefined : { metadata, output };
+  }
+
+  async confirmDirectRetrieval(params: {
+    objectId: string;
+    threadId: string;
+    bytes: number;
+    kind?: "summary" | "source";
+    backend?: AppServerBackendKind;
+  }): Promise<boolean> {
+    if (params.bytes <= 0 || await this.isArchived(params.threadId)) {
+      return false;
+    }
+    const resolvedId = this.outputs.resolveId(params.objectId);
+    const metadata = await this.readMetadata(resolvedId, params.threadId);
+    if (
+      !metadata
+      || metadata.threadId !== params.threadId
+      || (params.backend !== undefined && tokenMiserMetadataBackend(metadata) !== params.backend)
+      || metadata.disposition === "passed_through"
+    ) {
+      return false;
+    }
+    await this.recordRetrieval(resolvedId, params.bytes, params.kind);
+    return true;
   }
 
   private async recordRetrieval(objectId: string, characters: number, kind?: "summary" | "source"): Promise<void> {
@@ -1401,16 +1486,54 @@ export class TokenMiserStore {
     await this.updateMetadata(objectId, (metadata) => {
       metadata.retrievedCharacters += characters;
       if (kind === "summary") metadata.focusedSummaryCharacters = (metadata.focusedSummaryCharacters ?? 0) + characters;
-      const request = this.parentRequestUsage.get(metadata.threadId);
-      if (request && !request.charged) {
-        // One requesting round can deliver several saved results. Charge its
-        // whole cached prompt to the first confirmed delivery, once across
-        // all gates, alongside the existing retrieval write. Internal reads
-        // and catalog receipts never reach this path.
-        const tokens = request.cachedInputTokens ?? 0;
-        metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + tokens;
-        metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + tokens;
-        request.charged = true;
+      // When the raw output already exceeded the harness's model-visible cap
+      // (e.g. >10 KB on Antigravity or >30 KB on Claude), unfiltered execution
+      // would have blindly truncated it and forced a follow-up query anyway.
+      // Charge only the revealed retrieval tokens rather than a phantom extra
+      // full parent round-trip.
+      const harnessWouldHaveTruncated =
+        estimateTokenCount(metadata.originalCharacters) > metadata.baselineParentTokens;
+      if (harnessWouldHaveTruncated) {
+        return true;
+      }
+      const scopeKey = this.turnScopeKey(metadata.threadId, tokenMiserMetadataBackend(metadata));
+      const request = this.parentRequestUsage.get(scopeKey);
+      if (request) {
+        if (!request.charged) {
+          // One requesting round can deliver several saved results. Charge its
+          // entire round-trip (cached input + uncached input + output) once
+          // across all gates alongside the existing retrieval write, assuming
+          // the retrieval forced an extra model turn.
+          const cachedTokens = request.cachedInputTokens ?? 0;
+          const uncachedTokens = request.uncachedInputTokens ?? 0;
+          const outputTokens = request.outputTokens ?? 0;
+          metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + cachedTokens;
+          metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + cachedTokens;
+          if (uncachedTokens > 0) {
+            metadata.retrievalRequestUncachedTokens = (metadata.retrievalRequestUncachedTokens ?? 0) + uncachedTokens;
+          }
+          if (outputTokens > 0) {
+            metadata.retrievalRequestOutputTokens = (metadata.retrievalRequestOutputTokens ?? 0) + outputTokens;
+          }
+          request.charged = true;
+        }
+      } else {
+        // Backends without mid-turn per-request usage (such as Antigravity ACP)
+        // still report context window fill. Charge a conservative full-round
+        // penalty once per distinct context-window snapshot so extra retrieval
+        // round-trips never appear free and parallel retrievals in the same
+        // model request are never double-charged.
+        const context = this.parentContextTokens.get(scopeKey);
+        if (context && context.usedTokens > 0 && !context.charged) {
+          const cachedTokens = context.usedTokens;
+          const uncachedTokens = Math.max(1_000, Math.round(context.usedTokens * 0.05));
+          const outputTokens = 1_000;
+          metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + cachedTokens;
+          metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + cachedTokens;
+          metadata.retrievalRequestUncachedTokens = (metadata.retrievalRequestUncachedTokens ?? 0) + uncachedTokens;
+          metadata.retrievalRequestOutputTokens = (metadata.retrievalRequestOutputTokens ?? 0) + outputTokens;
+          context.charged = true;
+        }
       }
       return true;
     });
@@ -1421,15 +1544,43 @@ export class TokenMiserStore {
    * Unknown cache usage replaces the old snapshot rather than charging stale
    * usage. No snapshot is reconstructed after restart. */
   recordParentRequestUsage(params: {
+    backend?: AppServerBackendKind;
     threadId: string;
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
+    uncachedInputTokens?: number;
+    outputTokens?: number;
   }): void {
-    const previous = this.parentRequestUsage.get(params.threadId);
+    const scopeKey = this.turnScopeKey(params.threadId, params.backend);
+    const previous = this.parentRequestUsage.get(scopeKey);
     if (previous?.requestEpoch === params.requestEpoch
       && params.cumulativeInputTokens <= previous.cumulativeInputTokens) return;
-    this.parentRequestUsage.set(params.threadId, { ...params, charged: false });
+    this.parentRequestUsage.set(scopeKey, { ...params, charged: false });
+  }
+
+  /** Latest in-memory context-window fill for backends that do not emit
+   * mid-turn per-request token usage (zero SQLite writes). */
+  recordParentContextTokens(params: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    usedTokens: number;
+  }): void {
+    if (!Number.isFinite(params.usedTokens) || params.usedTokens <= 0) return;
+    const rounded = Math.round(params.usedTokens);
+    const scopeKey = this.turnScopeKey(params.threadId, params.backend);
+    const existing = this.parentContextTokens.get(scopeKey);
+    if (existing && existing.usedTokens === rounded) {
+      return;
+    }
+    this.parentContextTokens.set(scopeKey, {
+      threadId: params.threadId,
+      usedTokens: rounded,
+      charged: false,
+    });
+    if (this.parentContextTokens.size > 1_000) {
+      this.parentContextTokens.delete(this.parentContextTokens.keys().next().value!);
+    }
   }
 
   async recordParentModelRequest(params: ParentReplayRequest & {
@@ -1672,7 +1823,7 @@ function safeTokenUsage(value: unknown, depth = 0): unknown {
 function safeMetadata(value: TokenMiserObjectMetadata): TokenMiserObjectMetadata {
   const result = {} as TokenMiserObjectMetadata;
   // Deliberate allowlist: legacy JSON and helper objects may have extra content.
-  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
+  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "backend", "captureBackend", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "retrievalRequestUncachedTokens", "retrievalRequestOutputTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
   for (const key of keys) {
     Object.assign(result, { [key]: value[key] });
   }

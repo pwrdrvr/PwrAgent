@@ -4,6 +4,11 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import desktopE2eTimings from "../../docs/desktop-e2e-shard-durations.json" with { type: "json" };
+import {
+  isMacosRelevantE2eSpec,
+  selectMacosNativeE2eSpecs,
+  selectWindowsNativeE2eSpecs,
+} from "./platform-test-scope.mjs";
 
 const codeFile = /\.[cm]?[jt]sx?$/;
 // Unit-test inputs that the application bundle never loads.
@@ -37,6 +42,15 @@ const fileKeys = (files) => files.map(({ status, file }) => JSON.stringify([stat
 const sameFiles = (a, b) => JSON.stringify(fileKeys(a)) === JSON.stringify(fileKeys(b));
 const sha = /^[a-f0-9]{40}$/;
 const patch = (root, range) => git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", range, "--");
+const isCleanAutoMerge = (root, firstParent, secondParent, mergeCommit) => {
+  try {
+    const expectedTree = git(root, "rev-parse", `${mergeCommit}^{tree}`).trim();
+    const mergedTree = git(root, "merge-tree", "--write-tree", "--no-messages", firstParent, secondParent).trim().split(/\s+/)[0];
+    return Boolean(expectedTree) && mergedTree === expectedTree;
+  } catch {
+    return false;
+  }
+};
 const isAncestor = (root, ancestor, descendant) => {
   try {
     git(root, "merge-base", "--is-ancestor", ancestor, descendant);
@@ -94,7 +108,8 @@ export function getPrDiff(root, { base, head, changedFiles }, githubFiles) {
     }
   }
   if (movedBase && (!sameFiles(branchFiles, mergeFiles)
-    || patch(root, `${mergeBase}..${head}`) !== patch(root, testedRange))) {
+    || (patch(root, `${mergeBase}..${head}`) !== patch(root, testedRange)
+      && !isCleanAutoMerge(root, testedBase, head, merge)))) {
     return { ...source, fallback: "advanced base changed the tested PR patch" };
   }
   return source;
@@ -112,7 +127,9 @@ export function wholeSuiteReason(files) {
       || /^\.github\/|^scripts\/ci\/|(?:^|\/)(?:electron\.)?(?:vitest|vite|playwright|tsconfig)[.-]|(?:^|\/)\.env(?:\.|$)/.test(file)) {
       return "CI or test/build configuration";
     }
-    if (/^apps\/desktop\/(?:native|build)\/|^apps\/desktop\/scripts\/(?:macos-|assemble-mac-|app-icon)|\.swift$|^apps\/desktop\/e2e\/(?:macos-|windows-|visual-regression\.spec\.ts|get-started\.spec\.ts|fixtures\/detached-profile-instances\.ts)/.test(file)) {
+    if (/^apps\/desktop\/(?:native|build)\/|\.swift$/.test(file)
+      || (/^apps\/desktop\/scripts\/(?:macos-|assemble-mac-|app-icon)/.test(file) && !testSidePath.test(file))
+      || file === "apps/desktop/e2e/fixtures/detached-profile-instances.ts") {
       return "native or platform-only input";
     }
   }
@@ -285,34 +302,119 @@ for (const { spec, seconds } of desktopE2eTimings.groups) {
 }
 
 // Every matrix and the retry report consume the same lane inventory.
-export function scheduleImpact(plan, { allPlatforms, windowsFull, auditRequested, e2eOnly }) {
+export function scheduleImpact(plan, {
+  allPlatforms = false,
+  macosNative = false,
+  windowsNative = false,
+  windowsFull = false,
+  auditRequested = false,
+  e2eOnly = false,
+  mainPush = false,
+  nativeImpact = undefined,
+} = {}) {
   const { e2e, a11y } = separateA11y(plan.e2e);
+  const impact = nativeImpact ?? (allPlatforms ? {
+    darwinNative: true, windowsNative: true, rendererUi: true, federation: true, a11y: true,
+  } : undefined);
   const unit = (group) => range(plan.unit.mode === "selected"
     ? unitLaneCount(unitGroupFiles(plan.unit.selected, group).length, group)
     : unitGroups[group].lanes);
   const e2eLanes = (suite, fullLanes) => suite.mode === "full" ? range(fullLanes) : range(suite.selected.length ? 1 : 0);
   const nativeE2e = allPlatforms ? plan.e2e : e2e;
+
+  // Unit platform selection:
+  // - `allPlatforms` (`ci:full`, schedule, release branches, untrusted lookup):
+  //   full matrices on every platform.
+  // - Otherwise (ordinary PR, native-scoped PR, verified `main` push):
+  //   * `windows-renderer` skips (proven 100% portable; real-FS `owner-core`
+  //     tests run inside `windows-main`).
+  //   * `windows-main` uses `plan.unit.windowsMainSelected` when available.
+  //   * `macos` runs only when `macosNative` is set and uses
+  //     `plan.unit.macosSelected` when available.
+  const hasWindowsNativeUnit = !allPlatforms && Array.isArray(plan.unit.windowsMainSelected);
+  const unitWindowsMainMode = hasWindowsNativeUnit ? "selected" : plan.unit.mode;
+  const unitWindowsMainLanes = hasWindowsNativeUnit
+    ? range(unitLaneCount(plan.unit.windowsMainSelected.length, "windows-main"))
+    : unit("windows-main");
+  const unitWindowsRendererLanes = allPlatforms ? unit("windows-renderer") : [];
+
+  const hasMacosNativeUnit = !allPlatforms && macosNative && Array.isArray(plan.unit.macosSelected);
+  const unitMacosMode = allPlatforms ? plan.unit.mode : (hasMacosNativeUnit ? "selected" : plan.unit.mode);
+  const unitMacosLanes = allPlatforms
+    ? unit("macos")
+    : (macosNative
+      ? (hasMacosNativeUnit
+        ? range(unitLaneCount(plan.unit.macosSelected.length, "macos"))
+        : unit("macos"))
+      : []);
+
+  // Desktop E2E platform selection:
+  // - Linux runs 6 balanced lanes when full, 1 lane when selected, 0 when empty.
+  // - macOS runs 5 full lanes on `allPlatforms`; on `macosNative` (native PR or
+  //   `main` push) runs 1 native-scoped lane (Darwin specs or visual golden) or
+  //   0 lanes for portable non-UI changes.
+  // - Windows runs 4 full lanes on `allPlatforms` / `windowsFull`; on
+  //   `windowsNative` runs 1 native-scoped lane (or selected specs within budget).
+  let macosE2eMode = "off";
+  let macosE2eSpecs = [];
+  if (allPlatforms) {
+    macosE2eMode = nativeE2e.mode === "full" ? "full" : nativeE2e.selected.length ? "selected" : "off";
+    macosE2eSpecs = nativeE2e.mode === "selected" ? nativeE2e.selected.map(({ file }) => file) : [];
+  } else if (macosNative) {
+    if (plan.e2e.mode === "selected") {
+      macosE2eSpecs = plan.e2e.selected.map(({ file }) => file).filter(isMacosRelevantE2eSpec);
+      macosE2eMode = macosE2eSpecs.length ? "selected" : "off";
+    } else if (impact) {
+      macosE2eSpecs = selectMacosNativeE2eSpecs(impact);
+      macosE2eMode = macosE2eSpecs.length ? "selected" : "off";
+    } else {
+      macosE2eMode = "full";
+    }
+  }
+
   let windowsMode = "off";
-  if (windowsFull || ((allPlatforms || e2eOnly) && nativeE2e.mode === "full")) {
+  let windowsE2eSpecs = [];
+  if (windowsFull || (allPlatforms && nativeE2e.mode === "full")) {
     windowsMode = "full";
   } else if (nativeE2e.mode === "selected" && nativeE2e.selected.length) {
     const seconds = nativeE2e.selected.reduce((sum, { file }) => sum + (windowsE2eSecondsBySpec.get(file) ?? Infinity), 0);
     windowsMode = seconds <= windowsE2eTestBudgetSeconds ? "selected" : "full";
+    if (windowsMode === "selected") windowsE2eSpecs = nativeE2e.selected.map(({ file }) => file);
+  } else if (e2eOnly && nativeE2e.mode === "full") {
+    windowsMode = "full";
+  } else if (windowsNative && plan.e2e.mode === "full") {
+    if (impact) {
+      windowsE2eSpecs = selectWindowsNativeE2eSpecs(impact);
+      windowsMode = windowsE2eSpecs.length ? "selected" : "off";
+    } else {
+      windowsMode = "full";
+    }
   }
+
+  const runA11y = a11y
+    || auditRequested
+    || (allPlatforms && e2e.mode === "full")
+    || (mainPush && e2e.mode === "full" && (!impact || impact.a11y));
+
   return {
     e2e,
     nativeE2e,
     windowsMode,
+    windowsE2eSpecs,
+    macosE2eMode,
+    macosE2eSpecs,
+    unitMacosMode,
+    unitWindowsMainMode,
     a11y,
     lanes: {
       "unit-linux": unit("linux"),
-      "unit-windows-main": unit("windows-main"),
-      "unit-windows-renderer": unit("windows-renderer"),
-      "unit-macos": allPlatforms ? unit("macos") : [],
-      "e2e-linux": e2eLanes(e2e, 4),
-      "e2e-linux-a11y": a11y || auditRequested || (allPlatforms && e2e.mode === "full") ? [1, 2] : [],
+      "unit-windows-main": unitWindowsMainLanes,
+      "unit-windows-renderer": unitWindowsRendererLanes,
+      "unit-macos": unitMacosLanes,
+      "e2e-linux": e2eLanes(e2e, 6),
+      "e2e-linux-a11y": runA11y ? [1, 2] : [],
       "e2e-windows": windowsMode === "full" ? range(4) : windowsMode === "selected" ? [1] : [],
-      "e2e-macos": allPlatforms ? e2eLanes(nativeE2e, 5) : [],
+      "e2e-macos": macosE2eMode === "full" ? range(5) : macosE2eMode === "selected" ? [1] : [],
     },
   };
 }
@@ -376,11 +478,11 @@ export function listAffectedE2eFiles(root, base, config = "apps/desktop/playwrig
 // The jobs that run unit tests. Windows splits the projects it collects
 // across two jobs; Linux runs every project in one.
 export const unitGroups = {
-  linux: { config: "vitest.linux-ci.mts", lanes: 4 },
-  macos: { config: "vitest.workspace.mts", lanes: 4 },
-  "windows-main": { config: "vitest.workspace.mts", lanes: 4, projects: ["desktop-main"] },
+  linux: { config: "vitest.linux-ci.mts", lanes: 4, laneSize: 150 },
+  macos: { config: "vitest.workspace.mts", lanes: 4, laneSize: 150 },
+  "windows-main": { config: "vitest.workspace.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
-    config: "vitest.workspace.mts", lanes: 2,
+    config: "vitest.workspace.mts", lanes: 2, laneSize: 150,
     projects: ["desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"],
   },
 };
@@ -388,6 +490,7 @@ export const unitGroups = {
 export const unitGroupFiles = (selected, group) => selected.filter(({ project }) => !unitGroups[group].projects
   || unitGroups[group].projects.includes(project));
 
-// A lane holds about 150 selected files. A group never uses more lanes than
-// its full run does, so a wide selection is no slower than the full suite.
-export const unitLaneCount = (files, group) => Math.min(unitGroups[group].lanes, Math.ceil(files / 150));
+// A lane holds `laneSize` selected files (25 for Windows real-Git/process tests,
+// 150 for POSIX/portable suites). A group never uses more lanes than its full
+// run does, so a wide selection is no slower than the full suite.
+export const unitLaneCount = (files, group) => Math.min(unitGroups[group].lanes, Math.ceil(files / unitGroups[group].laneSize));

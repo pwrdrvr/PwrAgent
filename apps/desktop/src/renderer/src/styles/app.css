@@ -2035,7 +2035,8 @@ body,
   display: flow-root;
 }
 
-/* Every window's own edge, on the one platform that draws us none.
+/* Every window's own edge, on every platform: none gives one of our dark
+   windows an edge that survives against another.
 
    Electron gives a frameless Linux window an `OpaqueFrameView`: no border, no
    rounded corners, and no drop shadow on X11. Electron 43 made
@@ -2062,14 +2063,69 @@ body,
    dark surfaces, and they need the edge just as much. On Wayland Electron
    does give frameless windows a GTK drop shadow, which is what really
    separates a GNOME window from the one behind it; on X11 this hairline is
-   all there is. */
-:root[data-platform="linux"]:not([data-window-frame="maximized"]) #root::after {
+   all there is.
+
+   Windows does draw an edge: DWM gives every window a 1px border and, on
+   Windows 11, a drop shadow. But with "Show accent color on title bars and
+   window borders" off — the default — that border is a dark grey, and the
+   shadow is all but gone against a dark desktop, so one of our dark windows
+   over another reads as one surface.
+
+   macOS is the same story. A `hiddenInset` window's own edge pixels are just
+   its content (captured without the shadow, they are pure black), and the
+   window server's outline and drop shadow are both dark: there is nothing
+   for them to darken against our near-black surfaces, so the window behind
+   shows no seam at all. Electron offers no border colour for the native
+   frame, so the hairline is the edge there too.
+
+   bb, Orca, and T3 Code leave the edge to the OS on Windows and macOS; their
+   dark windows merge the same way. The per-platform rules below fit the line
+   to each OS's corner. `data-fullscreen` drops it too: a fullscreen window is
+   flush with the screen just as a maximized one is.
+
+   The geometry arrives as custom properties set on `:root` per platform, not
+   as competing `#root::after` rules: this selector's `:is()` and two `:not()`
+   outrank any plainer per-platform rule, which would lose its `inset`
+   silently. Linux sets neither, so its line stays square at the edge. */
+:root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
   content: "";
   position: fixed;
-  inset: 0;
+  inset: var(--window-edge-inset, 0);
+  border-radius: var(--window-edge-radius, 0);
   z-index: 10001;
   border: 1px solid var(--border-strong);
   pointer-events: none;
+}
+
+/* Windows 11 rounds every restored window to an 8px radius and draws DWM's
+   own 1px border along the window's outermost pixels, where it can cover a
+   frameless window's client edge. So the hairline sits one pixel in, beside
+   that border rather than possibly under it, with the 7px radius that keeps
+   it concentric with the 8px corner. Windows 10 keeps square corners; there
+   the rounding leaves a few corner pixels outside the line, which still reads
+   as the window's edge. */
+:root[data-platform="win32"] {
+  --window-edge-inset: 1px;
+  --window-edge-radius: 7px;
+}
+
+/* macOS rounds the window itself and clips our content to that curve, so the
+   hairline takes the same radius at inset 0: measured on macOS 27 from a
+   `hiddenInset` window's alpha mask, the corner is a 16pt circle, and a 16px
+   line keeps its full strength the whole way round (a squircle
+   `corner-shape` cut into the curve and was clipped). Releases before
+   macOS 26 round at 10pt; `data-macos-corner` comes from the OS version
+   (`lib/window-frame.ts`).
+
+   16px is above the desktop's 8px component-radius ceiling on purpose: it is
+   not a component radius but the window corner macOS draws, and a smaller
+   line is clipped off along that curve. */
+:root[data-platform="darwin"] {
+  --window-edge-radius: 16px;
+}
+
+:root[data-platform="darwin"][data-macos-corner="small"] {
+  --window-edge-radius: 10px;
 }
 
 body {
@@ -4215,12 +4271,13 @@ textarea,
 }
 
 .document-window__markdown .transcript-message__list {
-  padding-left: 22px;
+  --list-gutter: 22px;
+  padding-inline-start: var(--list-gutter);
 }
 
 .document-window__markdown ol.transcript-message__list {
   --list-gutter: 22px;
-  padding-left: var(--list-gutter);
+  padding-inline-start: var(--list-gutter);
 }
 
 .document-window__markdown .transcript-message__list li:where(:not(:first-child)) {
@@ -8649,7 +8706,10 @@ button.stack-display__thread,
   z-index: 50;
   flex-direction: column;
   width: 316px;
-  max-height: min(404px, calc(100vh - 16px));
+  /* A fixed height: placement reads the measured box to choose above or
+     below the anchor, so a panel that shrank as search hid the category tabs
+     and filtered the grid jumped toward the anchor on every keystroke. */
+  height: min(378px, calc(100vh - 16px));
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -8771,11 +8831,10 @@ button.stack-display__thread,
 
 .reaction-picker__body {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   gap: 10px;
   min-height: 112px;
-  max-height: 268px;
   padding: 8px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -9622,6 +9681,27 @@ button.stack-display__thread,
   background: var(--accent-soft);
   color: var(--accent-bright);
   font-weight: 700;
+}
+
+/* A thread that just woke from Snooze (`seenAt < snoozedUntil`). */
+.thread-row__chip--woke {
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-weight: 700;
+}
+
+/* An actively snoozed thread's wake time readout. */
+.thread-row__chip--snoozed {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.thread-row__chip--snoozed .thread-row__chip-icon {
+  color: var(--text-muted);
 }
 
 .path-copy-target {
@@ -11156,6 +11236,47 @@ button.stack-display__thread,
   opacity: 0.6;
 }
 
+.snooze-custom-time-dialog h2 {
+  overflow-wrap: anywhere;
+}
+
+.snooze-custom-time-dialog__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.snooze-custom-time-dialog__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.snooze-custom-time-dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.snooze-custom-time-dialog__input {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.snooze-custom-time-dialog__input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .pr-detach-warning-dialog__actions .button--danger {
   border-color: var(--danger-border);
   background: var(--danger-soft);
@@ -11208,6 +11329,63 @@ button.stack-display__thread,
 .pr-detach-warning-dialog__actions .pr-merge-dialog__confirm[aria-disabled="true"] {
   opacity: 0.52;
   cursor: progress;
+}
+
+/* Commit & push (`CommitPushDialog`): the merge dialog's frame, wide enough
+   for a commit body at 72 columns of the mono field. */
+.commit-push-dialog {
+  width: min(520px, 100%);
+}
+
+.commit-push-dialog__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.commit-push-dialog__label-row .pr-merge-dialog__running {
+  margin-right: 0;
+}
+
+.commit-push-dialog__redraft {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-bright);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+
+.commit-push-dialog__redraft:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.commit-push-dialog__redraft:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.commit-push-dialog__redraft:disabled {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.commit-push-dialog__message {
+  min-height: 120px;
+}
+
+.commit-push-dialog__hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.commit-push-dialog .commit-push-dialog__error {
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 /* Share worktree storage: the neutral confirm frame of the detach warning.
@@ -12284,43 +12462,67 @@ button.stack-display__thread,
   background: var(--bg-sidebar);
 }
 
-/* With a Settled section below it, Unpinned stacks on top of Settled at the
-   bottom of the list: each header below the viewport sticks there, in
-   section order, and a later header covers an earlier one at the top. The
-   offset is Settled's stuck box alone, its 24px floor: a stuck box keeps
-   none of its flow margin, so adding Settled's margin-top here opened a
-   4px strip between the two bands where rows showed through. */
+/* With Snoozed and/or Settled sections below it, each header below the
+   viewport sticks in section order: Unpinned above Snoozed above Settled.
+   Each offset is the stuck box(es) below it, 24px per band: a stuck box keeps
+   none of its flow margin, so omitting flow margins prevents gaps where rows
+   show through. */
+.directory-row__threads--snoozed .directory-row__thread-divider[data-section="unpinned"],
 .directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
   bottom: calc(24px - var(--directory-list-end-pad, 0px));
 }
 
-/* Settled has no `.directory-row__pin-drop-boundary` above it, so the list's
-   2px row-gap already sits ahead of it: 2px top margin keeps the seam after a
-   thread row at the same 4px as Unpinned's. */
+.directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
+  bottom: calc(48px - var(--directory-list-end-pad, 0px));
+}
+
+.directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="snoozed"] {
+  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+}
+
+/* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
+   so the list's 2px row-gap already sits ahead of them: 2px top margin keeps
+   the seam after a thread row at the same 4px as Unpinned's. */
+.directory-row__threads-slot[data-divider-section="snoozed"],
 .directory-row__threads-slot[data-divider-section="settled"] {
   --directory-thread-divider-margin: 2px;
 }
 
-/* When Unpinned is folded and nothing renders between the two dividers, meet
-   Unpinned's 24px box flush in normal flow too so the pair holds the same 24px
-   pitch whether scrolling in flow or stacked at the bottom edge. Both buttons
-   draw their focus ring inside their 24px box (`outline-offset: -2px`), and
-   the origin marker's negative start margin keeps `origin.top` aligned with
-   Settled's normal-flow top for sticky-state checks. */
+/* When an earlier section is folded and nothing renders between adjacent
+   dividers, meet the preceding 24px box flush in normal flow too so stacked
+   dividers hold the same 24px pitch whether scrolling in flow or stacked at
+   the bottom edge. Each button draws its focus ring inside its 24px box
+   (`outline-offset: -2px`), and the origin marker's negative start margin
+   keeps `origin.top` aligned with normal-flow top for sticky-state checks. */
 .directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"],
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"],
+.directory-row__threads-slot[data-divider-section="snoozed"]
   + .directory-row__threads-slot[data-divider-section="settled"] {
   --directory-thread-divider-margin: 0px;
 }
 
 .directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="snoozed"]
   + .directory-row__threads-slot[data-divider-section="settled"]
   > .directory-row__thread-divider-origin {
   margin-block-start: calc(-1 * (var(--directory-thread-row-gap) + var(--directory-thread-divider-margin-bottom)));
 }
 
-/* Focus scrolling must clear both stacked bands, not just one. */
+/* Focus scrolling must clear every stacked bottom band. */
+.directory-list:has(.directory-row__threads--snoozed),
 .directory-list:has(.directory-row__threads--settled) {
   scroll-padding-bottom: 48px;
+}
+
+.directory-list:has(.directory-row__threads--snoozed.directory-row__threads--settled) {
+  scroll-padding-bottom: 72px;
 }
 
 :root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {
@@ -12372,6 +12574,17 @@ button.stack-display__thread,
 
 .directory-row__thread-divider-count::before {
   content: attr(data-count);
+}
+
+.directory-row__thread-divider-wake {
+  color: currentColor;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.directory-row__thread-divider-wake::before {
+  content: attr(data-wake);
 }
 
 .directory-row__thread-divider-chevron {
@@ -12686,8 +12899,13 @@ button.stack-display__thread,
 
 /* A PR's menu can open from a row of the PR list, which stays open under
    it at the PR card's layer (`.pr-rollup-popover`, 140). */
-.thread-context-menu--pull-request {
+.thread-context-menu--pull-request,
+.file-link-context-menu {
   z-index: 145;
+}
+
+.file-link-context-menu {
+  min-width: 210px;
 }
 
 /* Native menu density: a 24px row of regular-weight 13px type, the size of
@@ -12792,6 +13010,11 @@ button.stack-display__thread,
      shortcut chip doesn't visually drop out of the highlighted
      row. */
   color: var(--accent-bright);
+}
+
+.thread-context-menu__snooze-item,
+.thread-context-menu__snooze-item > span {
+  white-space: nowrap;
 }
 
 /* A count on the right of an item, set like the shortcut chip: Continue
@@ -18838,6 +19061,27 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* Direct text, status, error, and action rows inside a settings card body or
+   top-level `.settings-fields` stack inherit the card's standard 18px
+   horizontal inset. Wrapping the container in `:where()` and the child in
+   `:is()` yields `(0, 1, 0)` specificity: high enough to override earlier base
+   rules (`.settings-field__sub` `max-width`, `.settings-field__help`
+   `margin-top`), while later or higher-specificity rules (`.auto-compaction-rule__add`,
+   `.codex-provider-editor > .settings-field__help`) still win. Scoping
+   `.settings-fields` to `.settings-section__body > .settings-fields` avoids
+   indenting `.settings-fields` nested inside `.settings-field__control`. */
+:where(.settings-section__body, .settings-section__body > .settings-fields)
+  > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error) {
+  max-width: none;
+  margin: 0;
+  padding: 12px 18px;
+}
+
+:where(.settings-section__body, .settings-section__body > .settings-fields)
+  > :is(.settings-inline-actions) {
+  padding: 12px 18px 14px;
+}
+
 .messaging-routes {
   display: flex;
   min-width: 0;
@@ -19409,6 +19653,13 @@ button.stack-display__thread,
 /* A Select (components/Select.tsx) wearing the chip draws its chevron as an
    element, so the pill drops its painted one and the right padding that
    made room for it. */
+/* `Select` draws its own chevron; the field's painted one would double it
+   (Merge Pull Request…, Commit & push). */
+.select-trigger.settings-select {
+  padding-right: 10px;
+  background-image: none;
+}
+
 .select-trigger.settings-select--chip {
   max-width: min(100%, 320px);
   padding: 0 10px;
@@ -28518,6 +28769,11 @@ button.stack-display__thread,
   padding-bottom: 18px;
 }
 
+.settings-license-actions > .settings-row__error {
+  margin: 0;
+  padding: 0 18px;
+}
+
 /* Action rows sit against a section's bottom edge; the vertical padding
    keeps buttons off the bounding box instead of touching the border. */
 .settings-button-row {
@@ -32905,7 +33161,8 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-message--assistant {
-  max-width: 92%;
+  width: 100%;
+  max-width: 100%;
   padding: 4px 0;
   border-color: transparent;
   border-radius: 0;
@@ -33410,15 +33667,19 @@ a.transcript-message__messaging-origin:focus-visible {
     center / contain no-repeat;
 }
 
+.transcript-copy-button:focus {
+  outline: none;
+}
+
 .transcript-copy-button:hover,
-.transcript-copy-button:focus-visible,
+.transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button[data-copied="true"] {
   border-color: var(--accent-border);
   color: var(--accent-bright);
   background: var(--accent-soft);
 }
 
-.transcript-copy-button:focus-visible {
+.transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   opacity: 1;
@@ -33691,14 +33952,23 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message__list {
+  --list-gutter: 20px;
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: var(--list-gutter);
   overflow-wrap: anywhere;
 }
 
 ol.transcript-message__list {
   --list-gutter: 20px;
-  padding-left: var(--list-gutter);
+  padding-inline-start: var(--list-gutter);
+}
+
+.transcript-message__list:dir(ltr) > li:dir(rtl) {
+  margin-right: var(--list-gutter, 20px);
+}
+
+.transcript-message__list:dir(rtl) > li:dir(ltr) {
+  margin-left: var(--list-gutter, 20px);
 }
 
 ol.transcript-message__list > li::marker {
@@ -33715,7 +33985,8 @@ ul.transcript-message__list > li::marker {
 }
 
 .thread-markdown ul.transcript-message__list.contains-task-list {
-  padding-left: 22px;
+  --list-gutter: 22px;
+  padding-inline-start: 22px;
 }
 
 .thread-markdown ol.transcript-message__list.contains-task-list {
@@ -33736,7 +34007,9 @@ ul.transcript-message__list > li::marker {
   display: inline-block;
   width: 14px;
   height: 14px;
-  margin: 0 4px 0 -22px;
+  margin-block: 0;
+  margin-inline-start: -22px;
+  margin-inline-end: 4px;
   padding: 0;
   border: 1.5px solid var(--text-muted);
   border-radius: 4px;
@@ -33839,7 +34112,7 @@ ul.transcript-message__list > li::marker {
 }
 
 .thread-markdown a[data-footnote-backref] {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 0.9em;
@@ -33856,9 +34129,13 @@ ul.transcript-message__list > li::marker {
   margin: 0;
   min-height: 28px;
   max-height: 31em;
-  padding: 6px 38px 6px 14px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 6px 6px 0;
+  padding-block: 6px;
+  padding-inline: 14px 38px;
+  border-inline-start: 2px solid var(--border-strong);
+  border-start-start-radius: 0;
+  border-start-end-radius: 6px;
+  border-end-end-radius: 6px;
+  border-end-start-radius: 0;
   background: color-mix(in srgb, var(--text-primary) 3%, transparent);
   color: var(--text-secondary);
   overflow-x: hidden;
@@ -33879,6 +34156,8 @@ ul.transcript-message__list > li::marker {
   border: 1px solid transparent;
   border-radius: 4px;
   background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: 0.875em;
   font-family: var(--font-mono);
   line-height: 1.45;
@@ -33889,6 +34168,8 @@ ul.transcript-message__list > li::marker {
   position: relative;
   display: inline-block;
   max-width: 100%;
+  direction: ltr;
+  unicode-bidi: isolate;
   vertical-align: baseline;
 }
 
@@ -33897,7 +34178,7 @@ ul.transcript-message__list > li::marker {
   height: auto;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   color: inherit;
   background: transparent;
   opacity: 1;
@@ -33905,7 +34186,7 @@ ul.transcript-message__list > li::marker {
 
 .transcript-copy-button--inline::before {
   position: absolute;
-  right: 6px;
+  inset-inline-end: 6px;
   top: 50%;
   z-index: 2;
   width: 11px;
@@ -33922,7 +34203,7 @@ ul.transcript-message__list > li::marker {
   content: "";
   position: absolute;
   top: 50%;
-  right: 0;
+  inset-inline-end: 0;
   z-index: 1;
   width: 22px;
   height: 22px;
@@ -33937,22 +34218,37 @@ ul.transcript-message__list > li::marker {
 }
 
 .transcript-copy-button--inline:hover,
-.transcript-copy-button--inline:focus-visible,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button--inline[data-copied="true"] {
+  z-index: 2;
   border-color: transparent;
   color: inherit;
   background: transparent;
 }
 
+/* Inline code spans wrap tightly across adjacent prose lines, so a protruding
+   `outline-offset` ring gets covered by the next line's inline code chip and
+   pointer clicks should never leave a sticky outline. Suppress the outer
+   outline completely and use a zero-overflow inset border only on keyboard Tab
+   focus so WCAG 2.4.7 remains satisfied without colliding across lines. */
+.transcript-copy-button--inline:focus-visible,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]) {
+  outline: none;
+}
+
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]) {
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
+}
+
 .transcript-copy-button--inline:hover::before,
-.transcript-copy-button--inline:focus-visible::before,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"])::before,
 .transcript-copy-button--inline[data-copied="true"]::before {
   background: var(--accent-bright);
   opacity: 1;
 }
 
 .transcript-copy-button--inline:hover::after,
-.transcript-copy-button--inline:focus-visible::after,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"])::after,
 .transcript-copy-button--inline[data-copied="true"]::after {
   border-color: var(--accent-border);
   opacity: 1;
@@ -33973,14 +34269,14 @@ ul.transcript-message__list > li::marker {
 .transcript-copy-button--section {
   position: absolute;
   top: 8px;
-  right: 8px;
+  inset-inline-end: 8px;
   z-index: 1;
   background: color-mix(in srgb, var(--bg-app) 92%, transparent);
 }
 
 .transcript-message__blockquote .transcript-copy-button--section {
   top: 0;
-  right: 0;
+  inset-inline-end: 0;
 }
 
 @media (hover: none) {
@@ -34033,6 +34329,8 @@ ul.transcript-message__list > li::marker {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .transcript-codeblock__header {
@@ -34189,9 +34487,13 @@ ul.transcript-message__list > li::marker {
   outline-offset: 2px;
 }
 
+.thread-markdown__file-icon-lead {
+  white-space: nowrap;
+}
+
 .thread-markdown__file-chip-icon {
   display: inline-block;
-  margin-right: 5px;
+  margin-inline-end: 5px;
   vertical-align: -1px;
 }
 
@@ -34204,42 +34506,15 @@ ul.transcript-message__list > li::marker {
 /* A Markdown link to a previewable file carries the same glyph. */
 .thread-markdown__file-link-icon {
   display: inline-block;
-  margin-right: 4px;
+  margin-inline-end: 4px;
   vertical-align: -1px;
 }
 
-.thread-markdown__editor-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-left: 4px;
-  padding: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  background: var(--bg-panel-hover);
-  color: var(--text-muted);
-  cursor: pointer;
-  vertical-align: text-bottom;
-}
-
-.thread-markdown__editor-link:hover {
-  border-color: var(--accent-border);
-  background: var(--bg-panel-elevated);
-  color: var(--accent-bright);
-}
-
-.thread-markdown__editor-link:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-/* Copy for a file chip: the editor button's size and chrome, always shown. */
+/* Copy for a file chip: compact chrome, always shown. */
 .transcript-copy-button.thread-markdown__file-copy {
   width: 18px;
   height: 18px;
-  margin-left: 4px;
+  margin-inline-start: 4px;
   border-radius: 5px;
   background: var(--bg-panel-hover);
   opacity: 1;
@@ -34303,9 +34578,10 @@ ul.transcript-message__list > li::marker {
   opacity: 1;
 }
 
-/* When column 0 is pinned, the pinned column's own right separator and depth
-   shadow signal scrolled-under content, so hide the outer left fade. */
-.thread-markdown__table-wrap[data-pinned-col-active="true"]::before {
+/* When column 0 is pinned, the pinned column's own separator and depth
+   shadow signal scrolled-under content, so hide the outer start-edge fade. */
+.thread-markdown__table-wrap:not(:dir(rtl))[data-pinned-col-active="true"]::before,
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"]::after {
   opacity: 0;
 }
 
@@ -34316,7 +34592,7 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-actions {
   position: absolute;
   top: 6px;
-  right: 6px;
+  inset-inline-end: 6px;
   z-index: 6;
   display: inline-flex;
   align-items: center;
@@ -34456,7 +34732,7 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__td:first-child {
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
 }
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
@@ -34496,12 +34772,32 @@ ul.transcript-message__list > li::marker {
     0 6px 12px -6px color-mix(in srgb, var(--shadow-base) 26%, transparent);
 }
 
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__td:first-child,
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child {
+  box-shadow:
+    -1px 0 0 var(--border-strong),
+    -8px 0 14px -8px color-mix(in srgb, var(--shadow-base) 30%, transparent);
+}
+
+.thread-markdown__table-wrap:dir(rtl)[data-sticky-header="true"][data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child,
+.thread-markdown__table-wrap--native-sticky:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child {
+  box-shadow:
+    -1px 0 0 var(--border-strong),
+    0 1px 0 var(--border-strong),
+    -8px 0 14px -8px color-mix(in srgb, var(--shadow-base) 30%, transparent),
+    0 6px 12px -6px color-mix(in srgb, var(--shadow-base) 26%, transparent);
+}
+
 .thread-markdown__th,
 .thread-markdown__td {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
   border-left: 1px solid var(--border-subtle);
-  text-align: left;
+  text-align: start;
   vertical-align: top;
   overflow-wrap: break-word;
   text-wrap: pretty;
@@ -34510,6 +34806,17 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__th:first-child,
 .thread-markdown__td:first-child {
   border-left: 0;
+}
+
+.thread-markdown__table:dir(rtl) .thread-markdown__th,
+.thread-markdown__table:dir(rtl) .thread-markdown__td {
+  border-left: 0;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.thread-markdown__table:dir(rtl) .thread-markdown__th:first-child,
+.thread-markdown__table:dir(rtl) .thread-markdown__td:first-child {
+  border-right: 0;
 }
 
 .thread-markdown__tr:last-child .thread-markdown__td {
@@ -35124,11 +35431,13 @@ ul.transcript-message__list > li::marker {
 
 .file-preview__line[data-state="target"] {
   background: var(--accent-soft);
+  --syntax-token-comment: var(--text-secondary);
 }
 
 .file-preview__line[data-state="target"]::before {
   color: var(--accent-bright);
   font-weight: 600;
+  box-shadow: inset 2px 0 var(--accent);
 }
 
 .file-preview__line[data-state="error"]::before {
@@ -42190,6 +42499,8 @@ div.composer-error-row__toggle {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel-elevated);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .transcript-diff__path,
@@ -42204,6 +42515,8 @@ div.composer-error-row__toggle {
   margin: 0;
   padding: 8px 12px 2px;
   color: var(--text-muted);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: 12px;
   line-height: 1.4;
   word-break: break-word;
@@ -42417,8 +42730,8 @@ div.composer-error-row__toggle {
 
 .transcript-diff__intraline {
   color: inherit;
-  border-radius: 3px;
-  padding: 0 1px;
+  border-radius: 2px;
+  padding: 0;
 }
 
 .transcript-diff__intraline--added {
@@ -48112,8 +48425,23 @@ button.pricing-token-miser__folded:focus-visible {
 }
 
 .details-row:has(> .details-row__action):hover,
+.details-row:has(> .branch-picker--custom-trigger > .details-row__action:not(:disabled)):hover,
 button.details-row:hover:not(:disabled) {
   background: var(--bg-panel-hover);
+}
+
+/* The branch row is the BranchPicker's trigger: the picker's wrapper takes
+   the row's free width so the chevron sits at its right edge. */
+.details-row > .branch-picker--custom-trigger {
+  flex: 1 1 auto;
+}
+
+.branch-picker--custom-trigger > .details-row__action {
+  width: 100%;
+}
+
+.branch-picker--custom-trigger > .details-row__action:disabled {
+  cursor: progress;
 }
 
 .details-row__action:focus-visible,
@@ -48793,6 +49121,8 @@ button.details-row {
   border-radius: 6px;
   background: var(--surface-overlay-faint);
   color: var(--text-primary);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-family: var(--font-mono);
   font-size: 0.94em;
   line-height: 1.45;
@@ -48812,6 +49142,8 @@ button.details-row {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-panel-elevated);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-family: var(--font-mono);
   font-size: 0.92em;
   overflow-wrap: anywhere;
@@ -48819,15 +49151,21 @@ button.details-row {
 
 .composer-tiptap-input__editor blockquote {
   margin: 0;
-  padding-left: 10px;
-  border-left: 2px solid var(--border-strong);
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--border-strong);
   color: var(--text-secondary);
 }
 
 .composer-tiptap-input__editor ul,
 .composer-tiptap-input__editor ol {
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: 20px;
+}
+
+.composer-tiptap-input__editor blockquote:has(> :is(p, h1, h2, h3, h4, h5, h6):first-child:dir(rtl)),
+.composer-tiptap-input__editor ul:has(> li:first-child > p:first-child:dir(rtl)),
+.composer-tiptap-input__editor ol:has(> li:first-child > p:first-child:dir(rtl)) {
+  direction: rtl;
 }
 
 /* The reply placeholder rotates through usage tips (composer-tips.ts). The
@@ -48888,6 +49226,8 @@ button.details-row {
   gap: 0.35em;
   margin: 0 3px;
   padding: 0 0.5em;
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: inherit;
   line-height: normal;
   vertical-align: baseline;
@@ -49368,6 +49708,68 @@ button.details-row {
    step quieter than a title. */
 .composer__queued-text--raw {
   color: var(--text-secondary);
+}
+
+/* Inline tokens inside a one-line queued message preview: skills, project/
+   thread/PR/instance references, inline and block code, and blockquotes.
+   Sized to stay inside the 30px row height without pushing the line box, and
+   baseline-aligned with the surrounding 13px text via the zero-width strut. */
+.queued-preview__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  margin: 0 1px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  vertical-align: baseline;
+}
+
+.queued-preview__chip::before {
+  content: "\200b" / "";
+  margin-inline-end: -3px;
+}
+
+.queued-preview__chip--skill {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.queued-preview__chip--ref {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.queued-preview__code {
+  display: inline;
+  margin: 0 1px;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.queued-preview__code-lang {
+  margin-right: 5px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-transform: lowercase;
+}
+
+.queued-preview__quote {
+  display: inline;
+  padding-left: 6px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-style: italic;
 }
 
 /* A sub-thread launchpad's parent, nearest the input. The queued row's card
@@ -52625,9 +53027,15 @@ button.composer__subthread-source-parent:hover {
      `useComposerPopoverClamp` keeps it inside the settings row. */
   right: 0;
   left: auto;
-  min-width: max(100%, 360px);
-  max-width: min(440px, calc(100vw - 32px));
-  max-height: min(440px, calc(100dvh - 128px));
+  /* A fixed box, like `.project-picker__pop` and `.reference-picker__pop`.
+     Sized from its results, the panel narrowed to the longest surviving
+     branch name and, anchored by its bottom edge, dropped the search field
+     toward the trigger on every keystroke. Only `__list` scrolls. */
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  height: 420px;
+  max-height: calc(100dvh - 128px);
+  overflow: hidden;
 }
 
 /* Dialog variant: the picker stands in for a form field (the handoff dialog's
@@ -52658,8 +53066,28 @@ button.composer__subthread-source-parent:hover {
 .branch-picker--dialog .branch-picker__menu {
   right: auto;
   left: 0;
-  min-width: 100%;
+  width: 100%;
   max-width: 100%;
+}
+
+/* Portal variant: drawn on <body> and placed against the trigger, for a host
+   that clips (the Details rail's branch row). */
+.branch-picker__menu--portal {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 150;
+  /* Still a fixed box: the width `BranchPicker` places it with, and the
+     panel's height, which placement caps inline to the room it opens into. */
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  height: 420px;
+}
+
+.branch-picker--custom-trigger {
+  position: relative;
+  display: block;
+  min-width: 0;
 }
 
 .review-branch-picker {
@@ -52680,9 +53108,13 @@ button.composer__subthread-source-parent:hover {
   min-width: min(100%, 420px);
   width: min(640px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
+  height: min(420px, calc(100dvh - 128px));
 }
 
 .branch-picker__list {
+  /* The fixed panel's only growing child: a short filtered list leaves its
+     empty space at the bottom instead of resizing the panel. */
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
 }
@@ -61415,6 +61847,10 @@ button.stepped-bar__tick:focus-visible {
    wrapper must not add its padding or shift the existing title-bar controls. */
 .federation-status-control { position: relative; padding: 0; }
 .federation-connections { margin: 10px 0; overflow-wrap: anywhere; }
+.settings-section__body > .federation-connections {
+  margin: 0;
+  padding: 14px 18px;
+}
 .federation-connections ul { margin: 6px 0; padding-left: 18px; max-height: 240px; overflow-y: auto; }
 .federation-connections li:where(:not(:first-child)) { margin-top: 10px; }
 .federation-connections p { margin: 4px 0; }
@@ -61724,10 +62160,12 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 }
 
 /* No fixed cap: `placePanel` measures what the viewport actually allows and
-   sets the panel's `max-height` inline, so the list takes whatever is left
-   after the search row and the action row. `min-height: 0` is what lets it
-   shrink inside the flex column rather than overflowing the panel. */
+   sets the panel's `height` inline, so the list takes whatever is left
+   after the search row and the action row, at any filter. `min-height: 0`
+   is what lets it shrink inside the flex column rather than overflowing
+   the panel. */
 .messaging-surface-picker__list {
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -65287,8 +65725,19 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin-top: 6px;
 }
 
+.auto-compaction-rule__note {
+  margin: 0;
+  padding: 10px 18px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .auto-compaction-rule__add {
   padding: 12px 18px 14px;
+}
+
+.auto-compaction-rule__add:not(:first-child) {
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -65352,4 +65801,301 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   align-items: flex-start;
   gap: 4px;
   min-width: 0;
+}
+
+/* Codex Guardian denial override card */
+.transcript-guardian-review {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  box-shadow: inset 2px 0 0 var(--status-warning);
+  color: var(--text-primary);
+}
+
+.transcript-guardian-review__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.transcript-guardian-review__summary {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  word-break: break-word;
+  unicode-bidi: plaintext;
+}
+
+.transcript-guardian-review__meta {
+  color: var(--status-warning-text);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.transcript-guardian-review__rationale {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(var(--transcript-text-size) - 1.5px);
+  line-height: 1.5;
+}
+
+.transcript-guardian-review__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.transcript-guardian-review__approve-button {
+  padding: 4px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.transcript-guardian-review__approve-button:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-fill);
+  color: var(--accent-on);
+}
+
+.transcript-guardian-review__approve-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.transcript-guardian-review__approve-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.transcript-guardian-review__approved {
+  color: var(--success-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.transcript-guardian-review__error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 11.5px;
+}
+
+/* Reasoning / thinking disclosure (Codex, Claude, ACP) */
+.transcript-reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.transcript-reasoning[data-status="in_progress"] .transcript-reasoning__label {
+  color: var(--text-secondary);
+}
+
+.transcript-reasoning__header {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.transcript-reasoning__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 2px 8px;
+  margin-inline: -9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: calc(var(--transcript-text-size) - 1px);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: start;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.transcript-reasoning__toggle:hover {
+  border-color: var(--border-subtle);
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.transcript-reasoning__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.transcript-reasoning__toggle[aria-expanded="true"] .transcript-activity__chevron {
+  transform: rotate(45deg);
+}
+
+.transcript-reasoning__static {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font-size: calc(var(--transcript-text-size) - 1px);
+  font-variant-numeric: tabular-nums;
+}
+
+.transcript-reasoning__label {
+  flex: none;
+  font-weight: 500;
+}
+
+.transcript-reasoning__preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-subtle);
+  font-size: calc(var(--transcript-text-size) - 1.5px);
+  font-weight: 400;
+}
+
+.transcript-reasoning__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  margin-left: 6px;
+  padding: 8px 12px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+  color: var(--text-secondary);
+  font-size: calc(var(--transcript-text-size) - 1px);
+  line-height: 1.55;
+}
+
+.transcript-reasoning__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transcript-reasoning__section--raw {
+  color: var(--text-muted);
+}
+
+.transcript-reasoning__paragraph {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.transcript-reasoning__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: calc(var(--transcript-text-size) - 1.5px);
+}
+
+.transcript-reasoning__retry {
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.transcript-reasoning__retry:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* Codex imageGeneration metadata */
+.transcript-activity__image-button--transparent {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background-color: var(--bg-panel);
+  background-image:
+    linear-gradient(45deg, var(--bg-panel-elevated) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--bg-panel-elevated) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--bg-panel-elevated) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--bg-panel-elevated) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  overflow: hidden;
+}
+
+.transcript-image-generation {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 12px 0;
+}
+
+.transcript-image-generation__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.transcript-image-generation__prompt {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: calc(var(--transcript-text-size) - 1.5px);
+  line-height: 1.5;
+}
+
+.transcript-image-generation__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.transcript-image-generation__badge {
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.transcript-image-generation__path {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+  unicode-bidi: plaintext;
+}
+
+.transcript-image-generation__error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
 }

@@ -359,3 +359,44 @@ it("routes a durable device submission through gateway -> owner -> actual backen
   gateway.registerConnection({ peerId: "phone-gateway", capabilities: ["gateway_relay"], sendEnvelope: () => {} });
   expect(await gateway.routeEnvelope({ sourcePeerId: "phone-gateway", envelope })).toMatchObject({ status: "rejected", code: "capability_denied" });
 });
+
+it("accepts clientUserMessageId and reasoningSummary on durable turn requests and rejects invalid clientUserMessageId", async () => {
+  const { service, dispatch } = setup();
+  const valid: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id: randomUUID(), createdAt: NOW, payloadHash: "" },
+    request: {
+      backend: "codex",
+      threadId: "thread",
+      input: [{ type: "text", text: "with summary" }],
+      clientUserMessageId: "msg-client-42",
+      reasoningSummary: "concise",
+    },
+  };
+  valid.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(OWNER, valid))
+    .digest("hex");
+
+  const receipt = await service.submit(SCOPE, valid);
+  expect(receipt.state).toBe("dispatched");
+  expect(dispatch).toHaveBeenCalledWith(
+    expect.objectContaining({
+      clientUserMessageId: "msg-client-42",
+      reasoningSummary: "concise",
+    }),
+    SCOPE,
+  );
+
+  const invalid: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id: randomUUID(), createdAt: NOW, payloadHash: "" },
+    request: {
+      backend: "codex",
+      threadId: "thread",
+      input: [{ type: "text", text: "bad client id" }],
+      clientUserMessageId: "",
+    },
+  };
+  invalid.clientRequest.payloadHash = createHash("sha256")
+    .update(canonicalDurableTurnRequest(OWNER, invalid))
+    .digest("hex");
+  await expect(service.submit(SCOPE, invalid)).rejects.toMatchObject({ code: "request_invalid" });
+});

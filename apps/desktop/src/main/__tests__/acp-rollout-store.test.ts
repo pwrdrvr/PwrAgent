@@ -953,11 +953,15 @@ describe("AcpRolloutStore", () => {
     const replay = store.readReplay({ backendId, sessionId: "session-1" });
     expect(
       replay.entries.map((entry) =>
-        entry.type === "message" ? { role: entry.role, phase: entry.phase, text: entry.text } : entry.type,
+        entry.type === "message"
+          ? { role: entry.role, phase: entry.phase, text: entry.text }
+          : entry.type === "reasoning"
+            ? { type: "reasoning", status: entry.status, content: entry.content }
+            : entry.type,
       ),
     ).toEqual([
       { role: "user", phase: undefined, text: "hello" },
-      { role: "assistant", phase: "commentary", text: thought },
+      { type: "reasoning", status: "completed", content: [thought] },
       { role: "assistant", phase: "final", text: `${finalPart1}${finalPart2}` },
     ]);
   });

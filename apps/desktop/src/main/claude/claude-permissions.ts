@@ -5,6 +5,7 @@ import {
   type AppServerPendingRequestNotification,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS } from "../agent-tools/pwragent-host-approved-tools";
 import { FORGE_PR_TOOL_OPERATIONS, FORGE_PR_WRITE_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { formatConversationGrantLabel } from "../acp/acp-mcp-permission";
@@ -25,6 +26,14 @@ export const CLAUDE_MCP_GATEWAY_TOOL = `mcp__${PWRAGENT_TOOL_NAMESPACE}__call_mc
 export const CLAUDE_FORGE_TOOLS: readonly string[] = [...FORGE_READ_OPERATIONS, ...FORGE_PR_TOOL_OPERATIONS]
   .map(claudePwragentToolName);
 
+/**
+ * PwrAgent's routine self-governed current-thread and advisory tools, as
+ * Claude names them (to-dos, reviews, local resource checkouts, current-thread
+ * rename, and Agent memory). Matches ACP's `HOST_APPROVED_TOOLS`.
+ */
+export const CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS: readonly string[] = PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS
+  .map(claudePwragentToolName);
+
 /** The forge tools that change the forge, as Claude names them, to their operations. */
 const CLAUDE_FORGE_WRITE_OPERATIONS: ReadonlyMap<string, string> = new Map(FORGE_PR_WRITE_OPERATIONS
   .map((operation) => [claudePwragentToolName(operation), operation]));
@@ -32,6 +41,13 @@ const CLAUDE_FORGE_WRITE_OPERATIONS: ReadonlyMap<string, string> = new Map(FORGE
 function claudePwragentToolName(operation: string): string {
   return `mcp__${PWRAGENT_TOOL_NAMESPACE}__${operation}`;
 }
+
+/** Read-only PwrAgent Token Miser retrieval tools for outputs already produced in this thread. */
+export const CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS: readonly string[] = [
+  "read_token_miser_output",
+  "search_token_miser_output",
+  "read_all_token_miser_output",
+].map(claudePwragentToolName);
 
 /**
  * Tools Claude runs without asking, because PwrAgent decides them itself.
@@ -60,7 +76,12 @@ function claudePwragentToolName(operation: string): string {
  */
 export function claudeAllowedTools(mcpServers: Options["mcpServers"]): string[] {
   return mcpServers && Object.hasOwn(mcpServers, PWRAGENT_TOOL_NAMESPACE)
-    ? [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]
+    ? [
+        CLAUDE_MCP_GATEWAY_TOOL,
+        ...CLAUDE_FORGE_TOOLS,
+        ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+        ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+      ]
     : [];
 }
 
@@ -244,6 +265,10 @@ export function createClaudePermissionHandler(options: {
    * configured servers under the same name.
    */
   mcpKey?: () => string | undefined;
+  /** Unwraps a Token Miser PreToolUse-rewritten Bash command so the approval card shows the original command. */
+  resolveOriginalBashCommand?: (toolUseId: string, command: string) => string | undefined;
+  /** Called when the operator declines or cancels a wrapped Bash command so its temporary capture slot is released immediately. */
+  onToolDenied?: (toolUseId: string) => void;
   request: (request: AppServerPendingRequestNotification, signal: AbortSignal) => Promise<unknown>;
   cancelRequest: (requestId: string, turnId: string) => Promise<void>;
 }): CanUseTool {
@@ -278,7 +303,15 @@ export function createClaudePermissionHandler(options: {
     }
     const requestId = randomUUID();
     const turnId = options.turnId();
-    const redactedArguments = redactToolArgumentsForDisplay(displayInput(toolName, input));
+    const originalBashCommand = toolName === "Bash"
+      && typeof input.command === "string"
+      && context.toolUseID
+      ? options.resolveOriginalBashCommand?.(context.toolUseID, input.command)
+      : undefined;
+    const cardInput = originalBashCommand !== undefined
+      ? { ...input, command: originalBashCommand }
+      : input;
+    const redactedArguments = redactToolArgumentsForDisplay(displayInput(toolName, cardInput));
     const availableDecisions: unknown[] = mcpApproval?.grantKey
       ? [
           "accept",
@@ -324,7 +357,7 @@ export function createClaudePermissionHandler(options: {
                   prompt: mcpApproval.prompt,
                   reason: mcpApproval.reason,
                 }
-              : claudeApprovalText(toolName, input, context)),
+              : claudeApprovalText(toolName, cardInput, context)),
             availableDecisions,
           },
         };
@@ -340,8 +373,12 @@ export function createClaudePermissionHandler(options: {
           if (context.signal.aborted) abort();
         }),
       ]);
-      if (context.signal.aborted) return { behavior: "deny", message: "Turn cancelled.", interrupt: true };
+      if (context.signal.aborted) {
+        if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
+        return { behavior: "deny", message: "Turn cancelled.", interrupt: true };
+      }
       if (!response || typeof response !== "object") {
+        if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
         return { behavior: "deny", message: "Permission was not granted." };
       }
       if (toolName === "AskUserQuestion" && "answers" in response
@@ -368,6 +405,7 @@ export function createClaudePermissionHandler(options: {
       if (decision === "accept" || decision === "approve") {
         return { behavior: "allow", updatedInput: input };
       }
+      if (context.toolUseID) options.onToolDenied?.(context.toolUseID);
       return { behavior: "deny", message: "Permission denied by the operator.", interrupt: decision === "cancel" };
     } finally {
       if (abort) context.signal.removeEventListener("abort", abort);

@@ -3,37 +3,85 @@ import type { ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import type { ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
-import { GripVerticalIcon, PauseIcon } from "../../icons";
+import { GripVerticalIcon, PauseIcon, SkillIcon } from "../../icons";
 import {
   queuedPositionLabel,
   type QueuedRowReorder,
   useQueuedPreviewPlace,
 } from "./useQueuedRowReorder";
 import { useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
-import { composerThreadLabel, findComposerThreadReferences, useComposerThreadReference } from "./composer-thread-references";
+import { composerThreadLabel, useComposerThreadReference } from "./composer-thread-references";
+import {
+  parseQueuedMessagePreview,
+  type QueuedPreviewNode,
+} from "./queued-message-preview";
 import { TurnInputContent } from "../thread-detail/TurnInputContent";
 
 function QueuedThreadName(props: { link: ResolvedThreadLink; destination: ThreadLinkRef; fallbackLabel: string }) {
   const label = composerThreadLabel(useComposerThreadReference(props.link, props.destination), props.fallbackLabel);
-  return <span>#{label.replace(/^#/, "")}</span>;
+  return <span className="queued-preview__chip queued-preview__chip--ref">#{label.replace(/^#/, "")}</span>;
 }
 
-export function QueuedThreadReferencePreview({ text }: { text: string }) {
-  const links = useThreadLinks();
-  const references = useMemo(() => findComposerThreadReferences(text, links), [text, links]);
-  let cursor = 0;
-  return (
-    <>
-      {references.map(({ start, end, link, ref, fallbackLabel }) => {
-        const prefix = text.slice(cursor, start);
-        cursor = end;
+function renderQueuedPreviewNodes(nodes: readonly QueuedPreviewNode[], keyPrefix = ""): ReactNode {
+  return nodes.map((node, index) => {
+    const key = `${keyPrefix}${index}`;
+    switch (node.type) {
+      case "text":
+        return <span key={key}>{node.text}</span>;
+      case "skill":
         return (
-          <span key={start}>{prefix}<QueuedThreadName link={link} destination={ref} fallbackLabel={fallbackLabel} /></span>
+          <span key={key} className="queued-preview__chip queued-preview__chip--skill">
+            <SkillIcon size={11} aria-hidden="true" />
+            <span>{node.label}</span>
+          </span>
         );
-      })}
-      {text.slice(cursor)}
-    </>
-  );
+      case "reference":
+        return (
+          <span key={key} className="queued-preview__chip queued-preview__chip--ref">
+            {node.label}
+          </span>
+        );
+      case "thread":
+        return (
+          <QueuedThreadName
+            key={key}
+            link={node.link}
+            destination={node.destination}
+            fallbackLabel={node.fallbackLabel}
+          />
+        );
+      case "inlineCode":
+        return (
+          <code key={key} className="queued-preview__code">
+            {node.text}
+          </code>
+        );
+      case "codeBlock":
+        return (
+          <code key={key} className="queued-preview__code queued-preview__code--block">
+            {node.lang ? <span className="queued-preview__code-lang">{node.lang}</span> : null}
+            <span>
+              {node.preview ? `${node.preview}${node.multiline ? " \u2026" : ""}` : "code"}
+            </span>
+          </code>
+        );
+      case "quote":
+        return (
+          <span key={key} className="queued-preview__quote">
+            {renderQueuedPreviewNodes(node.children, `${key}.`)}
+          </span>
+        );
+    }
+  });
+}
+
+export function QueuedMessagePreview({ text }: { text: string }) {
+  const links = useThreadLinks();
+  const nodes = useMemo(() => parseQueuedMessagePreview(text, links), [text, links]);
+  if (nodes.length === 0) {
+    return text;
+  }
+  return <>{renderQueuedPreviewNodes(nodes)}</>;
 }
 
 /**

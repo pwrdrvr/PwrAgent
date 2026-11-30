@@ -43,7 +43,7 @@ const ROW_CHANGE_METHODS = new Set([
   "navigation/thread/seen", "thread/name/updated", "thread/rewound", "thread/stackHold/updated",
   "thread/pullRequests/updated", "pullRequest/status/updated", "thread/reactions/updated", "thread/lock/updated",
   "thread/checkoutHibernation/updated",
-  "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/settled/updated",
+  "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/settled/updated", "thread/snooze/updated",
   "thread/agent/updated", "thread/parent/set", "thread/parent/cleared", "thread/turnQueue/updated",
   "thread/subthreadOrder/updated", "thread/subthreadsCollapsed/updated", "thread/subAgents/updated",
   "thread/backgroundTasks/updated", "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
@@ -52,13 +52,14 @@ const ROW_CHANGE_METHODS = new Set([
   "thread/automations/updated", "automation/run/updated",
   "directory/pin/added", "directory/pin/removed", "directory/pin/reordered", "directory/threadsCollapsed/updated",
   "directory/settledCollapsed/updated",
+  "directory/snoozedCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/providerThreads/refreshed", "navigation/remoteThreadPins/changed",
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "navigation/directory/seen", "navigation/directory/removed", "navigation/directoryGitStatus/updated",
   "navigation/threadGitWorkingState/updated", "navigation/threadDirectories/updated",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled",
-  "serverRequest/resolved", "item/tool/requestUserInput",
+  "serverRequest/resolved", "mcpServer/elicitation/complete", "item/tool/requestUserInput",
 ]);
 
 /** Streamed text, token accounting and tool deltas do not refresh collection queries. */
@@ -67,6 +68,9 @@ export function navigationQueryEventRequiresRefresh(method: string, params?: unk
     && "navigationContinuous" in params && params.navigationContinuous === true) return false;
   if (method === "thread/subAgents/updated" && params && typeof params === "object"
     && "navigationChanged" in params && params.navigationChanged === false) return false;
+  if (method === "thread/operatorRequests/changed") {
+    return Boolean(params && typeof params === "object" && (params as { reason?: unknown }).reason === "questions");
+  }
   return ROW_CHANGE_METHODS.has(method) || method.endsWith("/requestApproval");
 }
 
@@ -92,7 +96,7 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // discovery coverage even when the new child's identity is not subscribed yet.
 const THREAD_ROW_ONLY_METHODS = new Set([
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
-  "thread/dependencies/updated", "thread/scheduledAction/updated",
+  "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
   "thread/status/changed", "thread/name/updated", "navigation/thread/seen",
   "thread/pullRequests/updated", "pullRequest/status/updated", "thread/reactions/updated", "thread/lock/updated", "thread/agent/updated",
   "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",

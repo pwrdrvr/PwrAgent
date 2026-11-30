@@ -387,4 +387,65 @@ describe("pending protocol activity rows", () => {
       threadId: "thread-1",
     })).toBe(before);
   });
+
+  it("surfaces stopped, blocked, and failed workspace hook/completed runs and stays silent on clean completions", () => {
+    const clean = replay([
+      {
+        method: "hook/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          run: {
+            id: "hook-clean",
+            eventName: "preToolUse",
+            handlerType: "command",
+            executionMode: "sync",
+            scope: "turn",
+            sourcePath: "/repo/.codex/hooks/pre.sh",
+            displayOrder: 0,
+            createdAt: 1_000,
+            status: "completed",
+            entries: [],
+          },
+        },
+      },
+    ]);
+    expect(clean).toEqual([]);
+
+    const stopped = replay([
+      {
+        method: "hook/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          run: {
+            id: "hook-stop",
+            eventName: "preToolUse",
+            handlerType: "command",
+            executionMode: "sync",
+            scope: "turn",
+            sourcePath: "/repo/.codex/hooks/guard.sh",
+            displayOrder: 0,
+            createdAt: 1_000,
+            status: "stopped",
+            statusMessage: "Blocked unreviewed push to main",
+            entries: [{ kind: "stop", text: "Blocked unreviewed push to main" }],
+          },
+        },
+      },
+    ]);
+    expect(stopped).toHaveLength(1);
+    expect(stopped[0]?.tone).toBe("warning");
+    expect(stopped[0]?.status).toBe("failed");
+    expect(stopped[0]?.summary).toContain("Hook preToolUse stopped turn");
+    expect(stopped[0]?.summary).toContain("Blocked unreviewed push to main");
+
+    // Hook stop warnings survive a failed or cancelled turn end to explain why it stopped.
+    const deferred = protocolActivityEntriesAtTurnEnd(stopped, "cancelled", {
+      id: "turn-1",
+      status: "interrupted",
+    });
+    expect(deferred).toHaveLength(1);
+    expect(deferred[0]?.summary).toBe(stopped[0]?.summary);
+  });
 });

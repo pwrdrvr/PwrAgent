@@ -407,6 +407,8 @@ import {
   type SteerTurnRequest,
   type StartTurnResponse,
   type SubmitServerRequestRequest,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
   type StopCodexEnvironmentActionRequest,
   type DismissFailedSubAgentsRequest,
   type StopSubAgentRequest,
@@ -434,6 +436,7 @@ import {
   setLocalThreadSettled,
   settleLocalDirectoryUnpinned,
 } from "../app-server/thread-settle-service";
+import { setLocalThreadSnooze } from "../app-server/thread-snooze-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -922,6 +925,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "directory/pin/reordered",
   "directory/threadsCollapsed/updated",
   "directory/settledCollapsed/updated",
+  "directory/snoozedCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -952,6 +956,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "thread/pin/reordered",
   "thread/reactions/updated",
   "thread/settled/updated",
+  "thread/snooze/updated",
   "thread/prAutoDispatch/pendingUpdated",
   "thread/prAutoDispatch/updated",
   "thread/prWatches/updated",
@@ -986,6 +991,7 @@ export function federationEventClassForMethod(
   if (
     method === "item/tool/requestUserInput"
     || method === "mcpServer/elicitation/request"
+    || method === "mcpServer/elicitation/complete"
     || method === "applyPatchApproval"
     || method === "execCommandApproval"
     || method === "serverRequest/resolved"
@@ -1010,6 +1016,12 @@ export function federationEventClassForMethod(
   // changes per tool call and leaves every row and collection as it was.
   // Peers that predate it classify it as transcript and drop it.
   if (method === "thread/subAgentActivity/updated") {
+    return "navigation";
+  }
+  // Backend capability refreshes carry only `{ backend }` and let remote
+  // viewers refresh composer/sidebar backend catalogs without invalidating
+  // thread collections.
+  if (method === "backend/acpRuntimeCapabilities/updated") {
     return "navigation";
   }
   if (method === NAVIGATION_DIRECTORY_SET_CHANGED_METHOD) {
@@ -1067,8 +1079,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
-        // One Settle commit can change many threads; each moves a page anchor.
-        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+        // One Settle or Snooze commit can change many threads; each moves a page anchor.
+        ...((event.notification.method === "thread/settled/updated"
+          || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
           ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
@@ -1248,6 +1261,26 @@ function equalFederationThreadSelections(
   return federationThreadSelectionKey(left) === federationThreadSelectionKey(right);
 }
 
+const threadSelectionKeySets = new WeakMap<
+  readonly { backend: AppServerBackendKind; threadId: string }[],
+  ReadonlySet<string>
+>();
+
+function threadSelectionKeySet(
+  threads: readonly { backend: AppServerBackendKind; threadId: string }[],
+): ReadonlySet<string> {
+  let keySet = threadSelectionKeySets.get(threads);
+  if (!keySet) {
+    const next = new Set<string>();
+    for (const thread of threads) {
+      next.add(buildThreadIdentityKey(thread.backend, thread.threadId));
+    }
+    threadSelectionKeySets.set(threads, next);
+    keySet = next;
+  }
+  return keySet;
+}
+
 export function eventMatchesThreadSelection(
   event: AgentEvent,
   eventClass: FederationEventClass,
@@ -1261,9 +1294,9 @@ export function eventMatchesThreadSelection(
   // name their visible owner separately, so its sparse subscribers receive
   // both the incident and model-progress recovery before the terminal event.
   const noticeOwner = event.errorNoticeContext;
-  if (noticeOwner && selection.threads.some((thread) =>
-    thread.backend === noticeOwner.backend
-    && thread.threadId === noticeOwner.threadId)) {
+  if (noticeOwner && threadSelectionKeySet(selection.threads).has(
+    buildThreadIdentityKey(noticeOwner.backend, noticeOwner.threadId),
+  )) {
     return true;
   }
   const params = event.notification.params as Record<string, unknown> | undefined;
@@ -1295,9 +1328,7 @@ export function eventMatchesThreadSelection(
       ? scheduledAction.backend
       : event.backend;
   const key = buildThreadIdentityKey(actionBackend, threadId);
-  return selection.threads.some((thread) =>
-    buildThreadIdentityKey(thread.backend, thread.threadId) === key
-  );
+  return threadSelectionKeySet(selection.threads).has(key);
 }
 
 function eventClassAllowedByCapabilities(
@@ -8031,12 +8062,24 @@ async function mountRemoteParentForLocalChild(
       instanceLabel,
     }]);
   } else {
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     await overlayStore.addRemoteThreadPin({
       ref,
       summary,
       instanceLabel,
       pinnedVia: "companion",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
   }
 
   const launchpadDirectoryKey =
@@ -8164,7 +8207,7 @@ function localBackendOperations(
       return markLocalNavigationDirectorySeen(request);
     },
     async removeNavigationDirectory(request) {
-      return removeLocalNavigationDirectory(request);
+      return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
     },
     async getNavigationLaunchpadConfig(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
@@ -8399,6 +8442,9 @@ function localBackendOperations(
     async settleDirectoryUnpinnedV1(request) {
       return await settleLocalDirectoryUnpinned(request);
     },
+    async setThreadSnoozeV1(request) {
+      return await setLocalThreadSnooze(request);
+    },
     async setDirectoryPin(request) {
       return await setLocalDirectoryPin(request);
     },
@@ -8566,12 +8612,30 @@ function localBackendOperations(
       if (!isRemoteFederationTarget(target)) {
         throw new Error("A federated child mount must target a remote instance.");
       }
+      let localInstanceId: string | undefined;
+      try {
+        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      } catch {
+        // Without a federation identity no remote child can match a local parent.
+      }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await getDesktopOverlayStore().addRemoteThreadPin({
         ref: request.ref,
         summary: request.summary,
         instanceLabel: request.instanceLabel,
         pinnedVia: "child",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       await getDesktopBackendRegistry().publishLocalEvent({
         backend: request.ref.backend,
         notification: {
@@ -9005,6 +9069,11 @@ function localBackendOperations(
     ): Promise<SubmitServerRequestResponse> {
       return await getDesktopBackendRegistry().submitServerRequest(request);
     },
+    async approveGuardianDeniedAction(
+      request: ApproveGuardianDeniedActionRequest,
+    ): Promise<ApproveGuardianDeniedActionResponse> {
+      return await getDesktopBackendRegistry().approveGuardianDeniedAction(request);
+    },
     async runCodexEnvironmentAction(
       request: RunCodexEnvironmentActionRequest,
     ): Promise<RunCodexEnvironmentActionResponse> {
@@ -9098,11 +9167,16 @@ function localBackendOperations(
           };
         }
         const directory = linkedDirectoryForRegistration(registered);
-        await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
+        const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
           backend,
           threadId: request.threadId,
           directory,
         }));
+        await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+          backend,
+          threadId: request.threadId,
+          directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+        });
         await getDesktopBackendRegistry().publishLocalEvent({
           backend,
           notification: {

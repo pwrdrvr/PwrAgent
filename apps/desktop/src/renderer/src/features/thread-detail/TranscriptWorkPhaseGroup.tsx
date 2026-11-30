@@ -15,6 +15,7 @@ import type { ThreadLinkSource } from "../../lib/thread-links";
 import { TranscriptActivity, TranscriptActivityRun } from "./TranscriptActivity";
 import { TranscriptImageTile, TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
+import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { formatElapsedMs } from "./transcript-render-items";
 import { collectThreadImageGallery } from "./thread-image-gallery";
@@ -29,7 +30,7 @@ type TranscriptWorkPhaseGroupProps = {
   desktopApi?: Pick<
     DesktopApi,
     "copyText" | "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile" | "readThread"
-  >;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   entries: AppServerThreadEntry[];
   expanded: boolean;
   expandedActivityIds?: ReadonlySet<string>;
@@ -183,7 +184,7 @@ function renderEntry(params: {
   desktopApi?: Pick<
     DesktopApi,
     "copyText" | "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile" | "readThread"
-  >;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   entry: AppServerThreadEntry;
   expandedActivityIds?: ReadonlySet<string>;
   fileViewerContext?: MarkdownFileViewerContext;
@@ -218,6 +219,13 @@ function renderEntry(params: {
       entry={entry}
       fileViewerContext={params.fileViewerContext}
       threadLinkSource={params.threadLinkSource}
+    />
+  ) : entry.type === "reasoning" ? (
+    <TranscriptReasoning
+      key={entry.id}
+      desktopApi={params.desktopApi}
+      entry={entry}
+      instanceId={params.threadLinkSource?.instanceId}
     />
   ) : entry.type === "review" ? (
     <TranscriptReview

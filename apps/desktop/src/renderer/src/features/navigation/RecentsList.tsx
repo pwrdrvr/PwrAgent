@@ -80,6 +80,8 @@ type RecentsListProps = {
   queuedMessageThreadKeys?: Record<string, ThreadQueuedMessageState>;
   draftThreadKeys?: Record<string, boolean>;
   composerSourceThreadKey?: string;
+  /** Single renderer snooze wake clock timestamp. */
+  snoozeClockNow?: number;
   /** The thread whose ⋮ actions menu is open, for that button's `aria-expanded`. */
   actionsMenuThreadKey?: string;
   /** The row whose title is a rename field. */
@@ -436,6 +438,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
               queuedMessageThreadKeys={props.queuedMessageThreadKeys}
               hasUnsentDraft={props.draftThreadKeys?.[childKey] === true}
               composerSourceThreadKey={props.composerSourceThreadKey}
+              snoozeClockNow={child.snoozedUntil !== undefined ? props.snoozeClockNow : undefined}
               actionsMenuOpen={childKey === props.actionsMenuThreadKey}
               renaming={isRenamingRow(props.renamingRow, childKey, undefined)}
               onRequestRename={props.onRequestRenameThread}
@@ -552,6 +555,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       queuedMessageThreadKeys: props.queuedMessageThreadKeys,
       hasUnsentDraft: props.draftThreadKeys?.[key] === true,
       composerSourceThreadKey: props.composerSourceThreadKey,
+      snoozeClockNow: thread.snoozedUntil !== undefined ? props.snoozeClockNow : undefined,
       actionsMenuOpen: key === props.actionsMenuThreadKey,
       renaming: isRenamingRow(props.renamingRow, key, undefined),
       onRequestRename: props.onRequestRenameThread,
@@ -620,12 +624,16 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   // Its recovery control must still show with no pin loaded: the list below
   // never carries a pin, so without it every pin would stay hidden.
   const pinnedFooter = pinnedResource && (pinnedResource.state.rebaselineRequired
-    || pinnedResource.state.page?.nextCursor) ? (
+    || pinnedResource.state.page?.nextCursor
+    || (pinnedResource.state.page?.rangeStart ?? 0) > 0) ? (
     <div role="listitem">
+      {(pinnedResource.state.page?.rangeStart ?? 0) > 0 && !pinnedResource.state.rebaselineRequired ? (
+        <SidebarShowMore kind="reload" busy={Boolean(pinnedResource.loadingMore)} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
+      ) : null}
       {pinnedResource.state.rebaselineRequired ? (
         <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
       ) : pinnedResource.state.page?.nextCursor ? (
-        <SidebarShowMore busy={pinnedResource.loading} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
+        <SidebarShowMore busy={Boolean(pinnedResource.loadingMore)} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
       ) : null}
     </div>
   ) : null;

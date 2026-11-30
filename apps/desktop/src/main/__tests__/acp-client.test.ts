@@ -595,10 +595,16 @@ describe("AcpAgentClient", () => {
     const replay = client.readReplay(session.sessionId);
     expect(replay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
 
     // Rollout history reproduces the steered user message on a fresh client.
     await client.dispose();
@@ -614,10 +620,16 @@ describe("AcpAgentClient", () => {
     );
     expect(restoredReplay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(restoredReplay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
     await restoredClient.dispose();
   });
 
@@ -954,12 +966,19 @@ describe("AcpAgentClient", () => {
       thoughtTokens: 154,
       totalTokens: 45_074,
     });
-    expect(client.readReplay(session.sessionId).messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
+    const replay = client.readReplay(session.sessionId);
+    expect(replay.messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
       { role: "user", text: "Inspect CPU resource checkouts." },
-      { role: "assistant", text: "Checking resource checkout files..." },
       { role: "user", text: "Check what is asking for 16 CPUs too." },
       { role: "assistant", text: "MANGO" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Checking resource checkout files..."],
+      }),
+    );
     await client.dispose();
   });
 
@@ -1321,21 +1340,46 @@ describe("AcpAgentClient", () => {
       "session/prompt",
     ]);
     expect(transport.requests[0]?.params).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
       clientCapabilities: {
         auth: {
           terminal: false,
         },
         elicitation: {
           form: {},
+          url: {},
         },
         fs: {
-          readTextFile: false,
-          writeTextFile: false,
+          readTextFile: true,
+          writeTextFile: true,
         },
-        terminal: false,
+        terminal: true,
+        session: {
+          compaction: {},
+          notices: {},
+        },
       },
       clientInfo: {
+        name: "pwragent",
+        title: "PwrAgent",
+        version: "0.0.0",
+      },
+      capabilities: {
+        elicitation: {
+          form: {},
+          url: {},
+        },
+        fs: {
+          readTextFile: {},
+          writeTextFile: {},
+        },
+        terminal: {},
+        session: {
+          compaction: {},
+          notices: {},
+        },
+      },
+      info: {
         name: "pwragent",
         title: "PwrAgent",
         version: "0.0.0",
@@ -2368,10 +2412,11 @@ describe("AcpAgentClient", () => {
       { name: "merge_pull_request", annotations: { readOnlyHint: false, destructiveHint: true } },
       { name: "call_mcp_tool", annotations: { readOnlyHint: false } },
       { name: "add_todo", annotations: { readOnlyHint: false } },
+      { name: "mutate_thread", annotations: { readOnlyHint: false } },
       { name: "purge_cache", annotations: { readOnlyHint: true, destructiveHint: true } },
     ];
-    // Model: the gateway and forge cards decide these calls, or they only read.
-    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool"]);
+    // Model: the gateway, forge, and current-thread to-do tools are decided by PwrAgent, or they only read.
+    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool", "add_todo"]);
     const reportedNames = [
       ...ownTools.map((tool) => `mcp_pwragent_${tool.name}`),
       "mcp_pwragent_unlisted",
@@ -2436,8 +2481,8 @@ describe("AcpAgentClient", () => {
             continue;
           }
           expect(asked).toHaveLength(askedBefore + 1);
-          const expectedGrantLabel = call.name === "mcp_pwragent_add_todo"
-            ? "Allow add_todo for this conversation"
+          const expectedGrantLabel = call.name === "mcp_pwragent_mutate_thread"
+            ? "Allow mutate_thread for this conversation"
             : call.name === "mcp_pwragent_purge_cache"
               ? "Allow purge_cache for this conversation"
               : call.name === "mcp_pwragent_unlisted"
@@ -5460,7 +5505,6 @@ describe("AcpAgentClient", () => {
         { sessionUpdate: "memory_flush_started" },
         { sessionUpdate: "future_provider_metadata" },
         { sessionUpdate: "tool_call_delta_chunk" },
-        { sessionUpdate: "response_completed" },
         { sessionUpdate: "last_turn_summary" },
         {
           sessionUpdate: "tool_call",
@@ -5575,20 +5619,22 @@ describe("AcpAgentClient", () => {
       ]) {
         transport.emitSessionUpdate(session.sessionId, update);
       }
-      const visibleThoughts = backendId === "acp:gemini" || backendId === "acp:kimi";
       const expected = [
-        ...(visibleThoughts ? [
-          ["assistant:turn-1:0", "Before."],
-          ["assistant:turn-1:1", "Considering."],
-          ["assistant:turn-1:2", "After."],
-        ] : [["assistant:turn-1:0", "Before.After."]]),
+        ["assistant:turn-1:0", "Before.After."],
         ["provider-1", "Explicit continuation."],
         ["provider-2", "New message."],
       ];
       expect([...liveMessages]).toEqual(expected);
-      expect(client.readReplay(session.sessionId).messages
+      const replay = client.readReplay(session.sessionId);
+      expect(replay.messages
         .filter((message) => message.role === "assistant")
         .map(({ id, text }) => [id, text])).toEqual(expected);
+      expect(replay.entries).toContainEqual(
+        expect.objectContaining({
+          type: "reasoning",
+          content: ["Considering."],
+        }),
+      );
       promptResponse.resolve({});
       await client.dispose();
     },

@@ -75,6 +75,14 @@ function omit(entry: AppServerThreadEntry): AppServerThreadEntry {
       return { ...identity, type: "plan", markdown: omitted, steps: [] };
     case "review":
       return { ...identity, type: "review", review: omitted, ...(entry.status ? { status: entry.status } : {}) };
+    case "reasoning":
+      return {
+        ...identity,
+        type: "reasoning",
+        summary: [omitted],
+        content: [],
+        ...(entry.status ? { status: entry.status } : {}),
+      };
   }
 }
 

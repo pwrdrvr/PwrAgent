@@ -1341,6 +1341,17 @@ class MockTransport implements JsonRpcTransport {
       return;
     }
 
+    if (payload.method === "thread/backgroundTerminals/clean") {
+      this.messageHandler(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: payload.id,
+          result: {},
+        }),
+      );
+      return;
+    }
+
     if (payload.method === "thread/unsubscribe") {
       // Codex unloads an idle thread once its last subscriber leaves.
       this.loadedThreads.delete(String(payload.params?.threadId));
@@ -18028,6 +18039,8 @@ describe("CodexAppServerClient", () => {
       maxUptimeMs: 8 * 60 * MINUTE,
       maxChildProcesses: 64,
       maxOpenFds: 1_024,
+      maxOwnRssBytes: Math.round(1.5 * 1024 * 1024 * 1024),
+      turnSilentWatchdogMs: 120_000,
       minUptimeMs: 30 * MINUTE,
     };
     const quiescent = () => true;
@@ -18365,6 +18378,193 @@ describe("CodexAppServerClient", () => {
         .toEqual({ kind: "not-running" });
       expect(await client.readAppServerProcessSample()).toBeUndefined();
       expect(MockTransport.instances.at(-1)!.connectCount).toBe(0);
+      await client.close();
+    });
+
+    it("recycles an idle server that exceeded its own-RSS ceiling and records ownRssBytes", async () => {
+      const ownRssBytes = settings.maxOwnRssBytes + 4096;
+      const { client, transport, advance } = await recycleFixture(2, {
+        sampleAppServerProcessTree: async () => ({ childProcessCount: 2, ownRssBytes }),
+      });
+      advance(45 * MINUTE);
+
+      const outcome = await client.maybeRecycleIdleAppServer({ settings, isQuiescent: quiescent });
+      expect(outcome).toEqual({
+        kind: "recycled",
+        record: expect.objectContaining({ reasons: ["own-rss"], ownRssBytes }),
+      });
+      expect(transport.closeCount).toBe(1);
+      await client.close();
+    });
+
+    it("detects a 120s silent hang after turn/start acceptance and retires cleanly without hurting progressing turns", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const failed: Array<{ threadId?: string; turnId?: string }> = [];
+      client.onNotification((event) => {
+        if (event.method === "turn/failed") {
+          const params = event.params as { threadId?: string; turnId?: string };
+          failed.push({ threadId: params.threadId, turnId: params.turnId });
+        }
+      });
+
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      advance(119_999);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "blocked",
+        reason: "process-active",
+      });
+
+      advance(1);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "silent-hang",
+        silentMs: 120_000,
+        hungTurns: [{ threadId: started.threadId, turnId: started.turnId, silentMs: 120_000 }],
+      });
+
+      const retired = await client.retireHungAppServer({ timeoutMs: 120_000 });
+      expect(retired).toEqual({ kind: "retired", hungTurns: 1 });
+      expect(transport.closeCount).toBe(1);
+      expect(failed).toEqual([{ threadId: started.threadId, turnId: started.turnId }]);
+      await client.close();
+    });
+
+    it("never marks an accepted turn silently hung once post-acceptance progress arrives", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({
+        method: "item/started",
+        params: {
+          threadId: started.threadId,
+          turnId: started.turnId,
+          item: { id: "cmd-1", type: "commandExecution" },
+        },
+      });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "blocked", reason: "active-progress" }));
+      advance(10 * MINUTE);
+      expect(await client.retireHungAppServer({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
+      expect(transport.closeCount).toBe(0);
+      await client.close();
+    });
+
+    // Scaling bound F8: skips process-tree sampling before minUptimeMs and passes includeDescendants: false for own-RSS checks.
+    it("skips sampleAppServerProcessTree before minUptimeMs and forwards includeDescendants: false", async () => {
+      const sampler = vi.fn(async (_process, options?: { includeDescendants?: boolean }) => ({
+        ...(options?.includeDescendants !== false ? { childProcessCount: 4 } : {}),
+        ownRssBytes: 256 * 1024 * 1024,
+      }));
+      const { client, advance } = await recycleFixture(4, { sampleAppServerProcessTree: sampler });
+      advance(10 * MINUTE);
+      const young = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(young).toMatchObject({ uptimeMs: 10 * MINUTE });
+      expect(young?.ownRssBytes).toBeUndefined();
+      expect(sampler).not.toHaveBeenCalled();
+
+      advance(25 * MINUTE);
+      const mature = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(mature).toMatchObject({ uptimeMs: 35 * MINUTE, ownRssBytes: 256 * 1024 * 1024 });
+      expect(mature?.childProcessCount).toBeUndefined();
+      expect(sampler).toHaveBeenCalledTimes(1);
+      expect(sampler).toHaveBeenCalledWith(expect.any(Object), { includeDescendants: false });
+      await client.close();
+    });
+
+    // Counterexample (review P2): thread/closed clears orphaned watchdog entries so they neither
+    // trigger a false silent-hang retirement nor permanently mask hangs on another thread.
+    it("clears silent-watchdog turn entries on thread/closed for both silent and progressing turns", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+
+      // 1. Silent turn whose thread closes must NOT trigger a false 120s silent-hang retirement.
+      const silentTurn = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({ method: "thread/closed", params: { threadId: silentTurn.threadId } });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "healthy" }));
+      advance(5 * MINUTE);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
+
+      // 2. Progressing turn whose thread closes must NOT stay in turns and mask a later hung thread.
+      const progressingTurn = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({
+        method: "item/started",
+        params: {
+          threadId: progressingTurn.threadId,
+          turnId: progressingTurn.turnId,
+          item: { id: "cmd-1", type: "commandExecution" },
+        },
+      });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "blocked", reason: "active-progress" }));
+      transport.emitInbound({ method: "thread/closed", params: { threadId: progressingTurn.threadId } });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "healthy" }));
+
+      const hungTurn = await client.startTurn({ threadId: "thread-3", input: [] });
+      advance(120_000);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "silent-hang",
+        silentMs: 120_000,
+        hungTurns: [{ threadId: hungTurn.threadId, turnId: hungTurn.turnId, silentMs: 120_000 }],
+      });
+      await client.close();
+    });
+
+    // Counterexample (review P2): startFactoryBuilderTurn returning an immediate terminal status
+    // must not record an orphaned watchdog entry.
+    it("does not record a silent-watchdog entry when startFactoryBuilderTurn returns an immediate terminal turn", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const threadId = "factory-worker-1";
+      const cwd = "/repo/factory";
+      const permissionProfile = "pwragent-factory-builder";
+      let session: Record<string, unknown> = { permissions: permissionProfile, cwd, modelProvider: "openai", approvalPolicy: "never" };
+      const metadata = { id: threadId, status: { type: "idle" }, historyMode: "paginated", ephemeral: false };
+      transport.respond = (method, params) => {
+        if (method === "server/capabilities/read") return { result: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } } };
+        if (method === "config/read") return { result: { config: { mcp_servers: {} } } };
+        if (method === "thread/read") return { result: { thread: { ...metadata, turns: [] } } };
+        if (method === "thread/unsubscribe") return { result: { status: "notSubscribed" } };
+        if (method === "thread/resume") {
+          if (params.permissions) {
+            transport.notify("thread/status/changed", { threadId, status: { type: "notLoaded" } });
+            session = params;
+          }
+          return {
+            result: {
+              ...session,
+              cwd,
+              runtimeWorkspaceRoots: [cwd],
+              modelProvider: "openai",
+              approvalPolicy: "never",
+              thread: { ...metadata, environments: [] },
+              activePermissionProfile: { id: permissionProfile },
+            },
+          };
+        }
+        if (method === "mcpServerStatus/list") return { result: { data: [], nextCursor: null } };
+        if (method === "turn/start") {
+          return { result: { threadId, turn: { id: "factory-turn-1", status: "completed" } } };
+        }
+      };
+
+      const started = await client.startFactoryBuilderTurn({
+        threadId,
+        cwd,
+        input: [{ type: "text", text: "build" }],
+        permissionProfile,
+        onBeforeStart: async () => true,
+      });
+      expect(started).toEqual({ threadId, turnId: "factory-turn-1" });
+      advance(5 * MINUTE);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
       await client.close();
     });
   });

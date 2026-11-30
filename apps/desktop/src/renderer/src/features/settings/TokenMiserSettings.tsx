@@ -350,9 +350,10 @@ function summarizerOptions(helperName: string): SelectOption<TokenMiserSummarize
 }
 
 /**
- * Settings → Experimental → Token Miser (v2): command capture in Codex,
- * Claude and Antigravity threads, the decision model that scores each
- * finished capture, and the helper model that summarizes.
+ * Settings → Experimental → Token Miser (v2): automatic command output
+ * reduction in Claude and Antigravity threads plus bounded command capture
+ * across Codex, Claude and Antigravity threads without requiring a managed
+ * Codex build, together with the decision model and helper summarizer.
  */
 export function TokenMiserV2Settings(props: {
   saving: boolean;
@@ -380,7 +381,7 @@ export function TokenMiserV2Settings(props: {
       eyebrow="Experimental"
       title="Token Miser (v2)"
       sectionId="token-miser-v2"
-      description="Keep long command output out of the agent’s context. The full output stays on this Mac; the agent gets a short result and can read exact lines when it needs them."
+      description="Keep long command output out of the agent’s context without requiring a custom Codex build. Automatically reduces oversized command output in Claude Code and Antigravity threads and supports bounded command capture in Codex, Claude and Antigravity."
       chip={!captureSupported ? "Unavailable" : captureEnabled ? "On" : "Off"}
       chipKind={captureEnabled ? "ok" : "default"}
     >
@@ -391,9 +392,9 @@ export function TokenMiserV2Settings(props: {
           label="Capture command output"
           switchQualifier="Token Miser (v2)"
           sub={captureSupported
-            ? "For Git diffs and focused test runs in Codex, Claude and Antigravity threads. You approve each capture in the thread."
+            ? "Automatically bounds noisy command output in Claude Code and Antigravity threads, and enables bounded command capture across Codex, Claude and Antigravity using stock Codex."
             : "Needs macOS or Linux. This machine cannot capture command output."}
-          help="Off: commands print into the thread as they always have. Codex threads need a Codex build that can stop one captured terminal."
+          help="Off: commands print into the thread as they always have. Does not switch Codex to a managed build."
           source={sourceBadge(boundedCommands)}
           onChange={(enabled) => props.onWriteConfig({ experimental: { tokenMiserBoundedCommands: enabled } })}
         />
@@ -488,8 +489,7 @@ export function TokenMiserV2Settings(props: {
                     <Line warn>Nothing is summarized until the decision model above is ready.</Line>
                   ) : null}
                   <Line>
-                    Reads up to 2 KB of the output and writes a summary of at most 640 bytes, in its own turn, not in the
-                    thread. If a thread type’s model can’t run, that thread type gets the digest only.
+                    Automatic reduction sends up to 48 KB of output to pass coherent output through unchanged or write a summary (up to 640 bytes, or up to 1.6 KB when output exceeds the harness cap); bounded captures send up to 2 KB for a 640-byte summary — always in its own turn, not in the thread. If a thread type’s model can’t run, that thread type gets the digest only.
                   </Line>
                   {summarizer.value === "helper" ? (
                     captureRowLine(helperState, "Codex, Claude and Antigravity", props.backends, true)
@@ -599,9 +599,9 @@ export function useTokenMiserLegacyState(snapshot: DesktopSettingsSnapshot): Tok
 }
 
 /**
- * Settings → Experimental → Soon to be removed → Token Miser (Legacy): the
- * managed Codex build that shortens tool results, and the switches only it
- * reads. Every switch keeps its key and behavior.
+ * Settings → Experimental → Soon to be removed → Token Miser (Legacy):
+ * the managed-Codex gate (including Code Mode). Kept until Token Miser (v2)
+ * replaces it.
  */
 export function TokenMiserLegacySettings(props: {
   desktopApi?: DesktopApi;

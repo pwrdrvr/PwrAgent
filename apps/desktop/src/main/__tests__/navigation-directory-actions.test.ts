@@ -165,7 +165,7 @@ it.each([
 
 it("rejects a membership check invalidated during the owner read", async () => {
   mocks.loadIndex.mockImplementation(async () => {
-    for (const listener of mocks.listeners) listener({ backend: "codex", notification: { method: "directory/pin/removed", params: { directoryKey: key } } });
+    for (const listener of mocks.listeners) listener({ backend: "codex", notification: { method: "navigation/directory/removed", params: { directoryKey: key } } });
     return { threads: [], directories: [directory] };
   });
   await expect(removeLocalNavigationDirectory({ directoryKey: key })).rejects.toThrow("Owner state changed");
@@ -258,7 +258,7 @@ it("identifies the event that interrupted a directory mark-read check", async ()
 
 it.each<AgentEvent>([
   { backend: "codex", notification: { method: "thread/started", params: { thread: { id: "new-thread" } } } },
-  { backend: "codex", notification: { method: "directory/pin/removed", params: { directoryKey: key } } },
+  { backend: "codex", notification: { method: "navigation/directory/removed", params: { directoryKey: key } } },
   { backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/parent/set" } } },
 ])("reports nested or absent thread identity for $notification.method", async (event) => {
   mocks.loadIndex.mockImplementation(async () => {

@@ -56,6 +56,7 @@ import type { ThreadSearchService } from "../thread-search/thread-search-service
 import type { PwrAgentAppManagementHandler } from "../agent-tools/pwragent-app-agent-tools";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import type { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
+import type { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import type { BoundedCommandCaller } from "../token-miser/bounded-command";
 import type { BoundedCommandHelper } from "../token-miser/bounded-command-helper";
 import type { TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
@@ -304,6 +305,7 @@ export interface RegistryDependencies {
   tokenMiserDiagnostics?: TokenMiserDiagnostics;
   tokenMiserStore?: TokenMiserStore;
   tokenMiserService?: TokenMiserService;
+  automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
   tokenMiserHookBridge?: TokenMiserHookBridge;
   tokenMiserCodeModeReducerDescriptorPath?: string;
   tokenMiserStateDir?: string;

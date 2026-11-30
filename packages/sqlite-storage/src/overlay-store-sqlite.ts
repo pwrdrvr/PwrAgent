@@ -4,6 +4,7 @@ import type {
   PrAutoDispatchScheduleResult,
   PrAutoDispatchBudgetReservationResult,
   PrAutoDispatchBudgetCompletionResult,
+  PrAutoDispatchRefundResult,
   PrStatusWatchClaim,
   PrStatusWatchThreadRef,
   PrStatusWatchAdvanceResult,
@@ -28,6 +29,7 @@ import { patchOwnerThreadMetadata, type OwnerThreadIdentity, type OwnerThreadMet
 import { claimAgentReviewBudget, preserveAgentReviewBudgetForRepair, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildLegacyEncodedThreadIdentityKey, pullRequestAttachmentIntent } from "@pwragent/shared/contracts/navigation";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
+import { threadContextWindowReading } from "@pwragent/shared/thread-context-window";
 import {
   parseUsageLimitObservation,
   validateUsageActivityWindow,
@@ -1447,6 +1449,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             'gitBranch', json_extract(payload, '$.gitBranch'),
             'observedGitBranch', json_extract(payload, '$.observedGitBranch'),
             'snoozedUntil', json_extract(payload, '$.snoozedUntil'),
+            'snoozedAt', json_extract(payload, '$.snoozedAt'),
+            'lastTurnFailedAt', json_extract(payload, '$.turnFailureLog[#-1].occurredAt'),
             'dismissedAt', json_extract(payload, '$.dismissedAt'),
             'lastSeenAt', json_extract(payload, '$.lastSeenAt'),
             'lastSeenUpdatedAt', json_extract(payload, '$.lastSeenUpdatedAt'),
@@ -1970,13 +1974,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const seenAt = params.seenAt ?? Date.now();
     const lastSeenUpdatedAt = params.seenUpdatedAt ?? current?.lastSeenUpdatedAt;
 
-    // Unread is the watermark alone. `lastSeenAt` only dates activity for
-    // archive retention, so re-marking an unchanged watermark refreshes it at
-    // most once per stamp interval.
+    // Unread is the watermark alone. `lastSeenAt` dates activity for archive
+    // retention and also clears a woken thread's "Woke" marker once
+    // `seenAt >= snoozedUntil`, so always advance it when a woken thread is
+    // seen for the first time since waking.
     if (
       !current
       || current.lastSeenUpdatedAt !== lastSeenUpdatedAt
       || !isStampFresh(current.lastSeenAt, seenAt)
+      || (current.snoozedUntil !== undefined
+        && seenAt >= current.snoozedUntil
+        && (current.lastSeenAt ?? 0) < current.snoozedUntil)
     ) {
       this.putThread(threadKey, {
         ...(current ?? {}),
@@ -4368,6 +4376,59 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
+   * Latest persisted context-window fill for a single thread, using the
+   * navigation context index. Returns undefined when a compaction, unsettled
+   * ACP compaction, or caller-supplied rewind occurred at or after that turn.
+   */
+  async readThreadContextWindow(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    afterObservedAt?: number;
+  }): Promise<{ usedTokens: number; modelContextWindow: number } | undefined> {
+    const row = prepareSqliteRead(this.stateDb.raw, `
+      SELECT final_context_tokens AS usedTokens,
+             model_context_window AS modelContextWindow,
+             observed_at AS observedAt
+      FROM thread_usage_turns
+      WHERE backend = ? AND thread_id = ?
+        AND final_context_tokens >= 0 AND model_context_window > 0
+      ORDER BY observed_at DESC, rowid DESC
+      LIMIT 1
+    `).get(params.backend, params.threadId) as {
+      usedTokens: number;
+      modelContextWindow: number;
+      observedAt: number;
+    } | undefined;
+    if (!row) return undefined;
+    const reading = threadContextWindowReading(row.usedTokens, row.modelContextWindow);
+    if (!reading) return undefined;
+    if (params.afterObservedAt !== undefined && row.observedAt <= params.afterObservedAt) {
+      return undefined;
+    }
+    const latestCompactionAt = await this.readLatestThreadCompactionAt(params);
+    if (latestCompactionAt !== undefined && latestCompactionAt >= row.observedAt) {
+      return undefined;
+    }
+    if (isAcpBackendId(params.backend)) {
+      const pendingAcpCompaction = prepareSqliteRead(this.stateDb.raw, `
+        SELECT observed_at AS observedAt
+        FROM thread_usage_turns
+        WHERE backend = ? AND thread_id = ?
+          AND parent_thread_id IS NULL AND acp_compaction_before_tokens > 0
+        ORDER BY completed_at DESC, observed_at DESC
+        LIMIT 1
+      `).get(params.backend, params.threadId) as { observedAt: number } | undefined;
+      if (pendingAcpCompaction && pendingAcpCompaction.observedAt >= row.observedAt) {
+        return undefined;
+      }
+    }
+    return {
+      usedTokens: reading.totalTokens,
+      modelContextWindow: reading.modelContextWindow,
+    };
+  }
+
+  /**
    * Name the cold replay a compaction caused.
    *
    * Applied to the newest marker that precedes the request and has no
@@ -5693,8 +5754,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       archiveTombstonedAt: params.archivedAt,
       archiveRestoredAt: params.restoredAt ?? current.archiveRestoredAt,
       archiveRetentionStartedAt: params.restoredAt === undefined ? current.archiveRetentionStartedAt : undefined,
-      // Archive clears Settle, and a restored thread comes back active.
+      // Archive clears Settle and Snooze, and a restored thread comes back active.
       settledAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.settledAt,
+      snoozedUntil: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedUntil,
+      snoozedAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedAt,
     };
     this.putThread(threadKey, nextState);
     return nextState;
@@ -5805,10 +5868,74 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...current,
         settledAt: params.at,
         pinnedRank: undefined,
+        snoozedUntil: undefined,
+        snoozedAt: undefined,
         lastSeenAt: params.at,
         lastSeenUpdatedAt,
       });
       return [{ backend: thread.backend, threadId: thread.threadId, settledAt: params.at, unpinned: Boolean(current.pinnedRank) }];
+    })).immediate();
+  }
+
+  /**
+   * Snooze or unsnooze threads in one commit. Snooze keeps `pinnedRank` intact
+   * so the thread restores its pinned slot when it wakes; it clears `settledAt`
+   * if the thread was settled. Rows already in the asked state are skipped so
+   * repeats make zero commits.
+   */
+  setThreadsSnoozed(params: {
+    threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string }[];
+    snoozedUntil?: number;
+    at: number;
+  }): Array<{
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    snoozedUntil?: number;
+    snoozedAt?: number;
+    unsettled: boolean;
+  }> {
+    const snoozing = params.snoozedUntil !== undefined;
+    const changed = params.threads.filter((thread) => {
+      const current = this.getThread(buildThreadIdentityKey(thread.backend, thread.threadId));
+      return snoozing
+        ? current?.snoozedUntil !== params.snoozedUntil || current?.settledAt !== undefined
+        : current?.snoozedUntil !== undefined || current?.snoozedAt !== undefined;
+    });
+    if (!changed.length) return [];
+    return this.stateDb.raw.transaction(() => changed.flatMap((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey) ?? {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      if (snoozing
+        ? current.snoozedUntil === params.snoozedUntil && current.settledAt === undefined
+        : current.snoozedUntil === undefined && current.snoozedAt === undefined) {
+        return [];
+      }
+      if (!snoozing) {
+        this.putThread(threadKey, {
+          ...current,
+          snoozedUntil: undefined,
+          snoozedAt: undefined,
+        });
+        return [{ backend: thread.backend, threadId: thread.threadId, unsettled: false }];
+      }
+      this.putThread(threadKey, {
+        ...current,
+        snoozedUntil: params.snoozedUntil,
+        snoozedAt: params.at,
+        settledAt: undefined,
+      });
+      return [{
+        backend: thread.backend,
+        threadId: thread.threadId,
+        snoozedUntil: params.snoozedUntil,
+        snoozedAt: params.at,
+        unsettled: current.settledAt !== undefined,
+      }];
     })).immediate();
   }
 
@@ -5818,64 +5945,165 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     instanceLabel: string;
     addedAt?: number;
     pinnedVia?: RemoteThreadPin["pinnedVia"];
+    /**
+     * This machine's federation instance ID. When supplied and the mounted
+     * thread names a live local parent on this machine, a newly mounted or
+     * reparented remote child is prepended into that local parent's
+     * `subthreadOrder` in the same transaction. Re-mounting an already-live
+     * pin under the same local parent leaves its existing rank untouched.
+     */
+    localInstanceId?: string;
+    /** Invoked after commit for each local parent whose `subthreadOrder` changed. */
+    onLocalParentSubthreadOrderUpdated?: (parent: {
+      backend: ThreadOverlayState["backend"];
+      parentThreadId: string;
+    }) => void;
   }): Promise<RemoteThreadPin> {
     const instanceId = remotePinInstanceId(params.ref);
     const addedAt = params.addedAt ?? Date.now();
+    const summary = params.summary ? stripFederationStamp(params.summary) : undefined;
     const payload = JSON.stringify({
       instanceLabel: params.instanceLabel,
-      summary: params.summary ? stripFederationStamp(params.summary) : undefined,
+      summary,
       pinnedVia: params.pinnedVia,
     });
-    this.stateDb.raw
-      .prepare(
-        `INSERT INTO remote_thread_pins(
-           instance_id,
-           backend,
-           thread_id,
-           added_at,
-           payload
-         ) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(instance_id, backend, thread_id) DO UPDATE SET
-           payload = excluded.payload,
-           -- Pinning is unambiguous intent that this row should be live.
-           -- Leaving a tombstone in place would swallow the click: the pin
-           -- succeeds in the db and never appears in the list. Restoring on
-           -- reconnect is best-effort, so the invariant has to hold here too
-           -- rather than depend on that hook having run.
-           revoked_at = NULL`,
-      )
-      .run(instanceId, params.ref.backend, params.ref.threadId, addedAt, payload);
-    await this.rememberRemoteThreadTarget({
-      instanceId,
-      instanceLabel: params.instanceLabel,
-      backend: params.ref.backend,
-      threadId: params.ref.threadId,
-      observedAt: addedAt,
-    });
-    const row = this.stateDb.raw
-      .prepare(
-        `SELECT added_at FROM remote_thread_pins
-         WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
-      )
-      .get(instanceId, params.ref.backend, params.ref.threadId) as
-        | { added_at: number }
-        | undefined;
-    return {
-      ref: params.ref,
-      addedAt: row?.added_at ?? addedAt,
-      instanceLabel: params.instanceLabel,
-      ...(params.summary ? { summary: stripFederationStamp(params.summary) } : {}),
-      ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
-    };
+    const updatedParents: Array<{ backend: ThreadOverlayState["backend"]; parentThreadId: string }> = [];
+    const writtenStorageKeys: string[] = [];
+    const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
+      ? sqliteThreadChangeVersion(this.stateDb.raw)
+      : undefined;
+    const pin = this.stateDb.raw.transaction(() => {
+      const localInstanceId = params.localInstanceId?.trim() || undefined;
+      const existingRow = localInstanceId && instanceId !== localInstanceId
+        ? (this.stateDb.raw
+            .prepare(
+              `SELECT payload, revoked_at FROM remote_thread_pins
+               WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+            )
+            .get(instanceId, params.ref.backend, params.ref.threadId) as
+            | { payload: string; revoked_at: number | null }
+            | undefined)
+        : undefined;
+      this.stateDb.raw
+        .prepare(
+          `INSERT INTO remote_thread_pins(
+             instance_id,
+             backend,
+             thread_id,
+             added_at,
+             payload
+           ) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(instance_id, backend, thread_id) DO UPDATE SET
+             payload = excluded.payload,
+             -- Pinning is unambiguous intent that this row should be live.
+             -- Leaving a tombstone in place would swallow the click: the pin
+             -- succeeds in the db and never appears in the list. Restoring on
+             -- reconnect is best-effort, so the invariant has to hold here too
+             -- rather than depend on that hook having run.
+             revoked_at = NULL`,
+        )
+        .run(instanceId, params.ref.backend, params.ref.threadId, addedAt, payload);
+      this.upsertRemoteThreadTarget({
+        instanceId,
+        instanceLabel: params.instanceLabel,
+        backend: params.ref.backend,
+        threadId: params.ref.threadId,
+        observedAt: addedAt,
+      });
+      if (localInstanceId && instanceId !== localInstanceId) {
+        const resolveLocalParent = (
+          candidate: Pick<
+            NavigationThreadSummary,
+            "archivedAt" | "codexNativeSubAgent" | "parentThreadBackend" | "parentThreadId" | "parentThreadInstanceId" | "source"
+          > | undefined,
+        ) => {
+          const parentThreadId = candidate?.parentThreadId?.trim();
+          if (
+            !parentThreadId
+            || candidate?.parentThreadInstanceId !== localInstanceId
+            || candidate.archivedAt !== undefined
+            || candidate.codexNativeSubAgent !== undefined
+          ) {
+            return undefined;
+          }
+          const backend = candidate.parentThreadBackend ?? candidate.source;
+          return { backend, parentThreadId, key: buildThreadIdentityKey(backend, parentThreadId) };
+        };
+        let previousSummary: NavigationThreadSummary | undefined;
+        if (existingRow && existingRow.revoked_at === null) {
+          try {
+            previousSummary = (JSON.parse(existingRow.payload) as { summary?: NavigationThreadSummary }).summary;
+          } catch {
+            // Malformed legacy payload cannot supply a previous parent.
+          }
+        }
+        const previousParent = resolveLocalParent(previousSummary);
+        const nextParent = resolveLocalParent(summary);
+        if (previousParent && previousParent.key !== nextParent?.key) {
+          const previous = this.getThread(previousParent.key);
+          if (previous?.subthreadOrder?.includes(params.ref.threadId)) {
+            this.putThread(previousParent.key, {
+              ...previous,
+              subthreadOrder: previous.subthreadOrder.filter((id) => id !== params.ref.threadId),
+            });
+            writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(previousParent.key));
+            updatedParents.push({ backend: previousParent.backend, parentThreadId: previousParent.parentThreadId });
+          }
+        }
+        if (nextParent && nextParent.key !== previousParent?.key) {
+          const parent = this.getThread(nextParent.key);
+          if (parent?.archiveTombstonedAt === undefined) {
+            const currentOrder = parent?.subthreadOrder ?? [];
+            if (currentOrder[0] !== params.ref.threadId) {
+              const nextOrder = [
+                params.ref.threadId,
+                ...currentOrder.filter((id) => id !== params.ref.threadId),
+              ];
+              this.putThread(nextParent.key, {
+                ...(parent ?? {
+                  backend: nextParent.backend,
+                  threadId: nextParent.parentThreadId,
+                  executionMode: "default" as const,
+                  extraLinkedDirectories: [],
+                }),
+                subthreadOrder: nextOrder,
+              });
+              writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(nextParent.key));
+              updatedParents.push({ backend: nextParent.backend, parentThreadId: nextParent.parentThreadId });
+            }
+          }
+        }
+      }
+      const row = this.stateDb.raw
+        .prepare(
+          `SELECT added_at FROM remote_thread_pins
+           WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+        )
+        .get(instanceId, params.ref.backend, params.ref.threadId) as
+          | { added_at: number }
+          | undefined;
+      return {
+        ref: params.ref,
+        addedAt: row?.added_at ?? addedAt,
+        instanceLabel: params.instanceLabel,
+        ...(summary ? { summary } : {}),
+        ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
+      };
+    })();
+    this.evictNavigationOverlayCacheKeys(writtenStorageKeys, previousThreadChanges);
+    for (const parent of updatedParents) {
+      params.onLocalParentSubthreadOrderUpdated?.(parent);
+    }
+    return pin;
   }
 
-  async rememberRemoteThreadTarget(params: {
+  private upsertRemoteThreadTarget(params: {
     instanceId: RemoteThreadTarget["instanceId"];
     instanceLabel: string;
     backend: RemoteThreadTarget["backend"];
     threadId: string;
     observedAt?: number;
-  }): Promise<RemoteThreadTarget> {
+  }): { instanceId: string; backend: RemoteThreadTarget["backend"]; threadId: string } {
     const instanceId = params.instanceId.trim();
     const instanceLabel = params.instanceLabel.trim() || instanceId;
     const threadId = params.threadId.trim();
@@ -5905,6 +6133,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         observedAt,
         observedAt,
       );
+    return { instanceId, backend: params.backend, threadId };
+  }
+
+  async rememberRemoteThreadTarget(params: {
+    instanceId: RemoteThreadTarget["instanceId"];
+    instanceLabel: string;
+    backend: RemoteThreadTarget["backend"];
+    threadId: string;
+    observedAt?: number;
+  }): Promise<RemoteThreadTarget> {
+    const { instanceId, backend, threadId } = this.upsertRemoteThreadTarget(params);
     const row = this.stateDb.raw
       .prepare(
         `SELECT instance_id, backend, thread_id, instance_label,
@@ -5912,7 +6151,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
          FROM remote_thread_targets
          WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
       )
-      .get(instanceId, params.backend, threadId) as RemoteThreadTargetRow;
+      .get(instanceId, backend, threadId) as RemoteThreadTargetRow;
     return remoteThreadTargetFromRow(row);
   }
 
@@ -6763,7 +7002,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     ) {
       throw new Error("A thread cannot be its own parent.");
     }
-    return this.stateDb.raw.transaction(() => {
+    const writtenStorageKeys: string[] = [];
+    const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
+      ? sqliteThreadChangeVersion(this.stateDb.raw)
+      : undefined;
+    const saved = this.stateDb.raw.transaction(() => {
       const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
       const current = this.getThread(threadKey) ?? {
         backend: params.backend,
@@ -6798,39 +7041,47 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         pinnedRank: parentThreadId ? undefined : current.pinnedRank,
       };
       this.putThread(threadKey, nextState);
+      writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(threadKey));
       // A move leaves no stale rank behind in the group the thread left.
       const previousParentId = current.parentThreadId?.trim();
-      if (previousParentId && !current.parentThreadInstanceId) {
-        const previousKey = buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId);
-        const nextKey = parentThreadId && !parentThreadInstanceId
-          ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
-          : undefined;
-        const previous = previousKey === nextKey ? undefined : this.getThread(previousKey);
+      const previousKey = previousParentId && !current.parentThreadInstanceId
+        ? buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId)
+        : undefined;
+      const nextKey = parentThreadId && !parentThreadInstanceId
+        ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
+        : undefined;
+      if (previousKey && previousKey !== nextKey) {
+        const previous = this.getThread(previousKey);
         if (previous?.subthreadOrder?.includes(params.threadId)) {
           this.putThread(previousKey, {
             ...previous,
             subthreadOrder: previous.subthreadOrder.filter((id) => id !== params.threadId),
           });
+          writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(previousKey));
         }
       }
-      if (parentThreadId && !parentThreadInstanceId) {
-        const parentKey = buildThreadIdentityKey(parentThreadBackend!, parentThreadId);
-        const parent = this.getThread(parentKey) ?? {
+      if (nextKey && previousKey !== nextKey) {
+        const parent = this.getThread(nextKey) ?? {
           backend: parentThreadBackend!,
-          threadId: parentThreadId,
+          threadId: parentThreadId!,
           executionMode: "default" as const,
           extraLinkedDirectories: [],
         };
-        // Linking a child again keeps the place it already has.
+        // Linking a child again keeps the place it already has. A newly linked
+        // child lands at the top of the parent's child list, matching newest-first
+        // creation order and starting-row placement.
         if (!parent.subthreadOrder?.includes(params.threadId)) {
-          this.putThread(parentKey, {
+          this.putThread(nextKey, {
             ...parent,
-            subthreadOrder: [...(parent.subthreadOrder ?? []), params.threadId],
+            subthreadOrder: [params.threadId, ...(parent.subthreadOrder ?? [])],
           });
+          writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(nextKey));
         }
       }
       return nextState;
     })();
+    this.evictNavigationOverlayCacheKeys(writtenStorageKeys, previousThreadChanges);
+    return saved;
   }
 
   async updateSubthreadOrder(params: Parameters<SqliteOverlayStore["commitSubthreadOrder"]>[0]): Promise<string[]> {
@@ -7212,14 +7463,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     directoryKey: string;
     collapsed: boolean;
     /** Absent folds Unpinned, as it always has. */
-    section?: "settled";
+    section?: "settled" | "snoozed";
   }): Promise<DirectoryOverlayState> {
     const nextState: DirectoryOverlayState = {
       ...this.getDirectoryOverlay(params.directoryKey),
       directoryKey: params.directoryKey,
       ...(params.section === "settled"
         ? { settledCollapsed: params.collapsed }
-        : { directoryThreadsCollapsed: params.collapsed }),
+        : params.section === "snoozed"
+          ? { snoozedCollapsed: params.collapsed }
+          : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.putDirectoryOverlay(params.directoryKey, nextState);
     return nextState;
@@ -7264,14 +7517,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     instanceId: string;
     directoryKey: string;
     collapsed: boolean;
-    section?: "settled";
+    section?: "settled" | "snoozed";
   }): Promise<DirectoryOverlayState> {
     const nextState: RemoteDirectoryOverlayPayload = {
       ...this.readRemoteDirectoryOverlay(params.instanceId, params.directoryKey),
       directoryKey: params.directoryKey,
       ...(params.section === "settled"
         ? { settledCollapsed: params.collapsed }
-        : { directoryThreadsCollapsed: params.collapsed }),
+        : params.section === "snoozed"
+          ? { snoozedCollapsed: params.collapsed }
+          : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.writeRemoteDirectoryOverlay(params.instanceId, nextState);
     return nextState;
@@ -8581,6 +8836,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reset();
   }
 
+  async hasDispatchedPrAutoFixFingerprint(params: { prKey: string; fingerprint: string }): Promise<boolean> {
+    return this.stateDb.raw.prepare(
+      `SELECT 1 FROM pr_auto_dispatch_claims
+       WHERE pr_key = ? AND fingerprint = ? AND status = 'dispatched'`,
+    ).get(params.prKey, params.fingerprint) !== undefined;
+  }
+
   async scheduleThreadPrAutoDispatch(params: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
@@ -9075,16 +9337,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reject.immediate();
   }
 
-  async restoreThreadPrAutoDispatchAfterBusy(params: {
+  async refundThreadPrAutoDispatch(params: {
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    scheduledAt: number;
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
     now: number;
-  }): Promise<ThreadPrAutoDispatchPending | undefined> {
-    const restore = this.stateDb.raw.transaction(() => {
+  }): Promise<PrAutoDispatchRefundResult | undefined> {
+    const refund = this.stateDb.raw.transaction((): PrAutoDispatchRefundResult | undefined => {
       const claim = this.stateDb.raw
         .prepare(
           `SELECT pr_key, status, payload
@@ -9107,7 +9369,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
       const thread = this.getThread(buildThreadIdentityKey(params.backend, params.threadId));
       const retired = thread?.prAutoDispatchEnabled !== true || this.isThreadArchivedForPrAutomation(params);
-      const pending = { ...record.pending, scheduledAt: params.scheduledAt };
+      const pending = params.next.status === "pending"
+        ? { ...record.pending, scheduledAt: params.next.scheduledAt }
+        : record.pending;
       const pendingRecord = clearPrAutoDispatchLease({ ...record, pending });
       this.stateDb.raw
         .prepare(
@@ -9117,8 +9381,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
              AND status = 'dispatching'`,
         )
         .run(
-          retired ? "cancelled" : "pending",
-          params.scheduledAt,
+          retired ? "cancelled" : params.next.status,
+          pending.scheduledAt,
           params.now,
           JSON.stringify(pendingRecord),
           params.backend,
@@ -9144,9 +9408,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         now: params.now,
         threadId: params.threadId,
       });
-      return retired ? undefined : pending;
+      if (retired) return { status: "cancelled" };
+      return params.next.status === "pending" ? { status: "pending", pending } : { status: "deferred" };
     });
-    return restore.immediate();
+    return refund.immediate();
   }
 
   async renewThreadPrAutoDispatchLease(params: {
@@ -12333,6 +12598,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       queuedNativeMode: _queuedNativeMode,
       queuedExecutionModeAt: _queuedExecutionModeAt,
       prAutoDispatchPending: _prAutoDispatchPending,
+      lastTurnFailedAt: _lastTurnFailedAt,
       // Cards and usage activities are rows in their own tables, never
       // overlay JSON.
       subAgents: _subAgents,
@@ -12374,17 +12640,29 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       persistable.snoozedUntil ?? null,
       JSON.stringify(persistable),
     );
-    if (navigationCache && !this.stateDb.raw.inTransaction
-      && navigationCache.threadChanges === previousThreadChanges) {
-      const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
-      if (threadChanges === previousThreadChanges + 1) {
-        const compact = navigationCache.rows.get(storageKey);
-        if (navigationCache.rows.delete(storageKey)) {
-          navigationCache.bytes -= Buffer.byteLength(storageKey, "utf8") + Buffer.byteLength(compact ?? "", "utf8");
-        }
-        navigationCache.threadChanges = threadChanges;
+    this.evictNavigationOverlayCacheKeys([storageKey], previousThreadChanges);
+  }
+
+  private evictNavigationOverlayCacheKeys(
+    storageKeys: readonly string[],
+    previousThreadChanges: number | undefined,
+  ): void {
+    const navigationCache = this.navigationOverlayCache;
+    if (!navigationCache || this.stateDb.raw.inTransaction || previousThreadChanges === undefined
+      || navigationCache.threadChanges !== previousThreadChanges || !storageKeys.length) {
+      return;
+    }
+    const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
+    if (threadChanges !== previousThreadChanges + storageKeys.length) {
+      return;
+    }
+    for (const storageKey of storageKeys) {
+      const compact = navigationCache.rows.get(storageKey);
+      if (navigationCache.rows.delete(storageKey)) {
+        navigationCache.bytes -= Buffer.byteLength(storageKey, "utf8") + Buffer.byteLength(compact ?? "", "utf8");
       }
     }
+    navigationCache.threadChanges = threadChanges;
   }
 
   private getBackend(
@@ -12891,7 +13169,7 @@ const OWNER_OVERLAY_FIELDS = [
   ["executionModeUpdatedAt", "executionModeUpdatedAt"], ["reasoningEffortsByModel", "reasoningEffortsByModel"],
   ["modelMigrationRevision", "modelMigrationRevision"], ["modelSettingsManuallyUpdatedAt", "modelSettingsManuallyUpdatedAt"],
   ["createdAt", "createdAt"], ["updatedAt", "updatedAt"], ["cwd", "cwd"],
-  ["pinnedRank", "pinnedRank"], ["settledAt", "settledAt"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
+  ["pinnedRank", "pinnedRank"], ["settledAt", "settledAt"], ["snoozedUntil", "snoozedUntil"], ["snoozedAt", "snoozedAt"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
   ["archivedAt", "archiveTombstonedAt"], ["restoredAt", "archiveRestoredAt"],
   ["archiveRetentionStartedAt", "archiveRetentionStartedAt"],
   ["subthreadOrder", "subthreadOrder"], ["subthreadsCollapsed", "subthreadsCollapsed"],
@@ -14156,6 +14434,7 @@ export type OverlayStoreLike = Pick<
   | "setThreadScheduledStart"
   | "setThreadPin"
   | "setThreadsSettled"
+  | "setThreadsSnoozed"
   | "setThreadParent"
   | "setThreadAgent"
   | "setQueuedThreadAgentChange"
@@ -14196,6 +14475,7 @@ export type OverlayStoreLike = Pick<
   | "getPrAutoDispatchCandidateWinner"
   | "listPrAutoDispatchCandidates"
   | "resetThreadPrAutoDispatchForOperator"
+  | "hasDispatchedPrAutoFixFingerprint"
   | "scheduleThreadPrAutoDispatch"
   | "beginThreadPrAutoDispatch"
   | "getPrAutoDispatchBudgetStatus"
@@ -14203,7 +14483,7 @@ export type OverlayStoreLike = Pick<
   | "resumePrAutoDispatchBudget"
   | "reserveThreadPrAutoDispatchBudget"
   | "rejectThreadPrAutoDispatchForBudget"
-  | "restoreThreadPrAutoDispatchAfterBusy"
+  | "refundThreadPrAutoDispatch"
   | "renewThreadPrAutoDispatchLease"
   | "finishThreadPrAutoDispatch"
   | "cancelThreadPrAutoDispatch"

@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { isRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { ThreadGitActionRefusal } from "@pwragent/shared/contracts/thread-git-actions";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -82,7 +83,6 @@ import {
   isAcpBackendId,
   isAppServerBackendKind,
 } from "@pwragent/shared/contracts/navigation";
-import { insertSubthreadIdAfter } from "@pwragent/shared/subthreads";
 import {
   ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR,
   acpSessionHasConversationHistory,
@@ -449,6 +449,58 @@ export class ThreadWorkspaceService {
     request: HandoffThreadWorkspaceRequest,
   ): Promise<HandoffThreadWorkspaceResponse> {
     return await this.withWorkspaceMutation(request, async () => await this.handoffThreadWorkspaceWithoutArchiveLock(request));
+  }
+
+  /**
+   * Runs Git work in a thread's primary checkout while no turn can start in
+   * the thread: the workspace reservation blocks admission until `work`
+   * settles. Refuses while a turn runs, a start or queued dispatch is in
+   * flight, the thread is locked, or it is moving workspaces.
+   */
+  async withIdleThreadCheckout<T>(
+    request: { backend: AppServerBackendKind; threadId: string },
+    work: (cwd: string) => Promise<T>,
+  ): Promise<T | ThreadGitActionRefusal> {
+    const busy: ThreadGitActionRefusal = {
+      ok: false,
+      reason: "busy",
+      message: "Wait for the current turn to finish, then try again.",
+    };
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    if (this.workspaceMutations.has(key) || this.threadHasBlockingWorkspaceMove(request)) {
+      return { ok: false, reason: "locked", message: "This thread is moving workspaces." };
+    }
+    const { threadStarts, threadTurnQueue } = this.host();
+    if (threadStarts.hasPending(request) || threadTurnQueue.hasDispatchInFlight(request)) return busy;
+    return await this.withWorkspaceMutation(request, async () => {
+      try {
+        await this.host().assertThreadNotLocked(request.backend, request.threadId);
+        this.host().assertThreadNotHandingOff(request.backend, request.threadId);
+      } catch (error) {
+        return { ok: false, reason: "locked", message: error instanceof Error ? error.message : String(error) };
+      }
+      if (this.host().threadHasActiveTurn(request.threadId, request.backend)) return busy;
+      const cwd = await this.resolveThreadPrimaryCheckout(request);
+      if (!cwd) {
+        return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+      }
+      return await work(cwd);
+    });
+  }
+
+  /** The directory a thread's turns run in, from the owner's own record. */
+  async resolveThreadPrimaryCheckout(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string | undefined> {
+    const thread = await this.host().findThreadForWorkspaceHandoff({
+      backend: request.backend,
+      callerReason: "branch-drift",
+      freshness: "last-known",
+      threadId: request.threadId,
+    });
+    const overlay = await this.context.stores.threads.getThreadOverlayState(request);
+    return resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? [])?.trim() || undefined;
   }
 
   private async withWorkspaceMutation<T>(
@@ -2802,25 +2854,6 @@ export class ThreadWorkspaceService {
         inheritedSettings.codexEnvironmentRuntime = started.codexEnvironmentRuntime;
         codexEnvironmentStartupFailure = started.codexEnvironmentStartupFailure;
         autoPinFailure = started.autoPinFailure;
-      }
-      if (groupedParentThreadId && this.context.stores.threads.updateSubthreadOrder) {
-        const parentOverlay = await this.context.stores.threads.getThreadOverlayState({
-          backend: groupedParentBackend ?? backend,
-          threadId: groupedParentThreadId,
-        });
-        // The source owns this tray, so it never appears in its own order —
-        // `insertSubthreadIdAfter` prepends, putting the newest child directly
-        // under the thread that created it.
-        const nextOrder = insertSubthreadIdAfter(
-          parentOverlay?.subthreadOrder ?? [],
-          sourceThreadId,
-          threadId,
-        );
-        await this.context.stores.threads.updateSubthreadOrder({
-          backend: groupedParentBackend ?? backend,
-          parentThreadId: groupedParentThreadId,
-          threadIds: nextOrder,
-        });
       }
       await this.host().renameThread({ backend, threadId, name: title }).catch(
         (error) => {

@@ -43,6 +43,8 @@ import type {
   PwrAgentThreadOrchestrationResponse,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { BackendClient } from "../app-server/backend-registry-types";
+import type { ThreadGoalControl } from "../app-server/thread-goal-control";
 import { QUIET_RESTART_STEER_TEXT } from "../app-server/thread-restart-helpers";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -57,6 +59,45 @@ import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { type PwrAgentFederatedThreadMessageRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 
 describe("DesktopBackendRegistry", () => {
+  it.each([
+    { stage: "before pause", goalTiming: "before", allowedInitially: false, checks: 1, writes: [] },
+    { stage: "during pause", goalTiming: "before", allowedInitially: true, checks: 2, writes: ["paused", "active"] },
+    { stage: "after a goal arrives during the preflight", goalTiming: "during", allowedInitially: true, checks: 2, writes: ["paused", "active"] },
+    { stage: "without an active goal", goalTiming: "none", allowedInitially: false, checks: 1, writes: [] },
+  ])("preserves Codex goal state when a PR repair is refused $stage", async ({ goalTiming, allowedInitially, checks, writes }) => {
+    const threadId = "goal-with-pr-repair";
+    const goal = {
+      threadId, objective: "Continue the original task", status: "active" as const,
+      tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, updatedAt: 1,
+    };
+    let allowed = allowedInitially;
+    const setThreadGoal = vi.fn<NonNullable<BackendClient["setThreadGoal"]>>(async ({ status }) => {
+      if (status === "paused") allowed = false;
+      return { ...goal, status: status ?? goal.status, updatedAt: 2 };
+    });
+    const client = Object.assign(new MockBackendClient({}), { setThreadGoal });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const goals = (registry as unknown as { threadGoals: ThreadGoalControl }).threadGoals;
+    if (goalTiming === "before") goals.observe(threadId, goal);
+    const canAdmit = vi.fn(async () => allowed);
+    if (goalTiming === "during") canAdmit.mockImplementationOnce(async () => {
+      goals.observe(threadId, goal);
+      return allowed;
+    });
+    await expect(registry.submitTurnIfIdle({
+      backend: "codex", threadId, origin: "automation",
+      input: [{ type: "text", text: "Repair the pull request" }],
+      messageOrigin: { kind: "pwragent", prAutomation: {
+        kind: "auto-fix", prKey: "github.com/example/project#1", prNumber: 1,
+        headSha: "a".repeat(40), eventKinds: ["ci-failure"],
+      } },
+      canAdmit,
+    })).resolves.toEqual({ status: "busy" });
+    expect(setThreadGoal.mock.calls.map(([request]) => request.status)).toEqual(writes);
+    expect(canAdmit).toHaveBeenCalledTimes(checks);
+  });
+
   it.each(["desktop", "federation"] as const)("keeps %s attribution when Codex names a finalized pending turn", async (source) => {
     const threadId = "late-turn-identity";
     const turnId = "native-turn";

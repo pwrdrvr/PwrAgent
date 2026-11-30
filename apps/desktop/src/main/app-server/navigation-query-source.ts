@@ -17,6 +17,7 @@ import {
   navigationQueryEventRequiresRefresh,
 } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry, type DesktopBackendRegistry } from "./backend-registry";
+import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-request-runtime";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
@@ -1276,7 +1277,12 @@ async function buildLocalNavigationQueryIndex(params: {
       : registry.isIncompleteThreadList?.(listedThreads)
         ? { state: "degraded", failedProviders: 1 }
         : { state: "complete" };
-  return { ...projects, threads: registry.withNavigationSubAgentActivity(threads), inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
+  return {
+    ...projects,
+    threads: registry.withNavigationSubAgentActivity(threads),
+    inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
+    openQuestionThreadKeys: getLocalOpenQuestionThreadKeys(),
+    evaluatedAt: Date.now(),
     coverage,
   };
 }
@@ -1558,7 +1564,9 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         seedJoin = { version, joinedAt: now, expiresAt, workspaceRoots, threads: projected.threads, aliases, joined };
       }
       return { ...directories, threads: applySidebarStackRows(registry, backend, threads), coverage,
-        inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys() };
+        evaluatedAt: Date.now(),
+        inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
+        openQuestionThreadKeys: getLocalOpenQuestionThreadKeys() };
     }),
     releaseSeedJoin: () => { seedJoin = undefined; },
     decorate: (rows) => applySidebarStackRows(registry, backend, rows),
@@ -1595,6 +1603,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       (bytes) => { directoryBytes = bytes; }),
       threads, overlay, true),
     inputKeys: () => registry.getNavigationInputRequestThreadKeys(),
+    openQuestionKeys: () => getLocalOpenQuestionThreadKeys(),
     notify: () => {
       void registry.publishLocalEvent?.({ backend: backend === "all" ? "codex" : backend, notification: {
         method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },

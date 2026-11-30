@@ -2501,7 +2501,7 @@ Implementation notes remain in a readable bubble.`;
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path: "/repo/PwrAgent/AGENTS.md" });
     expect(openApplication).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: AGENTS.md" }));
+    fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -3544,6 +3544,136 @@ Implementation notes remain in a readable bubble.`;
       .toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("First commentary.")).toBeVisible();
     expect(screen.getByRole("list").scrollTop).toBe(72);
+  });
+
+  it("keeps Previous work expanded when post-turn replay replaces live entry IDs", () => {
+    const turn = {
+      id: "acp-turn-1",
+      status: "completed" as const,
+      startedAt: 1_779_400_000_000,
+      completedAt: 1_779_400_002_500,
+    };
+    const liveEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "user:acp-turn-1",
+        role: "user",
+        text: "Inspect the project README.",
+        turn,
+      },
+      {
+        type: "activity",
+        id: "live-tools-acp-turn-1-1",
+        summary: "Read README.md",
+        status: "completed",
+        details: [
+          {
+            id: "read_file_1",
+            kind: "read",
+            label: "README.md",
+            status: "completed",
+          },
+        ],
+        turn,
+      },
+      {
+        type: "message",
+        id: "live-assistant-acp-turn-1",
+        role: "assistant",
+        phase: "final",
+        text: "Done inspecting README.md.",
+        turn,
+      },
+    ];
+    const replayedEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "user:acp-turn-1",
+        role: "user",
+        text: "Inspect the project README.",
+        turn,
+      },
+      {
+        type: "activity",
+        id: "read_file_1",
+        summary: "README.md",
+        status: "completed",
+        details: [
+          {
+            id: "read_file_1:detail",
+            kind: "read",
+            label: "Read lines 1-80 of 200 from README.md",
+            status: "completed",
+          },
+        ],
+        turn,
+      },
+      {
+        type: "message",
+        id: "assistant:acp-turn-1:1",
+        role: "assistant",
+        phase: "final",
+        text: "Done inspecting README.md.",
+        turn,
+      },
+    ];
+
+    let expandedGroupIds: string[] = [];
+    const onExpandedWorkPhaseGroupIdsChange = vi.fn((next: string[]) => {
+      expandedGroupIds = next;
+    });
+    const baseProps = {
+      loading: false,
+      loadingMore: false,
+      threadId: "acp:gemini:acp-live-tool-thread",
+      onExpandedWorkPhaseGroupIdsChange,
+      onLoadOlder: async () => undefined,
+    };
+
+    const view = render(
+      <TranscriptList
+        {...baseProps}
+        entries={liveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+
+    // Operator opens "Previous work" right after turn/completed while live entries are shown.
+    fireEvent.click(screen.getByRole("button", { name: "Previous work" }));
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={liveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Read README.md" })).toBeVisible();
+
+    // Post-turn replay replaces live-tools-acp-turn-1-1 with durable read_file_1.
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={replayedEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Read lines 1-80 of 200 from README.md")).toBeVisible();
+
+    // Clicking "Previous work" again still collapses cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Previous work" }));
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={replayedEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Previous work" }))
+      .toHaveAttribute("aria-expanded", "false");
   });
 
   it("keeps all active commentary messages visible", () => {

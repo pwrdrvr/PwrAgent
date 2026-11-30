@@ -12,6 +12,9 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 async function classify(files, {
   event = "pull_request", ref, reportedCount = files.length, lookupError, labels = [], labelError,
+  before = "1111111111111111111111111111111111111111",
+  after = "2222222222222222222222222222222222222222",
+  compareError,
 } = {}) {
   const outputs = {};
   let lookupCalls = 0;
@@ -24,11 +27,15 @@ async function classify(files, {
   };
   const listFiles = () => {};
   const listLabelsOnIssue = () => {};
+  const compareCommitsWithBasehead = async () => {
+    if (compareError) throw compareError;
+    return { data: { files } };
+  };
   await new AsyncFunction("core", "context", "github", source)(
     { setOutput: (name, value) => { outputs[name] = value; }, notice() {}, summary },
-    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount } },
+    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount }, before, after },
       repo: { owner: "fixture", repo: "fixture" }, issue: { number: 1 } },
-    { rest: { pulls: { listFiles }, issues: { listLabelsOnIssue } }, paginate: async (method) => {
+    { rest: { pulls: { listFiles }, issues: { listLabelsOnIssue }, repos: { compareCommitsWithBasehead } }, paginate: async (method) => {
       lookupCalls++;
       if (method === listLabelsOnIssue) {
         if (labelError) throw labelError;
@@ -39,13 +46,22 @@ async function classify(files, {
       return files;
     } },
   );
-  for (const name of ["code_impacting", "plan_tests", "docs_only", "full_platforms", "a11y", "windows_e2e", "e2e_only"]) {
+  for (const name of [
+    "code_impacting", "plan_tests", "docs_only", "full_platforms",
+    "macos_native", "windows_native", "deps_changed", "e2e_needs_plan", "main_push",
+    "a11y", "windows_e2e", "e2e_only",
+  ]) {
     expect(outputs[name], `${name} output`).toMatch(/^(true|false)$/);
   }
   return {
     fullCi: outputs.code_impacting === "true",
     planTests: outputs.plan_tests === "true",
     fullPlatforms: outputs.full_platforms === "true",
+    macosNative: outputs.macos_native === "true",
+    windowsNative: outputs.windows_native === "true",
+    depsChanged: outputs.deps_changed === "true",
+    e2eNeedsPlan: outputs.e2e_needs_plan === "true",
+    mainPush: outputs.main_push === "true",
     a11y: outputs.a11y === "true",
     windowsE2e: outputs.windows_e2e === "true",
     e2eOnly: outputs.e2e_only === "true",
@@ -96,64 +112,84 @@ it("fails closed for missing or incomplete provider data", async () => {
 
 it("always runs full CI for non-PR events without a changed-file lookup", async () => {
   for (const event of ["push", "schedule", "workflow_dispatch"]) {
-    expect(await classify([], { event })).toEqual({ fullCi: true, planTests: false, fullPlatforms: true, a11y: true, windowsE2e: true, e2eOnly: false, summaryRaw: "", lookupCalls: 0 });
+    expect(await classify([], { event })).toEqual({
+      fullCi: true, planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true,
+      depsChanged: true, e2eNeedsPlan: false, mainPush: false, a11y: true, windowsE2e: true,
+      e2eOnly: false, summaryRaw: "", lookupCalls: 0,
+    });
   }
 });
 
-it("plans main pushes with a full-platform fallback and keeps release pushes full", async () => {
-  const main = await classify([], { event: "push", ref: "refs/heads/main" });
-  expect(main).toMatchObject({ planTests: true, fullCi: true, fullPlatforms: true, a11y: true, windowsE2e: false });
+it("plans main pushes with native platform scoping and keeps release pushes full", async () => {
+  const mainPortable = await classify([{ filename: "apps/desktop/src/main/index.ts" }], { event: "push", ref: "refs/heads/main" });
+  expect(mainPortable).toMatchObject({
+    planTests: true, fullCi: true, fullPlatforms: false, macosNative: true, windowsNative: true,
+    depsChanged: false, e2eNeedsPlan: true, mainPush: true, a11y: true, windowsE2e: false,
+  });
+  const mainDeps = await classify([{ filename: "pnpm-lock.yaml" }], { event: "push", ref: "refs/heads/main" });
+  expect(mainDeps.depsChanged).toBe(true);
+  const mainCompareFailed = await classify([], { event: "push", ref: "refs/heads/main", compareError: new Error("rate limited") });
+  expect(mainCompareFailed.depsChanged).toBe(true);
   const release = await classify([], { event: "push", ref: "refs/heads/releases/next" });
-  expect(release).toMatchObject({ planTests: false, fullPlatforms: true, a11y: true, windowsE2e: true });
+  expect(release).toMatchObject({ planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true, a11y: true, windowsE2e: true });
 });
 
-// Policy model for the cross-platform suite (macOS unit, macOS E2E, Windows
-// E2E): a PR runs it only with `ci:full`, when it changes code that only a
-// macOS or Windows runner exercises, or when a lookup the script cannot trust
-// fails (fail open). Every other event runs it. It never runs where product
-// CI does not.
+// Policy model for platform-specific paths: macOS-only paths set `macos_native`
+// without running Windows-only native suites, Windows-only paths set
+// `windows_native` without running macOS suites, and shared native paths set
+// both. `ci:full` and untrusted lookups still set `full_platforms`.
 const platformPaths = [
-  { path: "pnpm-lock.yaml", platform: true },
-  { path: "apps/desktop/e2e/get-started.spec.ts", platform: true },
-  { path: "apps/desktop/e2e/fixtures/detached-profile-instances.ts", platform: true },
-  { path: "apps/desktop/e2e/visual-regression.spec.ts", platform: true },
-  { path: "apps/desktop/e2e/visual-regression.spec.ts-snapshots/pending-approval-darwin.webp", platform: true },
-  { path: "apps/desktop/e2e/macos-window-activation.spec.ts", platform: true },
-  { path: "apps/desktop/e2e/windows-titlebar-hover.spec.ts", platform: true },
-  { path: "apps/desktop/native/dock-tile-plugin/main.m", platform: true },
-  { path: "apps/desktop/build/icon.icon/icon.json", platform: true },
-  { path: "scripts/ci/macos-e2e-run-lane.sh", platform: true },
-  { path: "apps/desktop/scripts/app-icon.test.mjs", platform: true },
-  { path: "apps/desktop/scripts/generate-macos-app-icon.swift", platform: true },
-  { path: "apps/desktop/scripts/build-dock-tile-plugin.mjs", platform: true },
-  { path: "apps/desktop/scripts/afterpack-sign-dock-tile-plugin.mjs", platform: true },
-  { path: "apps/desktop/scripts/macos-dryrun-signing.test.mjs", platform: true },
-  { path: "apps/desktop/scripts/assemble-mac-release.mjs", platform: true },
-  { path: "apps/desktop/scripts/release.mjs", platform: false },
-  { path: "apps/desktop/src/main/themed-dock-icon.swift-notes.ts", platform: false },
-  { path: "apps/desktop/native/dock-tile-plugin/README.md", platform: false },
-  { path: "packages/pnpm-lock.yaml", platform: false },
-  { path: "apps/desktop/e2e/thread-view.spec.ts", platform: false },
-  { path: "apps/desktop/src/main/index.ts", platform: false },
-  { path: "scripts/ci/flake-report.mjs", platform: false },
-  { path: ".github/workflows/ci.yml", platform: false },
-  { path: "docs/operator.md", platform: false },
+  { path: "pnpm-lock.yaml", macos: true, windows: true },
+  { path: "apps/desktop/e2e/get-started.spec.ts", macos: true, windows: true },
+  { path: "apps/desktop/e2e/fixtures/detached-profile-instances.ts", macos: true, windows: true },
+  { path: "apps/desktop/e2e/visual-regression.spec.ts", macos: true, windows: false },
+  { path: "apps/desktop/e2e/visual-regression.spec.ts-snapshots/pending-approval-darwin.webp", macos: true, windows: false },
+  { path: "apps/desktop/e2e/macos-window-activation.spec.ts", macos: true, windows: false },
+  { path: "apps/desktop/e2e/windows-titlebar-hover.spec.ts", macos: false, windows: true },
+  { path: "apps/desktop/e2e/electron-launcher-ownership.spec.ts", macos: false, windows: true },
+  { path: "apps/desktop/native/dock-tile-plugin/main.m", macos: true, windows: false },
+  { path: "apps/desktop/native/mcp-ipc-relay/src/lib.rs", macos: true, windows: true },
+  { path: "apps/desktop/native/windows-job-launcher/main.c", macos: false, windows: true },
+  { path: "apps/desktop/build/icon.icon/icon.json", macos: true, windows: false },
+  { path: "scripts/ci/macos-e2e-run-lane.sh", macos: true, windows: false },
+  { path: "apps/desktop/scripts/app-icon.test.mjs", macos: true, windows: false },
+  { path: "apps/desktop/scripts/generate-macos-app-icon.swift", macos: true, windows: false },
+  { path: "apps/desktop/scripts/build-dock-tile-plugin.mjs", macos: true, windows: false },
+  { path: "apps/desktop/scripts/afterpack-sign-dock-tile-plugin.mjs", macos: true, windows: false },
+  { path: "apps/desktop/scripts/macos-dryrun-signing.test.mjs", macos: true, windows: false },
+  { path: "apps/desktop/scripts/assemble-mac-release.mjs", macos: true, windows: false },
+  { path: "apps/desktop/scripts/windows-build.mjs", macos: false, windows: true },
+  { path: "apps/desktop/scripts/release.mjs", macos: false, windows: false },
+  { path: "apps/desktop/src/main/themed-dock-icon.swift-notes.ts", macos: false, windows: false },
+  { path: "apps/desktop/native/dock-tile-plugin/README.md", macos: false, windows: false },
+  { path: "packages/pnpm-lock.yaml", macos: false, windows: false },
+  { path: "apps/desktop/e2e/thread-view.spec.ts", macos: false, windows: false },
+  { path: "apps/desktop/src/main/index.ts", macos: false, windows: false },
+  { path: "scripts/ci/flake-report.mjs", macos: false, windows: false },
+  { path: ".github/workflows/ci.yml", macos: false, windows: false },
+  { path: "docs/operator.md", macos: false, windows: false },
 ];
 const isDoc = (path) => path.startsWith("docs/") || path.toLowerCase().endsWith(".md");
 
-it("runs the cross-platform suite for changes that only macOS or Windows runners exercise", async () => {
+it("separates macOS-native and Windows-native path triggers accurately", async () => {
   for (const current of platformPaths) {
     for (const previous of [undefined, ...platformPaths]) {
       const file = { filename: current.path, ...(previous ? { previous_filename: previous.path } : {}) };
-      const expected = current.platform || previous?.platform === true;
+      const expectedMacos = current.macos || previous?.macos === true;
+      const expectedWindows = current.windows || previous?.windows === true;
       const name = `${previous?.path ?? "(new)"} -> ${current.path}`;
-      expect((await classify([file])).fullPlatforms, name).toBe(expected);
-      expect((await classify([file, { filename: "apps/desktop/src/main/index.ts" }])).fullPlatforms, name).toBe(expected);
+      const single = await classify([file]);
+      expect(single.macosNative, `macos ${name}`).toBe(expectedMacos);
+      expect(single.windowsNative, `windows ${name}`).toBe(expectedWindows);
+      expect(single.fullPlatforms, `fullPlatforms ${name}`).toBe(false);
+      const mixed = await classify([file, { filename: "apps/desktop/src/main/index.ts" }]);
+      expect(mixed.macosNative, `mixed macos ${name}`).toBe(expectedMacos);
+      expect(mixed.windowsNative, `mixed windows ${name}`).toBe(expectedWindows);
     }
   }
 });
 
-it("runs the cross-platform suite on PRs only with ci:full or when a lookup is untrustworthy", async () => {
+it("runs the full cross-platform suite on PRs only with ci:full or when a lookup is untrustworthy", async () => {
   const labelSets = [[], ["ci:full"], ["ci:windows-package"], ["ci:full", "dependencies"], ["CI:FULL"], ["ci:full-ish"]];
   const fileSets = [
     [{ filename: "apps/desktop/src/main/index.ts" }],
@@ -165,7 +201,7 @@ it("runs the cross-platform suite on PRs only with ci:full or when a lookup is u
     const labelled = labels.includes("ci:full");
     for (const files of fileSets) {
       const product = files.some(({ filename }) => !isDoc(filename));
-      const platform = files.some(({ filename }) => platformPaths.find((p) => p.path === filename)?.platform);
+      const macos = files.some(({ filename }) => platformPaths.find((p) => p.path === filename)?.macos);
       for (const failure of ["none", "labels", "files", "count"]) {
         const result = await classify(files, {
           labels,
@@ -175,7 +211,8 @@ it("runs the cross-platform suite on PRs only with ci:full or when a lookup is u
         });
         const untrusted = failure !== "none";
         const name = `${labels.join("+") || "no labels"}, ${files.map((f) => f.filename).join("+")}, failure=${failure}`;
-        expect(result.fullPlatforms, name).toBe(labelled || untrusted || platform);
+        expect(result.fullPlatforms, name).toBe(labelled || untrusted);
+        expect(result.macosNative, name).toBe(labelled || untrusted || macos);
         expect(result.fullCi, name).toBe(product || labelled || untrusted);
         if (result.fullPlatforms) expect(result.fullCi, name).toBe(true);
       }
@@ -185,9 +222,8 @@ it("runs the cross-platform suite on PRs only with ci:full or when a lookup is u
 
 // Policy model for the accessibility audit: a PR runs `a11y.spec.ts` only with
 // `ci:full` or `ci:a11y`, when it adds, edits, removes or renames that spec,
-// wherever it runs the cross-platform suite, or when a lookup the script
-// cannot trust fails. Every other event runs it.
-it("runs the accessibility audit on PRs only when labelled, when the spec changes, or with the cross-platform suite", async () => {
+// or when a lookup the script cannot trust fails. Every other event runs it.
+it("runs the accessibility audit on PRs only when labelled, when the spec changes, or with the full matrix", async () => {
   const spec = "apps/desktop/e2e/a11y.spec.ts";
   const labelSets = [[], ["ci:a11y"], ["ci:full"], ["ci:a11y", "dependencies"], ["CI:A11Y"], ["ci:a11y-ish"], ["ci:windows-package"]];
   const fileSets = [
@@ -221,7 +257,7 @@ it("runs the accessibility audit on PRs only when labelled, when the spec change
   }
 });
 
-it("runs full Windows Desktop E2E on PRs when ci:windows-e2e, ci:full, a platform path, or an untrusted lookup triggers it", async () => {
+it("runs full Windows Desktop E2E on PRs when ci:windows-e2e, ci:full, or an untrusted lookup triggers it", async () => {
   const labelSets = [[], ["ci:windows-e2e"], ["ci:full"], ["ci:windows-e2e", "dependencies"], ["CI:WINDOWS-E2E"], ["ci:windows-e2e-ish"], ["ci:a11y"]];
   const fileSets = [
     [{ filename: "apps/desktop/src/main/index.ts" }],
@@ -247,9 +283,9 @@ it("runs full Windows Desktop E2E on PRs when ci:windows-e2e, ci:full, a platfor
   }
   const labeled = await classify([{ filename: "apps/desktop/src/main/index.ts" }], { labels: ["ci:windows-e2e"] });
   expect(labeled.summaryRaw).toContain("Windows Desktop E2E runs in full here");
-  expect(labeled.summaryRaw).not.toContain("Windows Desktop E2E run on `main`");
+  expect(labeled.summaryRaw).not.toContain("Windows-native E2E run on `main`");
   const unlabeled = await classify([{ filename: "apps/desktop/src/main/index.ts" }], { labels: [] });
-  expect(unlabeled.summaryRaw).toContain("full Windows Desktop E2E run on `main`");
+  expect(unlabeled.summaryRaw).toContain("Windows-native E2E run on `main`");
   const planJob = jobSection("pr-test-impact-plan");
   expect(planJob).toContain("WINDOWS_E2E_REQUESTED: ${{ needs.changes.outputs.windows_e2e }}");
   expect(planJob).toContain("WINDOWS_DIAGNOSTICS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') }}");
@@ -263,7 +299,7 @@ it("reads labels live rather than from the event payload", () => {
 const jobSection = (job) => workflow.split(`\n  ${job}:\n`)[1].split(/\n  [a-z][a-z0-9-]*:\n/)[0];
 
 it("gates every cross-platform job on the classifier and nothing else on it", () => {
-  const gated = ["macos-install-deps", "test-macos", "desktop-e2e-macos", "windows-e2e"];
+  const gated = ["windows-renderer-packages", "macos-install-deps", "test-macos", "desktop-e2e-macos", "windows-e2e"];
   const jobs = [...workflow.matchAll(/\n  ([a-z][a-z0-9-]*):\n/g)].map((match) => match[1])
     .filter((job) => job !== "changes");
   for (const job of jobs) {
@@ -295,46 +331,44 @@ it("requires renderer layout even when the Test gate has no selected unit lanes"
   }
 });
 
-// Oracle: the required `Desktop E2E` check passes only when Linux succeeded,
-// or was skipped because the test plan selected no spec; the accessibility
-// audit succeeded, or was skipped because neither the classifier nor the
-// plan asked for it; and macOS either succeeded or was skipped because the
-// classifier said so. Run the step's actual shell for every result combination.
+// Oracle: the required `Desktop E2E` check passes only when Linux succeeded
+// (via desktop-e2e when E2E_NEEDS_PLAN=false, or desktop-e2e-selected when
+// E2E_NEEDS_PLAN=true unless E2E_LANES=[]); a11y succeeded or was not
+// requested; and macOS succeeded or was legitimately skipped.
 it("accepts a skipped lane in the Desktop E2E gate only when the classifier or the test plan skipped it", () => {
   const gate = jobSection("desktop-e2e-result");
   const script = gate.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
   const results = ["success", "failure", "cancelled", "skipped"];
   const cases = [];
-  for (const linux of results) {
-    for (const a11y of results) {
-      for (const requested of ["true", "false"]) {
-        for (const macos of results) {
-          for (const full of ["true", "false"]) {
-            // Unset when the plan job did not succeed, then no lane and one lane.
-            for (const lanes of [undefined, "", "[]", "[1]"]) {
-              cases.push({ linux, a11y, requested, macos, full, lanes });
+  for (const e2eNeedsPlan of ["false", "true"]) {
+    for (const linux of results) {
+      for (const a11y of results) {
+        for (const requested of ["true", "false"]) {
+          for (const macos of results) {
+            for (const [full, macosNative] of [["true", "true"], ["false", "true"], ["false", "false"]]) {
+              for (const lanes of [undefined, "", "[]", "[1]"]) {
+                for (const macosLanes of [undefined, "[]", "[1]"]) {
+                  cases.push({ e2eNeedsPlan, linux, a11y, requested, macos, full, macosNative, lanes, macosLanes });
+                }
+              }
             }
           }
         }
       }
     }
   }
-  // One shell runs every case, without a subshell per case. A process per
-  // case made 1,024 spawns, which took 8.6s on a GitHub-hosted macOS runner;
-  // a subshell per case took 15.3s on Windows, where Git Bash emulates fork.
-  // The step's one `exit` becomes `return`, so each case returns its status
-  // to the driver. The program arrives on stdin: as one `-c` argument it
-  // exceeds Linux's 128 KiB argument limit and Windows' command-line limit.
   const exits = script.match(/\bexit\b/g) ?? [];
   expect(exits, "the gate ends with its only exit").toHaveLength(1);
   expect(script.trimEnd().endsWith('exit "$status"')).toBe(true);
   const gateFunction = `gate() {\n${script.trimEnd().replace(/exit "\$status"$/, 'return "$status"')}\n}`;
-  const runCase = ({ linux, a11y, requested, macos, full, lanes }, output) => [
-    `export LINUX_E2E_RESULT='${linux}' A11Y_RESULT='${a11y}' A11Y_REQUESTED='${requested}'`,
-    `export MACOS_E2E_RESULT='${macos}' FULL_PLATFORMS='${full}'`,
+  const runCase = ({ e2eNeedsPlan, linux, a11y, requested, macos, full, macosNative, lanes, macosLanes }, output) => [
+    `export E2E_NEEDS_PLAN='${e2eNeedsPlan}'`,
+    `export LINUX_E2E_RESULT='${e2eNeedsPlan === "false" ? linux : "skipped"}'`,
+    `export LINUX_E2E_SELECTED_RESULT='${e2eNeedsPlan === "true" ? linux : "skipped"}'`,
+    `export A11Y_RESULT='${a11y}' A11Y_REQUESTED='${requested}'`,
+    `export MACOS_E2E_RESULT='${macos}' FULL_PLATFORMS='${full}' MACOS_NATIVE='${macosNative}'`,
     lanes === undefined ? "unset E2E_LANES" : `export E2E_LANES='${lanes}'`,
-    // `||` keeps a failing status from ending the driver under the step's
-    // `set -e`.
+    macosLanes === undefined ? "unset MACOS_E2E_LANES" : `export MACOS_E2E_LANES='${macosLanes}'`,
     `code=0; gate < /dev/null${output} || code=$?`,
   ].join("\n");
   const runShell = (driver) => spawnSync("bash", ["-s"], {
@@ -348,13 +382,17 @@ it("accepts a skipped lane in the Desktop E2E gate only when the classifier or t
   const statuses = new Map(run.stdout.trim().split("\n").map((line) => line.split(" ").map(Number)));
   expect(statuses.size, run.stdout.slice(-500)).toBe(cases.length);
   cases.forEach((testCase, index) => {
-    const { linux, a11y, requested, macos, full, lanes } = testCase;
-    const pass = (linux === "success" || (lanes === "[]" && linux === "skipped"))
+    const { e2eNeedsPlan, linux, a11y, requested, macos, full, macosNative, lanes, macosLanes } = testCase;
+    const linuxPass = e2eNeedsPlan === "true"
+      ? (linux === "success" || (lanes === "[]" && linux === "skipped"))
+      : linux === "success";
+    const macosPass = macos === "success"
+      || (full === "false" && macosNative === "false" && macos === "skipped")
+      || ((full === "true" || macosNative === "true") && macosLanes === "[]" && macos === "skipped");
+    const pass = linuxPass
       && (a11y === "success" || (requested === "false" && a11y === "skipped"))
-      && (macos === "success" || (full === "false" && macos === "skipped"));
-    const name = `linux=${linux} a11y=${a11y} requested=${requested} macos=${macos} full=${full} lanes=${lanes}`;
-    // Rerun only a mismatched case, with its output, so the failure shows
-    // what the gate printed.
+      && macosPass;
+    const name = `plan=${e2eNeedsPlan} linux=${linux} a11y=${a11y} req=${requested} macos=${macos} full=${full} macNat=${macosNative} lanes=${lanes} macLanes=${macosLanes}`;
     const detail = (statuses.get(index) === 0) === pass ? "" : (() => {
       const single = runShell(runCase(testCase, " 2>&1"));
       return `: ${single.stdout}${single.stderr}`;
@@ -381,32 +419,39 @@ it("tells the flake report exactly which gated platforms did not run", () => {
     .replace(/FLAKE_NOT_RUN="\$not_run" node scripts\/ci\/write-flake-report\.mjs aggregate/, 'printf %s "$not_run"');
   expect(script).toContain('printf %s "$not_run"');
   for (const full of ["true", "false"]) {
-    for (const windowsE2e of ["true", "false"]) {
-      for (const diagnostics of ["true", "false"]) {
-        for (const a11y of ["true", "false"]) {
-          for (const lanes of ["", "{}"]) {
-            const run = spawnSync("bash", ["-c", script], {
-              env: {
-                PATH: process.env.PATH,
-                FULL_PLATFORMS: full,
-                WINDOWS_E2E_REQUESTED: windowsE2e,
-                WINDOWS_DIAGNOSTICS: diagnostics,
-                A11Y_REQUESTED: a11y,
-                FLAKE_LANES: lanes, E2E_ONLY: "false",
-              },
-              encoding: "utf8",
-            });
-            expect(run.status, run.stderr).toBe(0);
-            const ran = {
-              "unit-macos": full === "true" || Boolean(lanes),
-              "e2e-macos": full === "true" || Boolean(lanes),
-              "e2e-windows": full === "true" || windowsE2e === "true" || diagnostics === "true" || Boolean(lanes),
-              "e2e-linux-a11y": a11y === "true",
-            };
-            const expected = Object.keys(ran).filter((pair) => !ran[pair]).sort();
-            const name = `full=${full} windowsE2e=${windowsE2e} diagnostics=${diagnostics} a11y=${a11y} lanes=${lanes}`;
-            expect(run.stdout, name).not.toMatch(/^,|,,|,$/);
-            expect(run.stdout.split(",").filter(Boolean).sort(), name).toEqual(expected);
+    for (const macosNative of ["true", "false"]) {
+      for (const windowsNative of ["true", "false"]) {
+        for (const windowsE2e of ["true", "false"]) {
+          for (const diagnostics of ["true", "false"]) {
+            for (const a11y of ["true", "false"]) {
+              for (const lanes of ["", "{}"]) {
+                const run = spawnSync("bash", ["-c", script], {
+                  env: {
+                    PATH: process.env.PATH,
+                    FULL_PLATFORMS: full,
+                    MACOS_NATIVE: macosNative,
+                    WINDOWS_NATIVE: windowsNative,
+                    WINDOWS_E2E_REQUESTED: windowsE2e,
+                    WINDOWS_DIAGNOSTICS: diagnostics,
+                    A11Y_REQUESTED: a11y,
+                    FLAKE_LANES: lanes, E2E_ONLY: "false",
+                  },
+                  encoding: "utf8",
+                });
+                expect(run.status, run.stderr).toBe(0);
+                const ran = {
+                  "unit-windows-renderer": full === "true" || Boolean(lanes),
+                  "unit-macos": full === "true" || macosNative === "true" || Boolean(lanes),
+                  "e2e-macos": full === "true" || macosNative === "true" || Boolean(lanes),
+                  "e2e-windows": full === "true" || windowsNative === "true" || windowsE2e === "true" || diagnostics === "true" || Boolean(lanes),
+                  "e2e-linux-a11y": a11y === "true",
+                };
+                const expected = Object.keys(ran).filter((pair) => !ran[pair]).sort();
+                const name = `full=${full} macNat=${macosNative} winNat=${windowsNative} winE2e=${windowsE2e} diag=${diagnostics} a11y=${a11y} lanes=${lanes}`;
+                expect(run.stdout, name).not.toMatch(/^,|,,|,$/);
+                expect(run.stdout.split(",").filter(Boolean).sort(), name).toEqual(expected);
+              }
+            }
           }
         }
       }

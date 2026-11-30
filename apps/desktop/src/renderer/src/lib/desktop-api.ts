@@ -4,6 +4,10 @@ import type {
   SettleDirectoryUnpinnedRequest,
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -16,6 +20,16 @@ import type {
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import type {
   ResearchHarnessCheck,
@@ -322,6 +336,10 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  ListCodexHooksResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -1648,6 +1666,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<RunCodexEnvironmentActionResponse>;
   listBackgroundTerminals?: (request: ListBackgroundTerminalsRequest) => Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?: (request: TerminateBackgroundTerminalRequest) => Promise<TerminateBackgroundTerminalResponse>;
+  approveGuardianDeniedAction?: (
+    request: ApproveGuardianDeniedActionRequest,
+  ) => Promise<ApproveGuardianDeniedActionResponse>;
+  listCodexHooks?: (
+    request?: ListCodexHooksRequest,
+  ) => Promise<ListCodexHooksResponse>;
   stopCodexEnvironmentAction?: (
     request: StopCodexEnvironmentActionRequest,
   ) => Promise<StopCodexEnvironmentActionResponse>;
@@ -1988,6 +2012,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   settleDirectoryUnpinned?: (
     request: SettleDirectoryUnpinnedRequest,
   ) => Promise<SettleDirectoryUnpinnedResponse>;
+  setThreadSnooze?: (
+    request: SetThreadSnoozeRequest,
+  ) => Promise<SetThreadSnoozeResponse>;
   setThreadPrAutoDispatch?: (
     request: SetThreadPrAutoDispatchRequest,
   ) => Promise<SetThreadPrAutoDispatchResponse>;
@@ -2133,6 +2160,22 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   runWorktreeReflink?: (
     request: RunWorktreeReflinkRequest
   ) => Promise<RunWorktreeReflinkResponse>;
+  /** Switches a thread's checkout to another local branch, when no turn runs. */
+  switchThreadBranch?: (
+    request: SwitchThreadBranchRequest
+  ) => Promise<SwitchThreadBranchResponse>;
+  /** Branch, remotes and changes Commit & push would act on. */
+  readThreadCommitPushPlan?: (
+    request: ReadThreadCommitPushPlanRequest
+  ) => Promise<ReadThreadCommitPushPlanResponse>;
+  /** A commit message the Commit messages helper model drafts from the diff. */
+  draftThreadCommitMessage?: (
+    request: DraftThreadCommitMessageRequest
+  ) => Promise<DraftThreadCommitMessageResponse>;
+  /** Commits every change in a thread's checkout and pushes its branch. */
+  commitAndPushThread?: (
+    request: CommitAndPushThreadRequest
+  ) => Promise<CommitAndPushThreadResponse>;
   getGlabStatus?: (request?: GetGlabStatusRequest) => Promise<GlabStatus>;
   pickGlabCommand?: () => Promise<PickGhCommandResponse>;
   getGhStatus?: (request?: GetGhStatusRequest) => Promise<GhStatus>;
@@ -2489,6 +2532,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (maximized: boolean) => void,
   ) => () => void;
   platform?: string;
+  /**
+   * `process.getSystemVersion()`, e.g. "27.2.1" on macOS. The window edge
+   * hairline reads its major version to follow the OS window corner, which
+   * macOS 26 enlarged. See `lib/window-frame.ts`.
+   */
+  systemVersion?: string;
   versions?: {
     chrome?: string;
     electron?: string;

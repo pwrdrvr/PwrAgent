@@ -20,6 +20,7 @@ import type {
   AppServerMcpElicitationSchema,
   AppServerPendingRequestNotification,
   AppServerThreadMessageEntry,
+  AppServerThreadReasoningEntry,
   AppServerThreadReplay,
   AppServerThreadMessagePart,
   ThreadExecutionMode,
@@ -44,16 +45,60 @@ import {
   readAcpUpdateTimestamp,
   loadAcpReplayKit,
   type AcpReplayKit,
+  type AcpSessionReasoningDelta,
   type AcpSessionReplayNormalizerOptions,
   type AcpSessionUpdate,
   type AcpReplayPromptIdentity,
 } from "./acp-session-normalizer.js";
 import {
+  acpRuntimeSupportsAdditionalDirectories,
+  acpRuntimeSupportsAudioPrompt,
+  acpRuntimeSupportsLogout,
+  acpRuntimeSupportsProviders,
+  acpRuntimeSupportsSessionDelete,
+  acpRuntimeSupportsSessionFork,
   acpRuntimeSupportsSessionLoad,
+  acpRuntimeSupportsSessionResume,
   acpSessionRuntimeStateFromResponse,
   acpSessionRuntimeStateFromUpdate,
   normalizeAcpRuntimeCapabilities,
 } from "./acp-runtime-capabilities.js";
+import {
+  ACP_PROTOCOL_VERSION_V1,
+  ACP_PROTOCOL_VERSION_V2,
+  AcpCancelRequestParamsSchema,
+  AcpElicitationCompleteParamsSchema,
+  AcpElicitationUrlParamsSchema,
+  AcpFsReadTextFileParamsSchema,
+  AcpFsWriteTextFileParamsSchema,
+  AcpMcpConnectParamsSchema,
+  AcpMcpDisconnectParamsSchema,
+  AcpMcpMessageParamsSchema,
+  AcpTerminalCreateParamsSchema,
+  AcpTerminalIdParamsSchema,
+  buildAcpInitializeParams,
+  parseAcpCompactionUpdate,
+  parseAcpInitializeResponse,
+  parseAcpProvidersListResponse,
+  parseAcpV2StateUpdate,
+  shouldFallbackToV1Initialize,
+  validateAcpElicitationUrl,
+  type AcpAuthMethod,
+  type AcpInitializeClientOptions,
+  type AcpProtocolGeneration,
+  type AcpProviderInfo,
+} from "./acp-protocol-schemas.js";
+import {
+  GROK_INTERJECT_METHOD,
+  GROK_SESSION_DELETE_METHOD,
+  GROK_SUBAGENT_CANCEL_METHOD,
+  GROK_TASK_KILL_METHOD,
+  resolveAcpDialect,
+  type AcpDialect,
+} from "./acp-dialects.js";
+import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
+import { AcpClientTerminalHost } from "./acp-client-terminals.js";
+import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
 import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
 import {
   normalizeGrokBillingStatus,
@@ -102,9 +147,7 @@ import {
 } from "./acp-workspace-history.js";
 import {
   acpElicitationUserInput,
-  grokAskUserQuestionInput,
   userInputAnswers,
-  type GrokAskUserQuestionResponse,
 } from "./acp-user-input.js";
 
 const acpClientLog = getMainLogger("pwragent:acp-client");
@@ -132,7 +175,6 @@ export type AcpJsonRpcTransport = {
   ): () => void;
 };
 
-const ACP_PROTOCOL_VERSION = 1;
 // A turn's prompt has no deadline. The agent answers it when the turn ends,
 // Stop sends session/cancel, and a dead agent process rejects every pending
 // request. A wall-clock limit only abandoned turns that were still working:
@@ -145,6 +187,7 @@ const ACP_TERMINAL_RESPONSE_GRACE_MS = 5_000;
 const ACP_PROVIDER_STATUS_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_REWIND_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS = 20_000;
+const ACP_MAX_OPEN_URL_ELICITATIONS = 64;
 /** Most sessions `closeIdleSessions` releases in one pass. */
 const ACP_IDLE_SESSION_CLOSE_LIMIT = 16;
 
@@ -170,6 +213,8 @@ type AcpIdleClosedSession = {
 
 type AcpSessionLoadOptions = {
   suppressTranscriptReplay?: boolean;
+  preferResume?: boolean;
+  additionalDirectories?: string[];
   antigravityModeSelection?: string;
   /** When false, tolerate sessions that do not advertise the mode option (e.g. resetting to default). */
   antigravityModeExplicit?: boolean;
@@ -323,6 +368,16 @@ type AcpSessionMcpServers = {
 export type AcpPromptContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; mimeType: string; data: string }
+  | { type: "audio"; mimeType: string; data: string }
+  | {
+      type: "resource_link";
+      uri: string;
+      name?: string;
+      title?: string;
+      description?: string;
+      mimeType?: string;
+      size?: number;
+    }
   | { type: "resource"; resource: { uri: string; mimeType: "text/plain"; text: string } };
 
 type AcpSessionStoreLike = Pick<
@@ -355,6 +410,7 @@ type AcpCompactPromptUsage = {
 
 type AcpActiveTurn = {
   assistantText: string;
+  lastAssistantMessageItemId?: string;
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
@@ -405,6 +461,8 @@ type AcpHydratedSessionHistory = {
 type AcpSessionUpdateEvent = {
   assistantMessageItemId?: string;
   completedAssistantMessage?: AppServerThreadMessageEntry;
+  completedReasoning?: AppServerThreadReasoningEntry;
+  reasoningDelta?: AcpSessionReasoningDelta;
   fromSessionLoad?: boolean;
   contextUsageSource?: "compaction" | "session";
   completedAcpCompactionRequest?: true;
@@ -439,6 +497,7 @@ export type AcpAgentClientOptions = {
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     sessionId: string;
     turnId: string;
     error: unknown;
@@ -478,6 +537,20 @@ export type AcpAgentClientOptions = {
   agentToolCatalogKey?: () => string;
   readJobMonitorCreationPreference?: (sessionId?: string) => Promise<boolean>;
   onJobMonitorControlReady?: (sessionId: string) => Promise<void>;
+  /** Override client capabilities advertised during `initialize`. */
+  clientCapabilities?: AcpInitializeClientOptions;
+  /** Optional injected terminal host (defaults to an isolated per-client host). */
+  clientTerminalHost?: AcpClientTerminalHost;
+  /** Optional MCP-over-ACP bridge for `mcp/{connect,message,disconnect}`. */
+  mcpBridge?: AcpMcpBridge;
+  /** Invoked when an agent sends `elicitation/complete` (or a dialect equivalent). */
+  onElicitationComplete?: (event: {
+    elicitationId: string;
+    sessionId?: string;
+    requestId?: string;
+  }) => void;
+  /** Invoked when an agent sends `$/cancel_request`. */
+  onRequestCancelled?: (event: { requestId: JsonRpcId }) => void;
 };
 
 type AcpJobMonitorCatalog = {
@@ -558,6 +631,23 @@ export class AcpAgentClient {
   private readonly sessionNotificationQueues = new Map<string, Promise<void>>();
   private readonly now: () => number;
   private readonly approvalRequesterName: string;
+  private readonly dialect: AcpDialect;
+  private readonly clientTerminals: AcpClientTerminalHost;
+  private readonly mcpBridge?: AcpMcpBridge;
+  private readonly sessionFsHandlers = new Map<string, AcpClientRequestHandler>();
+  private readonly sessionAdditionalDirectories = new Map<string, string[]>();
+  private readonly openUrlElicitations = new Map<
+    string,
+    { sessionId?: string; requestId?: string; completedAt?: number }
+  >();
+  private readonly v2PromptWaiters = new Map<
+    string,
+    PromiseWithResolvers<Record<string, unknown>>
+  >();
+  private readonly sessionFsWriteGrants = new Set<string>();
+  private readonly sessionTerminalGrants = new Set<string>();
+  private protocolGeneration: AcpProtocolGeneration = ACP_PROTOCOL_VERSION_V1;
+  private authMethods: AcpAuthMethod[] = [];
   private unsubscribe?: () => void;
   private unsubscribeRequest?: () => void;
   private unsubscribeDisconnect?: () => void;
@@ -581,7 +671,18 @@ export class AcpAgentClient {
     this.now = options.now ?? Date.now;
     this.runtimeCapabilities = options.initialRuntimeCapabilities;
     this.approvalRequesterName = approvalRequesterNameForOptions(options);
+    this.dialect = resolveAcpDialect(options.backendId);
+    this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({ now: this.now });
+    this.mcpBridge = options.mcpBridge;
     this.normalizerOptions = acpSessionReplayNormalizerOptions(options.backendId);
+  }
+
+  getProtocolGeneration(): AcpProtocolGeneration {
+    return this.protocolGeneration;
+  }
+
+  getAuthMethods(): AcpAuthMethod[] {
+    return [...this.authMethods];
   }
 
   get disconnected(): boolean {
@@ -593,10 +694,32 @@ export class AcpAgentClient {
     this.unsubscribeDisconnect = this.options.transport.onDisconnect?.(() => {
       this.wakeIdleOperationWaiter();
       this.resolveReadyTransfers();
+      this.rejectPendingV2PromptWaiters(new Error("ACP agent disconnected before prompt settled"));
+      void this.clientTerminals.disposeAll().catch(() => undefined);
+      void this.mcpBridge?.disposeAll().catch(() => undefined);
     });
     this.unsubscribe = this.options.transport.onNotification((method, params) => {
       if (method === "session/update") {
         this.applySessionUpdate(params);
+        return;
+      }
+      if (method === "elicitation/complete" || method === "session/elicitation/complete") {
+        this.handleElicitationCompleteNotification(params);
+        return;
+      }
+      const dialectElicitationComplete = this.dialect.parseElicitationCompleteNotification?.(
+        method,
+        params,
+      );
+      if (dialectElicitationComplete) {
+        this.recordUrlElicitationCompleted(dialectElicitationComplete.elicitationId);
+        return;
+      }
+      if (method === "$/cancel_request") {
+        const parsedCancel = AcpCancelRequestParamsSchema.safeParse(params);
+        if (parsedCancel.success) {
+          this.options.onRequestCancelled?.({ requestId: parsedCancel.data.requestId });
+        }
         return;
       }
       // Grok's vendor notification carries the auto-generated session
@@ -606,11 +729,7 @@ export class AcpAgentClient {
       // title out of the "session_summary_generated" kind, and the
       // normalizer treats the inner update as thread metadata rather than
       // a transcript entry (see acp-session-normalizer.ts:118).
-      if (method === "_x.ai/session_notification") {
-        // Log the raw shape at debug so a future Grok CLI release that
-        // renames the kind or moves the title field surfaces visibly
-        // instead of silently degrading to "Untitled thread" forever. Kept
-        // off the info channel because this fires once per turn-end.
+      if (method === "_x.ai/session_notification" || method === "x.ai/session_notification") {
         const update = (params as { update?: { sessionUpdate?: string } })
           .update;
         acpClientLog.debug("grok vendor notification", {
@@ -629,45 +748,45 @@ export class AcpAgentClient {
     this.unsubscribeRequest = this.options.transport.onRequest?.(
       async (method, params, id) => await this.handleAcpRequest(method, params, id),
     );
-    const result = await this.options.transport.request("initialize", {
-      protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: {
-        auth: {
-          terminal: false,
-        },
-        // Without this, Antigravity's ask_question degrades to the questions
-        // as plain assistant text and ends the turn unanswered.
-        elicitation: {
-          form: {},
-        },
-        fs: {
-          readTextFile: false,
-          writeTextFile: false,
-        },
-        terminal: false,
+    const clientCapOptions: AcpInitializeClientOptions = {
+      protocolVersion: ACP_PROTOCOL_VERSION_V2,
+      authTerminal: false,
+      elicitationForm: true,
+      elicitationUrl: true,
+      fs: {
+        readTextFile: true,
+        writeTextFile: true,
       },
-      clientInfo: {
-        name: "pwragent",
-        title: "PwrAgent",
-        version: "0.0.0",
-      },
+      terminal: true,
+      sessionCompaction: true,
+      sessionNotices: true,
+      ...this.options.clientCapabilities,
       // Grok's generic client silently denies Auto classifier refusals;
       // "extension" prompts the user without writing persistent command grants.
-      ...(this.options.backendId === "acp:grok"
-        ? { _meta: { clientType: "extension" } }
+      ...(this.options.backendId === "acp:grok" || this.options.clientCapabilities?.requestMeta
+        ? {
+            requestMeta: {
+              ...(this.options.backendId === "acp:grok" ? { clientType: "extension" } : {}),
+              ...this.options.clientCapabilities?.requestMeta,
+            },
+          }
         : {}),
-    });
+    };
+    const result = await this.requestInitializeWithFallback(clientCapOptions);
+    const parsedInit = parseAcpInitializeResponse(result);
+    this.protocolGeneration = parsedInit?.protocolGeneration ?? ACP_PROTOCOL_VERSION_V1;
+    this.authMethods = parsedInit?.authMethods ?? [];
     // Destructive archive eligibility must use this process's advertisement,
     // rather than inheriting a cached capability from an older executable.
     const advertised = normalizeAcpRuntimeCapabilities({
       value: result, now: this.now(), source: "initialize",
     })?.agentCapabilities;
     const rawCapabilities = asRecord(advertised?.raw);
-    const antigravity = asRecord(asRecord(rawCapabilities?._meta)?.antigravity);
-    this.supportsAntigravitySystemPromptAppend = this.options.backendId === "acp:antigravity"
-      && asRecord(antigravity?.systemPrompt)?.append === true;
+    this.supportsAntigravitySystemPromptAppend =
+      this.dialect.supportsSystemPromptAppend?.(rawCapabilities) === true;
     const sessionCapabilities = asRecord(rawCapabilities?.sessionCapabilities ?? rawCapabilities?.session_capabilities);
-    this.antigravitySessionListSupported = Boolean(asRecord(sessionCapabilities?.list));
+    this.antigravitySessionListSupported =
+      Boolean(asRecord(sessionCapabilities?.list)) || advertised?.session?.list === true;
     this.archiveRestoreSupported = advertised?.loadSession === true;
     this.jobMonitorCatalogRefreshSupported = advertised?.loadSession === true
       && advertised.session?.close === true && advertised.mcp?.http === true;
@@ -678,6 +797,30 @@ export class AcpAgentClient {
     this.notifyRuntimeCapabilities({
       runtimeCapabilities,
     });
+  }
+
+  private async requestInitializeWithFallback(
+    options: AcpInitializeClientOptions,
+  ): Promise<unknown> {
+    const requestedVersion = options.protocolVersion ?? ACP_PROTOCOL_VERSION_V2;
+    try {
+      return await this.options.transport.request(
+        "initialize",
+        buildAcpInitializeParams({ ...options, protocolVersion: requestedVersion }),
+      );
+    } catch (error) {
+      if (requestedVersion !== ACP_PROTOCOL_VERSION_V2 || !shouldFallbackToV1Initialize(error)) {
+        throw error;
+      }
+      acpClientLog.info("ACP agent rejected v2 initialize; retrying with protocolVersion 1", {
+        backendId: this.options.backendId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return await this.options.transport.request(
+        "initialize",
+        buildAcpInitializeParams({ ...options, protocolVersion: ACP_PROTOCOL_VERSION_V1 }),
+      );
+    }
   }
 
   hasActiveTurns(): boolean {
@@ -700,8 +843,296 @@ export class AcpAgentClient {
     return acpRuntimeSupportsSessionLoad(this.runtimeCapabilities);
   }
 
+  supportsSessionResume(): boolean {
+    return acpRuntimeSupportsSessionResume(this.runtimeCapabilities);
+  }
+
+  supportsSessionFork(): boolean {
+    return acpRuntimeSupportsSessionFork(this.runtimeCapabilities);
+  }
+
+  supportsSessionDelete(): boolean {
+    return acpRuntimeSupportsSessionDelete(this.runtimeCapabilities);
+  }
+
+  supportsAdditionalDirectories(): boolean {
+    return acpRuntimeSupportsAdditionalDirectories(this.runtimeCapabilities);
+  }
+
+  supportsLogout(): boolean {
+    return acpRuntimeSupportsLogout(this.runtimeCapabilities);
+  }
+
+  supportsProviders(): boolean {
+    return this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+      && acpRuntimeSupportsProviders(this.runtimeCapabilities);
+  }
+
   supportsArchivedSessionRestore(): boolean {
     return this.archiveRestoreSupported;
+  }
+
+  /** Authenticate with the agent using an advertised auth method id. */
+  async authenticate(
+    methodId: string,
+    meta?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const trimmed = methodId.trim();
+    if (!trimmed) {
+      throw new Error("ACP authentication requires a non-empty methodId");
+    }
+    const method = this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+      ? "auth/login"
+      : "authenticate";
+    return await this.options.transport.request(method, {
+      methodId: trimmed,
+      ...(meta ? { _meta: meta } : {}),
+    });
+  }
+
+  /** Sign out of the agent when `auth.logout` is advertised. */
+  async logout(): Promise<unknown> {
+    if (!this.supportsLogout()) {
+      throw new Error("ACP agent does not advertise auth.logout");
+    }
+    const method = this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+      ? "auth/logout"
+      : "logout";
+    return await this.options.transport.request(method, {});
+  }
+
+  /**
+   * Resume an existing ACP session without full transcript replay when the
+   * agent advertises `sessionCapabilities.resume`, falling back to
+   * `session/load` when resume is unsupported.
+   */
+  async resumeSession(
+    metadata: AcpSessionMetadata,
+    options: Omit<AcpSessionLoadOptions, "preferResume"> = {},
+  ): Promise<unknown> {
+    return await this.withOperation(async () => {
+      return await this.ensureSessionOperation(
+        metadata,
+        {
+          ...options,
+          preferResume: true,
+        },
+        { forceLoad: true },
+      );
+    });
+  }
+
+  /**
+   * Fork an existing ACP session at its tip (`session/fork`), enforcing that
+   * the agent returns a fresh, non-colliding session ID.
+   */
+  async forkSession(params: {
+    sessionId: string;
+    cwd?: string;
+    additionalDirectories?: string[];
+    title?: string;
+    executionMode?: ThreadExecutionMode;
+  }): Promise<AcpSessionMetadata> {
+    return await this.withOperation(async () => {
+      if (!this.supportsSessionFork()) {
+        throw new Error("ACP agent does not advertise session/fork");
+      }
+      const sourceMetadata = this.options.store.getSession(
+        this.options.backendId,
+        params.sessionId,
+      );
+      const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+      const cwd = params.cwd ?? sourceMetadata?.cwd ?? process.cwd();
+      const additionalDirectories =
+        params.additionalDirectories
+        ?? this.sessionAdditionalDirectories.get(params.sessionId)
+        ?? sourceMetadata?.additionalDirectories;
+      const mcpRegistration = await this.buildMcpServers({
+        cwd,
+      });
+      const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+      const result = await this.options.transport.request("session/fork", {
+        sessionId: protocolSessionId,
+        cwd,
+        mcpServers: mcpServerWireConfigs,
+        ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
+          ? { additionalDirectories }
+          : {}),
+      });
+      const record = asRecord(result);
+      const forkedProtocolId =
+        typeof record?.sessionId === "string"
+          ? record.sessionId
+          : typeof record?.session_id === "string"
+            ? record.session_id
+            : undefined;
+      if (!forkedProtocolId) {
+        throw new Error("ACP session/fork did not return a session id");
+      }
+      if (
+        forkedProtocolId === protocolSessionId
+        || this.appSessionIdsByAgentSessionId.has(forkedProtocolId)
+      ) {
+        throw new Error("ACP session/fork returned an already-active session id");
+      }
+      const now = this.now();
+      const runtimeState = this.runtimeStateFromResponse(result, now);
+      const metadata: AcpSessionMetadata = {
+        backendId: this.options.backendId,
+        sessionId: forkedProtocolId,
+        title: params.title ?? sourceMetadata?.title ?? "Untitled thread",
+        titleSource: params.title ? "explicit" : sourceMetadata?.titleSource ?? "fallback",
+        cwd,
+        ...(additionalDirectories?.length
+          ? { additionalDirectories: [...additionalDirectories] }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+        executionMode: params.executionMode ?? sourceMetadata?.executionMode ?? "default",
+        ...(runtimeState ? { acpRuntime: runtimeState } : {}),
+        status: "idle",
+      };
+      this.options.store.upsertSession(metadata);
+      this.rememberSessionIds(metadata);
+      if (additionalDirectories?.length) {
+        this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
+      }
+      this.loadedSessionCwds.set(forkedProtocolId, cwd);
+      this.touchSession(metadata.sessionId);
+      this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
+      this.rememberSessionConfigOptions(forkedProtocolId, result);
+      this.rememberSessionModeMenu(forkedProtocolId, result);
+      await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
+      return metadata;
+    });
+  }
+
+  /**
+   * Delete a session on the ACP agent using standard `session/delete` (or
+   * Grok's `_x.ai/session/delete` when standard delete is not advertised).
+   */
+  async deleteSession(sessionId: string): Promise<boolean> {
+    return await this.withOperation(async () => {
+      const protocolSessionId = this.protocolSessionIdFor(sessionId);
+      const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+      let deleted = false;
+      if (this.supportsSessionDelete()) {
+        await this.options.transport.request(
+          "session/delete",
+          { sessionId: protocolSessionId },
+          ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS,
+        );
+        deleted = true;
+      } else if (this.options.backendId === "acp:grok") {
+        await this.options.transport.request(
+          GROK_SESSION_DELETE_METHOD,
+          {
+            sessionId: protocolSessionId,
+            ...(metadata?.cwd ? { cwd: metadata.cwd } : {}),
+          },
+          ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS,
+        );
+        deleted = true;
+      }
+      if (!deleted) {
+        return false;
+      }
+      await this.cleanupSessionClientHosts(sessionId);
+      this.loadedSessionCwds.delete(protocolSessionId);
+      this.sessionLoadReplays.delete(protocolSessionId);
+      this.sessionConfigOptions.delete(protocolSessionId);
+      this.sessionModeMenus.delete(protocolSessionId);
+      this.agentSessionIdsByAppSessionId.delete(sessionId);
+      this.appSessionIdsByAgentSessionId.delete(protocolSessionId);
+      this.retainableSessionIds.delete(sessionId);
+      this.sessionAdditionalDirectories.delete(sessionId);
+      this.forgetSessionActivity(sessionId, false);
+      return true;
+    });
+  }
+
+  /** Grok vendor RPC: inject a mid-turn interjection (`_x.ai/interject`). */
+  async interjectSession(params: {
+    sessionId: string;
+    text: string;
+    interjectionId?: string;
+  }): Promise<unknown> {
+    if (this.options.backendId !== "acp:grok") {
+      throw new Error(`${GROK_INTERJECT_METHOD} is only supported for acp:grok`);
+    }
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    return await this.options.transport.request(GROK_INTERJECT_METHOD, {
+      sessionId: protocolSessionId,
+      text: params.text,
+      ...(params.interjectionId ? { interjectionId: params.interjectionId } : {}),
+    });
+  }
+
+  /** Grok vendor RPC: cancel a running sub-agent (`_x.ai/subagent/cancel`). */
+  async cancelSubAgent(params: {
+    sessionId: string;
+    subagentId: string;
+  }): Promise<unknown> {
+    if (this.options.backendId !== "acp:grok") {
+      throw new Error(`${GROK_SUBAGENT_CANCEL_METHOD} is only supported for acp:grok`);
+    }
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    return await this.options.transport.request(GROK_SUBAGENT_CANCEL_METHOD, {
+      sessionId: protocolSessionId,
+      subagentId: params.subagentId,
+    });
+  }
+
+  /** Grok vendor RPC: kill a running background task (`_x.ai/task/kill`). */
+  async killBackgroundTask(params: {
+    sessionId: string;
+    taskId: string;
+  }): Promise<unknown> {
+    if (this.options.backendId !== "acp:grok") {
+      throw new Error(`${GROK_TASK_KILL_METHOD} is only supported for acp:grok`);
+    }
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    return await this.options.transport.request(GROK_TASK_KILL_METHOD, {
+      sessionId: protocolSessionId,
+      taskId: params.taskId,
+    });
+  }
+
+  /** ACP v2 RPC: list configurable LLM providers (`providers/list`). */
+  async listProviders(): Promise<AcpProviderInfo[]> {
+    if (!this.supportsProviders()) {
+      throw new Error("ACP agent does not support v2 providers/list");
+    }
+    const result = await this.options.transport.request("providers/list", {});
+    return parseAcpProvidersListResponse(result) ?? [];
+  }
+
+  /** ACP v2 RPC: configure an LLM provider (`providers/set`). */
+  async setProvider(params: {
+    providerId: string;
+    apiType: string;
+    baseUrl: string;
+    headers?: Record<string, string>;
+  }): Promise<unknown> {
+    if (!this.supportsProviders()) {
+      throw new Error("ACP agent does not support v2 providers/set");
+    }
+    return await this.options.transport.request("providers/set", {
+      providerId: params.providerId,
+      apiType: params.apiType,
+      baseUrl: params.baseUrl,
+      ...(params.headers ? { headers: params.headers } : {}),
+    });
+  }
+
+  /** ACP v2 RPC: disable a configured LLM provider (`providers/disable`). */
+  async disableProvider(providerId: string): Promise<unknown> {
+    if (!this.supportsProviders()) {
+      throw new Error("ACP agent does not support v2 providers/disable");
+    }
+    return await this.options.transport.request("providers/disable", {
+      providerId,
+    });
   }
 
   /** Release just this session; never cancel another session on the process. */
@@ -751,6 +1182,7 @@ export class AcpAgentClient {
       if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
         await this.options.transport.request("session/close", { sessionId: protocolSessionId });
       }
+      await this.cleanupSessionClientHosts(sessionId);
       this.loadedSessionCwds.delete(protocolSessionId);
       this.sessionLoadReplays.delete(protocolSessionId);
       this.sessionConfigOptions.delete(protocolSessionId);
@@ -758,6 +1190,7 @@ export class AcpAgentClient {
       this.agentSessionIdsByAppSessionId.delete(sessionId);
       this.appSessionIdsByAgentSessionId.delete(protocolSessionId);
       this.retainableSessionIds.delete(sessionId);
+      this.sessionAdditionalDirectories.delete(sessionId);
       this.sessionNotificationQueues.delete(sessionId);
       this.forgetSessionActivity(sessionId, retainMcpGrants);
       return true;
@@ -964,6 +1397,10 @@ export class AcpAgentClient {
           antigravityModeSelection: options.antigravityModeSelection,
           antigravityModeExplicit: options.antigravityModeExplicit,
           suppressTranscriptReplay,
+          ...(options.preferResume ? { preferResume: true } : {}),
+          ...(options.additionalDirectories
+            ? { additionalDirectories: options.additionalDirectories }
+            : {}),
         });
         if (this.idleClosedSessions.get(sessionId) === idleClosed) {
           this.idleClosedSessions.delete(sessionId);
@@ -1092,6 +1529,14 @@ export class AcpAgentClient {
     this.managedReviewLedgerSessions.clear();
     this.managedReviewLedgerToolCalls.clear();
     this.jobMonitorCatalogs.clear();
+    this.sessionFsHandlers.clear();
+    this.sessionFsWriteGrants.clear();
+    this.sessionTerminalGrants.clear();
+    this.sessionAdditionalDirectories.clear();
+    this.openUrlElicitations.clear();
+    this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
+    await this.clientTerminals.disposeAll().catch(() => undefined);
+    await this.mcpBridge?.disposeAll().catch(() => undefined);
     this.grokBackgroundSessions.clear();
     this.antigravityBackgroundCommands.clear();
     this.sessionAgentToolCatalogKeys.clear();
@@ -1262,6 +1707,7 @@ export class AcpAgentClient {
         const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
         const normalizer = this.normalizerFor(params.sessionId);
         const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+        const previousActiveReasoningId = normalizer.readActiveReasoningId();
         const replay = normalizer.recordSteeredUserPrompt({
           sessionId: params.sessionId,
           messageId,
@@ -1272,6 +1718,9 @@ export class AcpAgentClient {
         });
         const completedAssistantMessage = previousActiveAssistantId
           ? normalizer.readMessageEntry(previousActiveAssistantId)
+          : undefined;
+        const completedReasoning = previousActiveReasoningId
+          ? normalizer.readReasoningEntry(previousActiveReasoningId)
           : undefined;
         const update: Record<string, unknown> = {
           kind: "pwragent_steered_user_prompt",
@@ -1296,6 +1745,7 @@ export class AcpAgentClient {
           replay,
           turnId: activeTurn.turnId,
           ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+          ...(completedReasoning ? { completedReasoning } : {}),
         });
       } else {
         const lightweightAttachments = persistableAttachmentParts(params.parts);
@@ -1378,6 +1828,7 @@ export class AcpAgentClient {
       const receivedAt = this.now();
       const normalizer = this.normalizerFor(params.sessionId);
       const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+      const previousActiveReasoningId = normalizer.readActiveReasoningId();
       const replay = normalizer.recordSteeredUserPrompt({
         sessionId: params.sessionId,
         messageId,
@@ -1388,6 +1839,9 @@ export class AcpAgentClient {
       });
       const completedAssistantMessage = previousActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+      const completedReasoning = previousActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
       const update: Record<string, unknown> = {
         kind: "pwragent_steered_user_prompt",
@@ -1409,6 +1863,7 @@ export class AcpAgentClient {
       }
       void this.notifySessionUpdate({
         ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+        ...(completedReasoning ? { completedReasoning } : {}),
         sessionId: params.sessionId,
         replay,
         turnId: activeTurn.turnId,
@@ -1501,6 +1956,7 @@ export class AcpAgentClient {
     requiredAntigravityMode?: string;
     mcpServers?: "default" | "none";
     additionalMcpRegistration?: AcpMcpRegistrationSource;
+    additionalDirectories?: string[];
     sessionMeta?: Record<string, unknown>;
     workspaceHandoff?: {
       replay: AppServerThreadReplay;
@@ -1559,6 +2015,9 @@ export class AcpAgentClient {
     let result = await this.options.transport.request("session/new", {
       cwd,
       mcpServers: mcpServerWireConfigs,
+      ...(params.additionalDirectories?.length && this.supportsAdditionalDirectories()
+        ? { additionalDirectories: params.additionalDirectories }
+        : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
       mcpRegistration.release?.();
@@ -1629,6 +2088,9 @@ export class AcpAgentClient {
         ? { promptPlaceholderTitle: true as const }
         : {}),
       cwd,
+      ...(params.additionalDirectories?.length
+        ? { additionalDirectories: [...params.additionalDirectories] }
+        : {}),
       createdAt: params.createdAt ?? now,
       updatedAt: now,
       executionMode: params.executionMode,
@@ -1643,6 +2105,9 @@ export class AcpAgentClient {
     };
     this.options.store.upsertSession(metadata);
     this.rememberSessionIds(metadata);
+    if (params.additionalDirectories?.length) {
+      this.sessionAdditionalDirectories.set(appSessionId, [...params.additionalDirectories]);
+    }
     // An update that arrived before session/new answered made the session's
     // normalizer without a workspace.
     this.normalizers.get(appSessionId)?.setWorkspace(cwd);
@@ -1867,10 +2332,19 @@ export class AcpAgentClient {
     );
   }
 
+  private canReloadOrResumeSession(): boolean {
+    return (
+      this.supportsSessionLoad()
+      || this.supportsSessionResume()
+      || this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+    );
+  }
+
   private async ensureSessionOperation(
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions,
-  ): Promise<void> {
+    control: { forceLoad?: boolean } = {},
+  ): Promise<unknown> {
     this.rememberSessionIds(metadata);
     // A turn usually follows; keep an idle close from racing it.
     this.touchSession(metadata.sessionId);
@@ -1895,6 +2369,9 @@ export class AcpAgentClient {
       ...(stored?.antigravityWorkspaceContextDelivered && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
         ? { antigravityWorkspaceContextDelivered: true }
         : {}),
+      ...(metadata.additionalDirectories === undefined && stored?.additionalDirectories?.length
+        ? { additionalDirectories: [...stored.additionalDirectories] }
+        : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
     if (this.idleClosedSessions.has(metadata.sessionId)) {
@@ -1914,26 +2391,26 @@ export class AcpAgentClient {
       }
       return;
     }
-    if (this.supportsSessionLoad() && this.isSessionLoaded(metadata)) {
-      return;
+    const canReloadOrResume = this.canReloadOrResumeSession();
+    if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
+      return undefined;
     }
     this.options.store.upsertSession(metadata);
-    if (!this.supportsSessionLoad()) {
-      return;
+    if (!canReloadOrResume) {
+      return undefined;
     }
     if (options.suppressTranscriptReplay === true) {
-      await this.loadSessionFromAgent(metadata, options);
-      return;
+      return await this.loadSessionFromAgent(metadata, options);
     }
-    await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-      await this.loadSessionFromAgent(hydratedMetadata, options);
+    return await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+      return await this.loadSessionFromAgent(hydratedMetadata, options);
     });
   }
 
-  private async loadWithReplayOverlay(
+  private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
-    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<void>,
-  ): Promise<void> {
+    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
+  ): Promise<T> {
     const localHistory = this.hydrateSessionFromHistory(metadata);
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =
@@ -1960,8 +2437,9 @@ export class AcpAgentClient {
       providerNormalizer.beginProviderPromptReplay(replayPrompts);
     }
     let loadSucceeded = false;
+    let loadResult!: T;
     try {
-      await runLoad(hydratedMetadata);
+      loadResult = await runLoad(hydratedMetadata);
       loadSucceeded = true;
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer) {
@@ -1989,6 +2467,7 @@ export class AcpAgentClient {
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
     }
+    return loadResult;
   }
 
   /** Acknowledge dispatch after preflight. Completion still arrives through turn events. */
@@ -2179,6 +2658,9 @@ export class AcpAgentClient {
           ...(finished.completedAssistantMessage
             ? { completedAssistantMessage: finished.completedAssistantMessage }
             : {}),
+          ...(finished.completedReasoning
+            ? { completedReasoning: finished.completedReasoning }
+            : {}),
           sessionId,
           ...(clearAgentInstructionsDigest && compactUsage ? { completedAcpCompactionRequest: true } : {}),
           replay: finished.replay,
@@ -2234,6 +2716,9 @@ export class AcpAgentClient {
           this.options.onPromptError?.({
             ...(finished.completedAssistantMessage
               ? { completedAssistantMessage: finished.completedAssistantMessage }
+              : {}),
+            ...(finished.completedReasoning
+              ? { completedReasoning: finished.completedReasoning }
               : {}),
             sessionId,
             turnId: activeTurn.turnId,
@@ -2803,10 +3288,29 @@ export class AcpAgentClient {
     // Only a live update ends the turn. A prompt for an idle-closed session
     // reloads it while the turn is tracked, and session/load replays the
     // earlier turns' terminal updates.
+    const v2State = updateKind === "state_update" ? parseAcpV2StateUpdate(update) : undefined;
+    if (v2State?.state === "idle" && !fromSessionLoad) {
+      const waiter = this.v2PromptWaiters.get(sessionId);
+      if (waiter) {
+        this.v2PromptWaiters.delete(sessionId);
+        if (v2State.error?.message) {
+          waiter.reject(new Error(v2State.error.message));
+        } else {
+          waiter.resolve({
+            stopReason: v2State.stopReason ?? "end_turn",
+            ...(v2State.usage ? { usage: v2State.usage } : {}),
+          });
+        }
+      }
+    }
     if (
       activeTurn
       && !fromSessionLoad
-      && (updateKind === "turn_finished" || updateKind === "turn_completed")
+      && (
+        updateKind === "turn_finished"
+        || updateKind === "turn_completed"
+        || v2State?.state === "idle"
+      )
     ) {
       activeTurn.onTerminalUpdate?.();
     }
@@ -2814,10 +3318,13 @@ export class AcpAgentClient {
     // prompt carries it again. Grok reports one; Kimi, Qwen and Gemini show
     // it only as a fall in context fill. A compaction replayed by
     // session/load happened before the block was last recorded.
+    const standardCompaction =
+      updateKind === "compaction_update" ? parseAcpCompactionUpdate(update) : undefined;
     if (
       !fromSessionLoad
       && (
         updateKind === "auto_compact_completed"
+        || (standardCompaction?.kind === "compaction_update" && standardCompaction.status === "completed")
         || this.contextFillHalved(sessionId, protocolSessionId, update, updateKind)
       )
     ) {
@@ -2907,6 +3414,9 @@ export class AcpAgentClient {
     const previousActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const previousActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const loadReplayTimestamp =
       fromSessionLoad && readAcpUpdateTimestamp(update) === undefined
         ? loadState?.lastTimestampedTranscriptAt
@@ -2917,20 +3427,30 @@ export class AcpAgentClient {
       update,
       receivedAt: loadReplayTimestamp ?? receivedAt,
       deferTurnCompletion:
-        (updateKind === "turn_finished" || updateKind === "turn_completed")
+        (updateKind === "turn_finished"
+          || updateKind === "turn_completed"
+          || v2State?.state === "idle")
         && activeTurn !== undefined,
     } satisfies AcpSessionUpdate);
-    const shouldTrackAssistantTextUpdate =
-      updateKind === "agent_message_chunk" ||
-      (updateKind === "agent_thought_chunk"
-        && this.normalizerOptions.surfaceThoughtsAsMessages === true);
+    const reasoningDelta =
+      activeTurn && !fromSessionLoad
+        ? normalizer.consumeLastReasoningDelta()
+        : undefined;
+    const shouldTrackAssistantTextUpdate = updateKind === "agent_message_chunk";
     const text = readUpdateText(update);
     const currentActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const currentActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const completedAssistantMessage =
       previousActiveAssistantId && previousActiveAssistantId !== currentActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+    const completedReasoning =
+      previousActiveReasoningId && previousActiveReasoningId !== currentActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
     // Replay owns message boundaries, including metadata, late tool progress,
     // explicit IDs, and phase changes. A second live-only tracker can split a
@@ -2941,7 +3461,17 @@ export class AcpAgentClient {
         : undefined;
     if (activeTurn && updateKind === "agent_message_chunk") {
       if (assistantMessageItemId && text) {
+        if (
+          activeTurn.lastAssistantMessageItemId
+          && activeTurn.lastAssistantMessageItemId !== assistantMessageItemId
+          && activeTurn.assistantText.trim().length > 0
+          && !/\s$/.test(activeTurn.assistantText)
+          && !/^\s/.test(text)
+        ) {
+          activeTurn.assistantText += "\n\n";
+        }
         activeTurn.assistantText += text;
+        activeTurn.lastAssistantMessageItemId = assistantMessageItemId;
       }
       if (!activeTurn.hasAssistantImage && extractAcpContentImageParts(update.content).length > 0) {
         activeTurn.hasAssistantImage = true;
@@ -2960,6 +3490,8 @@ export class AcpAgentClient {
     const event: AcpSessionUpdateEvent = {
       assistantMessageItemId,
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
+      ...(reasoningDelta ? { reasoningDelta } : {}),
       ...(fromSessionLoad ? { fromSessionLoad: true } : {}),
       sessionId,
       replay,
@@ -2993,11 +3525,42 @@ export class AcpAgentClient {
     params: Record<string, unknown>,
     id?: JsonRpcId,
   ): Promise<unknown> {
+    if (method === "fs/read_text_file") {
+      return await this.handleFsReadTextFile(params);
+    }
+    if (method === "fs/write_text_file") {
+      return await this.handleFsWriteTextFile(params, id);
+    }
+    if (
+      method === "terminal/create"
+      || method === "terminal/output"
+      || method === "terminal/wait_for_exit"
+      || method === "terminal/kill"
+      || method === "terminal/release"
+    ) {
+      return await this.handleTerminalRequest(method, params, id);
+    }
+    if (
+      method === "mcp/connect"
+      || method === "mcp/message"
+      || method === "mcp/disconnect"
+    ) {
+      return await this.handleMcpBridgeRequest(method, params);
+    }
     if (method === "elicitation/create") {
       return await this.handleElicitationRequest(params, id);
     }
-    if (GROK_ASK_USER_QUESTION_METHODS.has(method)) {
-      return await this.handleGrokAskUserQuestion(params, id);
+    const vendorElicitation = this.dialect.parseVendorElicitationRequest?.(method, params);
+    if (vendorElicitation) {
+      return await this.handleElicitationRequest(vendorElicitation, id);
+    }
+    const exitPlanMode = this.dialect.parseExitPlanModeRequest?.(method, params);
+    if (exitPlanMode) {
+      return await this.handleExitPlanModeRequest(exitPlanMode, id);
+    }
+    const dialectQuestion = this.dialect.parseUserQuestionRequest?.(method, params);
+    if (dialectQuestion) {
+      return await this.handleDialectUserQuestion(dialectQuestion, id);
     }
     if (method !== "session/request_permission") {
       throw new Error(`Unsupported ACP request: ${method}`);
@@ -3012,6 +3575,23 @@ export class AcpAgentClient {
       return cancelledPermissionOutcome();
     }
 
+    const permissionQuestion = this.dialect.parsePermissionAsQuestion?.(params);
+    if (permissionQuestion && id != null && this.options.onRequest) {
+      const targetSessionId = this.appSessionIdFor(permissionQuestion.sessionId);
+      const turnId = this.activeTurns.get(targetSessionId)?.turnId;
+      const answers = userInputAnswers(await this.askOperator(targetSessionId, {
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: targetSessionId,
+          ...(turnId ? { turnId } : {}),
+          itemId: permissionQuestion.toolCallId,
+          requestId: String(id),
+          questions: permissionQuestion.questions,
+        },
+      }));
+      return permissionQuestion.formatPermissionOutcome(answers);
+    }
+
     const toolCall = asRecord(params.toolCall) ?? {};
     const servers = appSessionId ? this.sessionMcpServers.get(appSessionId) : undefined;
     const mcpInspection = inspectAcpMcpPermission({
@@ -3020,7 +3600,7 @@ export class AcpAgentClient {
       toolCall,
       servers,
     });
-    let permissionOptions = readPermissionOptions(params.options);
+    let permissionOptions = readPermissionOptions(params.options, this.dialect);
     if (mcpInspection?.isWrapper) {
       // Never send native `allow_always` back to the backend for a wrapper
       // dispatcher (`call_pwragent_tool`, `call_mcp_tool`, Grok `use_tool`),
@@ -3057,17 +3637,439 @@ export class AcpAgentClient {
   }
 
   /**
-   * Ask an agent's form elicitation, such as Antigravity's ask_question.
-   * A form of choices and text is asked on the questionnaire card, one
-   * question at a time; any other form is shown on the MCP elicitation card.
-   * Either way the answer goes back in ACP's shape. Only form mode is
-   * advertised, and only a session can show a card, so anything else is
-   * declined without asking.
+   * Synchronize attached additional workspace directories for a live session
+   * so in-memory FS/terminal containment and subsequent reload/fork calls see
+   * the updated directory list immediately.
+   */
+  setSessionAdditionalDirectories(
+    sessionId: string,
+    additionalDirectories: readonly string[],
+  ): void {
+    const normalized = [...new Set(
+      additionalDirectories
+        .map((dir) => dir.trim())
+        .filter((dir) => dir.length > 0),
+    )];
+    if (normalized.length > 0) {
+      this.sessionAdditionalDirectories.set(sessionId, normalized);
+    } else {
+      this.sessionAdditionalDirectories.delete(sessionId);
+    }
+    const existingHandler = this.sessionFsHandlers.get(sessionId);
+    if (existingHandler) {
+      const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+      const executionMode = metadata ? acpSessionExecutionMode(metadata) : "default";
+      const protocolSessionId = this.protocolSessionIdFor(sessionId);
+      const cwd = metadata?.cwd ?? this.loadedSessionCwds.get(protocolSessionId);
+      const workspaceRoots = [cwd, ...normalized].filter(
+        (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+      );
+      existingHandler.configure({
+        executionMode,
+        approvalPolicy: metadata?.approvalPolicy,
+        workspaceRoots,
+      });
+    }
+  }
+
+  private resolveSessionWorkspaceContext(protocolSessionId: string | undefined): {
+    sessionId: string;
+    executionMode: ThreadExecutionMode;
+    approvalPolicy?: "default" | "deny-all";
+    workspaceRoots: string[];
+  } {
+    let appSessionId: string | undefined;
+    if (protocolSessionId) {
+      appSessionId = this.appSessionIdFor(protocolSessionId);
+    } else if (this.agentSessionIdsByAppSessionId.size === 1) {
+      appSessionId = [...this.agentSessionIdsByAppSessionId.keys()][0];
+    } else if (this.agentSessionIdsByAppSessionId.size > 1) {
+      throw new Error("ACP client request omitted sessionId while multiple sessions are active");
+    }
+    if (!appSessionId) {
+      throw new Error("ACP client request has no active session context");
+    }
+    const metadata = this.options.store.getSession(this.options.backendId, appSessionId);
+    const executionMode = metadata ? acpSessionExecutionMode(metadata) : "default";
+    const cwd =
+      metadata?.cwd
+      ?? (protocolSessionId ? this.loadedSessionCwds.get(protocolSessionId) : undefined);
+    const extraDirs =
+      this.sessionAdditionalDirectories.get(appSessionId)
+      ?? metadata?.additionalDirectories
+      ?? [];
+    const workspaceRoots = [cwd, ...extraDirs].filter(
+      (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+    );
+    return {
+      sessionId: appSessionId,
+      executionMode,
+      approvalPolicy: metadata?.approvalPolicy,
+      workspaceRoots,
+    };
+  }
+
+  private fsHandlerForSession(
+    sessionId: string,
+    executionMode: ThreadExecutionMode,
+    approvalPolicy: "default" | "deny-all" | undefined,
+    workspaceRoots: string[],
+  ): AcpClientRequestHandler {
+    let handler = this.sessionFsHandlers.get(sessionId);
+    if (!handler) {
+      handler = new AcpClientRequestHandler({
+        executionMode,
+        approvalPolicy,
+        workspaceRoots,
+      });
+      this.sessionFsHandlers.set(sessionId, handler);
+    } else {
+      handler.configure({
+        executionMode,
+        approvalPolicy,
+        workspaceRoots,
+      });
+    }
+    return handler;
+  }
+
+  private async handleFsReadTextFile(params: Record<string, unknown>): Promise<{ content: string }> {
+    const parsed = AcpFsReadTextFileParamsSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new Error("Invalid fs/read_text_file parameters");
+    }
+    const ctx = this.resolveSessionWorkspaceContext(parsed.data.sessionId);
+    const handler = this.fsHandlerForSession(
+      ctx.sessionId,
+      ctx.executionMode,
+      ctx.approvalPolicy,
+      ctx.workspaceRoots,
+    );
+    const outcome = await handler.readTextFile({
+      path: parsed.data.path,
+      line: parsed.data.line,
+      limit: parsed.data.limit,
+    });
+    if (outcome.outcome !== "allowed") {
+      throw new Error(`ACP fs/read_text_file rejected: ${outcome.reason}`);
+    }
+    return outcome.result as { content: string };
+  }
+
+  private async handleFsWriteTextFile(
+    params: Record<string, unknown>,
+    id?: JsonRpcId,
+  ): Promise<Record<string, never>> {
+    const parsed = AcpFsWriteTextFileParamsSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new Error("Invalid fs/write_text_file parameters");
+    }
+    const ctx = this.resolveSessionWorkspaceContext(parsed.data.sessionId);
+    const handler = this.fsHandlerForSession(
+      ctx.sessionId,
+      ctx.executionMode,
+      ctx.approvalPolicy,
+      ctx.workspaceRoots,
+    );
+    let outcome = await handler.writeTextFile({
+      path: parsed.data.path,
+      content: parsed.data.content,
+      approved: this.sessionFsWriteGrants.has(ctx.sessionId),
+    });
+    if (outcome.outcome === "permission-required") {
+      if (!this.options.onRequest) {
+        throw new Error("ACP fs/write_text_file rejected: write-requires-approval");
+      }
+      const turnId = this.activeTurns.get(ctx.sessionId)?.turnId;
+      const response = await this.askOperator(ctx.sessionId, {
+        method: "item/fileChange/requestApproval",
+        params: {
+          threadId: ctx.sessionId,
+          ...(turnId ? { turnId } : {}),
+          requestId: id == null ? `acp-fs:${this.now()}` : String(id),
+          prompt: `${this.approvalRequesterName} wants to write file ${parsed.data.path}`,
+          reason: `Write file ${parsed.data.path}`,
+          path: parsed.data.path,
+          filePath: parsed.data.path,
+          acpMethod: "fs/write_text_file",
+          acpFilePath: parsed.data.path,
+        },
+      });
+      if (!isApprovalGrantedResponse(response)) {
+        throw new Error("ACP fs/write_text_file rejected: operator-declined");
+      }
+      if (isSessionScopedApprovalResponse(response)) {
+        this.sessionFsWriteGrants.add(ctx.sessionId);
+      }
+      outcome = await handler.writeTextFile({
+        path: parsed.data.path,
+        content: parsed.data.content,
+        approved: true,
+      });
+    }
+    if (outcome.outcome !== "allowed") {
+      throw new Error(`ACP fs/write_text_file rejected: ${outcome.reason}`);
+    }
+    return {};
+  }
+
+  private async handleTerminalRequest(
+    method:
+      | "terminal/create"
+      | "terminal/output"
+      | "terminal/wait_for_exit"
+      | "terminal/kill"
+      | "terminal/release",
+    params: Record<string, unknown>,
+    id?: JsonRpcId,
+  ): Promise<unknown> {
+    if (method === "terminal/create") {
+      const parsed = AcpTerminalCreateParamsSchema.safeParse(params);
+      if (!parsed.success) {
+        throw new Error("Invalid terminal/create parameters");
+      }
+      const ctx = this.resolveSessionWorkspaceContext(parsed.data.sessionId);
+      let created = await this.clientTerminals.createTerminal({
+        sessionId: ctx.sessionId,
+        command: parsed.data.command,
+        args: parsed.data.args,
+        cwd: parsed.data.cwd,
+        env: parsed.data.env,
+        outputByteLimit: parsed.data.outputByteLimit,
+        executionMode: ctx.executionMode,
+        approvalPolicy: ctx.approvalPolicy,
+        workspaceRoots: ctx.workspaceRoots,
+        approved: this.sessionTerminalGrants.has(ctx.sessionId),
+      });
+      if (created.outcome === "permission-required") {
+        if (!this.options.onRequest) {
+          throw new Error("ACP terminal/create rejected: terminal-requires-approval");
+        }
+        const turnId = this.activeTurns.get(ctx.sessionId)?.turnId;
+        const displayCommand = parsed.data.args?.length
+          ? `${parsed.data.command} ${parsed.data.args.join(" ")}`
+          : parsed.data.command;
+        const response = await this.askOperator(ctx.sessionId, {
+          method: "item/commandExecution/requestApproval",
+          params: {
+            threadId: ctx.sessionId,
+            ...(turnId ? { turnId } : {}),
+            requestId: id == null ? `acp-terminal:${this.now()}` : String(id),
+            prompt: `${this.approvalRequesterName} wants to run ${displayCommand}`,
+            reason: `Run ${displayCommand}`,
+            command: displayCommand,
+            displayCommand,
+            cwd: created.cwd,
+            acpMethod: "terminal/create",
+          },
+        });
+        if (!isApprovalGrantedResponse(response)) {
+          throw new Error("ACP terminal/create rejected: operator-declined");
+        }
+        if (isSessionScopedApprovalResponse(response)) {
+          this.sessionTerminalGrants.add(ctx.sessionId);
+        }
+        created = await this.clientTerminals.createTerminal({
+          sessionId: ctx.sessionId,
+          command: parsed.data.command,
+          args: parsed.data.args,
+          cwd: parsed.data.cwd,
+          env: parsed.data.env,
+          outputByteLimit: parsed.data.outputByteLimit,
+          executionMode: ctx.executionMode,
+          approvalPolicy: ctx.approvalPolicy,
+          workspaceRoots: ctx.workspaceRoots,
+          approved: true,
+        });
+      }
+      if (created.outcome !== "allowed") {
+        throw new Error(`ACP terminal/create rejected: ${created.reason}`);
+      }
+      return { terminalId: created.terminalId };
+    }
+
+    const parsedId = AcpTerminalIdParamsSchema.safeParse(params);
+    if (!parsedId.success) {
+      throw new Error(`Invalid ${method} parameters`);
+    }
+    const sessionId = this.appSessionIdFor(parsedId.data.sessionId);
+    if (method === "terminal/output") {
+      return this.clientTerminals.readOutput({
+        sessionId,
+        terminalId: parsedId.data.terminalId,
+      });
+    }
+    if (method === "terminal/wait_for_exit") {
+      return await this.clientTerminals.waitForExit({
+        sessionId,
+        terminalId: parsedId.data.terminalId,
+      });
+    }
+    if (method === "terminal/kill") {
+      await this.clientTerminals.killTerminal({
+        sessionId,
+        terminalId: parsedId.data.terminalId,
+      });
+      return {};
+    }
+    await this.clientTerminals.releaseTerminal({
+      sessionId,
+      terminalId: parsedId.data.terminalId,
+    });
+    return {};
+  }
+
+  private async handleMcpBridgeRequest(
+    method: "mcp/connect" | "mcp/message" | "mcp/disconnect",
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (!this.mcpBridge) {
+      throw new Error(`MCP-over-ACP bridge unavailable for ${method}`);
+    }
+    if (method === "mcp/connect") {
+      const parsed = AcpMcpConnectParamsSchema.safeParse(params);
+      if (!parsed.success) throw new Error("Invalid mcp/connect parameters");
+      const sessionId = parsed.data.sessionId
+        ? this.appSessionIdFor(parsed.data.sessionId)
+        : undefined;
+      return this.mcpBridge.connect({ sessionId, serverId: parsed.data.serverId });
+    }
+    if (method === "mcp/message") {
+      const parsed = AcpMcpMessageParamsSchema.safeParse(params);
+      if (!parsed.success) throw new Error("Invalid mcp/message parameters");
+      return await this.mcpBridge.sendMessage({
+        connectionId: parsed.data.connectionId,
+        message: parsed.data.message,
+      });
+    }
+    const parsed = AcpMcpDisconnectParamsSchema.safeParse(params);
+    if (!parsed.success) throw new Error("Invalid mcp/disconnect parameters");
+    await this.mcpBridge.disconnect({ connectionId: parsed.data.connectionId });
+    return {};
+  }
+
+  private async handleExitPlanModeRequest(
+    request: NonNullable<ReturnType<NonNullable<AcpDialect["parseExitPlanModeRequest"]>>>,
+    id?: JsonRpcId,
+  ): Promise<unknown> {
+    if (id == null || !this.options.onRequest) {
+      return request.formatResponse(false);
+    }
+    const sessionId = this.appSessionIdFor(request.sessionId);
+    const session = this.options.store.getSession(this.options.backendId, sessionId);
+    if (session?.approvalPolicy === "deny-all") {
+      return request.formatResponse(false);
+    }
+    const turnId = this.activeTurns.get(sessionId)?.turnId;
+    const response = await this.askOperator(sessionId, {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: sessionId,
+        ...(turnId ? { turnId } : {}),
+        ...(request.toolCallId ? { acpToolCallId: request.toolCallId } : {}),
+        requestId: String(id),
+        prompt: request.prompt,
+        reason: request.prompt,
+        acpMethod: "_x.ai/exit_plan_mode",
+      },
+    });
+    const feedback = typeof asRecord(response)?.feedback === "string"
+      ? String(asRecord(response)?.feedback)
+      : undefined;
+    return request.formatResponse(isApprovalGrantedResponse(response), feedback);
+  }
+
+  private async handleDialectUserQuestion(
+    input: NonNullable<ReturnType<NonNullable<AcpDialect["parseUserQuestionRequest"]>>>,
+    id?: JsonRpcId,
+  ): Promise<unknown> {
+    if (id == null || !this.options.onRequest) {
+      return input.formatResponse(undefined);
+    }
+    const sessionId = this.appSessionIdFor(input.sessionId);
+    const session = this.options.store.getSession(this.options.backendId, sessionId);
+    if (session?.approvalPolicy === "deny-all") {
+      return input.formatResponse(undefined);
+    }
+    const turnId = this.activeTurns.get(sessionId)?.turnId;
+    const answers = userInputAnswers(await this.askOperator(sessionId, {
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: sessionId,
+        ...(turnId ? { turnId } : {}),
+        ...(input.toolCallId ? { itemId: input.toolCallId } : {}),
+        requestId: String(id),
+        questions: input.questions,
+      },
+    }));
+    return input.formatResponse(answers);
+  }
+
+  private handleElicitationCompleteNotification(params: Record<string, unknown>): void {
+    const parsed = AcpElicitationCompleteParamsSchema.safeParse(params);
+    if (!parsed.success) {
+      return;
+    }
+    this.recordUrlElicitationCompleted(parsed.data.elicitationId);
+  }
+
+  private recordUrlElicitationCompleted(elicitationId: string): void {
+    const existing = this.openUrlElicitations.get(elicitationId);
+    if (existing) {
+      this.openUrlElicitations.delete(elicitationId);
+      this.options.onElicitationComplete?.({
+        elicitationId,
+        ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
+        ...(existing.requestId ? { requestId: existing.requestId } : {}),
+      });
+      return;
+    }
+    // Out-of-order completion before the operator's answer was recorded.
+    this.trackUrlElicitation(elicitationId, { completedAt: this.now() });
+  }
+
+  private trackUrlElicitation(
+    elicitationId: string,
+    entry: { sessionId?: string; requestId?: string; completedAt?: number },
+  ): void {
+    if (this.openUrlElicitations.size >= ACP_MAX_OPEN_URL_ELICITATIONS) {
+      const oldest = this.openUrlElicitations.keys().next().value;
+      if (oldest !== undefined) {
+        this.openUrlElicitations.delete(oldest);
+      }
+    }
+    this.openUrlElicitations.set(elicitationId, entry);
+  }
+
+  private async cleanupSessionClientHosts(sessionId: string): Promise<void> {
+    this.sessionFsHandlers.delete(sessionId);
+    this.sessionFsWriteGrants.delete(sessionId);
+    this.sessionTerminalGrants.delete(sessionId);
+    this.mcpBridge?.stopSessionCalls(sessionId);
+    await Promise.all([
+      this.clientTerminals.disposeSession(sessionId).catch(() => undefined),
+      this.mcpBridge?.disposeSession(sessionId).catch(() => undefined),
+    ]);
+  }
+
+  private rejectPendingV2PromptWaiters(error: Error): void {
+    for (const waiter of this.v2PromptWaiters.values()) {
+      waiter.reject(error);
+    }
+    this.v2PromptWaiters.clear();
+  }
+
+  /**
+   * Ask an agent's form or URL elicitation, such as Antigravity's ask_question
+   * or an OAuth/browser URL elicitation.
    */
   private async handleElicitationRequest(
     params: Record<string, unknown>,
     id?: JsonRpcId,
   ): Promise<AcpElicitationResponse> {
+    if (params.mode === "url") {
+      return await this.handleUrlElicitationRequest(params, id);
+    }
     const protocolSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
     const message = typeof params.message === "string" ? params.message.trim() : "";
     if (params.mode !== "form" || !protocolSessionId || !message || id == null) {
@@ -3110,28 +4112,56 @@ export class AcpAgentClient {
     } satisfies AppServerMcpElicitationRequestNotification));
   }
 
-  /** Grok's own question request, asked on the questionnaire card. */
-  private async handleGrokAskUserQuestion(
+  private async handleUrlElicitationRequest(
     params: Record<string, unknown>,
     id?: JsonRpcId,
-  ): Promise<GrokAskUserQuestionResponse> {
-    const input = grokAskUserQuestionInput(params);
-    if (!input || id == null || !this.options.onRequest) return { outcome: "cancelled" };
-    const sessionId = this.appSessionIdFor(input.sessionId);
+  ): Promise<AcpElicitationResponse> {
+    const parsed = AcpElicitationUrlParamsSchema.safeParse(params);
+    if (!parsed.success || id == null) {
+      return { action: "decline" };
+    }
+    const validatedUrl = validateAcpElicitationUrl(parsed.data.url);
+    if (!validatedUrl) {
+      return { action: "decline" };
+    }
+    const sessionId = this.appSessionIdFor(parsed.data.sessionId);
     const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (session?.approvalPolicy === "deny-all") return { outcome: "cancelled" };
+    if (session?.approvalPolicy === "deny-all" || !this.options.onRequest) {
+      return { action: "cancel" };
+    }
+    const { elicitationId } = parsed.data;
+    const requestId = String(id);
+    const earlyComplete = this.openUrlElicitations.get(elicitationId)?.completedAt !== undefined;
+    if (!earlyComplete) {
+      this.trackUrlElicitation(elicitationId, { sessionId, requestId });
+    }
     const turnId = this.activeTurns.get(sessionId)?.turnId;
-    const answers = userInputAnswers(await this.askOperator(sessionId, {
-      method: "item/tool/requestUserInput",
+    const rawResponse = acpElicitationResponse(await this.askOperator(sessionId, {
+      method: "mcpServer/elicitation/request",
       params: {
         threadId: sessionId,
-        ...(turnId ? { turnId } : {}),
-        ...(input.toolCallId ? { itemId: input.toolCallId } : {}),
-        requestId: String(id),
-        questions: input.questions,
+        turnId: turnId ?? null,
+        requestId,
+        serverName: this.approvalRequesterName,
+        mode: "url",
+        message: parsed.data.message.trim(),
+        url: validatedUrl,
+        elicitationId,
+        _meta: { [ACP_AGENT_ELICITATION_META_KEY]: true },
       },
-    }));
-    return answers ? input.response(answers) : { outcome: "cancelled" };
+    } satisfies AppServerMcpElicitationRequestNotification));
+    // URL elicitations carry no form content payload in the ACP reply.
+    const response: AcpElicitationResponse =
+      rawResponse.action === "accept"
+        ? { action: "accept" }
+        : rawResponse;
+    if (response.action !== "accept") {
+      this.openUrlElicitations.delete(elicitationId);
+    } else if (earlyComplete) {
+      this.openUrlElicitations.delete(elicitationId);
+      this.options.onElicitationComplete?.({ elicitationId, sessionId, requestId });
+    }
+    return response;
   }
 
   /** A session waiting on the operator must stay open to hear the answer. */
@@ -3181,9 +4211,19 @@ export class AcpAgentClient {
     const activeTurn = this.activeTurns.get(sessionId);
     const acpMcpToolName = mcpInspection?.displayToolName;
     const acpMcpToolDetail = mcpInspection?.displayDetail;
-    const prompt = mcpInspection
+    const basePrompt = mcpInspection
       ? mcpInspection.prompt
       : permissionPrompt(this.approvalRequesterName, title, toolCall);
+    const securityWarnings = [
+      ...new Set(
+        permissionOptions
+          .map((option) => option.securityWarning?.trim())
+          .filter((warning): warning is string => Boolean(warning)),
+      ),
+    ];
+    const prompt = securityWarnings.length > 0
+      ? `${basePrompt}\n\nSecurity warning: ${securityWarnings.join(" ")}`
+      : basePrompt;
     const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
 
     return {
@@ -3505,7 +4545,7 @@ export class AcpAgentClient {
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions = {},
   ): Promise<unknown> {
-    if (!this.supportsSessionLoad()) {
+    if (!this.canReloadOrResumeSession()) {
       return undefined;
     }
     const cwd = metadata.cwd ?? process.cwd();
@@ -3532,14 +4572,53 @@ export class AcpAgentClient {
       restoringAntigravityMode: Boolean(mode),
     };
     const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+    const additionalDirectories =
+      options.additionalDirectories
+      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
+      ?? metadata.additionalDirectories;
+    if (additionalDirectories?.length) {
+      this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
+    } else {
+      this.sessionAdditionalDirectories.delete(metadata.sessionId);
+    }
+    const baseSessionParams: Record<string, unknown> = {
+      cwd,
+      mcpServers: mcpServerWireConfigs,
+      sessionId: protocolSessionId,
+      ...(additionalDirectories?.length && this.supportsAdditionalDirectories()
+        ? { additionalDirectories }
+        : {}),
+    };
     this.loadingSessions.set(protocolSessionId, loadState);
     let result: unknown;
     try {
-      result = await this.options.transport.request("session/load", {
-        cwd,
-        mcpServers: mcpServerWireConfigs,
-        sessionId: protocolSessionId,
-      });
+      if (this.protocolGeneration === ACP_PROTOCOL_VERSION_V2) {
+        result = await this.options.transport.request("session/resume", {
+          ...baseSessionParams,
+          ...(options.preferResume ? {} : { replayFrom: { type: "start" } }),
+        });
+      } else if (
+        this.supportsSessionResume()
+        && (options.preferResume || !this.supportsSessionLoad())
+      ) {
+        try {
+          result = await this.options.transport.request("session/resume", baseSessionParams);
+        } catch (resumeError) {
+          if (isAcpAuthError(resumeError) || !this.supportsSessionLoad()) {
+            throw resumeError;
+          }
+          acpClientLog.info("ACP session/resume failed; falling back to session/load", {
+            backendId: this.options.backendId,
+            sessionId: metadata.sessionId,
+            error: resumeError instanceof Error ? resumeError.message : String(resumeError),
+          });
+          result = await this.options.transport.request("session/load", baseSessionParams);
+        }
+      } else if (this.supportsSessionLoad()) {
+        result = await this.options.transport.request("session/load", baseSessionParams);
+      } else {
+        return undefined;
+      }
       if (mode) {
         try {
           result = await this.confirmAntigravityMode(
@@ -3956,23 +5035,55 @@ export class AcpAgentClient {
         activeTurn.cancelBeforePrompt = undefined;
         activeTurn.sentAgentMemory = Boolean(memory);
       }
-      const result = await this.options.transport.request(
-        "session/prompt",
-        {
-          sessionId: params.protocolSessionId,
-          prompt: [
-            ...(sendInstructions || sendOrientation
-              ? textPrompt(buildAcpAgentInstructionBlock(
-                  sendInstructions ? instructions : undefined,
-                  sendOrientation ? orientation : undefined,
-                ))
-              : []),
-            ...params.prompt,
-            ...(memory ? textPrompt(memory) : []),
-          ],
-        },
-        ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
+      const audioSupported = acpRuntimeSupportsAudioPrompt(this.runtimeCapabilities);
+      const filteredPrompt = params.prompt.filter((block) =>
+        block.type !== "audio" || audioSupported || this.runtimeCapabilities?.agentCapabilities?.prompt?.audio === undefined,
       );
+      let v2Waiter: PromiseWithResolvers<Record<string, unknown>> | undefined;
+      if (this.protocolGeneration === ACP_PROTOCOL_VERSION_V2) {
+        v2Waiter = Promise.withResolvers<Record<string, unknown>>();
+        // Prevent unhandledRejection if disconnect, dispose(), or an error
+        // state_update rejects v2Waiter before `await v2Waiter.promise` runs
+        // (or if `session/prompt` rejects or returns `stopReason` directly).
+        v2Waiter.promise.catch(() => undefined);
+        this.v2PromptWaiters.set(params.sessionId, v2Waiter);
+      }
+      let result: unknown;
+      try {
+        result = await this.options.transport.request(
+          "session/prompt",
+          {
+            sessionId: params.protocolSessionId,
+            prompt: [
+              ...(sendInstructions || sendOrientation
+                ? textPrompt(buildAcpAgentInstructionBlock(
+                    sendInstructions ? instructions : undefined,
+                    sendOrientation ? orientation : undefined,
+                  ))
+                : []),
+              ...filteredPrompt,
+              ...(memory ? textPrompt(memory) : []),
+            ],
+          },
+          ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
+        );
+        // On ACP v2, `session/prompt` returns an immediate acknowledgement and
+        // turn completion arrives via `state_update` (`state: "idle"`).
+        if (v2Waiter) {
+          const resultRecord = asRecord(result);
+          if (typeof resultRecord?.stopReason === "string") {
+            if (this.v2PromptWaiters.get(params.sessionId) === v2Waiter) {
+              this.v2PromptWaiters.delete(params.sessionId);
+            }
+          } else {
+            result = await v2Waiter.promise;
+          }
+        }
+      } finally {
+        if (v2Waiter && this.v2PromptWaiters.get(params.sessionId) === v2Waiter) {
+          this.v2PromptWaiters.delete(params.sessionId);
+        }
+      }
       // Terminal validation decides whether to save this candidate receipt.
       if ((sendInstructions || sendOrientation) && activeTurn && !activeTurn.compacted) {
         // A legacy row has just the persona digest. Store both in the same
@@ -4002,6 +5113,7 @@ export class AcpAgentClient {
   ): {
     assistantText: string;
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     replay: AppServerThreadReplay;
     turnId?: string;
   } {
@@ -4013,6 +5125,7 @@ export class AcpAgentClient {
     this.touchSession(sessionId);
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+    const previousActiveReasoningId = normalizer.readActiveReasoningId();
     const replay = normalizer.recordTurnFinished(
       activeTurn?.turnId,
       completedAt,
@@ -4020,6 +5133,9 @@ export class AcpAgentClient {
     );
     const completedAssistantMessage = previousActiveAssistantId
       ? normalizer.readMessageEntry(previousActiveAssistantId)
+      : undefined;
+    const completedReasoning = previousActiveReasoningId
+      ? normalizer.readReasoningEntry(previousActiveReasoningId)
       : undefined;
     // Use the existing idle write so remembering one accepted context block
     // or clearing delivered instructions after `/compact` does not introduce
@@ -4033,6 +5149,7 @@ export class AcpAgentClient {
     return {
       assistantText: activeTurn?.assistantText ?? "",
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
       replay,
       turnId: activeTurn?.turnId,
     };
@@ -4508,9 +5625,13 @@ type AcpPermissionOption = {
   optionId: string;
   name?: string;
   kind?: string;
+  securityWarning?: string;
 };
 
-function readPermissionOptions(value: unknown): AcpPermissionOption[] {
+function readPermissionOptions(
+  value: unknown,
+  dialect?: AcpDialect,
+): AcpPermissionOption[] {
   if (!Array.isArray(value)) {
     return [];
   }
@@ -4527,8 +5648,52 @@ function readPermissionOptions(value: unknown): AcpPermissionOption[] {
     if (typeof record.kind === "string") {
       normalized.kind = record.kind;
     }
+    const warning = dialect?.extractPermissionOptionWarning?.(record);
+    if (warning) {
+      normalized.securityWarning = warning;
+    }
     return [normalized];
   });
+}
+
+function isApprovalGrantedResponse(response: unknown): boolean {
+  if (response === true) {
+    return true;
+  }
+  const record = asRecord(response);
+  if (!record) {
+    return false;
+  }
+  const decision = record.decision ?? record.outcome;
+  return decision === "accept"
+    || decision === "accept_for_session"
+    || decision === "acceptForSession"
+    || decision === "approve"
+    || decision === "allow"
+    || decision === "allow_once"
+    || decision === "allow_always"
+    || decision === "approved"
+    || decision === "selected";
+}
+
+function isSessionScopedApprovalResponse(response: unknown): boolean {
+  const record = asRecord(response);
+  if (!record) {
+    return false;
+  }
+  const decision = record.decision ?? record.outcome;
+  return decision === "accept_for_session"
+    || decision === "acceptForSession"
+    || decision === "allow_always";
+}
+
+function isAcpAuthError(error: unknown): boolean {
+  const record = asRecord(error);
+  if (record?.code === -32000) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /authentication\s+required|unauthorized|-32000/i.test(message);
 }
 
 function approvalRequesterNameForOptions(options: Pick<
@@ -4643,11 +5808,8 @@ function isThreadToolGrantResponse(
       .includes(decision.toLowerCase());
 }
 
-/** Grok Build sends the underscore form; t3code also accepts the bare name. */
-const GROK_ASK_USER_QUESTION_METHODS = new Set(["_x.ai/ask_user_question", "x.ai/ask_user_question"]);
-
 type AcpElicitationResponse =
-  | { action: "accept"; content: Record<string, unknown> }
+  | { action: "accept"; content?: Record<string, unknown> }
   | { action: "decline" }
   | { action: "cancel" };
 

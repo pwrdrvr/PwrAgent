@@ -14,6 +14,22 @@
 
 export type AutoCompactionDuringTurn = "steer" | "wait";
 
+/**
+ * Prompt-cache TTL tier for providers whose cache expiry depends on billing:
+ * Claude subscriptions keep caches warm for 1 hour; API billing keeps them
+ * warm for 5 minutes.
+ */
+export type ClaudePromptCacheTier = "subscription" | "api";
+
+export type IdleAutoCompactionPolicy = {
+  /** Prompt-cache TTL window in milliseconds. */
+  cacheTtlMs: number;
+  /** Compact this many ms before the prompt cache expires while still warm. */
+  leadMs: number;
+  /** Minimum context fill in tokens required before idle compaction triggers. */
+  minTokens: number;
+};
+
 export type DesktopAutoCompactionRule = {
   /** A backend id (`codex`, `claude`, `acp:<id>`) or `*` for every provider. */
   provider: string;
@@ -30,6 +46,17 @@ export type DesktopAutoCompactionRule = {
    * (on a provider that can), or wait for the turn to end. Absent is steer.
    */
   duringTurn?: AutoCompactionDuringTurn;
+  /**
+   * Opt-in prompt-cache-aware idle compaction: compact a long-idle thread
+   * shortly before its prompt cache expires while the cache is still warm.
+   */
+  idleBeforeCacheExpiry?: boolean;
+  /** Optional prompt-cache TTL override in minutes. Absent infers Claude's tier. */
+  idleCacheTtlMinutes?: number;
+  /** Optional lead time before cache expiry in minutes. Absent uses 2 minutes. */
+  idleLeadMinutes?: number;
+  /** Optional minimum context tokens before idle compaction triggers. */
+  idleMinTokens?: number;
 };
 
 export type AutoCompactionRuleSource = "builtin" | "settings";
@@ -52,15 +79,29 @@ export const DEFAULT_AUTO_COMPACTION_PERCENT = 80;
  * start another one on the next report.
  */
 export const AUTO_COMPACTION_REARM_RATIO = 0.9;
+/** Claude subscription (OAuth / Max / Pro) prompt-cache TTL: 1 hour. */
+export const CLAUDE_SUBSCRIPTION_CACHE_TTL_MS = 60 * 60_000;
+/** Claude API billing prompt-cache TTL: 5 minutes. */
+export const CLAUDE_API_CACHE_TTL_MS = 5 * 60_000;
+/** Default lead time before prompt-cache expiry to compact while warm (2 minutes). */
+export const CLAUDE_IDLE_COMPACTION_LEAD_MINUTES = 2;
+export const CLAUDE_IDLE_COMPACTION_LEAD_MS = CLAUDE_IDLE_COMPACTION_LEAD_MINUTES * 60_000;
+/** Default minimum context tokens before idle cache-expiry compaction triggers. */
+export const DEFAULT_IDLE_COMPACTION_MIN_TOKENS = 50_000;
+export const MIN_IDLE_CACHE_TTL_MINUTES = 3;
+export const MAX_IDLE_CACHE_TTL_MINUTES = 1_440;
+export const MIN_IDLE_COMPACTION_LEAD_MINUTES = 1;
+export const MAX_IDLE_COMPACTION_LEAD_MINUTES = 30;
+export const MIN_IDLE_COMPACTION_MIN_TOKENS = 1_000;
 
 /**
- * Gemini models: a 512k budget, compacting at 80% (409,600 tokens).
- * Antigravity reports a 1,048,576-token window for Gemini 4 Neon and has no
- * setting for when it compacts; answers degrade well before that.
+ * Gemini models on Antigravity: a 512k budget, compacting at 80% (409,600
+ * tokens). Antigravity reports a 1,048,576-token window for Gemini 4 Neon and
+ * has no setting for when it compacts; answers degrade well before that.
  */
 export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [
   {
-    provider: AUTO_COMPACTION_ALL,
+    provider: "acp:antigravity",
     model: "gemini-*",
     enabled: true,
     contextWindowTokens: 512_000,
@@ -108,6 +149,26 @@ export function normalizeAutoCompactionRule(
   const duringTurn = value?.duringTurn === "wait" || value?.duringTurn === "steer"
     ? value.duringTurn
     : undefined;
+  const idleBeforeCacheExpiry = value?.idleBeforeCacheExpiry === true ? true : undefined;
+  const idleCacheTtlMinutes = readWholeNumberInRange(
+    value?.idleCacheTtlMinutes,
+    MIN_IDLE_CACHE_TTL_MINUTES,
+    MAX_IDLE_CACHE_TTL_MINUTES,
+  );
+  const rawIdleLeadMinutes = readWholeNumberInRange(
+    value?.idleLeadMinutes,
+    MIN_IDLE_COMPACTION_LEAD_MINUTES,
+    MAX_IDLE_COMPACTION_LEAD_MINUTES,
+  );
+  const idleLeadMinutes = rawIdleLeadMinutes !== undefined
+    && (idleCacheTtlMinutes === undefined || rawIdleLeadMinutes < idleCacheTtlMinutes)
+    ? rawIdleLeadMinutes
+    : undefined;
+  const idleMinTokens = readWholeNumberInRange(
+    value?.idleMinTokens,
+    MIN_IDLE_COMPACTION_MIN_TOKENS,
+    MAX_AUTO_COMPACTION_WINDOW_TOKENS,
+  );
   return {
     provider,
     model,
@@ -115,6 +176,10 @@ export function normalizeAutoCompactionRule(
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(compactAtPercent !== undefined ? { compactAtPercent } : {}),
     ...(duringTurn ? { duringTurn } : {}),
+    ...(idleBeforeCacheExpiry ? { idleBeforeCacheExpiry } : {}),
+    ...(idleCacheTtlMinutes !== undefined ? { idleCacheTtlMinutes } : {}),
+    ...(idleLeadMinutes !== undefined ? { idleLeadMinutes } : {}),
+    ...(idleMinTokens !== undefined ? { idleMinTokens } : {}),
   };
 }
 
@@ -250,6 +315,35 @@ export function resolveAutoCompactionThreshold(params: {
     duringTurn: rule.duringTurn ?? "steer",
     rule,
   };
+}
+
+export function resolveClaudePromptCacheTtlMs(tier: ClaudePromptCacheTier): number {
+  return tier === "subscription" ? CLAUDE_SUBSCRIPTION_CACHE_TTL_MS : CLAUDE_API_CACHE_TTL_MS;
+}
+
+/**
+ * Resolves the opt-in prompt-cache-aware idle compaction policy for one
+ * thread, or undefined when the matching rule does not enable it, the cache
+ * TTL cannot be determined safely, or the lead window does not fit inside TTL.
+ */
+export function resolveIdleAutoCompactionPolicy(params: {
+  rules: readonly EffectiveAutoCompactionRule[];
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): IdleAutoCompactionPolicy | undefined {
+  const rule = matchAutoCompactionRule(params.rules, params);
+  if (!rule?.enabled || !rule.idleBeforeCacheExpiry) return undefined;
+  const cacheTtlMs = rule.idleCacheTtlMinutes !== undefined
+    ? rule.idleCacheTtlMinutes * 60_000
+    : params.backend === "claude" && params.promptCacheTier
+      ? resolveClaudePromptCacheTtlMs(params.promptCacheTier)
+      : undefined;
+  if (cacheTtlMs === undefined || !Number.isFinite(cacheTtlMs) || cacheTtlMs <= 0) return undefined;
+  const leadMs = (rule.idleLeadMinutes ?? CLAUDE_IDLE_COMPACTION_LEAD_MINUTES) * 60_000;
+  if (!Number.isFinite(leadMs) || leadMs <= 0 || leadMs >= cacheTtlMs) return undefined;
+  const minTokens = rule.idleMinTokens ?? DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
+  return { cacheTtlMs, leadMs, minTokens };
 }
 
 /** `gemini-*` reads "Gemini models"; an exact id reads as itself. */

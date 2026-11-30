@@ -14,7 +14,19 @@ export const MAX_SYNTAX_HIGHLIGHT_CHARS = 64_000;
 export const MAX_SYNTAX_HIGHLIGHT_LINES = 1_500;
 export const MAX_SYNTAX_HIGHLIGHT_LINE_LENGTH = 2_000;
 const RAF_HIGHLIGHT_CHAR_LIMIT = 12_000;
-const STREAM_HIGHLIGHT_DEBOUNCE_MS = 120;
+const STREAM_HIGHLIGHT_DEBOUNCE_SMALL_MS = 120;
+const STREAM_HIGHLIGHT_DEBOUNCE_MEDIUM_MS = 240;
+const STREAM_HIGHLIGHT_DEBOUNCE_LARGE_MS = 400;
+
+export function streamHighlightDebounceMs(charLength: number): number {
+  if (charLength <= 4_000) {
+    return STREAM_HIGHLIGHT_DEBOUNCE_SMALL_MS;
+  }
+  if (charLength <= 16_000) {
+    return STREAM_HIGHLIGHT_DEBOUNCE_MEDIUM_MS;
+  }
+  return STREAM_HIGHLIGHT_DEBOUNCE_LARGE_MS;
+}
 
 const MAX_CACHE_ENTRIES = 256;
 const MAX_CACHE_CHARS = 2_000_000;
@@ -177,19 +189,26 @@ const DISPLAY_LABELS: Record<string, string> = {
 
 const FILE_NAME_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   dockerfile: "docker",
+  containerfile: "docker",
   makefile: "make",
   gnumakefile: "make",
+  gemfile: "ruby",
+  rakefile: "ruby",
   ".bashrc": "bash",
   ".zshrc": "bash",
   ".profile": "bash",
   ".env": "ini",
   ".gitignore": "ini",
+  ".gitattributes": "ini",
+  ".editorconfig": "ini",
+  ".dockerignore": "ini",
 };
 
 const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   bash: "bash",
   c: "c",
   cc: "cpp",
+  cfg: "ini",
   cjs: "javascript",
   conf: "ini",
   cpp: "cpp",
@@ -201,6 +220,7 @@ const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   dockerfile: "docker",
   ex: "elixir",
   exs: "elixir",
+  fish: "bash",
   go: "go",
   gql: "graphql",
   graphql: "graphql",
@@ -230,11 +250,14 @@ const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   patch: "diff",
   php: "php",
   prisma: "prisma",
+  properties: "ini",
   proto: "proto",
   ps1: "powershell",
   py: "python",
+  pyi: "python",
   rb: "ruby",
   rs: "rust",
+  sass: "scss",
   scala: "scala",
   scss: "scss",
   sh: "bash",
@@ -297,6 +320,12 @@ export function inferSyntaxLanguageFromPath(
   if (byName) {
     return byName;
   }
+  if (baseName.startsWith("dockerfile.")) {
+    return "docker";
+  }
+  if (baseName.startsWith("makefile.")) {
+    return "make";
+  }
   const dotIndex = baseName.lastIndexOf(".");
   if (dotIndex <= 0 || dotIndex === baseName.length - 1) {
     return undefined;
@@ -312,7 +341,17 @@ export function isHighlightableCode(code: string): boolean {
   let lineCount = 1;
   let lineLength = 0;
   for (let index = 0; index < code.length; index += 1) {
-    if (code.charCodeAt(index) === 0x0a) {
+    const ch = code.charCodeAt(index);
+    if (ch === 0x0d) {
+      if (code.charCodeAt(index + 1) === 0x0a) {
+        continue;
+      }
+      lineCount += 1;
+      if (lineCount > MAX_SYNTAX_HIGHLIGHT_LINES) {
+        return false;
+      }
+      lineLength = 0;
+    } else if (ch === 0x0a) {
       lineCount += 1;
       if (lineCount > MAX_SYNTAX_HIGHLIGHT_LINES) {
         return false;
@@ -443,7 +482,9 @@ export async function ensureSyntaxLanguage(
       loadedLanguages.add(language);
       return true;
     } catch {
-      failedLanguages.add(language);
+      if (highlighterInstance) {
+        failedLanguages.add(language);
+      }
       return false;
     } finally {
       pendingLanguages.delete(language);
@@ -539,6 +580,20 @@ export function getCachedSyntaxHighlight(
   return getCachedLines(language, code);
 }
 
+export function getSyntaxHighlightCacheStats(): {
+  entries: number;
+  chars: number;
+  maxEntries: number;
+  maxChars: number;
+} {
+  return {
+    entries: highlightCache.size,
+    chars: highlightCacheChars,
+    maxEntries: MAX_CACHE_ENTRIES,
+    maxChars: MAX_CACHE_CHARS,
+  };
+}
+
 /**
  * Returns syntax-highlighted lines for `(code, language)` once the language
  * grammar is loaded. Cache hits resolve synchronously on render to avoid
@@ -551,12 +606,26 @@ export function useSyntaxHighlight(
   language: SupportedSyntaxLanguage | undefined,
 ): SyntaxLine[] | undefined {
   const canHighlight = Boolean(language && isHighlightableCode(code));
-  const firstNonEmptyCodeRef = useRef<string | undefined>(code || undefined);
-  if (firstNonEmptyCodeRef.current === undefined && code) {
-    firstNonEmptyCodeRef.current = code;
+  const initialBlockRef = useRef<{
+    code?: string;
+    language?: SupportedSyntaxLanguage;
+  }>({
+    code: code || undefined,
+    language,
+  });
+  if (initialBlockRef.current.language !== language) {
+    initialBlockRef.current = {
+      code: code || undefined,
+      language,
+    };
+  } else if (initialBlockRef.current.code === undefined && code) {
+    initialBlockRef.current = {
+      code,
+      language,
+    };
   }
   const mutatedDuringMount = Boolean(
-    firstNonEmptyCodeRef.current !== undefined && code !== firstNonEmptyCodeRef.current,
+    initialBlockRef.current.code !== undefined && code !== initialBlockRef.current.code,
   );
 
   const syncLines = useMemo(() => {
@@ -606,7 +675,7 @@ export function useSyntaxHighlight(
     };
 
     if (mutatedDuringMount) {
-      timerId = setTimeout(run, STREAM_HIGHLIGHT_DEBOUNCE_MS);
+      timerId = setTimeout(run, streamHighlightDebounceMs(code.length));
     } else if (
       code.length > RAF_HIGHLIGHT_CHAR_LIMIT
       && typeof window !== "undefined"

@@ -589,7 +589,8 @@ export class MessagingStore {
   async findActivePendingIntentsForRequest(params: {
     backend: MessagingBindingRecord["backend"];
     threadId: MessagingBindingRecord["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<MessagingPendingIntentRecord[]> {
     const now = params.now ?? Date.now();
@@ -597,12 +598,20 @@ export class MessagingStore {
       Object.values(data.pendingIntents)
         .filter((intent) => {
           const requestContext = intent.intent.requestContext;
-          return (
-            intent.expiresAt > now &&
-            requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId &&
-            requestContext.requestId === params.requestId
-          );
+          if (
+            intent.expiresAt <= now
+            || requestContext?.backend !== params.backend
+            || requestContext.threadId !== params.threadId
+          ) {
+            return false;
+          }
+          if (params.requestId && requestContext.requestId === params.requestId) {
+            return true;
+          }
+          if (params.elicitationId && requestContext.elicitationId === params.elicitationId) {
+            return true;
+          }
+          return false;
         })
         .sort((a, b) => b.createdAt - a.createdAt)
         .map((intent) => structuredClone(intent)),

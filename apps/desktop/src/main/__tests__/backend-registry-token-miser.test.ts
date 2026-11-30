@@ -488,14 +488,37 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       priceStatus: "priced",
     })]);
     const demand = { ...target, includeAccounting: true, viewOnly: true };
+    // Token Miser (v2) enables automatic command reduction on Claude and
+    // Antigravity without requiring Legacy managed Codex (token_miser_enabled).
     const local = await registry.readThread(demand);
     const peer = await readThreadForPeer(registry, demand);
-    const expected = {
+    const expectedEnabled = {
       tokenMiserEnabled: process.platform !== "win32",
       pricing: explorer.pricing,
       toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
     };
-    expect({ local, peer }).toMatchObject({ local: expected, peer: expected });
+    expect({ local, peer }).toMatchObject({ local: expectedEnabled, peer: expectedEnabled });
+    // Turning off Token Miser (v2) while Legacy is also off disables it cleanly.
+    Object.assign(registry, { resolveTokenMiserBoundedCommands: () => false });
+    const localDisabled = await registry.readThread(demand);
+    const peerDisabled = await readThreadForPeer(registry, demand);
+    const expectedDisabled = {
+      tokenMiserEnabled: false,
+      pricing: explorer.pricing,
+      toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
+    };
+    expect({ local: localDisabled, peer: peerDisabled }).toMatchObject({
+      local: expectedDisabled,
+      peer: expectedDisabled,
+    });
+    // Legacy Token Miser alone also enables automatic reduction on non-Windows threads.
+    Object.assign(registry, { resolveTokenMiserEnabledFn: () => true });
+    const localLegacy = await registry.readThread(demand);
+    const peerLegacy = await readThreadForPeer(registry, demand);
+    expect({ local: localLegacy, peer: peerLegacy }).toMatchObject({
+      local: expectedEnabled,
+      peer: expectedEnabled,
+    });
   });
 
   it("keeps cold ACP pagination independent of whether evaluation is requested", async () => {
@@ -1486,7 +1509,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const after = await readAccounting();
     const overhead = estimateTokenUsageCost({
       model: entry.parentModel!, serviceTier: entry.parentServiceTier, at: entry.createdAt,
-      cachedInputTokens: 199_000, uncachedInputTokens: 1, outputTokens: 0,
+      cachedInputTokens: 199_000, uncachedInputTokens: 1_000 + 1, outputTokens: 100,
     })!.totalCostMicros;
     expect(before.savings!.savingsMicros - after.savings!.savingsMicros).toBe(overhead);
     expect(after.savings!.revealedCostMicros - before.savings!.revealedCostMicros).toBe(overhead);
@@ -1503,8 +1526,12 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const another = await tokenMiserStore.prepareRetrievalDelivery({ objectId: second.objectId, threadId: entry.threadId, visibleText: "xxxx" });
     await tokenMiserStore.confirmModelVisibleRetrievals({ threadId: entry.threadId, output: another!.text });
     expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestCachedTokens ?? 0).toBe(0);
+    expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestUncachedTokens ?? 0).toBe(0);
+    expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestOutputTokens ?? 0).toBe(0);
     const updated = (await tokenMiserStore.readMetadata(objectId))!;
     expect(updated.retrievalRequestCachedTokens).toBe(199_000);
+    expect(updated.retrievalRequestUncachedTokens).toBe(1_000);
+    expect(updated.retrievalRequestOutputTokens).toBe(100);
     const gate = internals.buildTokenMiserLedgerArtifact({ entry: updated, indexes: { pricing: indexTokenMiserPricingLines([]), replays: indexTokenMiserCachedReplays([]) } }).subAgent.tokenMiserAccounting;
     expect(buildTokenMiserSavingsSummary({ gateAccountings: [gate] })?.terms?.savingsMicros).toBe(after.savings!.savingsMicros);
     expect((await new TokenMiserStore(path.join(directory, "token-miser-objects")).readMetadata(objectId))?.retrievalRequestCachedTokens).toBe(199_000);
@@ -1516,6 +1543,8 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const next = await tokenMiserStore.prepareRetrievalDelivery({ objectId, threadId: entry.threadId, visibleText: "xxxx" });
     await tokenMiserStore.confirmModelVisibleRetrievals({ threadId: entry.threadId, output: next!.text });
     expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestCachedTokens).toBe(397_000);
+    expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestUncachedTokens).toBe(3_000);
+    expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestOutputTokens).toBe(200);
   });
 
   it.each([false, true])("uses fresh retrieval usage after all replay gates compact (previous request charged=%s)", async (previouslyCharged) => {
@@ -1953,6 +1982,85 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     registryModules(registry).threadUsageLedger.rememberActiveTokenMiserReplayEntry(entry);
     return { objectId, tokenMiserStore };
   }
+  it("preserves non-Codex backend on historical repair pricing updates and isolates live Token Miser maps across backends", async () => {
+    const tokenMiserStore = new TokenMiserStore(
+      path.join(directory, "token-miser-objects"),
+    );
+    (registry as unknown as { tokenMiserStore?: TokenMiserStore }).tokenMiserStore = tokenMiserStore;
+    const ledger = registryModules(registry).threadUsageLedger;
+    const pricingEvents: Array<{ backend: string; threadId: string }> = [];
+    registry.onEvent((event) => {
+      if (event.notification.method === "thread/pricing/updated") {
+        pricingEvents.push({
+          backend: event.backend,
+          threadId: event.notification.params.threadId,
+        });
+      }
+    });
+
+    // 1. Historical repair for an Antigravity gate emits pricing update under "acp:antigravity", not "codex".
+    await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      baselineCharacters: 14_000,
+      baselineParentTokenCap: 2_560,
+      helperUsage: metadata("gate-ag-repair", "helper-ag-repair").helperUsage,
+      objectId: randomUUID(),
+      output: "a".repeat(14_000),
+      parentModel: "gemini-4-neon",
+      replacementCharacters: 1_200,
+      summary: { summary: "Historical AGY summary.", usefulDetails: [] },
+      threadId: "thread-ag-historical",
+      toolName: "run_command",
+      toolUseId: "tool-ag-repair",
+      turnId: "turn-ag-repair",
+    });
+    await ledger.repairTokenMiserHistory("thread-ag-historical");
+    expect(pricingEvents).toContainEqual({
+      backend: "acp:antigravity",
+      threadId: "thread-ag-historical",
+    });
+    expect(pricingEvents.some((e) => e.threadId === "thread-ag-historical" && e.backend === "codex")).toBe(false);
+
+    // 2. Live Token Miser sub-agent cards and usage lines for shared threadId stay isolated by backend.
+    const sharedThreadId = "shared-thread-id";
+    const agEntry = await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      baselineCharacters: 14_000,
+      baselineParentTokenCap: 2_560,
+      helperUsage: metadata("gate-shared-ag", "helper-shared-ag").helperUsage,
+      objectId: randomUUID(),
+      output: "a".repeat(14_000),
+      parentModel: "gemini-4-neon",
+      replacementCharacters: 1_200,
+      summary: { summary: "AGY shared gate.", usefulDetails: [] },
+      threadId: sharedThreadId,
+      toolName: "run_command",
+      toolUseId: "tool-shared-ag",
+      turnId: "turn-shared-ag",
+    });
+    const codexEntry = await tokenMiserStore.store({
+      backend: "codex",
+      baselineCharacters: 24_000,
+      helperUsage: metadata("gate-shared-codex", "helper-shared-codex").helperUsage,
+      objectId: randomUUID(),
+      output: "c".repeat(24_000),
+      parentModel: "gpt-5.6-terra",
+      parentServiceTier: "standard",
+      replacementCharacters: 900,
+      summary: { summary: "Codex shared gate.", usefulDetails: [] },
+      threadId: sharedThreadId,
+      toolName: "commandExecution",
+      toolUseId: "tool-shared-codex",
+      turnId: "turn-shared-codex",
+    });
+    await ledger.publishLiveTokenMiserLedgerEntryInOrder(agEntry);
+    await ledger.publishLiveTokenMiserLedgerEntryInOrder(codexEntry);
+
+    const agLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "acp:antigravity");
+    const codexLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "codex");
+    expect(agLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${agEntry.objectId}`]);
+    expect(codexLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${codexEntry.objectId}`]);
+  });
 });
 
 function parentUsageEvent(inputTokens: number): AgentEvent {

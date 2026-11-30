@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import {
+  hasInlineReasoningBodyText,
+  summarizeReasoningPreview,
+} from "@pwragent/shared/codex-protocol-items";
 import { aggregateToolAccounting } from "@pwragent/shared/thread-tool-display";
 import {
   anchorTurnUsageEntries,
@@ -154,6 +158,27 @@ export async function readThreadSubAgentPanel(params: {
   return { subAgents, subAgentCounts, subAgentLens: selectedLens, revisionSource };
 }
 
+/** Stream-hashes reasoning arrays without allocating a full-body JSON string copy. */
+function hashReasoningBody(summary: readonly string[], content: readonly string[]): string {
+  const hash = createHash("sha256");
+  hash.update(String(summary.length));
+  for (const part of summary) {
+    hash.update("\0");
+    hash.update(String(part.length));
+    hash.update(":");
+    hash.update(part);
+  }
+  hash.update("\0|\0");
+  hash.update(String(content.length));
+  for (const part of content) {
+    hash.update("\0");
+    hash.update(String(part.length));
+    hash.update(":");
+    hash.update(part);
+  }
+  return hash.digest("hex");
+}
+
 /** One owner projection for local IPC and federation; no provider data is needed on the viewer. */
 export function projectThreadDisplay(
   response: AppServerReadThreadResponse,
@@ -274,6 +299,34 @@ export function projectThreadDisplay(
         };
       }
       return projected;
+    }
+    if (entry.type === "reasoning") {
+      // Settled reasoning blocks start collapsed in the transcript. When the
+      // viewer opts into deferred reasoning bodies, ship only metadata plus a
+      // bounded 1-line preview and hydrate summary/content on demand.
+      const isSettled =
+        entry.status !== "in_progress"
+        && entry.turn?.status !== "in_progress"
+        && (!thread?.activeTurnId || entry.turn?.id !== thread.activeTurnId);
+      if (demand.deferReasoningBodies && isSettled && hasInlineReasoningBodyText(entry)) {
+        const preview = summarizeReasoningPreview(entry);
+        const revision = hashReasoningBody(entry.summary, entry.content);
+        return {
+          ...entry,
+          summary: [],
+          content: [],
+          ...(preview ? { preview } : {}),
+          bodyDeferred: true,
+          bodyRef: {
+            backend: response.backend,
+            threadId: response.threadId,
+            ...(entry.turn?.id ? { turnId: entry.turn.id } : {}),
+            entryId: entry.id,
+            revision,
+          },
+        };
+      }
+      return entry;
     }
     if (entry.type !== "message") return entry;
     // The renderer synthesizes a text part when parts are absent. Providers

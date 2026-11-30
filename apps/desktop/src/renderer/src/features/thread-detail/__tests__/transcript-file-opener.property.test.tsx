@@ -97,34 +97,80 @@ describe("transcript file opener", () => {
   });
 
   it.each([
-    ["source.TS", true], ["notes.md", true], ["events.ndjson", true],
-    ["main.py", true], [".env.local", true], ["Makefile", true],
-    ["repaired.app", false], ["installer.exe", false], ["archive.zip", false],
-    ["image.png", false], ["document.pdf", false], ["unknown.custom", false],
-  ])("offers an explicit editor button only for recognized text: %s", (name, textFile) => {
+    "source.TS", "notes.md", "events.ndjson",
+    "main.py", ".env.local", "Makefile",
+    "repaired.app", "installer.exe", "archive.zip",
+    "image.png", "document.pdf", "unknown.custom",
+  ])("renders no inline editor button for %s and routes Alt+Click / right-click to the editor", async (name) => {
     const openPath = vi.fn(async () => ({ opened: true as const }));
     const openApplication = vi.fn(async () => ({ opened: true as const }));
     const path = `/repo/${name}`;
     const view = render(<ThreadMarkdown applications={applications}
       desktopApi={{ openPath, openApplication }} text={`[Artifact](${path}:17:3)`} />);
     try {
-      fireEvent.click(view.getByRole("link", { name: "Artifact" }));
+      expect(view.container.querySelector(".thread-markdown__editor-link")).toBeNull();
+      const link = view.getByRole("link", { name: "Artifact" });
+      fireEvent.click(link);
       expect(openPath).toHaveBeenCalledExactlyOnceWith({ path });
       expect(openApplication).not.toHaveBeenCalled();
-      const button = view.queryByRole("button", { name: "Open file in Zed: Artifact" });
-      if (textFile) {
-        expect(button).not.toBeNull();
-        fireEvent.click(button!);
-        expect(openApplication).toHaveBeenCalledExactlyOnceWith({
-          applicationId: "zed", kind: "editor", targetPath: path, targetLine: 17, targetColumn: 3,
-        });
-        expect(openPath).toHaveBeenCalledTimes(1);
-      } else {
-        expect(button).toBeNull();
-      }
+
+      fireEvent.click(link, { altKey: true });
+      expect(openApplication).toHaveBeenCalledExactlyOnceWith({
+        applicationId: "zed", kind: "editor", targetPath: path, targetLine: 17, targetColumn: 3,
+      });
+      expect(openPath).toHaveBeenCalledTimes(1);
+
+      openApplication.mockClear();
+      fireEvent.contextMenu(link);
+      const menu = await view.findByRole("menu", { name: "File actions for Artifact" });
+      fireEvent.click(menu.querySelector('[role="menuitem"]')!);
+      expect(openApplication).toHaveBeenCalledExactlyOnceWith({
+        applicationId: "zed", kind: "editor", targetPath: path, targetLine: 17, targetColumn: 3,
+      });
     } finally {
       view.unmount();
     }
+  });
+
+  it("opens previewable source code files in-app with #L line ranges and never previews denied secret paths", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("ts", "tsx", "py", "rs", "go", "css"),
+      fc.integer({ min: 1, max: 3 }),
+      fc.integer({ min: 1, max: 3 }),
+      async (ext, start, end) => {
+        const path = `/repo/src/sample.${ext}`;
+        const openPath = vi.fn(async () => ({ opened: true as const }));
+        const readMarkdownFile = vi.fn(async () => ({ path, content: "one\ntwo\nthree\n" }));
+        const view = render(
+          <ThreadMarkdown
+            applications={applications}
+            desktopApi={{ openPath, readMarkdownFile }}
+            text={`[sample.${ext}](${path}#L${start}-L${end}) and [.env](/repo/.env)`}
+          />,
+        );
+        try {
+          expect(view.container.querySelector(".thread-markdown__editor-link")).toBeNull();
+          fireEvent.click(view.getByRole("link", { name: ".env" }));
+          expect(openPath).toHaveBeenCalledExactlyOnceWith({ path: "/repo/.env" });
+          expect(readMarkdownFile).not.toHaveBeenCalled();
+
+          fireEvent.click(view.getByRole("link", { name: `sample.${ext}` }));
+          const dialog = await view.findByRole("dialog", { name: `Code document: sample.${ext}` });
+          expect(readMarkdownFile).toHaveBeenCalledWith({ path });
+          const expectedMin = Math.min(start, end);
+          const expectedMax = Math.max(start, end);
+          const expectedLines = Array.from(
+            { length: expectedMax - expectedMin + 1 },
+            (_, offset) => String(expectedMin + offset),
+          );
+          expect(
+            [...dialog.querySelectorAll('[data-state="target"]')].map((line) => line.getAttribute("data-line")),
+          ).toEqual(expectedLines);
+        } finally {
+          view.unmount();
+        }
+      },
+    ), { numRuns: 5 });
   });
 
   it("uses the OS default when no editor is available", () => {

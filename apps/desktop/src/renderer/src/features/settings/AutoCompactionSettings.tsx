@@ -43,7 +43,7 @@ type EditorTarget = { model: string; adding: boolean };
 
 /**
  * One provider page's Auto-compaction section: when PwrAgent compacts this
- * provider's threads. Built-in defaults apply to every provider; editing one
+ * provider's threads. Built-in defaults apply to their provider; editing one
  * here saves an override for this provider alone, and Reset removes it.
  */
 export function AutoCompactionSettings(props: {
@@ -121,12 +121,12 @@ export function AutoCompactionSettings(props: {
                   rule={rule}
                   saving={props.saving}
                   onCancel={() => setEditing(undefined)}
-                  onRemove={rule.provider === props.backendId
+                  onRemove={rule.source === "settings" && rule.provider === props.backendId
                     ? async () => {
                         if (await save(withoutOwn(rule.model))) setEditing(undefined);
                       }
                     : undefined}
-                  removeLabel={hasGeneralRule(rule.model) ? "Reset to default" : "Remove rule"}
+                  removeLabel={rule.overridesBuiltin || hasGeneralRule(rule.model) ? "Reset to default" : "Remove rule"}
                   onSave={async (next) => {
                     const ok = await save([...withoutOwn(rule.model), next]);
                     if (ok) setEditing(undefined);
@@ -137,7 +137,7 @@ export function AutoCompactionSettings(props: {
             </div>
           );
         })}
-        {turnNote ? <p className="settings-field__sub">{turnNote}</p> : null}
+        {turnNote ? <p className="auto-compaction-rule__note">{turnNote}</p> : null}
         {editing?.adding ? (
           <AutoCompactionRuleEditor
             key="add"
@@ -205,7 +205,7 @@ function parseWhole(value: string): number | undefined {
 
 /** The problem with a draft, worded for the field it belongs to. */
 export function autoCompactionDraftProblem(draft: RuleDraft): string | undefined {
-  if (!draft.model.trim()) return "Name a model id, or a family ending in *, such as gemini-*.";
+  if (!draft.model.trim()) return "Name a model id, or a family ending in *, such as gpt-* or gemini-*.";
   // Off hides the budget and percent, so they cannot hold a save back.
   if (!draft.enabled) return undefined;
   if (draft.budget.trim()) {
@@ -268,13 +268,13 @@ function AutoCompactionRuleEditor(props: {
     <div className="auto-compaction-editor">
       <SettingsField
         label="Model"
-        sub="An exact model id, or a family ending in *, such as gemini-*."
+        sub="An exact model id, or a family ending in *, such as gpt-* or gemini-*."
         control={
           <input
             aria-label="Model"
             className="settings-input"
             disabled={props.saving || !props.adding}
-            placeholder="gemini-*"
+            placeholder="model-id or family-*"
             value={draft.values.model}
             onChange={(event) => draft.set("model", event.currentTarget.value)}
           />

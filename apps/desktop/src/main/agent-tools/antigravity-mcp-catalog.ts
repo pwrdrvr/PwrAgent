@@ -20,7 +20,9 @@ export const ACP_GATEWAY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "agent_memory",
   "call_mcp_tool",
   GET_CURRENT_TURN_INPUT_SOURCE,
+  "read_token_miser_output",
   "search_mcp_tools",
+  "search_token_miser_output",
 ]);
 
 export const ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS =

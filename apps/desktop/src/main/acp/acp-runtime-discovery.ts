@@ -54,6 +54,11 @@ export async function discoverAcpRuntimeCapabilities(
     store,
     transport,
     now: options.now,
+    clientCapabilities: {
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+      elicitationUrl: false,
+    },
     onRuntimeCapabilities: (event) => {
       runtimeCapabilities = event.runtimeCapabilities;
       runtimeState = event.runtimeState;

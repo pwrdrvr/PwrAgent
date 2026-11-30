@@ -5,6 +5,11 @@ import {
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import {
+  isThreadWoken,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
+import { useSnoozeWakeClock } from "../features/navigation/snooze-wake-clock";
+import {
   archiveCleanupJobKey,
   assignArchiveCleanupSlots,
   formatArchiveCleanupNotice,
@@ -1109,6 +1114,10 @@ function threadSummariesEqual(
       JSON.stringify(right.workspaceHandoff ?? {}) &&
     left.pinnedRank === right.pinnedRank &&
     left.settledAt === right.settledAt &&
+    left.snoozedUntil === right.snoozedUntil &&
+    left.snoozedAt === right.snoozedAt &&
+    left.lastTurnFailedAt === right.lastTurnFailedAt &&
+    left.hasOpenQuestion === right.hasOpenQuestion &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
@@ -1994,7 +2003,9 @@ function markThreadsSeenInLoadedRows(
       return thread;
     }
 
-    if (!thread.inbox.inInbox && thread.inbox.lastSeenUpdatedAt === seenUpdatedAt) {
+    const now = Date.now();
+    const woke = isThreadWoken(thread, now);
+    if (!thread.inbox.inInbox && !woke && thread.inbox.lastSeenUpdatedAt === seenUpdatedAt) {
       return thread;
     }
 
@@ -2005,7 +2016,7 @@ function markThreadsSeenInLoadedRows(
         ...thread.inbox,
         inInbox: false,
         reason: undefined,
-        lastSeenAt: Date.now(),
+        lastSeenAt: Math.max(now, thread.snoozedUntil ?? 0),
         lastSeenUpdatedAt: seenUpdatedAt,
       },
     };
@@ -3638,6 +3649,11 @@ export function useThreadNavigation(
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  /** Fold or open a project's Snoozed section; absent means folded. */
+  setDirectorySnoozedCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
   /**
    * Settle or Unsettle a thread on its owner. Settling a peer thread from
    * the main window also drops this viewer's pin of it. An owner's refusal
@@ -3649,6 +3665,17 @@ export function useThreadNavigation(
     settled: boolean,
     options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
+  /**
+   * Snooze or unsnooze a thread on its owner. Passing `null` clears the snooze.
+   * Snooze keeps the thread's pin and restores its pinned slot on wake.
+   */
+  setThreadSnooze?: (
+    thread: NavigationThreadSummary,
+    snoozedUntil: number | null,
+    options?: { keepError?: boolean },
+  ) => Promise<SetThreadSnoozeResponse | undefined>;
+  /** Current timestamp maintained by the single renderer snooze wake clock. */
+  snoozeClockNow?: number;
   /** Settle Unpinned…: without `threads`, the owner's candidates; with them, settles exactly those. */
   settleDirectoryUnpinned?: (
     directory: Pick<NavigationDirectorySummary, "key">,
@@ -3699,7 +3726,8 @@ export function useThreadNavigation(
       return next;
     });
   }, [setLoadedRowsByQuery]);
-  const { setUnpinnedExpandedByKey, setSettledExpandedByKey } = directoryDisclosure;
+  const { setUnpinnedExpandedByKey, setSettledExpandedByKey, setSnoozedExpandedByKey } = directoryDisclosure;
+  const submittedWokeSeenUntilByThreadKeyRef = useRef(new Map<string, number>());
   const markThreadSeen = desktopApi?.markThreadSeen;
   const forkThreadRequest = desktopApi?.forkThread;
   const archiveThreadRequest = desktopApi?.archiveThread;
@@ -4220,10 +4248,32 @@ export function useThreadNavigation(
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
+    snoozedExpandedByKey: directoryDisclosure.snoozedExpandedByKey,
     selectedRef: selectedIdentity, selectedDirectoryKeys, removedDirectoryKeys, disclosedParents,
     draftRefs, startingAttentionRefs,
   });
   const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation } = boundedNavigation;
+  const snoozeWakeTimestamps = useMemo(() => {
+    const timestamps: number[] = [];
+    for (const directory of boundedNavigation.directories) {
+      if (directory.nextSnoozeWakeAt !== undefined) timestamps.push(directory.nextSnoozeWakeAt);
+    }
+    if (state.rows) {
+      for (const thread of state.rows.threadRows.values()) {
+        if (thread.snoozedUntil !== undefined && thread.settledAt === undefined) {
+          timestamps.push(thread.snoozedUntil);
+        }
+      }
+    }
+    return timestamps;
+  }, [boundedNavigation.directories, state.rows]);
+  const handleSnoozeWake = useCallback(() => {
+    invalidateNavigation();
+  }, [invalidateNavigation]);
+  const snoozeClockNow = useSnoozeWakeClock({
+    wakeTimestamps: snoozeWakeTimestamps,
+    onWake: handleSnoozeWake,
+  });
   // With no threads every thread lens is empty, and an empty saved lens reads
   // as "your threads are gone". Show Directories instead, without saving it:
   // a provider that briefly lists nothing must not move the operator off
@@ -6033,11 +6083,13 @@ export function useThreadNavigation(
         ownerDirectories.map((directory) => {
           const expanded = directoryDisclosure.unpinnedExpandedByKey[directory.key];
           const settledExpanded = directoryDisclosure.settledExpandedByKey?.[directory.key];
-          if (expanded === undefined && settledExpanded === undefined) return directory;
+          const snoozedExpanded = directoryDisclosure.snoozedExpandedByKey?.[directory.key];
+          if (expanded === undefined && settledExpanded === undefined && snoozedExpanded === undefined) return directory;
           return {
             ...directory,
             ...(expanded === undefined ? {} : { directoryThreadsCollapsed: !expanded }),
             ...(settledExpanded === undefined ? {} : { settledCollapsed: !settledExpanded }),
+            ...(snoozedExpanded === undefined ? {} : { snoozedCollapsed: !snoozedExpanded }),
           };
         }),
       );
@@ -6063,6 +6115,7 @@ export function useThreadNavigation(
       rendererFederationTarget,
       directoryDisclosure.unpinnedExpandedByKey,
       directoryDisclosure.settledExpandedByKey,
+      directoryDisclosure.snoozedExpandedByKey,
     ]
   );
 
@@ -6523,6 +6576,9 @@ export function useThreadNavigation(
         threadKey,
         threadToMarkSeen.updatedAt
       );
+      if (threadToMarkSeen.snoozedUntil !== undefined && isThreadWoken(threadToMarkSeen, snoozeClockNow)) {
+        submittedWokeSeenUntilByThreadKeyRef.current.set(threadKey, threadToMarkSeen.snoozedUntil);
+      }
 
       try {
         await markThreadSeenRequest({
@@ -6564,7 +6620,7 @@ export function useThreadNavigation(
     }
 
     void markSeen();
-  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen, submittedSeenUpdatedAtByThreadKeyRef]);
+  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef]);
 
   const refreshThreadDirectoryGitStatuses = useCallback(
     (threadKey: string): void => {
@@ -6585,9 +6641,11 @@ export function useThreadNavigation(
   );
 
   useEffect(() => {
+    const wokeNeedsSeen = selectedThreadForSeen !== undefined
+      && isThreadWoken(selectedThreadForSeen, snoozeClockNow);
     if (
       !selectedThreadForSeen ||
-      selectedThreadForSeen.inbox.reason !== "updated-since-seen" ||
+      (selectedThreadForSeen.inbox.reason !== "updated-since-seen" && !wokeNeedsSeen) ||
       !viewForeground ||
       !threadViewVisible ||
       // The Attention lens is a work queue: opening something to look at it
@@ -6613,11 +6671,13 @@ export function useThreadNavigation(
       setRetainedUnreadThread(selectedThreadForSeen);
     }
 
+    const wokeAlreadySubmitted = wokeNeedsSeen
+      && submittedWokeSeenUntilByThreadKeyRef.current.get(threadKey) === selectedThreadForSeen.snoozedUntil;
+    const unreadAlreadySubmitted = selectedThreadForSeen.inbox.lastSeenUpdatedAt === selectedThreadForSeen.updatedAt
+      || submittedSeenUpdatedAtByThreadKeyRef.current.get(threadKey) === selectedThreadForSeen.updatedAt;
     if (
       pendingSeenThreadKey === threadKey ||
-      selectedThreadForSeen.inbox.lastSeenUpdatedAt === selectedThreadForSeen.updatedAt ||
-      submittedSeenUpdatedAtByThreadKeyRef.current.get(threadKey) ===
-        selectedThreadForSeen.updatedAt
+      (wokeNeedsSeen ? wokeAlreadySubmitted : unreadAlreadySubmitted)
     ) {
       return;
     }
@@ -6628,6 +6688,7 @@ export function useThreadNavigation(
     pendingSeenThreadKey,
     retainedUnreadThread,
     selectedThreadForSeen,
+    snoozeClockNow,
     threadViewVisible,
     viewForeground,
     manuallySelectedThreadKeysRef,
@@ -6679,7 +6740,7 @@ export function useThreadNavigation(
 
       const unreadThreadsByKey = new Map<string, NavigationThreadSummary>();
       for (const thread of candidateThreads) {
-        if (!thread.inbox.inInbox) {
+        if (!thread.inbox.inInbox && !isThreadWoken(thread, snoozeClockNow)) {
           continue;
         }
         unreadThreadsByKey.set(
@@ -6749,7 +6810,7 @@ export function useThreadNavigation(
         current && markedThreadKeys.has(current) ? undefined : current,
       );
     },
-    [markThreadSeen, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef],
   );
 
   const markThreadUnread = useCallback(
@@ -9990,6 +10051,7 @@ export function useThreadNavigation(
     desktopApi?.setDirectoryThreadsCollapsed;
   const setThreadSettledRequest = desktopApi?.setThreadSettled;
   const settleDirectoryUnpinnedRequest = desktopApi?.settleDirectoryUnpinned;
+  const setThreadSnoozeRequest = desktopApi?.setThreadSnooze;
   const setProjectForgeAutomationRequest =
     desktopApi?.setProjectForgeAutomation;
   const listProjectHeldWakeupsRequest = desktopApi?.listProjectHeldWakeups;
@@ -10667,6 +10729,28 @@ export function useThreadNavigation(
     [publishThreadActionError, setDirectoryThreadsCollapsedRequest, setSettledExpandedByKey],
   );
 
+  // The Snoozed fold: window-local first, so the section's pages follow the
+  // click, then saved per viewer (absent means folded).
+  const setDirectorySnoozedCollapsed = useCallback(
+    async (directory: NavigationDirectorySummary, collapsed: boolean): Promise<void> => {
+      setSnoozedExpandedByKey?.((current) => ({ ...current, [directory.key]: !collapsed }));
+      if (!setDirectoryThreadsCollapsedRequest) return;
+      const federationTarget = readRendererFederationTarget();
+      publishThreadActionError("save-collapsed");
+      try {
+        await setDirectoryThreadsCollapsedRequest({
+          directoryKey: directory.key,
+          collapsed,
+          section: "snoozed",
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+      } catch (error) {
+        publishThreadActionError("save-collapsed", error);
+      }
+    },
+    [publishThreadActionError, setDirectoryThreadsCollapsedRequest, setSnoozedExpandedByKey],
+  );
+
   const setThreadSettled = useCallback(
     async (
       thread: NavigationThreadSummary,
@@ -10701,6 +10785,38 @@ export function useThreadNavigation(
       }
     },
     [invalidateNavigation, publishThreadActionError, setRemoteThreadLocalPinRequest, setThreadSettledRequest],
+  );
+
+  const setThreadSnooze = useCallback(
+    async (
+      thread: NavigationThreadSummary,
+      snoozedUntil: number | null,
+      options?: { keepError?: boolean },
+    ): Promise<SetThreadSnoozeResponse | undefined> => {
+      if (!setThreadSnoozeRequest) return undefined;
+      const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
+      if (!options?.keepError) publishThreadActionError("snooze-thread");
+      try {
+        const response = await setThreadSnoozeRequest({
+          backend: thread.source,
+          threadId: thread.id,
+          snoozedUntil,
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+        if (response.refusal) {
+          const message = response.refusal === "in-past"
+            ? "Choose a wake time in the future."
+            : "This thread cannot be snoozed.";
+          publishThreadActionError("snooze-thread", new Error(message));
+        }
+        invalidateNavigation();
+        return response;
+      } catch (error) {
+        publishThreadActionError("snooze-thread", error);
+        return undefined;
+      }
+    },
+    [invalidateNavigation, publishThreadActionError, setThreadSnoozeRequest],
   );
 
   const settleDirectoryUnpinned = useCallback(
@@ -11284,7 +11400,10 @@ export function useThreadNavigation(
     reorderDirectoryPins,
     setDirectoryThreadsCollapsed,
     setDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed,
     setThreadSettled,
+    setThreadSnooze,
+    snoozeClockNow,
     settleDirectoryUnpinned,
     setProjectForgeAutomation,
     listProjectHeldWakeups,

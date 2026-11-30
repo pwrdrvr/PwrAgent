@@ -647,7 +647,7 @@ describe("useThreadSessionState", () => {
 
     await waitForThreadHydration(result);
     expect(readThread).toHaveBeenCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -742,7 +742,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(2, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       before: "older-page",
       limit: THREAD_HISTORY_PAGE_LIMIT,
@@ -767,7 +767,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -3492,7 +3492,7 @@ describe("useThreadSessionState", () => {
     await waitForThreadHydration(result);
     expect(readThread).toHaveBeenCalledTimes(1);
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
@@ -3503,7 +3503,7 @@ describe("useThreadSessionState", () => {
       expect(readThread).toHaveBeenCalledTimes(2);
     });
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -9311,7 +9311,7 @@ describe("useThreadSessionState", () => {
 
     await waitFor(() => {
       expect(readThread).toHaveBeenCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
         backend: "codex",
         threadId: "thread-1",
       });
@@ -9719,7 +9719,7 @@ describe("useThreadSessionState", () => {
 
     expect(readThread).toHaveBeenCalledTimes(1);
     expect(readThread).toHaveBeenNthCalledWith(1, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
@@ -9736,7 +9736,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(2, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-2",
     });
@@ -9748,7 +9748,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(3, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
@@ -14452,6 +14452,152 @@ describe("useThreadSessionState", () => {
     }
   });
 
+  it("clears a pending URL elicitation when mcpServer/elicitation/complete arrives and preserves cost on contextWindow updates", async () => {
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const empty = readThreadResponse({ entries: [], hasPreviousPage: false });
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(empty),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "thread-acp-1", updatedAt: 1_000 }),
+        source: "acp:kimi",
+      },
+    }));
+    await waitForThreadHydration(result);
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "thread-acp-1",
+          turnId: "turn-1",
+          requestId: "req-99",
+          serverName: "kimi",
+          mode: "url",
+          message: "Complete OAuth",
+          url: "https://example.com/oauth",
+          elicitationId: "elicit-oauth-1",
+          _meta: null,
+        },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction?.url?.elicitationId).toBe("elicit-oauth-1");
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
+        params: {
+          threadId: "thread-acp-1",
+          elicitationId: "elicit-oauth-1",
+        },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction).toBeUndefined();
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "thread-acp-1",
+          usedTokens: 40_000,
+          modelContextWindow: 200_000,
+          cost: { amount: 0.045, currency: "USD" },
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+
+    // Follow-up tokenUsage update without cost must preserve reported session cost.
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "thread-acp-1",
+          tokenUsage: {
+            modelContextWindow: 200_000,
+            last: {
+              inputTokens: 42_000,
+              cachedInputTokens: 2_000,
+              outputTokens: 3_000,
+              reasoningOutputTokens: 0,
+              totalTokens: 45_000,
+            },
+            total: {
+              inputTokens: 42_000,
+              cachedInputTokens: 2_000,
+              outputTokens: 3_000,
+              reasoningOutputTokens: 0,
+              totalTokens: 45_000,
+            },
+          },
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.totalTokens).toBe(45_000);
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+
+    // Follow-up costless contextWindow update must update tokens and still preserve cost.
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "thread-acp-1",
+          usedTokens: 60_000,
+          modelContextWindow: 200_000,
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.totalTokens).toBe(60_000);
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+  });
+
+  it("hydrates reported session cost from replay.contextWindow on thread read", async () => {
+    const response = readThreadResponse({
+      entries: [],
+      hasPreviousPage: false,
+    });
+    response.replay.contextWindow = {
+      usedTokens: 32_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.08, currency: "USD" },
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: () => () => undefined,
+      readThread: vi.fn().mockResolvedValue(response),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "thread-acp-replay-cost", updatedAt: 1_000 }),
+        source: "acp:kimi",
+      },
+    }));
+    await waitForThreadHydration(result);
+
+    expect(result.current.contextWindow).toMatchObject({
+      totalTokens: 32_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.08, currency: "USD" },
+    });
+  });
+
   it("updates and clears pending MCP interactions", async () => {
     const agentEventListeners = new Set<
       Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
@@ -17639,6 +17785,209 @@ describe("useThreadSessionState", () => {
     });
   });
 
+  it("adopts a changed replay contextWindow on Codex stream recovery and preserves newer racing tokenUsage updates", async () => {
+    let agentEventHandler: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0] | undefined;
+    const pendingReads: Array<(usedTokens: number) => void> = [];
+    const target = { scope: "remote" as const, instanceId: "owner-1" };
+    const thread: NavigationThreadSummary = {
+      ...buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      federation: {
+        instanceLabel: "Owner",
+        ref: { backend: "codex", threadId: "thread-1", target },
+      },
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (callback) => {
+        agentEventHandler = callback;
+        return () => undefined;
+      },
+      readThread: vi.fn(({ backend, threadId }) => new Promise<AppServerReadThreadResponse>((resolve) => {
+        pendingReads.push((usedTokens) => {
+          resolve({
+            backend: backend ?? "codex",
+            fetchedAt: Date.now(),
+            threadId,
+            replayRevision: `rev:${usedTokens}`,
+            replay: {
+              entries: [],
+              messages: [],
+              contextWindow: { usedTokens, modelContextWindow: 200_000 },
+              pagination: { supportsPagination: false, hasPreviousPage: false },
+            },
+          });
+        });
+      })),
+    };
+
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread,
+      })
+    );
+
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(40_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(40_000);
+
+    // Rich live Codex tokenUsage arrives with breakdown fields.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-1",
+            tokenUsage: {
+              last: { inputTokens: 45_000, outputTokens: 5_000, totalTokens: 50_000 },
+              total: { totalTokens: 90_000 },
+              modelContextWindow: 200_000,
+            },
+          },
+        },
+      });
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(50_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(45_000);
+
+    // Stream recovery with unchanged fill preserves the richer live breakdown.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-1" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(50_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(50_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(45_000);
+
+    // Stream recovery with a changed fill adopts the recovered snapshot.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-2" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(80_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(80_000);
+
+    // A live Codex tokenUsage update racing an in-flight recovery read must win.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-3" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-1",
+            tokenUsage: {
+              last: { inputTokens: 90_000, outputTokens: 10_000, totalTokens: 100_000 },
+              total: { totalTokens: 190_000 },
+              modelContextWindow: 200_000,
+            },
+          },
+        },
+      });
+    });
+    await act(async () => {
+      pendingReads.shift()?.(85_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(100_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(90_000);
+  });
+
+  it("does not resurrect a pre-compaction contextWindow when a stale readThread resolves after thread/compacted", async () => {
+    let agentEventHandler: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0] | undefined;
+    const pendingReads: Array<(usedTokens?: number) => void> = [];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (callback) => {
+        agentEventHandler = callback;
+        return () => undefined;
+      },
+      readThread: vi.fn(({ backend, threadId }) => new Promise<AppServerReadThreadResponse>((resolve) => {
+        pendingReads.push((usedTokens) => {
+          resolve({
+            backend: backend ?? "codex",
+            fetchedAt: Date.now(),
+            threadId,
+            replay: {
+              entries: [],
+              messages: [],
+              ...(usedTokens !== undefined
+                ? { contextWindow: { usedTokens, modelContextWindow: 200_000 } }
+                : {}),
+              pagination: { supportsPagination: false, hasPreviousPage: false },
+            },
+          });
+        });
+      })),
+    };
+
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      })
+    );
+
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+
+    // Compaction arrives while the initial pre-compaction readThread is still in flight.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        notification: {
+          method: "thread/compacted",
+          params: { threadId: "thread-1", turnId: "turn-1" },
+        },
+      });
+    });
+
+    // The stale pre-compaction read resolves after thread/compacted and must not restore 180k.
+    await act(async () => {
+      pendingReads.shift()?.(180_000);
+    });
+    expect(result.current.contextWindow).toBeUndefined();
+  });
+
   it("stores a fill-only context window without recording turn usage", async () => {
     // ACP usage_update (Kimi Code 2.0.0) reports only how full the window is.
     // It must light the same indicator Codex uses, and must not become a
@@ -19812,4 +20161,215 @@ it("promotes a sole pre-tool ACP partial reply on turn/completed to match replay
     entries: result.current.entries,
   });
   expect(rendered.some((item) => item.type === "entry" && item.entry.id === "a1")).toBe(true);
+});
+
+it("replaces reordered patchUpdated snapshots cleanly and prevents outputDelta duplication or summary resets", async () => {
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+    readThread: vi.fn(async () => readThreadResponse({ entries: [], hasPreviousPage: false })),
+  };
+  const { result } = renderHook(() =>
+    useThreadSessionState({
+      desktopApi,
+      thread: buildThread({ id: "thread-patch", updatedAt: 1_000 }),
+    }),
+  );
+  await waitForThreadHydration(result);
+
+  act(() => {
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/outputDelta",
+        params: { threadId: "thread-patch", turnId: "turn-1", itemId: "fc-1", delta: "M src/a.ts\n" },
+      },
+    });
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/patchUpdated",
+        params: {
+          threadId: "thread-patch",
+          turnId: "turn-1",
+          itemId: "fc-1",
+          changes: [
+            { path: "src/a.ts", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+            { path: "src/b.ts", kind: { type: "add" }, diff: "+line1\n+line2\n" },
+          ],
+        },
+      },
+    });
+    // Subsequent snapshot removes src/a.ts and keeps only src/b.ts.
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/patchUpdated",
+        params: {
+          threadId: "thread-patch",
+          turnId: "turn-1",
+          itemId: "fc-1",
+          changes: [
+            { path: "src/b.ts", kind: { type: "add" }, diff: "+line1\n+line2\n+line3\n" },
+          ],
+        },
+      },
+    });
+    // Trailing outputDelta must not duplicate rows or reset +/- counts to 0.
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/outputDelta",
+        params: { threadId: "thread-patch", turnId: "turn-1", itemId: "fc-1", delta: "A src/b.ts\n" },
+      },
+    });
+  });
+
+  const entry = result.current.entries.find((candidate) => candidate.id === "live-file-change-fc-1");
+  expect(entry?.type).toBe("activity");
+  if (entry?.type !== "activity") return;
+  expect(entry.details).toHaveLength(1);
+  expect(entry.details[0]?.path).toBe("src/b.ts");
+  expect(entry.details[0]?.id).toBe("live-file-change-fc-1-patch-src/b.ts");
+  expect(entry.summary).toContain("Changed 1 file");
+  expect(entry.summary).toContain("+3, -0");
+});
+
+// Pinned MBT counterexample: when a brand-new mid-response thought arrives
+// after a final ACP assistant bubble has already opened, live ordering must
+// place `[reasoning, assistant]` matching replay and keep subsequent deltas on
+// the same assistant bubble without splitting.
+it("orders mid-response ACP reasoning ahead of an open final assistant bubble without splitting it", async () => {
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+    readThread: vi.fn(async () => ({
+      ...readThreadResponse({ entries: [], hasPreviousPage: false }),
+      backend: "acp:grok" as const,
+      threadId: "grok-mid-thought",
+    })),
+  };
+  const { result } = renderHook(() =>
+    useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "grok-mid-thought", updatedAt: 1_000 }),
+        source: "acp:grok",
+      },
+    }),
+  );
+  await waitForThreadHydration(result, "grok-mid-thought");
+
+  act(() => {
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "turn/started",
+        params: { threadId: "grok-mid-thought", turn: { id: "turn-1", status: "in_progress" } },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "assistant:turn-1:0",
+          delta: "AppImage or Snap",
+          phase: "final",
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/reasoning/textDelta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "reasoning:turn-1:0",
+          contentIndex: 0,
+          delta: "Double-checking Linux packaging wording.",
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          item: {
+            id: "reasoning:turn-1:0",
+            type: "reasoning",
+            summary: [],
+            content: ["Double-checking Linux packaging wording."],
+            durationMs: 250,
+          },
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "assistant:turn-1:0",
+          delta: ", we'll look into it.",
+          phase: "final",
+        },
+      },
+    });
+  });
+
+  // While streaming, the assistant bubble remains pending after the reasoning
+  // entry so deltas keep appending into one bubble without splitting.
+  expect(result.current.entries.map((entry) => `${entry.type}:${entry.id}`)).toEqual([
+    "reasoning:reasoning:turn-1:0",
+  ]);
+  expect(result.current.pendingAssistantMessage).toMatchObject({
+    id: "assistant:turn-1:0",
+    text: "AppImage or Snap, we'll look into it.",
+  });
+
+  // Once the assistant message completes, its bumped rendererSequence keeps
+  // `[reasoning, assistant]` ordering matching replay.
+  act(() => {
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          item: {
+            id: "assistant:turn-1:0",
+            type: "agentMessage",
+            phase: "final",
+            text: "AppImage or Snap, we'll look into it.",
+          },
+        },
+      },
+    });
+  });
+
+  expect(result.current.entries.map((entry) => `${entry.type}:${entry.id}`)).toEqual([
+    "reasoning:reasoning:turn-1:0",
+    "message:assistant:turn-1:0",
+  ]);
+  expect(result.current.entries[1]).toMatchObject({
+    type: "message",
+    role: "assistant",
+    text: "AppImage or Snap, we'll look into it.",
+  });
 });

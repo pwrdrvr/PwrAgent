@@ -133,17 +133,13 @@ async function renderApp(): Promise<ReturnType<typeof render>> {
   return view;
 }
 
-/** The new-thread machine picker, which lives in the composer's Where panel. */
+/** The new-thread machine picker, which sits in the title rail. */
 function machinePicker(): HTMLElement {
-  if (!screen.queryByRole("dialog", { name: "Where this thread runs" })) {
-    fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
-  }
   return screen.getByRole("button", { name: /^Machine(?::|$)/ });
 }
 
-async function findMachinePicker(): Promise<HTMLElement> {
-  await screen.findByRole("button", { name: /^Where:/ });
-  return machinePicker();
+function findMachinePicker(): Promise<HTMLElement> {
+  return screen.findByRole("button", { name: /^Machine(?::|$)/ });
 }
 
 async function clickButton(name: string | RegExp, getContainer?: () => HTMLElement): Promise<void> {
@@ -1076,10 +1072,11 @@ describe("App", () => {
     // event itself precedes the React update that installs the component.
     expect(await screen.findByRole("textbox", { name: "New thread" }))
       .toBeInTheDocument();
-    // The composer says where the thread will start, before anything is sent.
+    // The title rail says where the thread will start, before anything is sent.
     expect(machinePicker())
       .toHaveTextContent("Studio Mac / work");
 
+    fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
     fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
     expect(await screen.findByRole("option", { name: /PwrAgent/ }))
       .toBeInTheDocument();
@@ -7323,7 +7320,7 @@ describe("App", () => {
     });
     expect(readThread).toHaveBeenNthCalledWith(1, {
       backend: "codex",
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       limit: 5,
       threadId: "thread-1",
     });
@@ -7340,7 +7337,7 @@ describe("App", () => {
     });
     expect(readThread).toHaveBeenNthCalledWith(2, {
       backend: "codex",
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       limit: 5,
       threadId: "thread-2",
     });

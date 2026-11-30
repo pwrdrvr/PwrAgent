@@ -136,31 +136,44 @@ export function stuckBandBottom<T>(
   dividers: readonly T[],
   read: (node: T) => DockExtent,
 ): number {
+  const seen = new Map<number, DockExtent>();
+  const measure = (index: number): DockExtent => {
+    const cached = seen.get(index);
+    if (cached) return cached;
+    const extent = read(dividers[index]!);
+    seen.set(index, extent);
+    return extent;
+  };
   let first = 0;
   let end = dividers.length;
   let candidate: DockExtent | undefined;
-  // `first` only moves past a probe, so the divider just above the first
-  // one reaching the edge has always been read already.
-  let above: DockExtent | undefined;
+  let candidateIndex = -1;
   while (first < end) {
     const middle = first + Math.floor((end - first) / 2);
-    const extent = read(dividers[middle]!);
+    const extent = measure(middle);
     if (extent.bottom < listBottom - STUCK_EDGE_PX) {
       first = middle + 1;
-      above = extent;
     } else {
       end = middle;
       candidate = extent;
+      candidateIndex = middle;
     }
   }
-  // A project's Unpinned divider sticks just above its Settled one, or
-  // under it when the list is too short to hold both, so the band ends
-  // above both. Only the project crossing the edge can stack.
-  if (candidate && above && candidate.top < listBottom && above.bottom > above.top
-    && above.top < candidate.top && above.bottom >= candidate.top - STUCK_SLACK_PX) {
-    candidate = { ...candidate, top: above.top };
+  // A project's Unpinned, Snoozed, and Settled dividers can stack at the
+  // bottom edge (at most two stacked above the bottom-most divider), so walk
+  // back across consecutively touching dividers.
+  if (candidate && candidate.top < listBottom && candidate.bottom > candidate.top) {
+    let top = candidate.top;
+    const minIndex = Math.max(0, candidateIndex - 2);
+    for (let index = candidateIndex - 1; index >= minIndex; index -= 1) {
+      const above = measure(index);
+      if (above.bottom > above.top && above.top < top && above.bottom >= top - STUCK_SLACK_PX) {
+        top = above.top;
+      } else {
+        break;
+      }
+    }
+    return top;
   }
-  return candidate && candidate.bottom > candidate.top && candidate.top < listBottom
-    ? candidate.top
-    : listBottom;
+  return listBottom;
 }

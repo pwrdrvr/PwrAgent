@@ -270,7 +270,9 @@ export function MarkdownFilesWindow() {
               ) : previewKind !== "markdown" && previewKind !== "html" ? (
                 <FilePreviewBody
                   content={loadState.content}
+                  filePath={selectedFile?.path}
                   kind={previewKind}
+                  targetEndLine={selectedFile?.endLine}
                   targetLine={selectedFile?.line}
                 />
               ) : (

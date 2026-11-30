@@ -95,6 +95,7 @@ import { claudeSubAgentTranscriptEntries } from "./claude-subagent-transcript";
 import { backUpRewindFiles, recordRewoundFiles, restoreRewindFiles } from "./claude-rewind-backup";
 import { ClaudeSessionStore, type ClaudeSession } from "./claude-session-store";
 import { ClaudeSessionWakeTracker, claudeSessionWakeHooks } from "./claude-session-wakes";
+import { claudeTokenMiserHooks } from "./claude-token-miser-hooks";
 import { claudeSelfStartedTurn, claudeSelfStartedTurnHooks, type ClaudeSelfStartedTurn } from "./claude-self-started-turns";
 import {
   ClaudeTaskTracker, claudeTaskRow, isClaudeSubAgentTask, type ClaudeSubAgentCard, type ClaudeTaskSettlement,
@@ -193,6 +194,32 @@ export type ClaudeBackendOptions = {
    * tasks). Called with the cards that changed, as each one starts and ends.
    */
   recordSubAgents?: (params: { threadId: string; subAgents: ClaudeSubAgentCard[] }) => Promise<void>;
+  /** Automatic Token Miser hooks for Bash PreToolUse/PostToolUse/PostToolUseFailure and PostToolUse output reduction. */
+  tokenMiser?: {
+    prepareBashCommand: (params: {
+      threadId: string;
+      turnId: string;
+      toolUseId: string;
+      command: string;
+      runInBackground?: boolean;
+    }) => Promise<{ wrappedCommand: string } | undefined>;
+    getOriginalBashCommand: (threadId: string, toolUseId: string) => string | undefined;
+    confirmBashCompletion: (params: {
+      threadId: string;
+      toolUseId: string;
+      output?: string;
+      rejected?: boolean;
+    }) => Promise<void>;
+    discardBashCommand: (threadId: string, toolUseId: string) => Promise<void>;
+    reducePostToolUseOutput: (params: {
+      threadId: string;
+      turnId: string;
+      toolUseId: string;
+      toolName: string;
+      commandLabel: string;
+      output: string;
+    }) => Promise<string | undefined>;
+  };
 };
 
 const claudeBackendLog = getMainLogger("pwragent:claude-backend");
@@ -816,6 +843,31 @@ export class ClaudeBackend {
     };
     this.discovery = discovery;
     try { await discovery.promise; } finally { if (this.discovery === discovery) this.discovery = undefined; }
+  }
+
+  /**
+   * Prompt-cache TTL tier for the active Claude sign-in: subscription accounts
+   * keep prompt caches warm for 1h; API/gateway billing keeps them warm for 5m.
+   * Returns undefined when auth has not been identified yet.
+   */
+  promptCacheTier(): "subscription" | "api" | undefined {
+    if (this.installation.authStatus === "sign-in-required" || this.authObservation.expired) {
+      return undefined;
+    }
+    if (
+      this.installation.authMethod === "api-key"
+      || this.installation.authMethod === "gateway"
+      || this.installation.authMethod === "external"
+    ) {
+      return "api";
+    }
+    if (this.installation.authMethod === "claude-account") {
+      return "subscription";
+    }
+    if (this.planLimits.snapshot("claude")?.plan) {
+      return "subscription";
+    }
+    return undefined;
   }
 
   summary(): BackendSummary {
@@ -1537,6 +1589,12 @@ export class ClaudeBackend {
           threadId, turnId: () => current.turn?.turnId ?? current.lastTurnId,
           planTurn: () => current.config.permissionMode === "plan",
           mcpKey: () => current.config.mcpKey,
+          resolveOriginalBashCommand: this.options.tokenMiser
+            ? (toolUseId) => this.options.tokenMiser?.getOriginalBashCommand(threadId, toolUseId)
+            : undefined,
+          onToolDenied: this.options.tokenMiser
+            ? (toolUseId) => { void this.options.tokenMiser?.discardBashCommand(threadId, toolUseId).catch(() => {}); }
+            : undefined,
           request: this.options.request,
           cancelRequest: (requestId, turnId) => this.options.cancelRequest(threadId, turnId, requestId),
         }),
@@ -1554,6 +1612,32 @@ export class ClaudeBackend {
             async (input) => await this.holdSelfStartedTurn(current, input),
             params.readAgentMemory,
           ),
+          claudeTokenMiserHooks(this.options.tokenMiser ? {
+            prepareBashCommand: async (request) => {
+              const turnId = current.turn?.turnId;
+              if (!turnId) return undefined;
+              return await this.options.tokenMiser!.prepareBashCommand({
+                ...request,
+                threadId,
+                turnId,
+              });
+            },
+            confirmBashCompletion: async (request) => {
+              await this.options.tokenMiser!.confirmBashCompletion({
+                ...request,
+                threadId,
+              });
+            },
+            reducePostToolUseOutput: async (request) => {
+              const turnId = current.turn?.turnId;
+              if (!turnId) return undefined;
+              return await this.options.tokenMiser!.reducePostToolUseOutput({
+                ...request,
+                threadId,
+                turnId,
+              });
+            },
+          } : undefined),
           claudeReportFindingsHooks(),
           claudeMonitorSuggestionHooks(async (request) => {
             const turnId = current.turn?.turnId;

@@ -3,10 +3,12 @@ import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-act
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type {
   AcpBackendId,
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerPendingRequestNotification,
   AppServerReadThreadRequest,
   AppServerReadThreadResponse,
+  AppServerReasoningSummary,
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
   AppServerThreadTitleSource,
@@ -230,7 +232,7 @@ export interface RegistryHostPorts {
     cwd?: string;
     directoryKey?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -280,13 +282,15 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -296,14 +300,16 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     automationRunId?: string;

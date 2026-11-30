@@ -8,6 +8,7 @@ type TranscriptCopyButtonProps = {
   className?: string;
   copiedLabel?: string;
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  dir?: "ltr" | "rtl" | "auto";
   // When provided, the copy also carries a text/html clipboard flavor so
   // rich-text targets paste formatted content. Lazy so per-message HTML is
   // only rendered on click.
@@ -20,14 +21,27 @@ type TranscriptCopyButtonProps = {
 export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   const [copied, setCopied] = useState(false);
   const mountedRef = useRef(true);
+  const pointerDownRef = useRef(false);
+  const pointerResetTimerRef = useRef<number | undefined>(undefined);
   const resetTimerRef = useRef<number | undefined>(undefined);
+
+  const clearPointerDown = (): void => {
+    pointerDownRef.current = false;
+    if (pointerResetTimerRef.current !== undefined) {
+      window.clearTimeout(pointerResetTimerRef.current);
+      pointerResetTimerRef.current = undefined;
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (resetTimerRef.current) {
+      if (resetTimerRef.current !== undefined) {
         window.clearTimeout(resetTimerRef.current);
+      }
+      if (pointerResetTimerRef.current !== undefined) {
+        window.clearTimeout(pointerResetTimerRef.current);
       }
     };
   }, []);
@@ -44,7 +58,7 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         if (!mountedRef.current) {
           return;
         }
-        if (resetTimerRef.current) {
+        if (resetTimerRef.current !== undefined) {
           window.clearTimeout(resetTimerRef.current);
         }
         setCopied(true);
@@ -61,6 +75,42 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       });
   };
 
+  const handlePointerDown = (event: {
+    button: number;
+    currentTarget: HTMLElement;
+  }): void => {
+    // Ignore non-primary mouse buttons (right/middle click), which do not move
+    // focus and must not clear an existing keyboard ring or taint the next Tab.
+    if (event.button !== 0) {
+      return;
+    }
+    pointerDownRef.current = true;
+    if (document.activeElement === event.currentTarget) {
+      event.currentTarget.dataset.focusOrigin = "pointer";
+    }
+    if (pointerResetTimerRef.current !== undefined) {
+      window.clearTimeout(pointerResetTimerRef.current);
+    }
+    // Focus from a primary pointerdown fires synchronously; clear the flag on
+    // the next turn so cancelled touches or drag-offs never stick across Tab.
+    pointerResetTimerRef.current = window.setTimeout(() => {
+      pointerDownRef.current = false;
+      pointerResetTimerRef.current = undefined;
+    }, 0);
+  };
+
+  const handleFocus = (event: { currentTarget: HTMLElement }): void => {
+    event.currentTarget.dataset.focusOrigin = pointerDownRef.current
+      ? "pointer"
+      : "keyboard";
+    clearPointerDown();
+  };
+
+  const handleBlur = (event: { currentTarget: HTMLElement }): void => {
+    delete event.currentTarget.dataset.focusOrigin;
+    clearPointerDown();
+  };
+
   if (props.as === "span") {
     return (
       <span
@@ -68,9 +118,24 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         tabIndex={0}
         className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
         data-copied={copied ? "true" : undefined}
+        dir={props.dir}
         aria-label={label}
         title={label}
-        onClick={activate}
+        onPointerDown={handlePointerDown}
+        onPointerUp={clearPointerDown}
+        onPointerCancel={clearPointerDown}
+        onFocus={handleFocus}
+        onBlur={handleBlur}
+        onClick={(event) => {
+          const selection = window.getSelection();
+          if (selection && !selection.isCollapsed) {
+            return;
+          }
+          activate(event);
+          if (event.detail > 0) {
+            event.currentTarget.blur();
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             activate(event);
@@ -87,8 +152,14 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       type="button"
       className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
       data-copied={copied ? "true" : undefined}
+      dir={props.dir}
       aria-label={label}
       title={label}
+      onPointerDown={handlePointerDown}
+      onPointerUp={clearPointerDown}
+      onPointerCancel={clearPointerDown}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
       onClick={activate}
     >
       {props.children}

@@ -2579,6 +2579,23 @@ describe("Tangerine Terminal theme contract", () => {
     const inlineCodeRule = extractRuleBody(css, ".transcript-message__code");
     expect(inlineCodeRule).toContain("overflow-wrap: anywhere;");
     expect(inlineCodeRule).toContain("max-width: 100%;");
+    expect(inlineCodeRule).toContain("direction: ltr;");
+    expect(inlineCodeRule).toContain("unicode-bidi: isolate;");
+
+    const codeblockRule = extractRuleBody(css, ".transcript-codeblock");
+    expect(codeblockRule).toContain("direction: ltr;");
+    expect(codeblockRule).toContain("unicode-bidi: isolate;");
+
+    const diffRule = extractRuleBody(css, ".transcript-diff");
+    expect(diffRule).toContain("direction: ltr;");
+    expect(diffRule).toContain("unicode-bidi: isolate;");
+
+    const diffPathRule = extractRuleBody(css, ".transcript-diff__path");
+    expect(diffPathRule).toContain("direction: ltr;");
+    expect(diffPathRule).toContain("unicode-bidi: isolate;");
+
+    const intralineRule = extractRuleBody(css, ".transcript-diff__intraline");
+    expect(intralineRule).toContain("padding: 0;");
   });
 
   it("overlays the inline code copy affordance on hover and keyboard focus", () => {
@@ -2588,6 +2605,8 @@ describe("Tangerine Terminal theme contract", () => {
     );
     expect(inlineCodeWrapperRule).toContain("position: relative;");
     expect(inlineCodeWrapperRule).toContain("max-width: 100%;");
+    expect(inlineCodeWrapperRule).toContain("direction: ltr;");
+    expect(inlineCodeWrapperRule).toContain("unicode-bidi: isolate;");
     expect(inlineCodeWrapperRule).toContain("vertical-align: baseline;");
 
     const inlineCopyRule = extractRuleBody(css, ".transcript-copy-button--inline");
@@ -2598,21 +2617,35 @@ describe("Tangerine Terminal theme contract", () => {
       /\.transcript-message__inline-code \.transcript-message__code\s*\{/,
     );
 
+    const inlineIconRule = extractRuleBody(
+      css,
+      ".transcript-copy-button--inline::before",
+    );
+    expect(inlineIconRule).toContain("inset-inline-end: 6px;");
+
     const inlineOverlayRule = extractRuleBody(
       css,
       ".transcript-copy-button--inline::after",
     );
+    expect(inlineOverlayRule).toContain("inset-inline-end: 0;");
     expect(inlineOverlayRule).toContain("border: 1px solid var(--border-subtle);");
     expect(inlineOverlayRule).toContain(
       "background: color-mix(in srgb, var(--bg-panel-elevated) 92%, transparent);",
     );
 
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:focus-visible,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)\s*\{[\s\S]*?outline:\s*none;[\s\S]*?\}/,
     );
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
     );
+    expect(css).toMatch(
+      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+    );
+
+    const assistantRule = extractRuleBody(css, ".transcript-message--assistant");
+    expect(assistantRule).toContain("width: 100%;");
+    expect(assistantRule).toContain("max-width: 100%;");
   });
 
   it("wraps fenced code blocks the same way the composer does", () => {
@@ -2662,23 +2695,39 @@ describe("Tangerine Terminal theme contract", () => {
     expect(listRule).toContain("overflow-wrap: anywhere;");
   });
 
-  it("styles GFM task lists, footnotes, and dynamic ordered-list gutters with theme tokens", () => {
+  it("styles GFM task lists, footnotes, and dynamic ordered-list gutters with theme tokens and logical properties", () => {
+    const listRule = extractRuleBody(css, ".transcript-message__list");
+    expect(listRule).toContain("padding-inline-start: var(--list-gutter);");
+    expect(listRule).not.toContain("padding-left:");
+
     const orderedListRule = extractRuleBody(css, "ol.transcript-message__list");
     expect(orderedListRule).toContain("--list-gutter: 20px;");
-    expect(orderedListRule).toContain("padding-left: var(--list-gutter);");
+    expect(orderedListRule).toContain("padding-inline-start: var(--list-gutter);");
+    expect(orderedListRule).not.toContain("padding-left:");
     expect(extractRuleBody(css, "ol.transcript-message__list > li::marker"))
       .toContain("font-variant-numeric: tabular-nums;");
 
     expect(extractRuleBody(css, ".thread-markdown .task-list-item"))
       .toContain("list-style-type: none;");
-    expect(extractRuleBody(css, ".thread-markdown ul.transcript-message__list.contains-task-list"))
-      .toContain("padding-left: 22px;");
+    const unorderedTaskListRule = extractRuleBody(
+      css,
+      ".thread-markdown ul.transcript-message__list.contains-task-list",
+    );
+    expect(unorderedTaskListRule).toContain("padding-inline-start: 22px;");
+    expect(unorderedTaskListRule).not.toContain("padding-left:");
     const orderedTaskListRule = extractRuleBody(
       css,
       ".thread-markdown ol.transcript-message__list.contains-task-list",
     );
     expect(orderedTaskListRule).toContain("--list-gutter: 22px;");
     expect(orderedTaskListRule).not.toContain("padding-left:");
+    expect(orderedTaskListRule).not.toContain("padding-inline-start:");
+    const taskCheckboxRule = extractRuleBody(
+      css,
+      '.thread-markdown .task-list-item > input[type="checkbox"],\n.thread-markdown .task-list-item > p:first-child > input[type="checkbox"]',
+    );
+    expect(taskCheckboxRule).toContain("margin-inline-start: -22px;");
+    expect(taskCheckboxRule).toContain("margin-inline-end: 4px;");
     const taskChecked = extractRuleBody(
       css,
       '.thread-markdown .task-list-item > input[type="checkbox"]:checked,\n.thread-markdown .task-list-item > p:first-child > input[type="checkbox"]:checked',
@@ -2697,8 +2746,10 @@ describe("Tangerine Terminal theme contract", () => {
       .toContain("overflow: hidden;");
     expect(extractRuleBody(css, ".thread-markdown a[data-footnote-ref]"))
       .toContain("font-variant-numeric: tabular-nums;");
-    expect(extractRuleBody(css, ".thread-markdown a[data-footnote-backref]"))
-      .toContain("color: var(--text-muted);");
+    const footnoteBackref = extractRuleBody(css, ".thread-markdown a[data-footnote-backref]");
+    expect(footnoteBackref).toContain("color: var(--text-muted);");
+    expect(footnoteBackref).toContain("margin-inline-start: 4px;");
+    expect(footnoteBackref).not.toContain("margin-left:");
   });
 
   it("wraps long markdown table headers, label cells, and unbroken cell text without cell-to-cell overflow", () => {
@@ -2851,7 +2902,16 @@ describe("Tangerine Terminal theme contract", () => {
       ".thread-markdown__table-wrap[data-pinned-col-active=\"true\"]\n  .thread-markdown__th:first-child,\n.thread-markdown__table-wrap[data-pinned-col-active=\"true\"]\n  .thread-markdown__td:first-child",
     );
     expect(pinnedColRule).toContain("position: sticky;");
-    expect(pinnedColRule).toContain("left: 0;");
+    expect(pinnedColRule).toContain("inset-inline-start: 0;");
+    expect(pinnedColRule).not.toContain("left: 0;");
+
+    const cellLogicalRule = extractRuleBody(css, ".thread-markdown__th,\n.thread-markdown__td");
+    expect(cellLogicalRule).toContain("text-align: start;");
+    expect(cellLogicalRule).not.toContain("text-align: left;");
+
+    const tableActionsRule = extractRuleBody(css, ".thread-markdown__table-actions");
+    expect(tableActionsRule).toContain("inset-inline-end: 6px;");
+    expect(tableActionsRule).not.toContain("right: 6px;");
 
     const pinActionVisibleRule = extractRuleBody(
       css,
@@ -2881,6 +2941,45 @@ describe("Tangerine Terminal theme contract", () => {
     expect(quoteRule).toContain("overflow-y: auto;");
     expect(quoteRule).toContain("overflow-x: hidden;");
     expect(quoteRule).toContain("scrollbar-gutter: stable;");
+    expect(quoteRule).toContain("border-inline-start: 2px solid var(--border-strong);");
+    expect(quoteRule).toContain("padding-inline: 14px 38px;");
+    expect(quoteRule).toContain("border-start-start-radius: 0;");
+    expect(quoteRule).toContain("border-start-end-radius: 6px;");
+    expect(quoteRule).not.toContain("border-left:");
+
+    const quoteCopyRule = extractRuleBody(
+      css,
+      ".transcript-message__blockquote .transcript-copy-button--section",
+    );
+    expect(quoteCopyRule).toContain("inset-inline-end: 0;");
+    expect(quoteCopyRule).not.toContain("right:");
+
+    const composerQuoteRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor blockquote",
+    );
+    expect(composerQuoteRule).toContain("border-inline-start: 2px solid var(--border-strong);");
+    expect(composerQuoteRule).toContain("padding-inline-start: 10px;");
+
+    const composerListRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor ul,\n.composer-tiptap-input__editor ol",
+    );
+    expect(composerListRule).toContain("padding-inline-start: 20px;");
+
+    const composerCodeRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor :not(pre) > code",
+    );
+    expect(composerCodeRule).toContain("direction: ltr;");
+    expect(composerCodeRule).toContain("unicode-bidi: isolate;");
+
+    const composerPreRule = extractRuleBody(
+      css,
+      ".composer-tiptap-input__editor pre",
+    );
+    expect(composerPreRule).toContain("direction: ltr;");
+    expect(composerPreRule).toContain("unicode-bidi: isolate;");
 
     const focusRule = extractRuleBody(
       css,

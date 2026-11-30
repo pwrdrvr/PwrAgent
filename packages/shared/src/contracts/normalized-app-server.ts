@@ -162,12 +162,33 @@ export type AppServerAvailableCommandSummary = {
   source?: "provider";
 };
 
+export type AppServerSkillInputItem = {
+  type: "skill";
+  name: string;
+  path: string;
+};
+
+export type AppServerGranularApprovalPolicy = {
+  granular: {
+    sandbox_approval: boolean;
+    rules: boolean;
+    skill_approval: boolean;
+    request_permissions: boolean;
+    mcp_elicitations: boolean;
+  };
+};
+
+export type AppServerApprovalPolicy = string | AppServerGranularApprovalPolicy;
+
+export type AppServerReasoningSummary = "auto" | "concise" | "detailed" | "none";
+
 export type AppServerTurnInputItem =
   | AppServerTextInputItem
   | AppServerImageInputItem
   | AppServerLocalImageInputItem
   | AppServerLocalFileInputItem
-  | AppServerFileInputItem;
+  | AppServerFileInputItem
+  | AppServerSkillInputItem;
 
 export type AppServerReviewPullRequestSnapshot = {
   pullRequest: AppServerReviewPullRequest;
@@ -727,7 +748,7 @@ export type AppServerAcpSessionRuntimeState = {
  * or the probe failed.
  */
 export type ThreadGitWorkingState = {
-  /** Files with staged or unstaged modifications vs HEAD. */
+  /** Files with staged or unstaged modifications vs HEAD, plus untracked files. */
   dirtyFiles: number;
   /** Added lines across staged + unstaged changes vs HEAD. */
   dirtyAdditions: number;
@@ -1143,6 +1164,31 @@ export type AppServerThreadBrowserUsePresentation = {
   ambiguousSurface?: boolean;
 };
 
+export type AppServerThreadGuardianReviewDetail = {
+  reviewId: string;
+  threadId: string;
+  turnId?: string;
+  status: "in_progress" | "approved" | "denied" | "timed_out" | "aborted";
+  actionSummary: string;
+  riskLevel?: string;
+  userAuthorization?: string;
+  rationale?: string;
+  decisionSource?: string;
+  /**
+   * Serialized snake_case `GuardianAssessmentEvent` accepted by
+   * `thread/approveGuardianDeniedAction` when this denial is operator-overrideable.
+   */
+  approvalEvent?: Record<string, unknown>;
+};
+
+export type AppServerThreadImageGenerationDetail = {
+  status: string;
+  revisedPrompt?: string;
+  savedPath?: string;
+  transparentBackground?: boolean;
+  failureMessage?: string;
+};
+
 export type AppServerThreadActivityDetail = {
   id: string;
   kind: "read" | "write" | "command";
@@ -1155,6 +1201,8 @@ export type AppServerThreadActivityDetail = {
   command?: AppServerThreadCommandDetail;
   fileDiff?: AppServerThreadFileDiff;
   browserUse?: AppServerThreadBrowserUseDetail;
+  guardianReview?: AppServerThreadGuardianReviewDetail;
+  imageGeneration?: AppServerThreadImageGenerationDetail;
 };
 
 export type AppServerThreadActivityEntry = {
@@ -1242,11 +1290,38 @@ export type AppServerThreadReviewEntry = {
   turn?: AppServerThreadTurnMetadata;
 };
 
+export type AppServerThreadReasoningBodyRef = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  turnId?: string;
+  entryId: string;
+  revision: string;
+};
+
+export type AppServerThreadReasoningEntry = {
+  type: "reasoning";
+  id: string;
+  createdAt?: number;
+  completedAt?: number;
+  durationMs?: number;
+  status?: AppServerThreadActivityStatus;
+  summary: string[];
+  content: string[];
+  /** Bounded 1-line preview (<= 96 chars) supplied when the full body is deferred. */
+  preview?: string;
+  /** True when `summary` and `content` were stripped on the owner side and hydrate on expand. */
+  bodyDeferred?: boolean;
+  /** Owner-prepared collapsed reasoning history; resolve before expanding its body. */
+  bodyRef?: AppServerThreadReasoningBodyRef;
+  turn?: AppServerThreadTurnMetadata;
+};
+
 export type AppServerThreadEntry =
   | AppServerThreadMessageEntry
   | AppServerThreadActivityEntry
   | AppServerThreadPlanEntry
-  | AppServerThreadReviewEntry;
+  | AppServerThreadReviewEntry
+  | AppServerThreadReasoningEntry;
 
 export type AppServerThreadReplayPagination = {
   supportsPagination: boolean;
@@ -1256,7 +1331,11 @@ export type AppServerThreadReplayPagination = {
 
 export type AppServerThreadReplay = {
   /** Latest context occupancy; separate from billed token totals. */
-  contextWindow?: { usedTokens: number; modelContextWindow: number };
+  contextWindow?: {
+    usedTokens: number;
+    modelContextWindow: number;
+    cost?: { amount: number; currency: string };
+  };
   entries: AppServerThreadEntry[];
   messages: AppServerThreadMessage[];
   /** Native Codex nickname when a replay belongs to a delegated sub-agent. */
@@ -1761,9 +1840,11 @@ export const THREAD_DISPLAY_LEGACY_MAX_PAGE_ROWS = 50;
 /** Display resources have independent pages. Transcript loads never carry accounting ledgers. */
 export type ThreadDisplayRead = {
   subAgentLens?: SubAgentLens;
-  resource: "transcript" | "activity" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
+  resource: "transcript" | "activity" | "reasoning" | "accounting" | "pricing" | "tools" | "incident" | "subagents" | "subagent";
   /** Opt in only when the viewer supports resolving collapsed activity details. */
   deferActivityDetails?: boolean;
+  /** Opt in only when the viewer supports resolving collapsed reasoning bodies on expand. */
+  deferReasoningBodies?: boolean;
   /** New viewers load folded Pricing gate cards only on expansion. */
   deferPricingGates?: boolean;
   pricingGateGroup?: { usageLineId: string; filter: "primary" | "small" };
@@ -1773,6 +1854,11 @@ export type ThreadDisplayRead = {
     itemIds?: string[];
     /** Returns toolInvocationDetails only; the invocation's transcript group is unknown. */
     invocationItemId?: string;
+  };
+  /** Targeted single-entry reasoning body hydration (`resource: "reasoning"`). */
+  reasoning?: {
+    turnId?: string;
+    entryId: string;
   };
   firstWarningAt?: number;
   largeOutputThresholdChars?: number;
@@ -2740,6 +2826,71 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "item/fileChange/patchUpdated";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        changes: Array<{
+          path: string;
+          kind: unknown;
+          diff: string;
+        }>;
+      };
+    }
+  | {
+      method: "item/reasoning/textDelta";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        delta: string;
+        contentIndex: number;
+      };
+    }
+  | {
+      method: "item/reasoning/summaryTextDelta";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        delta: string;
+        summaryIndex: number;
+      };
+    }
+  | {
+      method: "item/reasoning/summaryPartAdded";
+      params: {
+        threadId: string;
+        turnId: string;
+        itemId: string;
+        summaryIndex: number;
+      };
+    }
+  | {
+      method: "hook/started" | "hook/completed";
+      params: {
+        threadId: string;
+        turnId?: string | null;
+        run: {
+          id: string;
+          eventName: string;
+          handlerType?: string;
+          executionMode?: string;
+          scope?: string;
+          sourcePath?: string;
+          source?: string;
+          status: string;
+          statusMessage?: string | null;
+          durationMs?: number | bigint | null;
+          entries?: Array<{
+            kind: string;
+            text: string;
+          }>;
+        };
+      };
+    }
+  | {
       method: "turn/requestApproval" | "review/requestApproval";
       params: AppServerPendingRequestNotification["params"];
     }
@@ -2798,6 +2949,14 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "mcpServer/elicitation/complete";
+      params: {
+        threadId: string;
+        elicitationId: string;
+        requestId?: string;
+      };
+    }
+  | {
       method: "thread/questionnaireActivity/updated";
       params: {
         threadId: string;
@@ -2833,6 +2992,8 @@ export type AppServerNotification =
         turnId?: string;
         usedTokens: number;
         modelContextWindow: number;
+        /** Optional provider-reported cumulative session cost (e.g. ACP `usage_update.cost`). */
+        cost?: { amount: number; currency: string };
         /** Ordinary live model calls omit this. Session readings may be cached. */
         source?: "compaction" | "session";
       };
@@ -3437,6 +3598,17 @@ export type AppServerNotification =
       };
     }
   | {
+      /** Snooze or early Unsnooze (including operator reply unsnooze). */
+      method: "thread/snooze/updated";
+      params: {
+        threadId: string;
+        /** Absent once the thread is unsnoozed. */
+        snoozedUntil?: number;
+        snoozedAt?: number;
+        threadIds?: string[];
+      };
+    }
+  | {
       method: "thread/pin/reordered";
       params: {
         pinnedRanks: Record<string, string>;
@@ -3568,6 +3740,13 @@ export type AppServerNotification =
     }
   | {
       method: "directory/settledCollapsed/updated";
+      params: {
+        directoryKey: string;
+        collapsed: boolean;
+      };
+    }
+  | {
+      method: "directory/snoozedCollapsed/updated";
       params: {
         directoryKey: string;
         collapsed: boolean;

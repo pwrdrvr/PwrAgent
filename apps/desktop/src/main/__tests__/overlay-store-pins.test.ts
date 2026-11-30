@@ -237,10 +237,10 @@ describe("SqliteOverlayStore — thread pins", () => {
     }
     await store.setThreadParent({ backend: "codex", threadId: "a", parentThreadId: "old" });
     expect((await store.getThreadOverlayState({ backend: "codex", threadId: "old" }))?.subthreadOrder)
-      .toEqual(["a", "b", "c"]);
+      .toEqual(["c", "b", "a"]);
     await store.setThreadParent({ backend: "codex", threadId: "b", parentThreadId: "new" });
     expect((await store.getThreadOverlayState({ backend: "codex", threadId: "old" }))?.subthreadOrder)
-      .toEqual(["a", "c"]);
+      .toEqual(["c", "a"]);
     expect((await store.getThreadOverlayState({ backend: "codex", threadId: "new" }))?.subthreadOrder)
       .toEqual(["b"]);
     await store.setThreadParent({ backend: "codex", threadId: "c" });

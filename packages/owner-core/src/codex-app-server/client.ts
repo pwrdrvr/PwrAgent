@@ -37,6 +37,13 @@ import { usageAccountKey } from "../usage-account-identity";
 import { nativeReviewTarget } from "@pwragent/shared/pull-request-review";
 import { ThreadListTextCache } from "./thread-list-text-cache";
 import { codexRequestCountsAsActivity, withCodexRequestActivity } from "./request-activity";
+import {
+  INITIAL_CODEX_SILENT_WATCHDOG_STATE,
+  evaluateCodexSilentWatchdog,
+  stepCodexSilentWatchdog,
+  type CodexSilentWatchdogDecision,
+  type CodexSilentWatchdogState,
+} from "./app-server-silent-watchdog";
 import { mkdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -88,14 +95,22 @@ import {
   type HelperModelId,
   type HelperModelResolution,
 } from "@pwragent/shared/helper-models";
+import {
+  buildCodexImageGenerationDetail,
+  buildCodexReasoningEntry,
+  buildCodexSleepDetail,
+  hasReasoningEntryText,
+} from "@pwragent/shared/codex-protocol-items";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import type {
+  AppServerApprovalPolicy,
   AppServerAvailableCommandSummary,
   AppServerFileInputItem,
   AppServerLocalFileInputItem,
   AppServerNotification,
   AppServerPendingRequestNotification,
+  AppServerReasoningSummary,
   AppServerThreadCommandDetail,
   AppServerThreadActivityDetail,
   AppServerThreadActivityEntry,
@@ -132,18 +147,31 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import type {
   AppServerCollaborationModeRequest,
+  CodexHookMetadataSummary,
+  CodexHooksListDirectoryEntry,
   CodexMcpInventoryDetail,
   CodexMcpServerSummary,
+  ListCodexHooksResponse,
 } from "@pwragent/shared/contracts/agent";
 import type {
   ClientRequest as CodexClientRequest,
+  CollaborationMode as CodexCollaborationMode,
   InitializeParams as CodexInitializeParams,
   InitializeResponse as CodexInitializeResponse,
   ReasoningEffort as CodexReasoningEffort,
+  ReasoningSummary as CodexReasoningSummary,
   ServerRequest as CodexServerRequest,
 } from "@pwrdrvr/codex-app-server-protocol";
 import type {
   ApprovalsReviewer,
+  ConfigBatchWriteParams as CodexConfigBatchWriteParams,
+  ConfigRequirementsReadResponse as CodexConfigRequirementsReadResponse,
+  ConfigWriteResponse as CodexConfigWriteResponse,
+  ConsumeAccountRateLimitResetCreditResponse as CodexConsumeAccountRateLimitResetCreditResponse,
+  HooksListResponse as CodexHooksListResponse,
+  ThreadSampleCancelParams as CodexThreadSampleCancelParams,
+  ThreadSampleParams as CodexThreadSampleParams,
+  ThreadSampleResponse as CodexThreadSampleResponse,
   TurnSettingsUpdateParams,
   TurnSettingsUpdateResponse,
   ConfigValueWriteParams as CodexConfigValueWriteParams,
@@ -376,10 +404,13 @@ const PASSIVE_CODEX_REQUESTS = new Set([
   "account/read",
   "account/usage/read",
   "config/read",
+  "configRequirements/read",
+  "hooks/list",
   "mcpServerStatus/list",
   "model/list",
   "server/capabilities/read",
   "skills/list",
+  "thread/backgroundTerminals/clean",
   "thread/backgroundTerminals/list",
   "thread/items/list",
   "thread/items/read",
@@ -391,7 +422,29 @@ const PASSIVE_CODEX_REQUESTS = new Set([
   "thread/unsubscribe",
 ]);
 
+/**
+ * High-volume or host-internal Codex notifications that PwrAgent does not
+ * consume. Declared via `initialize.capabilities.optOutNotificationMethods`
+ * so Codex suppresses them at the server instead of writing them over stdio.
+ * Note: `turn/diff/updated` is intentionally NOT opted out because PwrAgent
+ * uses it for live turn diff activity.
+ */
+export const DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS = [
+  "remoteControl/status/changed",
+  "thread/readState/changed",
+  "thread/queue/changed",
+  "project/changed",
+  "thread/project/updated",
+  "thread/prediction/updated",
+  "app/list/updated",
+  "fs/changed",
+] as const;
+
 export type CodexClientOptions = {
+  /** Override or extend `initialize.capabilities.optOutNotificationMethods`. */
+  optOutNotificationMethods?: readonly string[];
+  /** MCP extension settings declared in `initialize.capabilities.extensions`. */
+  extensions?: NonNullable<NonNullable<CodexInitializeParams["capabilities"]>["extensions"]>;
   /** A host can constrain ephemeral helpers independently of interactive turns. */
   helperExecutionPolicy?: { approvalPolicy: "never"; sandbox: "read-only" };
   /** Identify ephemeral titles to a host-owned Responses transport. */
@@ -456,7 +509,8 @@ export type CodexClientOptions = {
   /** Test seam: counts below the running app server for the idle recycle. */
   sampleAppServerProcessTree?: (
     process: CodexAppServerProcessInfo,
-  ) => Promise<{ childProcessCount?: number; openFdCount?: number }>;
+    options?: { includeDescendants?: boolean },
+  ) => Promise<{ childProcessCount?: number; openFdCount?: number; ownRssBytes?: number }>;
   /** Test seam for the idle recycle and idle-thread unsubscribe clock. */
   now?: () => number;
 };
@@ -670,8 +724,10 @@ const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>([
   "item/commandExecution/outputDelta",
   "item/commandExecution/terminalInteraction",
   "item/fileChange/outputDelta",
+  "item/fileChange/patchUpdated",
   "item/autoApprovalReview/started",
   "item/autoApprovalReview/completed",
+  "autoApprovalReview/strictReviewRequired",
   "guardianWarning",
   "hook/started",
   "hook/completed",
@@ -680,6 +736,7 @@ const GENERATED_CODEX_NOTIFICATION_METHODS = new Set<string>([
   "model/safetyBuffering/updated",
   "model/rerouted",
   "model/verification",
+  "windows/worldWritableWarning",
 ]);
 const GENERATED_CODEX_SERVER_REQUEST_METHODS = new Set<CodexServerRequestMethod>([
   "item/commandExecution/requestApproval",
@@ -1479,11 +1536,17 @@ function normalizePendingRequestNotification(
 ): AppServerPendingRequestNotification {
   const record = asRecord(params) ?? {};
   const metadata = extractRequestMetadata(params);
+  const normalizedMode =
+    method === "mcpServer/elicitation/request"
+    && (record.mode === "openai/form" || record.mode === "openaiForm")
+      ? "form"
+      : undefined;
 
   return {
     method,
     params: {
       ...record,
+      ...(normalizedMode ? { mode: normalizedMode } : {}),
       ...(metadata.threadId ? { threadId: metadata.threadId } : {}),
       ...(metadata.turnId ? { turnId: metadata.turnId } : {}),
       requestId: metadata.requestId ?? String(rpcId ?? `${method}-request`),
@@ -1700,6 +1763,41 @@ function normalizeGoalNotification(
   }
 }
 
+function normalizeWindowsWorldWritableWarningNotification(
+  record: Record<string, unknown>,
+): AppServerNotification {
+  const samplePaths = Array.isArray(record.samplePaths)
+    ? record.samplePaths.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+    : [];
+  const extraCount = typeof record.extraCount === "number" && Number.isFinite(record.extraCount) && record.extraCount > 0
+    ? Math.floor(record.extraCount)
+    : 0;
+  const failedScan = record.failedScan === true;
+  const parts: string[] = [];
+  if (failedScan) {
+    parts.push("Windows sandbox warning: could not finish scanning workspace for world-writable directories.");
+  } else {
+    parts.push("Windows sandbox warning: world-writable directories detected.");
+  }
+  if (samplePaths.length > 0) {
+    const suffix = extraCount > 0 ? ` (+${extraCount} more)` : "";
+    parts.push(`Paths: ${samplePaths.join(", ")}${suffix}`);
+  } else if (extraCount > 0) {
+    parts.push(`${extraCount} additional path${extraCount === 1 ? "" : "s"} affected.`);
+  }
+  return {
+    method: "warning",
+    params: {
+      ...(typeof record.threadId === "string" ? { threadId: record.threadId } : {}),
+      message: parts.join(" "),
+      source: "windows/worldWritableWarning",
+      samplePaths,
+      extraCount,
+      failedScan,
+    },
+  };
+}
+
 function normalizeServerNotification(
   method: string,
   params: unknown,
@@ -1734,6 +1832,9 @@ function normalizeServerNotification(
       method: "thread/rewound",
       params: { threadId: record.threadId, updatedAt: Date.now() },
     };
+  }
+  if (method === "windows/worldWritableWarning") {
+    return normalizeWindowsWorldWritableWarningNotification(record);
   }
   if (method === "guardianWarning" && typeof record.message === "string") {
     return { method: "warning", params: {
@@ -4479,8 +4580,165 @@ function isActivityItemType(itemType: string | undefined): boolean {
     normalized === "subagentactivity" ||
     normalized === "websearch" ||
     normalized === "imageview" ||
-    normalized === "imagegeneration"
+    normalized === "imagegeneration" ||
+    normalized === "sleep"
   );
+}
+
+const MAX_COMPACTION_DETAIL_LABEL_CHARS = 4_000;
+
+function readContextCompactionErrorText(record: Record<string, unknown>): string | undefined {
+  return (
+    pickString(record, ["error"]) ??
+    pickString(asRecord(record.error) ?? {}, ["message", "text"])
+  );
+}
+
+function readContextCompactionDetailText(record: Record<string, unknown>): string | undefined {
+  return pickString(record, ["summary", "message", "text"]);
+}
+
+function extractContextCompactionItemFromReplayItem(
+  item: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (normalizeItemType(pickString(item, ["type"])) === "contextcompaction") {
+    return item;
+  }
+
+  for (const key of ["payload", "item", "responseItem", "response_item"]) {
+    const nestedItem = asRecord(item[key]);
+    if (
+      !nestedItem ||
+      normalizeItemType(pickString(nestedItem, ["type"])) !== "contextcompaction"
+    ) {
+      continue;
+    }
+
+    const id =
+      pickString(nestedItem, ["id", "itemId", "item_id"]) ??
+      pickString(item, ["id", "itemId", "item_id"]);
+    const status =
+      pickString(nestedItem, ["status"]) ??
+      pickString(item, ["status"]);
+    const error =
+      readContextCompactionErrorText(nestedItem) ??
+      readContextCompactionErrorText(item);
+    const detailText =
+      readContextCompactionDetailText(nestedItem) ??
+      readContextCompactionDetailText(item);
+    const createdAt = timestampFromRecord(nestedItem);
+
+    return {
+      type: nestedItem.type,
+      ...(id ? { id } : {}),
+      ...(status ? { status } : {}),
+      ...(error ? { error } : {}),
+      ...(detailText ? { summary: detailText } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+    };
+  }
+
+  return undefined;
+}
+
+function normalizeContextCompactionStatus(
+  value: string | undefined
+): AppServerThreadActivityStatus {
+  const normalized = value?.trim().replace(/[-_\s]/g, "").toLowerCase();
+  if (normalized === "inprogress" || normalized === "running" || normalized === "started") {
+    return "in_progress";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "failed";
+  }
+  if (
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "interrupted" ||
+    normalized === "aborted"
+  ) {
+    return "cancelled";
+  }
+  return "completed";
+}
+
+function allocateUniqueEntryId(
+  baseId: string,
+  usedEntryIds: Set<string>,
+  nextIdSuffixByBase: Map<string, number>
+): string {
+  if (!usedEntryIds.has(baseId)) {
+    usedEntryIds.add(baseId);
+    return baseId;
+  }
+  let suffix = nextIdSuffixByBase.get(baseId) ?? 2;
+  let candidate = `${baseId}-${suffix}`;
+  while (usedEntryIds.has(candidate)) {
+    suffix += 1;
+    candidate = `${baseId}-${suffix}`;
+  }
+  nextIdSuffixByBase.set(baseId, suffix + 1);
+  usedEntryIds.add(candidate);
+  return candidate;
+}
+
+function summarizeContextCompactionActivity(
+  item: Record<string, unknown>,
+  createdAt?: number,
+  turn?: AppServerThreadTurnMetadata,
+  fallbackIndex = 1,
+  usedEntryIds?: Set<string>,
+  nextIdSuffixByBase?: Map<string, number>
+): AppServerThreadActivityEntry {
+  const status = normalizeContextCompactionStatus(pickString(item, ["status"]));
+  const summary =
+    status === "completed"
+      ? "Compacted context"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Compacting context";
+  const rawId = pickString(item, ["id", "itemId", "item_id"]);
+  const baseId = rawId
+    ? `context-compaction-${rawId}`
+    : `context-compaction-${turn?.id ? `${turn.id}-` : ""}${fallbackIndex}`;
+  const id =
+    usedEntryIds && nextIdSuffixByBase
+      ? allocateUniqueEntryId(baseId, usedEntryIds, nextIdSuffixByBase)
+      : baseId;
+  const errorText = status === "failed" ? readContextCompactionErrorText(item) : undefined;
+  const detailText = readContextCompactionDetailText(item);
+  const rawLabel =
+    errorText ??
+    detailText ??
+    (status === "completed"
+      ? "Older context was summarized"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Summarizing conversation history");
+  const label = truncateActivityText(rawLabel, MAX_COMPACTION_DETAIL_LABEL_CHARS);
+  const entryCreatedAt = createdAt ?? timestampFromRecord(item);
+
+  return {
+    type: "activity",
+    id,
+    summary,
+    ...(entryCreatedAt !== undefined ? { createdAt: entryCreatedAt } : {}),
+    status,
+    ...(status === "failed" ? { tone: "warning" as const } : {}),
+    details: [
+      {
+        id: `${id}:detail`,
+        kind: "read",
+        label,
+        status,
+      },
+    ],
+    ...(turn ? { turn } : {}),
+  };
 }
 
 function extractActivityItemFromReplayItem(
@@ -5238,12 +5496,29 @@ function summarizeActivityItems(
       continue;
     }
 
+    if (normalizedItemType === "imagegeneration") {
+      toolCalls += 1;
+      pushActivityDetail(
+        details,
+        detailsByKey,
+        buildCodexImageGenerationDetail(item, {
+          toFileUrl: (absolutePath) => pathToFileURL(absolutePath).toString(),
+        }),
+      );
+      continue;
+    }
+
+    if (normalizedItemType === "sleep") {
+      toolCalls += 1;
+      pushActivityDetail(details, detailsByKey, buildCodexSleepDetail(item));
+      continue;
+    }
+
     if (
       normalizedItemType === "mcptoolcall" ||
       normalizedItemType === "dynamictoolcall" ||
       normalizedItemType === "websearch" ||
-      normalizedItemType === "imageview" ||
-      normalizedItemType === "imagegeneration"
+      normalizedItemType === "imageview"
     ) {
       const browserUse =
         normalizedItemType === "mcptoolcall"
@@ -5706,6 +5981,12 @@ function extractThreadEntries(
   }
 
   const entries: AppServerThreadEntry[] = [];
+  const usedEntryIds = new Set<string>();
+  const nextIdSuffixByBase = new Map<string, number>();
+  const pushEntry = (entry: AppServerThreadEntry): void => {
+    usedEntryIds.add(entry.id);
+    entries.push(entry);
+  };
   const nativeReviewTurnIds = collectNativeReviewTurnIds(turns);
 
   for (const turn of turns) {
@@ -5751,7 +6032,7 @@ function extractThreadEntries(
       pendingActivityById.clear();
       pendingActivityCreatedAt = undefined;
       if (activity) {
-        entries.push(activity);
+        pushEntry(activity);
       }
     };
 
@@ -5781,7 +6062,7 @@ function extractThreadEntries(
           (role === "assistant"
             ? phase === "final" ? turnMetadata?.completedAt : undefined
             : isOpeningPrompt ? createdAt : undefined);
-        entries.push({
+        pushEntry({
           type: "message",
           id:
             pickString(item, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
@@ -5797,10 +6078,23 @@ function extractThreadEntries(
         continue;
       }
 
+      if (normalizeItemType(pickString(item, ["type"])) === "reasoning") {
+        const reasoningEntry = buildCodexReasoningEntry(item, {
+          createdAt: itemCreatedAt,
+          status: "completed",
+          turn: turnMetadata,
+        });
+        if (reasoningEntry && hasReasoningEntryText(reasoningEntry)) {
+          flushActivityItems();
+          pushEntry(reasoningEntry);
+        }
+        continue;
+      }
+
       const planEntry = extractPlanEntryFromItem(item, itemCreatedAt, turnMetadata);
       if (planEntry) {
         flushActivityItems();
-        entries.push(planEntry);
+        pushEntry(planEntry);
         continue;
       }
 
@@ -5820,7 +6114,7 @@ function extractThreadEntries(
                 })
               )
             : undefined;
-        entries.push(
+        pushEntry(
           assistantReviewText
             ? {
                 ...reviewEntry,
@@ -5843,7 +6137,23 @@ function extractThreadEntries(
       );
       if (tokenUsageActivity) {
         flushActivityItems();
-        entries.push(tokenUsageActivity);
+        pushEntry(tokenUsageActivity);
+        continue;
+      }
+
+      const compactionItem = extractContextCompactionItemFromReplayItem(item);
+      if (compactionItem) {
+        flushActivityItems();
+        pushEntry(
+          summarizeContextCompactionActivity(
+            compactionItem,
+            itemCreatedAt,
+            turnMetadata,
+            turnMetadata?.id ? itemIndex + 1 : entries.length + 1,
+            usedEntryIds,
+            nextIdSuffixByBase
+          )
+        );
         continue;
       }
 
@@ -5892,7 +6202,7 @@ function extractThreadEntries(
         })
       : undefined;
     if (blockEntry) {
-      entries.push(blockEntry);
+      pushEntry(blockEntry);
     }
   }
 
@@ -6760,6 +7070,20 @@ function isLiveTurnActivityMethod(rawMethod: string, normalizedMethod: string): 
     || LIVE_TURN_ACTIVITY_METHODS.has(normalizedMethod);
 }
 
+const CODEX_APP_SERVER_SILENT_HANG_MESSAGE =
+  "Codex stopped responding after accepting this turn. Send your message again to continue on a fresh app server.";
+
+/** Post-acceptance turn events that prove Codex made real progress on a turn. */
+function isCodexTurnProgressNotification(method: string): boolean {
+  return method.startsWith("item/")
+    || method === "thread/tokenUsage/updated"
+    || method === "turn/diff/updated"
+    || method === "turn/plan/updated"
+    || method === "turn/modelRerouted"
+    || method === "turn/verificationRequested"
+    || method === "thread/compacted";
+}
+
 function isRequestTimeoutError(error: unknown, method: string): boolean {
   const text = error instanceof Error ? error.message : String(error);
   return text.toLowerCase().includes(`json-rpc timeout: ${method.toLowerCase()}`);
@@ -6992,15 +7316,11 @@ function mergeThreadSummaries(
 
 function mergeArchivedThreadMetadata(params: {
   activeThreads: RawCodexThreadSummary[];
-  archivedThreads: RawCodexThreadSummary[];
+  archivedById: ReadonlyMap<string, RawCodexThreadSummary>;
 }): RawCodexThreadSummary[] {
-  const archivedById = new Map(
-    params.archivedThreads.map((thread) => [thread.id, thread] as const)
-  );
-
   return params.activeThreads
     .map((thread) => {
-      const archived = archivedById.get(thread.id);
+      const archived = params.archivedById.get(thread.id);
       if (!archived) {
         return thread;
       }
@@ -7112,9 +7432,24 @@ function normalizeCodexReasoningEffort(
   return undefined;
 }
 
+function normalizeCodexReasoningSummary(
+  value: AppServerReasoningSummary | string | undefined,
+): CodexReasoningSummary | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (
+    normalized === "auto"
+    || normalized === "concise"
+    || normalized === "detailed"
+    || normalized === "none"
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
 function applyApprovalReviewer(
   payload: Pick<CodexThreadStartParams, "approvalsReviewer">,
-  params: { approvalsReviewer?: ApprovalsReviewer; approvalPolicy?: string; sandbox?: string },
+  params: { approvalsReviewer?: ApprovalsReviewer; approvalPolicy?: AppServerApprovalPolicy; sandbox?: string },
   compatibility: CodexProtocolCompatibility,
 ): void {
   if (params.approvalsReviewer === "auto_review") {
@@ -7138,7 +7473,7 @@ function buildThreadStartPayload(params: {
   baseInstructions?: CodexThreadStartParams["baseInstructions"];
   developerInstructions?: string;
   model?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   approvalsReviewer?: ApprovalsReviewer;
   sandbox?: string;
   serviceTier?: string | null;
@@ -7319,19 +7654,29 @@ function isShellEnvironmentVariableName(value: string): boolean {
 
 function buildThreadForkPayload(params: {
   threadId: string;
+  lastTurnId?: string;
+  beforeTurnId?: string;
   path?: string;
   cwd?: string;
   model?: string;
-  approvalPolicy?: string;
+  modelProvider?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   approvalsReviewer?: ApprovalsReviewer;
   sandbox?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  deferGoalContinuation?: boolean;
   codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
   config?: CodexThreadForkParams["config"];
   bundledToolsDirectory?: string;
   buildShellEnvironment?: CodexClientHost["buildShellEnvironment"];
 }, compatibility: CodexProtocolCompatibility): CodexThreadForkPayload {
+  const lastTurnId = params.lastTurnId?.trim();
+  const beforeTurnId = params.beforeTurnId?.trim();
+  if (lastTurnId && beforeTurnId) {
+    throw new Error("thread/fork cannot specify both lastTurnId and beforeTurnId.");
+  }
+
   const base: CodexThreadForkPayload = {
     threadId: params.threadId,
     excludeTurns: true,
@@ -7341,6 +7686,12 @@ function buildThreadForkPayload(params: {
     base.persistExtendedHistory = false;
   }
 
+  if (lastTurnId) {
+    base.lastTurnId = lastTurnId;
+  }
+  if (beforeTurnId) {
+    base.beforeTurnId = beforeTurnId;
+  }
   if (params.path?.trim()) {
     base.path = params.path.trim();
   }
@@ -7351,6 +7702,12 @@ function buildThreadForkPayload(params: {
   }
   if (params.model?.trim()) {
     base.model = params.model.trim();
+  }
+  if (params.modelProvider?.trim()) {
+    base.modelProvider = params.modelProvider.trim();
+  }
+  if (params.deferGoalContinuation === true) {
+    base.deferGoalContinuation = true;
   }
 
   const approvalPolicy = normalizeCompatibleApprovalPolicy(
@@ -7389,7 +7746,7 @@ function buildThreadResumePayloads(params: {
   threadId: string;
   cwd?: string;
   model?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   approvalsReviewer?: ApprovalsReviewer;
   sandbox?: string;
   serviceTier?: string | null;
@@ -7493,7 +7850,11 @@ function buildCollaborationModeOverrides(params: {
   collaborationMode?: AppServerCollaborationModeRequest;
   fallbackModel?: string;
   fallbackReasoningEffort?: string;
-}): { model: string; effort: CodexReasoningEffort | null } | undefined {
+}): {
+  model: string;
+  effort: CodexReasoningEffort | null;
+  collaborationMode: CodexCollaborationMode;
+} | undefined {
   if (!params.collaborationMode) {
     return undefined;
   }
@@ -7507,9 +7868,21 @@ function buildCollaborationModeOverrides(params: {
     normalizeCodexReasoningEffort(settings.reasoningEffort) ??
     normalizeCodexReasoningEffort(params.fallbackReasoningEffort) ??
     null;
+  const developerInstructions =
+    typeof settings.developerInstructions === "string"
+      ? settings.developerInstructions
+      : null;
   return {
     model,
     effort: reasoningEffort,
+    collaborationMode: {
+      mode: params.collaborationMode.mode,
+      settings: {
+        model,
+        reasoning_effort: reasoningEffort,
+        developer_instructions: developerInstructions,
+      },
+    },
   };
 }
 
@@ -7531,6 +7904,14 @@ function toCodexUserInput(
     return {
       type: "image",
       url: input.url,
+    };
+  }
+
+  if (input.type === "skill") {
+    return {
+      type: "skill",
+      name: input.name,
+      path: input.path,
     };
   }
 
@@ -7633,6 +8014,7 @@ function formatCodexFileReference(
 
 function buildTurnStartPayload(params: {
   threadId: string;
+  clientUserMessageId?: string;
   additionalContext?: CodexTurnStartParams["additionalContext"];
   parentTurnId?: string;
   rootTurnId?: string;
@@ -7640,9 +8022,10 @@ function buildTurnStartPayload(params: {
   cwd?: string;
   model?: string;
   reasoningEffort?: string;
+  reasoningSummary?: AppServerReasoningSummary;
   serviceTier?: string | null;
   fastMode?: boolean;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   approvalsReviewer?: ApprovalsReviewer;
   sandbox?: string;
   sandboxPolicy?: CodexSandboxPolicy;
@@ -7654,6 +8037,9 @@ function buildTurnStartPayload(params: {
   const base: CodexTurnStartPayload = {
     threadId: params.threadId,
     input: params.input,
+    ...(params.clientUserMessageId?.trim()
+      ? { clientUserMessageId: params.clientUserMessageId.trim() }
+      : {}),
     ...(params.additionalContext ? { additionalContext: params.additionalContext } : {}),
   };
 
@@ -7671,6 +8057,10 @@ function buildTurnStartPayload(params: {
   const reasoningEffort = normalizeCodexReasoningEffort(params.reasoningEffort);
   if (reasoningEffort) {
     base.effort = reasoningEffort;
+  }
+  const reasoningSummary = normalizeCodexReasoningSummary(params.reasoningSummary);
+  if (reasoningSummary) {
+    base.summary = reasoningSummary;
   }
   const serviceTier = normalizeCodexServiceTier(resolveCodexServiceTier(params));
   if (serviceTier !== undefined) {
@@ -7700,6 +8090,7 @@ function buildTurnStartPayload(params: {
   if (collaborationOverrides) {
     base.model = collaborationOverrides.model;
     base.effort = collaborationOverrides.effort;
+    base.collaborationMode = collaborationOverrides.collaborationMode;
   }
 
   return base;
@@ -7947,6 +8338,7 @@ async function requestWithFallbacks(params: {
   timeoutMs: number;
   deadlineAt?: number;
   listingPage?: number;
+  onFallback?: () => void;
 }): Promise<unknown> {
   let lastError: unknown;
   let attempt = 0;
@@ -7960,10 +8352,12 @@ async function requestWithFallbacks(params: {
       try {
         attempt += 1;
         const request = () => params.client.request(method, payload, timeoutMs, params.diagnostics);
-        return await (method === "thread/list"
+        const result = await (method === "thread/list"
           ? params.listingDiagnostics?.trace("provider-rpc", { caller: params.diagnostics?.callerReason, page: params.listingPage, attempt,
             ...(attempt > 1 ? { reason: "provider-fallback" } : {}) }, request) ?? request()
           : request());
+        if (attempt > 1) params.onFallback?.();
+        return result;
       } catch (error) {
         lastError = error;
         if (!isMethodUnavailableError(error, method)) {
@@ -7977,6 +8371,7 @@ async function requestWithFallbacks(params: {
 }
 
 type ThreadPageWalk<T> = { threads: T[]; cursorExhausted: boolean };
+type RawThreadInventory = ThreadPageWalk<RawCodexThreadSummary> & { exactCursorExhaustion: boolean };
 
 async function requestThreadListPages(params: {
   listingDiagnostics: CodexListingDiagnostics;
@@ -7993,7 +8388,7 @@ async function requestThreadListPages(params: {
   deadlineAt?: number;
   sourceKinds?: CodexThreadListParams["sourceKinds"];
   ancestorThreadId?: string;
-}): Promise<ThreadPageWalk<RawCodexThreadSummary>> {
+}): Promise<RawThreadInventory> {
   const pages: RawCodexThreadSummary[] = [];
   const seenCursors = new Set<string>();
   const startedAt = Date.now();
@@ -8003,6 +8398,8 @@ async function requestThreadListPages(params: {
   let previewBytes = 0;
   let rawThreadCount = 0;
   let terminalReason: "max-pages" | "no-next-cursor" | "repeated-cursor" | undefined;
+  let exactCursorChain = true;
+  const onFallback = () => { exactCursorChain = false; };
   let cursor: string | undefined;
   const requestedLimit = params.limit ?? 50;
   const maxPagesLimit =
@@ -8027,6 +8424,7 @@ async function requestThreadListPages(params: {
       deadlineAt: params.deadlineAt,
       listingPage: pageCount + 1,
       listingDiagnostics: params.listingDiagnostics,
+      onFallback,
     });
     const page = extractThreadListPage(result, params.textCache);
     pages.push(...page.threads);
@@ -8040,6 +8438,8 @@ async function requestThreadListPages(params: {
     }
 
     const nextCursor = page.nextCursor?.trim();
+    const protocolCursor = asRecord(result)?.nextCursor;
+    exactCursorChain &&= nextCursor ? protocolCursor === nextCursor : protocolCursor === null;
     if (!nextCursor) {
       terminalReason = "no-next-cursor";
       break;
@@ -8074,7 +8474,8 @@ async function requestThreadListPages(params: {
     terminalReason,
   });
 
-  return { threads: mergedThreads, cursorExhausted: terminalReason === "no-next-cursor" };
+  const cursorExhausted = terminalReason === "no-next-cursor";
+  return { threads: mergedThreads, cursorExhausted, exactCursorExhaustion: cursorExhausted && exactCursorChain };
 }
 
 /**
@@ -8151,6 +8552,7 @@ export class CodexAppServerClient {
   private lastAppServerActivityAt: number;
   /** Requests from Codex (approvals, user input, tool calls) not yet answered. */
   private pendingServerRequests = 0;
+  private silentWatchdog: CodexSilentWatchdogState = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
   private recycleStatus: CodexAppServerRecycleStatus = { recycleCount: 0 };
   /** A newer app server generation replaced this one; it never starts again. */
   private retired = false;
@@ -8168,6 +8570,7 @@ export class CodexAppServerClient {
   /** Requests from Codex (approvals, user input, tool calls) per thread. */
   private readonly pendingServerRequestsByThread = new Map<string, number>();
   private threadUnsubscribeUnsupported = false;
+  private backgroundTerminalsCleanUnsupported = false;
   // A restricted resume can leave its config installed even if the turn is
   // refused or its start result is lost. Only a proven ordinary reload clears it.
   private readonly factoryConfiguredThreads = new Set<string>();
@@ -8186,14 +8589,13 @@ export class CodexAppServerClient {
   ) => Promise<ThreadDirectoryEnrichment>;
   private readonly archivedThreadMetadataByFilter = new Map<
     string,
-    RawCodexThreadSummary[]
+    { refreshedAt: number; rows: ReadonlyMap<string, RawCodexThreadSummary> }
   >();
   private readonly archivedThreadMetadataInFlightByFilter = new Map<
     string,
-    { generation: number; pending: Promise<RawCodexThreadSummary[]> }
+    { generation: number; pending: Promise<void> }
   >();
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
-  private readonly archivedThreadMetadataLastRefreshByFilter = new Map<string, number>();
   private initialized = false;
   private tokenMiserActivationNegotiated = false;
   private initializationPromise: Promise<void> | null = null;
@@ -8223,7 +8625,7 @@ export class CodexAppServerClient {
   >();
   private readonly threadListTextCache = new ThreadListTextCache();
   private readonly pendingThreadListings = new Map<string, Promise<ThreadPageWalk<AppServerThreadSummary>>>();
-  private readonly pendingThreadInventories = new Map<string, Promise<ThreadPageWalk<RawCodexThreadSummary>>>();
+  private readonly pendingThreadInventories = new Map<string, Promise<RawThreadInventory>>();
   private activeThreadListingGeneration = 0;
   private archivedThreadListingGeneration = 0;
   private readonly threadListingInvalidations = new WeakSet<AppServerNotification>();
@@ -8400,7 +8802,12 @@ export class CodexAppServerClient {
           })
         : host.enrichThreadDirectory);
     this.rawConnection.setNotificationHandler(async (method, rawParams) => {
-      this.lastAppServerActivityAt = this.now();
+      const receivedAt = this.now();
+      this.lastAppServerActivityAt = receivedAt;
+      this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+        kind: "inbound-activity",
+        now: receivedAt,
+      });
       const params = this.modelProviderTranslator
         ? this.modelProviderTranslator.translateNotification(method, rawParams)
         : rawParams;
@@ -8501,6 +8908,11 @@ export class CodexAppServerClient {
         this.subscribedThreads.delete(helperThreadId);
         this.keptSubAgentThreads.delete(helperThreadId);
         this.noteThreadUnloaded(helperThreadId);
+        this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+          kind: "turn-ended",
+          threadId: helperThreadId,
+          now: this.now(),
+        });
       } else if (helperThreadId && this.subscribedThreads.has(helperThreadId)) {
         this.subscribedThreads.set(helperThreadId, this.now());
       }
@@ -8559,6 +8971,36 @@ export class CodexAppServerClient {
           this.runningTurnIdsByThread.set(turnMetadata.threadId, observedTurnId);
         } else if (normalized.method === "turn/completed" || normalized.method === "turn/failed") {
           this.runningTurnIdsByThread.delete(turnMetadata.threadId);
+        }
+      }
+      if (turnMetadata.threadId) {
+        const observedAt = this.now();
+        if (normalized.method === "turn/safetyBuffering/updated") {
+          const buffering = asRecord(normalized.params)?.buffering === true;
+          this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+            kind: "turn-safety-buffering",
+            threadId: turnMetadata.threadId,
+            buffering,
+            now: observedAt,
+          });
+        } else if (
+          normalized.method === "turn/completed"
+          || normalized.method === "turn/failed"
+          || normalized.method === "turn/cancelled"
+        ) {
+          this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+            kind: "turn-ended",
+            threadId: turnMetadata.threadId,
+            ...(observedTurnId ? { turnId: observedTurnId } : {}),
+            now: observedAt,
+          });
+        } else if (isCodexTurnProgressNotification(normalized.method)) {
+          this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+            kind: "turn-progress",
+            threadId: turnMetadata.threadId,
+            ...(observedTurnId ? { turnId: observedTurnId } : {}),
+            now: observedAt,
+          });
         }
       }
       if (isLiveTurnActivityMethod(method, normalized.method)) {
@@ -8634,10 +9076,16 @@ export class CodexAppServerClient {
       throw new Error(`No desktop request handler registered for ${method}`);
     };
     this.rawConnection.setRequestHandler(async (method, params, rpcId) => {
-      this.lastAppServerActivityAt = this.now();
+      const requestOpenedAt = this.now();
+      this.lastAppServerActivityAt = requestOpenedAt;
       this.pendingServerRequests += 1;
       // A thread waiting on the operator must stay loaded to hear the answer.
       const threadId = extractRequestMetadata(params).threadId;
+      this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+        kind: "server-request-opened",
+        ...(threadId ? { threadId } : {}),
+        now: requestOpenedAt,
+      });
       if (threadId) {
         this.pendingServerRequestsByThread.set(
           threadId,
@@ -8647,13 +9095,18 @@ export class CodexAppServerClient {
       try {
         return await handleServerRequest(method, params, rpcId);
       } finally {
+        const requestResolvedAt = this.now();
         this.pendingServerRequests -= 1;
-        this.lastAppServerActivityAt = this.now();
+        this.lastAppServerActivityAt = requestResolvedAt;
+        this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+          kind: "server-request-resolved",
+          now: requestResolvedAt,
+        });
         if (threadId) {
           const remaining = (this.pendingServerRequestsByThread.get(threadId) ?? 1) - 1;
           if (remaining > 0) this.pendingServerRequestsByThread.set(threadId, remaining);
           else this.pendingServerRequestsByThread.delete(threadId);
-          if (this.subscribedThreads.has(threadId)) this.subscribedThreads.set(threadId, this.now());
+          if (this.subscribedThreads.has(threadId)) this.subscribedThreads.set(threadId, requestResolvedAt);
         }
       }
     });
@@ -8775,6 +9228,17 @@ export class CodexAppServerClient {
         return "kept";
       }
       if (!isIdle(threadId)) return "kept";
+      if (!this.backgroundTerminalsCleanUnsupported) {
+        try {
+          await this.rawConnection.request("thread/backgroundTerminals/clean", { threadId }, timeoutMs);
+        } catch (error) {
+          if (isMethodUnavailableError(error, "thread/backgroundTerminals/clean")) {
+            this.backgroundTerminalsCleanUnsupported = true;
+          }
+          // Best-effort cleanup on unload: older Codex builds lack this method,
+          // and a failed terminal sweep must never block releasing the thread.
+        }
+      }
       try {
         await this.rawConnection.request("thread/unsubscribe", { threadId }, timeoutMs);
       } catch (error) {
@@ -8957,19 +9421,35 @@ export class CodexAppServerClient {
 
   /**
    * The running app server's age and what it has started, or `undefined`
-   * when none is running. It never starts Codex.
+   * when none is running. It never starts Codex. When `minUptimeMs` is
+   * provided and the process is younger than that floor, returns the uptime
+   * without spawning OS process-sampling helpers.
    */
-  async readAppServerProcessSample(): Promise<CodexAppServerProcessSample | undefined> {
+  async readAppServerProcessSample(options?: {
+    includeDescendants?: boolean;
+    minUptimeMs?: number;
+  }): Promise<CodexAppServerProcessSample | undefined> {
     const info = this.initialized ? this.transport.getProcessInfo?.() : undefined;
     if (!info) return undefined;
     const sampledAt = this.now();
-    const counts = await (this.options.sampleAppServerProcessTree ?? this.host.sampleAppServerProcessTree)(info)
-      .catch(() => ({}));
+    const uptimeMs = Math.max(0, sampledAt - info.startedAt);
+    if (options?.minUptimeMs !== undefined && uptimeMs < options.minUptimeMs) {
+      return {
+        pid: info.pid,
+        startedAt: info.startedAt,
+        sampledAt,
+        uptimeMs,
+      };
+    }
+    const counts = await (this.options.sampleAppServerProcessTree ?? this.host.sampleAppServerProcessTree)(
+      info,
+      { includeDescendants: options?.includeDescendants ?? true },
+    ).catch(() => ({}));
     return {
       pid: info.pid,
       startedAt: info.startedAt,
       sampledAt,
-      uptimeMs: Math.max(0, sampledAt - info.startedAt),
+      uptimeMs,
       ...counts,
     };
   }
@@ -9028,7 +9508,7 @@ export class CodexAppServerClient {
     const idleSince = this.lastAppServerActivityAt;
     const idleMs = this.now() - idleSince;
     if (idleMs < params.settings.idleMs) return { kind: "not-idle", idleMs };
-    const sample = await this.readAppServerProcessSample();
+    const sample = await this.readAppServerProcessSample({ minUptimeMs: params.settings.minUptimeMs });
     if (!sample) return { kind: "not-running" };
     const reasons = decideCodexAppServerRecycle(params.settings, sample);
     if (reasons.length === 0) return { kind: "healthy", sample };
@@ -9062,6 +9542,7 @@ export class CodexAppServerClient {
           ? { childProcessCount: sample.childProcessCount }
           : {}),
         ...(sample.openFdCount !== undefined ? { openFdCount: sample.openFdCount } : {}),
+        ...(sample.ownRssBytes !== undefined ? { ownRssBytes: sample.ownRssBytes } : {}),
         ...(stop ? { orphansReaped: stop.orphansReaped } : {}),
       };
       this.host.logger.info("Codex app server recycled while idle", record);
@@ -9195,6 +9676,53 @@ export class CodexAppServerClient {
     }
   }
 
+  /**
+   * Inspects the accepted-turn silent-hang watchdog without side effects.
+   * Never starts Codex and never interrupts active turns.
+   */
+  inspectAppServerSilentWatchdog(params: { timeoutMs: number }): CodexSilentWatchdogDecision {
+    if (!this.initialized || this.pendingCloses > 0 || this.retired || this.restartStatus.stopped) {
+      return { kind: "healthy" };
+    }
+    return evaluateCodexSilentWatchdog({
+      state: this.silentWatchdog,
+      now: this.now(),
+      timeoutMs: params.timeoutMs,
+    });
+  }
+
+  /**
+   * Closes a Codex app server that is still silently hung after accepting one
+   * or more turns, failing those hung turns cleanly so they do not stay stuck
+   * indefinitely. Re-evaluates the watchdog right before closing so any turn
+   * that resumed activity in the meantime stays untouched.
+   */
+  async retireHungAppServer(params: {
+    timeoutMs: number;
+    markRetired?: boolean;
+  }): Promise<{ kind: "retired"; hungTurns: number } | { kind: "healthy" }> {
+    const decision = this.inspectAppServerSilentWatchdog({ timeoutMs: params.timeoutMs });
+    if (decision.kind !== "silent-hang") return { kind: "healthy" };
+    const info = this.transport.getProcessInfo?.();
+    const hungTurnMap = new Map<string, string>();
+    for (const hung of decision.hungTurns) {
+      hungTurnMap.set(hung.threadId, hung.turnId);
+    }
+    for (const [threadId, turnId] of this.runningTurnIdsByThread) {
+      if (!hungTurnMap.has(threadId)) hungTurnMap.set(threadId, turnId);
+    }
+    const failedTurns = [...hungTurnMap];
+    if (params.markRetired) this.retired = true;
+    this.host.logger.warn("Codex app server silently hung after accepting turn; recycling", {
+      ...(info ? { pid: info.pid, uptimeMs: Math.max(0, this.now() - info.startedAt) } : {}),
+      silentMs: decision.silentMs,
+      hungTurns: failedTurns.length,
+    });
+    await this.closeConnection();
+    await this.failRunningTurns(failedTurns, CODEX_APP_SERVER_SILENT_HANG_MESSAGE);
+    return { kind: "retired", hungTurns: failedTurns.length };
+  }
+
   /** Work on this process that a stop would cut short, by name. */
   private appServerRecycleBlocker(includeRequests: boolean): string | undefined {
     if (!this.initialized || this.pendingCloses > 0 || this.restartStatus.stopped) {
@@ -9251,6 +9779,7 @@ export class CodexAppServerClient {
     this.initialized = false;
     this.tokenMiserActivationNegotiated = false;
     this.runningTurnIdsByThread.clear();
+    this.silentWatchdog = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
     this.guardianDenialLimitsByThread.clear();
     this.liveUsageSnapshots.clear();
     this.liveMessagePhases.clear();
@@ -10215,6 +10744,9 @@ export class CodexAppServerClient {
       "thread/started", "thread/status/changed", "navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered"].includes(notification.method)) {
       this.archivedThreadListingGeneration += 1;
+      // A pre-mutation observation can neither decorate active rows nor
+      // satisfy freshness after the archive generation advances.
+      this.archivedThreadMetadataByFilter.clear();
     }
   }
 
@@ -10263,7 +10795,7 @@ export class CodexAppServerClient {
   private async readThreadInventory(
     params: Parameters<CodexAppServerClient["listThreads"]>[0],
     diagnostics?: JsonRpcObserverDiagnostics,
-  ): Promise<ThreadPageWalk<RawCodexThreadSummary>> {
+  ): Promise<RawThreadInventory> {
     // Directory enrichment and archived metadata merging happen after the
     // physical page walk. Different consumers can share that walk without
     // sharing mutable results or weakening limits, deadlines or mutation fences.
@@ -10303,11 +10835,22 @@ export class CodexAppServerClient {
     params: Parameters<CodexAppServerClient["listThreads"]>[0],
     diagnostics?: JsonRpcObserverDiagnostics,
   ): Promise<ThreadPageWalk<AppServerThreadSummary>> {
-    const { threads: raw, cursorExhausted } = await this.readThreadInventory(params, diagnostics);
+    const generation = this.archivedThreadListingGeneration;
+    const { threads: raw, cursorExhausted, exactCursorExhaustion } = await this.readThreadInventory(params, diagnostics);
     const visible = filterVisibleCodexThreads(raw);
+    const cacheKey = buildThreadMetadataCacheKey(params?.filter);
+    const cached = this.archivedThreadMetadataByFilter.get(cacheKey);
+    // A complete explicit archive listing (including messaging reconciliation)
+    // can satisfy display metadata for the same filter. Only the ordinary,
+    // uncapped request shape and a canonical cursor chain certify equivalence.
+    // The display cache is never a source of archive authority.
+    if (params?.archived && !params.skipArchivedMetadataRefresh && exactCursorExhaustion && params.limit === undefined && params.maxPages === undefined
+      && params.deadlineAt === undefined && !params.requireComplete && !this.isArchivedThreadMetadataFresh(cached?.refreshedAt)) {
+      this.rememberArchivedThreadMetadata(cacheKey, generation, visible);
+    }
     const refreshMetadata = !params?.archived && !params?.skipArchivedMetadataRefresh;
-    const threads = refreshMetadata
-      ? mergeArchivedThreadMetadata({ activeThreads: visible, archivedThreads: this.getCachedArchivedThreadMetadata(params?.filter) })
+    const threads = refreshMetadata && cached
+      ? mergeArchivedThreadMetadata({ activeThreads: visible, archivedById: cached.rows })
       : visible;
     if (refreshMetadata) this.scheduleArchivedThreadMetadataRefresh(params?.filter, diagnostics);
     return {
@@ -10428,8 +10971,16 @@ export class CodexAppServerClient {
     return { directories, complete: walk.cursorExhausted };
   }
 
-  private getCachedArchivedThreadMetadata(filter?: string): RawCodexThreadSummary[] {
-    return this.archivedThreadMetadataByFilter.get(buildThreadMetadataCacheKey(filter)) ?? [];
+  private isArchivedThreadMetadataFresh(refreshedAt: number | undefined): boolean {
+    return refreshedAt !== undefined && Date.now() - refreshedAt < ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS;
+  }
+
+  private rememberArchivedThreadMetadata(cacheKey: string, generation: number, threads: RawCodexThreadSummary[]): void {
+    if (generation === this.archivedThreadListingGeneration) {
+      this.archivedThreadMetadataByFilter.set(cacheKey, {
+        refreshedAt: Date.now(), rows: new Map(threads.map((thread) => [thread.id, thread])),
+      });
+    }
   }
 
   private scheduleArchivedThreadMetadataRefresh(
@@ -10437,13 +10988,10 @@ export class CodexAppServerClient {
     diagnostics?: JsonRpcObserverDiagnostics,
   ): void {
     const cacheKey = buildThreadMetadataCacheKey(filter);
-    const lastRefreshAt = this.archivedThreadMetadataLastRefreshByFilter.get(cacheKey) ?? 0;
-    const hasCachedMetadata = this.archivedThreadMetadataByFilter.has(cacheKey);
     if (
       this.archivedThreadMetadataScheduledByFilter.has(cacheKey) ||
       this.archivedThreadMetadataInFlightByFilter.get(cacheKey)?.generation === this.archivedThreadListingGeneration ||
-      (hasCachedMetadata &&
-        Date.now() - lastRefreshAt < ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS)
+      this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)
     ) {
       return;
     }
@@ -10454,6 +11002,7 @@ export class CodexAppServerClient {
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     setTimeout(() => {
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
+      if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
       void withCodexRequestActivity({ countsAsActivity: false }, () =>
         this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
         this.host.logger.warn("archived thread metadata refresh failed", {
@@ -10467,7 +11016,7 @@ export class CodexAppServerClient {
   private async refreshArchivedThreadMetadata(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
-  ): Promise<RawCodexThreadSummary[]> {
+  ): Promise<void> {
     const cacheKey = buildThreadMetadataCacheKey(filter);
     const generation = this.archivedThreadListingGeneration;
     const inFlight = this.archivedThreadMetadataInFlightByFilter.get(cacheKey);
@@ -10484,13 +11033,8 @@ export class CodexAppServerClient {
             callerReason: `${diagnostics.callerReason ?? "thread-list"}:archived-metadata`,
           }
         : undefined)
-      .then(({ threads }) => filterVisibleCodexThreads(threads))
-      .then((threads) => {
-        if (generation === this.archivedThreadListingGeneration) {
-          this.archivedThreadMetadataByFilter.set(cacheKey, threads);
-          this.archivedThreadMetadataLastRefreshByFilter.set(cacheKey, Date.now());
-        }
-        return threads;
+      .then(({ threads }) => {
+        this.rememberArchivedThreadMetadata(cacheKey, generation, filterVisibleCodexThreads(threads));
       })
       .finally(() => {
         if (this.archivedThreadMetadataInFlightByFilter.get(cacheKey)?.pending === pending) {
@@ -11348,6 +11892,177 @@ export class CodexAppServerClient {
     return response.terminated;
   }
 
+  async cleanBackgroundTerminals(threadId: string): Promise<boolean> {
+    await this.ensureInitialized();
+    try {
+      await this.connection.request(
+        "thread/backgroundTerminals/clean",
+        { threadId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+      return true;
+    } catch (error) {
+      if (isMethodUnavailableError(error, "thread/backgroundTerminals/clean")) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Operator override for a Guardian / auto-review denial. Sends Codex's
+   * `thread/approveGuardianDeniedAction` RPC so the agent can retry the action.
+   */
+  async approveGuardianDeniedAction(
+    threadId: string,
+    event: Record<string, unknown>,
+  ): Promise<boolean> {
+    await this.ensureInitialized();
+    try {
+      await this.connection.request(
+        "thread/approveGuardianDeniedAction",
+        { threadId, event },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+      return true;
+    } catch (error) {
+      if (isMethodUnavailableError(error, "thread/approveGuardianDeniedAction")) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  async listHooks(params?: { cwds?: string[] }): Promise<ListCodexHooksResponse> {
+    await this.ensureInitialized();
+    try {
+      const response = await this.connection.request(
+        "hooks/list",
+        params?.cwds?.length ? { cwds: params.cwds } : {},
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      ) as CodexHooksListResponse;
+      const entries = Array.isArray(response?.data) ? response.data : [];
+      return {
+        supported: true,
+        data: entries.map((entry): CodexHooksListDirectoryEntry => ({
+          cwd: entry.cwd,
+          warnings: Array.isArray(entry.warnings) ? [...entry.warnings] : [],
+          errors: Array.isArray(entry.errors)
+            ? entry.errors.map((err) => ({ path: err.path, message: err.message }))
+            : [],
+          hooks: Array.isArray(entry.hooks)
+            ? entry.hooks.map((hook): CodexHookMetadataSummary => ({
+                key: hook.key,
+                eventName: hook.eventName,
+                matcher: hook.matcher,
+                statusMessage: hook.statusMessage,
+                sourcePath: hook.sourcePath,
+                source: hook.source,
+                pluginId: hook.pluginId,
+                enabled: hook.enabled,
+                isManaged: hook.isManaged,
+                currentHash: hook.currentHash,
+                trustStatus: hook.trustStatus,
+                handlerType: hook.handlerType,
+                ...(hook.handlerType === "command" ? { command: hook.command } : {}),
+                ...(hook.handlerType === "mcpTool"
+                  ? { server: hook.server, tool: hook.tool }
+                  : {}),
+              }))
+            : [],
+        })),
+      };
+    } catch (error) {
+      if (isMethodUnavailableError(error, "hooks/list")) {
+        return { supported: false, data: [] };
+      }
+      throw error;
+    }
+  }
+
+  async batchWriteConfig(
+    params: CodexConfigBatchWriteParams,
+  ): Promise<CodexConfigWriteResponse> {
+    await this.ensureInitialized();
+    return await this.connection.request(
+      "config/batchWrite",
+      params,
+      this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    ) as CodexConfigWriteResponse;
+  }
+
+  async readConfigRequirements(): Promise<CodexConfigRequirementsReadResponse | null> {
+    await this.ensureInitialized();
+    try {
+      return await this.connection.request(
+        "configRequirements/read",
+        undefined,
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      ) as CodexConfigRequirementsReadResponse;
+    } catch (error) {
+      if (isMethodUnavailableError(error, "configRequirements/read")) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Protocol-mediated rate-limit reset credit consumption. Always delegates to
+   * Codex App Server's `account/rateLimitResetCredit/consume` RPC.
+   */
+  async consumeRateLimitResetCredit(params: {
+    idempotencyKey: string;
+    creditId?: string | null;
+  }): Promise<CodexConsumeAccountRateLimitResetCreditResponse> {
+    await this.ensureInitialized();
+    return await this.connection.request(
+      "account/rateLimitResetCredit/consume",
+      {
+        idempotencyKey: params.idempotencyKey,
+        ...(params.creditId !== undefined ? { creditId: params.creditId } : {}),
+      },
+      this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    ) as CodexConsumeAccountRateLimitResetCreditResponse;
+  }
+
+  async sampleThread(
+    params: CodexThreadSampleParams,
+  ): Promise<CodexThreadSampleResponse | null> {
+    await this.ensureInitialized();
+    try {
+      return await this.connection.request(
+        "thread/sample",
+        params,
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      ) as CodexThreadSampleResponse;
+    } catch (error) {
+      if (isMethodUnavailableError(error, "thread/sample")) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async cancelThreadSample(
+    params: CodexThreadSampleCancelParams & { threadId?: string },
+  ): Promise<boolean> {
+    await this.ensureInitialized();
+    try {
+      await this.connection.request(
+        "thread/sample/cancel",
+        { requestId: params.requestId },
+        this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+      return true;
+    } catch (error) {
+      if (isMethodUnavailableError(error, "thread/sample/cancel")) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   /** Raw protocol response retained for hosts with an existing protocol CLI. */
   async readThreadProtocolResult(params: CodexThreadReadParams): Promise<CodexThreadReadResponse> {
     await this.ensureInitialized();
@@ -11689,7 +12404,7 @@ export class CodexAppServerClient {
     cwd?: string;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: ApprovalsReviewer;
     sandbox?: string;
     serviceTier?: string | null;
@@ -11750,14 +12465,18 @@ export class CodexAppServerClient {
 
   async forkThread(params: {
     threadId: string;
+    lastTurnId?: string;
+    beforeTurnId?: string;
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    modelProvider?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: ApprovalsReviewer;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    deferGoalContinuation?: boolean;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadForkParams["config"];
     skillExclusions?: readonly string[];
@@ -11879,6 +12598,20 @@ export class CodexAppServerClient {
       if (!turnId || (resultThreadId && resultThreadId !== threadId)) {
         throw new Error("Factory builder turn identity is unknown.");
       }
+      const turn = asRecord(asRecord(result)?.turn);
+      const terminalStatus = pickString(turn ?? {}, ["status"]);
+      if (
+        terminalStatus !== "completed"
+        && terminalStatus !== "failed"
+        && terminalStatus !== "interrupted"
+      ) {
+        this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+          kind: "turn-accepted",
+          threadId,
+          turnId,
+          now: this.now(),
+        });
+      }
       return { threadId, turnId };
     });
   }
@@ -11957,15 +12690,17 @@ export class CodexAppServerClient {
     parentTurnId?: string;
     rootTurnId?: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     onInputTextPrepared?: (text: string | undefined) => void;
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: ApprovalsReviewer;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string | null;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadResumeParams["config"];
@@ -12133,6 +12868,7 @@ export class CodexAppServerClient {
         buildTurnStartPayload(
           {
             threadId: params.threadId,
+            clientUserMessageId: params.clientUserMessageId,
             additionalContext: params.additionalContext,
             input: params.agentMemoryContext
               ? [...codexInput, { type: "text", text: params.agentMemoryContext, text_elements: [] }]
@@ -12142,6 +12878,7 @@ export class CodexAppServerClient {
             cwd: params.cwd,
             model: params.model,
             reasoningEffort: params.reasoningEffort,
+            reasoningSummary: params.reasoningSummary,
             serviceTier: params.serviceTier,
             fastMode: params.fastMode,
             approvalPolicy: params.approvalPolicy,
@@ -12171,6 +12908,13 @@ export class CodexAppServerClient {
       const message = pickString(asRecord(turn?.error) ?? {}, ["message"]);
       params.onTerminalResult?.({ threadId, turn: { id: turnId, status: terminalStatus,
         ...(message ? { error: { message } } : {}) } });
+    } else {
+      this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+        kind: "turn-accepted",
+        threadId,
+        turnId,
+        now: this.now(),
+      });
     }
     if (typeof turn?.rootTurnId === "string" || turn?.rootTurnId === null) {
       rememberBoundedMap(this.turnRoots, `${threadId}:${turnId}`, turn.rootTurnId, 1_000);
@@ -12725,6 +13469,19 @@ export class CodexAppServerClient {
     if (!turnId) {
       throw new Error("codex app server review/start did not return turnId");
     }
+    const terminalReviewStatus = pickString(turnRecord ?? {}, ["status"]);
+    if (
+      terminalReviewStatus !== "completed"
+      && terminalReviewStatus !== "failed"
+      && terminalReviewStatus !== "interrupted"
+    ) {
+      this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+        kind: "turn-accepted",
+        threadId: reviewThreadId,
+        turnId,
+        now: this.now(),
+      });
+    }
     this.threadsAwaitingFirstTurn.delete(reviewThreadId);
     this.pendingFirstTurnThreadResults.delete(params.threadId);
     this.pendingFirstTurnShellEnvironments.delete(params.threadId);
@@ -12756,7 +13513,7 @@ export class CodexAppServerClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: ApprovalsReviewer;
     sandbox?: string;
     serviceTier?: string;
@@ -13409,6 +14166,9 @@ export class CodexAppServerClient {
       try {
         const activationNonce =
           this.options.resolvePwrdrvrTokenMiserActivationNonce?.();
+        const optOutNotificationMethods = [
+          ...(this.options.optOutNotificationMethods ?? DEFAULT_CODEX_OPT_OUT_NOTIFICATION_METHODS),
+        ];
         const initializeParams: CodexInitializeParams & {
           capabilities: CodexInitializeParams["capabilities"] & {
             pwrdrvrTokenMiser?: {
@@ -13424,6 +14184,12 @@ export class CodexAppServerClient {
           capabilities: {
             experimentalApi: true,
             requestAttestation: false,
+            ...(optOutNotificationMethods.length > 0
+              ? { optOutNotificationMethods }
+              : {}),
+            ...(this.options.extensions && Object.keys(this.options.extensions).length > 0
+              ? { extensions: this.options.extensions }
+              : {}),
             ...(activationNonce
               ? {
                   pwrdrvrTokenMiser: {

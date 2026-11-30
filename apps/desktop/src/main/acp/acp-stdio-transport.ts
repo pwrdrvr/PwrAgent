@@ -1,6 +1,6 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { ChildProcess, spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
@@ -31,6 +31,7 @@ import {
   MANAGED_ANTIGRAVITY_ENV,
   spawnWithAntigravityRuntimeHold,
 } from "./antigravity-runtime-retention.js";
+import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
 const PROCESS_CLOSE_TIMEOUT_MS = 5_000;
@@ -51,12 +52,20 @@ export type AcpStdioSpawn = (
   options: SpawnOptionsWithoutStdio,
 ) => AcpStdioChildProcess;
 
+export type AntigravityTokenMiserHookConfig = {
+  executablePath: string;
+  hookEntryPath: string;
+  bridgeDescriptorPath: string;
+  ensureBridgeStarted?: () => Promise<void>;
+};
+
 export type AcpStdioJsonRpcTransportOptions = {
   launchDescriptor: AcpLaunchDescriptor;
   /** Replace the inherited environment for isolated runtime verification. */
   baseEnv?: NodeJS.ProcessEnv;
   /** Private directory already created and cleaned up by the sign-in flow. */
   isolatedLaunchDirectory?: string;
+  antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   requestTimeoutMs?: number;
   observer?: JsonRpcObserver;
   spawn?: AcpStdioSpawn;
@@ -91,10 +100,68 @@ function appendExecutableSearchPaths(env: NodeJS.ProcessEnv, home: string | unde
   };
 }
 
+function quotePosixHookArg(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+async function prepareAntigravityTokenMiserHook(
+  launchDir: string,
+  env: NodeJS.ProcessEnv,
+  hook: AntigravityTokenMiserHookConfig,
+): Promise<NodeJS.ProcessEnv | undefined> {
+  try {
+    await hook.ensureBridgeStarted?.();
+    const agentsDir = path.join(launchDir, ".agents");
+    await mkdir(agentsDir, { recursive: true, mode: 0o700 });
+    const command = [
+      "ELECTRON_RUN_AS_NODE=1",
+      quotePosixHookArg(hook.executablePath),
+      quotePosixHookArg(hook.hookEntryPath),
+      "--antigravity-pre-tool-use",
+      `"$${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}"`,
+    ].join(" ");
+    const hooksConfig = {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "run_command",
+            hooks: [
+              {
+                type: "command",
+                command,
+                timeout: 5,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    await writeFile(
+      path.join(agentsDir, "hooks.json"),
+      `${JSON.stringify(hooksConfig, null, 2)}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+    return {
+      ...env,
+      [TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV]: hook.bridgeDescriptorPath,
+    };
+  } catch (error) {
+    acpTransportLog.warn("could not stage Antigravity Token Miser hook", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return undefined;
+  }
+}
+
 type AcpStdioConnection = {
   line: AcpLineStdioTransport;
   rpc: JsonRpcConnection;
   ready: Promise<void>;
+  captureOutboundRequestId: <T>(
+    method: string,
+    onId: (id: JsonRpcId) => void,
+    invoke: () => T,
+  ) => T;
 };
 
 export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
@@ -141,13 +208,37 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     });
     const preservePromptHandoffs = options.launchDescriptor.backendId === "acp:antigravity";
     let responseBarrier: Promise<void> | undefined;
+    let activeOutboundCapture: { method: string; onId: (id: JsonRpcId) => void } | undefined;
+    const captureOutboundRequestId = <T>(
+      method: string,
+      onId: (id: JsonRpcId) => void,
+      invoke: () => T,
+    ): T => {
+      const previous = activeOutboundCapture;
+      activeOutboundCapture = { method, onId };
+      try {
+        return invoke();
+      } finally {
+        activeOutboundCapture = previous;
+      }
+    };
     // A response from an asynchronous agent request belongs to the child
     // that sent it, even if a replacement child has already connected.
     const rpc = new JsonRpcConnection(
       line,
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      (options.observer || preservePromptHandoffs) ? {
+      {
         onMessage: async (event) => {
+          if (
+            activeOutboundCapture
+            && event.direction === "outbound"
+            && event.envelope.id != null
+            && event.envelope.method === activeOutboundCapture.method
+          ) {
+            const capture = activeOutboundCapture;
+            activeOutboundCapture = undefined;
+            capture.onId(event.envelope.id);
+          }
           if (!preservePromptHandoffs || event.direction !== "inbound") {
             return await line.observe(event);
           }
@@ -173,7 +264,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
             });
           }
         },
-      } : undefined,
+      },
       {
         logContext: { backend: options.launchDescriptor.backendId },
         logger: getMainLogger("pwragent:json-rpc"),
@@ -193,7 +284,12 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       }
       return await this.requestHandler(method, asRecord(params) ?? {}, id);
     });
-    return { line, rpc, ready: Promise.resolve().then(() => rpc.connect()) };
+    return {
+      line,
+      rpc,
+      ready: Promise.resolve().then(() => rpc.connect()),
+      captureOutboundRequestId,
+    };
   }
 
   private async connectToChild(): Promise<AcpStdioConnection> {
@@ -225,9 +321,29 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const { line, rpc } = await this.connectToChild();
+    const { line, rpc, captureOutboundRequestId } = await this.connectToChild();
     line.assertOpen();
-    return await rpc.request(method, params, timeoutMs);
+    let requestId: JsonRpcId | undefined;
+    try {
+      const pending = captureOutboundRequestId(
+        method,
+        (id) => {
+          requestId = id;
+        },
+        () => rpc.request(method, params, timeoutMs),
+      );
+      return await pending;
+    } catch (error) {
+      if (
+        !line.stopped
+        && requestId !== undefined
+        && error instanceof Error
+        && error.message.startsWith("json-rpc timeout:")
+      ) {
+        void line.notify("$/cancel_request", { requestId }).catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   async notify(method: string, params?: Record<string, unknown>): Promise<void> {
@@ -352,12 +468,32 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       cwd = await this.launchDirectory;
     }
     this.assertOpen();
+    const effectivePlatform = this.options.platform ?? process.platform;
+    let antigravityEnv = env;
+    if (
+      effectivePlatform !== "win32"
+      && !this.options.isolatedLaunchDirectory
+      && this.options.antigravityTokenMiserHook
+    ) {
+      const configuredEnv = await prepareAntigravityTokenMiserHook(
+        cwd,
+        env,
+        this.options.antigravityTokenMiserHook,
+      );
+      if (configuredEnv) {
+        antigravityEnv = configuredEnv;
+      }
+      this.assertOpen();
+    }
     if (process.platform !== "win32") {
       await spawnWithAntigravityRuntimeHold(
         descriptor.command,
-        { env, cwd: descriptor.cwd },
+        { env: antigravityEnv, cwd: descriptor.cwd },
         (command, managed) => this.spawnChild(
-          descriptor, command, managed ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd,
+          descriptor,
+          command,
+          managed ? { ...antigravityEnv, ...MANAGED_ANTIGRAVITY_ENV } : antigravityEnv,
+          cwd,
         ),
         () => this.assertOpen(),
         descriptor.managedAntigravityFallback,
@@ -367,7 +503,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     const command = path.basename(descriptor.command) === descriptor.command
       ? descriptor.command
       : path.resolve(descriptor.cwd ?? process.cwd(), descriptor.command);
-    this.spawnChild(descriptor, command, env, cwd);
+    this.spawnChild(descriptor, command, antigravityEnv, cwd);
   }
 
   private spawnChild(

@@ -4,6 +4,7 @@ import type {
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
   AppServerThreadPlanEntry,
+  AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -13,7 +14,7 @@ import {
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
-import { isAutoReviewActivityEntry } from "./protocol-activity-entries";
+import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
 import { isLaunchedTodoEntry } from "./launched-todo-entries";
 import { isRewindMarkerEntry } from "./rewind-marker-entries";
 import { formatFileEditActivitySummary, hasTranscriptFileDiff } from "./live-transcript-activity";
@@ -497,6 +498,15 @@ function buildCompletedGroups(
     }
 
     const hasWork = hasConcreteWork(currentEntries, trailingFileDiffs);
+    const hasInterimMessages = currentEntries.some(isAssistantMessage);
+    // Standalone reasoning with no concrete tool work or interim commentary
+    // renders directly through its own collapsible TranscriptReasoning block
+    // rather than inside an empty "previous messages" group.
+    if (!liveReview && !hasWork && !hasInterimMessages) {
+      currentEntries = [];
+      currentTurnId = undefined;
+      return;
+    }
     const firstEntryId = currentEntries[0]?.id ?? groups.length.toString();
     const baseId = `${hasWork ? "work" : "commentary"}:${currentTurnId}:${firstEntryId}:complete`;
     const repeatedWorkTurn = hasWork && completedWorkTurnIds.has(currentTurnId);
@@ -973,8 +983,18 @@ function isAssistantInterimMessage(
   );
 }
 
+function isDeniedGuardianReviewActivity(entry: AppServerThreadEntry): boolean {
+  return entry.type === "activity"
+    && entry.details.some((detail) => detail.guardianReview?.status === "denied");
+}
+
 function isStandaloneOverlayActivity(entry: AppServerThreadEntry): boolean {
-  return isAutoReviewActivityEntry(entry) || isLaunchedTodoEntry(entry);
+  return (
+    isAutoReviewActivityEntry(entry)
+    || isHookActivityEntry(entry)
+    || isDeniedGuardianReviewActivity(entry)
+    || isLaunchedTodoEntry(entry)
+  );
 }
 
 function isWorkPhaseEntry(
@@ -983,19 +1003,23 @@ function isWorkPhaseEntry(
 ): entry is
   | AppServerThreadMessageEntry
   | AppServerThreadActivityEntry
-  | AppServerThreadPlanEntry {
+  | AppServerThreadPlanEntry
+  | AppServerThreadReasoningEntry {
   if (entry.type === "activity") {
     return (
       !isTerminalTurnFailureActivity(entry) &&
       !isRewindMarkerEntry(entry) &&
       !isLaunchedTodoEntry(entry) &&
+      !isDeniedGuardianReviewActivity(entry) &&
+      !isHookActivityEntry(entry) &&
+      !isImageGenerationActivity(entry) &&
       !(trailingFileDiffs ? trailingFileDiffs.has(entry) : isFileDiffActivity(entry)) &&
       !isRichBrowserUseActivity(entry) &&
       !isTokenUsageActivity(entry)
     );
   }
 
-  if (entry.type === "plan") {
+  if (entry.type === "plan" || entry.type === "reasoning") {
     return true;
   }
 
@@ -1013,6 +1037,9 @@ function hasConcreteWork(
           && !isTerminalTurnFailureActivity(entry)
           && !isRewindMarkerEntry(entry)
           && !isLaunchedTodoEntry(entry)
+          && !isDeniedGuardianReviewActivity(entry)
+          && !isHookActivityEntry(entry)
+          && !isImageGenerationActivity(entry)
           && !trailingFileDiffs.has(entry)
           && !isRichBrowserUseActivity(entry)
           && !isTokenUsageActivity(entry))
@@ -1029,6 +1056,9 @@ export function isConcreteWorkEntry(
       !isTerminalTurnFailureActivity(entry) &&
       !isRewindMarkerEntry(entry) &&
       !isLaunchedTodoEntry(entry) &&
+      !isDeniedGuardianReviewActivity(entry) &&
+      !isHookActivityEntry(entry) &&
+      !isImageGenerationActivity(entry) &&
       (!isFileDiffActivity(entry) || entry.id.startsWith("live-tools-")) &&
       !isRichBrowserUseActivity(entry) &&
       !isTokenUsageActivity(entry))
@@ -1059,6 +1089,10 @@ function isFileDiffActivity(entry: AppServerThreadActivityEntry): boolean {
 
 function isRichBrowserUseActivity(entry: AppServerThreadActivityEntry): boolean {
   return Boolean(entry.browserUse && !entry.browserUse.standalone);
+}
+
+function isImageGenerationActivity(entry: AppServerThreadActivityEntry): boolean {
+  return entry.details.some((detail) => Boolean(detail.imageGeneration));
 }
 
 function isTokenUsageActivity(entry: AppServerThreadActivityEntry): boolean {

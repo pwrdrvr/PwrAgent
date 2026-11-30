@@ -5,6 +5,7 @@ import {
   type ForgeReviewComment,
 } from "../pr-status/forge-pr-tool-contract";
 import { findAcpPermissionModeConfigOption } from "@pwragent/shared/acp-permission-mode";
+import { clipQueuedDisplayText } from "@pwragent/shared/queued-display-text";
 import { finalTurnOutputText } from "@pwragent/shared/turn-output";
 import type { CodexBackgroundTerminal } from "@pwragent/shared/contracts/background-terminals";
 import { pullRequestSetLabel } from "@pwragent/shared/pull-request-review";
@@ -163,9 +164,18 @@ export function fileChangeApprovalContextKey(params: {
 export function isAcpPermissionRequest(
   request: AppServerPendingRequestNotification,
 ): boolean {
+  if (
+    request.method === "item/commandExecution/requestApproval"
+    && (
+      request.params.acpMethod === "session/request_permission"
+      || request.params.acpMethod === "terminal/create"
+    )
+  ) {
+    return true;
+  }
   return (
-    request.method === "item/commandExecution/requestApproval" &&
-    request.params.acpMethod === "session/request_permission"
+    request.method === "item/fileChange/requestApproval"
+    && request.params.acpMethod === "fs/write_text_file"
   );
 }
 
@@ -315,6 +325,13 @@ export function buildHeadlessAutomationRequestCancelResponse(
   if (request.method === "item/tool/requestUserInput") {
     return {
       answers: {},
+    };
+  }
+
+  if (request.method === "item/permissions/requestApproval") {
+    return {
+      permissions: {},
+      scope: "turn",
     };
   }
 
@@ -564,7 +581,7 @@ export function queuedTurnDisplayText(input: AppServerTurnInputItem[]): string {
     .map((item) => item.text)
     .join("\n")
     .trim();
-  return text.length > 200 ? `${text.slice(0, 200)}\u2026` : text;
+  return clipQueuedDisplayText(text);
 }
 
 /** The card's title, in the provider's own words: GitLab says merge request and !number. */

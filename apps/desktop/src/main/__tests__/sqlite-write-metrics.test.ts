@@ -294,6 +294,43 @@ describe("sqlite write metrics", () => {
     } finally { await registry.close(); }
   });
 
+  it("budgets a Details branch switch", async () => {
+    const cwd = path.join(tempDir, "repo");
+    mkdirSync(cwd);
+    const config = path.join(tempDir, "gitconfig");
+    writeFileSync(config, "");
+    const git = (args: string[]) => runGitCommand(cwd, [
+      "-c", "core.hooksPath=" + path.join(tempDir, "empty-hooks"),
+      "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+      "-c", "user.email=fixture@example.invalid", ...args,
+    ], { env: { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" } });
+    await git(["init", "-b", "main"]);
+    await git(["commit", "--allow-empty", "-m", "init"]);
+    await git(["branch", "topic"]);
+    const threadId = "a2222222-2222-4222-8222-222222222222";
+    const identity = { backend: "claude" as const, threadId };
+    const sessions = new ClaudeSessionStore(path.join(tempDir, "claude"));
+    await sessions.save({ cwd, thread: {
+      id: threadId, source: "claude", title: "Switch budget", titleSource: "explicit", projectKey: cwd,
+      linkedDirectories: [{ id: cwd, path: cwd, label: "repo", kind: "local" }],
+    } });
+    await store.setThreadExpectedBranch({ ...identity, branch: "main" });
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(), overlayStore: store,
+      agentToolMcpServer: null, pdfToolMcpServer: null, claudeBackendOptions: { store: sessions },
+    });
+    try {
+      await registry.listThreads({ backend: "claude" });
+      const switched = await measureSqliteWrites(() => registry.switchThreadBranch({ ...identity, branch: "topic" }));
+      expect((await git(["branch", "--show-current"])).stdout.trim()).toBe("topic");
+      expect(await store.getThreadOverlayState(identity)).toMatchObject({
+        gitBranch: "topic", observedGitBranch: "topic",
+      });
+      expectSqliteWriteBudget({ scenario: "details-branch-switch",
+        note: "One operator branch switch from the Details rail: the expected-branch overlay write. Operator-paced; ~0.3 MB/day at 20 switches/day; nothing on idle.", writes: switched.writes });
+    } finally { await registry.close(); }
+  });
+
   it.each([false, true])("steers Claude once per request and dispatches queued input only after completion (causal messaging=%s)", async (causal) => {
     const run = gitCommand.getMockImplementation()!;
     // This fixture is not a Git repository. Queue completion must wait on the
@@ -4719,6 +4756,52 @@ describe("sqlite write metrics", () => {
       scenario: "federated-child-mount",
       writes,
     });
+  });
+
+  it("holds a federated child mount with local parent subthreadOrder prepend to one commit", async () => {
+    await store.setThreadParent({
+      backend: "codex",
+      threadId: "local-sibling",
+      parentThreadId: "thread-parent",
+      parentThreadBackend: "codex",
+    });
+    const pinArgs = {
+      ref: buildFederatedThreadRef({
+        backend: "claude",
+        instanceId: "pwr_child",
+        threadId: "thread-remote-child",
+      }),
+      instanceLabel: "Child Mac",
+      pinnedVia: "child" as const,
+      localInstanceId: "pwr_parent",
+      summary: {
+        source: "claude" as const,
+        id: "thread-remote-child",
+        title: "Remote child",
+        titleSource: "fallback" as const,
+        linkedDirectories: [],
+        inbox: { inInbox: false },
+        parentThreadId: "thread-parent",
+        parentThreadBackend: "codex" as const,
+        parentThreadInstanceId: "pwr_parent",
+      },
+    };
+    const { writes } = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect((await store.getThreadOverlayState({ backend: "codex", threadId: "thread-parent" }))?.subthreadOrder)
+      .toEqual(["thread-remote-child", "local-sibling"]);
+    expectSqliteWriteBudget({
+      note: "one atomic commit for remote pin, routing target, and local parent subthreadOrder prepend; at 20 mounts/day and ~37 KiB/commit, ~0.74 MB/day; no idle writes",
+      scenario: "federated-child-mount-local-parent-order",
+      writes,
+    });
+    const remount = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect(remount.writes.commits).toBe(1);
+    expect(remount.writes.statements).toBe(2);
+    expect(remount.writes.rowsChanged).toBe(2);
   });
 
   it("holds federated child archive-ungrouping to its write budget", async () => {

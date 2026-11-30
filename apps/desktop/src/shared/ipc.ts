@@ -363,6 +363,8 @@ export const AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:run-codex-environment-action";
 export const AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL = "agent:list-background-terminals";
 export const AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL = "agent:terminate-background-terminal";
+export const AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL = "agent:approve-guardian-denied-action";
+export const AGENT_LIST_CODEX_HOOKS_CHANNEL = "agent:list-codex-hooks";
 export const AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:stop-codex-environment-action";
 export const AGENT_SET_CODEX_THREAD_ENVIRONMENT_CHANNEL =
@@ -486,6 +488,8 @@ export const NAVIGATION_SET_THREAD_SETTLED_CHANNEL =
   "navigation:set-thread-settled";
 export const NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL =
   "navigation:settle-directory-unpinned";
+export const NAVIGATION_SET_THREAD_SNOOZE_CHANNEL =
+  "navigation:set-thread-snooze";
 export const AGENT_MEMORY_CHANNEL = "agent-memory:access";
 export const AGENT_PRESETS_CHANNEL = "agent-presets:manage";
 export const NAVIGATION_SET_THREAD_AGENT_CHANNEL =
@@ -577,6 +581,10 @@ export const NAVIGATION_READ_WORKTREE_IMAGE_CHANNEL =
   "navigation:read-worktree-image";
 export const WORKTREE_REFLINK_CAPABILITIES_CHANNEL = "worktree-reflink:capabilities";
 export const WORKTREE_REFLINK_RUN_CHANNEL = "worktree-reflink:run";
+export const THREAD_GIT_SWITCH_BRANCH_CHANNEL = "thread-git:switch-branch";
+export const THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL = "thread-git:read-commit-push-plan";
+export const THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL = "thread-git:draft-commit-message";
+export const THREAD_GIT_COMMIT_AND_PUSH_CHANNEL = "thread-git:commit-and-push";
 export const MESSAGING_GET_PLATFORM_STATUSES_CHANNEL =
   "messaging:get-platform-statuses";
 export const MESSAGING_PLATFORM_STATUS_EVENT_CHANNEL =

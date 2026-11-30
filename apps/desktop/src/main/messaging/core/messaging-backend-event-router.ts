@@ -8,6 +8,7 @@ import { readProviderResponseBlockNotification } from "@pwragent/shared/provider
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   ThreadIncomingWorkSummary,
+  AppServerThreadGuardianReviewDetail,
   AppServerThreadPlanEntry,
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -349,12 +350,23 @@ export class MessagingBackendEventRouter {
         revokedAt: this.context.now(),
       });
     }
-    if (event.notification.method === "thread/tokenUsage/updated") {
+    if (
+      event.notification.method === "thread/tokenUsage/updated"
+      || event.notification.method === "thread/contextWindow/updated"
+    ) {
       this.context.host().rememberContextUsageSummary(event);
       return;
     }
-    if (event.notification.method === "serverRequest/resolved") {
+    if (
+      event.notification.method === "serverRequest/resolved"
+      || event.notification.method === "mcpServer/elicitation/complete"
+    ) {
       await this.context.host().handleBackendRequestResolved(event);
+      return;
+    }
+    const guardianReview = guardianReviewForBackendEvent(event);
+    if (guardianReview) {
+      await this.context.host().handleBackendGuardianReview(event, guardianReview);
       return;
     }
     const queuedParams = readExecutionModeQueuedParams(event.notification);
@@ -908,6 +920,32 @@ export class MessagingBackendEventRouter {
         await this.context.host().deliverResponseBlockedNotice(responseBlock, event, binding);
       }
 
+      if (
+        event.notification.method === "warning"
+        && event.notification.params.presentation !== "activity-only"
+        && !suppressSourceResponse
+        && !automationTurnEvent
+        && !privateReplyCompletion
+      ) {
+        const rawWarningMessage = event.notification.params.message;
+        const warningMessage =
+          typeof rawWarningMessage === "string" ? rawWarningMessage.trim() : "";
+        if (warningMessage) {
+          const warningKey = `${binding.id}\0warning\0${activeTurn?.turnId ?? "idle"}\0${warningMessage}`;
+          if (!this.context.host().deliveredThreadNoticeKeys.has(warningKey)) {
+            rememberBoundedKey(this.context.host().deliveredThreadNoticeKeys, warningKey);
+            await this.context.host().deliver({
+              id: this.context.host().newIntentId("thread-warning"),
+              kind: "message",
+              bindingId: binding.id,
+              createdAt: this.context.now(),
+              role: "system",
+              parts: [{ type: "text", text: `Warning: ${warningMessage}`, markdown: "plain" }],
+            }, binding);
+          }
+        }
+      }
+
       if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {
         await this.context.host().deliverArtifactForBinding({
           artifact: artifactFromPlanEntry(completedPlan),
@@ -1016,4 +1054,48 @@ export class MessagingBackendEventRouter {
       this.planArtifactsByTurnKey.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
     }
   }
+}
+
+function guardianReviewForBackendEvent(
+  event: AgentEvent,
+): AppServerThreadGuardianReviewDetail | undefined {
+  if (event.notification.method !== "item/completed") {
+    return undefined;
+  }
+  const params = event.notification.params as { item?: unknown } | undefined;
+  const item = params?.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return undefined;
+  }
+  const record = item as { type?: unknown; data?: unknown };
+  if (record.type !== "autoApprovalReview" || !record.data || typeof record.data !== "object") {
+    return undefined;
+  }
+  const review = (record.data as { guardianReview?: unknown }).guardianReview;
+  if (!review || typeof review !== "object" || Array.isArray(review)) {
+    return undefined;
+  }
+  const candidate = review as Partial<AppServerThreadGuardianReviewDetail>;
+  if (
+    typeof candidate.reviewId !== "string"
+    || !candidate.reviewId.trim()
+    || typeof candidate.threadId !== "string"
+    || !candidate.threadId.trim()
+    || typeof candidate.actionSummary !== "string"
+    || typeof candidate.status !== "string"
+  ) {
+    return undefined;
+  }
+  if (candidate.status === "approved") {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  if (
+    candidate.status === "denied"
+    && candidate.approvalEvent
+    && typeof candidate.approvalEvent === "object"
+    && !Array.isArray(candidate.approvalEvent)
+  ) {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  return undefined;
 }

@@ -1,4 +1,5 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerBackendKind,
   AppServerPendingRequestNotification,
@@ -60,6 +61,7 @@ export class OperatorRequestService {
   private readonly now: () => number;
   private readonly firstSeenAt = new Map<string, number>();
   private requestSignature = "";
+  private openQuestionThreadKeysCache: ReadonlySet<string> | undefined;
   private unsubscribe: (() => void) | undefined;
 
   constructor(options: OperatorRequestServiceOptions) {
@@ -77,6 +79,7 @@ export class OperatorRequestService {
       // Pruning is housekeeping; a failure leaves old rows for next start.
     }
     this.requestSignature = "";
+    this.openQuestionThreadKeysCache = undefined;
     this.syncRequests();
     this.unsubscribe = this.registry.onEvent((event) => {
       this.handleEvent(event);
@@ -86,6 +89,25 @@ export class OperatorRequestService {
   stop(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
+    this.openQuestionThreadKeysCache = undefined;
+  }
+
+  /**
+   * Local threads with at least one open async operator question. Cached in
+   * memory so navigation index reads cost zero extra SQLite queries and
+   * refreshed whenever a question opens, is answered, or is dismissed.
+   */
+  getOpenQuestionThreadKeys(): ReadonlySet<string> {
+    return this.openQuestionThreadKeysCache ?? this.refreshOpenQuestionThreadKeys();
+  }
+
+  private refreshOpenQuestionThreadKeys(): ReadonlySet<string> {
+    const keys = new Set<string>();
+    for (const entry of this.store.listOpenQuestions()) {
+      keys.add(buildThreadIdentityKey(entry.backend, entry.threadId));
+    }
+    this.openQuestionThreadKeysCache = keys;
+    return keys;
   }
 
   list(filter: ListOperatorRequestsRequest = {}): ListOperatorRequestsResponse {
@@ -125,7 +147,10 @@ export class OperatorRequestService {
       ...params,
       now: this.now(),
     });
-    if (changed) this.broadcast({ reason: "questions", backend: params.backend, threadId: params.threadId });
+    if (changed) {
+      this.refreshOpenQuestionThreadKeys();
+      this.broadcast({ reason: "questions", backend: params.backend, threadId: params.threadId });
+    }
   }
 
   private handleEvent(event: AgentEvent): void {
@@ -153,7 +178,10 @@ export class OperatorRequestService {
         threadId: notification.params.threadId,
         now: this.now(),
       });
-      if (changed) this.broadcast({ reason: "questions", backend: event.backend, threadId: notification.params.threadId });
+      if (changed) {
+        this.refreshOpenQuestionThreadKeys();
+        this.broadcast({ reason: "questions", backend: event.backend, threadId: notification.params.threadId });
+      }
       return;
     }
     if (notification.method !== "item/completed") return;
@@ -168,7 +196,10 @@ export class OperatorRequestService {
         questions: asked.questions,
         now: this.now(),
       });
-      if (inserted) this.broadcast({ reason: "questions", backend: event.backend, threadId });
+      if (inserted) {
+        this.refreshOpenQuestionThreadKeys();
+        this.broadcast({ reason: "questions", backend: event.backend, threadId });
+      }
       return;
     }
     const replies = readCodexAsyncQuestionRepliesFromNotification(notification);
@@ -181,7 +212,10 @@ export class OperatorRequestService {
         status: "answered",
         now: this.now(),
       });
-      if (changed) this.broadcast({ reason: "questions", backend: event.backend, threadId });
+      if (changed) {
+        this.refreshOpenQuestionThreadKeys();
+        this.broadcast({ reason: "questions", backend: event.backend, threadId });
+      }
     }
   }
 

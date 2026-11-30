@@ -58,7 +58,7 @@ describe("placePanel", () => {
     // covering most of the screen; the branch picker stops at 440.
     const placed = placePanel(triggerRect({ top: 100, bottom: 132, left: 40, width: 560 }));
     expect(placed.flipped).toBe(false);
-    expect(placed.maxHeight).toBe(440);
+    expect(placed.height).toBe(440);
   });
 
   it("keeps a narrow window's panel inside the viewport", () => {
@@ -74,11 +74,11 @@ describe("placePanel", () => {
     // `reposition` runs on every scroll, so an unclamped top would drag the
     // panel off-screen while it is still open and holding focus.
     // A flipped panel is pinned by its bottom edge and grows upward, so its
-    // bounds are [top - maxHeight, top]; an unflipped one runs downward.
+    // bounds are [top - height, top]; an unflipped one runs downward.
     const bounds = (placed: ReturnType<typeof placePanel>) =>
       placed.flipped
-        ? [placed.top - placed.maxHeight, placed.top]
-        : [placed.top, placed.top + placed.maxHeight];
+        ? [placed.top - placed.height, placed.top]
+        : [placed.top, placed.top + placed.height];
 
     for (const rect of [
       triggerRect({ top: 2000, bottom: 2032, left: 40, width: 560 }),
@@ -94,8 +94,8 @@ describe("placePanel", () => {
     const placed = placePanel(triggerRect({ top: 820, bottom: 852, left: 40, width: 560 }));
     expect(placed.flipped).toBe(true);
     // A flipped panel is pinned by its bottom edge, so its top is
-    // `top - maxHeight`; that has to stay on screen.
-    expect(placed.top - placed.maxHeight).toBeGreaterThanOrEqual(0);
+    // `top - height`; that has to stay on screen.
+    expect(placed.top - placed.height).toBeGreaterThanOrEqual(0);
   });
 });
 
@@ -135,7 +135,7 @@ describe("MessagingSurfacePicker", () => {
     // in flow. (`position: fixed` itself comes from app.css, which jsdom does
     // not load, so the inline placement is what is observable here.)
     expect(panel.style.width).not.toBe("");
-    expect(panel.style.maxHeight).not.toBe("");
+    expect(panel.style.height).not.toBe("");
     expect(trigger).toHaveAttribute("aria-expanded", "true");
 
     // The trigger stays put and closes what it opened.

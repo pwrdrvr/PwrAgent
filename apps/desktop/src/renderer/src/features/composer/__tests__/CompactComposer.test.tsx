@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Editor } from "@tiptap/react";
 import type { FetchLinearPastedImagesResponse } from "@pwragent/shared/contracts/mcp-connections";
@@ -382,6 +383,36 @@ describe("CompactComposer", () => {
       ]),
       [],
     );
+  });
+
+  it("exposes pasted image and attached file containers with valid ARIA group roles", async () => {
+    const imageFile = new File(["img"], "shot.png", { type: "image/png" });
+    vi.mocked(normalizeImageFile).mockResolvedValueOnce(normalizedImage(imageFile));
+    renderComposer({
+      getPathForFile: (file) => `/repo/${file.name}`,
+    });
+    const input = screen.getByRole("textbox", { name: "Message Thread t1" });
+    pasteImage(input, imageFile);
+    await screen.findByRole("img", { name: "shot.png" });
+
+    const textFile = new File(["hello"], "notes.txt", { type: "text/plain" });
+    fireEvent.drop(input, {
+      dataTransfer: {
+        files: [textFile],
+        items: [{ kind: "file", type: textFile.type, getAsFile: () => textFile }],
+      },
+    });
+    await screen.findByText("notes.txt");
+
+    for (const label of ["Pasted images", "Attached files"]) {
+      const group = screen.getByLabelText(label);
+      const results = await axe.run(group, {
+        runOnly: ["aria-prohibited-attr", "aria-allowed-role"],
+      });
+      expect(results.violations).toEqual([]);
+      expect(results.incomplete).toEqual([]);
+      expect(screen.getByRole("group", { name: label })).toBe(group);
+    }
   });
 
   it("rejects pasted and dropped images when image input is unsupported", () => {

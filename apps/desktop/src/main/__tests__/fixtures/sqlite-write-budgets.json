@@ -1,4 +1,9 @@
 {
+  "token-miser-auto-command-confirm": {"commits": 1, "note": "One confirmed automatic non-Codex command reduction (warm handle block; ~1.65 MB/day at 100 reduced commands/day; zero writes on skipped, small, or rejected commands).", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
+  "token-miser-direct-retrieval": {"commits": 1, "note": "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "snoozed-section-fold": {"commits": 1, "note": "Open one project's Snoozed section: one commit, as Unpinned/Settled folds. ~8 KB WAL per toggle: at 50 toggles/day, ~0.4 MB/day; no idle writes.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "thread-snooze-actions": {"commits": 3, "note": "Snooze pinned thread (1 commit), repeat no-op (0), wake read (0), mark woken seen (1), unsnooze (1), repeat unsnooze (0). ~12 KB WAL per write: at 50 snooze/unsnooze actions/day, ~0.6 MB/day; 0 writes on wake and 0 idle writes.", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
+  "details-branch-switch": {"commits": 1, "note": "One operator branch switch from the Details rail: the expected-branch overlay write. Operator-paced; ~0.3 MB/day at 20 switches/day; nothing on idle.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "factory-autopilot-post-merge": {"commits": 3, "note": "One commit each for PR merge, post-merge follow-up completion, and main revert detection; zero commits for repeated revert observations.", "observedWalBytes": 24720, "rowsChanged": 3, "statements": 3},
   "factory-autopilot-spec-verify": {"commits": 4, "note": "One commit each for spec drafted, human spec approval (zero for rejected agent approval), builder PR observation, and verifier pass.", "observedWalBytes": 32960, "rowsChanged": 4, "statements": 4},
   "factory-autopilot-intake-triage": {"commits": 2, "note": "One commit to create an intake issue run, zero commits for repeated intake polls, one commit to persist Jev triage result and observe entries.", "observedWalBytes": 41232, "rowsChanged": 4, "statements": 4},
@@ -585,19 +590,20 @@
     "statements": 2
   },
   "federated-child-materialization-with-parent-mount": {
-    "commits": 3,
+    "commits": 2,
     "note": "materialize one cross-instance child, mount its companion parent, persist the route, and add a viewer rank because Directory Threads is collapsed while Pins is active",
     "observedWalBytes": 28840,
     "rowsChanged": 3,
     "statements": 3
   },
   "federated-child-mount": {
-    "commits": 2,
+    "commits": 1,
     "note": "persist one cross-instance child mount and its routing target",
-    "observedWalBytes": 24720,
+    "observedWalBytes": 24752,
     "rowsChanged": 2,
     "statements": 2
   },
+  "federated-child-mount-local-parent-order": {"commits": 1, "note": "one atomic commit for remote pin, routing target, and local parent subthreadOrder prepend; at 20 mounts/day and ~37 KiB/commit, ~0.74 MB/day; no idle writes", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
   "federated-navigation-search-projection": {
     "commits": 0,
     "note": "one owner-side bounded navigation search projection",
@@ -1065,7 +1071,7 @@
     "rowsChanged": 1,
     "statements": 1
   },
-  "navigation-viewer-pin-mount-token": {"commits": 2, "note": "The token shares the pin INSERT commit and target observation still commits separately. ~24.8 KB or 2.48 MB/day at 100 new mounts/day. No periodic writes.", "observedWalBytes": 24752, "rowsChanged": 2, "statements": 2},
+  "navigation-viewer-pin-mount-token": {"commits": 1, "note": "The token shares the single addRemoteThreadPin transaction with target observation. ~24.8 KB or 2.48 MB/day at 100 new mounts/day. No periodic writes.", "observedWalBytes": 24752, "rowsChanged": 2, "statements": 2},
   "navigation-viewer-pin-unchanged-reads": {
     "commits": 0,
     "note": "Twenty Attention and directory query pairs retain the same owner lifecycle: zero commits, 0 MB/day added WAL.",
@@ -1138,6 +1144,7 @@
     "rowsChanged": 0,
     "statements": 0
   },
+  "pr-auto-dispatch-admission-hands-off": {"commits": 3, "note": "Hands-off admission: 3 commits and 61.8 KB WAL for begin, reserve, and atomic deferral plus refund (~1.48 MB/day at one rejection/hour).", "observedWalBytes": 61800, "rowsChanged": 8, "statements": 8},
   "pr-auto-dispatch-rejected-submission": {"commits": 3, "note": "Rejected submission: 3 commits/~61.8 KB WAL (~1.48 MB/day at one rejection/hour); the attempt refund shares the existing completion commit; no automatic retry of the same failed fingerprint", "observedWalBytes": 61800, "rowsChanged": 9, "statements": 9},
   "pr-merge-queue-removal-wake": {"commits": 3, "note": "one merge watch woken by a queue removal, then nine more polls of the removed PR: observe, claim and finish once, 0 commits per later poll; ~0.3 MB/day at 10 removals/day", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "pr-reference-identity-upgrade": {
@@ -1736,7 +1743,7 @@
     "statements": 2
   },
   "thread-dependencies-unchanged-service-polls": {"commits": 0, "note": "100 accepted unchanged passing service polls with a busy consumer: zero commits and 0 MB/day idle.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
-  "voice-open-thread-first-peer-mount": {"commits": 2, "note": "One peer mount through the UI pin API, then 100 opens of the mounted thread; only initial pin/owner persistence writes, no focus or timer writes.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
+  "voice-open-thread-first-peer-mount": {"commits": 1, "note": "One peer mount through the UI pin API, then 100 opens of the mounted thread; only initial pin/owner persistence writes, no focus or timer writes.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "federated-operator-seen": {"commits": 1, "note": "one owner commit for two seen items; a repeated batch and 50 remote reads write nothing; ~0.41 MB/day at 50 batches", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "voice-open-thread-persisted-off-page-peer": {"commits": 0, "note": "100 opens with an empty loaded page and an existing ranked peer pin: exact persisted lookup preserves the complete pin payload, zero commits and 0 MB/day.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "pr-watch-archive-retirement": {"commits": 1, "note": "Archive retires 40 watches, a pending repair, Auto-fix candidacy and a prerequisite subscription in one boundary commit (~0.091 MB); 10 archives/day cost ~0.91 MB/day. No per-event or idle commits.", "observedWalBytes": 90640, "rowsChanged": 44, "statements": 5},

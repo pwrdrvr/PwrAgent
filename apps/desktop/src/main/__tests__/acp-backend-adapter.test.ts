@@ -2356,6 +2356,25 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
+            (event) => event.notification.method === "item/reasoning/textDelta",
+          )
+          .map((event) =>
+            event.notification.method === "item/reasoning/textDelta"
+              ? event.notification.params
+              : undefined,
+          ),
+      ).toEqual([
+        {
+          threadId: session.sessionId,
+          turnId: "turn-1",
+          itemId: "reasoning:turn-1:0",
+          contentIndex: 0,
+          delta: "I should inspect the build setup.",
+        },
+      ]);
+      expect(
+        events
+          .filter(
             (event) => event.notification.method === "item/agentMessage/delta",
           )
           .map((event) =>
@@ -2368,13 +2387,6 @@ describe("AcpBackendAdapter", () => {
           threadId: session.sessionId,
           turnId: "turn-1",
           itemId: "assistant:turn-1:0",
-          delta: "I should inspect the build setup.",
-          phase: "commentary",
-        },
-        {
-          threadId: session.sessionId,
-          turnId: "turn-1",
-          itemId: "assistant:turn-1:1",
           delta: "The build setup is straightforward.",
           phase: "final",
         },
@@ -2390,13 +2402,13 @@ describe("AcpBackendAdapter", () => {
           text: "Inspect this",
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:0",
-          role: "assistant",
-          phase: "commentary",
-          text: "I should inspect the build setup.",
+          type: "reasoning",
+          id: "reasoning:turn-1:0",
+          status: "completed",
+          content: ["I should inspect the build setup."],
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:1",
+          id: "assistant:turn-1:0",
           role: "assistant",
           phase: "final",
           text: "The build setup is straightforward.",
@@ -2559,9 +2571,15 @@ describe("AcpBackendAdapter", () => {
       events.filter(
         (event) =>
           event.notification.method === "item/completed"
-          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage",
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage"
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "reasoning",
       ),
     ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) => event.notification.method === "item/reasoning/textDelta",
+      ).length,
+    ).toBeGreaterThan(0);
     expect(client.readReplay(session.sessionId).messages).toEqual([
       expect.objectContaining({
         role: "user",
@@ -2572,6 +2590,112 @@ describe("AcpBackendAdapter", () => {
         text: "The image flag is disabled.",
       }),
     ]);
+
+    await adapter.close();
+  });
+
+  // Scaling regression: mid-response reopened thoughts must not resend the
+  // accumulated prior reasoning buffer over IPC on every reopen (O(m * N)).
+  it("reopens interleaved ACP reasoning in O(1) IPC bytes without resending prior thought history", async () => {
+    const backendId = "acp:grok" as AcpBackendId;
+    const transport = new FakeAcpAgentTransport();
+    const events: AgentEvent[] = [];
+    const sessions: AcpSessionMetadata[] = [];
+    const agent: AcpInstalledAgentRecord = {
+      ...buildInstalledAgent(),
+      backendId,
+      registryId: "grok",
+      name: "Grok CLI",
+      launchDescriptor: {
+        backendId,
+        registryId: "grok",
+        distributionKind: "local",
+        command: "grok",
+        args: ["agent", "stdio"],
+        env: {},
+      },
+    };
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: {
+        getInstalledAgent: () => agent,
+        listInstalledAgents: () => [agent],
+        upsertInstalledAgent: vi.fn(),
+      },
+      acpSessionStore: {
+        listSessions: () => sessions,
+        getSession: (_backendId, sessionId) =>
+          sessions.find((session) => session.sessionId === sessionId),
+        upsertSession: (metadata) => {
+          const index = sessions.findIndex(
+            (session) => session.sessionId === metadata.sessionId,
+          );
+          if (index >= 0) {
+            sessions[index] = metadata;
+          } else {
+            sessions.push(metadata);
+          }
+        },
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+
+    const client = await adapter.getClient(backendId);
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+    client.startPrompt({
+      sessionId: session.sessionId,
+      prompt: "Inspect build rows",
+      turnId: "turn-1",
+    });
+
+    const largeInitialThought = "A".repeat(4_000);
+    transport.emitSessionUpdate(session.sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: largeInitialThought },
+      _meta: { streamStartMs: 1_000 },
+    });
+    for (let index = 0; index < 3; index += 1) {
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `part ${index} ` },
+        _meta: { streamStartMs: 1_000 },
+      });
+      transport.emitSessionUpdate(session.sessionId, {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: `check-${index}` },
+        _meta: { streamStartMs: 1_000 },
+      });
+    }
+
+    await vi.waitFor(() => {
+      expect(
+        events.filter((event) => event.notification.method === "item/reasoning/textDelta"),
+      ).toHaveLength(4);
+    });
+
+    const reopenedStartedEvents = events.filter(
+      (event) =>
+        event.notification.method === "item/started"
+        && (event.notification.params as { item?: { type?: string } }).item?.type === "reasoning",
+    );
+    expect(reopenedStartedEvents).toHaveLength(3);
+    for (const event of reopenedStartedEvents) {
+      const item = (event.notification.params as { item: { content: string[]; summary: string[] } }).item;
+      // Prior 4KB thought buffer must not be re-serialized on every reopen.
+      expect(item.content).toEqual([]);
+      expect(item.summary).toEqual([]);
+    }
+    const deltaPayloads = events
+      .filter((event) => event.notification.method === "item/reasoning/textDelta")
+      .map((event) => (event.notification.params as { delta: string }).delta);
+    expect(deltaPayloads).toEqual([largeInitialThought, "check-0", "check-1", "check-2"]);
 
     await adapter.close();
   });
@@ -3634,26 +3758,20 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
-            (event) => event.notification.method === "item/agentMessage/delta",
+            (event) => event.notification.method === "item/reasoning/textDelta",
           )
           .map((event) =>
-            event.notification.method === "item/agentMessage/delta"
+            event.notification.method === "item/reasoning/textDelta"
               ? event.notification.params.itemId
               : undefined,
           ),
-      ).toEqual(["assistant:turn-1:0", "assistant:turn-1:1"]);
+      ).toEqual(["reasoning:turn-1:0", "reasoning:turn-1:1"]);
     });
     expect(
-      events
-        .filter(
-          (event) => event.notification.method === "item/agentMessage/delta",
-        )
-        .map((event) =>
-          event.notification.method === "item/agentMessage/delta"
-            ? event.notification.params.phase
-            : undefined,
-        ),
-    ).toEqual(["commentary", "commentary"]);
+      events.filter(
+        (event) => event.notification.method === "item/agentMessage/delta",
+      ),
+    ).toEqual([]);
 
     await adapter.close();
   });
