@@ -196,6 +196,7 @@ import { discoverLocalAcpAgentRecords } from "../../acp/acp-instance-discovery";
 import { resolveE2eAcpDiscoveryOptions } from "../../acp/acp-e2e-discovery";
 import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/acp-local-strategies";
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
+import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
 import { registerGrokSetupIpc } from "./grok-setup";
 import { grokUpdateChecksDisabled, isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
 import {
@@ -249,6 +250,9 @@ function invalidateAcpRefreshCacheAfterWrite(
   }
   if (patch.acpAgents?.antigravity !== undefined) {
     antigravityDiscoveryRevision += 1;
+    if (patch.acpAgents.antigravity.cliPath !== undefined) {
+      getAntigravityBillingDetector().invalidate();
+    }
   }
   if (patch.acpAgents?.grok !== undefined) {
     grokDiscoveryRevision += 1;
@@ -1810,6 +1814,39 @@ export function registerSettingsIpcHandlers(
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = registerAntigravitySetupIpc({
     refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(getService(service), probeCapabilities, installedCommand),
+    readBillingStatus: () => {
+      const record = new AcpAgentService().getInstalledAgent("acp:antigravity");
+      return getAntigravityBillingDetector().getStatus({
+        capabilities: record?.runtimeCapabilities,
+        commandIdentity: record?.launchDescriptor?.command ?? record?.activeCommand,
+        canRefresh: Boolean(record?.launchDescriptor),
+      });
+    },
+    refreshBillingStatus: async (signal) => {
+      const settingsService = getService(service);
+      const store = new AcpAgentService();
+      let record = store.getInstalledAgent("acp:antigravity");
+      let launch = record?.launchDescriptor;
+      if (!launch) {
+        launch = await refreshAntigravitySetup(settingsService, false).catch(() => undefined);
+        record = store.getInstalledAgent("acp:antigravity");
+      }
+      const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => process.env);
+      return await getAntigravityBillingDetector().refresh({
+        launch,
+        capabilities: record?.runtimeCapabilities,
+        env,
+        commandIdentity: launch?.command ?? record?.activeCommand,
+        signal,
+        force: true,
+      });
+    },
+    onSignInCompleted: async (verifiedCommand) => {
+      getAntigravityBillingDetector().recordOAuthSignIn({
+        commandIdentity: verifiedCommand,
+      });
+      await getService(service).reLockAntigravityAutomationRestriction();
+    },
     // The same predicate that keeps the Grok vendor check out of E2E captures.
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
   });

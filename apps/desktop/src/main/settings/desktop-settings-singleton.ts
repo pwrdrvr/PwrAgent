@@ -22,10 +22,17 @@ import { readEvalManagedRuntime } from "../eval-managed-runtime";
 import { closeSharedCommandDiscovery } from "./command-discovery";
 import { onManagedGitVerificationFailed } from "../managed-git-runtime";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
-import { setProviderAutomationPoliciesResolver } from "./provider-automation-policy-service";
+import {
+  registerProviderAutomationConditionalRule,
+  setProviderAutomationPoliciesResolver,
+} from "./provider-automation-policy-service";
+import { createAntigravityAutomationPolicyRule } from "../acp/antigravity-automation-policy";
+import { getAntigravityBillingDetector } from "../acp/antigravity-billing-singleton";
 
 let unsubscribeAuth: (() => void) | undefined;
 let unsubscribeManagedGitFailure: (() => void) | undefined;
+let unsubscribeAntigravityBilling: (() => void) | undefined;
+let unregisterAntigravityAutomationRule: (() => void) | undefined;
 let desktopSettingsService: DesktopSettingsService | undefined;
 let commandDiscoveryClosed = false;
 
@@ -100,6 +107,8 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
           signal,
         }),
       resolveActiveManagedGrokCommand,
+      readAntigravityBillingStatus: () =>
+        getAntigravityBillingDetector().getStatus({ canRefresh: true }),
       resolveAppVersion: () => app.getVersion(),
       secretStore,
       configPath,
@@ -123,12 +132,21 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     setGitCommandResolver(() => service.resolveGitCommandPreference());
     setManagedGitSelectionResolver(() => service.resolveManagedGitSelection());
     setProviderAutomationPoliciesResolver(() => service.resolveProviderAutomationPolicies());
+    const antigravityBillingDetector = getAntigravityBillingDetector();
+    unregisterAntigravityAutomationRule = registerProviderAutomationConditionalRule(
+      "acp:antigravity",
+      createAntigravityAutomationPolicyRule({
+        getBillingStatus: () => antigravityBillingDetector.getStatus(),
+        getAttestation: () => service.resolveAntigravityApiBillingAttestation(),
+      }),
+    );
     const announceRuntimeChange = (): void => {
       for (const webContents of subscribersForChannel(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL)) {
         webContents.send(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL);
       }
     };
     unsubscribeAuth = codexAuthState.subscribe(announceRuntimeChange);
+    unsubscribeAntigravityBilling = antigravityBillingDetector.subscribe(announceRuntimeChange);
     // The full check of the selected release runs after startup; when it
     // rejects the release, Settings must stop showing it as healthy.
     unsubscribeManagedGitFailure = onManagedGitVerificationFailed(() => {
@@ -167,6 +185,10 @@ export function disposeDesktopSettingsService(): void {
   unsubscribeAuth = undefined;
   unsubscribeManagedGitFailure?.();
   unsubscribeManagedGitFailure = undefined;
+  unsubscribeAntigravityBilling?.();
+  unsubscribeAntigravityBilling = undefined;
+  unregisterAntigravityAutomationRule?.();
+  unregisterAntigravityAutomationRule = undefined;
   desktopSettingsService = undefined;
   setConfiguredWorktreeFolder(undefined);
   commandDiscoveryClosed = false;

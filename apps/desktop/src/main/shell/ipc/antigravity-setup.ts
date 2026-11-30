@@ -1,3 +1,4 @@
+import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
 import { clipboard, ipcMain, shell, type WebContents } from "electron";
 import { ANTIGRAVITY_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../shared/antigravity-setup";
@@ -27,6 +28,13 @@ const failed = (message: string): AntigravitySetupResult => ({ ok: false, messag
 
 export function registerAntigravitySetupIpc(options: {
   refresh: (probeCapabilities: boolean, installedCommand?: string) => Promise<AcpLaunchDescriptor | undefined>;
+  readBillingStatus?: () => AntigravityBillingDetectionStatus;
+  refreshBillingStatus?: (signal: AbortSignal) => Promise<AntigravityBillingDetectionStatus>;
+  /**
+   * Invoked after Google OAuth sign-in succeeds to invalidate cached
+   * API-billing probes and re-enable the automated-invocation restriction.
+   */
+  onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
   /**
    * Skip the release check. Unpackaged E2E runs set this so a capture never
    * depends on what Google happens to publish, the same rule as the Grok
@@ -34,7 +42,18 @@ export function registerAntigravitySetupIpc(options: {
    */
   updateChecksDisabled?: boolean;
 }): () => void {
-  const signIn = new AntigravitySignIn({ openExternal: (url) => shell.openExternal(url) });
+  let signInCompletedHandledForAttempt: string | undefined;
+  const notifySignInCompleted = async (attemptId: string | undefined, verifiedCommand: string): Promise<void> => {
+    if (attemptId && signInCompletedHandledForAttempt === attemptId) return;
+    if (attemptId) signInCompletedHandledForAttempt = attemptId;
+    await options.onSignInCompleted?.(verifiedCommand);
+  };
+  const signIn = new AntigravitySignIn({
+    openExternal: (url) => shell.openExternal(url),
+    onSignInCompleted: async (verifiedCommand) => {
+      await notifySignInCompleted(login?.id, verifiedCommand);
+    },
+  });
   const lifecycle = new AbortController();
   let login: SignIn | undefined;
   let installing = false;
@@ -118,7 +137,24 @@ export function registerAntigravitySetupIpc(options: {
   }
 
   async function handle(owner: WebContents, request: AntigravitySetupRequest): Promise<AntigravitySetupResult> {
-    if (request?.action === "read") return { ok: true, runtime: await readManagedAntigravityStatus() };
+    if (request?.action === "read") {
+      return {
+        ok: true,
+        runtime: await readManagedAntigravityStatus(),
+        ...(options.readBillingStatus ? { billing: options.readBillingStatus() } : {}),
+      };
+    }
+    if (request?.action === "refresh-billing-mode") {
+      if (!options.refreshBillingStatus) {
+        return failed("Antigravity billing mode detection is unavailable.");
+      }
+      try {
+        const billing = await options.refreshBillingStatus(lifecycle.signal);
+        return { ok: true, billing };
+      } catch {
+        return failed("Could not check Antigravity billing mode. Try again.");
+      }
+    }
     if (request?.action === "check-update") return await checkUpdate(request.force === true);
     if (request?.action === "install") return await install();
     if (request?.action === "install-guide") {
@@ -153,13 +189,18 @@ export function registerAntigravitySetupIpc(options: {
       case "wait":
         try {
           const verifiedCommand = await attempt.completed;
+          await notifySignInCompleted(current.id, verifiedCommand);
           const selected = login === current ? await options.refresh(true).catch(() => undefined) : undefined;
           const selectedPath = selected && await resolveAntigravityCommandPath(selected.command, {
             cwd: selected.cwd,
             env: { ...process.env, ...selected.env },
           });
-          return { ok: true, verifiedCommand: selectedPath === verifiedCommand && selected
-            ? selected.command : verifiedCommand };
+          return {
+            ok: true,
+            verifiedCommand: selectedPath === verifiedCommand && selected
+              ? selected.command : verifiedCommand,
+            ...(options.readBillingStatus ? { billing: options.readBillingStatus() } : {}),
+          };
         } finally {
           release(current);
         }

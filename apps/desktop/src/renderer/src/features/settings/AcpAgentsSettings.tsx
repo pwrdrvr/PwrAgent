@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { isValidAntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type {
   DesktopSettingsSnapshot,
@@ -20,7 +21,7 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsCopyValue } from "./SettingsCopyValue";
-import { AntigravitySetup } from "./AntigravitySetup";
+import { AntigravitySetup, type AntigravityComplianceUpdate } from "./AntigravitySetup";
 import { GrokSetup } from "./GrokSetup";
 import {
   acpManualPathFieldId,
@@ -83,6 +84,10 @@ export function AcpAgentsSettings(props: {
   /** Persist the per-provider automated invocation policy table. */
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  /** Persist Antigravity's automated-invocation attestation and override state. */
+  onSaveAntigravityCompliance?: (
+    update: AntigravityComplianceUpdate,
   ) => Promise<boolean>;
   /** Optional provider-specific automation policy extension slot (used by PWR-271). */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
@@ -241,7 +246,13 @@ export function AcpAgentsSettings(props: {
             providerAutomationStatus={
               props.snapshot?.models?.providerAutomationStatus?.[entry.backendId]
             }
+            antigravitySnapshot={
+              entry.registryId === "antigravity"
+                ? props.snapshot?.acpAgents?.antigravity
+                : undefined
+            }
             onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+            onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
             renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
             onSetupChanged={() => {
               void refresh(false);
@@ -374,8 +385,12 @@ function AcpAgentSection(props: {
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
   providerAutomationPolicies?: ProviderAutomationPolicyTable;
   providerAutomationStatus?: DesktopProviderAutomationStatus;
+  antigravitySnapshot?: DesktopSettingsSnapshot["acpAgents"]["antigravity"];
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  onSaveAntigravityCompliance?: (
+    update: AntigravityComplianceUpdate,
   ) => Promise<boolean>;
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSetupChanged: () => void;
@@ -383,11 +398,7 @@ function AcpAgentSection(props: {
   const { entry, enabled } = props;
   const hasAntigravitySetup = entry.registryId === "antigravity" && Boolean(props.desktopApi?.antigravitySetup);
   const hasGrokSetup = entry.registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
-  const Setup = hasAntigravitySetup
-    ? AntigravitySetup
-    : hasGrokSetup
-      ? GrokSetup
-      : UnmanagedAcpSetup;
+  const [antigravityGateOpen, setAntigravityGateOpen] = useState(false);
   const instances = entry.instances ?? [];
   const rejectedInstances = entry.rejectedInstances ?? [];
   const savedPath = props.cliPathSnapshot?.value ?? "";
@@ -509,12 +520,31 @@ function AcpAgentSection(props: {
             status={props.providerAutomationStatus}
             saving={props.saving}
             onSave={props.onSaveProviderAutomationPolicies}
+            onBeforeModeChange={
+              entry.backendId === "acp:antigravity"
+                ? (nextMode) => {
+                    if (nextMode !== "allow") return true;
+                    const attestation =
+                      props.antigravitySnapshot?.apiBillingAttestation
+                      ?? props.providerAutomationPolicies?.["acp:antigravity"]?.attestation
+                      ?? props.providerAutomationStatus?.attestation;
+                    const confirmedApiBilling =
+                      props.antigravitySnapshot?.billingStatus?.billingMode === "api_billing";
+                    if (confirmedApiBilling || isValidAntigravityApiBillingAttestation(attestation)) {
+                      return true;
+                    }
+                    setAntigravityGateOpen(true);
+                    return false;
+                  }
+                : undefined
+            }
             renderProviderExtension={props.renderAutomationPolicyExtension}
           />
         ) : null}
 
-        <Setup desktopApi={props.desktopApi} entry={entry} onChanged={props.onSetupChanged}>
-          <SettingsField
+        {(() => {
+          const detectedPathsField = (
+            <SettingsField
           label="Detected paths"
           fieldId={acpPathsFieldId(entry.registryId)}
           sub={
@@ -607,8 +637,45 @@ function AcpAgentSection(props: {
               )}
             </div>
           }
-          />
-        </Setup>
+            />
+          );
+          if (hasAntigravitySetup) {
+            return (
+              <AntigravitySetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+                automationRestrictionDisabled={
+                  props.antigravitySnapshot?.automationRestrictionDisabled
+                }
+                apiBillingAttestation={
+                  props.antigravitySnapshot?.apiBillingAttestation
+                }
+                billingStatus={props.antigravitySnapshot?.billingStatus}
+                providerAutomationPolicies={props.providerAutomationPolicies}
+                providerAutomationStatus={props.providerAutomationStatus}
+                saving={props.saving}
+                attestationGateOpen={antigravityGateOpen}
+                onAttestationGateOpenChange={setAntigravityGateOpen}
+                onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
+              >
+                {detectedPathsField}
+              </AntigravitySetup>
+            );
+          }
+          if (hasGrokSetup) {
+            return (
+              <GrokSetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+              >
+                {detectedPathsField}
+              </GrokSetup>
+            );
+          }
+          return <UnmanagedAcpSetup>{detectedPathsField}</UnmanagedAcpSetup>;
+        })()}
 
         {props.onCliPathChange ? (
           <SettingsField

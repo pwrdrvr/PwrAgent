@@ -95,6 +95,12 @@ export function ProviderAutomationPolicySettings(props: {
   status?: DesktopProviderAutomationStatus;
   saving?: boolean;
   onSave?: (policies: ProviderAutomationPolicyTable) => Promise<boolean>;
+  /**
+   * Optional interceptor before persisting a mode change. Return `false` to
+   * cancel the immediate save (for example, to open Antigravity's API-rate
+   * billing attestation gate when switching to `"allow"`).
+   */
+  onBeforeModeChange?: (nextMode: ProviderAutomationPolicyMode) => boolean;
   renderProviderExtension?: ProviderAutomationPolicyExtensionRenderer;
   variant?: "section" | "field";
 }) {
@@ -111,6 +117,10 @@ export function ProviderAutomationPolicySettings(props: {
 
   const handleModeChange = async (nextMode: ProviderAutomationPolicyMode) => {
     if (!props.onSave || nextMode === configuredMode) return;
+    if (props.onBeforeModeChange?.(nextMode) === false) {
+      setSaveError(undefined);
+      return;
+    }
     setUpdating(true);
     setSaveError(undefined);
     try {
