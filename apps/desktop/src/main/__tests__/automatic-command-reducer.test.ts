@@ -1043,4 +1043,90 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(accounting).toBeDefined();
     expect(accounting!.savingsMicros).toBeLessThan(0);
   });
+
+  it("classifies multiline shell-state mutations and bare cd as brace mode for Claude while keeping ./script subshell", () => {
+    for (const cmd of [
+      "echo build\ncd apps/desktop\npnpm test",
+      "cd; pnpm test",
+      "echo a && cd",
+      "echo prep\nexport NODE_OPTIONS=--max-old-space-size=4096\npnpm test",
+      "echo prep\nsource ./env.sh\npnpm test",
+    ]) {
+      expect(classifyAutomaticCommandEligibility({
+        backend: "claude",
+        command: cmd,
+        platform: "darwin",
+      })).toEqual({ eligible: true, shellMode: "brace" });
+    }
+    expect(classifyAutomaticCommandEligibility({
+      backend: "claude",
+      command: "cd",
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "shell_state_only" });
+    expect(classifyAutomaticCommandEligibility({
+      backend: "claude",
+      command: "./scripts/run-tests.sh",
+      platform: "darwin",
+    })).toEqual({ eligible: true, shellMode: "subshell" });
+  });
+
+  it("passes 48 KB helperInput and over-cap digest budget in reducePostToolUseOutput and isolates post-commit callback errors", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-post-tool-parity-"));
+    cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+    const store = new TestTokenMiserStore(dir);
+    let capturedHelperInput: string | undefined;
+    let standaloneCalls = 0;
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      onInterceptionStored: async () => {
+        throw new Error("simulated post-commit observer failure");
+      },
+      resolveHelper: () => ({
+        identity: "fixture",
+        label: "fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async (evidence) => {
+          capturedHelperInput = evidence.helperInput;
+          return {
+            action: "summarize",
+            summary: "Summary: " + "Over-cap Claude Grep finding ".repeat(52),
+            scores: { miss: 0, summary: 0.9, noise: 0.8 },
+            helperUsage: {
+              model: "gpt-6-luna",
+              tokenUsage: { inputTokens: 9_000, outputTokens: 150, totalTokens: 9_150 },
+            },
+            recordStandaloneUsage: async () => { standaloneCalls += 1; },
+          };
+        },
+      }),
+    });
+    cleanups.push(() => reducer.close());
+
+    store.startTurn("t-claude", "turn-1", "claude");
+    const overCapGrep = Array.from(
+      { length: 720 },
+      (_, idx) => `src/file-${idx}.ts:${idx + 10}: match detail ${"x".repeat(40)} line-${idx}\n`,
+    ).join("") + "src/target.ts:99: PAST_30KB_CLAUDE_CAP_SENTINEL\n";
+    expect(Buffer.byteLength(overCapGrep, "utf8")).toBeGreaterThan(TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES);
+
+    const reduced = await reducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-claude",
+      turnId: "turn-1",
+      toolUseId: "tu-grep-overcap",
+      toolName: "Grep",
+      commandLabel: "Grep scrollIntoView",
+      output: overCapGrep,
+    });
+    expect(reduced).toBeDefined();
+    expect(capturedHelperInput).toContain("PAST_30KB_CLAUDE_CAP_SENTINEL");
+    expect(Buffer.byteLength(reduced!, "utf8")).toBeGreaterThan(2_400);
+    expect(Buffer.byteLength(reduced!, "utf8")).toBeLessThanOrEqual(3_200);
+    // Post-commit callback failure must NOT double-bill standalone usage or drop reduced output.
+    expect(standaloneCalls).toBe(0);
+    const stored = await store.listMetadata("t-claude");
+    expect(stored).toHaveLength(1);
+    expect(stored[0]?.disposition).toBe("summarized");
+  });
 });

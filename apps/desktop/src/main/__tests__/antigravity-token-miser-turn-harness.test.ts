@@ -9,6 +9,9 @@ import type { ThreadToolAccounting } from "@pwragent/shared/contracts/normalized
 import type { BackendClient } from "../app-server/backend-registry-types";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { disposeAppState, initializeAppState } from "../state/app-state";
+import { disposeDesktopSettingsService, initializeDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { initializeDesktopConfigStore } from "../settings/config-store/desktop-config-store-singleton";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import {
@@ -651,4 +654,137 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
       { numRuns: 5 },
     );
   });
+
+  it.skipIf(process.platform === "win32")(
+    "wires handleAntigravityPreToolUse and awaits item/completed confirmation before replay, turn/completed flush, and next turn/started",
+    async () => {
+      const profile = initializeAppState();
+      profile.stateDb.stopGc();
+      await profile.overlayStore.moveLegacyThreadUsageActivities();
+      initializeDesktopConfigStore();
+      initializeDesktopSettingsService();
+      const liveRegistry = createDesktopBackendRegistry({
+        overlayStore: profile.overlayStore,
+        mcpConnectionService: null,
+        resolveTokenMiserBoundedCommands: () => true,
+        resolveTokenMiserEnabled: () => false,
+      });
+      try {
+        const startup = liveRegistry as unknown as {
+          subAgentStartupReconciliation: Promise<void>;
+          usageTurnStartupRepair: Promise<void>;
+        };
+        await Promise.all([startup.subAgentStartupReconciliation, startup.usageTurnStartupRepair]);
+
+        const internal = liveRegistry as unknown as {
+          acpBackend: { resolveSessionIdForProtocolSessionId: (backend: string, id: string) => string | undefined };
+          context: { turnState: { registerTurn: (turn: { backend: "acp:antigravity"; threadId: string; turnId: string }) => void } };
+          tokenMiserHookBridge?: { options: { handleAntigravityPreToolUse?: (payload: unknown) => Promise<{ decision: string; overwrite?: { CommandLine?: string } }> } };
+          tokenMiserStore?: TokenMiserStore;
+        };
+        const threadId = "thread-ag-wired-e2e";
+        const turnId = "turn-ag-wired-1";
+        const toolUseId = "call-ag-wired-1";
+        vi.spyOn(internal.acpBackend, "resolveSessionIdForProtocolSessionId").mockImplementation(
+          (backend, id) => (backend === "acp:antigravity" && id === "conv-ag-1" ? threadId : undefined),
+        );
+        internal.context.turnState.registerTurn({ backend: "acp:antigravity", threadId, turnId });
+
+        // Start turn 1 via real registry event so TokenMiserStore tracks active turnId.
+        await liveRegistry.publishLocalEvent({
+          backend: "acp:antigravity",
+          notification: {
+            method: "turn/started",
+            params: { threadId, turn: { id: turnId } },
+          },
+        });
+
+        const payloadPath = path.join(directory, "wired-ag-payload.txt");
+        writeFileSync(payloadPath, "line output padding 0123456789abcdef\n".repeat(420), "utf8");
+        const bridgeHandler = internal.tokenMiserHookBridge?.options.handleAntigravityPreToolUse;
+        expect(bridgeHandler).toBeDefined();
+        const hookResponse = await bridgeHandler!({
+          conversationId: "conv-ag-1",
+          toolCall: {
+            id: toolUseId,
+            name: "run_command",
+            args: {
+              CommandLine: `sh -c 'cat "$1"' -- '${payloadPath}'`,
+              IsDaemon: false,
+            },
+          },
+        });
+        expect(hookResponse.overwrite?.CommandLine).toBeDefined();
+        const ran = await runShellAsync(hookResponse.overwrite!.CommandLine!);
+        expect(ran.exitCode).toBe(0);
+        expect(ran.stdout).toContain("Output reference:");
+
+        // Fire item/completed, 3 contextWindow replays, turn/completed, and next turn/started
+        // concurrently to verify confirmation is awaited before replays, flush, and turn rollover.
+        await Promise.all([
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "item/completed",
+              params: {
+                threadId,
+                turnId,
+                item: {
+                  id: toolUseId,
+                  type: "commandExecution",
+                  status: "completed",
+                  command: `sh -c 'cat "$1"' -- '${payloadPath}'`,
+                  aggregatedOutput: ran.stdout,
+                },
+              },
+            },
+          }),
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "thread/contextWindow/updated",
+              params: { threadId, turnId, usedTokens: 50_000, modelContextWindow: 512_000 },
+            },
+          }),
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "thread/contextWindow/updated",
+              params: { threadId, turnId, usedTokens: 60_000, modelContextWindow: 512_000 },
+            },
+          }),
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "thread/contextWindow/updated",
+              params: { threadId, turnId, usedTokens: 70_000, modelContextWindow: 512_000 },
+            },
+          }),
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "turn/completed",
+              params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+            },
+          }),
+          liveRegistry.publishLocalEvent({
+            backend: "acp:antigravity",
+            notification: {
+              method: "turn/started",
+              params: { threadId, turn: { id: "turn-ag-wired-2" } },
+            },
+          }),
+        ]);
+
+        const stored = await internal.tokenMiserStore!.listMetadata(threadId);
+        expect(stored).toHaveLength(1);
+        expect(stored[0]?.disposition).toBe("summarized");
+        expect(stored[0]?.cachedReplayCount).toBe(1);
+      } finally {
+        await liveRegistry.close();
+        disposeDesktopSettingsService();
+        disposeAppState();
+      }
+    },
+  );
 });

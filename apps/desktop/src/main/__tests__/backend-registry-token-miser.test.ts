@@ -1982,6 +1982,85 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     registryModules(registry).threadUsageLedger.rememberActiveTokenMiserReplayEntry(entry);
     return { objectId, tokenMiserStore };
   }
+  it("preserves non-Codex backend on historical repair pricing updates and isolates live Token Miser maps across backends", async () => {
+    const tokenMiserStore = new TokenMiserStore(
+      path.join(directory, "token-miser-objects"),
+    );
+    (registry as unknown as { tokenMiserStore?: TokenMiserStore }).tokenMiserStore = tokenMiserStore;
+    const ledger = registryModules(registry).threadUsageLedger;
+    const pricingEvents: Array<{ backend: string; threadId: string }> = [];
+    registry.onEvent((event) => {
+      if (event.notification.method === "thread/pricing/updated") {
+        pricingEvents.push({
+          backend: event.backend,
+          threadId: event.notification.params.threadId,
+        });
+      }
+    });
+
+    // 1. Historical repair for an Antigravity gate emits pricing update under "acp:antigravity", not "codex".
+    await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      baselineCharacters: 14_000,
+      baselineParentTokenCap: 2_560,
+      helperUsage: metadata("gate-ag-repair", "helper-ag-repair").helperUsage,
+      objectId: randomUUID(),
+      output: "a".repeat(14_000),
+      parentModel: "gemini-4-neon",
+      replacementCharacters: 1_200,
+      summary: { summary: "Historical AGY summary.", usefulDetails: [] },
+      threadId: "thread-ag-historical",
+      toolName: "run_command",
+      toolUseId: "tool-ag-repair",
+      turnId: "turn-ag-repair",
+    });
+    await ledger.repairTokenMiserHistory("thread-ag-historical");
+    expect(pricingEvents).toContainEqual({
+      backend: "acp:antigravity",
+      threadId: "thread-ag-historical",
+    });
+    expect(pricingEvents.some((e) => e.threadId === "thread-ag-historical" && e.backend === "codex")).toBe(false);
+
+    // 2. Live Token Miser sub-agent cards and usage lines for shared threadId stay isolated by backend.
+    const sharedThreadId = "shared-thread-id";
+    const agEntry = await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      baselineCharacters: 14_000,
+      baselineParentTokenCap: 2_560,
+      helperUsage: metadata("gate-shared-ag", "helper-shared-ag").helperUsage,
+      objectId: randomUUID(),
+      output: "a".repeat(14_000),
+      parentModel: "gemini-4-neon",
+      replacementCharacters: 1_200,
+      summary: { summary: "AGY shared gate.", usefulDetails: [] },
+      threadId: sharedThreadId,
+      toolName: "run_command",
+      toolUseId: "tool-shared-ag",
+      turnId: "turn-shared-ag",
+    });
+    const codexEntry = await tokenMiserStore.store({
+      backend: "codex",
+      baselineCharacters: 24_000,
+      helperUsage: metadata("gate-shared-codex", "helper-shared-codex").helperUsage,
+      objectId: randomUUID(),
+      output: "c".repeat(24_000),
+      parentModel: "gpt-5.6-terra",
+      parentServiceTier: "standard",
+      replacementCharacters: 900,
+      summary: { summary: "Codex shared gate.", usefulDetails: [] },
+      threadId: sharedThreadId,
+      toolName: "commandExecution",
+      toolUseId: "tool-shared-codex",
+      turnId: "turn-shared-codex",
+    });
+    await ledger.publishLiveTokenMiserLedgerEntryInOrder(agEntry);
+    await ledger.publishLiveTokenMiserLedgerEntryInOrder(codexEntry);
+
+    const agLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "acp:antigravity");
+    const codexLiveCards = registry.listLiveTokenMiserSubAgents(sharedThreadId, "codex");
+    expect(agLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${agEntry.objectId}`]);
+    expect(codexLiveCards.map((c) => c.monitorId)).toEqual([`system:token-miser:${codexEntry.objectId}`]);
+  });
 });
 
 function parentUsageEvent(inputTokens: number): AgentEvent {

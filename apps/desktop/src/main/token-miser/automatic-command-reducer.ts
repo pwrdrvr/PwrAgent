@@ -56,7 +56,7 @@ const SIMPLE_CD_SEGMENT_PATTERN = /^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))?\s*$/
 const ZERO_TESTS_PATTERN = /\b(?:0\s+(?:tests?|passed|specs?)\b|no tests? (?:found|matched|ran|run))/i;
 const INTERACTIVE_COMMAND_PATTERN = /^(?:sudo\s+)?(?:vim|nvim|vi|nano|emacs|less|more|top|htop|man|ssh|tmux|screen|irb|pry|sqlite3)\b/i;
 const SHELL_STATE_ONLY_PATTERN = /^(?:cd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
-const SHELL_STATE_MUTATION_PATTERN = /(?:^|[;&|]\s*)(?:cd|export|unset|alias|unalias|source|\.)\s/;
+const SHELL_STATE_MUTATION_PATTERN = /(?:^|[;&|\n]\s*)(?:cd(?:\s|[;&|\n]|$)|(?:export|unset|alias|unalias|source|\.)\s)/;
 const SHELL_EXIT_OR_EXEC_PATTERN = /(?:^|[;&|(\n]\s*)(?:exit|exec)\b/;
 const BRACE_UNSAFE_SHELL_MUTATION_PATTERN = /(?:^|[;&|(\n]\s*)(?:(?:export\s+)?(?:PATH|IFS)=|unset\s+(?:-[fv]\s+)*(?:PATH|IFS)\b|set\s+(?:[^;\n|&]*\s)?(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset|noclobber)\b))/;
 const TRAILING_BACKSLASH_PATTERN = /(?:^|[^\\])(?:\\\\)*\\$/;
@@ -894,13 +894,22 @@ export class AutomaticCommandTokenMiser {
     if (confirmed && staged) {
       try {
         await staged.commit();
-        await this.options.onInterceptionStored?.(staged.metadata);
-        return true;
       } catch {
         await staged.discard().catch(() => undefined);
         await standaloneUsage?.().catch(() => undefined);
         return false;
       }
+      try {
+        await this.options.onInterceptionStored?.(staged.metadata);
+      } catch (error) {
+        tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
+          backend: params.backend,
+          threadId: params.threadId,
+          objectId: staged.metadata.objectId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return true;
     }
     await standaloneUsage?.().catch(() => undefined);
     return false;
@@ -954,6 +963,11 @@ export class AutomaticCommandTokenMiser {
     });
     if (helper?.evaluateAutomatic) {
       const controller = new AbortController();
+      const helperInput = buildAutomaticHelperInput({
+        output: params.output,
+        digestDetail: baseDigest.detail,
+        maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+      });
       const decision = await helper.evaluateAutomatic(
         {
           command: params.commandLabel,
@@ -964,6 +978,7 @@ export class AutomaticCommandTokenMiser {
           zeroTests: baseDigest.zeroTests,
           sample: baseDigest.sample,
           detail: baseDigest.detail,
+          helperInput,
           providerCapBytes,
         },
         controller.signal,
@@ -973,6 +988,7 @@ export class AutomaticCommandTokenMiser {
           params.backend,
           params.threadId,
         ).catch(() => undefined);
+        let committedMeta: TokenMiserObjectMetadata | undefined;
         try {
           const visibleCharacters = Math.min(originalBytes, providerCapBytes);
           const stagedPass = await this.options.store.stage({
@@ -995,9 +1011,21 @@ export class AutomaticCommandTokenMiser {
             ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
           });
           await stagedPass.commit();
-          await this.options.onInterceptionStored?.(stagedPass.metadata);
+          committedMeta = stagedPass.metadata;
         } catch {
           await decision.recordStandaloneUsage?.().catch(() => undefined);
+        }
+        if (committedMeta) {
+          try {
+            await this.options.onInterceptionStored?.(committedMeta);
+          } catch (error) {
+            tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
+              backend: params.backend,
+              threadId: params.threadId,
+              objectId: committedMeta.objectId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
         return undefined;
       }
@@ -1011,6 +1039,9 @@ export class AutomaticCommandTokenMiser {
           originalBytes,
           handle,
           providerCapBytes,
+          maxDigestBytes: originalBytes > providerCapBytes
+            ? OVER_CAP_DIGEST_TARGET_BYTES
+            : undefined,
           prefixNote,
         });
         if (enrichedDigest) {
@@ -1022,6 +1053,7 @@ export class AutomaticCommandTokenMiser {
       params.backend,
       params.threadId,
     ).catch(() => undefined);
+    let committedMeta: TokenMiserObjectMetadata | undefined;
     try {
       const storedText = originalBytes > MAX_STORED_ORIGINAL_BYTES
         ? takeUtf8Prefix(params.output, MAX_STORED_ORIGINAL_BYTES)
@@ -1047,12 +1079,22 @@ export class AutomaticCommandTokenMiser {
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
       });
       await staged.commit();
-      await this.options.onInterceptionStored?.(staged.metadata);
-      return digest.text;
+      committedMeta = staged.metadata;
     } catch {
       await standaloneUsage?.().catch(() => undefined);
       return undefined;
     }
+    try {
+      await this.options.onInterceptionStored?.(committedMeta);
+    } catch (error) {
+      tokenMiserAutoLog.warn("Token Miser post-commit callback failed", {
+        backend: params.backend,
+        threadId: params.threadId,
+        objectId: committedMeta.objectId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return digest.text;
   }
 
   async discardToolCall(

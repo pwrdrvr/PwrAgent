@@ -2104,6 +2104,7 @@ export class DesktopBackendRegistry {
   private readonly isBootstrapModeFn: () => boolean;
   private readonly ownerAdmission?: ThreadOwnerAdmission;
   private readonly turnEventObservers: TurnEventObservers;
+  private readonly pendingAutomaticCommandConfirmations = new Map<string, Set<Promise<void>>>();
   constructor(
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
@@ -8460,9 +8461,12 @@ export class DesktopBackendRegistry {
 
   /** Cards whose stored row live state replaces: unpersisted gates and held native-worker usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
-    if (backend !== "codex") return [];
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") return [];
+    const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
+      .map((card) => card.monitorId);
+    if (backend !== "codex") return liveTokenMiserIds;
     return [
-      ...this.threadUsageLedger.liveTokenMiserSubAgentRecords.get(threadId)?.keys() ?? [],
+      ...liveTokenMiserIds,
       ...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)?.keys() ?? [],
     ];
   }
@@ -8474,7 +8478,9 @@ export class DesktopBackendRegistry {
     monitorIds: readonly string[];
   }): Promise<ThreadSubAgentSummary[]> {
     const stored = await this.overlayStore.getThreadSubAgents(params);
-    return params.backend === "codex" ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored) : stored;
+    return params.backend === "codex" || params.backend === "claude" || params.backend === "acp:antigravity"
+      ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored, params.backend)
+      : stored;
   }
 
   /**
@@ -9205,21 +9211,24 @@ export class DesktopBackendRegistry {
 
   listLiveTokenMiserSubAgents(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId);
+    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend);
   }
 
   readLiveSubAgentRevisionSource(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): unknown {
-    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId);
+    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId, backend);
   }
 
   mergeLiveTokenMiserSubAgents(
     threadId: string,
     persisted: readonly ThreadSubAgentSummary[] | undefined,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted);
+    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted, backend);
   }
 
   /**
@@ -24217,6 +24226,42 @@ export class DesktopBackendRegistry {
     return work;
   }
 
+  private trackAutomaticCommandConfirmation(
+    backend: AppServerBackendKind,
+    threadId: string,
+    task: Promise<void>,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    let bucket = this.pendingAutomaticCommandConfirmations.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this.pendingAutomaticCommandConfirmations.set(key, bucket);
+    }
+    const tracked = task.finally(() => {
+      const current = this.pendingAutomaticCommandConfirmations.get(key);
+      current?.delete(tracked);
+      if (current?.size === 0) {
+        this.pendingAutomaticCommandConfirmations.delete(key);
+      }
+    });
+    bucket.add(tracked);
+    return tracked;
+  }
+
+  private async drainAutomaticCommandConfirmations(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    while (true) {
+      const pending = this.pendingAutomaticCommandConfirmations.get(key);
+      if (!pending || pending.size === 0) {
+        return;
+      }
+      await Promise.allSettled([...pending]);
+    }
+  }
+
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
     this.boundedCommandCapture.observeIntent(event, this.resolveTokenMiserBoundedCommands);
@@ -24238,28 +24283,41 @@ export class DesktopBackendRegistry {
     }
     if (!event.federationTarget
       && event.backend === "acp:antigravity"
-      && notification.method === "item/completed") {
+      && notification.method === "item/completed"
+      && this.automaticCommandTokenMiser) {
       const item = readRecord(notification.params.item);
       if (item?.type === "commandExecution" && typeof item.id === "string") {
-        void this.automaticCommandTokenMiser?.confirmToolCompletion({
+        const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
           backend: "acp:antigravity",
           threadId: notification.params.threadId,
           toolUseId: item.id,
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
           rejected: item.status === "declined" || item.status === "cancelled",
-        }).catch((error) => backendRegistryLog.warn("Could not confirm Antigravity Token Miser command", {
-          error: error instanceof Error ? error.message : String(error),
-        }));
+        }).then(() => undefined).catch((error) => {
+          backendRegistryLog.warn("Could not confirm Antigravity Token Miser command", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        await this.trackAutomaticCommandConfirmation("acp:antigravity", notification.params.threadId, confirmation);
       }
     }
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
+    if (!event.federationTarget
+      && event.backend === "acp:antigravity"
+      && (
+        notification.method === "thread/contextWindow/updated"
+        || notification.method === "turn/started"
+        || isTerminal
+      )) {
+      await this.drainAutomaticCommandConfirmations(event.backend, notification.params.threadId);
+    }
     let releaseBoundedCommands: Promise<void> | undefined;
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
         if (event.backend === "claude" || event.backend === "acp:antigravity") {
-          void this.automaticCommandTokenMiser?.endTurn(
+          await this.automaticCommandTokenMiser?.endTurn(
             event.backend,
             notification.params.threadId,
             turnId,

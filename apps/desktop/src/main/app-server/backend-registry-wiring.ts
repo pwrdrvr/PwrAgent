@@ -1951,7 +1951,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             const accountKey = await ports.captureUsageAccount("acp:grok");
             const result = await generateAcpStructuredObject({
               ...request, backend: "acp:grok", cwd: await resolveAcpHelperWorkspace(),
-              system: request.system ?? "", turnTimeoutMs: BOUNDED_HELPER_TIMEOUT_MS, maxOutputChars: 1024,
+              system: request.system ?? "",
+              turnTimeoutMs: request.turnTimeoutMs ?? BOUNDED_HELPER_TIMEOUT_MS,
+              maxOutputChars: 2_400,
               run: (prompt) => acpBackend.runEphemeralPrompt("acp:grok", { ...prompt, allowPrompt: grokHelperEnabled }),
             });
             return { ...result, accountKey };

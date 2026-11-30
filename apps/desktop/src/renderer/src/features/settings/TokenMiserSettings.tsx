@@ -489,8 +489,7 @@ export function TokenMiserV2Settings(props: {
                     <Line warn>Nothing is summarized until the decision model above is ready.</Line>
                   ) : null}
                   <Line>
-                    Reads up to 2 KB of the output and either passes coherent output through unchanged or writes a summary of at most 640 bytes, in its own turn, not in the
-                    thread. If a thread type’s model can’t run, that thread type gets the digest only.
+                    Automatic reduction sends up to 48 KB of output to pass coherent output through unchanged or write a summary (up to 640 bytes, or up to 1.6 KB when output exceeds the harness cap); bounded captures send up to 2 KB for a 640-byte summary — always in its own turn, not in the thread. If a thread type’s model can’t run, that thread type gets the digest only.
                   </Line>
                   {summarizer.value === "helper" ? (
                     captureRowLine(helperState, "Codex, Claude and Antigravity", props.backends, true)
