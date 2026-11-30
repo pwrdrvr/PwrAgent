@@ -575,7 +575,10 @@ export class ThreadDirectoryService {
               parentThreadTitle: requestParentThreadTitle,
               registeredAt,
               ...mcpSeed,
-              updatedAt: Date.now(),
+              updatedAt:
+                request.registeredAt !== undefined
+                  ? Math.max(existing.updatedAt ?? 0, request.registeredAt)
+                  : Date.now(),
             }),
           ),
           defaults,

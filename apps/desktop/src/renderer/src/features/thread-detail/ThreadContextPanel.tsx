@@ -355,16 +355,20 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   const decisionsVisible = decisionsRail.available;
 
   // The launchpad picks its own tab and never persists it: the stored tab
-  // belongs to threads, and a launchpad visit should not reset it.
-  const [launchpadTab, setLaunchpadTab] = useState<"connections" | "providers">(
-    () => props.launchpadConnections?.defaultTab ?? "connections",
-  );
+  // belongs to threads, and a launchpad visit should not reset it. Track only
+  // explicit user/landing overrides so late-arriving `defaultTab` values (e.g.
+  // after dock hydration on a fresh profile) still take effect.
+  const [launchpadTabOverride, setLaunchpadTabOverride] = useState<
+    "connections" | "providers" | undefined
+  >(undefined);
+  const launchpadTab =
+    launchpadTabOverride ?? props.launchpadConnections?.defaultTab ?? "connections";
   const connectionsLanding = props.launchpadConnections?.landing ?? 0;
   // The last move whose ring has played. Without it the tab would replay
   // the ring on every remount, i.e. every return to a launchpad.
   const [landedRingPlayed, setLandedRingPlayed] = useState(0);
   useEffect(() => {
-    if (connectionsLanding > 0) setLaunchpadTab("connections");
+    if (connectionsLanding > 0) setLaunchpadTabOverride("connections");
   }, [connectionsLanding]);
   const activeTab = !props.thread
     ? props.launchpadConnections && launchpadTab === "connections"
@@ -708,7 +712,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   /** Shows a tab by any of its ids, old ones included, and reveals the rail. */
   const showContextTab = (tab: ContextTabId): void => {
     if (!props.thread) {
-      setLaunchpadTab(tab === "connections" ? "connections" : "providers");
+      setLaunchpadTabOverride(tab === "connections" ? "connections" : "providers");
     } else {
       props.onActiveTabChange(tab);
     }

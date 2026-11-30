@@ -476,4 +476,51 @@ describe("first-two-threads launchpad UX", () => {
     render(<Harness />);
     expect(capturedHook!.threadViewProps.launchpadConnectionsDock).toBe("launchpad");
   });
+
+  // Review regression: once Thread 2 materializes optimistically into navigation.threads
+  // before ownerIndexPage.counts.total catches up from 1 to 2, totalThreadCount must
+  // reflect the loadedThreadCount floor so SecondThreadWorktreePrompt stays suppressed.
+  it("floors totalThreadCount by loadedThreadCount when optimistic Thread 2 materializes", () => {
+    let capturedHook: ReturnType<typeof usePostOnboardingLaunchpad> | undefined;
+
+    function Harness() {
+      capturedHook = usePostOnboardingLaunchpad({
+        desktopApi: { listBackends: vi.fn() } as unknown as DesktopApi,
+        navigation: {
+          directories: [repoDirectory],
+          loaded: true,
+          selectedThreadKey: "thread:codex:t1",
+          totalThreadCount: 1,
+          threadLensesEmpty: false,
+          threads: [{ id: "t1" }, { id: "t2" }],
+          inboxThreads: [],
+          recentThreads: [],
+          pendingLaunchpadCreations: [],
+          selectedThread: { source: "codex" },
+          openDirectoryLaunchpad: vi.fn(async () => true) as never,
+          openWorkspaceLaunchpad: vi.fn(async () => undefined),
+          updateDirectoryLaunchpad: vi.fn(async () => undefined),
+        },
+        backendSummaries: { backends: [backendSummary()], loaded: true },
+        startupBackend: backendSummary(),
+        onboardingCompleted: true,
+        onboardingOpen: null,
+        mainView: "thread",
+        remoteReadsSuspended: false,
+        launchpadConnectionsDock: "launchpad",
+        launchpadConnectionsDockExplicit: false,
+        settingsFailed: false,
+        onShowThreadView: vi.fn(),
+        setNoAgentLanding: vi.fn(),
+        showAppNotice: vi.fn(),
+        dismissAppNotice: vi.fn(),
+        openSettingsSection: vi.fn(),
+        onRunSetup: vi.fn(),
+      });
+      return null;
+    }
+
+    render(<Harness />);
+    expect(capturedHook!.threadViewProps.totalThreadCount).toBe(2);
+  });
 });

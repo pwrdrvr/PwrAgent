@@ -370,4 +370,54 @@ describe("registry facades and ports", () => {
       await registry.close();
     }
   });
+
+  // Pinned counterexample: an existing non-empty launchpad without registeredAt
+  // updated during descending-timestamp batch seeding must keep updatedAt bound
+  // by Math.max(existing.updatedAt, request.registeredAt) rather than Date.now().
+  it("preserves monotonic registeredAt ordering when updating an existing non-empty launchpad", async () => {
+    const registry = registryFixture();
+    let clock = 50_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+      });
+      await registry.updateDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        patch: { prompt: "Unfinished note" },
+      });
+
+      // Simulate wall-clock advancing past the newest seeded project (100_000)
+      // while registering an older checked project (99_999).
+      const newestSeedTs = 100_000;
+      const olderSeedTs = 99_999;
+      clock = 200_000;
+      const updated = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+        registeredAt: olderSeedTs,
+      });
+      expect(updated.launchpad.registeredAt).toBe(olderSeedTs);
+      expect(updated.launchpad.updatedAt).toBe(olderSeedTs);
+      expect(updated.launchpad.updatedAt).toBeLessThan(newestSeedTs);
+
+      // Re-ensuring with an even older timestamp never moves updatedAt backwards.
+      const reensured = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/older",
+        directoryKind: "directory",
+        directoryLabel: "older",
+        directoryPath: "/repos/older",
+        registeredAt: olderSeedTs - 5,
+      });
+      expect(reensured.launchpad.updatedAt).toBe(olderSeedTs);
+    } finally {
+      nowSpy.mockRestore();
+      await registry.close();
+    }
+  });
 });

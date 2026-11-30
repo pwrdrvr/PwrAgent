@@ -16,6 +16,7 @@ import * as navigationQuerySource from "../app-server/navigation-query-source";
 import * as researchRuntime from "../research/research-runtime";
 import type { RegistryContext } from "../app-server/registry-context";
 import { getOwnerHostServices } from "../owner-host";
+import { NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown } from "../owner-services";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
@@ -363,7 +364,7 @@ it("keeps onboarding batch directory registration O(1) in launchpad list reads a
     ) => Promise<T>;
   };
 
-  async function measure(count: number) {
+  async function measure(count: number, mode: "serial" | "concurrent" = "serial") {
     const root = await mkdtemp(path.join(os.tmpdir(), `pwragent-seed-scale-${count}-`));
     const folders: string[] = [];
     for (let index = 0; index < count; index += 1) {
@@ -374,6 +375,7 @@ it("keeps onboarding batch directory registration O(1) in launchpad list reads a
     const stored: Array<{ directoryKey: string; directoryKind: "directory"; registeredAt?: number }> = [];
     let listCalls = 0;
     let totalRowsScanned = 0;
+    let mentionBroadcasts = 0;
     const listSpy = vi.spyOn(service.getOverlayStore(), "listDirectoryLaunchpads").mockImplementation(async () => {
       listCalls += 1;
       totalRowsScanned += stored.length;
@@ -396,6 +398,18 @@ it("keeps onboarding batch directory registration O(1) in launchpad list reads a
         defaults: { backend: "codex", executionMode: "default" },
       };
     });
+    const subscribersSpy = vi.spyOn(getOwnerHostServices().renderer, "subscribers").mockImplementation((channel) =>
+      channel === NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL
+        ? [{
+            isDestroyed: () => false,
+            send: (sentChannel: string) => {
+              if (sentChannel === NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL) {
+                mentionBroadcasts += 1;
+              }
+            },
+          }]
+        : [],
+    );
     try {
       const runBatch = service.withDirectoryRegistrationBatch
         ? (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
@@ -403,13 +417,21 @@ it("keeps onboarding batch directory registration O(1) in launchpad list reads a
         : (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
             fn((req) => service.registerDirectoryFromDisk(req));
       await runBatch(async (register) => {
-        for (let index = 0; index < folders.length; index += 1) {
-          const outcome = await register({ path: folders[index]!, registeredAt: 100_000 - index });
-          expect(outcome.ok).toBe(true);
+        if (mode === "concurrent") {
+          const outcomes = await Promise.all(
+            folders.map((folder, index) => register({ path: folder, registeredAt: 100_000 - index })),
+          );
+          expect(outcomes.every((outcome) => outcome.ok)).toBe(true);
+        } else {
+          for (let index = 0; index < folders.length; index += 1) {
+            const outcome = await register({ path: folders[index]!, registeredAt: 100_000 - index });
+            expect(outcome.ok).toBe(true);
+          }
         }
       });
-      return { count, listCalls, totalRowsScanned };
+      return { count, listCalls, totalRowsScanned, mentionBroadcasts };
     } finally {
+      subscribersSpy.mockRestore();
       listSpy.mockRestore();
       ensureSpy.mockRestore();
       await rm(root, { recursive: true, force: true });
@@ -419,16 +441,19 @@ it("keeps onboarding batch directory registration O(1) in launchpad list reads a
   const small = await measure(10);
   const medium = await measure(20);
   const large = await measure(40);
-  // Deterministic scaling bound: at most 1 full launchpad listing per batch
-  // regardless of how many projects onboarding registers.
-  expect({ small, medium, large }).toEqual({
-    small: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0 },
-    medium: { count: 20, listCalls: expect.any(Number), totalRowsScanned: 0 },
-    large: { count: 40, listCalls: expect.any(Number), totalRowsScanned: 0 },
+  const concurrent = await measure(10, "concurrent");
+  // Deterministic scaling bound: at most 1 full launchpad listing and exactly 1
+  // mention-sources broadcast per batch regardless of folder count or concurrency.
+  expect({ small, medium, large, concurrent }).toEqual({
+    small: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    medium: { count: 20, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    large: { count: 40, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
+    concurrent: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0, mentionBroadcasts: 1 },
   });
   expect(small.listCalls).toBeLessThanOrEqual(1);
   expect(medium.listCalls).toBeLessThanOrEqual(1);
   expect(large.listCalls).toBeLessThanOrEqual(1);
+  expect(concurrent.listCalls).toBeLessThanOrEqual(1);
 });
 
 it("persists live automation prices published during the clean shutdown drain", async () => {

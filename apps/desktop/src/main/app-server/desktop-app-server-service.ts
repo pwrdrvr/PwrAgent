@@ -9663,49 +9663,72 @@ class DesktopAppServerService {
     let cachedLaunchpads:
       | Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>
       | undefined;
+    let cachedLaunchpadsPromise:
+      | Promise<Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>>
+      | undefined;
     const knownKeys = new Set<string>();
     const macRegisteredPaths = new Set<string>();
     const macPathsByInode = new Map<string, string[]>();
-    let macIndexInitialized = false;
+    let macIndexPromise: Promise<void> | undefined;
+    let macIndexReady = false;
     let registeredAny = false;
 
     const loadCachedLaunchpads = async () => {
-      if (!cachedLaunchpads) {
-        const rows = await this.getOverlayStore().listDirectoryLaunchpads();
-        cachedLaunchpads = rows.map(({ directoryKey, directoryKind, registeredAt }) => ({
-          directoryKey,
-          directoryKind,
-          registeredAt,
-        }));
-        for (const row of cachedLaunchpads) {
-          knownKeys.add(row.directoryKey);
-        }
+      if (cachedLaunchpads) {
+        return cachedLaunchpads;
       }
-      return cachedLaunchpads;
+      if (!cachedLaunchpadsPromise) {
+        cachedLaunchpadsPromise = this.getOverlayStore()
+          .listDirectoryLaunchpads()
+          .then((rows) => {
+            const loaded = rows.map(({ directoryKey, directoryKind, registeredAt }) => ({
+              directoryKey,
+              directoryKind,
+              registeredAt,
+            }));
+            for (const row of loaded) {
+              knownKeys.add(row.directoryKey);
+            }
+            cachedLaunchpads = loaded;
+            return loaded;
+          })
+          .catch((error) => {
+            cachedLaunchpadsPromise = undefined;
+            throw error;
+          });
+      }
+      return await cachedLaunchpadsPromise;
     };
 
     const ensureMacIndex = async () => {
-      if (macIndexInitialized) return;
-      macIndexInitialized = true;
-      const launchpads = await loadCachedLaunchpads();
-      for (const { directoryKey, directoryKind, registeredAt } of launchpads) {
-        if (
-          directoryKind !== "directory"
-          || registeredAt === undefined
-          || !directoryKey.startsWith("directory:/")
-        ) {
-          continue;
-        }
-        const registeredPath = directoryKey.slice("directory:".length);
-        macRegisteredPaths.add(registeredPath);
-        const stat = await fs.promises.stat(registeredPath, { bigint: true }).catch(() => undefined);
-        if (stat) {
-          const inodeKey = `${stat.dev}:${stat.ino}`;
-          const bucket = macPathsByInode.get(inodeKey);
-          if (bucket) bucket.push(registeredPath);
-          else macPathsByInode.set(inodeKey, [registeredPath]);
-        }
+      if (!macIndexPromise) {
+        macIndexPromise = (async () => {
+          const launchpads = await loadCachedLaunchpads();
+          for (const { directoryKey, directoryKind, registeredAt } of launchpads) {
+            if (
+              directoryKind !== "directory"
+              || registeredAt === undefined
+              || !directoryKey.startsWith("directory:/")
+            ) {
+              continue;
+            }
+            const registeredPath = directoryKey.slice("directory:".length);
+            macRegisteredPaths.add(registeredPath);
+            const stat = await fs.promises.stat(registeredPath, { bigint: true }).catch(() => undefined);
+            if (stat) {
+              const inodeKey = `${stat.dev}:${stat.ino}`;
+              const bucket = macPathsByInode.get(inodeKey);
+              if (bucket) bucket.push(registeredPath);
+              else macPathsByInode.set(inodeKey, [registeredPath]);
+            }
+          }
+          macIndexReady = true;
+        })().catch((error) => {
+          macIndexPromise = undefined;
+          throw error;
+        });
       }
+      await macIndexPromise;
     };
 
     const macRegisteredProjectLookup =
@@ -9720,7 +9743,7 @@ class DesktopAppServerService {
               return macPathsByInode.get(`${dev}:${ino}`) ?? [];
             },
             rememberPath: (registeredPath: string, stat?: { dev: bigint; ino: bigint }) => {
-              if (!macIndexInitialized) return;
+              if (!macIndexReady) return;
               if (!macRegisteredPaths.has(registeredPath)) {
                 macRegisteredPaths.add(registeredPath);
                 if (stat) {

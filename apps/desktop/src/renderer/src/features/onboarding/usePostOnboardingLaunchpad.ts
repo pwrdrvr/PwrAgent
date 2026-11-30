@@ -272,6 +272,11 @@ export function usePostOnboardingLaunchpad(params: {
     settingsFailed,
   });
 
+  const effectiveTotalThreadCount =
+    navigation.totalThreadCount !== undefined
+      ? Math.max(navigation.totalThreadCount, loadedThreadCount)
+      : undefined;
+
   return {
     threadViewProps: {
       launchpadConnectionsDock: effectiveLaunchpadConnections.dock,
@@ -279,7 +284,7 @@ export function usePostOnboardingLaunchpad(params: {
         effectiveLaunchpadConnections.autoDeferredOnFreshProfile
           ? ("providers" as const)
           : undefined,
-      totalThreadCount: navigation.totalThreadCount,
+      totalThreadCount: effectiveTotalThreadCount,
       pendingThreadStartCount: navigation.pendingLaunchpadCreations.length,
       onStartNewWorktreeThread: startNewWorktreeThread,
       startingNewWorktreeThread,
