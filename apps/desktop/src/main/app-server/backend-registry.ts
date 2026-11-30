@@ -1418,6 +1418,7 @@ export class DesktopBackendRegistry {
     withMutation: (identity, work) => this.withThreadLifecycleMutation(identity, work),
     assertUnlocked: ({ backend, threadId }) => this.assertThreadNotLocked(backend, threadId),
     wake: (identity) => this.threadArchiveCoordinator.ensureCheckoutAwake(identity),
+    admitCheckout: (identity) => this.threadWorkspaceService.admitTurnCheckout(identity),
   });
   private readonly pendingClaudeCompactions = new Set<string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
