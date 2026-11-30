@@ -11422,22 +11422,6 @@ export class DesktopBackendRegistry {
   }
 
   /**
-   * Throws `ProviderAutomationRestrictedError` when a federated automated or
-   * agent-initiated invocation targets a provider restricted on this owner.
-   * Direct operator actions (desktop composer, to-do clicks, messaging) pass.
-   */
-  assertProviderAcceptsFederatedInvocation(params: {
-    backend: AppServerBackendKind;
-    messageOrigin?: AppServerThreadMessageOrigin;
-  }): void {
-    const callerOrigin = resolveFederatedCallerOrigin(params.messageOrigin);
-    assertDesktopProviderAutomationAllowed({
-      provider: params.backend,
-      callerOrigin,
-    });
-  }
-
-  /**
    * Deliver a wake-up, such as a finished monitor or a Continue After
    * dependency, to a thread whose project is paused. `hold` queues it as a
    * paused, project-held entry the operator's own sends pass; `discard`

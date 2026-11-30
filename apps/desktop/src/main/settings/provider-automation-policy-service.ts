@@ -10,11 +10,20 @@ import type {
   ProviderAutomationPolicyTable,
   ProviderInvocationCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
-import { getExistingDesktopSettingsService } from "./desktop-settings-singleton";
 import {
   getProviderAutomationConditionalRule,
   registerProviderAutomationConditionalRule,
 } from "./provider-automation-policy-rules";
+
+let providerAutomationPoliciesResolver:
+  | (() => ProviderAutomationPolicyTable | undefined)
+  | undefined;
+
+export function setProviderAutomationPoliciesResolver(
+  resolver: (() => ProviderAutomationPolicyTable | undefined) | undefined,
+): void {
+  providerAutomationPoliciesResolver = resolver;
+}
 
 export {
   ProviderAutomationRestrictedError,
@@ -39,7 +48,7 @@ export function evaluateDesktopProviderAutomationPolicy(params: {
 }): ProviderAutomationPolicyEvaluation {
   const policies =
     params.policies
-    ?? getExistingDesktopSettingsService()?.resolveProviderAutomationPolicies()
+    ?? providerAutomationPoliciesResolver?.()
     ?? {};
   const conditionalRule =
     params.conditionalRule

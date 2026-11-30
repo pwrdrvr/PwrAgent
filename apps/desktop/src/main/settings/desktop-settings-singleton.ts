@@ -22,6 +22,7 @@ import { readEvalManagedRuntime } from "../eval-managed-runtime";
 import { closeSharedCommandDiscovery } from "./command-discovery";
 import { onManagedGitVerificationFailed } from "../managed-git-runtime";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
+import { setProviderAutomationPoliciesResolver } from "./provider-automation-policy-service";
 
 let unsubscribeAuth: (() => void) | undefined;
 let unsubscribeManagedGitFailure: (() => void) | undefined;
@@ -121,6 +122,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     const service = desktopSettingsService;
     setGitCommandResolver(() => service.resolveGitCommandPreference());
     setManagedGitSelectionResolver(() => service.resolveManagedGitSelection());
+    setProviderAutomationPoliciesResolver(() => service.resolveProviderAutomationPolicies());
     const announceRuntimeChange = (): void => {
       for (const webContents of subscribersForChannel(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL)) {
         webContents.send(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL);
@@ -170,16 +172,13 @@ export function disposeDesktopSettingsService(): void {
   commandDiscoveryClosed = false;
   setGitCommandResolver(undefined);
   setManagedGitSelectionResolver(undefined);
+  setProviderAutomationPoliciesResolver(undefined);
   disposeDesktopConfigStore();
 }
 
 /** Only startOwnerServices constructs the process owner. */
 export function getDesktopSettingsService(): DesktopSettingsService {
   if (!desktopSettingsService) throw new Error("getDesktopSettingsService is unavailable before startOwnerServices().");
-  return desktopSettingsService;
-}
-
-export function getExistingDesktopSettingsService(): DesktopSettingsService | undefined {
   return desktopSettingsService;
 }
 

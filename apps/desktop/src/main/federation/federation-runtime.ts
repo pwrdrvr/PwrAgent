@@ -7,7 +7,10 @@ import { FederationRoleDeniedError } from "@pwragent/federation/federation-route
 import { appendFederationRefusalAudit } from "@pwragent/federation/federation-refusal-audit";
 import { containedFederationNotificationAllowed } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD } from "@pwragent/federation/federation-backend-methods";
-import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import {
+  resolveDurableFederationCallerOrigin,
+  resolveFederatedCallerOrigin,
+} from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import { applicationHost as app, getOwnerHostServices } from "../owner-host";
@@ -8868,9 +8871,9 @@ function localBackendOperations(
       // A peer agent's message into a paused project here is refused, as a
       // local agent's is; a remote operator's composer is not.
       getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);
-      getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
-        backend: request.backend,
-        messageOrigin: request.messageOrigin,
+      assertDesktopProviderAutomationAllowed({
+        provider: request.backend,
+        callerOrigin: resolveFederatedCallerOrigin(request.messageOrigin),
       });
       const submitted = await getDesktopBackendRegistry().submitTurn({
         ...request,
@@ -8894,9 +8897,9 @@ function localBackendOperations(
     },
     async replaceQueuedMessage(request) {
       getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);
-      getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
-        backend: request.backend,
-        messageOrigin: request.messageOrigin,
+      assertDesktopProviderAutomationAllowed({
+        provider: request.backend,
+        callerOrigin: resolveFederatedCallerOrigin(request.messageOrigin),
       });
       return getDesktopBackendRegistry().replaceQueuedAgentMessage(request);
     },
@@ -9316,9 +9319,9 @@ function localBackendOperations(
       },
     ): Promise<MaterializeDirectoryLaunchpadResponse> {
       if (request.launchpad?.backend) {
-        getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
-          backend: request.launchpad.backend,
-          messageOrigin: options?.messageOrigin,
+        assertDesktopProviderAutomationAllowed({
+          provider: request.launchpad.backend,
+          callerOrigin: resolveFederatedCallerOrigin(options?.messageOrigin),
         });
       }
       const response = await getDesktopBackendRegistry()
