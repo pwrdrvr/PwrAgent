@@ -72,7 +72,7 @@ describe("queued message images", () => {
       <ImageGalleryLayer />
     </>);
 
-    fireEvent.click(screen.getByRole("button", { name: /Expand transcript image 3/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Expand transcript image 2/ }));
     const dialog = screen.getByRole("dialog", { name: "Expanded image" });
     expect(within(dialog).getByText("Image 2 of 2")).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Next image" }))

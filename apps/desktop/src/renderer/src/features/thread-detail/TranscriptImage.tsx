@@ -1,29 +1,129 @@
-import { useEffect, useRef, useState } from "react";
-import type { ImgHTMLAttributes } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ImgHTMLAttributes, SyntheticEvent } from "react";
+import { getDesktopApi } from "../../lib/desktop-api";
+import { loadImageBlob } from "../../lib/load-image-blob";
+import {
+  TRANSCRIPT_IMAGE_IO_ROOT_MARGIN,
+  getCachedTranscriptImageMetadata,
+  probeImageBlobAlpha,
+  probeImageElementAlpha,
+  setCachedTranscriptImageMetadata,
+  type TranscriptImageMetadata,
+} from "./transcript-image-layout";
 
 type TranscriptImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & {
   src: string;
+  onImageMetadata?: (metadata: TranscriptImageMetadata) => void;
 };
 
 export function TranscriptImage(props: TranscriptImageProps) {
-  const { src, ...imageProps } = props;
+  const { src, onLoad, onImageMetadata, ...imageProps } = props;
   const imageRef = useRef<HTMLImageElement>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const onImageMetadataRef = useRef(onImageMetadata);
+  onImageMetadataRef.current = onImageMetadata;
   const [visibleSource, setVisibleSource] = useState<string>();
   const deferred = props.loading === "lazy" && typeof IntersectionObserver !== "undefined";
   const resolvedSrc = useResolvedTranscriptImageSrc(!deferred || visibleSource === src ? src : undefined);
 
   useEffect(() => {
     if (!deferred || visibleSource === src || !imageRef.current) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      setVisibleSource(src);
-      observer.disconnect();
-    });
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        setVisibleSource(src);
+        observer.disconnect();
+      },
+      { rootMargin: TRANSCRIPT_IMAGE_IO_ROOT_MARGIN },
+    );
     observer.observe(imageRef.current);
     return () => observer.disconnect();
   }, [deferred, src, visibleSource]);
 
-  return <img {...imageProps} ref={imageRef} src={resolvedSrc} />;
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+    };
+  }, [src]);
+
+  const inspectLoadedImage = useCallback((image: HTMLImageElement) => {
+    const naturalWidth = image.naturalWidth;
+    const naturalHeight = image.naturalHeight;
+    if (naturalWidth <= 0 || naturalHeight <= 0) {
+      return;
+    }
+
+    const cached = getCachedTranscriptImageMetadata(src);
+    if (
+      cached
+      && cached.naturalWidth === naturalWidth
+      && cached.naturalHeight === naturalHeight
+    ) {
+      onImageMetadataRef.current?.(cached);
+      return;
+    }
+
+    const probe = probeImageElementAlpha(image, src);
+    const metadata: TranscriptImageMetadata = {
+      naturalWidth,
+      naturalHeight,
+      hasAlpha: probe.hasAlpha,
+    };
+    setCachedTranscriptImageMetadata(src, metadata);
+    onImageMetadataRef.current?.(metadata);
+
+    if (
+      probe.status === "tainted"
+      && src.startsWith("pwragent-image://file/")
+      && getDesktopApi()?.readTranscriptImage
+    ) {
+      probeAbortRef.current?.abort();
+      const controller = new AbortController();
+      probeAbortRef.current = controller;
+      void loadImageBlob(src, controller.signal)
+        .then((blob) => probeImageBlobAlpha(blob, src))
+        .then((hasAlpha) => {
+          if (controller.signal.aborted) return;
+          const updated: TranscriptImageMetadata = {
+            naturalWidth,
+            naturalHeight,
+            hasAlpha,
+          };
+          setCachedTranscriptImageMetadata(src, updated);
+          onImageMetadataRef.current?.(updated);
+        })
+        .catch(() => {
+          // Leave safe false default on failure or abort.
+        });
+    }
+  }, [src]);
+
+  useEffect(() => {
+    const cached = getCachedTranscriptImageMetadata(src);
+    if (cached) {
+      onImageMetadataRef.current?.(cached);
+    }
+    const image = imageRef.current;
+    if (resolvedSrc && image && image.complete && image.naturalWidth > 0 && image.naturalHeight > 0) {
+      inspectLoadedImage(image);
+    }
+  }, [inspectLoadedImage, resolvedSrc, src]);
+
+  const handleLoad = (event: SyntheticEvent<HTMLImageElement>) => {
+    inspectLoadedImage(event.currentTarget);
+    onLoad?.(event);
+  };
+
+  return (
+    <img
+      {...imageProps}
+      ref={imageRef}
+      data-deferred={resolvedSrc === undefined ? "true" : undefined}
+      src={resolvedSrc}
+      onLoad={handleLoad}
+    />
+  );
 }
 
 function useResolvedTranscriptImageSrc(src: string | undefined): string | undefined {

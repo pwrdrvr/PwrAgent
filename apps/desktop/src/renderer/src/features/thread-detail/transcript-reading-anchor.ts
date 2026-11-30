@@ -3,6 +3,7 @@
 const INNER_READING_BLOCKS = [
   ".transcript-work-phase-group__content > :is(article, aside)",
   ".transcript-work-phase-group__images > *",
+  ".transcript-user-turn > article",
   ".transcript-message__image-grid > *",
   ".transcript-activity__images > *",
   ".transcript-browser-use__preview-button",

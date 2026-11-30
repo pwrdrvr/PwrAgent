@@ -1,6 +1,5 @@
 import { Fragment, memo, useId, useState } from "react";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
-import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
 import type {
   AppServerSkillSummary,
   AppServerThreadActivityDetail,
@@ -38,7 +37,7 @@ import {
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptDiff } from "./TranscriptDiff";
 import { TranscriptGuardianReview } from "./TranscriptGuardianReview";
-import { TranscriptImage } from "./TranscriptImage";
+import { TranscriptImageGrid } from "./TranscriptImageTile";
 
 type TranscriptActivityProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -176,7 +175,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
         displaySummary={displaySummary}
         entry={entry}
         hasDetails={hasDetails}
-        imagesContent={renderActivityImages(images, props.onOpenImage)}
+        imagesContent={renderActivityImages(images, props.onOpenImage, false, props.desktopApi)}
         isExpanded={isExpanded}
         onOpenImage={props.onOpenImage}
         onToggleExpanded={toggleExpanded}
@@ -288,7 +287,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
           threadLinkSource={props.threadLinkSource}
         />
       ))}
-      {renderActivityImages(images, props.onOpenImage, hasTransparentImageBackground)}
+      {renderActivityImages(images, props.onOpenImage, hasTransparentImageBackground, props.desktopApi)}
       {renderImageGenerationMetadata(imageGenerationDetails)}
       {renderActivityDetails({
         details,
@@ -363,41 +362,25 @@ function renderActivityImages(
   images: AppServerThreadImagePart[],
   onOpenImage: TranscriptActivityProps["onOpenImage"],
   transparentBackground = false,
+  desktopApi?: Pick<DesktopApi, "copyText">,
 ) {
   if (images.length === 0) return null;
   return (
-    <div className="transcript-activity__images">
-      {images.map((image, index) => transcriptImageUnavailableReason(image) ? (
-        <div key={`${index}:${image.url.slice(0, 80)}`} className="transcript-message__image-fallback">
-          <div className="transcript-message__image-fallback-main">
-            <span className="transcript-message__image-fallback-title">
-              {transcriptImageUnavailableReason(image)}
-            </span>
-          </div>
-        </div>
-      ) : (
-        <button
-          key={`${index}:${image.url.slice(0, 80)}`}
-          type="button"
-          className={
-            transparentBackground
-              ? "transcript-activity__image-button transcript-activity__image-button--transparent"
-              : "transcript-activity__image-button"
-          }
-          aria-label={`Expand tool result image ${index + 1}`}
-          onClick={() => {
-            onOpenImage?.(image);
-          }}
-        >
-          <TranscriptImage
-            className="transcript-activity__image"
-            src={image.url}
-            alt={image.alt ?? "Tool result"}
-            loading="lazy"
-          />
-        </button>
-      ))}
-    </div>
+    <TranscriptImageGrid
+      align="start"
+      ariaLabelForIndex={(index) => `Expand tool result image ${index + 1}`}
+      buttonClassName={
+        transparentBackground
+          ? "transcript-activity__image-button transcript-activity__image-button--transparent"
+          : "transcript-activity__image-button"
+      }
+      className="transcript-activity__images"
+      desktopApi={desktopApi}
+      forceTransparentBackground={transparentBackground}
+      imageClassName="transcript-activity__image"
+      images={images}
+      onOpenImage={onOpenImage}
+    />
   );
 }
 

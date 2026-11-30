@@ -278,7 +278,7 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.renderedHeight).toBeLessThanOrEqual(metrics.buttonHeight);
     });
 
-    await test.step("keep the small image at intrinsic size", async () => {
+    await test.step("keep the small image at intrinsic size inside its fixed 2-col tile", async () => {
       const image = app.window.getByAltText("Small intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -287,11 +287,11 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(40);
       expect(metrics.renderedWidth).toBeCloseTo(80, 0);
       expect(metrics.renderedHeight).toBeCloseTo(40, 0);
-      expect(metrics.buttonWidth).toBeLessThanOrEqual(100);
-      expect(metrics.buttonHeight).toBeLessThanOrEqual(60);
+      expect(metrics.buttonWidth).toBeCloseTo(128, 0);
+      expect(metrics.buttonHeight).toBeCloseTo(128, 0);
     });
 
-    await test.step("keep the tiny image intrinsic with an accessible hit target", async () => {
+    await test.step("keep the tiny image intrinsic inside its fixed 2-col tile", async () => {
       const image = app.window.getByAltText("Tiny intrinsic screenshot");
       await expect(image).toBeVisible();
 
@@ -300,8 +300,8 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(8);
       expect(metrics.renderedWidth).toBeCloseTo(12, 0);
       expect(metrics.renderedHeight).toBeCloseTo(8, 0);
-      expect(metrics.buttonWidth).toBeGreaterThanOrEqual(44);
-      expect(metrics.buttonHeight).toBeGreaterThanOrEqual(44);
+      expect(metrics.buttonWidth).toBeCloseTo(128, 0);
+      expect(metrics.buttonHeight).toBeCloseTo(128, 0);
     });
   } finally {
     await app.close();
