@@ -58,8 +58,8 @@ Documentation-only pull requests still skip the test jobs.
   required `Test` check accepts the skip. The lane uses the same reporter,
   completion check and retry step as a full lane.
 - `Windows desktop-main` runs the affected Windows-sensitive unit tests in at
-  most four duration-balanced lanes (`vitest.linux-ci.mts`) and falls back to
-  all `desktop-main` shards when a plan is unavailable. `Windows renderer +
+  most four Windows-duration-balanced lanes (`vitest.windows-ci.mts`) and falls
+  back to all `desktop-main` shards when a plan is unavailable. `Windows renderer +
   packages` runs only under `full_platforms`.
 - `macOS unit tests` runs Darwin-native unit tests on `macos_native` PRs and
   `main` pushes affecting Darwin-native code (or directly edited Darwin-native

@@ -31,8 +31,11 @@ function walkFiles(dir, predicate) {
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
-      } else if (predicate(full)) {
-        results.push(path.relative(root, full).split(path.sep).join("/"));
+      } else {
+        const relative = path.relative(root, full).split(path.sep).join("/");
+        if (predicate(relative)) {
+          results.push(relative);
+        }
       }
     }
   }

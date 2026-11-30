@@ -4,10 +4,12 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { BaseSequencer } from "vitest/node";
 import LinuxUnitSequencer from "./linux-unit-sequencer.mjs";
+import WindowsUnitSequencer from "./windows-unit-sequencer.mjs";
 import CiRetryReporter from "./vitest-ci-reporter.mjs";
 
 const costs = JSON.parse(fs.readFileSync(new URL("./linux-unit-costs.json", import.meta.url), "utf8"));
 const rendererCosts = JSON.parse(fs.readFileSync(new URL("./linux-renderer-unit-costs.json", import.meta.url), "utf8"));
+const windowsCosts = JSON.parse(fs.readFileSync(new URL("./windows-unit-costs.json", import.meta.url), "utf8"));
 const root = "/fixture/repository";
 const specification = (file, project = "desktop-main", directory = root) => ({
   moduleId: `${directory}/${file}`,
@@ -129,6 +131,17 @@ it("does not stack the heaviest desktop-main and desktop-renderer files into lan
     const files = new Set(lane1.map((spec) => path.posix.relative(root, spec.moduleId)));
     expect(files.has(heaviestMain) && files.has(heaviestRenderer)).toBe(false);
   }
+});
+
+it("balances measured Windows desktop-main and owner-core outliers within one file's cost", async () => {
+  const specs = Object.keys(windowsCosts.files).map((file) =>
+    specification(file, file.startsWith("packages/owner-core/") ? "owner-core" : "desktop-main"));
+  const winWeight = (spec) => windowsCosts.files[path.posix.relative(root, spec.moduleId)] ?? windowsCosts.fallbackMs;
+  const winLoad = (lane) => lane.reduce((sum, spec) => sum + winWeight(spec), 0);
+  const lanes = await Promise.all([1, 2, 3, 4].map((index) => new WindowsUnitSequencer(context(index, 4)).shard(specs)));
+  expect(lanes.flat().map((spec) => spec.moduleId).sort()).toEqual(specs.map((spec) => spec.moduleId).sort());
+  const loads = lanes.map(winLoad);
+  expect(Math.max(...loads) - Math.min(...loads)).toBeLessThanOrEqual(Math.max(...specs.map(winWeight)));
 });
 
 // Rule: every Linux lane finishes inside its 10-minute step with a 25%

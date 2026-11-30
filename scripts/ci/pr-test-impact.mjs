@@ -482,7 +482,7 @@ export function listAffectedE2eFiles(root, base, config = "apps/desktop/playwrig
 export const unitGroups = {
   linux: { config: "vitest.linux-ci.mts", lanes: 6, laneSize: 150 },
   macos: { config: "vitest.workspace.mts", lanes: 4, laneSize: 150 },
-  "windows-main": { config: "vitest.linux-ci.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
+  "windows-main": { config: "vitest.windows-ci.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
     config: "vitest.workspace.mts", lanes: 2, laneSize: 150,
     projects: ["desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"],
