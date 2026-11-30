@@ -3904,6 +3904,30 @@ function SidebarContent(props: SidebarProps) {
   );
   const bulkArchivableThreads = contextMenuThreads.filter((thread) =>
     canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control"));
+  // A selection settles as the single menu does, tray by tray. Memoize so
+  // unrelated Sidebar renders while the menu is open do not re-index all threads.
+  const bulkSettle = useMemo(
+    () =>
+      contextMenuIsBulk && props.onSetThreadSettled
+        ? bulkSettleTargets(
+            contextMenuThreads,
+            navigationThreadByKey,
+            (thread) =>
+              threadSettleOffered(
+                thread,
+                federationTarget ? props.federationOwnerSettle === true : undefined,
+              ),
+          )
+        : undefined,
+    [
+      contextMenuIsBulk,
+      contextMenuThreads,
+      federationTarget,
+      navigationThreadByKey,
+      props.federationOwnerSettle,
+      props.onSetThreadSettled,
+    ],
+  );
   const bulkMarkReadableThreads = contextMenuThreads.filter(threadCanMarkRead);
   const bulkCanMarkRead = bulkMarkReadableThreads.length > 0;
   const bulkHasPinActions =
@@ -4744,10 +4768,6 @@ function SidebarContent(props: SidebarProps) {
           const contextMenuThreadIsSnoozed = Boolean(
             contextMenuPinThread && isThreadSnoozed(contextMenuPinThread, menuSnoozeNow),
           );
-          // A selection settles as the single menu does, tray by tray.
-          const bulkSettle = contextMenuIsBulk && props.onSetThreadSettled
-            ? bulkSettleTargets(contextMenuThreads, navigationThreadByKey, threadCanSettle)
-            : undefined;
           const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
             setContextMenu(undefined);
             // Only the first request clears the last settle notice, so an
@@ -4850,14 +4870,14 @@ function SidebarContent(props: SidebarProps) {
                         {bulkSettle?.settle.length ? (
                           <button
                             aria-label={bulkSettle.working
-                              ? `Settle ${formatThreadCount(bulkSettle.settle.length)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
+                              ? `Settle ${formatThreadCount(bulkSettle.settleCount)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
                               : undefined}
                             className={bulkSettle.working ? "thread-context-menu__button--stacked" : undefined}
                             role="menuitem"
                             type="button"
                             onClick={() => settleThreads(bulkSettle.settle, true)}
                           >
-                            <span>Settle {formatThreadCount(bulkSettle.settle.length)}</span>
+                            <span>Settle {formatThreadCount(bulkSettle.settleCount)}</span>
                             {bulkSettle.working ? (
                               <span className="thread-context-menu__item-detail">
                                 Skips {formatThreadCount(bulkSettle.working).toLowerCase()} working
@@ -4884,7 +4904,7 @@ function SidebarContent(props: SidebarProps) {
                             type="button"
                             onClick={() => settleThreads(bulkSettle.unsettle, false)}
                           >
-                            Unsettle {formatThreadCount(bulkSettle.unsettle.length)}
+                            Unsettle {formatThreadCount(bulkSettle.unsettleCount)}
                           </button>
                         ) : null}
                         {bulkArchivableThreads.length > 0 ? (
