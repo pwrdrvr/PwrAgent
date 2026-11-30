@@ -9,7 +9,6 @@ import type {
   SwitchThreadBranchRequest,
   SwitchThreadBranchResponse,
   ThreadGitActionRefusal,
-  ThreadGitActionTarget,
 } from "@pwragent/shared/contracts/thread-git-actions";
 import {
   THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
@@ -18,75 +17,63 @@ import {
   THREAD_GIT_SWITCH_BRANCH_CHANNEL,
 } from "../../../shared/ipc";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
+import {
+  remoteThreadGitActionRefusal,
+  routeThreadGitAction,
+  type ThreadGitActionsOwner,
+  type ThreadGitActionThread,
+} from "../../app-server/thread-git-actions-federation";
+import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { isFederationWindowWebContents } from "../window";
 
 /**
- * Refuses what this instance cannot answer: a federation window shows another
- * machine's threads, whose checkouts are not here, and a request without a
- * thread names no checkout. The owner resolves the checkout itself; nothing
- * the renderer sends becomes a path.
+ * Runs a window's Git action where the thread's checkout is: here for this
+ * instance's threads, on the owner for a peer's. The owner resolves the
+ * checkout itself; nothing the renderer sends becomes a path.
  */
-function refusal(
+async function runThreadGitAction<T>(
   sender: Electron.WebContents | undefined,
-  request: Partial<ThreadGitActionTarget> | undefined,
-): ThreadGitActionRefusal | undefined {
-  if (isFederationWindowWebContents(sender)) {
-    return { ok: false, reason: "no_checkout", message: "Git actions run on the machine that owns the thread." };
-  }
-  if (typeof request?.backend !== "string" || typeof request.threadId !== "string" || !request.threadId) {
-    return { ok: false, reason: "invalid", message: "No thread was named." };
-  }
-  return undefined;
+  request: unknown,
+  run: (owner: ThreadGitActionsOwner, thread: ThreadGitActionThread) => Promise<T>,
+): Promise<T | ThreadGitActionRefusal> {
+  const route = routeThreadGitAction(request, { fromFederationWindow: isFederationWindowWebContents(sender) });
+  if (route.kind === "refused") return route.refusal;
+  if (route.kind === "local") return await run(getDesktopBackendRegistry(), route.thread);
+  const runtime = getDesktopFederationRuntime();
+  const refused = remoteThreadGitActionRefusal(route.target, runtime);
+  if (refused) return refused;
+  return await run(runtime.remoteBackend(route.target), route.thread);
 }
 
 export function registerThreadGitActionsIpc(): void {
   unregisterThreadGitActionsIpc();
   ipcMain.handle(
     THREAD_GIT_SWITCH_BRANCH_CHANNEL,
-    async (event, request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> => {
-      const refused = refusal(event?.sender, request);
-      if (refused) return refused;
-      if (typeof request.branch !== "string") return { ok: false, reason: "invalid", message: "No branch was named." };
-      return await getDesktopBackendRegistry().switchThreadBranch({
-        backend: request.backend,
-        threadId: request.threadId,
-        branch: request.branch,
-      });
-    },
+    async (event, request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> =>
+      await runThreadGitAction(event?.sender, request, async (owner, thread): Promise<SwitchThreadBranchResponse> =>
+        typeof request.branch === "string"
+          ? await owner.switchThreadBranch({ ...thread, branch: request.branch })
+          : { ok: false, reason: "invalid", message: "No branch was named." }),
   );
   ipcMain.handle(
     THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL,
-    async (event, request: ReadThreadCommitPushPlanRequest): Promise<ReadThreadCommitPushPlanResponse> => {
-      const refused = refusal(event?.sender, request);
-      if (refused) return refused;
-      return await getDesktopBackendRegistry().readThreadCommitPushPlan({
-        backend: request.backend,
-        threadId: request.threadId,
-      });
-    },
+    async (event, request: ReadThreadCommitPushPlanRequest): Promise<ReadThreadCommitPushPlanResponse> =>
+      await runThreadGitAction(event?.sender, request, async (owner, thread) =>
+        await owner.readThreadCommitPushPlan(thread)),
   );
   ipcMain.handle(
     THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
-    async (event, request: DraftThreadCommitMessageRequest): Promise<DraftThreadCommitMessageResponse> => {
-      const refused = refusal(event?.sender, request);
-      if (refused) return refused;
-      return await getDesktopBackendRegistry().draftThreadCommitMessage({
-        backend: request.backend,
-        threadId: request.threadId,
-      });
-    },
+    async (event, request: DraftThreadCommitMessageRequest): Promise<DraftThreadCommitMessageResponse> =>
+      await runThreadGitAction(event?.sender, request, async (owner, thread) =>
+        await owner.draftThreadCommitMessage(thread)),
   );
   ipcMain.handle(
     THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
     async (event, request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> => {
-      const refused = refusal(event?.sender, request);
-      if (refused) return refused;
-      return await getDesktopBackendRegistry().commitAndPushThread({
-        backend: request.backend,
-        threadId: request.threadId,
-        message: typeof request.message === "string" ? request.message : "",
-        remote: typeof request.remote === "string" ? request.remote : "",
-      });
+      const message = typeof request?.message === "string" ? request.message : "";
+      const remote = typeof request?.remote === "string" ? request.remote : "";
+      return await runThreadGitAction(event?.sender, request, async (owner, thread) =>
+        await owner.commitAndPushThread({ ...thread, message, remote }));
     },
   );
 }

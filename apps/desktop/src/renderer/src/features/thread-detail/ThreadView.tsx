@@ -21,6 +21,7 @@ import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
+import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
 import {
@@ -832,6 +833,8 @@ export type ThreadViewProps = {
   monitorJobSuggestionsDefaultEnabled?: boolean;
   platform?: string;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedLaunchpad?: NavigationLaunchpadDraft;
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
@@ -3711,6 +3714,7 @@ export function ThreadView(props: ThreadViewProps) {
               : undefined,
             configurationReadOnly: props.threadConfigurationReady === false,
             directories: props.directories,
+            workspaceDirectories: props.selectedWorkspaceDirectories,
             autoFix: {
               backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
               prAutoDispatchAllowed: props.prAutoDispatchAllowed,

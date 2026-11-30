@@ -13,7 +13,10 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { isRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
-import type { ThreadGitActionRefusal } from "@pwragent/shared/contracts/thread-git-actions";
+import {
+  THREAD_GIT_NO_CHECKOUT_MESSAGE,
+  type ThreadGitActionRefusal,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -482,7 +485,7 @@ export class ThreadWorkspaceService {
       if (this.host().threadHasActiveTurn(request.threadId, request.backend)) return busy;
       const cwd = await this.resolveThreadPrimaryCheckout(request);
       if (!cwd) {
-        return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+        return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
       }
       return await work(cwd);
     });

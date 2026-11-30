@@ -23,6 +23,7 @@ import type { HideRailTooltip, ShowRailTooltip } from "./context-rail-shared";
 import { DetailsAgentSection } from "./DetailsAgentSection";
 import { DetailsAutoFixButton, type DetailsAutoFixSettings } from "./DetailsAutoFixButton";
 import { DetailsFoldersSection } from "./DetailsFoldersSection";
+import type { OwnerWorkspaceDirectory } from "./thread-git-action-owner";
 import { DetailsRowMenu, type DetailsRowMenuEntry } from "./DetailsRowMenu";
 import { DetailsEnvironmentSection } from "./DetailsEnvironmentSection";
 import { DetailsSection } from "./DetailsSection";
@@ -59,6 +60,8 @@ export type DetailsThreadControls = {
   autoFix?: DetailsAutoFixSettings;
   /** Tracked projects, offered by Attach folder before the disk picker. */
   directories?: readonly NavigationDirectoryView[];
+  /** The owner's read of each of the thread's folders, whose branches a peer's thread switches between. */
+  workspaceDirectories?: readonly OwnerWorkspaceDirectory[];
 };
 
 export type DetailsThreadViewProps = {
@@ -117,6 +120,7 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
         onShowPullRequests={props.onShowPullRequests}
         onPortaledInteractionChange={props.onPortaledInteractionChange}
         trackedDirectories={controls?.directories}
+        ownerWorkspaceDirectories={controls?.workspaceDirectories}
         handoff={requestHandoff && handoffDirections.length > 0 ? {
           directions: handoffDirections,
           // The composer answers the request and has the last word: a

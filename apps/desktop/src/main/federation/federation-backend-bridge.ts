@@ -36,9 +36,35 @@ import {
   THREAD_PULL_REQUEST_MERGE_FORBIDDEN_MESSAGE,
   THREAD_PULL_REQUEST_MERGE_UNSUPPORTED_MESSAGE,
 } from "../pr-status/thread-pull-request-merge-federation";
+import {
+  THREAD_GIT_ACTIONS_FORBIDDEN_MESSAGE,
+  THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE,
+} from "../app-server/thread-git-actions-federation";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+  ThreadGitActionRefusal,
+} from "@pwragent/shared/contracts/thread-git-actions";
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
 const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
+// Each covers the owner's own worst case, so a viewer never reports a switch
+// or a push as failed while the owner is still running it. The owner gives
+// each Git read 15s and each write 120s (thread-git-actions.ts).
+/** Branch-state reads (15s each), then `git switch` (120s). */
+const SWITCH_THREAD_BRANCH_TIMEOUT_MS = 240_000;
+/** Six reads plus two per remote, 15s each. */
+const READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS = 180_000;
+/** The owner's Commit messages helper may take 90s; a late draft only falls back to typing one. */
+const DRAFT_THREAD_COMMIT_MESSAGE_TIMEOUT_MS = 120_000;
+/** The plan's reads, then `git add`, `git commit` and `git push` at 120s each. */
+const COMMIT_AND_PUSH_THREAD_TIMEOUT_MS = 600_000;
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -905,6 +931,15 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
+   * Optional on owner adapters so a viewer of an older owner receives
+   * method_not_found and offers no branch switch or Commit & push. The owner
+   * parses each request against its own allowlist.
+   */
+  switchThreadBranch?(request: unknown): Promise<SwitchThreadBranchResponse>;
+  readThreadCommitPushPlan?(request: unknown): Promise<ReadThreadCommitPushPlanResponse>;
+  draftThreadCommitMessage?(request: unknown): Promise<DraftThreadCommitMessageResponse>;
+  commitAndPushThread?(request: unknown): Promise<CommitAndPushThreadResponse>;
+  /**
    * Optional on owner adapters, like `moveQueuedTurn`: an owner without
    * `project_forge_automation` answers method_not_found.
    */
@@ -1657,6 +1692,30 @@ export function registerFederationBackendHandlers(params: {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.mergeThreadPullRequestV1,
       async (envelope) => await params.backend.mergeThreadPullRequestV1!(envelope.params, { deadlineAt: envelope.deadlineAt }),
+    );
+  }
+  if (params.backend.switchThreadBranch) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.switchThreadBranch,
+      async (envelope) => await params.backend.switchThreadBranch!(envelope.params),
+    );
+  }
+  if (params.backend.readThreadCommitPushPlan) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan,
+      async (envelope) => await params.backend.readThreadCommitPushPlan!(envelope.params),
+    );
+  }
+  if (params.backend.draftThreadCommitMessage) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.draftThreadCommitMessage,
+      async (envelope) => await params.backend.draftThreadCommitMessage!(envelope.params),
+    );
+  }
+  if (params.backend.commitAndPushThread) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.commitAndPushThread,
+      async (envelope) => await params.backend.commitAndPushThread!(envelope.params),
     );
   }
   if (params.backend.setProjectForgeAutomation) {
@@ -3077,6 +3136,61 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       // the default 30s would report a merge that is still landing as failed.
       MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS,
     );
+  }
+
+  async switchThreadBranch(request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> {
+    return await this.requestThreadGitAction<SwitchThreadBranchResponse>(
+      FEDERATION_BACKEND_METHODS.switchThreadBranch,
+      { backend: request.backend, threadId: request.threadId, branch: request.branch },
+      SWITCH_THREAD_BRANCH_TIMEOUT_MS,
+    );
+  }
+
+  async readThreadCommitPushPlan(request: ReadThreadCommitPushPlanRequest): Promise<ReadThreadCommitPushPlanResponse> {
+    return await this.requestThreadGitAction<ReadThreadCommitPushPlanResponse>(
+      FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan,
+      { backend: request.backend, threadId: request.threadId },
+      READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS,
+    );
+  }
+
+  async draftThreadCommitMessage(request: DraftThreadCommitMessageRequest): Promise<DraftThreadCommitMessageResponse> {
+    return await this.requestThreadGitAction<DraftThreadCommitMessageResponse>(
+      FEDERATION_BACKEND_METHODS.draftThreadCommitMessage,
+      { backend: request.backend, threadId: request.threadId },
+      DRAFT_THREAD_COMMIT_MESSAGE_TIMEOUT_MS,
+    );
+  }
+
+  async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
+    return await this.requestThreadGitAction<CommitAndPushThreadResponse>(
+      FEDERATION_BACKEND_METHODS.commitAndPushThread,
+      { backend: request.backend, threadId: request.threadId, message: request.message, remote: request.remote },
+      COMMIT_AND_PUSH_THREAD_TIMEOUT_MS,
+    );
+  }
+
+  /**
+   * Only the thread and the action's own fields cross, never a target. An
+   * older owner, or one that withholds turn control, answers as a refusal
+   * the Details rail shows like any other.
+   */
+  private async requestThreadGitAction<T>(
+    method: FederationBackendMethod,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<T | ThreadGitActionRefusal> {
+    try {
+      return await this.rpc.request<T>({ method, params, timeoutMs });
+    } catch (error) {
+      if (hasFederationErrorCode(error, "method_not_found")) {
+        return { ok: false, reason: "unsupported", message: THREAD_GIT_ACTIONS_UNSUPPORTED_MESSAGE };
+      }
+      if (hasFederationErrorCode(error, "capability_denied")) {
+        return { ok: false, reason: "forbidden", message: THREAD_GIT_ACTIONS_FORBIDDEN_MESSAGE };
+      }
+      throw error;
+    }
   }
 
   /** An older owner, or one that withholds turn control, explains itself. */

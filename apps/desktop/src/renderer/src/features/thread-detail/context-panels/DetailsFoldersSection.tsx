@@ -43,8 +43,16 @@ import { DetailsRowMenu, type DetailsRowMenuEntry } from "./DetailsRowMenu";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { useWorktreeStorageSession, WorktreeStorageDialog } from "../WorktreeStorageDialog";
 import { CommitPushDialog, type CommitPushApi } from "./CommitPushDialog";
+import { isFederationViewerWindow } from "../../../lib/federation-window";
+import {
+  normalizeLinkedProjectPath,
+  resolveBranchPickerGitStatus,
+  resolveThreadGitActionTarget,
+  type OwnerWorkspaceDirectory,
+} from "./thread-git-action-owner";
 
 type LinkedDirectory = NavigationThreadSummary["linkedDirectories"][number];
+type GitNote = { tone: "error" | "status"; text: string };
 
 export type DetailsFoldersHandoff = {
   directions: readonly ThreadWorkspaceHandoffDirection[];
@@ -89,6 +97,8 @@ type DetailsFoldersSectionProps = {
   onPortaledInteractionChange?: (open: boolean) => void;
   /** Tracked projects, which Attach folder offers before the disk picker. */
   trackedDirectories?: readonly NavigationDirectoryView[];
+  /** The owner's read of each of the thread's folders, from its selected detail. */
+  ownerWorkspaceDirectories?: readonly OwnerWorkspaceDirectory[];
 };
 
 /**
@@ -225,13 +235,29 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     }
   };
 
-  // Git writes run in the thread's primary checkout, on the machine that
-  // owns it; a federated thread's checkout is not here.
-  const ownsCheckout = !props.thread.federation?.ref.target;
-  const switchApi = ownsCheckout ? props.desktopApi?.switchThreadBranch : undefined;
-  const readPlan = ownsCheckout ? props.desktopApi?.readThreadCommitPushPlan : undefined;
-  const draftMessage = ownsCheckout ? props.desktopApi?.draftThreadCommitMessage : undefined;
-  const commitAndPush = ownsCheckout ? props.desktopApi?.commitAndPushThread : undefined;
+  // Git writes run in the thread's primary checkout, on the instance that
+  // owns it. A peer's thread names its owner, which runs them when it can.
+  const gitActionTarget = resolveThreadGitActionTarget(props.thread);
+  const gitBackend = gitActionTarget?.backend;
+  const gitThreadId = gitActionTarget?.threadId;
+  const gitOwnerInstanceId = gitActionTarget?.federationTarget?.scope === "remote"
+    ? gitActionTarget.federationTarget.instanceId
+    : undefined;
+  // Kept by identity: the dialog re-reads the checkout when its target changes.
+  const gitOwner = useMemo(
+    () => (gitBackend && gitThreadId
+      ? {
+        backend: gitBackend,
+        threadId: gitThreadId,
+        ...(gitOwnerInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: gitOwnerInstanceId } } : {}),
+      }
+      : undefined),
+    [gitBackend, gitOwnerInstanceId, gitThreadId],
+  );
+  const switchApi = gitOwner ? props.desktopApi?.switchThreadBranch : undefined;
+  const readPlan = gitOwner ? props.desktopApi?.readThreadCommitPushPlan : undefined;
+  const draftMessage = gitOwner ? props.desktopApi?.draftThreadCommitMessage : undefined;
+  const commitAndPush = gitOwner ? props.desktopApi?.commitAndPushThread : undefined;
   // Kept by identity: the rail renders on every streamed delta.
   const commitPushApi = useMemo<CommitPushApi | undefined>(
     () => (readPlan && draftMessage && commitAndPush
@@ -244,36 +270,42 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     [commitAndPush, draftMessage, readPlan],
   );
   const turnRunning = isNavigationThreadRunning(props.thread);
-  const [switchingTo, setSwitchingTo] = useState<{ thread: string; branch: string }>();
-  const [gitNote, setGitNote] = useState<{ thread: string; tone: "error" | "status"; text: string }>();
+  // Per thread: the section outlives a thread switch, and a peer's switch can
+  // take minutes, so one thread's switch settling must not end another's.
+  const [switchingTo, setSwitchingTo] = useState<Readonly<Record<string, string>>>({});
+  // Per thread, like switchingTo: one thread's result never replaces or
+  // clears another's.
+  const [gitNotes, setGitNotes] = useState<Readonly<Record<string, GitNote>>>({});
+  const setGitNote = (thread: string, next: GitNote | undefined): void => {
+    setGitNotes(({ [thread]: _previous, ...rest }) => (next ? { ...rest, [thread]: next } : rest));
+  };
   const [commitOpenFor, setCommitOpenFor] = useState<string>();
-  const switching = switchingTo?.thread === threadKey ? switchingTo.branch : undefined;
-  const note = gitNote?.thread === threadKey ? gitNote : undefined;
+  const switching = switchingTo[threadKey];
+  const note = gitNotes[threadKey];
   const refreshAfterGitWrite = async (): Promise<void> => {
-    void props.desktopApi?.refreshThreadGitWorkingState?.({
-      backend: props.thread.source,
-      threadId: props.thread.id,
-      trigger: "user",
-    }).catch(() => undefined);
+    if (gitOwner) {
+      void props.desktopApi?.refreshThreadGitWorkingState?.({ ...gitOwner, trigger: "user" })
+        .catch(() => undefined);
+    }
     await props.onRefreshNavigation?.();
   };
   const switchBranch = async (next: string): Promise<void> => {
-    if (!switchApi || switching) return;
+    if (!switchApi || !gitOwner || switching) return;
     const thread = threadKey;
-    setGitNote(undefined);
-    setSwitchingTo({ thread, branch: next });
+    setGitNote(thread, undefined);
+    setSwitchingTo((current) => ({ ...current, [thread]: next }));
     try {
-      const result = await switchApi({ backend: props.thread.source, threadId: props.thread.id, branch: next });
+      const result = await switchApi({ ...gitOwner, branch: next });
       if (!result.ok) {
-        setGitNote({ thread, tone: "error", text: result.message });
+        setGitNote(thread, { tone: "error", text: result.message });
         return;
       }
       await refreshAfterGitWrite();
     } catch (error) {
       const details = error instanceof Error && error.message ? ` ${error.message}` : "";
-      setGitNote({ thread, tone: "error", text: `Could not switch branches.${details}` });
+      setGitNote(thread, { tone: "error", text: `Could not switch branches.${details}` });
     } finally {
-      setSwitchingTo(undefined);
+      setSwitchingTo(({ [thread]: _settled, ...rest }) => rest);
     }
   };
 
@@ -392,14 +424,28 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     : (props.thread.prs ?? []).filter((pr) => pullRequestMatchesRepositoryKey(pr, gitTarget?.repositoryKey));
   const workingState = gitTarget === primaryDirectory ? props.thread.gitWorkingState : undefined;
   const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
-  // Branch names come from the project's tracked directory: a worktree shares
-  // its repository's branches.
-  const branchDirectory = onPrimary && switchApi
-    ? findTrackedDirectory(props.trackedDirectories, gitTarget!.path)
-    : undefined;
+  // Branch names come from the owner's repository: a worktree shares its
+  // repository's branches.
+  // Keyed by primitives: every streamed delta brings a fresh thread, and
+  // resolving scans every tracked project.
+  const branchFolderId = onPrimary && switchApi ? gitTarget?.id : undefined;
+  const branchFolderPath = onPrimary && switchApi ? gitTarget?.path : undefined;
+  const remoteGitOwner = Boolean(gitOwner?.federationTarget);
+  const branchGitStatus = useMemo(
+    () => (branchFolderId !== undefined && branchFolderPath !== undefined
+      ? resolveBranchPickerGitStatus({
+        directory: { id: branchFolderId, path: branchFolderPath },
+        remoteOwner: remoteGitOwner,
+        trackedProjectsAreOwners: isFederationViewerWindow(),
+        ownerWorkspaceDirectories: props.ownerWorkspaceDirectories,
+        trackedDirectories: props.trackedDirectories,
+      })
+      : undefined),
+    [branchFolderId, branchFolderPath, props.ownerWorkspaceDirectories, props.trackedDirectories, remoteGitOwner],
+  );
   const branchOptions = useMemo(
-    () => buildLocalBranchPickerOptions(branch, branchDirectory),
-    [branch, branchDirectory],
+    () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
+    [branch, branchGitStatus],
   );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;
@@ -513,7 +559,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                 className="details-row__action"
                 aria-haspopup="dialog"
                 onClick={() => {
-                  setGitNote(undefined);
+                  setGitNote(threadKey, undefined);
                   setCommitOpenFor(threadKey);
                 }}
               >
@@ -572,15 +618,14 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           {note.text}
         </p>
       ) : null}
-      {commitPushApi && commitOpenFor === threadKey ? (
+      {commitPushApi && gitOwner && commitOpenFor === threadKey ? (
         <CommitPushDialog
           api={commitPushApi}
-          target={{ backend: props.thread.source, threadId: props.thread.id }}
+          target={gitOwner}
           turnActive={turnRunning}
           onClose={() => setCommitOpenFor(undefined)}
           onDone={(result) => {
-            setGitNote({
-              thread: threadKey,
+            setGitNote(threadKey, {
               tone: "status",
               text: result.commit
                 ? `Committed ${result.commit} and pushed to ${result.remote}/${result.branch}.`
@@ -719,10 +764,6 @@ export function dedupeLinkedProjectDirectories(
   return deduped;
 }
 
-function normalizeLinkedProjectPath(value: string): string {
-  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
 /**
  * Tracked projects a thread can still attach: each has a local path (a peer's
  * placeholder project has none here), and none is already one of the
@@ -741,14 +782,4 @@ export function listAttachableDirectories(
   return tracked.filter((directory) => directory.path !== undefined
     && directory.localAvailability !== "unconfigured"
     && !linkedPaths.has(normalizeLinkedProjectPath(directory.path)));
-}
-
-/** The tracked project at `path`, whose git status lists the branches. */
-function findTrackedDirectory(
-  tracked: readonly NavigationDirectoryView[] | undefined,
-  path: string,
-): NavigationDirectoryView | undefined {
-  const wanted = normalizeLinkedProjectPath(path);
-  return tracked?.find((directory) => directory.path !== undefined
-    && normalizeLinkedProjectPath(directory.path) === wanted);
 }

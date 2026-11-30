@@ -196,6 +196,12 @@ export const FEDERATION_CAPABILITIES = [
    * on an older owner's threads.
    */
   "thread_settle_snooze",
+  /**
+   * The owner switches a thread's branch and commits and pushes its checkout
+   * for a viewer, from Details › Folders & git. See
+   * `THREAD_GIT_ACTIONS_CAPABILITY`.
+   */
+  "thread_git_actions_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

@@ -44,6 +44,7 @@ import {
   readThreadPullRequestMergeThread,
 } from "../pr-status/thread-pull-request-merge";
 import { mergeThreadPullRequestForPeer } from "../pr-status/thread-pull-request-merge-federation";
+import { serveThreadGitActionsForPeer } from "../app-server/thread-git-actions-federation";
 import { FEDERATION_THREAD_TODO_CAPABILITIES, FEDERATION_THREAD_TODO_METHODS, registerFederationThreadTodoHandlers,
   type ThreadTodoOperation, type ThreadTodoOperationRequest, type ThreadTodoOperationResponse } from "./federation-thread-todos";
 import {
@@ -840,6 +841,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",
+  "thread_git_actions_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -8586,6 +8588,11 @@ function localBackendOperations(
       return await mergeThreadPullRequestForPeer(request, async (owned) =>
         await mergeThreadPullRequest(peerThreadPullRequestMergeDeps(), owned, rpcOptions));
     },
+    // A peer's Details › Folders & git branch switch and Commit & push. The
+    // router already required turn_control; each reads only its allowlisted
+    // fields, runs as this instance's own window's request, and sends the
+    // push URLs back without credentials.
+    ...serveThreadGitActionsForPeer(() => getDesktopBackendRegistry()),
     // A peer's requests for this instance's projects. The router already
     // required turn_control; the service validates and applies them exactly
     // as it does this instance's own window's.
