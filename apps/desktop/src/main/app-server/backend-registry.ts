@@ -13895,10 +13895,7 @@ export class DesktopBackendRegistry {
           }
         : undefined;
     if (retryableCodexTurnStart) {
-      this.context.turnState.assignRetry(
-        params.threadId,
-        retryableCodexTurnStart,
-      );
+      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart, this.codexMessageContextTurnSequence);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -14005,15 +14002,22 @@ export class DesktopBackendRegistry {
         },
         params.executionMode,
       ),
-      activeTurns: () => [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
-        const active = parseActiveTurnKey(key);
-        return active ? [active] : [];
-      }),
+      activeTurns: () => {
+        if (retryableCodexTurnStart) {
+          const turnId = this.codexRuntimeSupervisor.codexTurnIdObservedDuringStart(retryableCodexTurnStart);
+          return turnId ? [{ backend: "codex", threadId: params.threadId, turnId }] : [];
+        }
+        return [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
+          const active = parseActiveTurnKey(key);
+          return active ? [active] : [];
+        });
+      },
       fail: async (error) => {
         this.dropStartingTurnOrigin(startingOrigin);
         await this.emit(buildTurnStartFailureEvent(params, syntheticStartedTurnId, error), codexStartObservation?.sequence);
       },
       retireFailed: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.discardCodexTurnResponse(retryableCodexTurnStart);
         this.retireCodexTurnStart(params, syntheticStartedTurnId, startReservation, codexStartObservation);
         this.forgetPendingThreadMessageContext(pendingMessageContextId);
       },
@@ -14038,13 +14042,15 @@ export class DesktopBackendRegistry {
     });
     if (submitted.kind === "recovered") return submitted.response;
     const result = submitted.turn;
-    const retryTerminalObserved = () => retryableCodexTurnStart
-      ? this.context.turnState.retryReceipt(retryableCodexTurnStart).terminalObserved ?? false : false;
+    const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
+      && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
-      bindRetry: () => { if (retryableCodexTurnStart) this.context.turnState.updateRetry(retryableCodexTurnStart, { turnId: result.turnId }); },
+      bindRetry: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+      },
       bindPdf: () => this.pdfAttachmentStore.bindTurn(
         { backend: params.backend, threadId: result.threadId, turnId: result.turnId }, pdfAttachments,
       ),
@@ -17176,11 +17182,12 @@ export class DesktopBackendRegistry {
     // Codex review flows can emit an idle boundary for one turn while another
     // tracked turn remains active. In-memory turn ownership wins in that case;
     // retain the observation so the next genuine terminal event can settle it.
+    // Keep this projection in the listing. Seeding it as provider activity
+    // would keep the thread occupied after the local owner releases it.
     const reconciledStatus =
       observedStatus !== "active" && this.threadHasActiveTurn(thread.id)
         ? "active"
         : observedStatus;
-    this.seedBackendCodexThreadStatus(thread.id, reconciledStatus);
     if (thread.threadStatus === reconciledStatus) {
       if (
         reconciledStatus === observedStatus
@@ -19813,15 +19820,25 @@ export class DesktopBackendRegistry {
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
         if (codexStartDelivery && !isPendingTurnId(codexStartDelivery.threadId, codexStartDelivery.turnId)) {
+          const { threadId, turnId } = codexStartDelivery;
+          this.codexRuntimeSupervisor.observeCodexTurnStarted(
+            threadId, turnId, this.codexMessageContextTurnObservations.get(threadId)?.get(turnId),
+          );
           this.managedReviewService.candidateLedger.confirmToolTurn({ backend, ...codexStartDelivery });
         }
-        if (backend === "codex" && (notification.method === "turn/completed"
-          || notification.method === "turn/failed" || notification.method === "turn/cancelled")) {
-          const turnId = turnIdFromTerminalNotification(notification);
+        const codexTerminal = backend === "codex" && (notification.method === "turn/completed"
+          || notification.method === "turn/failed" || notification.method === "turn/cancelled")
+          ? notification as Extract<AppServerNotification, { method: "turn/completed" | "turn/failed" | "turn/cancelled" }>
+          : undefined;
+        let observedCodexTerminal: ReturnType<CodexRuntimeSupervisor["observeCodexOperationTerminal"]>;
+        if (codexTerminal) {
+          const { threadId } = codexTerminal.params;
+          const turnId = turnIdFromTerminalNotification(codexTerminal);
+          observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
           if (turnId) {
-            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId: notification.params.threadId, turnId });
+            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
           }
-          this.context.turnState.observeTurnTerminal(notification.params.threadId, turnId);
+          this.context.turnState.observeTurnTerminal(threadId, turnId);
         }
         try {
           if (backend === "codex" && notification.method === "thread/started") {
@@ -19952,12 +19969,9 @@ export class DesktopBackendRegistry {
               this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
             }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            if (backend === "codex") {
+            if (codexTerminal) {
               await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-                notification as Extract<
-                  AppServerNotification,
-                  { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
-                >,
+                codexTerminal, observedCodexTerminal,
               );
             }
           }
