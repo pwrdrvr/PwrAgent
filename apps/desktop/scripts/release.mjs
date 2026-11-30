@@ -768,13 +768,14 @@ if (!signStageOnly) {
     "--filter",
     "@pwragent/desktop",
     "--legacy",
+    // Desktop deploys omit root-only patched tools such as dependency-cruiser.
+    // Scope unused-patch tolerance to this deploy; workspace installs stay strict.
+    "--config.allowUnusedPatches=true",
   ];
   if (win) {
     deployArgs.push("--config.node-linker=hoisted");
   } else {
-    // Production deploys intentionally omit patched dev tools such as
-    // Playwright. Keep unused-patch validation enabled for workspace installs.
-    deployArgs.push("--prod", "--config.allowUnusedPatches=true");
+    deployArgs.push("--prod");
   }
   deployArgs.push(stageDir);
   step(`pnpm ${win ? "deploy (hoisted)" : "deploy --prod"} -> release-stage`);
