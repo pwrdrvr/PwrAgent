@@ -130,3 +130,36 @@ for (const picker of pickers) {
     expect(pageErrors).toEqual([]);
   });
 }
+
+/**
+ * The reaction picker opens on its Recent + Quick tab, so its fixed box is
+ * sized for that view: a full Recent row and the two Quick rows fill the body
+ * without scrolling and without a band of empty panel under them. Larger
+ * categories and search results scroll inside the same box. Sized for the
+ * longest category instead, the panel opened twice as tall as its rows.
+ */
+test("reaction picker's box fits its default Recent and Quick rows", async ({ page }) => {
+  await page.evaluate(() => {
+    window.localStorage.setItem(
+      "pwragent.reaction-picker.recents",
+      JSON.stringify(["👀", "🚀", "🎉", "6️⃣", "5️⃣", "4️⃣", "3️⃣", "2️⃣"]),
+    );
+  });
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
+  await page.getByRole("button", { name: "Add reaction" }).click();
+  await expect(page.locator(".reaction-picker__section-label")).toHaveText(["Recent", "Quick"]);
+
+  const fit = await page.locator(".reaction-picker__body").evaluate((body) => {
+    const sections = body.querySelectorAll(".reaction-picker__section");
+    const last = sections[sections.length - 1];
+    const paddingBottom = Number.parseFloat(getComputedStyle(body).paddingBottom);
+    return {
+      overflow: body.scrollHeight - body.clientHeight,
+      emptyBelowRows:
+        body.getBoundingClientRect().bottom - paddingBottom - last.getBoundingClientRect().bottom,
+    };
+  });
+  expect(fit.overflow, "the default rows fit without scrolling").toBeLessThanOrEqual(0);
+  expect(fit.emptyBelowRows, "no empty band under the default rows").toBeLessThanOrEqual(2);
+});

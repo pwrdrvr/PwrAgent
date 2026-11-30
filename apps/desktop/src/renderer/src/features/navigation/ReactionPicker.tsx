@@ -46,7 +46,7 @@ import {
 } from "./reaction-picker-model";
 
 const DEFAULT_PICKER_WIDTH = 316;
-const DEFAULT_PICKER_HEIGHT = 378;
+const DEFAULT_PICKER_HEIGHT = 264;
 
 const BASE_BY_KEY = new Map<string, ReactionEmojiEntry>(
   BASE_REACTION_ENTRIES.map((entry) => [normalizeEmojiKey(entry.emoji), entry]),

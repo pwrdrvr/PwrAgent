@@ -8708,8 +8708,10 @@ button.stack-display__thread,
   width: 316px;
   /* A fixed height: placement reads the measured box to choose above or
      below the anchor, so a panel that shrank as search hid the category tabs
-     and filtered the grid jumped toward the anchor on every keystroke. */
-  height: min(378px, calc(100vh - 16px));
+     and filtered the grid jumped toward the anchor on every keystroke.
+     264px fits the default tab, a full Recent row and the two Quick rows,
+     with nothing to spare; larger categories scroll inside the body. */
+  height: min(264px, calc(100vh - 16px));
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
