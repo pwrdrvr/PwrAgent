@@ -33844,10 +33844,6 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   overflow-wrap: anywhere;
 }
 
-.transcript-message__header--continuation {
-  justify-content: flex-end;
-}
-
 .transcript-message__attribution {
   display: inline-flex;
   min-width: 0;
@@ -34040,10 +34036,7 @@ a.transcript-message__messaging-origin:focus-visible {
 .transcript-message:hover .transcript-copy-button--message,
 .transcript-message:focus-within .transcript-copy-button--message,
 .transcript-copy-button--message[data-copied="true"],
-.transcript-rewind-button[aria-expanded="true"],
-.transcript-message:hover .transcript-copy-button--segment,
-.transcript-message:focus-within .transcript-copy-button--segment,
-.transcript-copy-button--segment[data-copied="true"] {
+.transcript-rewind-button[aria-expanded="true"] {
   opacity: 1;
 }
 
@@ -34655,7 +34648,6 @@ ul.transcript-message__list > li::marker {
 
 @media (hover: none) {
   .transcript-copy-button--message,
-  .transcript-copy-button--segment,
   .transcript-copy-button--section,
   .transcript-copy-button--inline,
   .transcript-copy-button--activity,
@@ -34963,26 +34955,26 @@ ul.transcript-message__list > li::marker {
   z-index: 3;
 }
 
+.thread-markdown__table-frame {
+  max-width: 100%;
+}
+
+/* A row above the table, at its inline end. It used to float over the
+   table's top corner, where it covered the last column's header. The row
+   keeps its height while hidden, so revealing it moves nothing. */
 .thread-markdown__table-actions {
-  position: absolute;
-  top: 6px;
-  inset-inline-end: 6px;
-  z-index: 6;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
-  padding: 2px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel-elevated);
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--shadow-base) 22%, transparent);
+  margin-bottom: 4px;
   opacity: 0;
-  transform: translateY(var(--table-sticky-y, 0px));
   transition: opacity 140ms ease;
 }
 
-.thread-markdown__table-wrap:hover .thread-markdown__table-actions,
-.thread-markdown__table-wrap:focus-within .thread-markdown__table-actions {
+.thread-markdown__table-frame:hover > .thread-markdown__table-actions,
+.thread-markdown__table-frame:focus-within > .thread-markdown__table-actions,
+.thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
   opacity: 1;
 }
 
@@ -35014,16 +35006,27 @@ ul.transcript-message__list > li::marker {
   display: none;
 }
 
-.thread-markdown__table-wrap[data-can-pin-col="true"] .thread-markdown__table-action--pin {
+.thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col="true"])
+  .thread-markdown__table-action--pin {
   display: inline-flex;
 }
 
-/* Hide the floating toolbar pill when it has no expand button and the pin
+/* Drop the toolbar row when it has no copy or expand button and the pin
    button is hidden (for example a non-overflowing or narrow-pane CSV/TSV
    preview table). */
-.thread-markdown__table-wrap:not([data-can-pin-col="true"])
-  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand)) {
+.thread-markdown__table-frame:not(:has(> .thread-markdown__table-wrap[data-can-pin-col="true"]))
+  > .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy)) {
   display: none;
+}
+
+.thread-markdown__table-copy-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .thread-markdown__table-action--pin[aria-pressed="true"] {
@@ -35665,6 +35668,9 @@ ul.transcript-message__list > li::marker {
   max-width: none;
 }
 
+/* The frame holds the toolbar row and the wrap, so it carries the flex fill
+   from the markdown column down to the wrap's scroll box. */
+.table-viewer-modal__markdown > .thread-markdown__table-frame,
 .table-viewer-modal__markdown .thread-markdown__table-wrap--native-sticky {
   display: flex;
   flex: 1 1 auto;

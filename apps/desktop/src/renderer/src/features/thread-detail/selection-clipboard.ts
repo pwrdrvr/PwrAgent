@@ -13,6 +13,11 @@
 // that starts at item 3 has no way to know it was item 3.
 
 import { decodeMarkdownDestination } from "../../lib/directory-references";
+import {
+  CLIPBOARD_TABLE_STYLE,
+  clipboardTableCellStyle,
+  katexTexSource,
+} from "./table-clipboard";
 
 export type SelectionClipboard = {
   html: string;
@@ -206,11 +211,11 @@ function cloneSelectedNode(node: Node, range: Range): Node | null {
 
   if (node.classList.contains("katex-display")) {
     const paragraph = document.createElement("p");
-    paragraph.textContent = `$$${mathSource(node)}$$`;
+    paragraph.textContent = `$$${katexTexSource(node)}$$`;
     return paragraph;
   }
   if (node.classList.contains("katex")) {
-    return document.createTextNode(`$${mathSource(node)}$`);
+    return document.createTextNode(`$${katexTexSource(node)}$`);
   }
 
   if (
@@ -368,20 +373,14 @@ function copyAllowedAttributes(source: Element, clone: Element): void {
       clone.setAttribute("class", `language-${language}`);
     }
   }
+  // Paste targets drop stylesheets, so a copied table carries the same
+  // inline borders and header shading as the message and table copies.
+  if (tag === "table") {
+    clone.setAttribute("style", CLIPBOARD_TABLE_STYLE);
+  }
   if (tag === "th" || tag === "td") {
-    const align = tableCellAlignment(source);
-    if (align) {
-      clone.setAttribute("style", `text-align: ${align}`);
-    }
+    clone.setAttribute("style", clipboardTableCellStyle(tag, tableCellAlignment(source)));
   }
-}
-
-function mathSource(element: Element): string {
-  const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
-  if (annotation?.textContent) {
-    return annotation.textContent.trim();
-  }
-  return (element.querySelector(".katex-html")?.textContent ?? element.textContent ?? "").trim();
 }
 
 // A checkbox alone is not content: a task item the selection only grazed
@@ -531,8 +530,30 @@ function directTableRows(table: Element): Element[] {
   return rows;
 }
 
+// Serializes a live rendered table through the same clean tree a selection
+// copy builds, so formulas read back as their TeX source and cell controls
+// (the formula Copy button, `aria-hidden` layers) are dropped. Each cell is
+// cleaned on its own: a selection prunes rows without text, but a table copy
+// keeps every row, empty or image-only.
 export function serializeTableElementToMarkdown(table: Element): string {
-  return tableToMarkdown(table);
+  const range = document.createRange();
+  range.selectNodeContents(table);
+  const clean = document.createElement("table");
+  for (const row of directTableRows(table)) {
+    const cleanRow = document.createElement("tr");
+    for (const cell of Array.from(row.children)) {
+      const tag = cell.tagName.toLowerCase();
+      if (tag !== "td" && tag !== "th") {
+        continue;
+      }
+      const cleanCell = cloneSelectedNode(cell, range);
+      if (cleanCell) {
+        cleanRow.append(cleanCell);
+      }
+    }
+    clean.append(cleanRow);
+  }
+  return tableToMarkdown(clean);
 }
 
 function tableToMarkdown(table: Element): string {

@@ -17,6 +17,7 @@ import {
   type PinnedColumnState,
   type StickyHeaderState,
 } from "./table-sticky-model";
+import { TableCopyButton, type TableCopyOptions } from "./TableCopyButton";
 
 export { computeHorizontalScrollEdges, type HorizontalScrollEdges };
 
@@ -459,6 +460,7 @@ export function TableScrollContainer(props: {
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  copy?: TableCopyOptions;
   dir?: "ltr" | "rtl" | "auto";
   onExpand?: (context: TableExpandContext) => void;
   onPinnedFirstColumnChange?: (pinned: boolean) => void;
@@ -555,45 +557,36 @@ export function TableScrollContainer(props: {
     props.onPinnedFirstColumnChange?.(nextPinned);
   }, [desiredPinned, props.onPinnedFirstColumnChange, props.pinnedFirstColumn]);
 
+  const getTableElement = useCallback((): HTMLTableElement | null => {
+    const table = scrollRef.current?.firstElementChild;
+    return table instanceof HTMLTableElement ? table : null;
+  }, []);
+
   const handleExpand = useCallback(() => {
     if (!props.onExpand) {
       return;
     }
-    const tableElement = scrollRef.current?.firstElementChild instanceof HTMLTableElement
-      ? scrollRef.current.firstElementChild
-      : null;
     props.onExpand({
       pinnedFirstColumn: desiredPinned,
-      tableElement,
+      tableElement: getTableElement(),
     });
-  }, [desiredPinned, props.onExpand]);
+  }, [desiredPinned, getTableElement, props.onExpand]);
 
   const showToolbar =
-    props.showToolbar !== false && (canPin || Boolean(props.onExpand));
+    props.showToolbar !== false
+    && (canPin || Boolean(props.onExpand) || Boolean(props.copy));
 
+  // The toolbar is a row above the table, not a layer over it, so it never
+  // covers the last column's header. The frame holds both; the wrap keeps
+  // the scroll-edge fades and pinned-column state to the table itself. A
+  // caller's class goes on the frame, so its margins inset the toolbar too.
   return (
     <div
-      ref={wrapRef}
-      className={[
-        "thread-markdown__table-wrap",
-        stickyMode === "native" ? "thread-markdown__table-wrap--native-sticky" : undefined,
-        props.className,
-      ]
+      className={["thread-markdown__table-frame", props.className]
         .filter(Boolean)
         .join(" ")}
-      data-sticky-mode={stickyMode}
       dir={props.dir}
     >
-      <div
-        ref={scrollRef}
-        className="thread-markdown__table-scroll"
-        role={props.role}
-        aria-label={props.ariaLabel}
-        tabIndex={0}
-        onScroll={syncScrollEdges}
-      >
-        {props.children}
-      </div>
       {showToolbar ? (
         <div className="thread-markdown__table-actions">
           {canPin ? (
@@ -608,6 +601,13 @@ export function TableScrollContainer(props: {
               <PinIcon size={13} aria-hidden="true" />
             </button>
           ) : null}
+          {props.copy ? (
+            <TableCopyButton
+              desktopApi={props.copy.desktopApi}
+              getTable={getTableElement}
+              resolveMarkdown={props.copy.resolveMarkdown}
+            />
+          ) : null}
           {props.onExpand ? (
             <button
               type="button"
@@ -621,6 +621,28 @@ export function TableScrollContainer(props: {
           ) : null}
         </div>
       ) : null}
+      <div
+        ref={wrapRef}
+        className={[
+          "thread-markdown__table-wrap",
+          stickyMode === "native" ? "thread-markdown__table-wrap--native-sticky" : undefined,
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        data-sticky-mode={stickyMode}
+        dir={props.dir}
+      >
+        <div
+          ref={scrollRef}
+          className="thread-markdown__table-scroll"
+          role={props.role}
+          aria-label={props.ariaLabel}
+          tabIndex={0}
+          onScroll={syncScrollEdges}
+        >
+          {props.children}
+        </div>
+      </div>
     </div>
   );
 }

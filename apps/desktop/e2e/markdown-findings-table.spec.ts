@@ -203,12 +203,17 @@ test("renders a wide assistant markdown findings table without crushing the colu
     await expect(harnessTableMessage.locator(".transcript-message__rule")).toBeVisible();
     await expect(harnessTableMessage.locator("table")).toContainText("Grok Build");
 
+    // The split-off table's toolbar Copy copies the table; the heading above
+    // it stays with the message's Copy.
+    await expect(
+      harnessTableMessage.getByRole("button", { name: "Copy table block" }),
+    ).toHaveCount(0);
     await harnessTableMessage
-      .getByRole("button", { name: "Copy table block" })
+      .getByRole("button", { name: "Copy table", exact: true })
       .click();
     await expect
       .poll(async () => await app.getClipboardSnapshot())
-      .toMatchObject({ text: harnessTableBlock });
+      .toMatchObject({ text: harnessTableBlock.slice(harnessTableBlock.indexOf("| Harness")) });
 
     await harnessProseMessage
       .getByRole("button", { name: "Copy message" })
@@ -222,7 +227,8 @@ test("renders a wide assistant markdown findings table without crushing the colu
       .locator(".transcript-message--table-wide")
       .filter({ hasText: "Gateway Comparison Matrix" })
       .first();
-    const gatewayWrap = gatewayCard.locator(".thread-markdown__table-wrap");
+    // The toolbar sits above the table, so it lives in the frame, not the wrap.
+    const gatewayFrame = gatewayCard.locator(".thread-markdown__table-frame");
     await expect(gatewayCard).toBeVisible();
     await expect(gatewayCard.locator("table.thread-markdown__table")).toHaveAttribute(
       "data-pin-first-col",
@@ -284,8 +290,8 @@ test("renders a wide assistant markdown findings table without crushing the colu
     }
 
     // Open the popout table document viewer modal, filter rows, and close with Escape.
-    await gatewayWrap.hover();
-    await gatewayWrap.getByRole("button", { name: "Open table viewer" }).click();
+    await gatewayFrame.hover();
+    await gatewayFrame.getByRole("button", { name: "Open table viewer" }).click();
     const viewerDialog = app.window.getByRole("dialog", {
       name: "Table viewer: Gateway Comparison Matrix",
     });
