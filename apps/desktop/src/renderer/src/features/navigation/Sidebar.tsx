@@ -1356,6 +1356,9 @@ function SidebarContent(props: SidebarProps) {
     pinnedGroupShown: boolean;
     rowsByKey: Map<string, NavigationThreadSummary>;
     attentionScope: SidebarProps["attentionScope"];
+    snoozeClockNow: SidebarProps["snoozeClockNow"];
+    approvalRequestThreadKeys: SidebarProps["approvalRequestThreadKeys"];
+    inputRequestThreadKeys: SidebarProps["inputRequestThreadKeys"];
     result: {
       visibleKeys: string[];
       order: ReturnType<typeof readNavigationPresentationOrder>;
@@ -1370,6 +1373,9 @@ function SidebarContent(props: SidebarProps) {
       && prev.pinnedGroupShown === pinnedGroupShown
       && prev.rowsByKey === rowsByKey
       && prev.attentionScope === attentionScope
+      && prev.snoozeClockNow === props.snoozeClockNow
+      && prev.approvalRequestThreadKeys === props.approvalRequestThreadKeys
+      && prev.inputRequestThreadKeys === props.inputRequestThreadKeys
       && prev.pagesById.size === (resources?.size ?? 0),
     );
     if (pagesSame && prev && resources) {
@@ -1392,8 +1398,17 @@ function SidebarContent(props: SidebarProps) {
     const scopedResources = [...resources?.values() ?? []]
       .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
         : resource.id === "lens" || (pinnedGroupShown && resource.id === PINNED_GROUP_RESOURCE_ID));
-    const keys = new Set(scopedResources.flatMap((resource) => resource.state.page?.entries ?? [])
-      .map((entry) => navigationThreadSelectionKey(entry.row.ref)));
+    const keys = new Set<string>();
+    const entryNeedsInputByKey = new Map<string, boolean>();
+    const entryHasOpenQuestionByKey = new Map<string, boolean>();
+    for (const resource of scopedResources) {
+      for (const entry of resource.state.page?.entries ?? []) {
+        const key = navigationThreadSelectionKey(entry.row.ref);
+        keys.add(key);
+        if (entry.row.needsInput === true) entryNeedsInputByKey.set(key, true);
+        if (entry.row.hasOpenQuestion === true) entryHasOpenQuestionByKey.set(key, true);
+      }
+    }
     // An owner that predates the scope answers with the whole queue. Its
     // page goes through the owner's own predicate here, so a narrowed lens
     // never lists what its strip says it hides; a page that honoured the
@@ -1405,7 +1420,15 @@ function SidebarContent(props: SidebarProps) {
       // Approval and structured-input scopes are only offered when the owner
       // itself counted them, so its page already filtered them.
       if (attentionScope === "approval" || attentionScope === "input") return true;
-      return navigationThreadInAttentionScope(row, attentionScope);
+      const needsInput = entryNeedsInputByKey.get(key) === true
+        || props.approvalRequestThreadKeys?.[key] === true
+        || props.inputRequestThreadKeys?.[key] === true;
+      const hasOpenQuestion = entryHasOpenQuestionByKey.get(key) === true || row.hasOpenQuestion === true;
+      return navigationThreadInAttentionScope(row, attentionScope, {
+        ...(props.snoozeClockNow !== undefined ? { now: props.snoozeClockNow } : {}),
+        needsInput,
+        hasOpenQuestion,
+      });
     };
     const result = {
       visibleKeys: [...keys].filter(inScope),
@@ -1417,10 +1440,22 @@ function SidebarContent(props: SidebarProps) {
       pinnedGroupShown,
       rowsByKey,
       attentionScope,
+      snoozeClockNow: props.snoozeClockNow,
+      approvalRequestThreadKeys: props.approvalRequestThreadKeys,
+      inputRequestThreadKeys: props.inputRequestThreadKeys,
       result,
     };
     return result;
-  }, [props.pagedNavigation?.resources, props.browseMode, pinnedGroupShown, rowsByKey, attentionScope]);
+  }, [
+    props.pagedNavigation?.resources,
+    props.browseMode,
+    pinnedGroupShown,
+    rowsByKey,
+    attentionScope,
+    props.snoozeClockNow,
+    props.approvalRequestThreadKeys,
+    props.inputRequestThreadKeys,
+  ]);
   const sidebarSnapshot = useMemo(
     () => ({
       directories: props.directories,
