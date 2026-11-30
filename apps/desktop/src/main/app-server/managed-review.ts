@@ -74,12 +74,15 @@ export function buildManagedReviewPrompt(
 /**
  * How an Antigravity review child's shell commands run in the mode its
  * session actually applied. A session without native Auto falls back to a
- * mode that asks for every command, which a review declines.
+ * mode that asks for every command, which a review declines. The start seeds
+ * `auto` before the reply arrives, so every mode field present must agree.
  */
 export function antigravityReviewCommands(
   runtime: BackendAcpSessionRuntimeState | undefined,
 ): "sandboxed" | "unavailable" {
-  return (runtime?.currentModeId ?? runtime?.configValues?.mode) === "auto" ? "sandboxed" : "unavailable";
+  const current = runtime?.currentModeId;
+  const configured = runtime?.configValues?.mode;
+  return (current ?? configured) === "auto" && (configured ?? current) === "auto" ? "sandboxed" : "unavailable";
 }
 
 /**

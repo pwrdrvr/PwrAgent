@@ -471,6 +471,8 @@ describe("Antigravity managed review mode and access", () => {
     });
     expect(result.spawnedFullAccess).toEqual([false]);
     expect(result.promptModes).toEqual(["default"]);
+    expect(result.promptTexts[0]).toMatch(/shell commands are unavailable/i);
+    expect(result.promptTexts[0]).not.toContain("GIT_CONFIG_GLOBAL");
   });
 
   it("instructs managed reviewers to stay within read-only inspection without requiring elevated permissions", () => {
