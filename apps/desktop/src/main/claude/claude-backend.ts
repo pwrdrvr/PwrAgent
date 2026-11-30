@@ -61,7 +61,7 @@ import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
-import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, type ClaudeInstallation } from "./claude-executable";
+import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
 import { ClaudeGatewaySignInSession, claudeUserSettingsPath, normalizeClaudeGatewayUrl, restoreClaudeGatewaySettingFile, writeClaudeGatewaySetting, type ClaudeGatewaySpawn } from "./claude-gateway";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
@@ -150,6 +150,8 @@ export type ClaudeBackendOptions = {
   findSkillFiles?: (params: { cwd: string; env: NodeJS.ProcessEnv; names: readonly string[] }) => Promise<Map<string, ClaudeSkillFile>>;
   readMcpServers?: (params: { executable: string; env: NodeJS.ProcessEnv; cwd: string }) => Promise<McpServerStatus[]>;
   resolveEnv?: () => Promise<NodeJS.ProcessEnv>;
+  /** The operator's Claude context window setting; Claude Code's default when absent. */
+  readContextWindow?: () => ClaudeContextWindowPreference | undefined;
   emit: (event: AgentEvent) => Promise<void>;
   onFollowUpTurnStarted?: (turn: { threadId: string; turnId: string }) => void;
   request: (request: AppServerPendingRequestNotification, signal: AbortSignal) => Promise<unknown>;
@@ -797,7 +799,13 @@ export class ClaudeBackend {
   private signInController?: AbortController;
   private gatewaySignIn?: ClaudeGatewaySignInSession;
   private discovery?: { models: boolean; promise: Promise<void> };
-  private modelDiscovery?: Promise<void>;
+  private modelDiscovery?: { epoch: number; promise: Promise<void> };
+  /**
+   * Bumped when the sign-in or the context window setting changes. A model
+   * discovery serves only the epoch it started in: a later request does not
+   * reuse it, and its answer is not published once the epoch has moved on.
+   */
+  private launchEpoch = 0;
   private readonly discoveryOperations = new Set<Promise<unknown>>();
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
@@ -849,7 +857,7 @@ export class ClaudeBackend {
     const discovery = {
       models,
       promise: (async () => {
-        const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+        const env = await this.launchEnvironment();
         if (this.closing) return;
         this.installation = await this.ownDiscoveryOperation(
           (this.options.inspectInstallation ?? inspectClaudeInstallation)({ env, signal: this.discoveryController.signal }),
@@ -971,7 +979,7 @@ export class ClaudeBackend {
       // `claude auth login` would start a claude.ai sign-in the gateway setting then refuses.
       throw new Error("Claude Code signs in through an LLM gateway. Sign in from Settings → AI Providers → Claude.");
     }
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     throwIfCancelled();
     const signal = AbortSignal.any([this.discoveryController.signal, controller.signal]);
     await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
@@ -984,9 +992,9 @@ export class ClaudeBackend {
     // A probe started before login finished can still report the old account.
     await this.discovery?.promise.catch(() => {});
     throwIfCancelled();
-    await this.discover({ models: false });
-    throwIfCancelled();
-    if (!this.closing) await this.reportAuthStatus();
+    // A new sign-in can serve other models: read its catalog now, not at
+    // the first turn.
+    await this.discoverAfterSignInChange("Claude account sign-in", throwIfCancelled);
   }
 
   /**
@@ -1041,7 +1049,7 @@ export class ClaudeBackend {
     if (!gatewaySignIn) {
       throw new Error("Gateway sign-in needs Claude Code 2.1.330 or newer. Update Claude Code, then try again.");
     }
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     const settingsFile = (this.options.claudeSettingsPath ?? claudeUserSettingsPath)(env);
     const previous = await writeClaudeGatewaySetting(settingsFile, url);
     this.gatewaySignIn?.cancel();
@@ -1062,8 +1070,8 @@ export class ClaudeBackend {
       // Older turns may still report results for the credentials this sign-in replaced.
       this.authObservation = { sequence: ++this.authSequence, expired: false };
       await this.discovery?.promise.catch(() => {});
-      await this.discover({ models: false });
-      if (!this.closing) await this.reportAuthStatus();
+      // The gateway serves its own models; read them before the next pick.
+      await this.discoverAfterSignInChange("gateway sign-in");
     }).catch((error: unknown) => claudeBackendLog.warn("Could not refresh Claude after gateway sign-in", error));
     void this.ownDiscoveryOperation(finished);
     session.start();
@@ -1075,7 +1083,7 @@ export class ClaudeBackend {
     if (!this.installation.executable) await this.discover({ models: false });
     const executable = this.installation.executable;
     if (!executable) throw new Error(CLAUDE_SETUP_INSTRUCTIONS);
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     // Logout removes every Claude Code login. Run it only for a gateway
     // sign-in, so forgetting an unused gateway keeps a claude.ai login.
     if (this.installation.authMethod === "gateway") {
@@ -1087,8 +1095,54 @@ export class ClaudeBackend {
     if (this.closing) return;
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     await this.discovery?.promise.catch(() => {});
-    await this.discover({ models: false });
+    await this.discoverAfterSignInChange("gateway sign-out");
+  }
+
+  /**
+   * Re-read the installation and the model catalog after the sign-in
+   * changed. The catalog the old sign-in served is dropped first: a gateway
+   * and a Claude account offer different models.
+   */
+  private async discoverAfterSignInChange(reason: string, throwIfCancelled?: () => void): Promise<void> {
+    if (this.closing) return;
+    claudeBackendLog.info("Claude sign-in changed; reading the model catalog again", { reason });
+    this.launchEpoch += 1;
+    this.models = undefined;
+    this.nextModelRefreshAt = 0;
+    try {
+      await this.discover();
+    } catch (error) {
+      claudeBackendLog.warn("Could not read Claude models after the sign-in changed", {
+        reason, error: error instanceof Error ? error.message : String(error),
+      });
+      // The sign-in itself succeeded; the status below still reports it.
+      await this.discover({ models: false }).catch(() => {});
+    }
+    // A cancelled sign-in reports nothing; the caller's cancel stands.
+    throwIfCancelled?.();
     if (!this.closing) await this.reportAuthStatus();
+  }
+
+  /** The context window setting changed: Claude Code lists other variants. */
+  async contextWindowChanged(): Promise<void> {
+    // Even signed out: a read already running answers for the old window.
+    this.launchEpoch += 1;
+    if (this.closing || !this.installation.executable || this.installation.authStatus === "sign-in-required") return;
+    claudeBackendLog.info("Claude context window setting changed; reading the model catalog again", {
+      contextWindow: this.options.readContextWindow?.() ?? "1m",
+    });
+    this.nextModelRefreshAt = 0;
+    await this.refreshModelCatalog(await this.launchEnvironment());
+  }
+
+  private launchOptions(): { contextWindow?: ClaudeContextWindowPreference } {
+    const contextWindow = this.options.readContextWindow?.();
+    return contextWindow ? { contextWindow } : {};
+  }
+
+  /** The environment every Claude Code launch outside a thread's turn uses. */
+  private async launchEnvironment(): Promise<NodeJS.ProcessEnv> {
+    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, this.launchOptions());
   }
 
   private async reportAuthStatus(): Promise<void> {
@@ -1595,7 +1649,7 @@ export class ClaudeBackend {
         ...config.shellEnvironment,
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
-      });
+      }, this.launchOptions());
       controller.signal.throwIfAborted();
       current.titleEnv = env;
       // Only the account the Settings sign-in can reach may affect its status.
@@ -2084,20 +2138,40 @@ export class ClaudeBackend {
 
   private refreshModelCatalog(env: NodeJS.ProcessEnv): Promise<void> {
     if (this.closing) return Promise.resolve();
-    if (this.modelDiscovery) return this.modelDiscovery;
+    const epoch = this.launchEpoch;
+    const inFlight = this.modelDiscovery;
+    if (inFlight?.epoch === epoch) return inFlight.promise;
     const { executable, version } = this.installation;
     if (!executable) return Promise.resolve();
-    this.modelDiscovery = (async () => {
-      const models = await this.ownDiscoveryOperation(
-        (this.options.discoverModels ?? discoverClaudeModels)({
-          executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
-        }),
-      );
-      if (this.closing) return;
-      this.nextModelRefreshAt = Date.now() + 60_000;
-      await this.publishModels(models);
-    })().finally(() => { this.modelDiscovery = undefined; });
-    return this.modelDiscovery;
+    const discovery = {
+      epoch,
+      promise: (async () => {
+        // One Claude Code discovery at a time; an older one finishes first.
+        await inFlight?.promise.catch(() => {});
+        if (this.closing || epoch !== this.launchEpoch) return;
+        const models = await this.ownDiscoveryOperation(
+          (this.options.discoverModels ?? discoverClaudeModels)({
+            executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
+            context: {
+              authMethod: this.installation.authMethod ?? "unknown",
+              ...(this.installation.authMethod === "gateway" && this.installation.gatewayUrl
+                ? { gatewayUrl: this.installation.gatewayUrl }
+                : {}),
+            },
+          }),
+        );
+        if (this.closing) return;
+        if (epoch !== this.launchEpoch) {
+          // Claude Code answered for a sign-in or window that has changed since.
+          claudeBackendLog.info("Dropped a Claude model catalog read before the sign-in or context window changed");
+          return;
+        }
+        this.nextModelRefreshAt = Date.now() + 60_000;
+        await this.publishModels(models);
+      })().finally(() => { if (this.modelDiscovery === discovery) this.modelDiscovery = undefined; }),
+    };
+    this.modelDiscovery = discovery;
+    return discovery.promise;
   }
 
   private async refreshGlobalModels(): Promise<void> {
@@ -2106,7 +2180,7 @@ export class ClaudeBackend {
     // A new turn can recover missing/stale metadata, but never spawns more
     // than one global probe per minute or waits for it to consume the stream.
     this.nextModelRefreshAt = Date.now() + 60_000;
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     await this.refreshModelCatalog(env);
   }
 
@@ -3239,7 +3313,7 @@ export class ClaudeBackend {
 
   private async findSkillFiles(cwd: string, names: readonly string[]): Promise<Map<string, ClaudeSkillFile>> {
     try {
-      const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+      const env = await this.launchEnvironment();
       if (this.options.findSkillFiles) return await this.options.findSkillFiles({ cwd, env, names });
       const configDir = path.dirname((this.options.claudeSettingsPath ?? claudeUserSettingsPath)(env));
       return await findClaudeSkillFiles({ cwd, configDir, names });
@@ -3288,7 +3362,7 @@ export class ClaudeBackend {
     const probe = (async () => {
       try {
         const { executable } = await this.requireInstallation();
-        const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+        const env = await this.launchEnvironment();
         const { readCommands } = this.options;
         const { commands, skills } = this.options.readCatalog
           ? await this.options.readCatalog({ executable, env, cwd })
@@ -3332,7 +3406,7 @@ export class ClaudeBackend {
           try {
             const { cwd } = await this.store.read(threadId);
             const { executable } = await this.requireInstallation();
-            const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+            const env = await this.launchEnvironment();
             return await (this.options.readMcpServers ?? readClaudeMcpServerStatus)({ executable, env, cwd });
           } finally {
             this.mcpServerProbes.delete(threadId);
@@ -3929,7 +4003,7 @@ export class ClaudeBackend {
    * account's store would read as a missing prompt or a deleted session.
    */
   private async withSessionReader<T>(work: (reader: ClaudeSessionReads) => Promise<T>): Promise<T> {
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     const { getSessionMessages, getSessionInfo, getSubagentMessages } = this.options;
     const readsHere = claudeSessionReadsSee(env);
     // Injected readers need no SDK, so a fully injected reader never loads it.
@@ -4055,7 +4129,7 @@ export class ClaudeBackend {
   async summarizeCapture(params: ClaudeExcerptRequest, cwd: string) {
     const { executable } = await this.requireInstallation();
     const startQuery = this.options.query ?? (await loadClaudeAgentSdk()).query;
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     this.options.assertOwnerAdmission?.();
     return await runClaudeExcerptQuery(startQuery, params, claudeHarnessOptions(executable, env), cwd);
   }
@@ -4063,7 +4137,7 @@ export class ClaudeBackend {
   private async runRewindQuery<T>(session: ClaudeSession, run: (control: Query) => Promise<T>): Promise<T> {
     const { executable } = await this.requireInstallation();
     const startQuery = this.options.query ?? (await loadClaudeAgentSdk()).query;
-    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    const env = await this.launchEnvironment();
     const input = new ClaudeInputStream();
     this.options.assertOwnerAdmission?.();
     const control = startQuery({

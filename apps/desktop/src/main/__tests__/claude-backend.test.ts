@@ -1496,6 +1496,59 @@ describe("Claude SDK backend", () => {
     expect(JSON.parse(await readFile(settingsFile, "utf8"))).toMatchObject({ forceLoginMethod: "gateway" });
   });
 
+  it("reads the gateway's model catalog as soon as a gateway sign-in finishes", async () => {
+    const f = await fixture();
+    const settingsFile = path.join(f.root, "claude-settings.json");
+    const children: Array<{ stdout: PassThrough }> = [];
+    const spawnGatewaySignIn = (() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        exitCode: null, signalCode: null, kill: () => true,
+      });
+      children.push(child);
+      return child;
+    }) as never;
+    const accountModels = [{ id: "opus", label: "Opus" }];
+    const gatewayModels = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { id: "claude-opus-4-7", label: "Opus 4.7", other: true }];
+    const discoverModels = vi.fn().mockResolvedValueOnce(accountModels).mockResolvedValue(gatewayModels);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, spawnGatewaySignIn, claudeSettingsPath: () => settingsFile, openExternal: async () => {},
+    });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in", authMethod: "claude-account",
+    } as never);
+    await backend.discover();
+    expect(backend.summary().launchpadOptions?.models).toEqual(accountModels);
+
+    const started = await backend.claudeGateway({ action: "start", url: "https://gateway.example.com" });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in",
+      authMethod: "gateway", gatewayUrl: "https://gateway.example.com",
+    } as never);
+    children.at(-1)!.stdout.write(`${JSON.stringify({ version: 1, state: "done" })}\n`);
+    await vi.waitFor(async () => expect((await backend.claudeGateway({ action: "wait", id: started.progress!.id, after: 0 })).progress?.step)
+      .toEqual({ state: "done" }));
+    // No turn and no manual refresh: the picker holds the gateway's models.
+    await vi.waitFor(() => expect(backend.summary().launchpadOptions?.models).toEqual(gatewayModels));
+    expect(discoverModels).toHaveBeenLastCalledWith(expect.objectContaining({
+      context: { authMethod: "gateway", gatewayUrl: "https://gateway.example.com" },
+      env: expect.objectContaining({ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" }),
+    }));
+  });
+
+  it("launches Claude Code with the standard context window once the operator chooses it", async () => {
+    const f = await fixture();
+    let contextWindow: "1m" | "standard" | undefined;
+    const discoverModels = vi.fn().mockResolvedValue([{ id: "opus", label: "Opus" }]);
+    const backend = f.openBackend({ ...f.backendOptions, discoverModels, readContextWindow: () => contextWindow });
+    await backend.discover();
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    contextWindow = "standard";
+    await backend.contextWindowChanged();
+    expect(discoverModels).toHaveBeenCalledTimes(2);
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+  });
+
   it("clears remembered limits when Claude is signed out", async () => {
     const f = await fixture();
     await f.store.saveRateLimits([{ name: "Weekly limit", limitId: "seven_day", usedPercent: 40 }]);
@@ -1730,8 +1783,8 @@ describe("Claude SDK backend", () => {
     await backend.discover();
     expect(discoverModels).toHaveBeenCalledWith({ executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal), env: {
       PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0",
-    } });
+      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+    }, context: { authMethod: "unknown" } });
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
     expect(f.events).toEqual([{ backend: "claude", notification: {
       method: "backend/providerStatus/updated", params: { backend: "claude" },

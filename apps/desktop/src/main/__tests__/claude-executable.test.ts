@@ -159,9 +159,21 @@ describe("Claude executable discovery", () => {
     const input = { PATH: "/bin", ANTHROPIC_API_KEY: "key", CLAUDE_CODE_OAUTH_TOKEN: "token" };
     expect(claudeEnvironment(input)).toEqual({
       PATH: "/bin", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0",
+      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
     });
     expect(input.ANTHROPIC_API_KEY).toBe("key");
+  });
+
+  it("asks Claude Code for a gateway's model list unless the operator said otherwise", () => {
+    expect(claudeEnvironment({}).CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe("1");
+    expect(claudeEnvironment({ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "0" }).CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe("0");
+  });
+
+  it("turns off 1M context windows only for the standard setting, and keeps the operator's own value", () => {
+    expect(claudeEnvironment({}).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(claudeEnvironment({}, { contextWindow: "1m" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(claudeEnvironment({}, { contextWindow: "standard" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(claudeEnvironment({ CLAUDE_CODE_DISABLE_1M_CONTEXT: "0" }, { contextWindow: "standard" }).CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("0");
   });
 
   it("declares that PwrAgent renders typed code-review findings", () => {

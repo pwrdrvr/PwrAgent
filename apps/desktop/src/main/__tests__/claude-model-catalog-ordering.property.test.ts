@@ -1,0 +1,178 @@
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import { ClaudeBackend } from "../claude/claude-backend";
+import { ClaudeSessionStore } from "../claude/claude-session-store";
+import type { discoverClaudeModels } from "../claude/claude-models";
+
+vi.mock("../log", () => ({ getMainLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
+
+/*
+ * The promise: once sign-in and setting changes settle, the model picker
+ * holds the catalog of the sign-in Claude Code is using now, under the
+ * context window the operator chose. A discovery Claude Code answered for an
+ * earlier sign-in or window must never be the one left showing.
+ *
+ * Modeled provider behavior: Claude Code answers each model discovery with
+ * the catalog of the sign-in in force when that discovery started, and
+ * discoveries can finish late and out of order (a gateway's /v1/models can
+ * take seconds). Sign-in changes happen through PwrAgent's own entry points:
+ * the gateway sign-in, the Claude account sign-in, and the gateway sign-out.
+ */
+
+type Account = "account" | "gateway" | "signed-out";
+type ContextWindow = "1m" | "standard";
+type Command =
+  | { kind: "check" }
+  | { kind: "gatewaySignIn" }
+  | { kind: "accountSignIn" }
+  | { kind: "signOut" }
+  | { kind: "contextWindow"; value: ContextWindow }
+  | { kind: "answer"; pick: number };
+
+const command: fc.Arbitrary<Command> = fc.oneof(
+  fc.constant({ kind: "check" as const }),
+  fc.constant({ kind: "gatewaySignIn" as const }),
+  fc.constant({ kind: "accountSignIn" as const }),
+  fc.constant({ kind: "signOut" as const }),
+  fc.record({ kind: fc.constant("contextWindow" as const), value: fc.constantFrom<ContextWindow>("1m", "standard") }),
+  fc.record({ kind: fc.constant("answer" as const), pick: fc.nat({ max: 3 }) }),
+);
+
+const FALLBACK = ["sonnet", "opus", "haiku"];
+
+function catalogFor(account: Account, contextWindow: ContextWindow): BackendModelOption[] {
+  return [{ id: `${account}-models-${contextWindow}`, label: `${account} ${contextWindow}` }];
+}
+
+async function replay(commands: Command[]): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-catalog-"));
+  const world: { account: Account; contextWindow?: ContextWindow } = { account: "account" };
+  const pendingDiscoveries: Array<() => void> = [];
+  const discoverModels = vi.fn(((params: Parameters<typeof discoverClaudeModels>[0]) => new Promise<BackendModelOption[]>((resolve) => {
+    // What Claude Code serves is fixed by the sign-in and window at launch.
+    const answer = catalogFor(world.account, params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "standard" : "1m");
+    pendingDiscoveries.push(() => resolve(answer));
+  })) as typeof discoverClaudeModels);
+  const backend = new ClaudeBackend({
+    store: new ClaudeSessionStore(root),
+    query: vi.fn() as never,
+    emit: async () => {},
+    request: async () => ({}),
+    cancelRequest: async () => {},
+    resolveEnv: async () => ({ PATH: "/fixture" }),
+    readContextWindow: () => world.contextWindow,
+    claudeSettingsPath: () => path.join(root, "claude-settings.json"),
+    openExternal: async () => {},
+    discoverModels,
+    inspectInstallation: async () => world.account === "signed-out"
+      ? { executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "sign-in-required" }
+      : {
+        executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in",
+        authMethod: world.account === "gateway" ? "gateway" : "claude-account",
+        ...(world.account === "gateway" ? { gatewayUrl: "https://gateway.example.com" } : {}),
+      },
+    signInWithClaudeCode: async () => { world.account = "account"; },
+    signOutOfClaudeCode: async () => { world.account = "signed-out"; },
+    spawnGatewaySignIn: (() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        exitCode: null, signalCode: null, kill: () => true,
+      });
+      // Claude Code saves the gateway token, then reports done.
+      setImmediate(() => {
+        world.account = "gateway";
+        child.stdout.write(`${JSON.stringify({ state: "done" })}\n`);
+      });
+      return child;
+    }) as never,
+  });
+  const running = new Set<Promise<unknown>>();
+  const fire = (operation: () => Promise<unknown>) => {
+    const promise = operation().catch(() => undefined).finally(() => running.delete(promise));
+    running.add(promise);
+  };
+  const settle = async () => {
+    // Answer every discovery, oldest first, until nothing is left running.
+    let idle = 0;
+    for (let step = 0; step < 2_000 && idle < 25; step++) {
+      const next = pendingDiscoveries.shift();
+      if (next) {
+        next();
+        idle = 0;
+      } else if (running.size === 0) {
+        idle += 1;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    expect({ pending: pendingDiscoveries.length, running: running.size }).toEqual({ pending: 0, running: 0 });
+  };
+
+  try {
+    fire(() => backend.discover());
+    await settle();
+    for (const cmd of commands) {
+      if (cmd.kind === "check") fire(() => backend.discover());
+      else if (cmd.kind === "accountSignIn") fire(() => backend.signIn());
+      else if (cmd.kind === "gatewaySignIn") fire(() => backend.claudeGateway({ action: "start", url: "https://gateway.example.com" }));
+      else if (cmd.kind === "signOut") fire(() => backend.claudeGateway({ action: "signOut", forget: false }));
+      else if (cmd.kind === "contextWindow") {
+        world.contextWindow = cmd.value;
+        fire(() => backend.contextWindowChanged());
+      } else if (pendingDiscoveries.length > 0) {
+        // A late answer, possibly out of order.
+        pendingDiscoveries.splice(cmd.pick % pendingDiscoveries.length, 1)[0]!();
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    await settle();
+    const shown = backend.summary().launchpadOptions?.models?.map((model) => model.id);
+    expect({
+      account: world.account,
+      contextWindow: world.contextWindow ?? "1m",
+      shown,
+    }).toEqual({
+      account: world.account,
+      contextWindow: world.contextWindow ?? "1m",
+      // Signed out, no account's catalog may linger: the picker falls back.
+      shown: world.account === "signed-out" ? FALLBACK : catalogFor(world.account, world.contextWindow ?? "1m").map((model) => model.id),
+    });
+  } finally {
+    await backend.close?.().catch?.(() => {});
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+describe("Claude model catalog across sign-in changes", () => {
+  // Caught the reported bug: a finished gateway sign-in re-read only the
+  // installation, so the picker kept the Claude account's catalog (or the
+  // static Opus/Sonnet/Haiku list) until a manual refresh. A Settings check
+  // still running under the account makes the case harder.
+  it("shows the gateway's models even when an account discovery was still running", () => replay([
+    { kind: "check" },
+    { kind: "gatewaySignIn" },
+  ]));
+
+  // Shrunk counterexample (MBT): the context window changed while a discovery
+  // under the old window was running; the change reused that discovery and
+  // its answer stayed in the picker. Fixed by scoping discoveries to an epoch.
+  // Dropping a stale answer is not observable once settled (discoveries run
+  // one at a time, so the newest publishes last); it only avoids a brief
+  // flash of the old catalog.
+  it("shows the standard-window catalog after a change made mid-discovery", () => replay([
+    { kind: "check" },
+    { kind: "contextWindow", value: "standard" },
+  ]));
+
+  it("keeps the picker on the current sign-in and window", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(command, { minLength: 1, maxLength: 10 }),
+      replay,
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+});

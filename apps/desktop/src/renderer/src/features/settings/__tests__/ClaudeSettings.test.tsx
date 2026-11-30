@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { SettingsCredentialTestResult } from "@pwragent/shared/contracts/settings";
+import type { ClaudeContextWindowSetting, SettingsCredentialTestResult } from "@pwragent/shared/contracts/settings";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ClaudeSettings } from "../ClaudeSettings";
@@ -14,13 +14,15 @@ function claudeBackend(claude: NonNullable<BackendSummary["claude"]>): BackendSu
   return { kind: "claude", claude } as BackendSummary;
 }
 
-/** Setup over the runtime-and-sign-in section, as the Claude pane stacks them. */
+/** Setup over the Runtime section, as the Claude pane stacks them. */
 function ClaudePane(props: {
   backend?: BackendSummary;
   desktopApi?: DesktopApi;
   onSignIn?: () => void;
   signingIn?: boolean;
   onChecked?: () => Promise<void>;
+  contextWindow?: ClaudeContextWindowSetting;
+  onContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
 }) {
   const onChecked = props.onChecked ?? (async () => {});
   return (
@@ -33,13 +35,16 @@ function ClaudePane(props: {
       />
       <ClaudeSettings
         backend={props.backend}
-        desktopApi={props.desktopApi}
-        onSignIn={props.onSignIn}
-        signingIn={props.signingIn}
-        onChecked={onChecked}
+        contextWindow={props.contextWindow}
+        onContextWindowChange={props.onContextWindowChange}
       />
     </>
   );
+}
+
+/** A finished Account step opens its sign-in controls through Change. */
+function changeAccount(): void {
+  fireEvent.click(screen.getByRole("button", { name: "Change account" }));
 }
 
 function setupStep(id: string): HTMLElement {
@@ -64,9 +69,13 @@ describe("Claude settings: LLM gateway sign-in", () => {
       return {};
     });
     const onChecked = vi.fn(async () => {});
-    render(<ClaudeSettings onChecked={onChecked} desktopApi={{ claudeGateway } as unknown as DesktopApi}
+    render(<ClaudePane onChecked={onChecked} desktopApi={{ claudeGateway } as unknown as DesktopApi}
       backend={claudeBackend({ ...installed, authStatus: "signed-in", authMethod: "claude-account" })} />);
 
+    // Signed in, the Account step is done; Change opens the same sign-in in place.
+    expect(screen.queryByRole("radio", { name: "LLM gateway" })).not.toBeInTheDocument();
+    changeAccount();
+    expect(setupStep("account")).toContainElement(screen.getByRole("radio", { name: "LLM gateway" }));
     expect(screen.getByRole("radio", { name: "Claude account" })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("radio", { name: "LLM gateway" }));
     expect(screen.queryByRole("button", { name: "Sign in to Claude" })).not.toBeInTheDocument();
@@ -98,8 +107,11 @@ describe("Claude settings: LLM gateway sign-in", () => {
       if (request.action === "wait") return await new Promise(() => {});
       return {};
     });
-    render(<ClaudeSettings onChecked={async () => {}} desktopApi={{ claudeGateway } as unknown as DesktopApi}
+    render(<ClaudePane desktopApi={{ claudeGateway } as unknown as DesktopApi}
       backend={claudeBackend({ ...installed, authStatus: "sign-in-required", gatewayUrl: "https://gateway.example.com" })} />);
+    // Signed out, the gateway sign-in is the current Account step itself.
+    expect(setupStep("account")).toHaveAttribute("aria-current", "step");
+    expect(setupStep("account")).toContainElement(screen.getByRole("textbox", { name: "Gateway URL" }));
     expect(screen.getByRole("radio", { name: "LLM gateway" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("textbox", { name: "Gateway URL" })).toHaveValue("https://gateway.example.com");
     fireEvent.click(screen.getByRole("button", { name: "Sign in to gateway" }));
@@ -115,14 +127,15 @@ describe("Claude settings: LLM gateway sign-in", () => {
   it("asks before leaving a signed-in gateway, then signs out and forgets it", async () => {
     const claudeGateway = vi.fn(async (): Promise<ClaudeGatewayResponse> => ({}));
     const onChecked = vi.fn(async () => {});
-    render(<ClaudeSettings onChecked={onChecked} desktopApi={{ claudeGateway } as unknown as DesktopApi}
+    render(<ClaudePane onChecked={onChecked} desktopApi={{ claudeGateway } as unknown as DesktopApi}
       backend={claudeBackend({
         ...installed, authStatus: "signed-in", authMethod: "gateway", gatewayUrl: "https://gateway.example.com",
       })} />);
-    expect(screen.getByText("Gateway", { selector: ".settings-field__label > span" })).toBeInTheDocument();
-    expect(screen.getByText("https://gateway.example.com")).toBeInTheDocument();
-    expect(screen.getByText(/Billed by your gateway/)).toBeInTheDocument();
+    expect(setupStep("account")).toHaveTextContent("https://gateway.example.com");
+    expect(screen.getByText("Billed by your gateway. Claude plan limits do not apply.")).toBeInTheDocument();
     expect(screen.queryByText("claude setup-token")).not.toBeInTheDocument();
+    changeAccount();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: "Claude account" }));
     const dialog = screen.getByRole("dialog", { name: "Stop using the gateway?" });
     expect(dialog).toHaveTextContent("gateway.example.com");
@@ -136,6 +149,7 @@ describe("Claude settings: LLM gateway sign-in", () => {
     render(<ClaudePane desktopApi={{ claudeGateway: vi.fn() } as unknown as DesktopApi}
       backend={claudeBackend({ ...installed, authStatus: "signed-in", authMethod: "external" })} />);
     expect(screen.getByText("External provider")).toBeInTheDocument();
+    changeAccount();
     expect(screen.getByRole("link", { name: "Open provider guide" })).toBeInTheDocument();
     expect(screen.queryByRole("radio", { name: "LLM gateway" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^sign in/i })).not.toBeInTheDocument();
@@ -211,6 +225,7 @@ describe("Claude settings", () => {
     })} />);
     expect(screen.getByText("API key", { selector: ".settings-card__chip" })).toBeInTheDocument();
     expect(screen.getByText(/Billed to your API key/)).toBeInTheDocument();
+    changeAccount();
     expect(screen.getByText("claude auth login --claudeai")).toBeInTheDocument();
   });
 
@@ -229,6 +244,7 @@ describe("Claude settings", () => {
     render(<ClaudePane onSignIn={onSignIn} backend={claudeBackend({
       executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account",
     })} />);
+    changeAccount();
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
     expect(onSignIn).toHaveBeenCalledOnce();
     expect(screen.getByText("claude setup-token")).toBeInTheDocument();
@@ -269,5 +285,30 @@ describe("Claude settings", () => {
     rerender(<ClaudePane onChecked={async () => { onChecked(); }} desktopApi={desktopApi} backend={backend} />);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(onChecked).toHaveBeenCalledOnce();
+  });
+
+  it("offers the 1M or standard context window and saves the choice", () => {
+    const onContextWindowChange = vi.fn(async () => {});
+    render(<ClaudePane contextWindow="1m" onContextWindowChange={onContextWindowChange} backend={claudeBackend({
+      executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account",
+    })} />);
+    expect(screen.getByRole("radio", { name: "1M when available" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("radio", { name: "Standard" }));
+    expect(onContextWindowChange).toHaveBeenCalledWith("standard");
+  });
+
+  it("names the models Claude Code offers, newest first, and counts the older ones", () => {
+    render(<ClaudePane backend={{
+      ...claudeBackend({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway", gatewayUrl: "https://gateway.example.com" }),
+      launchpadOptions: { models: [
+        { id: "default", label: "Default", current: true },
+        { id: "claude-opus-5-5", label: "Opus 5.5" },
+        { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+        { id: "claude-opus-4-7", label: "Opus 4.7", other: true },
+        { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6", other: true },
+      ] },
+    } as BackendSummary} />);
+    expect(screen.getByText("Opus 5.5, Sonnet 5.5 and 2 older models")).toBeInTheDocument();
+    expect(screen.getByText(/What your gateway offers/)).toBeInTheDocument();
   });
 });
