@@ -130,7 +130,10 @@ export function IntegratedTerminal({
   onHiddenOutputRef.current = onHiddenOutput;
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
+  const onAttachSnippetRef = useRef(onAttachSnippet);
+  onAttachSnippetRef.current = onAttachSnippet;
   const [hasSelection, setHasSelection] = useState(false);
+  const hasSelectionRef = useRef(false);
   // `cwd` is a create-time hint only — main resolves it (falling back to the
   // home directory) and the running PTY's directory can't be changed after the
   // fact. Keeping it OUT of the mount effect's deps matters: the pane's `cwd`
@@ -282,7 +285,11 @@ export function IntegratedTerminal({
 
         let suppressReplayReplies = false;
         const selectionDisposable = terminal.onSelectionChange(() => {
-          setHasSelection(terminal.hasSelection());
+          if (!onAttachSnippetRef.current) return;
+          const next = terminal.hasSelection();
+          if (next === hasSelectionRef.current) return;
+          hasSelectionRef.current = next;
+          setHasSelection(next);
         });
         const dataDisposable = terminal.onData((data) => {
           if (disconnectedRef.current || !writableRef.current) return;

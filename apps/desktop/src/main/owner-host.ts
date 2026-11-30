@@ -81,7 +81,7 @@ export interface OwnerHostServices {
     prepare: NonNullable<CodexClientHost["prepareThreadRequest"]>;
   };
   /** Read-only adapter for local desktop integrated terminals; headless hosts omit it. */
-  localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource;
+  localTerminalOutputSource?: (ownerInstanceId: () => string) => TerminalOutputSource | undefined;
   application: { getVersion(): string; isPackaged: boolean; getPath(name: "downloads"): string; relaunch(): void; quit(): void };
   secrets: SettingsSecretEncryption<Buffer>;
   links: { openExternal(url: string): Promise<void>; openPath(path: string): Promise<string>; showItemInFolder(path: string): void; trashItem(path: string): Promise<void> };

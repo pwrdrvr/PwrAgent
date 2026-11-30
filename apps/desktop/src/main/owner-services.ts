@@ -1436,7 +1436,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setThreadDependencyToolHandler(undefined);
   registry?.setThreadDependenciesPeerHandler(undefined);
   registry?.setThreadMaintenanceToolHandler(undefined);
-  registry?.setTerminalOutputToolHandler(undefined);
+  registry?.setTerminalOutputToolHandler?.(undefined);
   registry?.setThreadPullRequestStatusToolHandler(undefined);
   registry?.setThreadPullRequestCanonicalizer(undefined);
   registry?.setStackThreadActivityReader(undefined);
@@ -1576,15 +1576,21 @@ export function wireAppServerOwnerServices(): void {
   getDesktopBackendRegistry().setForgeProjectLabelResolver(
     async (repository) => forgeRuleProjectLabel(await readLocalNavigationDirectoryIndex(), repository),
   );
-  const terminalOwnerInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
-  const terminalOwnerId = () => terminalOwnerInstanceId;
-  const localTerminalSource = getOwnerHostServices().localTerminalOutputSource?.(terminalOwnerId);
-  getDesktopBackendRegistry().setTerminalOutputToolHandler(new TerminalOutputReader(
-    combineTerminalOutputSources(terminalOwnerId, [
-      ...(localTerminalSource ? [localTerminalSource] : []),
-      getDesktopFederationRuntime().ownerTerminalOutputSource(),
-    ]),
-  ));
+  const federationRuntime = getDesktopFederationRuntime();
+  if (
+    typeof federationRuntime.localFederationInstanceId === "function"
+    && typeof federationRuntime.ownerTerminalOutputSource === "function"
+  ) {
+    const terminalOwnerInstanceId = federationRuntime.localFederationInstanceId();
+    const terminalOwnerId = () => terminalOwnerInstanceId;
+    const localTerminalSource = getOwnerHostServices().localTerminalOutputSource?.(terminalOwnerId);
+    getDesktopBackendRegistry().setTerminalOutputToolHandler?.(new TerminalOutputReader(
+      combineTerminalOutputSources(terminalOwnerId, [
+        ...(localTerminalSource ? [localTerminalSource] : []),
+        federationRuntime.ownerTerminalOutputSource(),
+      ]),
+    ));
+  }
   getDesktopBackendRegistry().setThreadPullRequestStatusToolHandler(
     async (args, context) =>
       await appServerService.checkThreadPullRequestStatusForTool(args, context),

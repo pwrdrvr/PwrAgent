@@ -34,7 +34,10 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       executorId: () => env().BROWSER_USE_ACCESS_EXECUTOR_ID,
       warn: (message) => getMainLogger("pwragent:computer-use").warn(message),
     }),
-    localTerminalOutputSource: integratedTerminalOutputSource,
+    localTerminalOutputSource: (ownerInstanceId) =>
+      typeof integratedTerminalOutputSource === "function"
+        ? integratedTerminalOutputSource(ownerInstanceId)
+        : undefined,
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },
