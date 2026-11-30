@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page } from "./electron-test";
+import { tolerateTransientRpcFailure } from "./transient-rpc-poll";
 
 type TerminalViewportElement = HTMLElement & {
   __pwragentReadTerminalBuffer?: () => { text: string };
@@ -24,13 +25,22 @@ export async function expectTerminalText(
   expected: string,
   options?: { timeout?: number; negated?: boolean },
 ): Promise<void> {
-  const poll = expect.poll(
-    () => readTerminalText(target),
-    options?.timeout !== undefined ? { timeout: options.timeout } : undefined,
-  );
+  const pollOptions = options?.timeout !== undefined ? { timeout: options.timeout } : undefined;
   if (options?.negated) {
-    await poll.not.toContain(expected);
-  } else {
-    await poll.toContain(expected);
+    // Poll a boolean matched against `true` so a transient RPC failure
+    // returning `undefined` keeps polling instead of satisfying `.not.toContain`.
+    const absent = tolerateTransientRpcFailure(
+      async () => !(await readTerminalText(target)).includes(expected),
+    );
+    await expect
+      .poll(absent.read, pollOptions)
+      .toBe(true)
+      .catch(absent.rethrowWithLastFailure);
+    return;
   }
+  const terminalText = tolerateTransientRpcFailure(() => readTerminalText(target));
+  await expect
+    .poll(terminalText.read, pollOptions)
+    .toContain(expected)
+    .catch(terminalText.rethrowWithLastFailure);
 }
