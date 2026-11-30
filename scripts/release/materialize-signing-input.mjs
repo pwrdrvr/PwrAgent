@@ -101,9 +101,9 @@ export function materializeSigningInput(
   mkdirSync(destination, { recursive: true });
   let materializedToolchain = false;
   for (const path of paths) {
-    if (platform === "macos" && macosToolchainPaths.has(path)) {
+    if (platform.startsWith("macos-") && macosToolchainPaths.has(path)) {
       if (!materializedToolchain) {
-        materializeMacosToolchain(sourceRoot, destination, runtimeModules.macos);
+        materializeMacosToolchain(sourceRoot, destination, runtimeModules);
         materializedToolchain = true;
       }
       continue;
@@ -118,7 +118,7 @@ export function materializeSigningInput(
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [platform, destination] = process.argv.slice(2);
   if (!platform || !destination) {
-    console.error("Usage: materialize-signing-input.mjs <macos|windows> <destination>");
+    console.error("Usage: materialize-signing-input.mjs <macos-x64|macos-arm64|windows> <destination>");
     process.exitCode = 1;
   } else {
     try {

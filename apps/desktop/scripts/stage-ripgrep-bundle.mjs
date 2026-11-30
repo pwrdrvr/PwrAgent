@@ -153,7 +153,16 @@ function stagedExecutable() {
   return join(outputRoot, process.platform === "win32" ? "rg.exe" : "rg");
 }
 
+function crossMacSlice(platform) {
+  if (process.platform !== "darwin" || !["macos-x86_64", "macos-arm64"].includes(platform)
+    || platform === resolveCurrentRipgrepPlatform("darwin", process.arch)) return undefined;
+  return platform === "macos-x86_64" ? "x86_64" : "arm64";
+}
+
 function cachedBundleMatches(manifest, requestedPlatform, assetPlatforms) {
+  // For a foreign slice, restage from the checksummed archive so cache reuse
+  // never depends on an executable version probe this host cannot run.
+  if (crossMacSlice(requestedPlatform)) return false;
   const metadataPath = join(outputRoot, "PWRAGENT-BUNDLE.json");
   if (!existsSync(metadataPath)) return false;
   try {
@@ -293,7 +302,14 @@ export async function main(argv = process.argv.slice(2)) {
         2,
       )}\n`,
     );
-    runChecked(stagedExecutable(), ["--version"]);
+    const slice = crossMacSlice(requestedPlatform);
+    if (slice) {
+      // The archive checksum identifies the input. Verify its Mach-O slice
+      // without requiring the target architecture to run on the build host.
+      runChecked("lipo", [stagedExecutable(), "-verify_arch", slice]);
+    } else {
+      runChecked(stagedExecutable(), ["--version"]);
+    }
     console.log(`Staged ripgrep ${manifest.tag} at ${outputRoot}`);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

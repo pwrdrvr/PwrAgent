@@ -296,10 +296,9 @@ Push the tag after the release metadata is already on `RELEASE_BRANCH`:
 git push origin v<version>
 ```
 
-The tag push triggers `Release Desktop (macOS universal + arm64 + Windows + Linux DEB)`. The workflow must
-pass `Check release metadata` in the no-secret `Test and prepare signing input`
-job before the environment-gated `Sign, notarize, publish` job can request
-approval and access Apple signing secrets.
+The tag push triggers `Release Desktop (macOS x64 + arm64 + Windows + Linux DEB)`.
+Both macOS signing jobs wait for metadata validation, unit tests, and both
+prepare jobs before requesting Apple signing approval.
 
 Only a protected tag push starts the release workflow. Recover by rerunning
 failed jobs on the original tag-push run and preserve its tested artifacts.
@@ -322,7 +321,7 @@ commit, and verification steps in the continuation. Confirm registration
 and end the turn. When working outside PwrAgent, use `gh run watch <run-id>`.
 If PwrAgent refuses registration, report the reason to the operator.
 
-The `Sign, notarize, publish` job pauses for `apple-signing` Environment
+Both `Sign, notarize, package macOS` jobs pause for `apple-signing` Environment
 approval. The `Sign and package Windows installer` job pauses for
 `windows-signing` approval. Before either approval, verify the workflow run
 is for the intended tag, the tag points at the intended release commit, and
@@ -366,19 +365,15 @@ gh release download v<version> --dir .local/release/v<version>
 ls .local/release/v<version>
 ```
 
-Expect signed/notarized Universal macOS assets:
+Expect these signed and notarized macOS assets:
 
-- A versioned Universal DMG, such as `PwrAgent-<version>-universal.dmg`.
-- A stable `PwrAgent.dmg` alias uploaded by the workflow for
-  `https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg`.
-- Universal and arm64 updater ZIPs, each with its own `.blockmap`.
-- An Apple Silicon DMG and stable `PwrAgent-arm64.dmg` alias.
+- Versioned x64 and arm64 DMGs.
+- Stable DMG aliases `PwrAgent.dmg` (Intel) and `PwrAgent-arm64.dmg`.
+- x64 and arm64 updater ZIPs with a blockmap for each.
 - `PwrAgent-macos-SHA256SUMS` covering both targets and aliases.
-- One merged `latest-mac.yml`, universal legacy path/hash and both ZIP entries.
+- One merged `latest-mac.yml` with both ZIP entries and the x64 fallback path/hash.
 
-The stable `PwrAgent.dmg` alias is intentionally unversioned so the website can
-link to the latest release without knowing the current version. Do not remove
-or replace it with an arch-suffixed DMG.
+Keep the stable alias URLs and verify that download labels match the target architectures.
 
 The workflow replaces electron-builder's empty/default release notes after
 release assets are published. Every release is born as a GitHub `Pre-release`,

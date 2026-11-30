@@ -5,24 +5,33 @@ import { fileURLToPath } from "node:url";
 import * as vm from "node:vm";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const signingInputPaths = JSON.parse(readFileSync(
+const sharedPaths = JSON.parse(readFileSync(
   resolve(repoRoot, "scripts/release/signing-input-paths.json"), "utf8",
 ));
+const stagePaths = {
+  "macos-x64": "apps/desktop/release-stage-x64",
+  "macos-arm64": "apps/desktop/release-stage-arm64",
+  windows: "apps/desktop/release-stage",
+};
+export const signingInputPaths = {
+  "macos-x64": [stagePaths["macos-x64"], ...sharedPaths.macos],
+  "macos-arm64": [stagePaths["macos-arm64"], ...sharedPaths.macos],
+  windows: sharedPaths.windows,
+};
 
 // These are invoked by the jobs or by release.mjs as subprocesses, so they
 // are roots even when no other module imports them.
 const requiredPaths = {
   macos: [
-    "apps/desktop/release-stage", "apps/desktop/release-stage-arm64",
     ".github/actions/select-xcode-for-actool",
-    "apps/desktop/scripts/release.mjs", "apps/desktop/scripts/assemble-mac-release.mjs",
+    "apps/desktop/scripts/release.mjs",
     "apps/desktop/scripts/verify-asar-contents.mjs",
     "apps/desktop/scripts/windows-release-artifacts.mjs",
     "apps/desktop/node_modules", "node_modules",
     "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
   ],
   windows: [
-    "apps/desktop/release-stage", "apps/desktop/scripts/release.mjs",
+    "apps/desktop/scripts/release.mjs",
     "apps/desktop/scripts/verify-asar-contents.mjs",
     "apps/desktop/scripts/windows-release-artifacts.mjs",
     "scripts/release/install-trusted-signing.ps1",
@@ -32,10 +41,7 @@ const requiredPaths = {
 // The protected jobs do not install dependencies. These are the CommonJS
 // entry points release.mjs uses from the extracted signing input, so loading
 // them proves the staged package manager closure survived archiving.
-export const runtimeModules = {
-  macos: ["electron-builder", "@electron/asar"],
-  windows: ["electron-builder", "@electron/asar"],
-};
+export const runtimeModules = ["electron-builder", "@electron/asar"];
 
 // Workspace packages that must never leak into the pruned macOS signing
 // toolchain archive (they belong only to dev/test or already live in the
@@ -75,19 +81,24 @@ export function checkPlatformSigningInput(
   sourceRoot = repoRoot,
 ) {
   checkSigningInput(paths, (path) => readFileSync(resolve(sourceRoot, path), "utf8"));
-  for (const path of requiredPaths[platform]) {
+  const stage = stagePaths[platform];
+  for (const path of [stage, ...requiredPaths[platform === "windows" ? "windows" : "macos"]]) {
     if (!paths.includes(path)) throw new Error(`Signing input omits required entry point ${path}`);
+  }
+  for (const otherStage of Object.values(stagePaths)) {
+    if (otherStage !== stage && paths.includes(otherStage)) {
+      throw new Error(`Signing input for ${platform} includes unrelated stage ${otherStage}`);
+    }
   }
 }
 
 export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
-  const modules = runtimeModules[platform];
-  if (!modules) throw new Error(`Unknown signing-input platform ${platform}`);
-  const require = createRequire(resolve(
-    sourceRoot,
-    "apps/desktop/release-stage/package.json",
-  ));
-  for (const module of modules) {
+  const stage = stagePaths[platform];
+  if (!stage) throw new Error(`Unknown signing-input platform ${platform}`);
+  const manifest = resolve(sourceRoot, stage, "package.json");
+  readFileSync(manifest);
+  const require = createRequire(manifest);
+  for (const module of runtimeModules) {
     try {
       require(module);
     } catch (error) {
@@ -96,20 +107,7 @@ export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
       );
     }
   }
-  if (platform === "macos") {
-    try {
-      const assembleRequire = createRequire(resolve(
-        sourceRoot,
-        "apps/desktop/scripts/assemble-mac-release.mjs",
-      ));
-      const builderRequire = createRequire(assembleRequire.resolve("electron-builder/package.json"));
-      const libraryRequire = createRequire(builderRequire.resolve("app-builder-lib/package.json"));
-      libraryRequire("js-yaml");
-    } catch (error) {
-      throw new Error(
-        `macos signing input cannot load js-yaml for assemble-mac-release.mjs: ${error.message}`,
-      );
-    }
+  if (platform.startsWith("macos-")) {
     const pnpmStore = resolve(sourceRoot, "node_modules/.pnpm");
     if (existsSync(pnpmStore)) {
       const leaked = readdirSync(pnpmStore).filter((entry) => (
@@ -117,7 +115,7 @@ export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
       ));
       if (leaked.length > 0) {
         throw new Error(
-          `macos signing input includes non-toolchain workspace packages in node_modules/.pnpm: ${leaked.join(", ")}`,
+          `${platform} signing input includes non-toolchain workspace packages in node_modules/.pnpm: ${leaked.join(", ")}`,
         );
       }
     }

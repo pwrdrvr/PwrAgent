@@ -60,6 +60,7 @@ it("checks source files while skipping both generated desktop release stages", (
       "apps/desktop/src/generated-probe.ts",
       "apps/desktop/release-stage/src/generated-probe.ts",
       "apps/desktop/release-stage-arm64/src/generated-probe.ts",
+      "apps/desktop/release-stage-x64/src/generated-probe.ts",
     ];
     for (const file of paths) {
       const absolute = join(root, file);

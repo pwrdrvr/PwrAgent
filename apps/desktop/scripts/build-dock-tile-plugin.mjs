@@ -33,8 +33,8 @@ mkdirSync(executableDir, { recursive: true });
 copyFileSync(join(sourceRoot, "Info.plist"), join(contentsDir, "Info.plist"));
 
 const macArch = process.env.PWRAGENT_MAC_ARCH ?? "universal";
-if (!["universal", "arm64"].includes(macArch)) {
-  throw new Error("PWRAGENT_MAC_ARCH must be universal or arm64");
+if (!["universal", "x64", "arm64"].includes(macArch)) {
+  throw new Error("PWRAGENT_MAC_ARCH must be universal, x64 or arm64");
 }
 const compile = spawnSync(
   "xcrun",
@@ -43,9 +43,8 @@ const compile = spawnSync(
     "-fobjc-arc",
     "-O2",
     "-bundle",
-    "-arch",
-    "arm64",
-    ...(macArch === "universal" ? ["-arch", "x86_64"] : []),
+    ...(macArch !== "x64" ? ["-arch", "arm64"] : []),
+    ...(macArch !== "arm64" ? ["-arch", "x86_64"] : []),
     "-mmacosx-version-min=12.0",
     "-framework",
     "AppKit",

@@ -290,3 +290,12 @@ test("still rejects a signing archive that loses the reusable Linux helper", () 
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("release.mjs imports ./linux-release-artifacts.mjs, but signing input omits");
 });
+
+test("rejects short retention on the signed inputs needed to retry macOS assembly", () => {
+  const root = fixture();
+  replace(root, ".github/workflows/release.yml", "          retention-days: 90\n\n  assemble-macos:",
+    "          retention-days: 7\n\n  assemble-macos:");
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Upload signed macOS target must contain "retention-days: 90"');
+});

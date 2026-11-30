@@ -65,6 +65,22 @@ with tempfile.TemporaryDirectory(prefix="pwragent-resolver-test-") as workspace:
     base = ["--version", "9.9.9", "--platform", "linux", "--arch", "x64", "--archive", str(archive), "--stack", str(stack), "--json"]
     code, result = invoke(base)
     check(code == 0 and sum(f["status"] == "mapped" for f in result["frames"]) == 4, "main/preload/worker/lazy map without checkout")
+    mac_targets = {}
+    for arch in ("x64", "universal"):
+        mac_archive = package(temp, contents, {**manifest, "platform": "darwin", "arch": arch},
+                              name=f"PwrAgent-9.9.9-darwin-{arch}-debug.tar.gz")
+        mac_args = ["--version", "9.9.9", "--platform", "darwin", "--arch", arch,
+                    "--archive", str(mac_archive), "--stack", str(stack), "--json"]
+        mac_targets[arch] = mac_args
+        mac_code, mac_result = invoke(mac_args)
+        check(mac_code == 0 and mac_result["provenance"]["requestedTarget"] == f"darwin-{arch}",
+              f"matching darwin-{arch} archive maps: {mac_result.get('error', '')}")
+    mismatched = mac_targets["x64"].copy()
+    archive_arg = mismatched.index("--archive") + 1
+    mismatched[archive_arg] = mac_targets["universal"][archive_arg]
+    mac_code, mac_result = invoke(mismatched)
+    check(mac_code == 2 and "Manifest architecture mismatch" in mac_result["error"],
+          "Universal archive cannot substitute for native Intel")
     check(result["frames"][1]["source"]["column"] == 4 and result["frames"][1]["source"]["function"] == "second", "browser column converted once at boundary")
     check(result["frames"][1]["generated"]["sourceMapColumn0"] == 4, "generated zero-based column explicit")
     stack.write_text("at lazy.js:1:4")
