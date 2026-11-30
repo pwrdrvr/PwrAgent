@@ -793,7 +793,9 @@ export class AcpAgentClient {
         readTextFile: true,
         writeTextFile: true,
       },
-      terminal: true,
+      // Grok delegates its shell tool when terminal support is advertised, but
+      // sends a shell command line in terminal/create's executable field.
+      terminal: this.options.backendId !== "acp:grok",
       sessionCompaction: true,
       sessionNotices: true,
       ...this.options.clientCapabilities,
