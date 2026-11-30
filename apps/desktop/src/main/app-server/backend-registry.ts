@@ -831,6 +831,7 @@ import {
   type PullRequestReferenceResolver,
   type QuietRestartTarget,
   type QuitThreadSource,
+  type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
   type StartingTurnOrigin,
@@ -1084,19 +1085,6 @@ function logBackendLifecycleNotification(
 
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 let threadListCacheSequence = 0;
-
-type RegistryThreadListParams = {
-  archived?: boolean;
-  backend?: AppServerBackendKind;
-  callerReason?: ThreadListCallerReason;
-  enrichDirectories?: boolean;
-  skipPendingDirectoryEnrichment?: boolean;
-  filter?: string;
-  forceRefresh?: boolean;
-  limit?: number;
-  maxPages?: number;
-  skipArchivedMetadataRefresh?: boolean;
-};
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
   return callerReason === "archive-cleanup"
@@ -4700,6 +4688,9 @@ export class DesktopBackendRegistry {
     }, () => this.readThreadList(normalizedParams, displayMetadataObservationSequence, { cacheKey, pendingState, nativeOnly }));
     const promise = execution
       .then((threads) => {
+        if (params.requireComplete && this.isIncompleteThreadList(threads)) {
+          throw new Error("Provider thread inventory is incomplete");
+        }
         if (this.threadListCache.get(cacheKey) === pendingState) {
           listingDiagnostics.remember(threads, execution);
           const reuseWindowMs = this.threadListReuseWindowMs(threads);
@@ -5579,6 +5570,7 @@ export class DesktopBackendRegistry {
       forceRefresh?: boolean;
       limit?: number;
       maxPages?: number;
+      requireComplete?: boolean;
     },
     displayMetadataObservationSequence: number,
   ): Promise<AppServerThreadSummary[] | undefined> {
@@ -5590,6 +5582,7 @@ export class DesktopBackendRegistry {
       || params.archived === true
       || Boolean(params.filter?.trim())
       || params.forceRefresh === true
+      || params.requireComplete === true
       || (params.callerReason !== "startup-prewarm"
         && params.callerReason !== "navigation-snapshot")
     ) {
@@ -19724,6 +19717,7 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    requireComplete?: boolean;
   }): string {
     const includesCodex = params.backend === undefined || params.backend === "codex";
     const codexDirectoryBackfill =
@@ -19745,6 +19739,8 @@ export class DesktopBackendRegistry {
       limit: params.limit,
       maxPages: params.maxPages,
       skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh === true,
+      // A failed authoritative read must not evict the sidebar's saved rows.
+      requireComplete: params.requireComplete === true,
     });
   }
 

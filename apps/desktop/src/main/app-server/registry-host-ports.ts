@@ -42,6 +42,7 @@ import type {
   PendingThreadStartReporter,
   PendingThreadStartSource,
   ModelSettings,
+  RegistryThreadListParams,
   TaskMonitorDelegationRecord,
   ThreadListCallerReason,
 } from "./backend-registry-types";
@@ -133,18 +134,7 @@ export interface RegistryHostPorts {
   ): void;
   isLiveDynamicToolCall(backend: AppServerBackendKind, call: { threadId: string; turnId?: string }): boolean;
   isTaskMonitorThread(context: { backend: AppServerBackendKind; threadId: string }): boolean;
-  listThreads(params?: {
-    archived?: boolean;
-    backend?: AppServerBackendKind;
-    callerReason?: ThreadListCallerReason;
-    enrichDirectories?: boolean;
-    skipPendingDirectoryEnrichment?: boolean;
-    filter?: string;
-    forceRefresh?: boolean;
-    limit?: number;
-    maxPages?: number;
-    skipArchivedMetadataRefresh?: boolean;
-  }): Promise<AppServerThreadSummary[]>;
+  listThreads(params?: RegistryThreadListParams): Promise<AppServerThreadSummary[]>;
   liveProfileRuntimeInstanceIds(): string[] | undefined;
   liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[];
   prepareTokenMiserRuntime(): Promise<void>;

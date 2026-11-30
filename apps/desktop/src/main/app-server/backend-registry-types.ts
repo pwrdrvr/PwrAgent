@@ -1109,6 +1109,20 @@ export type ThreadListCallerReason =
   | "workspace-handoff"
   | (string & {});
 
+export type RegistryThreadListParams = {
+  archived?: boolean;
+  backend?: AppServerBackendKind;
+  callerReason?: ThreadListCallerReason;
+  enrichDirectories?: boolean;
+  skipPendingDirectoryEnrichment?: boolean;
+  requireComplete?: boolean;
+  filter?: string;
+  forceRefresh?: boolean;
+  limit?: number;
+  maxPages?: number;
+  skipArchivedMetadataRefresh?: boolean;
+};
+
 export type StartupProviderThreadRefresh = Readonly<{
   backends: readonly AppServerBackendKind[];
   threads: readonly AppServerThreadSummary[];

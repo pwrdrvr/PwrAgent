@@ -3850,6 +3850,40 @@ describe("CodexAppServerClient", () => {
     }
   });
 
+  it("shares one checkout observation across concurrent rows in each verified directory listing", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const cwd = "/repo/shared";
+    const leadingCwd = "/repo/leading";
+    const filter = "shared-checkout";
+    // Fill the mapper with one pending checkout. When it settles, multiple
+    // workers take rows for the next checkout together.
+    const rows = Array.from({ length: 10 }, (_, index) => ({
+      id: `thread-${index}`, cwd: index < 8 ? leadingCwd : cwd, name: `Thread ${index}`, source: "vscode",
+    }));
+    MockTransport.threadListResultBySearchTerm.set(filter, rows);
+    let branch = "before";
+    const observeCheckout = vi.fn(async (requestedCwd?: string) => {
+      if (requestedCwd === leadingCwd) await new Promise<void>((resolve) => setImmediate(resolve));
+      return { linkedDirectories: [], observedGitBranch: branch };
+    });
+    const client = new CodexAppServerClient({ command: "codex", threadDirectoryEnricher: observeCheckout });
+    const params = { filter, revalidateDirectories: true, skipArchivedMetadataRefresh: true };
+    try {
+      for (const observedBranch of ["before", "after"]) {
+        branch = observedBranch;
+        observeCheckout.mockClear();
+        const threads = await client.listThreads(params);
+        expect(threads.map((thread) => [thread.id, thread.observedGitBranch]))
+          .toEqual(rows.map((row) => [row.id, branch]));
+        expect(observeCheckout.mock.calls).toEqual([
+          [leadingCwd, "verified-directory-list"], [cwd, "verified-directory-list"],
+        ]);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   it("preserves thread order while enriching directories concurrently", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const threadDirectoryEnricher = vi.fn(async (projectKey?: string) => {

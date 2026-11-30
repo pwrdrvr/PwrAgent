@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { ThreadTodoFeed } from "../thread-todos/thread-todo-feed";
+import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operations";
 import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-owners";
+
+const listThreads = vi.hoisted(() => vi.fn());
+vi.mock("../app-server/backend-registry", () => ({
+  getDesktopBackendRegistry: () => ({ listThreads, isIncompleteThreadList: () => false }),
+}));
 
 function todo(id: string, overrides: Partial<ThreadTodo> = {}): ThreadTodo {
   return { id, backend: "codex", threadId: id, kind: "review", status: "open",
@@ -8,6 +15,28 @@ function todo(id: string, overrides: Partial<ThreadTodo> = {}): ThreadTodo {
 }
 
 describe("To-do owner eligibility", () => {
+  it.each([false, true])("seeds from complete owner metadata without checkout work (pending enrichment: %s)", async (pending) => {
+    const card = todo("owner");
+    const lookupCheckout = vi.fn();
+    const joinEnrichment = vi.fn();
+    listThreads.mockImplementation(async (params: { enrichDirectories?: boolean; skipPendingDirectoryEnrichment?: boolean }) => {
+      if (params.enrichDirectories) lookupCheckout();
+      else if (pending && !params.skipPendingDirectoryEnrichment) joinEnrichment();
+      return [{ id: card.threadId, source: card.backend, title: "Live title" }];
+    });
+    const feed = new ThreadTodoFeed({
+      readOpenCards: () => [card],
+      loadOwners: listLocalTodoOwnerThreads,
+      managedThreadKeys: () => new Set(),
+      withDispatchDefaults: async (todos) => todos,
+      mergeMethods: () => ({ defaultMethod: "squash", byProject: {} }),
+    }, () => {});
+
+    expect((await feed.snapshot()).todos).toEqual([{ ...card, threadTitle: "Live title" }]);
+    expect(lookupCheckout).toHaveBeenCalledTimes(0);
+    expect(joinEnrichment).toHaveBeenCalledTimes(0);
+  });
+
   it("excludes archived and missing owners, including an archive missed while the app was closed", async () => {
     const cards = [todo("active"), todo("archived", { backend: "acp:grok" }), todo("missing"),
       todo("archived-reminder", { kind: "reminder", threadId: "archived", backend: "acp:grok" })];

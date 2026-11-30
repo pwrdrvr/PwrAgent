@@ -14,7 +14,7 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ listThreads: fixture.listThreads }),
+  getDesktopBackendRegistry: () => ({ listThreads: fixture.listThreads, isIncompleteThreadList: () => false }),
 }));
 vi.mock("../storage/desktop-overlay-store", () => ({
   getDesktopOverlayStore: () => ({ readManagedSubAgentThreadKeys: () => fixture.managed }),
@@ -44,7 +44,7 @@ function thread(id: string, overrides: Partial<AppServerThreadSummary> = {}): Ap
 }
 
 describe("listing To-dos on their owner", () => {
-  it("checks cards against the cached provider listing, never the navigation index", async () => {
+  it("checks cards against the lightweight provider listing without loading the navigation index", async () => {
     fixture.cards = [card("active", 3), card("archived", 2), card("private", 1)];
     fixture.managed = new Set(["codex:private"]);
     fixture.listThreads.mockResolvedValue([
@@ -56,9 +56,13 @@ describe("listing To-dos on their owner", () => {
     const response = await localThreadTodoOperations.listTodos({ status: "open" });
 
     expect(response.todos.map((todo) => [todo.threadId, todo.threadTitle])).toEqual([["active", "Active thread"]]);
-    // One listing call, keyed like the sidebar index's so it reuses that cache entry.
+    // The sidebar and To-dos share the lightweight listing policy.
     expect(fixture.listThreads).toHaveBeenCalledTimes(1);
-    expect(fixture.listThreads.mock.calls[0]![0]).toEqual({ callerReason: "thread-todo-owners", enrichDirectories: true });
+    expect(fixture.listThreads.mock.calls[0]![0]).toEqual({
+      callerReason: "thread-todo-owners",
+      enrichDirectories: false,
+      skipPendingDirectoryEnrichment: true,
+    });
     expect(fixture.loadIndex).not.toHaveBeenCalled();
   });
 
