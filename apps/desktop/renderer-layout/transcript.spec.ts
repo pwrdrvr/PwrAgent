@@ -225,6 +225,150 @@ test("renders collapsible bounded ACP reasoning blocks alongside split interject
   expect(scrollable).toBe(true);
 });
 
+test("reserves exact height across image grids, extreme aspects, and real canvas alpha probing", async ({ page }) => {
+  await open(page);
+  const result = await page.evaluate(async () => {
+    function makePngDataUrl(width: number, height: number, transparent: boolean): string {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d")!;
+      if (!transparent) {
+        ctx.fillStyle = "#182230";
+        ctx.fillRect(0, 0, width, height);
+      }
+      ctx.fillStyle = "#ff8a1f";
+      ctx.fillRect(Math.floor(width / 4), Math.floor(height / 4), Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2)));
+      return canvas.toDataURL("image/png");
+    }
+
+    function makeSvgDataUrl(width: number, height: number, label: string): string {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#1a1f2b"/><text x="50%" y="50%" fill="#f7f3eb" font-size="24" text-anchor="middle">${label}</text></svg>`;
+      return `data:image/svg+xml;base64,${btoa(svg)}`;
+    }
+
+    const normalUrl = makeSvgDataUrl(1200, 800, "normal");
+    const ultraTallUrl = makeSvgDataUrl(100, 9000, "tall");
+    const ultraWideUrl = makeSvgDataUrl(4000, 120, "wide");
+    const transparentPngUrl = makePngDataUrl(96, 96, true);
+    const opaquePngUrl = makePngDataUrl(96, 96, false);
+
+    window.transcriptLayout.renderEntries([
+      {
+        type: "message",
+        id: "user-single",
+        role: "user",
+        text: "Single detached screenshot",
+        parts: [
+          { type: "text", text: "Single detached screenshot" },
+          { type: "image", url: normalUrl, alt: "Single normal" },
+        ],
+      },
+      {
+        type: "message",
+        id: "user-five",
+        role: "user",
+        text: "Five grid captures",
+        parts: [
+          { type: "text", text: "Five grid captures" },
+          { type: "image", url: normalUrl, alt: "Grid 1" },
+          { type: "image", url: normalUrl, alt: "Grid 2" },
+          { type: "image", url: normalUrl, alt: "Grid 3" },
+          { type: "image", url: normalUrl, alt: "Grid 4" },
+          { type: "image", url: normalUrl, alt: "Grid 5" },
+        ],
+      },
+      {
+        type: "message",
+        id: "user-image-only",
+        role: "user",
+        text: "",
+        parts: [{ type: "image", url: opaquePngUrl, alt: "Image only opaque" }],
+      },
+      {
+        type: "message",
+        id: "assistant-extremes-and-alpha",
+        role: "assistant",
+        text: "",
+        parts: [{ type: "image", url: ultraTallUrl, alt: "Ultra tall strip" }],
+      },
+      {
+        type: "message",
+        id: "assistant-wide",
+        role: "assistant",
+        text: "",
+        parts: [{ type: "image", url: ultraWideUrl, alt: "Ultra wide strip" }],
+      },
+      {
+        type: "message",
+        id: "assistant-alpha",
+        role: "assistant",
+        text: "",
+        parts: [{ type: "image", url: transparentPngUrl, alt: "Transparent PNG" }],
+      },
+      {
+        type: "message",
+        id: "anchor-tail",
+        role: "assistant",
+        text: "Tail anchor message",
+      },
+    ], { height: 2000 });
+
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const beforeScrollHeight = scroller.scrollHeight;
+
+    // Wait for every image to load and run its alpha + aspect classification.
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const images = [...scroller.querySelectorAll<HTMLImageElement>("img")];
+      if (images.length === 10 && images.every((img) => img.complete && img.naturalWidth > 0)) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    const afterScrollHeight = scroller.scrollHeight;
+    const tile = (alt: string) =>
+      scroller.querySelector<HTMLButtonElement>(`img[alt="${alt}"]`)!.closest<HTMLButtonElement>("button")!;
+    const grid5 = tile("Grid 1").parentElement!;
+    const grid5Tile3 = tile("Grid 3").getBoundingClientRect();
+    const grid5Tile5 = tile("Grid 5").getBoundingClientRect();
+
+    return {
+      verticalDelta: Math.abs(afterScrollHeight - beforeScrollHeight),
+      singleHeight: tile("Single normal").getBoundingClientRect().height,
+      tallRect: {
+        width: tile("Ultra tall strip").getBoundingClientRect().width,
+        height: tile("Ultra tall strip").getBoundingClientRect().height,
+        aspectClass: tile("Ultra tall strip").dataset.aspectClass,
+      },
+      wideRect: {
+        width: tile("Ultra wide strip").getBoundingClientRect().width,
+        height: tile("Ultra wide strip").getBoundingClientRect().height,
+        aspectClass: tile("Ultra wide strip").dataset.aspectClass,
+      },
+      transparentHasAlpha: tile("Transparent PNG").dataset.hasAlpha ?? null,
+      opaqueHasAlpha: tile("Image only opaque").dataset.hasAlpha ?? null,
+      grid5TrailingRightAligned: Math.abs(grid5Tile5.right - grid5Tile3.right) < 1,
+      grid5TileWidth: tile("Grid 1").getBoundingClientRect().width,
+      grid5TileHeight: tile("Grid 1").getBoundingClientRect().height,
+      grid5Mode: grid5.getAttribute("data-grid-mode"),
+    };
+  });
+
+  expect(result.verticalDelta).toBeLessThan(1);
+  expect(result.singleHeight).toBeCloseTo(240, 0);
+  expect(result.tallRect).toEqual({ width: 180, height: 240, aspectClass: "ultra-tall" });
+  expect(result.wideRect).toEqual({ width: 380, height: 240, aspectClass: "ultra-wide" });
+  expect(result.transparentHasAlpha).toBe("true");
+  expect(result.opaqueHasAlpha).toBeNull();
+  expect(result.grid5Mode).toBe("grid-3");
+  expect(result.grid5TileWidth).toBeCloseTo(112, 0);
+  expect(result.grid5TileHeight).toBeCloseTo(112, 0);
+  expect(result.grid5TrailingRightAligned).toBe(true);
+});
+
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);
 if (modelRuns > 0) {
   test("keeps the reading position through generated background updates", async ({ page }) => {

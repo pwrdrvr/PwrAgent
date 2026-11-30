@@ -139,6 +139,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
               desktopApi={props.desktopApi}
               imagePart={image}
               imageNumber={index + 1}
+              layoutMode="strip"
               onOpenImage={props.onOpenImage}
             />
           ))}

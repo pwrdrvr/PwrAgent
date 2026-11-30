@@ -4404,7 +4404,7 @@ describe("ThreadView", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Expand transcript image 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand transcript image 1" }));
 
     const dialog = screen.getByRole("dialog", { name: "Expanded image" });
     expect(dialog).toBeInTheDocument();

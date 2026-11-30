@@ -33486,8 +33486,53 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-list__item:not(:first-child) > .transcript-message--user,
+.transcript-list__item:not(:first-child) > .transcript-user-turn,
+.transcript-list__item:not(:first-child) > .transcript-message--user-media-only,
 .transcript-list__item:not(:first-child) > .transcript-message--assistant:not(.transcript-message--continuation) {
   margin-top: 6px;
+}
+
+/* Option A: detached right-aligned user media stacked cleanly above the user
+   text bubble with tightened touching seam corners and zero double borders. */
+.transcript-user-turn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  align-self: flex-end;
+  gap: 4px;
+  max-width: min(82%, 720px);
+  min-width: 0;
+}
+
+.transcript-user-turn__media {
+  display: flex;
+  justify-content: flex-end;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.transcript-user-turn > .transcript-message--user {
+  max-width: 100%;
+  margin-top: 0;
+}
+
+.transcript-message--user-attached-below {
+  border-top-left-radius: 4px;
+  border-top-right-radius: 4px;
+}
+
+.transcript-message--user-media-only {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  width: fit-content;
+  max-width: min(82%, 720px);
+  align-self: flex-end;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .transcript-message--injected {
@@ -33754,17 +33799,8 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 8px;
+  gap: 6px;
   max-width: min(100%, 760px);
-}
-
-.transcript-work-phase-group__images .transcript-message__image-button {
-  max-width: min(100%, 180px);
-  padding: 4px;
-}
-
-.transcript-work-phase-group__images .transcript-message__image-preview {
-  max-height: 120px;
 }
 
 .transcript-message__header {
@@ -34074,9 +34110,31 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message__image-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.transcript-message__image-grid[data-grid-align="end"] {
+  justify-content: flex-end;
+}
+
+.transcript-message__image-grid[data-grid-mode="single"] {
+  max-width: min(100%, 380px);
+}
+
+.transcript-message__image-grid[data-grid-mode="grid-2"] {
+  /* 2 × 128px tiles + 6px gap */
+  max-width: min(100%, 262px);
+}
+
+.transcript-message__image-grid[data-grid-mode="grid-3"] {
+  /* 3 × 112px tiles + 2 × 6px gaps */
+  max-width: min(100%, 348px);
 }
 
 .transcript-message__file-list {
@@ -38090,26 +38148,98 @@ ul.transcript-message__list > li::marker {
 }
 
 .transcript-message__image-button {
+  position: relative;
   box-sizing: border-box;
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  justify-self: start;
-  width: fit-content;
   max-width: 100%;
   min-width: 44px;
   min-height: 44px;
-  padding: 8px;
-  border: 1px solid var(--border-subtle);
+  padding: 0;
+  border: 0;
   border-radius: 8px;
   background: var(--bg-panel-elevated);
   overflow: hidden;
-  cursor: pointer;
+  cursor: zoom-in;
 }
 
-.transcript-message__image-button:focus-visible {
+.transcript-message__image-button::after,
+.transcript-activity__image-button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+  pointer-events: none;
+  transition: box-shadow 120ms ease;
+}
+
+.transcript-message__image-button:hover::after,
+.transcript-activity__image-button:hover::after {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.transcript-message__image-button[data-seam-bottom="true"] {
+  border-bottom-left-radius: 4px;
+  border-bottom-right-radius: 4px;
+}
+
+.transcript-message__image-button[data-tile-layout="grid-2"],
+.transcript-activity__image-button[data-tile-layout="grid-2"] {
+  flex: 0 0 128px;
+  width: 128px;
+  height: 128px;
+}
+
+.transcript-message__image-button[data-tile-layout="grid-3"],
+.transcript-activity__image-button[data-tile-layout="grid-3"] {
+  flex: 0 0 112px;
+  width: 112px;
+  height: 112px;
+}
+
+.transcript-message__image-button[data-tile-layout="strip"] {
+  flex: 0 0 120px;
+  width: 120px;
+  height: 120px;
+}
+
+.transcript-message__image-button:focus,
+.transcript-activity__image-button:focus {
+  outline: none;
+}
+
+.transcript-message__image-button:focus-visible:not([data-focus-origin="pointer"]),
+.transcript-activity__image-button:focus-visible:not([data-focus-origin="pointer"]) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* PwrSnap-style 45deg alpha transparency checkerboard — strictly gated on
+   real probed alpha (`hasAlpha === true`) so opaque screenshots never hatch. */
+.transcript-message__image-button[data-has-alpha="true"],
+.transcript-activity__image-button[data-has-alpha="true"] {
+  background-color: var(--bg-panel-elevated);
+  background-image:
+    linear-gradient(
+      45deg,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 75%
+    ),
+    linear-gradient(
+      45deg,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 75%
+    );
+  background-size: 12px 12px;
+  background-position: 0 0, 6px 6px;
 }
 
 .transcript-message__image-preview {
@@ -38117,8 +38247,125 @@ ul.transcript-message__list > li::marker {
   width: auto;
   max-width: 100%;
   height: auto;
-  max-height: min(70vh, 560px);
+  max-height: 100%;
   object-fit: contain;
+}
+
+.transcript-message__image-preview[data-deferred="true"],
+.transcript-activity__image[data-deferred="true"] {
+  opacity: 0;
+}
+
+.transcript-message__image-button[data-image-fit="cover"] > .transcript-message__image-preview,
+.transcript-activity__image-button[data-image-fit="cover"] > .transcript-activity__image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+
+/* Extreme-aspect single-image edge fades and directional continuation cues. */
+.transcript-image__fade {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.transcript-image__fade--top {
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 36px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg-app) 72%, transparent),
+    transparent
+  );
+}
+
+.transcript-image__fade--bottom {
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 44px;
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--bg-app) 76%, transparent),
+    transparent
+  );
+}
+
+.transcript-image__fade--left {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 40px;
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--bg-app) 72%, transparent),
+    transparent
+  );
+}
+
+.transcript-image__fade--right {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 40px;
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--bg-app) 72%, transparent),
+    transparent
+  );
+}
+
+.transcript-image__cue {
+  position: absolute;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--bg-panel-elevated) 88%, transparent);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+
+.transcript-image__cue--top {
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.transcript-image__cue--bottom {
+  bottom: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.transcript-image__cue--left {
+  top: 50%;
+  left: 6px;
+  transform: translateY(-50%);
+}
+
+.transcript-image__cue--right {
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+}
+
+.transcript-image__cue--dims-corner {
+  right: 6px;
+  bottom: 6px;
 }
 
 .transcript-message__image-fallback {
@@ -42062,24 +42309,44 @@ div.composer-error-row__toggle {
 }
 
 .transcript-activity__images {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
   margin: 10px 12px 0;
 }
 
-.transcript-activity__image-button {
-  display: block;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  cursor: zoom-in;
+.transcript-activity__images[data-grid-mode="single"] {
+  max-width: min(100%, 380px);
 }
 
-.transcript-activity__image-button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 3px;
+.transcript-activity__images[data-grid-mode="grid-2"] {
+  max-width: min(100%, 262px);
+}
+
+.transcript-activity__images[data-grid-mode="grid-3"] {
+  max-width: min(100%, 348px);
+}
+
+.transcript-activity__image-button {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  overflow: hidden;
+  cursor: zoom-in;
 }
 
 .transcript-activity__image {
@@ -42087,7 +42354,7 @@ div.composer-error-row__toggle {
   width: auto;
   max-width: 100%;
   height: auto;
-  max-height: min(70vh, 560px);
+  max-height: 100%;
   object-fit: contain;
 }
 
@@ -51646,6 +51913,27 @@ button.composer__subthread-source-parent:hover {
   background: var(--bg-panel);
   object-fit: contain;
   cursor: grab;
+}
+
+.image-lightbox__image[data-has-alpha="true"] {
+  background-color: var(--bg-panel-elevated);
+  background-image:
+    linear-gradient(
+      45deg,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 75%
+    ),
+    linear-gradient(
+      45deg,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 25%,
+      transparent 25%,
+      transparent 75%,
+      color-mix(in srgb, var(--text-primary) 7%, transparent) 75%
+    );
+  background-size: 20px 20px;
+  background-position: 0 0, 10px 10px;
 }
 
 /* Once the gestures own the size, the fit caps above would fight the explicit
@@ -62418,7 +62706,19 @@ button.stepped-bar__tick:focus-visible {
   outline-offset: -2px;
 }
 
-.turn-input-content img {
+.turn-input-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.turn-input-content__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.turn-input-content img:not(.transcript-message__image-preview) {
   max-width: 100%;
   max-height: 240px;
   object-fit: contain;
@@ -66446,19 +66746,10 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   color: var(--text-primary);
 }
 
-/* Codex imageGeneration metadata */
+/* Codex imageGeneration metadata: real alpha detection owns the checkerboard
+   via `data-has-alpha="true"`, keeping the unified single-hairline frame. */
 .transcript-activity__image-button--transparent {
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background-color: var(--bg-panel);
-  background-image:
-    linear-gradient(45deg, var(--bg-panel-elevated) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--bg-panel-elevated) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--bg-panel-elevated) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--bg-panel-elevated) 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
-  overflow: hidden;
+  border-radius: 8px;
 }
 
 .transcript-image-generation {
