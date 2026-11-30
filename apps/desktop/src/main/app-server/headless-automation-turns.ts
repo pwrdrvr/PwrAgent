@@ -1,4 +1,5 @@
 import { extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
+import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
@@ -36,7 +37,10 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 export type HeadlessAutomationTurnsHost = Pick<RegistryHostPorts,
   "admitNewThreadModelSettings" | "assertNotBootstrap" | "assertThreadOwnership" | "getCachedThreadSummary" | "getClient"
   | "resolveThreadEnvironmentCwd" | "withArchiveWorkspaceWrite"
->;
+> & {
+  /** Admits automation turns against a Git action holding their checkout. */
+  readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
+};
 
 type HeadlessAutomationTurn = {
   agentThreadId: string;
@@ -230,7 +234,7 @@ export class HeadlessAutomationTurns {
     for (const registration of mcp?.registrations ?? []) registration.bindThread(headlessThread.threadId);
     let turn: Awaited<ReturnType<BackendClient["startTurn"]>>;
     try {
-      turn = await client.startTurn({
+      turn = await this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => await client.startTurn({
         threadId: headlessThread.threadId,
         input,
         ...(cwd ? { cwd } : {}),
@@ -238,7 +242,7 @@ export class HeadlessAutomationTurns {
         approvalPolicy,
         approvalsReviewer: modeSettings.approvalsReviewer,
         sandbox,
-      });
+      }), cwd);
     } catch (error) {
       this.headlessAutomationTurns.delete(pendingKey);
       for (const registration of mcp?.registrations ?? []) registration.revoke();
