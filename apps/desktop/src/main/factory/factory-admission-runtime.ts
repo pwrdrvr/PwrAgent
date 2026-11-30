@@ -10,7 +10,8 @@ import { createFactoryAdmissionStorage } from "../storage/factory-admission-stor
 import { createFactoryCheckout } from "./factory-checkout";
 import { localFactoryOwner, registeredFactoryProject } from "./factory-local-authority";
 
-const CALLER = "factory-admission-v1";
+export const FACTORY_ADMISSION_CALLER_SCOPE = "factory-admission-v1";
+const CALLER = FACTORY_ADMISSION_CALLER_SCOPE;
 
 export function createOwnerFactoryAdmission(options: {
   federation: DesktopFederationRuntime;

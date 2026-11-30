@@ -1169,6 +1169,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       startPinnedReview: async ({ run, scope }) => {
         if (!scope.baseCommitOid) return undefined;
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";

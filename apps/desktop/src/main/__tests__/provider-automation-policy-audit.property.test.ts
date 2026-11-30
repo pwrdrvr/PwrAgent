@@ -33,6 +33,7 @@ import {
   registerProviderAutomationConditionalRule,
 } from "../settings/provider-automation-policy-rules";
 import { createFederatedThreadMessageHandler } from "../federation/federated-thread-message-service";
+import { FACTORY_ADMISSION_CALLER_SCOPE } from "../factory/factory-admission-runtime";
 import { PrAutoDispatchCoordinator } from "../pr-status/pr-auto-dispatch";
 
 afterEach(() => {
@@ -477,23 +478,26 @@ describe("PWR-270 model-based bug hunt & scaling audit", () => {
     }
   });
 
-  // Pinned counterexample: durable federation requests with callerScope="factory"
-  // and omitted messageOrigin must remain classified as "factory" (not operator)
-  // so remote Factory traffic cannot bypass the target owner's restriction policy.
-  it("classifies durable federation factory scope without messageOrigin as automated factory traffic", () => {
-    const factoryOrigin = resolveDurableFederationCallerOrigin({
-      callerScope: "factory",
-      messageOrigin: undefined,
-    });
-    expect(factoryOrigin).toBe("factory");
-    const restricted = evaluateProviderAutomationPolicy({
-      provider: "codex",
-      callerOrigin: factoryOrigin,
-      policies: {
-        codex: { provider: "codex", mode: "require_human_dispatch" },
-      },
-    });
-    expect(restricted.decision).toBe("require_human_dispatch");
+  // Pinned counterexample: durable federation requests with the real
+  // factory-admission-v1 caller scope and omitted messageOrigin must remain
+  // classified as "factory" (not operator) so remote Factory traffic cannot
+  // bypass the target owner's restriction policy.
+  it("classifies durable federation factory-admission-v1 scope without messageOrigin as automated factory traffic", () => {
+    for (const scope of [FACTORY_ADMISSION_CALLER_SCOPE, "factory"]) {
+      const factoryOrigin = resolveDurableFederationCallerOrigin({
+        callerScope: scope,
+        messageOrigin: undefined,
+      });
+      expect(factoryOrigin).toBe("factory");
+      const restricted = evaluateProviderAutomationPolicy({
+        provider: "codex",
+        callerOrigin: factoryOrigin,
+        policies: {
+          codex: { provider: "codex", mode: "require_human_dispatch" },
+        },
+      });
+      expect(restricted.decision).toBe("require_human_dispatch");
+    }
 
     // Operator-approved durable requests remain allowed.
     const operatorOrigin = resolveDurableFederationCallerOrigin({

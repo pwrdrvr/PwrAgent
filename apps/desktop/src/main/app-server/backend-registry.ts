@@ -15247,6 +15247,10 @@ export class DesktopBackendRegistry {
     requestId: string;
     messageOrigin: AppServerThreadMessageOrigin;
   }): Promise<SteerTurnResponse> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     let promptText = "/compact";
     if (isAcpBackendId(params.backend)) {
       const commands = await this.resolveAcpThreadAvailableCommands({
@@ -15282,6 +15286,10 @@ export class DesktopBackendRegistry {
     threadId: string;
     messageOrigin: AppServerThreadMessageOrigin;
   }): Promise<{ status: "started"; turnId?: string } | { status: "busy"; ready?: Promise<void> }> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     if (params.backend === "codex") {
       // The holds `submitTurnIfIdle` answers busy for, plus a pending retry:
       // `compactThread` would wake an archived checkout or throw, and a throw
@@ -23373,6 +23381,7 @@ export class DesktopBackendRegistry {
     }
 
     const correspondenceId = `correspondence:${randomUUID()}`;
+    let correspondenceRecorded = false;
     const source: { backend: AppServerBackendKind; threadId: string; title?: string } = {
       backend: request.context.backend,
       threadId: request.context.threadId,
@@ -23413,17 +23422,20 @@ export class DesktopBackendRegistry {
       }
       // A peer's paused project lets a to-do card's send through.
       if (options?.operatorApproved) messageOrigin.operatorApproved = true;
-      let correspondenceRecorded = false;
-      const recordCorrespondence = (destinationTitle?: string): void => {
+      const recordCorrespondence = (
+        destinationTitle?: string,
+        destinationInstanceId?: string,
+      ): void => {
+        const effectiveInstanceId = destinationInstanceId ?? instanceId;
         if (correspondenceRecorded) {
-          if (destinationTitle !== undefined) {
+          if (destinationTitle !== undefined || effectiveInstanceId !== undefined) {
             this.correspondenceStore.update(source, correspondenceId, {
               state: "sending",
               destination: {
                 backend,
                 threadId,
-                ...(instanceId ? { instanceId } : {}),
-                title: destinationTitle,
+                ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+                ...(destinationTitle !== undefined ? { title: destinationTitle } : {}),
               },
             });
           }
@@ -23436,7 +23448,7 @@ export class DesktopBackendRegistry {
           destination: {
             backend,
             threadId,
-            ...(instanceId ? { instanceId } : {}),
+            ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
             ...(destinationTitle ? { title: destinationTitle } : {}),
           },
           input,
@@ -23540,21 +23552,19 @@ export class DesktopBackendRegistry {
       }
       const rememberedRemoteTurn =
         !localThread && includeRemote && this.federatedThreadMessageHandler
-        ? await (() => {
-            recordCorrespondence();
-            return this.federatedThreadMessageHandler!({
-              ...remoteRequest,
-              ...(options?.beforeDelivery ? { beforeDelivery: options.beforeDelivery } : {}),
-              ...(instanceId
-                ? { instanceId }
-                : { resolutionMode: "remembered_only" as const }),
-            });
-          })()
+        ? await this.federatedThreadMessageHandler({
+            ...remoteRequest,
+            ...(options?.beforeDelivery ? { beforeDelivery: options.beforeDelivery } : {}),
+            ...(instanceId
+              ? { instanceId }
+              : { resolutionMode: "remembered_only" as const }),
+          })
         : undefined;
       if (rememberedRemoteTurn) {
         turn = rememberedRemoteTurn;
         targetTitle = rememberedRemoteTurn.title;
         targetInstanceId = rememberedRemoteTurn.instanceId;
+        recordCorrespondence(targetTitle, targetInstanceId);
       } else if (instanceId) {
         throw new Error(`Thread not found: ${threadId}`);
       } else {
@@ -23602,7 +23612,6 @@ export class DesktopBackendRegistry {
           }
           targetTitle = localThread.title;
         } else if (includeRemote && this.federatedThreadMessageHandler) {
-          recordCorrespondence();
           const discoveredRemoteTurn = await this.federatedThreadMessageHandler({
             ...remoteRequest,
             resolutionMode: "discover_only",
@@ -23616,6 +23625,7 @@ export class DesktopBackendRegistry {
           turn = discoveredRemoteTurn;
           targetTitle = discoveredRemoteTurn.title;
           targetInstanceId = discoveredRemoteTurn.instanceId;
+          recordCorrespondence(targetTitle, targetInstanceId);
         } else {
           if (localResolutionError) {
             throw localResolutionError;
@@ -23695,9 +23705,6 @@ export class DesktopBackendRegistry {
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
         && !options?.operatorApproved
       ) {
-        this.correspondenceStore.update(source, correspondenceId, {
-          state: "cancelled",
-        });
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
         if (effectiveCallerOrigin === "agent") {
           return await this.redirectThreadMessageToTodo({
@@ -23720,7 +23727,7 @@ export class DesktopBackendRegistry {
             reason: message,
           });
         }
-      } else {
+      } else if (correspondenceRecorded) {
         this.correspondenceStore.update(source, correspondenceId, {
           state: "failed",
         });
@@ -23847,6 +23854,9 @@ export class DesktopBackendRegistry {
       return delivered;
     }
     if ("redirectedToTodo" in delivered.data && delivered.data.redirectedToTodo) {
+      const resolvedInstanceId =
+        ("instanceId" in delivered.data ? delivered.data.instanceId : undefined)
+        ?? request.args.instanceId;
       return {
         ok: true,
         data: {
@@ -23854,7 +23864,7 @@ export class DesktopBackendRegistry {
           disposition: "redirected_to_todo",
           backend: delivered.data.backend,
           threadId: request.args.threadId,
-          ...(request.args.instanceId ? { instanceId: request.args.instanceId } : {}),
+          ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
           requestId: request.args.requestId,
           reason: delivered.data.reason,
           message: delivered.data.message,

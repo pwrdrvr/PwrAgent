@@ -1615,17 +1615,7 @@ export class DesktopFederationRuntime {
       this.durableTurnRequests = new DurableTurnRequestService({
         storage: createDurableTurnRequestStorage(),
         ownerInstanceId: this.ensureLocalInstanceId(),
-        ...(getOwnerHostServices().runtimePolicy?.codexOpenAiProviderEnabled === false ? {
-          admitTurn: (request) => getDesktopBackendRegistry().assertThreadCodexInferenceAvailable(request),
-        } : {}),
-        authorize: async (_scope, request) => {
-          const thread = await getDesktopBackendRegistry().resolveThread(
-            { backend: request.backend, threadId: request.threadId },
-            "durable-turn-ownership",
-          );
-          if (!thread) throw new DurableTurnRequestError("request_destination_unavailable");
-        },
-        dispatch: async (request, scope) => {
+        admitTurn: async (request, scope) => {
           const parsedScope = JSON.parse(scope) as string[];
           const sourceInstanceId = parsedScope[1]!;
           const callerScope = parsedScope[2];
@@ -1641,6 +1631,33 @@ export class DesktopFederationRuntime {
               messageOrigin,
             }),
           });
+          if (getOwnerHostServices().runtimePolicy?.codexOpenAiProviderEnabled === false) {
+            await getDesktopBackendRegistry().assertThreadCodexInferenceAvailable(request);
+          }
+        },
+        admitSteer: async (request, scope) => {
+          const parsedScope = JSON.parse(scope) as string[];
+          const callerScope = parsedScope[2];
+          assertDesktopProviderAutomationAllowed({
+            provider: request.backend,
+            callerOrigin: resolveDurableFederationCallerOrigin({ callerScope }),
+          });
+        },
+        authorize: async (_scope, request) => {
+          const thread = await getDesktopBackendRegistry().resolveThread(
+            { backend: request.backend, threadId: request.threadId },
+            "durable-turn-ownership",
+          );
+          if (!thread) throw new DurableTurnRequestError("request_destination_unavailable");
+        },
+        dispatch: async (request, scope) => {
+          const parsedScope = JSON.parse(scope) as string[];
+          const sourceInstanceId = parsedScope[1]!;
+          const messageOrigin = authenticateMessageOrigin({
+            messageOrigin: request.messageOrigin,
+            sourceInstanceId,
+            resolveSourceInstance: (instanceId) => this.resolveThreadMessageOriginInstance(instanceId),
+          });
           const response = await backend.startTurn({
             ...request,
             messageOrigin,
@@ -1654,11 +1671,6 @@ export class DesktopFederationRuntime {
         steer: async (request, scope) => {
           const parsedScope = JSON.parse(scope) as string[];
           const sourceInstanceId = parsedScope[1]!;
-          const callerScope = parsedScope[2];
-          assertDesktopProviderAutomationAllowed({
-            provider: request.backend,
-            callerOrigin: resolveDurableFederationCallerOrigin({ callerScope }),
-          });
           const response = await backend.controlActiveTurn!({
             ...request,
             operation: "steer",

@@ -151,7 +151,11 @@ export function resolveDurableFederationCallerOrigin(params: {
   if (params.messageOrigin) {
     return resolveFederatedCallerOrigin(params.messageOrigin);
   }
-  if (params.callerScope === "factory") {
+  const normalizedScope = params.callerScope?.trim().toLowerCase();
+  if (
+    normalizedScope === "factory"
+    || (normalizedScope !== undefined && normalizedScope.startsWith("factory-"))
+  ) {
     return "factory";
   }
   return "federated_operator";
