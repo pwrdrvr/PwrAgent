@@ -54,14 +54,17 @@ import type {
 
 /** A peer's PR card merge: `gh pr merge` (60s) plus merge-queue reads. */
 const MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS = 180_000;
-/** A branch switch's `git switch` may take the owner's whole 120s write budget. */
-const SWITCH_THREAD_BRANCH_TIMEOUT_MS = 150_000;
-/** The owner's plan is several bounded Git reads. */
-const READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS = 60_000;
-/** The owner's Commit messages helper may take 90s. */
+// Each covers the owner's own worst case, so a viewer never reports a switch
+// or a push as failed while the owner is still running it. The owner gives
+// each Git read 15s and each write 120s (thread-git-actions.ts).
+/** Branch-state reads (15s each), then `git switch` (120s). */
+const SWITCH_THREAD_BRANCH_TIMEOUT_MS = 240_000;
+/** Six reads plus two per remote, 15s each. */
+const READ_THREAD_COMMIT_PUSH_PLAN_TIMEOUT_MS = 180_000;
+/** The owner's Commit messages helper may take 90s; a late draft only falls back to typing one. */
 const DRAFT_THREAD_COMMIT_MESSAGE_TIMEOUT_MS = 120_000;
-/** Commit hooks and the push each have the owner's 120s write budget. */
-const COMMIT_AND_PUSH_THREAD_TIMEOUT_MS = 300_000;
+/** The plan's reads, then `git add`, `git commit` and `git push` at 120s each. */
+const COMMIT_AND_PUSH_THREAD_TIMEOUT_MS = 600_000;
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";

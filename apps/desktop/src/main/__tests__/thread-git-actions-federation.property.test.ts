@@ -130,11 +130,13 @@ describe("thread Git actions over Federation", () => {
   });
 
   it("removes every credential from a push URL and keeps the rest", () => {
-    const secret = fc.stringMatching(/^[A-Za-z0-9_]{1,12}$/).map((value) => `S3cr3t${value}`);
+    // Disjoint alphabets: an SSH login is kept, so a password inside it would read as a leak.
+    const login = fc.stringMatching(/^[a-z0-9_]{1,12}$/).map((value) => `login${value}`);
+    const password = fc.stringMatching(/^[A-Z0-9]{1,12}$/).map((value) => `PW${value}`);
     fc.assert(fc.property(
       fc.constantFrom("https", "http", "ssh"),
-      fc.option(secret, { nil: undefined }),
-      fc.option(secret, { nil: undefined }),
+      fc.option(login, { nil: undefined }),
+      fc.option(password, { nil: undefined }),
       fc.constantFrom("github.com", "example.invalid:8443"),
       (scheme, user, password, host) => {
         const userinfo = user ? `${user}${password ? `:${password}` : ""}@` : "";
