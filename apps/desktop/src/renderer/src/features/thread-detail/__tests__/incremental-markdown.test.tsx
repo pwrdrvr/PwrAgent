@@ -21,12 +21,12 @@ vi.mock("hast-util-to-jsx-runtime", async (importOriginal) => {
   return { ...actual, toJsxRuntime: vi.fn(actual.toJsxRuntime) };
 });
 
-const baseline = vi.hoisted(() => ({ enabled: false, calls: 0 }));
+const baseline = vi.hoisted(() => ({ enabled: false, incrementalRenders: 0 }));
 vi.mock("../IncrementalMarkdown", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../IncrementalMarkdown")>();
   return {
     IncrementalMarkdown: (props: Parameters<typeof actual.IncrementalMarkdown>[0]) => {
-      baseline.calls += 1;
+      if (!baseline.enabled) baseline.incrementalRenders += 1;
       const { mathFlow: _mathFlow, ...markdownProps } = props;
       return baseline.enabled ? <ReactMarkdown {...markdownProps} /> : <actual.IncrementalMarkdown {...props} />;
     },
@@ -48,8 +48,9 @@ beforeAll(async () => {
   </MarkdownRenderingOptionsProvider>);
   await waitFor(() => expect(view.container.textContent).toBe("ready"));
   cleanup();
-  // Grammar loading is module-global and asynchronous. Load it before any
-  // fixture so no case depends on whether an earlier case's load has landed.
+  // Grammar loading is module-global and asynchronous. Load the fixtures'
+  // fence language (TypeScript) first so no case depends on whether an
+  // earlier case's load has landed; add any new fence language here too.
   // A warm grammar is also the stricter case: a freshly mounted block then
   // highlights synchronously, while a block that grew while mounted waits
   // for the streaming debounce.
@@ -89,9 +90,15 @@ function streamAgainstOriginalRenderer() {
   const actual = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
   baseline.enabled = true;
   const expected = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
+  let previous = "";
   const stream = (content: string, label: string) => {
     baseline.enabled = false;
+    const incrementalRenders = baseline.incrementalRenders;
     actual.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
+    // Without this, a renderer that never became ready would compare the
+    // original renderer with itself and pass.
+    if (content !== previous) expect(baseline.incrementalRenders, `${label}: incremental render`).toBeGreaterThan(incrementalRenders);
+    previous = content;
     baseline.enabled = true;
     expected.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
     expect(actual.container.innerHTML, label).toBe(expected.container.innerHTML);
