@@ -2,7 +2,9 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { AcpSessionTransferBusyError } from "../acp/acp-client";
 import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import {
@@ -25,7 +27,7 @@ import {
 const backend = "acp:antigravity";
 const ENV_VAR = "FIXTURE_TOOLCHAIN";
 type Access = "default" | "full-access";
-type Environment = "none" | "node" | "python";
+type Environment = "none" | "node" | "python" | `toolchain-${number}`;
 type Workspace = "orchard" | "garden";
 type Group = `${Access}/${Environment}`;
 type ThreadModel = { access: Access; cwd: string; selected: Environment; applied: Environment };
@@ -37,7 +39,11 @@ type Action =
   | { type: "turn"; thread: number }
   | { type: "access"; thread: number; access: Access }
   | { type: "settle"; thread: number }
-  | { type: "runtime-option"; thread: number; sweepFirst: boolean }
+  | { type: "delete"; thread: number }
+  | { type: "clear-refused"; thread: number }
+  | { type: "join-during-reap"; thread: number; environment: Environment; failFirst: boolean }
+  | { type: "sweep-budget"; settledThread?: number }
+  | { type: "runtime-option"; thread: number; sweepFirst: boolean; move?: boolean; overlap?: boolean }
   | { type: "expect-front"; group: Group; live: boolean }
   | { type: "idle" };
 
@@ -53,10 +59,35 @@ const runtimeOptions = [{
   options: [{ value: "normal", name: "Normal" }, { value: "fast", name: "Fast" }],
 }];
 
-async function exercise(actions: Action[]): Promise<void> {
+function countMapVisits<K, V>(map: Map<K, V>, visit: () => void) {
+  const entries = map[Symbol.iterator].bind(map);
+  const values = map.values.bind(map);
+  const count = <T>(value: T): T => { visit(); return value; };
+  const entriesSpy = vi.spyOn(map, Symbol.iterator).mockImplementation(() => entries().map(count));
+  const valuesSpy = vi.spyOn(map, "values").mockImplementation(() => values().map(count));
+  return { [Symbol.dispose]() { entriesSpy.mockRestore(); valuesSpy.mockRestore(); } };
+}
+
+function countSetVisits<T>(set: Set<T> | undefined, visit: () => void) {
+  if (!set) return undefined;
+  const values = set[Symbol.iterator].bind(set);
+  return vi.spyOn(set, Symbol.iterator).mockImplementation(() => values().map((value) => {
+    visit();
+    return value;
+  }));
+}
+
+async function exercise(actions: Action[], maxThreads = MAX_THREADS): Promise<void> {
   const workspaces = { orchard: path.join(nonRepositoryCwd, "orchard"), garden: path.join(nonRepositoryCwd, "garden") };
   await Promise.all(Object.values(workspaces).map((cwd) => mkdir(cwd, { recursive: true })));
-  const sessions = createAcpSessionStoreMock([]);
+  const records: Parameters<typeof createAcpSessionStoreMock>[0] = [];
+  const sessions = {
+    ...createAcpSessionStoreMock(records),
+    deleteSession: (backendId: string, sessionId: string) => {
+      const index = records.findIndex((record) => record.backendId === backendId && record.sessionId === sessionId);
+      if (index >= 0) records.splice(index, 1);
+    },
+  };
   const agents = createAcpAgentStoreMock([]);
   const base = createKimiAgentRecord(backend);
   agents.upsertInstalledAgent({
@@ -80,6 +111,9 @@ async function exercise(actions: Action[]): Promise<void> {
   });
   const overlayStore = createOverlayStoreMock();
   const fronts: Front[] = [];
+  let refuseSessionClose = false;
+  let holdProcessClose: (() => Promise<void>) | undefined;
+  let onFrontStarted: (() => void) | undefined;
   let nextSession = 0;
   const liveFronts = () => fronts.filter((front) => !front.closed);
   const registry = createDesktopBackendRegistry({
@@ -87,6 +121,12 @@ async function exercise(actions: Action[]): Promise<void> {
     overlayStore,
     acpAgentStore: agents,
     acpSessionStore: sessions,
+    acpRolloutStore: {
+      appendUpdate: () => {},
+      readReplay: () => new AcpSessionReplayNormalizer().replay(),
+      readUpdates: () => [],
+      deleteSession: () => {},
+    },
     resolvePassSetupVariablesToAgents: () => true,
     createAcpTransport: (agent) => {
       const access: Access = agent.launchDescriptor?.args.includes("--dangerously-skip-permissions")
@@ -96,13 +136,14 @@ async function exercise(actions: Action[]): Promise<void> {
         .toContain("--process-per-session");
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
       fronts.push(front);
+      onFrontStarted?.();
       return new class extends FakeAcpAgentTransport {
         override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
           if (front.closed) throw new Error("ACP transport is closed");
           const sessionId = String(params?.sessionId ?? "");
           switch (method) {
             case "initialize":
-              return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } };
+              return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, delete: {} } } };
             case "session/new": {
               const created = `session-${++nextSession}`;
               front.loaded.add(created);
@@ -116,7 +157,14 @@ async function exercise(actions: Action[]): Promise<void> {
               front.loaded.add(sessionId);
               return { sessionId, configOptions: runtimeOptions };
             case "session/close":
+              if (refuseSessionClose) {
+                refuseSessionClose = false;
+                throw new Error("Fixture refused session close");
+              }
               expect(front.loaded.delete(sessionId)).toBe(true);
+              return {};
+            case "session/delete":
+              front.loaded.delete(sessionId);
               return {};
             case "session/set_config_option":
               expect(front.loaded.has(sessionId)).toBe(true);
@@ -134,6 +182,7 @@ async function exercise(actions: Action[]): Promise<void> {
         }
 
         override async close(): Promise<void> {
+          if (environment !== "none") await holdProcessClose?.();
           front.closed = true;
           await super.close();
         }
@@ -153,7 +202,7 @@ async function exercise(actions: Action[]): Promise<void> {
     for (const action of actions) {
       switch (action.type) {
         case "start": {
-          if (model.threads.length >= MAX_THREADS) continue;
+          if (model.threads.length >= maxThreads) continue;
           const cwd = workspaces[action.workspace ?? "orchard"];
           const { threadId } = await registry.startThread({ backend, cwd, executionMode: action.access });
           threadIds.push(threadId);
@@ -219,26 +268,121 @@ async function exercise(actions: Action[]): Promise<void> {
         case "expect-front":
           expect(liveFronts().some((front) => front.group === action.group)).toBe(action.live);
           break;
+        case "delete": {
+          const threadId = threadIds[action.thread];
+          if (!threadId) continue;
+          await acpBackend.deleteSession(backend, threadId);
+          threadIds.splice(action.thread, 1);
+          model.threads.splice(action.thread, 1);
+          break;
+        }
+        case "clear-refused": {
+          const threadId = threadIds[action.thread]!;
+          const front = liveFronts().find((candidate) => candidate.loaded.has(threadId));
+          expect(front?.group).toBe(groupOf(model.threads[action.thread]!));
+          refuseSessionClose = true;
+          await expect(acpBackend.prepareSessionEnvironment(backend, threadId)).rejects.toThrow("Fixture refused session close");
+          await registry.setAcpSessionRuntimeOption({
+            backend, threadId, source: "configOption", optionId: "speed", value: "fast",
+          });
+          expect(liveFronts().find((candidate) => candidate.loaded.has(threadId))).toBe(front);
+          break;
+        }
+        case "join-during-reap": {
+          const threadId = threadIds[action.thread]!;
+          const closing = Promise.withResolvers<void>();
+          const finishClose = Promise.withResolvers<void>();
+          holdProcessClose = () => {
+            closing.resolve();
+            if (action.failFirst) {
+              holdProcessClose = undefined;
+              return Promise.reject(new Error("Fixture reap timed out"));
+            }
+            return finishClose.promise;
+          };
+          const sweep = acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: () => false });
+          let join: Promise<void> | undefined;
+          try {
+            if (action.failFirst) await sweep;
+            else await Promise.race([closing.promise, sweep]);
+            const next = Promise.withResolvers<"new process" | "wait for reaping">();
+            onFrontStarted = () => next.resolve("new process");
+            const dispose = acpBackend["disposeAcpClient"].bind(acpBackend);
+            const cleanup = acpBackend as unknown as { disposeAcpClient: typeof dispose };
+            using _dispose = vi.spyOn(cleanup, "disposeAcpClient").mockImplementation((entry) => {
+              next.resolve("wait for reaping");
+              return dispose(entry);
+            });
+            join = acpBackend.prepareSessionEnvironment(backend, threadId, { [ENV_VAR]: action.environment });
+            expect(await Promise.race([next.promise, join])).toBe("wait for reaping");
+          } finally {
+            holdProcessClose = undefined;
+            onFrontStarted = undefined;
+            finishClose.resolve();
+            await Promise.all([join, sweep]);
+          }
+          model.threads[action.thread]!.applied = action.environment;
+          break;
+        }
+        case "sweep-budget": {
+          let visits = 0;
+          const visit = () => { visits++; };
+          using _routes = countMapVisits(acpBackend["environmentClients"], visit);
+          using _owners = countMapVisits(acpBackend["multiSlotSessionOwners"], visit);
+          using _fronts = countMapVisits(acpBackend["environmentFronts"], visit);
+          using _subAgents = countMapVisits(acpBackend["subAgentSessions"], visit);
+          using _clients = countMapVisits(acpBackend["ownedAcpClients"], visit);
+          if (action.settledThread !== undefined) {
+            const threadId = threadIds[action.settledThread]!;
+            const entry = acpBackend["findSessionOwner"](backend, threadId);
+            using _environment = countSetVisits(entry?.environmentSessions, visit);
+            using _claimed = countSetVisits(entry?.claimedSessions, visit);
+            await acpBackend.closeSettledSession(backend, threadId, () => false, async () => true);
+            expect(liveFronts().some((front) => front.group === "default/node")).toBe(true);
+            expect(visits).toBeLessThanOrEqual(2);
+            break;
+          }
+          await acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: () => false });
+          const environmentFronts = liveFronts().filter((front) => !front.group.endsWith("/none"));
+          expect(environmentFronts).toEqual([]);
+          expect(visits).toBeLessThanOrEqual(threadIds.length * 2);
+          break;
+        }
         case "runtime-option": {
           const threadId = threadIds[action.thread]!;
           const front = liveFronts().find((candidate) => candidate.group === groupOf(model.threads[action.thread]!));
           expect(front?.loaded.size).toBe(0);
           const scheduler = fc.schedulerFor(action.sweepFirst ? [2, 1] : [1, 2]);
           const clientSelected = Promise.withResolvers<void>();
-          // Delay delivery to the caller after the real per-session lock releases.
-          const lock = acpBackend["environmentClientLocks"];
-          const run = lock.run.bind(lock);
-          using _handout = vi.spyOn(lock, "run").mockImplementationOnce(async (key, task) => {
-            const selected = await run(key, task);
-            const delivery = scheduler.schedule(Promise.resolve(selected), "client delivery");
-            clientSelected.resolve();
-            return await delivery;
-          });
-          const update = registry.setAcpSessionRuntimeOption({
-            backend, threadId, source: "configOption", optionId: "speed", value: "fast",
-          });
-          void update.catch(() => undefined);
-          await Promise.race([clientSelected.promise, update]);
+          let update: ReturnType<typeof registry.setAcpSessionRuntimeOption>;
+          {
+            using _earlier = action.overlap ? await acpBackend.acquireClientForSession(backend, threadId) : undefined;
+            // Delay delivery to the caller after the real per-session lock releases.
+            const lock = acpBackend["environmentClientLocks"];
+            const run = lock.run.bind(lock);
+            using _handout = vi.spyOn(lock, "run").mockImplementationOnce(async (key, task) => {
+              const selected = await run(key, task);
+              const delivery = scheduler.schedule(Promise.resolve(selected), "client delivery");
+              clientSelected.resolve();
+              return await delivery;
+            });
+            update = registry.setAcpSessionRuntimeOption({
+              backend, threadId, source: "configOption", optionId: "speed", value: "fast",
+            });
+            void update.catch(() => undefined);
+            await Promise.race([clientSelected.promise, update]);
+          }
+          if (action.move) {
+            const move = () => registry.setThreadExecutionMode({ backend, threadId, executionMode: "full-access" });
+            const attempt = await move().catch((error: unknown) => error);
+            await scheduler.waitAll();
+            expect((await update).runtimeState?.configValues?.speed).toBe("fast");
+            if (!(attempt instanceof AcpSessionTransferBusyError)) throw new Error("Expected the session transfer to defer");
+            await attempt.ready;
+            await move();
+            model.threads[action.thread]!.access = "full-access";
+            break;
+          }
           const swept = scheduler.schedule(Promise.resolve(), "idle sweep").then(() => acpBackend.closeIdleSessions({
             idleMs: 0, isSessionBusy: () => false,
           }));
@@ -296,8 +440,21 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   fc.record({ type: fc.constant("turn" as const), thread: threadIndex }),
   fc.record({ type: fc.constant("access" as const), thread: threadIndex, access: fc.constantFrom<Access>("default", "full-access") }),
   fc.record({ type: fc.constant("settle" as const), thread: threadIndex }),
+  fc.record({ type: fc.constant("delete" as const), thread: threadIndex }),
   fc.constant({ type: "idle" as const }),
 );
+
+const idleSharedFront: Action[] = [
+  { type: "start", access: "default" },
+  { type: "start", access: "default" },
+  { type: "environment", thread: 0, environment: "node" },
+  { type: "environment", thread: 1, environment: "node" },
+  { type: "turn", thread: 0 },
+  { type: "turn", thread: 1 },
+  // Targeted closes keep the front because each can only judge one route.
+  { type: "settle", thread: 0 },
+  { type: "settle", thread: 1 },
+];
 
 describe("Antigravity process pool", () => {
   it("shares one process per access mode and setup variables and stops it after its last thread leaves", async () => {
@@ -310,6 +467,66 @@ describe("Antigravity process pool", () => {
       ]),
     ), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
   });
+
+  it("retires a settled front after its other route is deleted", () => exercise([
+    { type: "start", access: "default" },
+    { type: "start", access: "default" },
+    { type: "environment", thread: 0, environment: "node" },
+    { type: "environment", thread: 1, environment: "node" },
+    { type: "turn", thread: 0 },
+    { type: "turn", thread: 1 },
+    { type: "delete", thread: 0 },
+    { type: "settle", thread: 0 },
+  ]));
+
+  it("keeps the applied environment when clearing it fails to close the worker", () => exercise([
+    { type: "start", access: "default" },
+    { type: "environment", thread: 0, environment: "node" },
+    { type: "turn", thread: 0 },
+    { type: "clear-refused", thread: 0 },
+  ]));
+
+  it.each([
+    { state: "in progress", failFirst: false },
+    { state: "retrying after failure", failFirst: true },
+  ])("fences a replacement while the prior reap is $state", ({ failFirst }) => exercise([
+    { type: "start", access: "default" },
+    { type: "start", access: "default" },
+    { type: "environment", thread: 0, environment: "node" },
+    { type: "turn", thread: 0 },
+    { type: "join-during-reap", thread: 1, environment: "node", failFirst },
+    { type: "idle" },
+  ]));
+
+  it("bounds global routing visits during an idle sweep", async () => {
+    const actions: Action[] = [];
+    for (let thread = 0; thread < 6; thread++) {
+      actions.push(
+        { type: "start", access: "default" },
+        { type: "environment", thread, environment: `toolchain-${thread % 3}` },
+        { type: "turn", thread },
+      );
+    }
+    await exercise([...actions, { type: "sweep-budget" }], 6);
+  });
+
+  it("lets an assigned runtime write finish before moving that session", () => exercise([
+    ...idleSharedFront,
+    { type: "runtime-option", thread: 0, sweepFirst: false, move: true },
+    { type: "idle" },
+  ]));
+
+  it("stops a settled close check at the first other route on a cold front", () => exercise([
+    ...idleSharedFront,
+    { type: "sweep-budget", settledThread: 0 },
+    { type: "idle" },
+  ]));
+
+  it("keeps the second hand-out alive after the first lease on the same session ends", () => exercise([
+    ...idleSharedFront,
+    { type: "runtime-option", thread: 0, sweepFirst: true, overlap: true },
+    { type: "idle" },
+  ]));
 
   it("shares one worker-mode front across workspaces with identical setup variables", async () => {
     await exercise([
@@ -356,15 +573,7 @@ describe("Antigravity process pool", () => {
     { order: "after", sweepFirst: false },
   ])("applies a runtime option when the sweep runs $order the write", async ({ sweepFirst }) => {
     await exercise([
-      { type: "start", access: "default" },
-      { type: "start", access: "default" },
-      { type: "environment", thread: 0, environment: "node" },
-      { type: "environment", thread: 1, environment: "node" },
-      { type: "turn", thread: 0 },
-      { type: "turn", thread: 1 },
-      // Targeted closes keep the front because each can only judge one route.
-      { type: "settle", thread: 0 },
-      { type: "settle", thread: 1 },
+      ...idleSharedFront,
       { type: "runtime-option", thread: 0, sweepFirst },
       { type: "idle" },
     ]);

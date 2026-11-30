@@ -55,6 +55,7 @@ import {
 } from "../acp/acp-agent-capabilities";
 import {
   AcpAgentClient,
+  AcpSessionTransferBusyError,
   mergeMcpServerRegistrations,
   type AcpJsonRpcTransport,
   type AcpMcpServerRegistration,
@@ -458,19 +459,25 @@ type AcpClientEntry = {
   launchIdentity: string;
   promise: Promise<AcpRuntimeClient>;
   supportsSessionLoad: boolean;
-  // Outstanding operations and joins on an Antigravity or Grok environment front.
-  frontLeases?: number;
+  // An undefined key holds the front while a session is joining it.
+  leases?: Map<string | undefined, AcpSessionLease>;
+  environmentSessions?: Set<string>;
+  claimedSessions?: Set<string>;
+  poolKey?: string;
+  sharedSlot?: AcpClientSlot;
+  disposalStarted?: boolean;
   disposePromise?: Promise<void>;
 };
 
+type AcpSessionLease = { count: number; drained?: PromiseWithResolvers<void> };
+
 export type AcpClientLease<Client = AcpRuntimeClient> = Disposable & { client: Client };
 
-/** A session's setup variables and the process that last served them. */
+/** Keep setup variables after their process stops so the next request can reload. */
 type AcpEnvironmentClient = {
-  backend: AcpBackendId;
   environmentKey: string;
   shellEnvironment?: Record<string, string>;
-  entry: AcpClientEntry;
+  entry?: AcpClientEntry;
 };
 
 type AcpEphemeralRun = {
@@ -1646,6 +1653,7 @@ export class AcpBackendAdapter {
   private closePromise?: Promise<void>;
   private readonly closeTimeoutMs: number;
   private readonly liveTurnUsage = new Map<string, AcpLiveTurnUsage>();
+  private readonly subAgentSessionKeysByClient = new Map<AcpRuntimeClient, Set<string>>();
   private readonly subAgentSessions = new Map<
     string,
     {
@@ -2169,15 +2177,16 @@ export class AcpBackendAdapter {
     }
     this.acpRolloutStore.deleteSession(backendId, sessionId);
     this.acpSessionStore.deleteSession(backendId, sessionId);
+    this.setEnvironmentClient(backendId, sessionId);
     const subAgentKey = `${backendId}:${sessionId}`;
     const subAgentState = this.subAgentSessions.get(subAgentKey);
     if (subAgentState?.flushTimer) {
       clearTimeout(subAgentState.flushTimer);
       subAgentState.flushTimer = undefined;
     }
-    this.subAgentSessions.delete(subAgentKey);
+    this.deleteSubAgentSession(subAgentKey);
     if (usesMultiSlotAccess(backendId)) {
-      this.multiSlotSessionOwners.delete(multiSlotOwnerKey(backendId, sessionId));
+      this.setMultiSlotSessionOwner(backendId, sessionId);
     }
   }
 
@@ -2191,7 +2200,7 @@ export class AcpBackendAdapter {
       throw new Error("This ACP provider does not support permanent PwrAgent history deletion.");
     }
     const runtimeCapabilities = this.getInstalledAgent(backendId)?.runtimeCapabilities;
-    const ownerEntry = this.findSessionOwner(backendId, sessionId);
+    let ownerEntry = this.findSessionOwner(backendId, sessionId);
     const shouldAttemptRemoteDelete =
       Boolean(ownerEntry?.client.deleteSession)
       || acpRuntimeSupportsSessionDelete(runtimeCapabilities)
@@ -2199,9 +2208,10 @@ export class AcpBackendAdapter {
     if (shouldAttemptRemoteDelete && !this.closed) {
       try {
         using lease = ownerEntry
-          ? this.leaseClient(ownerEntry.client, ownerEntry)
+          ? this.leaseClient(ownerEntry.client, ownerEntry, sessionId)
           : await this.acquireClientForSession(backendId, sessionId);
         if (ownerEntry) await ownerEntry.promise;
+        else ownerEntry = this.findSessionOwner(backendId, sessionId);
         await lease.client.deleteSession?.(sessionId);
       } catch (error) {
         acpBackendAdapterLog.warn("acp_remote_session_delete_failed", {
@@ -2212,6 +2222,9 @@ export class AcpBackendAdapter {
       }
     }
     this.deleteStoredSession(backendId, sessionId);
+    if (ownerEntry) await this.releaseEnvironmentFront(ownerEntry).catch((error: unknown) => {
+      this.logEnvironmentReleaseFailure(backendId, error);
+    });
   }
 
   /**
@@ -2250,10 +2263,7 @@ export class AcpBackendAdapter {
     if (usesMultiSlotAccess(params.backend)) {
       const ownerEntry = this.findSessionOwner(params.backend, params.sourceThreadId);
       if (ownerEntry) {
-        this.multiSlotSessionOwners.set(
-          multiSlotOwnerKey(params.backend, forked.sessionId),
-          ownerEntry,
-        );
+        this.setMultiSlotSessionOwner(params.backend, forked.sessionId, ownerEntry);
       }
     }
     return forked;
@@ -2326,7 +2336,7 @@ export class AcpBackendAdapter {
       });
     }
     const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
-    if (!ownerEntry || ownerEntry.client.disconnected || ownerEntry.disposePromise) {
+    if (!ownerEntry || ownerEntry.client.disconnected || ownerEntry.disposalStarted) {
       return;
     }
     const client = await ownerEntry.promise.catch(() => undefined);
@@ -2413,7 +2423,7 @@ export class AcpBackendAdapter {
     if (owner?.client.supportsArchivedSessionRestore?.() === false) {
       return "The running ACP provider does not advertise session/load; the checkout was kept.";
     }
-    if (owner?.client.hasActiveTurns?.() || owner?.client.hasActiveOperations?.()) {
+    if (owner?.leases?.has(sessionId) || owner?.client.hasActiveTurns?.() || owner?.client.hasActiveOperations?.()) {
       return "An ACP operation is still active on the owning process; the checkout was kept.";
     }
     return undefined;
@@ -2450,11 +2460,8 @@ export class AcpBackendAdapter {
       if (entry === owner) this.acpClients.delete(slot);
     }
     this.retainedAcpClients.get(backend)?.delete(owner);
-    for (const [key, value] of this.environmentClients) {
-      if (value.entry === owner) this.environmentClients.delete(key);
-    }
-    for (const [key, entry] of this.environmentFronts) {
-      if (entry === owner) this.environmentFronts.delete(key);
+    for (const sessionId of owner.environmentSessions ?? []) {
+      this.setEnvironmentClient(backend, sessionId);
     }
     await this.disposeAcpClient(owner);
   }
@@ -2485,7 +2492,6 @@ export class AcpBackendAdapter {
       launchIdentity: acpAgentLaunchIdentity(configuredAgent),
       promise: Promise.resolve(client),
       supportsSessionLoad: true,
-      frontLeases: usesMultiSlotAccess(backend) ? 0 : undefined,
     };
     this.ownedAcpClients.set(entry, backend);
     try {
@@ -2501,13 +2507,13 @@ export class AcpBackendAdapter {
         return client;
       })();
       await entry.promise;
-      this.environmentClients.set(key, { backend, environmentKey: previous?.environmentKey ?? "[]",
+      this.setEnvironmentClient(backend, sessionId, { environmentKey: previous?.environmentKey ?? "[]",
         shellEnvironment: previous?.shellEnvironment, entry });
     } catch (error) {
       await this.disposeAcpClient(entry);
       throw error;
     }
-    if (!previous) return;
+    if (!previous?.entry) return;
     if (usesMultiSlotAccess(backend)) {
       // The claim moved this session; other sessions may still use that front.
       await this.releaseEnvironmentFront(previous.entry);
@@ -2836,7 +2842,7 @@ export class AcpBackendAdapter {
   supportsActiveAntigravitySteering(sessionId: string): boolean {
     const owner = this.findSessionOwner("acp:antigravity", sessionId);
     return owner !== undefined
-      && !owner.disposePromise
+      && !owner.disposalStarted
       && !owner.client.disconnected
       && owner.client.steerSession !== undefined
       && owner.client.supportsTurnSteering?.() === true;
@@ -2866,7 +2872,7 @@ export class AcpBackendAdapter {
       ? this.findSessionOwner(params.backend, params.sessionId)
       : undefined;
     using lease = owner
-      ? this.leaseClient(owner.client, owner)
+      ? this.leaseClient(owner.client, owner, params.sessionId)
       : await this.acquireClientForSession(params.backend, params.sessionId);
     if (owner) await owner.promise;
     const { client } = lease;
@@ -2938,6 +2944,32 @@ export class AcpBackendAdapter {
     );
   }
 
+  private setEnvironmentClient(
+    backend: AcpBackendId,
+    sessionId: string,
+    route?: AcpEnvironmentClient,
+  ): void {
+    const key = JSON.stringify([backend, sessionId]);
+    this.environmentClients.get(key)?.entry?.environmentSessions?.delete(sessionId);
+    if (!route) {
+      this.environmentClients.delete(key);
+      return;
+    }
+    this.environmentClients.set(key, route);
+    if (route.entry) (route.entry.environmentSessions ??= new Set()).add(sessionId);
+  }
+
+  private setMultiSlotSessionOwner(backend: AcpBackendId, sessionId: string, entry?: AcpClientEntry): void {
+    const key = multiSlotOwnerKey(backend, sessionId);
+    this.multiSlotSessionOwners.get(key)?.claimedSessions?.delete(sessionId);
+    if (!entry) {
+      this.multiSlotSessionOwners.delete(key);
+      return;
+    }
+    this.multiSlotSessionOwners.set(key, entry);
+    (entry.claimedSessions ??= new Set()).add(sessionId);
+  }
+
   private async prepareSessionEnvironmentLocked(
     backend: AcpBackendId,
     sessionId: string,
@@ -2969,10 +3001,11 @@ export class AcpBackendAdapter {
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment),
     };
     const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
+    const previousEntry = previous?.entry;
     const environmentUnchanged = previous?.environmentKey === environmentKey;
-    const disconnected = previous?.entry.client.disconnected === true;
-    if (environmentUnchanged && previous.entry.launchIdentity === launchIdentity && !disconnected
-      && !previous.entry.disposePromise) {
+    const disconnected = previousEntry?.client.disconnected === true;
+    if (environmentUnchanged && previousEntry?.launchIdentity === launchIdentity && !disconnected
+      && !previousEntry.disposalStarted) {
       return;
     }
     if (usesMultiSlotAccess(backend)) {
@@ -2982,12 +3015,11 @@ export class AcpBackendAdapter {
       });
       return;
     }
-    using lease = previous
-      ? this.leaseClient(await previous.entry.promise)
-      : await this.acquireClientForSession(backend, sessionId);
-    const owner = lease.client;
+    if (previousEntry && (disconnected || previousEntry.disposalStarted)) await this.disposeAcpClient(previousEntry);
+    const owner = previousEntry ? await previousEntry.promise : await this.resolveSessionClient(backend, sessionId);
     if (owner && !disconnected && (
       session.status === "active"
+      || previousEntry?.leases?.size
       || owner.hasActiveTurns?.() === true
       || owner.hasActiveOperations?.() === true
     )) {
@@ -3001,7 +3033,6 @@ export class AcpBackendAdapter {
     if (!(owner?.supportsSessionLoad?.() ?? acpRuntimeSupportsSessionLoad(agent.runtimeCapabilities))) {
       throw new Error("This ACP provider cannot reload an existing session with a new environment. Clear the environment selection to continue.");
     }
-    if (disconnected) await this.disposeAcpClient(previous.entry);
     const client = this.createAcpClient(configuredAgent);
     const entry: AcpClientEntry = {
       client,
@@ -3031,14 +3062,13 @@ export class AcpBackendAdapter {
       await this.disposeAcpClient(entry);
       throw error;
     }
-    this.environmentClients.set(key, {
-      backend,
+    this.setEnvironmentClient(backend, sessionId, {
       environmentKey,
       shellEnvironment: shellEnvironment ? { ...shellEnvironment } : undefined,
       entry,
     });
-    if (previous && !disconnected) {
-      await this.disposeAcpClient(previous.entry);
+    if (previousEntry) {
+      await this.disposeAcpClient(previousEntry);
     }
   }
 
@@ -3060,20 +3090,18 @@ export class AcpBackendAdapter {
   }): Promise<void> {
     const { session, previous, launchIdentity, loadOptions } = params;
     const { backendId: backend, sessionId } = session;
-    const key = JSON.stringify([backend, sessionId]);
-    if (previous?.entry.client.disconnected) await this.disposeAcpClient(previous.entry);
+    if (previous?.entry?.client.disconnected) await this.disposeAcpClient(previous.entry);
     if (!params.shellEnvironment) {
-      this.environmentClients.delete(key);
-      using _lease = await this.acquireMultiSlotClientForSessionLocked(
-        this.getSession(backend, sessionId) ?? session, params.executionMode, loadOptions,
+      using _lease = await this.acquireSharedMultiSlotClientForSessionLocked(
+        session, params.executionMode,
       );
-      if (previous) await this.releaseEnvironmentFront(previous.entry);
+      this.setEnvironmentClient(backend, sessionId);
+      if (previous?.entry) await this.releaseEnvironmentFront(previous.entry);
       return;
     }
     const poolKey = JSON.stringify([backend, launchIdentity]);
     let entry = this.environmentFronts.get(poolKey);
-    while (entry && (entry.disposePromise || entry.client.disconnected)) {
-      this.environmentFronts.delete(poolKey);
+    while (entry && (entry.disposalStarted || entry.client.disconnected)) {
       await this.disposeAcpClient(entry);
       if (this.closed) throw new Error("ACP backend adapter is closed");
       entry = this.environmentFronts.get(poolKey);
@@ -3081,7 +3109,7 @@ export class AcpBackendAdapter {
     if (!entry) {
       const client = this.createAcpClient(params.configuredAgent);
       const created: AcpClientEntry = {
-        client, launchIdentity, promise: Promise.resolve(client), supportsSessionLoad: true, frontLeases: 0,
+        client, launchIdentity, promise: Promise.resolve(client), supportsSessionLoad: true, poolKey,
       };
       created.promise = (async () => {
         await client.initialize();
@@ -3093,9 +3121,6 @@ export class AcpBackendAdapter {
       })();
       this.ownedAcpClients.set(created, backend);
       this.environmentFronts.set(poolKey, created);
-      created.promise.catch(() => {
-        if (this.environmentFronts.get(poolKey) === created) this.environmentFronts.delete(poolKey);
-      });
       entry = created;
     }
     const front = entry;
@@ -3116,13 +3141,12 @@ export class AcpBackendAdapter {
       await this.releaseEnvironmentFront(front, (routed) => routed !== sessionId).catch(() => undefined);
       throw error;
     }
-    this.environmentClients.set(key, {
-      backend,
+    this.setEnvironmentClient(backend, sessionId, {
       environmentKey: params.environmentKey,
       shellEnvironment: { ...params.shellEnvironment },
       entry: front,
     });
-    if (previous && previous.entry !== front) await this.releaseEnvironmentFront(previous.entry);
+    if (previous?.entry && previous.entry !== front) await this.releaseEnvironmentFront(previous.entry);
   }
 
   /**
@@ -3136,25 +3160,29 @@ export class AcpBackendAdapter {
     isRoutedSessionBusy?: (sessionId: string) => boolean,
   ): Promise<void> {
     const backend = this.ownedAcpClients.get(entry);
-    if (this.closed || !backend || entry.disposePromise || (entry.frontLeases ?? 0) > 0) return;
-    for (const shared of this.acpClients.values()) if (shared === entry) return;
-    for (const retained of this.retainedAcpClients.values()) if (retained.has(entry)) return;
+    if (this.closed || !backend || entry.disposalStarted || entry.leases?.size) return;
+    if (entry.sharedSlot && this.acpClients.get(entry.sharedSlot) === entry) return;
+    if (this.retainedAcpClients.get(backend)?.has(entry)) return;
     if (entry.client.hasOpenSessions?.() !== false) return;
-    const routed = new Set<string>();
-    for (const [key, value] of this.environmentClients) {
-      if (value.entry === entry) routed.add((JSON.parse(key) as [string, string])[1]);
-    }
-    for (const [ownerKey, owner] of this.multiSlotSessionOwners) {
-      if (owner === entry) routed.add(ownerKey.slice(backend.length + 1));
-    }
-    for (const sessionId of routed) {
+    let routedSessions = 0;
+    for (const sessionId of entry.environmentSessions ?? []) {
       if (!isRoutedSessionBusy || isRoutedSessionBusy(sessionId)) return;
+      routedSessions++;
     }
-    for (const [poolKey, front] of this.environmentFronts) {
-      if (front === entry) this.environmentFronts.delete(poolKey);
+    for (const sessionId of entry.claimedSessions ?? []) {
+      if (entry.environmentSessions?.has(sessionId)) continue;
+      if (!isRoutedSessionBusy || isRoutedSessionBusy(sessionId)) return;
+      routedSessions++;
     }
-    acpBackendAdapterLog.info("acp_environment_process_released", { backend, routedSessions: routed.size });
+    acpBackendAdapterLog.info("acp_environment_process_released", { backend, routedSessions });
     await this.disposeAcpClient(entry);
+  }
+
+  private logEnvironmentReleaseFailure(backend: AcpBackendId, error: unknown): void {
+    acpBackendAdapterLog.warn("acp_environment_process_release_failed", {
+      backend,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 
   retireManagedReviewSession(backend: AcpBackendId, sessionId: string): void {
@@ -3170,12 +3198,12 @@ export class AcpBackendAdapter {
   ): Promise<void> {
     if (this.closed) return;
     const entry = this.findSessionOwner(backend, sessionId);
-    if (!entry || entry.client.disconnected || entry.disposePromise) return;
+    if (!entry || entry.client.disconnected || entry.disposalStarted) return;
     await entry.client.closeIdleSessions?.({
       idleMs: 0,
       sessionId,
       isStillSettled,
-      isSessionBusy: () => this.closed || Boolean(entry.disposePromise)
+      isSessionBusy: () => this.closed || entry.disposalStarted === true
         || this.findSessionOwner(backend, sessionId) !== entry || isSessionBusy(),
     });
     // Other sessions routed to this process have not been checked here.
@@ -3193,10 +3221,8 @@ export class AcpBackendAdapter {
   }): Promise<void> {
     if (this.closed) return;
     const owners = new Map<AcpClientEntry, AcpBackendId>();
-    for (const { backend, entry } of this.environmentClients.values()) owners.set(entry, backend);
-    for (const entry of this.environmentFronts.values()) {
-      const backend = this.ownedAcpClients.get(entry);
-      if (backend) owners.set(entry, backend);
+    for (const [entry, backend] of this.ownedAcpClients) {
+      if (entry.poolKey || entry.environmentSessions?.size) owners.set(entry, backend);
     }
     for (const [slot, entry] of this.acpClients) {
       owners.set(entry, backendForClientSlot(slot));
@@ -3206,6 +3232,10 @@ export class AcpBackendAdapter {
     }
     for (const [entry, backend] of owners) {
       if (this.closed) return;
+      if (entry.disposalStarted && !entry.disposePromise) {
+        await this.disposeAcpClient(entry).catch((error: unknown) => this.logEnvironmentReleaseFailure(backend, error));
+        continue;
+      }
       if (entry.client.disconnected || entry.disposePromise || !entry.client.closeIdleSessions) continue;
       try {
         await entry.client.closeIdleSessions({
@@ -3221,10 +3251,7 @@ export class AcpBackendAdapter {
       try {
         await this.releaseEnvironmentFront(entry, (sessionId) => params.isSessionBusy(backend, sessionId));
       } catch (error) {
-        acpBackendAdapterLog.warn("acp_environment_process_release_failed", {
-          backend,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        this.logEnvironmentReleaseFailure(backend, error);
       }
     }
   }
@@ -3265,23 +3292,29 @@ export class AcpBackendAdapter {
     }
     if (this.environmentClients.has(key)) {
       return await this.environmentClientLocks.run(key, async () => {
-        if (this.closed) {
-          throw new Error("ACP backend adapter is closed");
-        }
-        const previous = this.environmentClients.get(key)!;
-        try {
-          await this.prepareSessionEnvironmentLocked(backend, sessionId, previous.shellEnvironment);
-        } catch (error) {
-          // As with shared clients, a broken replacement must not strand the
-          // original session. Turn preparation still reports the launch error.
-          if (this.closed || previous.entry.client.disconnected || previous.entry.disposePromise) {
-            throw error;
+        for (;;) {
+          const previous = this.environmentClients.get(key);
+          if (!previous) break;
+          try {
+            await this.prepareSessionEnvironmentLocked(backend, sessionId, previous.shellEnvironment);
+          } catch (error) {
+            // A failed replacement leaves the original usable process available.
+            const original = previous.entry;
+            if (this.closed || !original || original.client.disconnected || original.disposalStarted) throw error;
+            return this.leaseClient(original.client, original, sessionId);
           }
-          return this.leaseClient(await previous.entry.promise);
+          const prepared = this.environmentClients.get(key)?.entry;
+          if (!this.closed && prepared && !prepared.disposalStarted) {
+            return this.leaseClient(prepared.client, prepared, sessionId);
+          }
         }
-        return this.leaseClient(await this.environmentClients.get(key)!.entry.promise);
+        return this.leaseClient(await this.resolveSessionClient(backend, sessionId));
       });
     }
+    return this.leaseClient(await this.resolveSessionClient(backend, sessionId));
+  }
+
+  private async resolveSessionClient(backend: AcpBackendId, sessionId: string): Promise<AcpRuntimeClient> {
     let current: AcpRuntimeClient;
     try {
       current = await this.getClient(backend);
@@ -3290,24 +3323,30 @@ export class AcpBackendAdapter {
       // process is still alive. New sessions still observe the launch failure.
       const owner = this.findSessionOwner(backend, sessionId);
       if (owner && !owner.client.disconnected) {
-        return this.leaseClient(await owner.promise);
+        return await owner.promise;
       }
       throw error;
     }
     if (current.ownsSession?.(sessionId) === true) {
-      return this.leaseClient(current);
+      return current;
     }
     const owner = this.findSessionOwner(backend, sessionId);
-    return this.leaseClient(owner && !owner.client.disconnected ? await owner.promise : current);
+    return owner && !owner.client.disconnected ? await owner.promise : current;
   }
 
-  private leaseClient(client: AcpRuntimeClient, entry?: AcpClientEntry): AcpClientLease {
-    if (entry?.frontLeases === undefined) return { client, [Symbol.dispose]() {} };
-    entry.frontLeases++;
+  private leaseClient(client: AcpRuntimeClient, entry?: AcpClientEntry, sessionId?: string): AcpClientLease {
+    if (!entry) return { client, [Symbol.dispose]() {} };
+    const leases = entry.leases ??= new Map();
+    const lease = leases.get(sessionId) ?? { count: 0 };
+    leases.set(sessionId, lease);
+    lease.count++;
     return {
       client,
       [Symbol.dispose]() {
-        entry.frontLeases!--;
+        if (--lease.count === 0) {
+          leases.delete(sessionId);
+          lease.drained?.resolve();
+        }
       },
     };
   }
@@ -3319,33 +3358,41 @@ export class AcpBackendAdapter {
   ): Promise<AcpClientLease> {
     const { backendId: backend, sessionId } = session;
     const key = JSON.stringify([backend, sessionId]);
-    const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
     for (;;) {
       const environment = this.environmentClients.get(key);
       if (!environment) break;
       await this.prepareSessionEnvironmentLocked(backend, sessionId, environment.shellEnvironment, executionMode, loadOptions);
       // Preparation drops the record when the session has no setup variables.
-      const prepared = this.environmentClients.get(key)?.entry;
+      const prepared = this.environmentClients.get(key);
       if (!prepared) break;
       // A sweep may have started disposal while preparation returned.
-      if (prepared.disposePromise) continue;
-      const lease = this.leaseClient(prepared.client, prepared);
+      const entry = prepared.entry;
+      if (!entry || entry.disposalStarted) continue;
+      const lease = this.leaseClient(entry.client, entry, sessionId);
       try {
-        await this.claimMultiSlotSession(backend, sessionId, prepared);
-        await prepared.promise;
+        await this.claimMultiSlotSession(backend, sessionId, entry);
+        await entry.promise;
         return lease;
       } catch (error) {
         lease[Symbol.dispose]();
         throw error;
       }
     }
+    return await this.acquireSharedMultiSlotClientForSessionLocked(session, executionMode);
+  }
+
+  private async acquireSharedMultiSlotClientForSessionLocked(
+    { backendId: backend, sessionId }: AcpSessionMetadata,
+    executionMode: ThreadExecutionMode,
+  ): Promise<AcpClientLease> {
     const client = await this.getClient(backend, executionMode);
     const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
-    if (!entry || entry.client !== client || entry.disposePromise) {
+    if (!entry || entry.client !== client || entry.disposalStarted) {
+      const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
       throw new Error(`${label}'s process changed while opening the session. Try again.`);
     }
     await this.claimMultiSlotSession(backend, sessionId, entry);
-    return this.leaseClient(client);
+    return this.leaseClient(client, entry, sessionId);
   }
 
   private async claimMultiSlotSession(
@@ -3357,6 +3404,11 @@ export class AcpBackendAdapter {
     if (source === target) return;
     if (this.closed) throw new Error("ACP backend adapter is closed");
     const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
+    const lease = source?.leases?.get(sessionId);
+    if (lease && source && !source.disposalStarted && !source.client.disconnected) {
+      lease.drained ??= Promise.withResolvers<void>();
+      throw new AcpSessionTransferBusyError(lease.drained.promise, label);
+    }
     const ownerKey = multiSlotOwnerKey(backend, sessionId);
     this.multiSlotTransfers.add(ownerKey);
     let released: AcpClientEntry | undefined;
@@ -3365,7 +3417,7 @@ export class AcpBackendAdapter {
         if (target.client.supportsSessionLoad?.() !== true) {
           throw new Error(`This ${label} runtime cannot load the session in another process.`);
         }
-        if (source.disposePromise || source.client.disconnected) {
+        if (source.disposalStarted || source.client.disconnected) {
           await this.disposeAcpClient(source);
         } else {
           if (!source.client.closeSessionForTransfer) {
@@ -3376,7 +3428,7 @@ export class AcpBackendAdapter {
         }
       }
       if (this.closed) throw new Error("ACP backend adapter is closed");
-      this.multiSlotSessionOwners.set(ownerKey, target);
+      this.setMultiSlotSessionOwner(backend, sessionId, target);
     } finally {
       this.multiSlotTransfers.delete(ownerKey);
     }
@@ -3438,6 +3490,7 @@ export class AcpBackendAdapter {
       supportsSessionLoad: acpRuntimeSupportsSessionLoad(
         agent.runtimeCapabilities,
       ),
+      sharedSlot: slot,
     };
     entry.promise = (async () => {
       await client.initialize();
@@ -4207,6 +4260,8 @@ export class AcpBackendAdapter {
   }
 
   private disposeAcpClient(entry: AcpClientEntry): Promise<void> {
+    // A failed reap leaves the entry fenced until a later attempt confirms exit.
+    entry.disposalStarted = true;
     entry.disposePromise ??= Promise.resolve().then(async () => {
       try {
         await entry.client.dispose();
@@ -4215,11 +4270,20 @@ export class AcpBackendAdapter {
       }
       const backend = this.ownedAcpClients.get(entry);
       this.ownedAcpClients.delete(entry);
-      if (backend && usesMultiSlotAccess(backend)) {
-        for (const [ownerKey, owner] of this.multiSlotSessionOwners) {
-          if (owner === entry) this.multiSlotSessionOwners.delete(ownerKey);
+      if (entry.poolKey && this.environmentFronts.get(entry.poolKey) === entry) {
+        this.environmentFronts.delete(entry.poolKey);
+      }
+      if (backend) {
+        for (const sessionId of entry.claimedSessions ?? []) {
+          this.setMultiSlotSessionOwner(backend, sessionId);
+        }
+        for (const sessionId of entry.environmentSessions ?? []) {
+          const route = this.environmentClients.get(JSON.stringify([backend, sessionId]));
+          if (route?.entry === entry) route.entry = undefined;
         }
       }
+      entry.environmentSessions?.clear();
+      entry.claimedSessions?.clear();
     }).catch((error: unknown) => {
       entry.disposePromise = undefined;
       throw error;
@@ -4262,7 +4326,7 @@ export class AcpBackendAdapter {
     const environmentClient = this.environmentClients.get(JSON.stringify([backend, sessionId]));
     // A released environment process no longer owns the session; its next
     // request starts or joins one.
-    if (environmentClient && !environmentClient.entry.disposePromise) {
+    if (environmentClient?.entry && !environmentClient.entry.disposalStarted) {
       return environmentClient.entry;
     }
     const current = this.acpClients.get(backend);
@@ -5303,7 +5367,6 @@ export class AcpBackendAdapter {
       state = {
         backend,
         sessionId,
-        ...(client ? { client } : {}),
         tracker: new AcpSubAgentTracker(),
         recordedKeys: new Map(),
         publishedActivities: new Map(),
@@ -5312,10 +5375,26 @@ export class AcpBackendAdapter {
         consecutiveFlushFailures: 0,
       };
       this.subAgentSessions.set(key, state);
-    } else if (client && state.client !== client) {
+    }
+    if (client && state.client !== client) {
+      this.unlinkSubAgentSession(key, state.client);
       state.client = client;
+      const keys = this.subAgentSessionKeysByClient.get(client) ?? new Set<string>();
+      keys.add(key);
+      this.subAgentSessionKeysByClient.set(client, keys);
     }
     return state;
+  }
+
+  private unlinkSubAgentSession(key: string, client?: AcpRuntimeClient): void {
+    if (!client) return;
+    const keys = this.subAgentSessionKeysByClient.get(client);
+    if (keys?.delete(key) && keys.size === 0) this.subAgentSessionKeysByClient.delete(client);
+  }
+
+  private deleteSubAgentSession(key: string): void {
+    this.unlinkSubAgentSession(key, this.subAgentSessions.get(key)?.client);
+    this.subAgentSessions.delete(key);
   }
 
   private notifyAcpSessionTurnStarted(
@@ -5327,13 +5406,8 @@ export class AcpBackendAdapter {
     if (!this.options.recordSubAgents) {
       return;
     }
-    const state = this.subAgentSessions.get(`${backend}:${sessionId}`);
-    if (!state) {
-      return;
-    }
-    if (client && state.client !== client) {
-      state.client = client;
-    }
+    if (!this.subAgentSessions.has(`${backend}:${sessionId}`)) return;
+    const state = this.getOrCreateSubAgentSession(backend, sessionId, client);
     const dirty = state.lastTurnId !== turnId ? state.tracker.onTurnStarted(turnId) : false;
     state.lastTurnId = turnId;
     if (dirty) {
@@ -5365,10 +5439,7 @@ export class AcpBackendAdapter {
     if (!existing && (!isRelevantUpdate || !isAcpSubAgentRelevantUpdate(params.update))) {
       return;
     }
-    const state = existing ?? this.getOrCreateSubAgentSession(params.backend, params.sessionId, params.client);
-    if (params.client && state.client !== params.client) {
-      state.client = params.client;
-    }
+    const state = this.getOrCreateSubAgentSession(params.backend, params.sessionId, params.client);
     let dirty = false;
     if (params.turnId && state.lastTurnId && state.lastTurnId !== params.turnId) {
       dirty = state.tracker.onTurnStarted(params.turnId) || dirty;
@@ -5459,16 +5530,14 @@ export class AcpBackendAdapter {
     status: "cancelled" | "failure",
   ): Promise<void> {
     const flushes: Array<Promise<void>> = [];
-    for (const [key, state] of [...this.subAgentSessions]) {
-      if (state.client !== client) {
-        continue;
-      }
+    for (const key of this.subAgentSessionKeysByClient.get(client) ?? []) {
+      const state = this.subAgentSessions.get(key)!;
       if (state.tracker.endRunningSubAgents(status) || state.flushTimer !== undefined) {
         this.drainAcpSessionSubAgentFlush(state);
       }
       this.publishAcpSubAgentActivity(state);
       flushes.push(state.flushChain);
-      this.subAgentSessions.delete(key);
+      this.deleteSubAgentSession(key);
     }
     if (flushes.length > 0) {
       await Promise.allSettled(flushes);
@@ -5483,7 +5552,7 @@ export class AcpBackendAdapter {
       }
       this.publishAcpSubAgentActivity(state);
       flushes.push(state.flushChain);
-      this.subAgentSessions.delete(key);
+      this.deleteSubAgentSession(key);
     }
     return flushes;
   }
