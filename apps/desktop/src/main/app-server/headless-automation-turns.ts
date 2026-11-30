@@ -34,13 +34,13 @@ import { buildHeadlessAutomationTurnKey } from "./thread-turn-keys";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
-export type HeadlessAutomationTurnsHost = Pick<RegistryHostPorts,
+export interface HeadlessAutomationTurnsHost extends Pick<RegistryHostPorts,
   "admitNewThreadModelSettings" | "assertNotBootstrap" | "assertThreadOwnership" | "getCachedThreadSummary" | "getClient"
   | "resolveThreadEnvironmentCwd" | "withArchiveWorkspaceWrite"
-> & {
+> {
   /** Admits automation turns against a Git action holding their checkout. */
   readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
-};
+}
 
 type HeadlessAutomationTurn = {
   agentThreadId: string;
