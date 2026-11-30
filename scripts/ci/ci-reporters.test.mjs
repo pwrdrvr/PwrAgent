@@ -26,11 +26,11 @@ describe("CI completion reporters", () => {
       const all = Array.from({ length: 4 }, (_, i) => ({ project, moduleId: `/test-${i}` }));
       const selected = all.filter((_, i) => mask & (1 << i));
       class Sequencer {
-        async shard() { return selected; }
+        async shard() { throw new Error("Vitest has already selected the lane"); }
       }
       const reporter = new VitestReporter();
       reporter.onInit({ config: { shard: { index: 1, count: 4 }, sequence: { sequencer: Sequencer } } });
-      await reporter.onTestRunStart(all);
+      await reporter.onTestRunStart(selected);
       const modules = selected.map((specification) => ({
         ...specification,
         errors: () => [],

@@ -67,13 +67,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
   };
 
   const prepare = async (specifications: TestSpecification[]): Promise<void> => {
-    // Global setup precedes the pool's shard selection. Use its sequencer so
-    // only the lane that runs conformance pays for the builds.
-    const { config } = project.vitest;
-    const selected = config.shard
-      ? await new config.sequence.sequencer(project.vitest).shard([...specifications])
-      : specifications;
-    if (!selected.some((spec) => spec.project === project && spec.moduleId === consumer)) return;
+    // Vitest has already selected the shard before global setup and reruns.
+    if (!specifications.some((spec) => spec.project === project && spec.moduleId === consumer)) return;
 
     // Publish in rerun order so a slower older build cannot replace a newer
     // result, including when either build fails.
