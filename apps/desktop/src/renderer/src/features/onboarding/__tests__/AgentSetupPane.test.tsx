@@ -117,4 +117,41 @@ describe("Agent setup pane", () => {
     await act(async () => { focus(); });
     await waitFor(() => expect(desktopApi.listAcpAgents).toHaveBeenCalledTimes(2));
   });
+
+  it("includes Antigravity and uses singular/plural ready headings", async () => {
+    const desktopApi = api({ codexInstalled: true });
+    desktopApi.listAcpAgents = vi.fn(async () => ({
+      fetchedAt: 1,
+      entries: [
+        {
+          backendId: "acp:antigravity" as const,
+          registryId: "antigravity",
+          name: "Antigravity",
+          authors: ["Google"],
+          distributionKind: "local" as const,
+          distributionSource: "antigravity",
+          installable: false,
+          installed: true,
+          installStatus: "installed" as const,
+          authStatus: "authenticated" as const,
+          verificationStatus: "not-applicable" as const,
+          version: "1.0.0",
+          instances: [],
+        },
+      ],
+    }));
+    render(
+      <AgentSetupPane
+        settings={settingsState(true)}
+        desktopApi={desktopApi}
+        onOpenProviderSettings={() => undefined}
+      />,
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Your agents are ready." }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Antigravity", { selector: ".get-started__agent-name" }),
+    ).toBeInTheDocument();
+  });
 });

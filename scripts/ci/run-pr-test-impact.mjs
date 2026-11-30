@@ -49,7 +49,18 @@ if (kind === "unit") {
     // Vitest 5.1.1 sorts explicit specs but leaves sharding to the caller.
     const Sequencer = ctx.config.sequence.sequencer;
     const laneSpecs = ctx.config.shard ? await new Sequencer(ctx).shard(specs) : specs;
+    // An unsharded lane runs every lane's work and overruns the step timeout
+    // (Vitest 5.1.1 stopped sharding explicit specs; see docs/pr-test-impact.md).
+    if (lanes > 1 && laneSpecs.length >= specs.length) {
+      throw new Error(`Lane ${lane} of ${lanes} received all ${specs.length} selected files; the plan was not sharded`);
+    }
+    if (lanes > 1) summary(`Lane ${lane} of ${lanes}: ${laneSpecs.length} test files.`);
     const { testModules, unhandledErrors } = await ctx.runTestSpecifications(laneSpecs);
+    // A second shard inside Vitest would drop files without failing a test.
+    if (testModules.length !== laneSpecs.length) {
+      summary(`Lane ${lane} planned ${laneSpecs.length} test files, but Vitest ran ${testModules.length}.`);
+      process.exitCode ||= 1;
+    }
     // Preserve the CI reporter's distinct test failure code until close.
     if (unhandledErrors.length || testModules.some((module) => !module.ok())) process.exitCode ||= 1;
   } finally {

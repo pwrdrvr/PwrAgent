@@ -24,7 +24,7 @@ import type {
   CodexEnvironmentStartupFailure,
   CreatedThreadEnvironmentReport,
 } from "./agent";
-import type { BackendModelOption } from "./backend";
+import type { BackendModelOption, BackendSummary } from "./backend";
 import type { HandoffInstanceThreadToolArgs, HandoffInstanceThreadResult } from "./thread-instance-handoff";
 
 export const PWRAGENT_FEDERATION_OPERATION_NAMES = [
@@ -208,6 +208,8 @@ export type FederationInstanceBackendSummary = {
   modelOptions?: BackendModelOption[];
   /** The model a new thread gets when none is named. */
   defaultModel?: string;
+  /** Execution modes offered by this provider on the instance. Optional for older responses. */
+  executionModes?: BackendSummary["executionModes"];
 };
 
 export type ListInstanceProjectsResult = {

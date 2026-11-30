@@ -28,6 +28,20 @@ it("runs the CLI's auth login command and keeps its output private", async () =>
     .rejects.toThrow(/^Claude Code sign-in did not finish\. Try again or run the sign-in command in your terminal\.$/);
 });
 
+it("aborts an in-flight Claude Code sign-in with an AbortError", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-login-abort-"));
+  roots.push(root);
+  const executable = path.join(root, "claude-login-hang.cjs");
+  await writeFile(executable, `setTimeout(() => {}, 60_000);`);
+  const controller = new AbortController();
+  const promise = signInWithClaudeCode(executable, process.env, controller.signal);
+  setTimeout(() => controller.abort(), 30);
+  await expect(promise).rejects.toMatchObject({
+    name: "AbortError",
+    message: "Claude Code sign-in was cancelled.",
+  });
+});
+
 describe("Claude executable discovery", () => {
   it("selects native Claude launch candidates by header, including extensionless scripts", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-native-"));

@@ -12,6 +12,10 @@ import type {
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
 import type {
+  AntigravityApiBillingAttestation,
+  AntigravityBillingDetectionStatus,
+} from "../antigravity-billing";
+import type {
   DesktopProviderAutomationPolicyEntry,
   DesktopProviderAutomationStatus,
 } from "../provider-automation-policy";
@@ -1859,6 +1863,21 @@ export type DesktopSettingsSnapshot = {
     antigravity: {
       cliPath: DesktopSettingsValue<string>;
       enabled: boolean;
+      /**
+       * Whether the operator disabled Antigravity's automated-invocation
+       * restriction under an API-rate billing attestation (`[acp_agents.antigravity]`).
+       */
+      automationRestrictionDisabled?: boolean;
+      /**
+       * Structured API-rate billing attestation persisted under
+       * `[acp_agents.antigravity.api_billing_attestation]`.
+       */
+      apiBillingAttestation?: AntigravityApiBillingAttestation;
+      /**
+       * Main-process session-cached Antigravity billing mode detection status
+       * (never persisted to disk; refreshed only on login change or Settings action).
+       */
+      billingStatus?: AntigravityBillingDetectionStatus;
     };
     gemini: {
       /**
@@ -2250,6 +2269,9 @@ export type DesktopSettingsConfigPatch = {
     antigravity?: {
       cliPath?: string;
       enabled?: boolean;
+      automationRestrictionDisabled?: boolean;
+      /** Pass `null` to clear the persisted API-rate billing attestation. */
+      apiBillingAttestation?: AntigravityApiBillingAttestation | null;
     };
     gemini?: {
       cliPath?: string;

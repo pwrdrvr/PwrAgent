@@ -115,9 +115,10 @@ it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)
     projectKey: "/fixture/known", linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
     inbox: { inInbox: false }, updatedAt: 1 };
   const newcomer = { ...seed, id: "new", title: "New", updatedAt: 2 };
-  const verified = Promise.withResolvers<void>();
+  let reconciled = Promise.withResolvers<void>();
   source.registry.publishLocalEvent = async (event) => {
-    if (event.notification.method === "navigation/invalidated") verified.resolve();
+    if (event.notification.method === "navigation/invalidated"
+      && event.notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
   };
   source.registry.getCachedNavigationThread = ({ threadId }) => threadId === newcomer.id ? newcomer : seed;
   source.listThreads.mockResolvedValue([seed]);
@@ -131,13 +132,15 @@ it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)
   using checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockImplementation(async (paths) =>
     paths.map(() => ({ directories: [checkoutDirectory] })));
   using targeted = vi.spyOn(checkoutStore, "readNavigationCheckout").mockImplementation(async () => ({ directories: [checkoutDirectory] }));
+  using _projects = vi.spyOn(worktreeProjects, "resolveNavigationWorktreeProjects")
+    .mockImplementation(async (directories) => ({ directories }));
   using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
     const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
     return { threads, directories: buildDirectorySummaries({ threads }) };
   });
   using directories = vi.spyOn(mocks.store, "readNavigationQueryDirectories");
   await read();
-  await verified.promise;
+  await reconciled.promise;
   const initial = await read();
   checkout.mockClear();
   joined.mockClear();
@@ -146,17 +149,15 @@ it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)
     checkoutDirectory = { id: "/fixture", kind: "local", path: "/fixture", label: "Fixture" };
     const checked = Promise.withResolvers<{ directories: typeof seed.linkedDirectories }>();
     targeted.mockReturnValueOnce(checked.promise);
+    reconciled = Promise.withResolvers<void>();
     emit({ method: "thread/started", params: { thread: newcomer } });
     try {
       expect(await read()).toBe(initial);
     } finally {
       checked.resolve({ directories: [checkoutDirectory] });
     }
-    let started = await read();
-    for (let attempt = 0; attempt < 20 && started.directories[0]?.path !== "/fixture"; attempt++) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      started = await read();
-    }
+    await reconciled.promise;
+    const started = await read();
     expect(started.directories.map(({ path, threadKeys }) => [path, [...threadKeys].sort()]))
       .toEqual([["/fixture", ["codex:new", "codex:seed"]]]);
     expect(targeted).toHaveBeenCalledExactlyOnceWith(path.resolve("/fixture/known"));

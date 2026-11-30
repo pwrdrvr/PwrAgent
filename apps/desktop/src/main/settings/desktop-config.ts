@@ -60,7 +60,12 @@ import {
 import { GITHUB_ENTERPRISE_HOSTS_CONFLICT, isGithubEnterpriseLogin, mergeGithubEnterpriseHosts, normalizeGithubEnterpriseHost, validateGithubEnterpriseHosts } from "@pwragent/shared/github-enterprise-hosts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import {
+  normalizeAntigravityApiBillingAttestation,
+  type AntigravityApiBillingAttestation,
+} from "@pwragent/shared/antigravity-billing";
 import { validateCodexConfigOverrides } from "./codex-config-overrides";
+import { requireAntigravityApiBillingAttestation } from "./antigravity-automation-safety";
 import { requireMessagingSafetyAcknowledgment } from "./messaging-safety";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
@@ -449,6 +454,8 @@ export type DesktopSettingsConfig = {
     antigravity?: {
       cliPath?: string;
       enabled?: boolean;
+      automationRestrictionDisabled?: boolean;
+      apiBillingAttestation?: AntigravityApiBillingAttestation;
     };
     gemini?: {
       cliPath?: string;
@@ -680,16 +687,29 @@ export function applyDesktopSettingsPatch(
     && tables[`messaging.${edit.path[1]}`]?.enabled !== true,
   );
   let next = applyTomlEdits(source, edits);
+  let savedTablesCache: TomlTables | undefined;
+  const readSavedTables = (): TomlTables => {
+    savedTablesCache ??= parseTomlTables(next, configPath);
+    return savedTablesCache;
+  };
   if (newProviderEnables.length > 0) {
     // Duplicate-key repair can remove the timestamp that the source reader
     // found. Use the rendered file, which also includes any new record.
-    const savedTables = parseTomlTables(next, configPath);
+    const savedTables = readSavedTables();
     const acknowledgment = readMessagingAcknowledgment(savedTables["general.messaging_acknowledgment"]);
     if (!acknowledgment && options?.omitUnacknowledgedProviderEnables) {
       next = applyTomlEdits(source, edits.filter((edit) => !newProviderEnables.includes(edit)));
+      savedTablesCache = undefined;
     } else {
       requireMessagingSafetyAcknowledgment(acknowledgment?.acknowledgedAt);
     }
+  }
+  const touchesAntigravityAutomation =
+    patch.models?.providerAutomationPolicies !== undefined
+    || patch.acpAgents?.antigravity?.automationRestrictionDisabled !== undefined
+    || patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined;
+  if (touchesAntigravityAutomation) {
+    validateAntigravityAutomationPatch(patch, tables, readSavedTables);
   }
   if (next === source) {
     return { changed: false, text: source };
@@ -2315,34 +2335,11 @@ export function desktopSettingsPatchToEdits(
       : { op: "deleteTableArray", path: ["models", "auto_compaction"] });
   }
   if (patch.models?.providerAutomationPolicies !== undefined) {
-    // `[[models.provider_automation_policies]]`: a new key with no legacy
-    // shape. Pure default entries (`inherit_policy` with no attestation) are
-    // omitted so the file stores only explicit overrides or attestations.
-    const normalized = normalizeProviderAutomationPolicies(
+    appendProviderAutomationPolicyEdits(
+      edits,
       patch.models.providerAutomationPolicies,
-    );
-    const entries = Object.values(normalized).map((entry) => ({
-      provider: entry.provider,
-      mode: entry.mode,
-      ...(entry.attestation
-        ? {
-            attestation_acknowledged_at: entry.attestation.acknowledgedAt,
-            attestation_confirmed_at: entry.attestation.confirmedAt,
-            attestation_policy_version: entry.attestation.policyVersion,
-          }
-        : {}),
-    }));
-    edits.push(
-      entries.length
-        ? {
-            op: "setTableArray",
-            path: ["models", "provider_automation_policies"],
-            value: entries,
-          }
-        : {
-            op: "deleteTableArray",
-            path: ["models", "provider_automation_policies"],
-          },
+      patch.acpAgents?.antigravity,
+      currentTables,
     );
   }
   if (patch.models?.decisionModels !== undefined) {
@@ -2421,12 +2418,12 @@ export function desktopSettingsPatchToEdits(
     }
   }
   if (patch.acpAgents) {
-    for (const registryId of ["antigravity", "gemini", "grok", "kimi", "qwen"] as const) {
-      const agent = patch.acpAgents[registryId];
-      if (!agent) continue;
-      set(["acp_agents", registryId, "cli_path"], agent.cliPath);
-      set(["acp_agents", registryId, "enabled"], agent.enabled);
-    }
+    appendAcpAgentsPatchEdits(
+      edits,
+      patch.acpAgents,
+      patch.models?.providerAutomationPolicies !== undefined,
+      currentTables,
+    );
   }
 
   if (patch.git?.backgroundPrPolling !== undefined) {
@@ -2657,6 +2654,88 @@ function normalizeDesktopConfig(
   const decision = tables["models.decision"];
   const openaiDecisions = tables["models.openai_decisions"];
   const acpAgentsAntigravity = tables["acp_agents.antigravity"];
+  const acpAgentsAntigravityAttestation = readAntigravityApiBillingAttestation(
+    tables["acp_agents.antigravity.api_billing_attestation"],
+  );
+  const rawProviderAutomationPolicies = readProviderAutomationPolicies(
+    models?.provider_automation_policies,
+  );
+  const antigravityAutomationRestrictionDisabled =
+    readBoolean(acpAgentsAntigravity?.automation_restriction_disabled);
+  const rawAntigravityPolicy = rawProviderAutomationPolicies?.["acp:antigravity"];
+  const antigravityPolicyExplicitlyRestricts =
+    (rawAntigravityPolicy !== undefined && rawAntigravityPolicy.mode !== "allow")
+    || hasExplicitNonAllowAntigravityPolicyRow(models?.provider_automation_policies);
+  const antigravityAllowed =
+    antigravityAutomationRestrictionDisabled === false
+    || antigravityPolicyExplicitlyRestricts
+      ? false
+      : antigravityAutomationRestrictionDisabled === true
+        || rawAntigravityPolicy?.mode === "allow";
+  const validPolicyAttestation =
+    rawAntigravityPolicy?.mode === "allow"
+      ? normalizeAntigravityApiBillingAttestation(rawAntigravityPolicy.attestation, 1)
+      : undefined;
+  const resolvedAntigravityAttestation = antigravityAllowed
+    ? (acpAgentsAntigravityAttestation ?? validPolicyAttestation)
+    : undefined;
+  const resolvedProviderAutomationPolicies = (() => {
+    if (
+      !antigravityAllowed
+      && (
+        rawAntigravityPolicy?.mode === "allow"
+        || rawAntigravityPolicy?.attestation !== undefined
+        || rawAntigravityPolicy?.mode === "inherit_policy"
+      )
+    ) {
+      // Fail closed: explicit `automation_restriction_disabled = false` or any
+      // non-allow mode strips stale Antigravity attestations and overrides any
+      // stale `mode = "allow"` row in the policy table.
+      const next: ProviderAutomationPolicyTable = {
+        ...(rawProviderAutomationPolicies ?? {}),
+      };
+      if (rawAntigravityPolicy?.mode === "require_human_dispatch") {
+        next["acp:antigravity"] = {
+          provider: "acp:antigravity",
+          mode: "require_human_dispatch",
+        };
+      } else {
+        delete next["acp:antigravity"];
+      }
+      const normalized = normalizeProviderAutomationPolicies(next);
+      return Object.keys(normalized).length > 0 ? normalized : undefined;
+    }
+    if (antigravityAllowed && !rawAntigravityPolicy) {
+      return normalizeProviderAutomationPolicies({
+        ...(rawProviderAutomationPolicies ?? {}),
+        "acp:antigravity": {
+          provider: "acp:antigravity",
+          mode: "allow",
+          ...(resolvedAntigravityAttestation
+            ? { attestation: resolvedAntigravityAttestation }
+            : {}),
+        },
+      });
+    }
+    if (antigravityAllowed && rawAntigravityPolicy?.mode === "allow") {
+      return normalizeProviderAutomationPolicies({
+        ...(rawProviderAutomationPolicies ?? {}),
+        "acp:antigravity": {
+          provider: "acp:antigravity",
+          mode: "allow",
+          ...(resolvedAntigravityAttestation
+            ? { attestation: resolvedAntigravityAttestation }
+            : {}),
+        },
+      });
+    }
+    return rawProviderAutomationPolicies;
+  })();
+  const resolvedAntigravityRestrictionDisabled = antigravityAllowed
+    ? true
+    : antigravityAutomationRestrictionDisabled !== undefined
+      ? false
+      : undefined;
   const acpAgentsGemini = tables["acp_agents.gemini"];
   const acpAgentsGrok = tables["acp_agents.grok"];
   const acpAgentsKimi = tables["acp_agents.kimi"];
@@ -3077,9 +3156,7 @@ function normalizeDesktopConfig(
       ),
       taskMonitorModels: readTaskMonitorModels(models?.task_monitor_models),
       autoCompaction: readAutoCompactionRules(models?.auto_compaction),
-      providerAutomationPolicies: readProviderAutomationPolicies(
-        models?.provider_automation_policies,
-      ),
+      providerAutomationPolicies: resolvedProviderAutomationPolicies,
       decisionModels: normalizeDecisionModelSettings({
         model: decision?.model,
         cameraCues: decision?.camera_cues,
@@ -3130,6 +3207,8 @@ function normalizeDesktopConfig(
       antigravity: {
         cliPath: readString(acpAgentsAntigravity?.cli_path),
         enabled: readBoolean(acpAgentsAntigravity?.enabled),
+        automationRestrictionDisabled: resolvedAntigravityRestrictionDisabled,
+        apiBillingAttestation: resolvedAntigravityAttestation,
       },
       gemini: {
         cliPath: readString(acpAgentsGemini?.cli_path),
@@ -4164,6 +4243,314 @@ function readMessagingAcknowledgment(
   if (!acknowledgedAt) return undefined;
   const providers = readStringArray(table.providers) ?? [];
   return { acknowledgedAt, providers };
+}
+
+function readAntigravityApiBillingAttestation(
+  table: Record<string, TomlScalar> | undefined,
+): AntigravityApiBillingAttestation | undefined {
+  if (!table) return undefined;
+  return normalizeAntigravityApiBillingAttestation(
+    {
+      acknowledgedAt: readString(table.acknowledged_at),
+      confirmedAt: readString(table.confirmed_at),
+      policyVersion: readNumber(table.policy_version),
+    },
+    1,
+  );
+}
+
+function pushProviderAutomationPolicyTableEdits(
+  edits: TomlEdit[],
+  policies: ProviderAutomationPolicyTable,
+): ProviderAutomationPolicyTable {
+  const normalized = normalizeProviderAutomationPolicies(policies);
+  const entries = Object.values(normalized).map((entry) => ({
+    provider: entry.provider,
+    mode: entry.mode,
+    ...(entry.attestation
+      ? {
+          attestation_acknowledged_at: entry.attestation.acknowledgedAt,
+          attestation_confirmed_at: entry.attestation.confirmedAt,
+          attestation_policy_version: entry.attestation.policyVersion,
+        }
+      : {}),
+  }));
+  edits.push(
+    entries.length
+      ? {
+          op: "setTableArray",
+          path: ["models", "provider_automation_policies"],
+          value: entries,
+        }
+      : {
+          op: "deleteTableArray",
+          path: ["models", "provider_automation_policies"],
+        },
+  );
+  return normalized;
+}
+
+function pushAntigravityAttestationEdits(
+  edits: TomlEdit[],
+  attestation: AntigravityApiBillingAttestation | null,
+): void {
+  if (attestation === null) {
+    edits.push({
+      op: "delete",
+      path: ["acp_agents", "antigravity", "api_billing_attestation", "acknowledged_at"],
+    });
+    edits.push({
+      op: "delete",
+      path: ["acp_agents", "antigravity", "api_billing_attestation", "confirmed_at"],
+    });
+    edits.push({
+      op: "delete",
+      path: ["acp_agents", "antigravity", "api_billing_attestation", "policy_version"],
+    });
+    return;
+  }
+  edits.push({
+    op: "set",
+    path: ["acp_agents", "antigravity", "api_billing_attestation", "acknowledged_at"],
+    value: attestation.acknowledgedAt,
+  });
+  edits.push({
+    op: "set",
+    path: ["acp_agents", "antigravity", "api_billing_attestation", "confirmed_at"],
+    value: attestation.confirmedAt,
+  });
+  edits.push({
+    op: "set",
+    path: ["acp_agents", "antigravity", "api_billing_attestation", "policy_version"],
+    value: attestation.policyVersion,
+  });
+}
+
+function hasExplicitNonAllowAntigravityPolicyRow(
+  value: TomlScalar | undefined,
+): boolean {
+  if (!Array.isArray(value)) return false;
+  let lastMode: string | undefined;
+  for (const item of value) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    if (item.provider !== "acp:antigravity") continue;
+    if (typeof item.mode === "string") {
+      lastMode = item.mode;
+    }
+  }
+  return lastMode === "require_human_dispatch" || lastMode === "inherit_policy";
+}
+
+function isAntigravityCurrentlyAllowed(tables: TomlTables): boolean {
+  const rawDisabled = readBoolean(
+    tables["acp_agents.antigravity"]?.automation_restriction_disabled,
+  );
+  const rawPolicy = readProviderAutomationPolicies(
+    tables.models?.provider_automation_policies,
+  )?.["acp:antigravity"];
+  if (rawDisabled === false) return false;
+  if (
+    (rawPolicy !== undefined && rawPolicy.mode !== "allow")
+    || hasExplicitNonAllowAntigravityPolicyRow(
+      tables.models?.provider_automation_policies,
+    )
+  ) {
+    return false;
+  }
+  return rawDisabled === true || rawPolicy?.mode === "allow";
+}
+
+function validateAntigravityAutomationPatch(
+  patch: DesktopSettingsConfigPatch,
+  currentTables: TomlTables,
+  readSavedTables: () => TomlTables,
+): void {
+  if (
+    patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined
+    && patch.acpAgents.antigravity.apiBillingAttestation !== null
+  ) {
+    requireAntigravityApiBillingAttestation(
+      patch.acpAgents.antigravity.apiBillingAttestation,
+    );
+  }
+  const savedTables = readSavedTables();
+  const savedDisabled = readBoolean(
+    savedTables["acp_agents.antigravity"]?.automation_restriction_disabled,
+  );
+  const savedPolicy = readProviderAutomationPolicies(
+    savedTables.models?.provider_automation_policies,
+  )?.["acp:antigravity"];
+  if (savedDisabled !== true && savedPolicy?.mode !== "allow") {
+    return;
+  }
+  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
+  if (!wasAllowed) {
+    // Transitioning from restricted to allowed/disabled requires the incoming
+    // patch itself to supply a valid attestation; never resurrect an orphaned
+    // or inactive on-disk attestation.
+    const patchPolicy = patch.models?.providerAutomationPolicies?.["acp:antigravity"];
+    const patchAttestation =
+      patch.acpAgents?.antigravity?.apiBillingAttestation
+      ?? (patchPolicy?.mode === "allow" ? patchPolicy.attestation : undefined);
+    requireAntigravityApiBillingAttestation(patchAttestation);
+    return;
+  }
+  const savedAttestation =
+    readAntigravityApiBillingAttestation(
+      savedTables["acp_agents.antigravity.api_billing_attestation"],
+    )
+    ?? (
+      savedPolicy?.mode === "allow"
+        ? normalizeAntigravityApiBillingAttestation(savedPolicy.attestation, 1)
+        : undefined
+    );
+  requireAntigravityApiBillingAttestation(savedAttestation);
+}
+
+function appendProviderAutomationPolicyEdits(
+  edits: TomlEdit[],
+  policies: ProviderAutomationPolicyTable,
+  antigravityPatch: NonNullable<DesktopSettingsConfigPatch["acpAgents"]>["antigravity"],
+  currentTables: TomlTables,
+): void {
+  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
+  const sanitized: ProviderAutomationPolicyTable = { ...policies };
+  const rawAntigravity = sanitized["acp:antigravity"];
+  if (
+    rawAntigravity
+    && (
+      rawAntigravity.mode !== "allow"
+      || antigravityPatch?.automationRestrictionDisabled === false
+    )
+  ) {
+    if (rawAntigravity.mode === "require_human_dispatch") {
+      sanitized["acp:antigravity"] = {
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      };
+    } else {
+      delete sanitized["acp:antigravity"];
+    }
+  }
+  const normalized = pushProviderAutomationPolicyTableEdits(edits, sanitized);
+  if (
+    antigravityPatch?.automationRestrictionDisabled !== undefined
+    || antigravityPatch?.apiBillingAttestation !== undefined
+  ) {
+    return;
+  }
+  const antigravityEntry = normalized["acp:antigravity"];
+  if (antigravityEntry?.mode === "allow") {
+    edits.push({
+      op: "set",
+      path: ["acp_agents", "antigravity", "automation_restriction_disabled"],
+      value: true,
+    });
+    if (antigravityEntry.attestation) {
+      pushAntigravityAttestationEdits(edits, antigravityEntry.attestation);
+    } else if (!wasAllowed) {
+      // Never inherit an orphaned on-disk attestation when transitioning from
+      // restricted to allow without a new attestation in the patch.
+      pushAntigravityAttestationEdits(edits, null);
+    }
+    return;
+  }
+  if (
+    readBoolean(currentTables["acp_agents.antigravity"]?.automation_restriction_disabled) === true
+    || currentTables["acp_agents.antigravity.api_billing_attestation"] !== undefined
+  ) {
+    edits.push({
+      op: "set",
+      path: ["acp_agents", "antigravity", "automation_restriction_disabled"],
+      value: false,
+    });
+    pushAntigravityAttestationEdits(edits, null);
+  }
+}
+
+function appendAcpAgentsPatchEdits(
+  edits: TomlEdit[],
+  acpAgents: NonNullable<DesktopSettingsConfigPatch["acpAgents"]>,
+  hasExplicitPolicyPatch: boolean,
+  currentTables: TomlTables,
+): void {
+  for (const registryId of ["antigravity", "gemini", "grok", "kimi", "qwen"] as const) {
+    const agent = acpAgents[registryId];
+    if (!agent) continue;
+    if (agent.cliPath !== undefined) {
+      edits.push({ op: "set", path: ["acp_agents", registryId, "cli_path"], value: agent.cliPath });
+    }
+    if (agent.enabled !== undefined) {
+      edits.push({ op: "set", path: ["acp_agents", registryId, "enabled"], value: agent.enabled });
+    }
+  }
+  const antigravity = acpAgents.antigravity;
+  if (!antigravity) return;
+  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
+  if (antigravity.automationRestrictionDisabled !== undefined) {
+    edits.push({
+      op: "set",
+      path: ["acp_agents", "antigravity", "automation_restriction_disabled"],
+      value: antigravity.automationRestrictionDisabled,
+    });
+  }
+  if (antigravity.apiBillingAttestation !== undefined) {
+    pushAntigravityAttestationEdits(edits, antigravity.apiBillingAttestation);
+  } else if (
+    antigravity.automationRestrictionDisabled === false
+    || (antigravity.automationRestrictionDisabled === true && !wasAllowed)
+  ) {
+    // Re-enabling restriction clears any attestation on disk, and transitioning
+    // from restricted -> disabled without a new attestation clears any orphaned
+    // on-disk attestation rather than resurrecting it.
+    pushAntigravityAttestationEdits(edits, null);
+  }
+  if (
+    hasExplicitPolicyPatch
+    || (
+      antigravity.automationRestrictionDisabled === undefined
+      && antigravity.apiBillingAttestation === undefined
+    )
+  ) {
+    return;
+  }
+  const currentPolicies = readProviderAutomationPolicies(
+    currentTables.models?.provider_automation_policies,
+  ) ?? {};
+  const existingAntigravity = currentPolicies["acp:antigravity"];
+  const existingAttestation = wasAllowed
+    ? (
+        readAntigravityApiBillingAttestation(
+          currentTables["acp_agents.antigravity.api_billing_attestation"],
+        )
+        ?? (existingAntigravity?.mode === "allow" ? existingAntigravity.attestation : undefined)
+      )
+    : undefined;
+  const nextDisabled =
+    antigravity.automationRestrictionDisabled
+    ?? (wasAllowed ? true : false);
+  const nextAttestation =
+    antigravity.apiBillingAttestation === null
+      ? undefined
+      : antigravity.apiBillingAttestation ?? existingAttestation;
+  const nextPolicies: ProviderAutomationPolicyTable = { ...currentPolicies };
+  if (nextDisabled) {
+    nextPolicies["acp:antigravity"] = {
+      provider: "acp:antigravity",
+      mode: "allow",
+      ...(nextAttestation ? { attestation: nextAttestation } : {}),
+    };
+  } else if (existingAntigravity?.mode === "require_human_dispatch") {
+    nextPolicies["acp:antigravity"] = {
+      provider: "acp:antigravity",
+      mode: "require_human_dispatch",
+    };
+  } else {
+    delete nextPolicies["acp:antigravity"];
+  }
+  pushProviderAutomationPolicyTableEdits(edits, nextPolicies);
 }
 
 

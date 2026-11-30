@@ -5,12 +5,16 @@ import type {
   RecentProjectObservation,
 } from "@pwragent/shared/contracts/settings";
 import {
+  addManualProjectChoice,
   checkedProjectPaths,
   isProjectChecked,
   keepListedChoices,
+  mergeManualProjects,
   PRECHECKED_PROJECT_COUNT,
   projectRecencyLabel,
   rankProjectCandidates,
+  selectAllProjects,
+  selectNoProjects,
   splitProjectCandidates,
   type ProjectCandidate,
 } from "../get-started-projects";
@@ -193,5 +197,90 @@ describe("Get started project rules", () => {
     expect(projectRecencyLabel(new Date(2026, 10, 21, 22, 0).getTime(), now)).toBe("Yesterday");
     expect(projectRecencyLabel(new Date(2026, 10, 20, 23, 59).getTime(), now)).toBe("2 days ago");
     expect(projectRecencyLabel(undefined, now)).toBeUndefined();
+  });
+
+  it("Select all checks every listed and collapsed folder, and Select none unchecks all of them", () => {
+    fc.assert(fc.property(
+      arbInput.chain(({ observations }) => {
+        const keys = rankProjectCandidates(observations).map((candidate) => candidate.key);
+        const toggles: fc.Arbitrary<Array<[string, boolean]>> = keys.length === 0
+          ? fc.constant([])
+          : fc.array(fc.tuple(fc.constantFrom(...keys), fc.boolean()), { maxLength: 20 });
+        return fc.tuple(fc.constant(observations), toggles);
+      }),
+      ([observations, toggles]) => {
+        const candidates = rankProjectCandidates(observations);
+        const initial = new Map(toggles);
+
+        const all = selectAllProjects(candidates, initial);
+        expect(checkedProjectPaths(candidates, all)).toEqual(candidates.map((candidate) => candidate.path));
+
+        const none = selectNoProjects(candidates, all);
+        expect(checkedProjectPaths(candidates, none)).toEqual([]);
+      },
+    ));
+  });
+
+  it("merges manual folders deduplicated across slash spellings and checks them without flipping other rows", () => {
+    fc.assert(fc.property(
+      arbInput,
+      fc.uniqueArray(fc.stringMatching(/^[a-z][a-z0-9-]{0,7}$/), { minLength: 1, maxLength: 4 }),
+      fc.integer({ min: 0, max: 3 }),
+      ({ observations }, manualNames, variant) => {
+        const discovered = rankProjectCandidates(observations);
+        const existingPath = discovered[0]?.path;
+        const manualPaths = [
+          ...(existingPath ? [spell(existingPath, variant)] : []),
+          ...manualNames.map((name) => spell(`/home/manual/${name}`, variant)),
+        ];
+        const merged = mergeManualProjects(discovered, manualPaths);
+
+        // No duplicate keys and monotonic ranks.
+        const keys = merged.map((candidate) => candidate.key);
+        expect(new Set(keys).size).toBe(keys.length);
+        expect(merged.map((candidate) => candidate.rank)).toEqual(merged.map((_, index) => index));
+
+        // Existing rows keep their discovered agent metadata.
+        for (const original of discovered) {
+          const found = merged.find((candidate) => candidate.key === original.key);
+          expect(found?.agents).toEqual(original.agents);
+        }
+
+        // Adding a new manual folder checks it without flipping previously visible rows.
+        const priorChoices = selectNoProjects(discovered);
+        const pickPath = spell(`/home/manual/${manualNames[0]!}`, variant);
+        const { choices: afterAdd, key } = addManualProjectChoice(discovered, priorChoices, pickPath);
+        expect(key).toBe(`/home/manual/${manualNames[0]!}`);
+        const afterMerge = mergeManualProjects(discovered, [pickPath]);
+        const addedRow = afterMerge.find((candidate) => candidate.key === key)!;
+        expect(isProjectChecked(addedRow, afterAdd)).toBe(true);
+        for (const row of afterMerge) {
+          if (row.key !== key) {
+            expect(isProjectChecked(row, afterAdd)).toBe(false);
+          }
+        }
+      },
+    ));
+  });
+
+  it("keeps manually picked folders visible in the top slice even when discovery ranks them past PRECHECKED_PROJECT_COUNT", () => {
+    fc.assert(fc.property(
+      arbInput.filter(({ observations }) => rankProjectCandidates(observations).length > PRECHECKED_PROJECT_COUNT),
+      fc.integer({ min: 0, max: 3 }),
+      ({ observations }, variant) => {
+        const discovered = rankProjectCandidates(observations);
+        const tailCandidate = discovered.at(-1)!;
+        expect(tailCandidate.rank).toBeGreaterThanOrEqual(PRECHECKED_PROJECT_COUNT);
+
+        // Operator explicitly picks an older folder via Add folder… (in any slash spelling).
+        const merged = mergeManualProjects(discovered, [spell(tailCandidate.path, variant)]);
+        const { shown } = splitProjectCandidates(merged);
+        const promoted = shown.find((candidate) => candidate.key === tailCandidate.key);
+        expect(promoted).toBeDefined();
+        // Discovered metadata (agents, recency) is preserved on the promoted row.
+        expect(promoted?.agents).toEqual(tailCandidate.agents);
+        expect(promoted?.lastActiveAt).toBe(tailCandidate.lastActiveAt);
+      },
+    ));
   });
 });

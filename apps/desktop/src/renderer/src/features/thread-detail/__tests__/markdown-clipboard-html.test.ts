@@ -30,6 +30,14 @@ describe("renderMarkdownToClipboardHtml", () => {
     expect(html).not.toContain("**");
   });
 
+  it("ends a bare link at full-width punctuation, as the transcript does", () => {
+    const html = renderMarkdownToClipboardHtml("**文档：https://example.com/docs**。然后继续");
+
+    expect(html).toBe(
+      "<p><strong>文档：<a href=\"https://example.com/docs\">https://example.com/docs</a></strong>。然后继续</p>",
+    );
+  });
+
   it("renders GFM tables and fenced code blocks", () => {
     const html = renderMarkdownToClipboardHtml(
       [

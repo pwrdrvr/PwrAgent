@@ -41,7 +41,11 @@ function snapshot(codexInstalled: boolean): DesktopSettingsSnapshot {
   } as unknown as DesktopSettingsSnapshot;
 }
 
-function acpEntry(registryId: "gemini" | "kimi" | "qwen" | "grok", installed = true): AcpAgentSettingsEntry {
+function acpEntry(
+  registryId: "gemini" | "kimi" | "qwen" | "grok" | "antigravity",
+  installed = true,
+  overrides: Partial<AcpAgentSettingsEntry> = {},
+): AcpAgentSettingsEntry {
   return {
     backendId: `acp:${registryId}`,
     registryId,
@@ -55,6 +59,7 @@ function acpEntry(registryId: "gemini" | "kimi" | "qwen" | "grok", installed = t
     authStatus: "not-required",
     verificationStatus: "not-applicable",
     instances: [],
+    ...overrides,
   };
 }
 
@@ -92,6 +97,9 @@ function api(overrides: Partial<DesktopApi> & { authenticated?: boolean; backend
       authenticated: false,
       loginUrl: "https://auth.example.com/login",
     })),
+    cancelCodexAuthProfileLogin: vi.fn(async () => ({ cancelled: true, profile: "" })),
+    pickDirectoryFromDisk: vi.fn(async () => ({ canceled: true })),
+    antigravitySetup: vi.fn(async () => ({ ok: true, runtime: { status: "not-installed" } })),
     copyText: vi.fn(async () => undefined),
     createPwrAgentProfile: vi.fn(async () => ({})),
     createCodexAuthProfile: vi.fn(async () => ({})),
@@ -574,6 +582,479 @@ describe("Get started", () => {
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Get started" }), { key: "Escape" });
     expect(onDismiss).toHaveBeenCalledWith(false);
   });
+
+  it("hides Start without an agent once an agent is ready and honors withoutAgent in bootstrap mode", async () => {
+    vi.stubEnv("DEV", false);
+    const readyApi = api();
+    renderGetStarted({ desktopApi: readyApi });
+    expect(await screen.findByRole("button", { name: "Start" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Start without an agent" })).not.toBeInTheDocument();
+
+    cleanup();
+    const unreadyApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+    });
+    const { settings, onComplete, onDismiss } = renderGetStarted({
+      desktopApi: unreadyApi,
+      settings: settingsState(false),
+    });
+    const withoutAgent = await screen.findByRole("button", { name: "Start without an agent" });
+    await screen.findByRole("button", { name: "Check again" });
+    fireEvent.click(withoutAgent);
+    await waitFor(() => expect(unreadyApi.openPwrAgentProfile).toHaveBeenCalledWith({ profile: "default" }));
+    expect(settings.writeConfig).not.toHaveBeenCalledWith({ general: { codexProfileModel: "shared" } });
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledWith(true));
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("shows a neutral headline while checking agents and singular/plural ready copy once settled", async () => {
+    const discoveryGate = Promise.withResolvers<{ snapshot: DesktopSettingsSnapshot }>();
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(() => discoveryGate.promise),
+      listBackends: vi.fn(async () => ({ fetchedAt: 1, backends: [] })),
+    });
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    expect(screen.getByRole("heading", { name: "Welcome to PwrAgent" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Set up an agent to start." })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start" })).toHaveAccessibleDescription(
+      "Checking your agents…",
+    );
+
+    await act(async () => {
+      discoveryGate.resolve({ snapshot: snapshot(false) });
+    });
+    expect(await screen.findByRole("heading", { name: "Set up an agent to start." })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start" })).toHaveAccessibleDescription(
+      "Set up one agent to start.",
+    );
+
+    cleanup();
+    renderGetStarted({ desktopApi: api({ backends: [claudeSignedIn] }) });
+    expect(await screen.findByRole("heading", { name: "Your agents are ready." })).toBeInTheDocument();
+  });
+
+  it("surfaces Antigravity with managed install, Google sign-in, and cancel", async () => {
+    let antigravityInstalled = false;
+    let antigravityAuthed = false;
+    const waitResolvers = new Map<string, ReturnType<typeof Promise.withResolvers<{ ok: true }>>>();
+    const antigravitySetup = vi.fn(async (request: { action: string; attemptId?: string; code?: string }) => {
+      switch (request.action) {
+        case "read":
+          return {
+            ok: true as const,
+            runtime: { status: antigravityInstalled ? "installed" : "not-installed" },
+          };
+        case "install":
+          antigravityInstalled = true;
+          return { ok: true as const, runtime: { status: "installed" } };
+        case "start":
+          return { ok: true as const, expiresAt: Date.now() + 300_000 };
+        case "wait": {
+          const gate = Promise.withResolvers<{ ok: true }>();
+          if (request.attemptId) waitResolvers.set(request.attemptId, gate);
+          return gate.promise;
+        }
+        case "submit":
+          antigravityAuthed = true;
+          if (request.attemptId) waitResolvers.get(request.attemptId)?.resolve({ ok: true });
+          return { ok: true as const };
+        case "cancel":
+          if (request.attemptId) waitResolvers.get(request.attemptId)?.resolve({ ok: true });
+          return { ok: true as const };
+        default:
+          return { ok: true as const };
+      }
+    });
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({
+        fetchedAt: 1,
+        entries: [
+          acpEntry("antigravity", antigravityInstalled, {
+            ...(antigravityInstalled && !antigravityAuthed
+              ? { unavailableReason: "Antigravity requires sign-in." }
+              : {}),
+            ...(antigravityAuthed ? { authStatus: "authenticated", version: "1.0.0" } : {}),
+          }),
+        ],
+      })),
+    });
+
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    await screen.findByRole("button", { name: "Check again" });
+    fireEvent.click(screen.getByRole("button", { name: /More agents/ }));
+    const row = agentRow("Antigravity");
+    fireEvent.click(within(row).getByRole("button", { name: "Install Antigravity" }));
+    await waitFor(() => expect(antigravitySetup).toHaveBeenCalledWith({ action: "install" }));
+
+    const signInBtn = await within(agentRow("Antigravity")).findByRole("button", { name: "Sign in with Google" });
+    fireEvent.click(signInBtn);
+    await within(agentRow("Antigravity")).findByLabelText(/Authorization code/i);
+    fireEvent.click(within(agentRow("Antigravity")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(antigravitySetup).toHaveBeenCalledWith(expect.objectContaining({ action: "cancel" })));
+
+    fireEvent.click(within(agentRow("Antigravity")).getByRole("button", { name: "Try again" }));
+    const retryInput = await within(agentRow("Antigravity")).findByLabelText(/Authorization code/i);
+    fireEvent.change(retryInput, { target: { value: "4/auth-code-123" } });
+    fireEvent.click(within(agentRow("Antigravity")).getByRole("button", { name: "Verify code" }));
+    await waitFor(() => expect(antigravitySetup).toHaveBeenCalledWith(expect.objectContaining({
+      action: "submit",
+      code: "4/auth-code-123",
+    })));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start" })).toBeEnabled());
+  });
+
+  it("shows sign-in guidance for unauthenticated ACP agents and error for blocked Gemini CLI", async () => {
+    const blockedReason = "Google ended Gemini CLI access for consumer Google accounts.";
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      listAcpAgents: vi.fn(async () => ({
+        fetchedAt: 1,
+        entries: [
+          acpEntry("grok", true, { lastDiscoveryError: "json-rpc error (-32000): Authentication required" }),
+          acpEntry("qwen", true, { lastDiscoveryError: "Authentication required" }),
+          acpEntry("gemini", true, { unavailableReason: blockedReason }),
+        ],
+      })),
+    });
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    await screen.findByRole("heading", { name: "Set up an agent to start." });
+    expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+
+    const grokRow = agentRow("Grok Build");
+    expect(grokRow).toHaveTextContent("Needs sign-in");
+    fireEvent.click(within(grokRow).getByRole("button", { name: "Sign in" }));
+    expect(within(grokRow).getByText("'grok' login")).toBeInTheDocument();
+
+    const qwenRow = agentRow("Qwen Code");
+    expect(qwenRow).toHaveTextContent("Needs sign-in");
+    fireEvent.click(within(qwenRow).getByRole("button", { name: "Sign in" }));
+    expect(within(qwenRow).getAllByText(/\/auth/).length).toBeGreaterThanOrEqual(2);
+
+    const geminiRow = agentRow("Gemini CLI");
+    expect(geminiRow).toHaveTextContent("Can’t start");
+    expect(geminiRow).toHaveTextContent(blockedReason);
+  });
+
+  it("wires Cancel, inline error, terminal fallback, and native install commands for Claude Code and real cancel for Codex", async () => {
+    const onCancel = vi.fn();
+    const claudeSignIn: ClaudeSignInControls = {
+      signingIn: true,
+      onSignIn: vi.fn(async () => undefined),
+      onCancel,
+    };
+    const desktopApi = api({
+      authenticated: false,
+      backends: [{
+        kind: "claude",
+        label: "Claude Code",
+        available: true,
+        claude: { executable: "/usr/local/bin/claude", source: "system", authStatus: "sign-in-required" },
+      } as BackendSummary],
+    });
+    const { rerender } = render(
+      <GetStarted
+        isReplay={false}
+        desktopApi={desktopApi}
+        settings={settingsState(true)}
+        bootInfo={firstRun}
+        claudeSignIn={claudeSignIn}
+        onComplete={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    await screen.findByRole("button", { name: "Check again" });
+
+    // Claude Cancel button while signing in.
+    fireEvent.click(within(agentRow("Claude Code")).getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledOnce();
+
+    // Claude inline error + expandable terminal fallback command.
+    rerender(
+      <GetStarted
+        isReplay={false}
+        desktopApi={desktopApi}
+        settings={settingsState(true)}
+        bootInfo={firstRun}
+        claudeSignIn={{
+          signingIn: false,
+          onSignIn: vi.fn(async () => undefined),
+          onCancel,
+          error: "Browser did not complete sign-in.",
+        }}
+        onComplete={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    const claudeRow = agentRow("Claude Code");
+    expect(within(claudeRow).getByRole("alert")).toHaveTextContent("Browser did not complete sign-in.");
+    fireEvent.click(within(claudeRow).getByRole("button", { name: "Sign in in terminal instead" }));
+    expect(within(claudeRow).getByText("claude auth login")).toBeInTheDocument();
+
+    // Codex Cancel cancels main-process login session.
+    const codexRow = agentRow("Codex");
+    fireEvent.click(within(codexRow).getByRole("button", { name: "Sign in with ChatGPT" }));
+    const cancelCodex = await within(codexRow).findByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelCodex);
+    await waitFor(() => expect(desktopApi.cancelCodexAuthProfileLogin).toHaveBeenCalledWith({ profile: "" }));
+
+    // Native Claude Code install command when not installed.
+    cleanup();
+    renderGetStarted({ desktopApi: api({ backends: [] }) });
+    await screen.findByRole("button", { name: "Check again" });
+    const missingClaudeRow = agentRow("Claude Code");
+    fireEvent.click(within(missingClaudeRow).getByRole("button", { name: "Install" }));
+    expect(within(missingClaudeRow).getByText("curl -fsSL https://claude.ai/install.sh | bash")).toBeInTheDocument();
+  });
+
+  it("uses plain language in DismissConfirmModal on unnamed first run without profile or CLI jargon", async () => {
+    const desktopApi = api();
+    renderGetStarted({ desktopApi });
+    await screen.findByRole("button", { name: "Check again" });
+    fireEvent.click(screen.getByRole("button", { name: "Close setup" }));
+    const dialog = screen.getByRole("dialog", { name: "Skip setup?" });
+    expect(dialog).not.toHaveTextContent("~/.codex");
+    expect(dialog).not.toHaveTextContent("--profile");
+    expect(dialog).not.toHaveTextContent("default");
+    expect(dialog).toHaveTextContent(/connect a coding agent later in Settings/i);
+  });
+
+  it("cancels an in-flight Codex login on unmount and guards rapid Antigravity install clicks", async () => {
+    const installGate = Promise.withResolvers<{ ok: true; runtime: { status: "installed" } }>();
+    const antigravitySetup = vi.fn(async (request: { action: string }) => {
+      if (request.action === "read") return { ok: true as const, runtime: { status: "not-installed" } };
+      if (request.action === "install") return installGate.promise;
+      return { ok: true as const };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({ fetchedAt: 1, entries: [acpEntry("antigravity", false)] })),
+    });
+    renderGetStarted({ desktopApi });
+    await screen.findByRole("button", { name: "Check again" });
+
+    // Rapid double-click on Install Antigravity must only dispatch one install IPC.
+    fireEvent.click(screen.getByRole("button", { name: /More agents/ }));
+    const installBtn = within(agentRow("Antigravity")).getByRole("button", { name: "Install Antigravity" });
+    fireEvent.click(installBtn);
+    fireEvent.click(installBtn);
+    const installCalls = antigravitySetup.mock.calls.filter(([req]) => req.action === "install");
+    expect(installCalls).toHaveLength(1);
+    installGate.resolve({ ok: true, runtime: { status: "installed" } });
+
+    // Starting Codex sign-in then unmounting GetStarted cancels the main-process login child.
+    fireEvent.click(within(agentRow("Codex")).getByRole("button", { name: "Sign in with ChatGPT" }));
+    await within(agentRow("Codex")).findByRole("button", { name: "Cancel" });
+    cleanup();
+    expect(desktopApi.cancelCodexAuthProfileLogin).toHaveBeenCalledWith({ profile: "" });
+  });
+
+  it("does not re-render GetStarted every second while Antigravity sign-in counts down and stops its timer on expiry", async () => {
+    const waitGate = Promise.withResolvers<{ ok: true }>();
+    const antigravitySetup = vi.fn(async (request: { action: string }) => {
+      if (request.action === "read") return { ok: true as const, runtime: { status: "installed" } };
+      if (request.action === "start") {
+        return { ok: true as const, expiresAt: Date.now() + 3_000 };
+      }
+      if (request.action === "wait") return waitGate.promise;
+      return { ok: true as const };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({
+        fetchedAt: 1,
+        entries: [acpEntry("antigravity", true, { unavailableReason: "Antigravity requires sign-in." })],
+      })),
+    });
+
+    let getStartedRenders = 0;
+    function TrackedGetStarted(props: Parameters<typeof GetStarted>[0]) {
+      getStartedRenders += 1;
+      return GetStarted(props);
+    }
+
+    render(
+      <TrackedGetStarted
+        isReplay={false}
+        bootInfo={firstRun}
+        settings={settingsState(false)}
+        desktopApi={desktopApi}
+        onComplete={vi.fn(async () => undefined)}
+        onDismiss={vi.fn()}
+      />,
+    );
+    await screen.findByText("Antigravity", { selector: ".get-started__agent-name" });
+    const signInBtn = await within(agentRow("Antigravity")).findByRole("button", { name: "Sign in with Google" });
+
+    // Switch to fake timers only after async discovery settles, so Testing Library waitFor isn't affected.
+    vi.useFakeTimers();
+    const clearSpy = vi.spyOn(window, "clearInterval");
+    try {
+      await act(async () => {
+        fireEvent.click(signInBtn);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(within(agentRow("Antigravity")).getByLabelText(/Authorization code/i)).toBeInTheDocument();
+
+      // Advance past the 3-second expiry; GetStarted itself must not re-render per tick and the
+      // leaf countdown interval must stop on expiry.
+      const rendersBefore = getStartedRenders;
+      const clearsBefore = clearSpy.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(getStartedRenders).toBe(rendersBefore);
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBefore);
+      expect(within(agentRow("Antigravity")).getByText(/0:00/)).toBeInTheDocument();
+
+      waitGate.resolve({ ok: true });
+      cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not enter waiting state when Codex login returns started: false or a concurrent check authenticates", async () => {
+    // Case 1: Concurrent focus status check authenticates while startCodexAuthProfileLogin is in flight.
+    const startGate = Promise.withResolvers<{
+      profile: string;
+      codexHome: string;
+      authenticated: boolean;
+      started: boolean;
+      detail?: string;
+    }>();
+    let focusHandler: (() => void) | undefined;
+    let checkCount = 0;
+    const desktopApi = api({
+      authenticated: false,
+      onWindowFocus: vi.fn((cb: () => void) => {
+        focusHandler = cb;
+        return () => undefined;
+      }),
+      checkCodexAuthProfileStatus: vi.fn(async () => {
+        checkCount += 1;
+        return checkCount === 1
+          ? {
+              profile: "",
+              codexHome: "/Users/me/.codex",
+              authenticated: false,
+              status: "unauthenticated" as const,
+              detail: "Not logged in",
+            }
+          : {
+              profile: "",
+              codexHome: "/Users/me/.codex",
+              authenticated: true,
+              status: "authenticated" as const,
+              email: "sam@example.com",
+              planType: "plus",
+            };
+      }),
+      startCodexAuthProfileLogin: vi.fn(() => startGate.promise) as unknown as DesktopApi["startCodexAuthProfileLogin"],
+    });
+    renderGetStarted({ desktopApi });
+    await within(agentRow("Codex")).findByRole("button", { name: "Sign in with ChatGPT" });
+
+    fireEvent.click(within(agentRow("Codex")).getByRole("button", { name: "Sign in with ChatGPT" }));
+    await waitFor(() => expect(desktopApi.startCodexAuthProfileLogin).toHaveBeenCalledOnce());
+
+    // Focus refresh authenticates Codex and cancels the in-flight login in main.
+    act(() => { focusHandler?.(); });
+    await within(agentRow("Codex")).findByText("Ready");
+
+    // Stale non-started response resolves afterwards; Codex must remain Ready, not Waiting.
+    await act(async () => {
+      startGate.resolve({
+        profile: "",
+        codexHome: "/Users/me/.codex",
+        authenticated: false,
+        started: false,
+        detail: "Codex sign-in was cancelled.",
+      });
+      await Promise.resolve();
+    });
+    expect(within(agentRow("Codex")).getByText("Ready")).toBeInTheDocument();
+    expect(within(agentRow("Codex")).queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+
+    // Case 2: External cancellation returns started: false while still signed out.
+    cleanup();
+    const cancelledApi = api({
+      authenticated: false,
+      startCodexAuthProfileLogin: vi.fn(async () => ({
+        profile: "",
+        codexHome: "/Users/me/.codex",
+        authenticated: false,
+        started: false,
+        detail: "Codex sign-in was cancelled.",
+      })) as unknown as DesktopApi["startCodexAuthProfileLogin"],
+    });
+    renderGetStarted({ desktopApi: cancelledApi });
+    const signInBtn = await within(agentRow("Codex")).findByRole("button", { name: "Sign in with ChatGPT" });
+    fireEvent.click(signInBtn);
+    await waitFor(() => expect(cancelledApi.startCodexAuthProfileLogin).toHaveBeenCalledOnce());
+    await waitFor(() => {
+      expect(within(agentRow("Codex")).getByRole("button", { name: "Sign in with ChatGPT" })).toBeInTheDocument();
+    });
+    expect(within(agentRow("Codex")).queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    expect(within(agentRow("Codex")).queryByText(/Finish signing in on the page/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the Antigravity terminal sign-in toggle mounted after cancel, including collapsing an expanded panel", async () => {
+    let startCalls = 0;
+    const waitGate = Promise.withResolvers<{ ok: true }>();
+    const antigravitySetup = vi.fn(async (request: { action: string }) => {
+      if (request.action === "read") return { ok: true as const, runtime: { status: "installed" } };
+      if (request.action === "start") {
+        startCalls += 1;
+        if (startCalls === 1) {
+          return { ok: false as const, message: "Could not open Google sign-in." };
+        }
+        return { ok: true as const, expiresAt: Date.now() + 60_000 };
+      }
+      if (request.action === "wait") return waitGate.promise;
+      return { ok: true as const };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({
+        fetchedAt: 1,
+        entries: [acpEntry("antigravity", true, { unavailableReason: "Antigravity requires sign-in." })],
+      })),
+    });
+
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    await screen.findByText("Antigravity", { selector: ".get-started__agent-name" });
+    const row = () => agentRow("Antigravity");
+
+    // First attempt fails -> expand terminal fallback -> retry -> cancel.
+    fireEvent.click(await within(row()).findByRole("button", { name: "Sign in with Google" }));
+    await within(row()).findByRole("alert");
+    fireEvent.click(within(row()).getByRole("button", { name: "Sign in in terminal instead" }));
+    expect(within(row()).getByText("agy acp --login")).toBeInTheDocument();
+
+    fireEvent.click(within(row()).getByRole("button", { name: "Try again" }));
+    const cancelBtn = await within(row()).findByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelBtn);
+
+    // After cancel, the Hide terminal sign-in toggle must remain mounted and collapse the panel.
+    const hideBtn = await within(row()).findByRole("button", { name: "Hide terminal sign-in" });
+    fireEvent.click(hideBtn);
+    expect(within(row()).queryByText("agy acp --login")).not.toBeInTheDocument();
+    expect(within(row()).getByRole("button", { name: "Sign in in terminal instead" })).toBeInTheDocument();
+
+    waitGate.resolve({ ok: true });
+  });
 });
 
 describe("Get started projects", () => {
@@ -1021,5 +1502,63 @@ describe("Get started projects", () => {
     expect(screen.queryByRole("region", { name: /Projects/ })).not.toBeInTheDocument();
     expect(desktopApi.discoverRecentProjects).not.toHaveBeenCalled();
     expect(desktopApi.registerDirectoryFromDisk).not.toHaveBeenCalled();
+  });
+
+  it("supports Select all, Select none, and Add folder, and gates the Codex footnote", async () => {
+    const desktopApi = api({
+      discoverRecentProjects: discovery(14),
+      pickDirectoryFromDisk: vi.fn(async () => ({ canceled: false, path: "/home/sam/code/custom-repo" })),
+    } as Partial<DesktopApi>);
+    renderGetStarted({ desktopApi });
+    await waitFor(() => expect(projectBoxes()).toHaveLength(12));
+    expect(screen.getByText(/Codex threads in these folders appear on their own/i)).toBeInTheDocument();
+
+    const section = screen.getByRole("region", { name: /Projects/ });
+    fireEvent.click(within(section).getByRole("button", { name: "Select none" }));
+    expect(screen.getByRole("heading", { name: "Projects" })).toBeInTheDocument();
+    expect(projectBoxes().every((box) => !box.checked)).toBe(true);
+
+    fireEvent.click(within(section).getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("heading", { name: "Projects · 14 selected" })).toBeInTheDocument();
+
+    fireEvent.click(within(section).getByRole("button", { name: "Add folder…" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Projects · 15 selected" })).toBeInTheDocument());
+    expect(within(section).getByText("custom-repo", { selector: ".get-started__agent-name" })).toBeInTheDocument();
+    expect(within(section).getByText("Added folder")).toBeInTheDocument();
+
+    // Footnote is hidden when Codex is not installed.
+    cleanup();
+    const claudeOnlyApi = api({
+      authenticated: false,
+      backends: [claudeSignedIn],
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      discoverRecentProjects: discovery(2),
+    } as Partial<DesktopApi>);
+    renderGetStarted({ desktopApi: claudeOnlyApi, settings: settingsState(false) });
+    await waitFor(() => expect(projectBoxes()).toHaveLength(2));
+    expect(screen.queryByText(/Codex threads in these folders appear on their own/i)).not.toBeInTheDocument();
+  });
+
+  it("guards Add folder against synchronous double-click re-entry", async () => {
+    const pickGate = Promise.withResolvers<{ canceled: boolean; path?: string }>();
+    const pickDirectoryFromDisk = vi.fn(() => pickGate.promise);
+    const desktopApi = api({
+      discoverRecentProjects: discovery(2),
+      pickDirectoryFromDisk: pickDirectoryFromDisk as unknown as DesktopApi["pickDirectoryFromDisk"],
+    } as Partial<DesktopApi>);
+    renderGetStarted({ desktopApi });
+    await waitFor(() => expect(projectBoxes()).toHaveLength(2));
+
+    const section = screen.getByRole("region", { name: /Projects/ });
+    const addButton = within(section).getByRole("button", { name: "Add folder…" });
+    fireEvent.click(addButton);
+    fireEvent.click(addButton);
+    expect(pickDirectoryFromDisk).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pickGate.resolve({ canceled: false, path: "/home/sam/code/picked-once" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(projectBoxes()).toHaveLength(3));
   });
 });

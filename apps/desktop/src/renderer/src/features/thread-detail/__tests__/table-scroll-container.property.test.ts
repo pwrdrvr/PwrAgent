@@ -5,6 +5,7 @@ import { computeHorizontalScrollEdges } from "../TableScrollContainer";
 import {
   computePinnedFirstColumnState,
   computeStickyHeaderState,
+  computeStickyHeaderTimelineState,
   extractTableTitleFromMarkdown,
   matchesTableRowFilter,
   normalizeExtractedTableMarkdown,
@@ -477,7 +478,104 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
           viewportTop: 0,
         }),
       ).toEqual({ active: false, offsetY: 0 });
+      expect(
+        computeStickyHeaderTimelineState({
+          headerHeight: 36,
+          tableHeight: bad,
+          tableStartOffset: 1,
+          viewportHeight: 800,
+        }),
+      ).toEqual({ active: false, maxOffsetY: 0, startOffsetY: 0, topInset: 0 });
     }
+  });
+
+  it("matches computeStickyHeaderState across arbitrary geometries and scroll positions for the CSS view-timeline model", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 300 }),
+        fc.integer({ min: 120, max: 1_400 }),
+        fc.integer({ min: -2_000, max: 2_000 }),
+        fc.double({ min: 20, max: 2_500, noNaN: true }),
+        fc.double({ min: 16, max: 400, noNaN: true }),
+        fc.double({ min: 0, max: 16, noNaN: true }),
+        fc.integer({ min: 0, max: 120 }),
+        fc.boolean(),
+        (
+          viewportTop,
+          viewportHeight,
+          tableTop,
+          tableHeight,
+          headerHeight,
+          tableStartOffset,
+          stickyTopInset,
+          canScrollY,
+        ) => {
+          const viewportBottom = viewportTop + viewportHeight;
+          const tableBottom = tableTop + tableHeight;
+          const timeline = computeStickyHeaderTimelineState({
+            canScrollY,
+            headerHeight,
+            stickyTopInset,
+            tableHeight,
+            tableStartOffset,
+            viewportHeight,
+          });
+          const jsState = computeStickyHeaderState({
+            headerHeight,
+            stickyTopInset,
+            tableBottom,
+            tableTop,
+            viewportBottom,
+            viewportTop,
+          });
+
+          if (!canScrollY) {
+            expect(timeline).toEqual({
+              active: false,
+              maxOffsetY: 0,
+              startOffsetY: 0,
+              topInset: 0,
+            });
+            return;
+          }
+
+          if (!timeline.active) {
+            expect(timeline).toEqual({
+              active: false,
+              maxOffsetY: 0,
+              startOffsetY: 0,
+              topInset: 0,
+            });
+            expect(jsState.active).toBe(false);
+            return;
+          }
+
+          // The timeline animation must never overhang past the table's bottom,
+          // and startOffsetY must round to within 0.25px of the input start offset.
+          expect(timeline.maxOffsetY).toBeGreaterThan(0);
+          expect(timeline.maxOffsetY + headerHeight).toBeLessThanOrEqual(tableHeight);
+          expect(timeline.startOffsetY).toBeGreaterThanOrEqual(0);
+          expect(Math.abs(timeline.startOffsetY - Math.max(0, tableStartOffset))).toBeLessThanOrEqual(0.25);
+          expect(timeline.topInset).toBeGreaterThanOrEqual(0);
+
+          // Evaluating the CSS exit-crossing linear ramp from the true input
+          // wrap geometry (`tableTop - tableStartOffset`) must stay within 0.5px
+          // of `computeStickyHeaderState` whenever stuck, falsifying wrong startOffsetY.
+          const effectiveTop = viewportTop + timeline.topInset;
+          const wrapTop = tableTop - tableStartOffset;
+          const exitCrossingPx = effectiveTop - wrapTop;
+          const progress = Math.min(
+            1,
+            Math.max(0, (exitCrossingPx - timeline.startOffsetY) / timeline.maxOffsetY),
+          );
+          const timelineOffsetY = progress * timeline.maxOffsetY;
+          expect(timelineOffsetY + headerHeight).toBeLessThanOrEqual(tableHeight);
+          if (jsState.active) {
+            expect(Math.abs(timelineOffsetY - jsState.offsetY)).toBeLessThanOrEqual(0.5 + 1e-9);
+          }
+        },
+      ),
+    );
   });
 });
 

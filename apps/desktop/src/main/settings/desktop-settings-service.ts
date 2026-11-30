@@ -102,6 +102,10 @@ import type {
   DesktopHelperModelSettings,
   DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import type {
+  AntigravityApiBillingAttestation,
+  AntigravityBillingDetectionStatus,
+} from "@pwragent/shared/antigravity-billing";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
 import type { DesktopDecisionModelSettings, DecisionProviderId } from "@pwragent/shared/decision-models";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
@@ -418,6 +422,7 @@ type DesktopSettingsServiceOptions = {
     signal?: AbortSignal;
   }) => Promise<OpenAiCodexRuntime | undefined>;
   resolveActiveManagedGrokCommand?: () => string | undefined;
+  readAntigravityBillingStatus?: () => AntigravityBillingDetectionStatus;
   env?: NodeJS.ProcessEnv;
   argv?: readonly string[];
   secretStore: DesktopSecretStore;
@@ -1845,6 +1850,21 @@ export class DesktopSettingsService {
             ACP_AGENTS_ANTIGRAVITY_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.antigravity?.enabled ?? true,
+          ...(config.acpAgents?.antigravity?.automationRestrictionDisabled !== undefined
+            ? {
+                automationRestrictionDisabled:
+                  config.acpAgents.antigravity.automationRestrictionDisabled,
+              }
+            : {}),
+          ...(config.acpAgents?.antigravity?.apiBillingAttestation
+            ? {
+                apiBillingAttestation:
+                  config.acpAgents.antigravity.apiBillingAttestation,
+              }
+            : {}),
+          ...(this.options.readAntigravityBillingStatus
+            ? { billingStatus: this.options.readAntigravityBillingStatus() }
+            : {}),
         },
         gemini: {
           cliPath: this.resolveString(
@@ -4077,6 +4097,57 @@ export class DesktopSettingsService {
     );
   }
 
+  resolveAntigravityApiBillingAttestation(): AntigravityApiBillingAttestation | undefined {
+    return (
+      this.configStore.read("providers").antigravity.configured.apiBillingAttestation
+      ?? this.resolveProviderAutomationPolicies()["acp:antigravity"]?.attestation
+    );
+  }
+
+  /**
+   * Automatically re-enable Antigravity's automated-invocation restriction and
+   * clear any prior API-rate attestation after a fresh Google OAuth sign-in.
+   */
+  async reLockAntigravityAutomationRestriction(): Promise<boolean> {
+    // Reload from disk through configStore first so a recent cross-window write
+    // cannot slip past a file watcher that is still catching up.
+    this.configStore.reloadFromDisk("watch");
+    const current = this.readConfig().config;
+    const policies = normalizeProviderAutomationPolicies(
+      current.models?.providerAutomationPolicies,
+    );
+    const antigravityPolicy = policies["acp:antigravity"];
+    const wasDisabled =
+      current.acpAgents?.antigravity?.automationRestrictionDisabled === true
+      || antigravityPolicy?.mode === "allow"
+      || Boolean(current.acpAgents?.antigravity?.apiBillingAttestation)
+      || Boolean(antigravityPolicy?.attestation);
+    if (!wasDisabled) {
+      return false;
+    }
+    const nextPolicies: ProviderAutomationPolicyTable = { ...policies };
+    if (antigravityPolicy?.mode === "require_human_dispatch") {
+      nextPolicies["acp:antigravity"] = {
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      };
+    } else {
+      delete nextPolicies["acp:antigravity"];
+    }
+    await this.writeConfigPatchTargeted({
+      acpAgents: {
+        antigravity: {
+          automationRestrictionDisabled: false,
+          apiBillingAttestation: null,
+        },
+      },
+      models: {
+        providerAutomationPolicies: nextPolicies,
+      },
+    });
+    return true;
+  }
+
   private buildProviderAutomationStatuses(
     policies: ProviderAutomationPolicyTable | undefined,
   ): Record<string, DesktopProviderAutomationStatus> {
@@ -4812,7 +4883,21 @@ export class DesktopSettingsService {
         federation: this.configStore.read("federation"),
         models: this.configStore.read("models"),
         acpAgents: {
-          antigravity: providerConfigSection(providers.antigravity),
+          antigravity: {
+            ...providerConfigSection(providers.antigravity),
+            ...(providers.antigravity.configured.automationRestrictionDisabled !== undefined
+              ? {
+                  automationRestrictionDisabled:
+                    providers.antigravity.configured.automationRestrictionDisabled,
+                }
+              : {}),
+            ...(providers.antigravity.configured.apiBillingAttestation
+              ? {
+                  apiBillingAttestation:
+                    providers.antigravity.configured.apiBillingAttestation,
+                }
+              : {}),
+          },
           gemini: providerConfigSection(providers.gemini),
           grok: providerConfigSection(providers.grok),
           kimi: providerConfigSection(providers.kimi),

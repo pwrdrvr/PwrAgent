@@ -127,6 +127,85 @@ export function checkedProjectPaths(
     .map((candidate) => candidate.path);
 }
 
+/** Check every candidate currently in the list, including collapsed rows. */
+export function selectAllProjects(
+  candidates: readonly ProjectCandidate[],
+  choices: ProjectChoices = new Map(),
+): ProjectChoices {
+  const next = new Map(choices);
+  for (const candidate of candidates) {
+    next.set(candidate.key, true);
+  }
+  return next;
+}
+
+/** Uncheck every candidate currently in the list, including top-ranked rows. */
+export function selectNoProjects(
+  candidates: readonly ProjectCandidate[],
+  choices: ProjectChoices = new Map(),
+): ProjectChoices {
+  const next = new Map(choices);
+  for (const candidate of candidates) {
+    next.set(candidate.key, false);
+  }
+  return next;
+}
+
+/**
+ * Merge folders picked manually via Add folder… with discovered projects.
+ * Manually picked folders stay promoted to the top (preserving discovered
+ * agent/recency metadata when also discovered) so a late discovery answer
+ * never hides an operator-picked folder behind Review all.
+ */
+export function mergeManualProjects(
+  discovered: readonly ProjectCandidate[],
+  manualPaths: readonly string[],
+): ProjectCandidate[] {
+  if (manualPaths.length === 0) return [...discovered];
+  const discoveredByKey = new Map<string, ProjectCandidate>();
+  for (const candidate of discovered) {
+    discoveredByKey.set(candidate.key, candidate);
+  }
+  const promotedKeys = new Set<string>();
+  const promoted: ProjectCandidate[] = [];
+  for (const rawPath of manualPaths) {
+    const key = projectKey(rawPath);
+    if (!key || promotedKeys.has(key)) continue;
+    promotedKeys.add(key);
+    const existing = discoveredByKey.get(key);
+    if (existing) {
+      promoted.push(existing);
+    } else {
+      promoted.push({
+        key,
+        path: key,
+        label: folderLabel(key),
+        agents: [],
+        rank: promoted.length,
+      });
+    }
+  }
+  if (promoted.length === 0) return [...discovered];
+  const rest = discovered.filter((candidate) => !promotedKeys.has(candidate.key));
+  return [...promoted, ...rest].map((candidate, rank) => ({
+    ...candidate,
+    rank,
+  }));
+}
+
+/** Record a manually picked folder as checked without flipping existing rows. */
+export function addManualProjectChoice(
+  listed: readonly ProjectCandidate[],
+  choices: ProjectChoices,
+  rawPath: string,
+): { choices: ProjectChoices; key?: string } {
+  const key = projectKey(rawPath);
+  if (!key) return { choices };
+  const next = new Map(keepListedChoices(listed, choices));
+  next.set(key, true);
+  return { choices: next, key };
+}
+
 /** The rows shown before Review all, and the rows it reveals. */
 export function splitProjectCandidates(
   candidates: readonly ProjectCandidate[],

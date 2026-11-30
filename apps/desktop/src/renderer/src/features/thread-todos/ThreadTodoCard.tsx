@@ -735,10 +735,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     ownerSelection: selection,
     pickOwnerModel: pickModel,
   });
-  // The destination offers neither the card's access nor a fallback: the
-  // card says so beside its access picker, and starts once one is chosen.
-  const accessBlocksStart = startsThread
-    && (target.access?.resolved.status === "refused" || target.access?.pending === true);
+  // The destination offers neither the card's access nor a fallback, or the
+  // chosen machine cannot start this card (missing project or no provider):
+  // hold Start until the operator fixes it or picks another machine.
+  const dispatchBlocksStart = startsThread && (
+    target.startBlockedReason !== undefined
+    || target.access?.resolved.status === "refused"
+    || target.access?.pending === true
+  );
   const [confirmingMerge, setConfirmingMerge] = useState<MergeConfirmation>();
   const [confirmingApproval, setConfirmingApproval] = useState<ThreadTodoCiApproval>();
   const canApprove = (approval: ThreadTodoCiApproval): boolean =>
@@ -1200,7 +1204,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             <TodoSplitButton
               label={sendingMessage ? "Send request" : todo.error ? "Retry" : "Start thread"}
               // Without Do it here, a send to the card's own thread is refused.
-              disabled={startRequiresUpdate || accessBlocksStart
+              disabled={startRequiresUpdate || dispatchBlocksStart
                 || (sendingMessage && (!messageTarget || !canSendMessage || targetsOwnThread))}
               Icon={HandoffIcon}
               menuLabel="Handoff options"

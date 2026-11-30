@@ -7187,7 +7187,6 @@ export class DesktopBackendRegistry {
     hidden?: boolean;
     managedReview?: boolean;
     taskMonitor?: true;
-    requiredAntigravityMode?: string;
   }): Promise<{
     threadId: string;
     executionMode: ThreadExecutionMode;
@@ -7203,7 +7202,7 @@ export class DesktopBackendRegistry {
       ? "default"
       : params.executionMode;
     const effectiveAcpRuntime =
-      params.backend === "acp:antigravity" && params.executionMode === "full-access" && !params.requiredAntigravityMode
+      params.backend === "acp:antigravity" && params.executionMode === "full-access"
         ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
         : params.acpRuntime;
     const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
@@ -7217,7 +7216,6 @@ export class DesktopBackendRegistry {
       ...(params.hidden ? { hidden: true } : {}),
       ...(params.managedReview ? { managedReview: true } : {}),
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
-      requiredAntigravityMode: params.requiredAntigravityMode,
     }));
     if (
       this.usesSlashControlledAcpExecutionModes(params.backend) &&
@@ -7428,13 +7426,6 @@ export class DesktopBackendRegistry {
         value: params.model,
         reasoningEffort: params.reasoningEffort,
       });
-    }
-    if (params.requiredAntigravityMode) {
-      const runtime = this.acpBackend.getSession(params.backend, params.threadId)?.acpRuntime;
-      if ((runtime?.configValues?.mode ?? runtime?.currentModeId) !== params.requiredAntigravityMode
-        || (runtime?.currentModeId && runtime.currentModeId !== params.requiredAntigravityMode)) {
-        throw new Error("The Antigravity reviewer could not preserve the caller's session mode.");
-      }
     }
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
@@ -15690,6 +15681,10 @@ export class DesktopBackendRegistry {
     await this.claudeBackend.signIn();
   }
 
+  cancelClaudeSignIn(): void {
+    this.claudeBackend.cancelSignIn();
+  }
+
   async claudeGateway(request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> {
     const policy = getOwnerHostServices().runtimePolicy;
     if (policy && !policy.enabledBackends.includes("claude")) throw new Error("Claude is disabled on this instance.");
@@ -18502,6 +18497,10 @@ export class DesktopBackendRegistry {
     } catch {
       return false;
     }
+  }
+
+  assertOwnerAdmission(): void {
+    this.assertThreadOwnership();
   }
 
   private assertThreadOwnership(): void {

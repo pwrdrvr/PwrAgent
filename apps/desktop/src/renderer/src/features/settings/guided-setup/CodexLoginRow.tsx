@@ -218,6 +218,23 @@ export function useCodexProfileLogin(
           await check();
           return;
         }
+        if (result.started === false) {
+          setState((prev) => prev.kind === "ok"
+            ? prev
+            : { kind: "signed-out", detail: result.detail });
+          if (api.checkCodexAuthProfileStatus) {
+            const status = await api.checkCodexAuthProfileStatus({ profile }).catch(() => undefined);
+            if (!current()) return;
+            if (status?.authenticated) {
+              setState({
+                kind: "ok",
+                email: status.email,
+                planType: status.planType,
+              });
+            }
+          }
+          return;
+        }
         setState({
           kind: "waiting",
           url: result.loginUrl,

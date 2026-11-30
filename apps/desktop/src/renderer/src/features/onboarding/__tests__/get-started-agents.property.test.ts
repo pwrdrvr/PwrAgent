@@ -1,13 +1,18 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { AcpAgentSettingsEntry, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
+import { acpSignInGuidance, acpSignInRequired } from "../../settings/acp-agent-copy";
 import {
+  acpAgentState,
   canStartWithAgents,
   claudeAgentState,
   codexAgentState,
   codexInstallOffer,
   getStartedAgentAction,
+  getStartedHeadline,
+  getStartedStartHint,
+  planBootstrapProvision,
   type CodexSignInState,
   type GetStartedAgentState,
 } from "../get-started-agents";
@@ -121,6 +126,204 @@ describe("Get started agent rules", () => {
           expect(state.kind).toBe(claude.loaded ? "not-installed" : "checking");
         }
       }),
+    );
+  });
+
+  it("never marks an unauthenticated, restricted, or failing ACP agent as ready", () => {
+    const GEMINI_CONSUMER_BLOCKED =
+      "Google ended Gemini CLI access for consumer Google accounts. Set up Antigravity in AI Providers, or run /auth in Gemini CLI to switch to an eligible Code Assist Standard or Enterprise account or a paid Gemini API key. After switching, click Check again in Setup.";
+    const ANTIGRAVITY_SIGN_IN =
+      "Antigravity requires sign-in. Run agy in your terminal and sign in, then click Check again in Setup.";
+
+    const arbAcp = fc.record({
+      registryId: fc.constantFrom("grok", "kimi", "qwen", "gemini", "antigravity"),
+      installed: fc.boolean(),
+      enabled: fc.boolean(),
+      authStatus: fc.constantFrom("not-required", "authenticated", "required") as fc.Arbitrary<
+        AcpAgentSettingsEntry["authStatus"]
+      >,
+      unavailableReason: fc.constantFrom(
+        undefined,
+        GEMINI_CONSUMER_BLOCKED,
+        ANTIGRAVITY_SIGN_IN,
+        "Agent is blocked by policy.",
+      ),
+      lastDiscoveryError: fc.constantFrom(
+        undefined,
+        "json-rpc error (-32000): Authentication required",
+        "json-rpc error (-32000): Gemini API key is missing or not configured.",
+        "spawn ENOENT",
+      ),
+      version: fc.option(fc.constant("1.2.3"), { nil: undefined }),
+    });
+
+    fc.assert(
+      fc.property(arbAcp, (input) => {
+        const entry: AcpAgentSettingsEntry = {
+          backendId: `acp:${input.registryId}`,
+          registryId: input.registryId,
+          name: input.registryId,
+          authors: [],
+          distributionKind: "local",
+          distributionSource: input.registryId,
+          installable: false,
+          installed: input.installed,
+          installStatus: input.installed ? "installed" : "not-installed",
+          authStatus: input.authStatus,
+          verificationStatus: "not-applicable",
+          instances: [],
+          ...(input.version ? { version: input.version } : {}),
+          ...(input.unavailableReason ? { unavailableReason: input.unavailableReason } : {}),
+          ...(input.lastDiscoveryError ? { lastDiscoveryError: input.lastDiscoveryError } : {}),
+        };
+        const state = acpAgentState({ entry, entriesLoaded: true, enabled: input.enabled });
+        if (!input.installed) {
+          expect(state.kind).toBe("not-installed");
+          return;
+        }
+        if (!input.enabled) {
+          expect(state.kind).toBe("off");
+          return;
+        }
+        const requiresSignIn = acpSignInRequired(entry)
+          || input.authStatus === "required"
+          || (input.registryId === "antigravity"
+            && /(?:sign-in|authentication required)/i.test(input.unavailableReason ?? input.lastDiscoveryError ?? ""));
+        if (requiresSignIn) {
+          expect(state.kind).toBe("needs-sign-in");
+          expect(state.kind === "needs-sign-in" && state.detail).toBeTruthy();
+          const guidance = acpSignInGuidance(entry);
+          if (guidance?.kind === "terminal-command" && state.kind === "needs-sign-in") {
+            expect(state.detail).toContain("login");
+          }
+          if (guidance?.kind === "tui" && state.kind === "needs-sign-in") {
+            expect(state.detail).toContain("/auth");
+          }
+          return;
+        }
+        if (input.unavailableReason || input.lastDiscoveryError) {
+          expect(state.kind).toBe("error");
+          if (state.kind === "error") {
+            expect(state.detail).toBe(input.unavailableReason ?? input.lastDiscoveryError);
+          }
+          return;
+        }
+        expect(state.kind).toBe("ready");
+      }),
+    );
+  });
+
+  it("reports exact auth guidance for unauthenticated ACP agents and error for blocked Gemini CLI", () => {
+    const baseEntry = (
+      registryId: string,
+      overrides: Partial<AcpAgentSettingsEntry>,
+    ): AcpAgentSettingsEntry => ({
+      backendId: `acp:${registryId}`,
+      registryId,
+      name: registryId,
+      authors: [],
+      distributionKind: "local",
+      distributionSource: registryId,
+      installable: false,
+      installed: true,
+      installStatus: "installed",
+      authStatus: "not-required",
+      verificationStatus: "not-applicable",
+      instances: [],
+      ...overrides,
+    });
+
+    // Shrunk counterexample from pre-fix acpAgentState: Grok with Authentication required.
+    const grok = acpAgentState({
+      entry: baseEntry("grok", { lastDiscoveryError: "json-rpc error (-32000): Authentication required" }),
+      entriesLoaded: true,
+      enabled: true,
+    });
+    expect(grok).toEqual({
+      kind: "needs-sign-in",
+      detail: expect.stringMatching(/['"]?grok['"]? login/),
+    });
+
+    const kimi = acpAgentState({
+      entry: baseEntry("kimi", { lastDiscoveryError: "Authentication required" }),
+      entriesLoaded: true,
+      enabled: true,
+    });
+    expect(kimi).toEqual({
+      kind: "needs-sign-in",
+      detail: expect.stringMatching(/['"]?kimi['"]? login/),
+    });
+
+    const qwen = acpAgentState({
+      entry: baseEntry("qwen", { lastDiscoveryError: "Authentication required" }),
+      entriesLoaded: true,
+      enabled: true,
+    });
+    expect(qwen).toEqual({
+      kind: "needs-sign-in",
+      detail: expect.stringContaining("/auth"),
+    });
+
+    const antigravity = acpAgentState({
+      entry: baseEntry("antigravity", {
+        unavailableReason: "Antigravity requires sign-in. Run agy in your terminal and sign in, then click Check again in Setup.",
+      }),
+      entriesLoaded: true,
+      enabled: true,
+    });
+    expect(antigravity.kind).toBe("needs-sign-in");
+
+    const blockedGeminiReason =
+      "Google ended Gemini CLI access for consumer Google accounts. Set up Antigravity in AI Providers, or run /auth in Gemini CLI.";
+    const gemini = acpAgentState({
+      entry: baseEntry("gemini", { unavailableReason: blockedGeminiReason }),
+      entriesLoaded: true,
+      enabled: true,
+    });
+    expect(gemini).toEqual({ kind: "error", detail: blockedGeminiReason });
+  });
+
+  it("never flashes a setup-failure headline while refreshing and uses singular/plural ready copy", () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 6 }), fc.boolean(), (readyCount, refreshing) => {
+        const headline = getStartedHeadline({ readyCount, refreshing });
+        const hint = getStartedStartHint({ readyCount, refreshing });
+        if (readyCount === 1) {
+          expect(headline).toBe("Your agent is ready.");
+          expect(hint).toBeUndefined();
+        } else if (readyCount > 1) {
+          expect(headline).toBe("Your agents are ready.");
+          expect(hint).toBeUndefined();
+        } else if (refreshing) {
+          expect(headline).toBe("Welcome to PwrAgent");
+          expect(hint).toBe("Checking your agents…");
+        } else {
+          expect(headline).toBe("Set up an agent to start.");
+          expect(hint).toBe("Set up one agent to start.");
+        }
+      }),
+    );
+  });
+
+  it("never enables shared Codex or completes normally when bootstrap starts without an agent", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("default", "work", "personal"),
+        fc.boolean(),
+        fc.boolean(),
+        (profileName, separateLogin, withoutAgent) => {
+          const plan = planBootstrapProvision({ profileName, separateLogin, withoutAgent });
+          expect(plan.profileName).toBe(profileName);
+          expect(plan.pairCodexProfile).toBe(separateLogin);
+          if (withoutAgent) {
+            expect(plan.fallbackCompletion).toBe("dismiss-without-agent");
+            expect(plan.codexProfileModel).toBe(separateLogin ? "isolated" : undefined);
+          } else {
+            expect(plan.fallbackCompletion).toBe("complete");
+            expect(plan.codexProfileModel).toBe(separateLogin ? "isolated" : "shared");
+          }
+        },
+      ),
     );
   });
 });

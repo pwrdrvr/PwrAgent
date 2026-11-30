@@ -453,6 +453,71 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
+  it.each(["owner event", "owner overlay write"] as const)("skips a queued sidebar stack pass superseded by an %s", async (invalidation) => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const reconciled = Promise.withResolvers<void>();
+    const enriched = Promise.withResolvers<void>();
+    let onEnrichment: () => void = enriched.resolve;
+    let replacement: Promise<PromiseSettledResult<NavigationQueryIndex>[]> | undefined;
+    fixture.registry.publishLocalEvent = async ({ notification }) => {
+      if (notification.method === "navigation/invalidated"
+        && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
+      if (notification.method === "navigation/sidebarEnrichment/updated") onEnrichment();
+    };
+    const read = StackReader.prototype.read;
+    const passes: ReturnType<StackReader["read"]>[] = [];
+    vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
+      const result = read.apply(this, args);
+      passes.push(result);
+      return result;
+    });
+    const readSidebar = () => loadSidebarNavigationQueryIndex({
+      registry: fixture.registry, callerReason: "renderer-navigation-query", includeStacks: true,
+    });
+    const dispatch = () => new Promise<void>((resolve) => setImmediate(resolve));
+    try {
+      vi.stubEnv("PWRAGENT_GIT_PATH", await gitExecutable.resolveGitExecutable());
+      if ((await readSidebar()).coverage?.state === "checking") {
+        await reconciled.promise;
+        await readSidebar();
+      }
+      await enriched.promise;
+      expect(passes).toHaveLength(1);
+      fixture.resetCounters();
+      // Rotate both the sidebar lease and configured Git's checkout cache.
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_001);
+      vi.spyOn(performance, "now").mockReturnValue(performance.now() + 30_001);
+
+      onEnrichment = () => { replacement ??= Promise.allSettled([readSidebar(), readSidebar()]); };
+      // Both pages returned from the same lease before deferred Git admission.
+      await Promise.all([readSidebar(), readSidebar()]);
+      if (invalidation === "owner event") {
+        fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "Renamed" });
+      } else {
+        await fixture.overlayStore.setThreadPin({ backend: "codex", threadId: "bound-parent", pinned: true });
+      }
+      await dispatch();
+      await Promise.allSettled(passes);
+      expect(fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toEqual([]);
+      expect(passes).toHaveLength(1);
+
+      // Waiting pages discover the replacement through the retry notification.
+      await dispatch();
+      expect((await replacement)?.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+      await dispatch();
+      expect(passes).toHaveLength(2);
+      expect((await passes[1]!).stacks).toHaveLength(1);
+      expect(fixture.launches.some(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toBe(true);
+    } finally {
+      onEnrichment = () => {};
+      await replacement;
+      await dispatch();
+      await Promise.allSettled(passes);
+      await dispatch();
+      await fixture.cleanup();
+    }
+  });
+
   it.each([
     { catalogCount: 2, label: "two warm catalogs" },
     { catalogCount: 16, label: "sixteen warm catalogs" },

@@ -8,12 +8,14 @@ type Handler = (event: Sender, request: AntigravitySetupRequest) => Promise<Anti
 
 const mock = vi.hoisted(() => ({
   handle: vi.fn<(channel: string, handler: Handler) => void>(),
+  fromWebContents: vi.fn(),
   start: vi.fn(),
   install: vi.fn(),
   read: vi.fn(),
   check: vi.fn(),
 }));
 vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: mock.fromWebContents },
   ipcMain: { handle: mock.handle, removeHandler: vi.fn() },
   shell: { openExternal: vi.fn() },
   clipboard: { writeText: vi.fn() },
@@ -115,5 +117,95 @@ it("makes no release request when checks are off or the platform is unsupported"
     } finally {
       dispose();
     }
+  }
+});
+
+it("refreshes billing mode on demand and invokes onSignInCompleted after Google OAuth sign-in", async () => {
+  const refresh = vi.fn(async () => launch);
+  const readBillingStatus = vi.fn(() => ({
+    billingMode: "consumer_oauth" as const,
+    source: "sign_in" as const,
+    detectedAt: 100,
+    canRefresh: true,
+  }));
+  const refreshBillingStatus = vi.fn(async () => ({
+    billingMode: "api_billing" as const,
+    source: "cli_probe" as const,
+    detectedAt: 200,
+    canRefresh: true,
+  }));
+  const onSignInCompleted = vi.fn(async () => undefined);
+  const dispose = registerAntigravitySetupIpc({
+    refresh,
+    readBillingStatus,
+    refreshBillingStatus,
+    onSignInCompleted,
+  });
+  try {
+    const call = mock.handle.mock.calls[0]![1];
+    mock.read.mockResolvedValue({ status: "not-installed" });
+
+    // Hidden or unfocused windows must not launch the CLI probe; they receive cached billing status.
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => false, isVisible: () => true });
+    await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
+      ok: true,
+      billing: {
+        billingMode: "consumer_oauth",
+        source: "sign_in",
+        detectedAt: 100,
+        canRefresh: true,
+      },
+    });
+    expect(refreshBillingStatus).not.toHaveBeenCalled();
+
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => true, isVisible: () => false });
+    await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
+      ok: true,
+      billing: {
+        billingMode: "consumer_oauth",
+        source: "sign_in",
+        detectedAt: 100,
+        canRefresh: true,
+      },
+    });
+    expect(refreshBillingStatus).not.toHaveBeenCalled();
+
+    // On-demand billing mode refresh from a visible, focused window calls refreshBillingStatus.
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => true, isVisible: () => true });
+    await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
+      ok: true,
+      billing: {
+        billingMode: "api_billing",
+        source: "cli_probe",
+        detectedAt: 200,
+        canRefresh: true,
+      },
+    });
+    expect(refreshBillingStatus).toHaveBeenCalledOnce();
+
+    // Completing Google OAuth sign-in invokes onSignInCompleted and returns updated billing.
+    const initiator = owner();
+    const verification = Promise.withResolvers<string>();
+    mock.start.mockReturnValue({
+      ready: Promise.resolve(),
+      completed: verification.promise,
+      submitCode: vi.fn(),
+    });
+    await expect(call(initiator, { action: "start", attemptId })).resolves.toMatchObject({ ok: true });
+    const finished = call(initiator, { action: "wait", attemptId });
+    verification.resolve("/example/verified-agy");
+    await expect(finished).resolves.toEqual({
+      ok: true,
+      verifiedCommand: "/example/verified-agy",
+      billing: {
+        billingMode: "consumer_oauth",
+        source: "sign_in",
+        detectedAt: 100,
+        canRefresh: true,
+      },
+    });
+    expect(onSignInCompleted).toHaveBeenCalledExactlyOnceWith("/example/verified-agy");
+  } finally {
+    dispose();
   }
 });

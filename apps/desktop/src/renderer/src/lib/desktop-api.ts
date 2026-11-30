@@ -1626,6 +1626,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<{ threadId: string }>;
   /** Run Claude Code's own sign-in on this machine. */
   signInClaude?: () => Promise<void>;
+  /** Abort an in-flight Claude Code sign-in process on this machine. */
+  cancelClaudeSignIn?: () => Promise<void>;
   /** Claude Code's interactive LLM gateway sign-in on this machine. */
   claudeGateway?: (request: ClaudeGatewayRequest) => Promise<ClaudeGatewayResponse>;
   setThreadExecutionMode?: (
@@ -1794,6 +1796,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   startCodexAuthProfileLogin?: (
     request: StartDesktopCodexAuthProfileLoginRequest,
   ) => Promise<StartDesktopCodexAuthProfileLoginResponse>;
+  cancelCodexAuthProfileLogin?: (
+    request: { profile: string },
+  ) => Promise<{ profile: string; cancelled: boolean }>;
   checkCodexAuthProfileStatus?: (
     request: CheckDesktopCodexAuthProfileStatusRequest,
   ) => Promise<CheckDesktopCodexAuthProfileStatusResponse>;

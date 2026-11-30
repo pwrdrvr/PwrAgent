@@ -173,6 +173,11 @@ export async function signInWithClaudeCode(executable: string, env: NodeJS.Proce
     // a one-time authorization URL, so keep it out of IPC and logs.
     await runClaude(executable, ["auth", "login"], env, signal, { timeout: 180_000, cwd: os.homedir() });
   } catch {
+    if (signal.aborted) {
+      const cancelled = new Error("Claude Code sign-in was cancelled.");
+      cancelled.name = "AbortError";
+      throw cancelled;
+    }
     // The child error includes its output. Expose only the recovery step.
     throw new Error("Claude Code sign-in did not finish. Try again or run the sign-in command in your terminal.");
   }

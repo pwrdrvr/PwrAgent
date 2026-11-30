@@ -47,7 +47,8 @@ export function AgentSetupPane(props: {
   // A row reads ready from discovery and sign-in alone. Startup still found
   // no agent that can start a thread, so with a reason the agent is set up
   // but failed to start, and the reason is the next step.
-  const ready = agents.rows.some((row) => row.state.kind === "ready");
+  const readyCount = agents.rows.filter((row) => row.state.kind === "ready").length;
+  const ready = readyCount > 0;
   const failedToStart = ready && Boolean(props.unavailableDetail);
 
   return (
@@ -57,9 +58,11 @@ export function AgentSetupPane(props: {
           <h2 className="get-started__title">
             {failedToStart
               ? "Your agent didn't start."
-              : ready
+              : readyCount === 1
                 ? "Your agent is ready."
-                : "Set up an agent to start."}
+                : readyCount > 1
+                  ? "Your agents are ready."
+                  : "Set up an agent to start."}
           </h2>
           <p className="get-started__sub">
             PwrAgent runs coding agents on this computer. Install one and sign

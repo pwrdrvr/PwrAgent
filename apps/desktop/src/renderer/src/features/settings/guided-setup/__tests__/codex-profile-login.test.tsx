@@ -86,4 +86,46 @@ describe("Codex profile sign-in state", () => {
     // The answer was about the system default profile, not "work".
     expect(result.current.state.kind).toBe("idle");
   });
+
+  it("stays signed out instead of waiting when startCodexAuthProfileLogin returns started: false", async () => {
+    const desktopApi = {
+      startCodexAuthProfileLogin: vi.fn(async () => ({
+        authenticated: false,
+        started: false,
+        detail: "Codex sign-in was cancelled.",
+      })),
+      checkCodexAuthProfileStatus: vi.fn(async (): Promise<StatusResult> => ({ authenticated: false })),
+    } as unknown as DesktopApi;
+    const { result } = renderHook(() => useCodexProfileLogin(desktopApi, ""));
+
+    await act(async () => { await result.current.start(); });
+
+    expect(result.current.state).toEqual({
+      kind: "signed-out",
+      detail: "Codex sign-in was cancelled.",
+    });
+  });
+
+  it("moves to signed in when started: false follows a concurrent authentication", async () => {
+    const desktopApi = {
+      startCodexAuthProfileLogin: vi.fn(async () => ({
+        authenticated: false,
+        started: false,
+        detail: "Codex sign-in was cancelled.",
+      })),
+      checkCodexAuthProfileStatus: vi.fn(async (): Promise<StatusResult> => ({
+        authenticated: true,
+        email: "someone@example.com",
+      })),
+    } as unknown as DesktopApi;
+    const { result } = renderHook(() => useCodexProfileLogin(desktopApi, ""));
+
+    await act(async () => { await result.current.start(); });
+
+    expect(result.current.state).toEqual({
+      kind: "ok",
+      email: "someone@example.com",
+      planType: undefined,
+    });
+  });
 });

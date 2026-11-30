@@ -1,3 +1,5 @@
+import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
+
 export type AntigravityRuntimeStatus =
   | { status: "unsupported" | "not-installed" }
   | { status: "installed"; runtime: { command: string; version: string } };
@@ -22,7 +24,7 @@ export function compareAntigravityVersions(left: string, right: string): number 
 }
 
 export type AntigravitySetupRequest =
-  | { action: "read" | "install" | "install-guide" }
+  | { action: "read" | "install" | "install-guide" | "refresh-billing-mode" }
   /** Ask Google's manifest for the current release. Without `force`, an
    *  answer from the last few minutes is reused. */
   | { action: "check-update"; force?: boolean }
@@ -37,6 +39,8 @@ export type AntigravitySetupResult =
       /** Present after `check-update` on a platform PwrAgent can install on,
        *  unless update checks are turned off for this run. */
       release?: AntigravityReleaseStatus;
+      /** Session-cached Antigravity billing mode status (on `read` or `refresh-billing-mode`). */
+      billing?: AntigravityBillingDetectionStatus;
       expiresAt?: number;
       verifiedCommand?: string;
     };

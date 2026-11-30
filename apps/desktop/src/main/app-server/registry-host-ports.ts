@@ -198,7 +198,6 @@ export interface RegistryHostPorts {
     hidden?: boolean;
     managedReview?: boolean;
     taskMonitor?: true;
-    requiredAntigravityMode?: string;
   }): Promise<{
     threadId: string;
     executionMode: ThreadExecutionMode;
@@ -210,7 +209,6 @@ export interface RegistryHostPorts {
     input: AppServerTurnInputItem[];
     model?: string;
     reasoningEffort?: string;
-    requiredAntigravityMode?: string;
     managedReviewLedger?: true;
     isCompactCommand?: boolean;
   }): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }>;

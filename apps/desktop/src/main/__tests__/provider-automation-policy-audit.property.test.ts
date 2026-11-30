@@ -91,10 +91,30 @@ function replayTomlPolicySequence(commands: readonly ConfigPolicyCommand[]): voi
       const next: Record<string, DesktopProviderAutomationPolicyEntry> =
         cmd.kind === "clear_all" ? {} : { ...expected };
       if (cmd.kind === "set") {
+        // PWR-271 enforces API-rate attestation for acp:antigravity `allow`
+        // mode and strips attestation when acp:antigravity leaves `allow`.
+        const requiresAntigravityAttestation =
+          cmd.provider === "acp:antigravity" && cmd.mode === "allow" && !cmd.attested;
+        if (requiresAntigravityAttestation) {
+          next[cmd.provider] = {
+            provider: cmd.provider,
+            mode: cmd.mode,
+          };
+          expect(() =>
+            applyDesktopSettingsPatch(configPath, {
+              models: { providerAutomationPolicies: next },
+            }),
+          ).toThrow(/Confirm API-rate billing/i);
+          continue;
+        }
+        const effectiveAttested =
+          cmd.provider === "acp:antigravity" && cmd.mode !== "allow"
+            ? false
+            : cmd.attested;
         next[cmd.provider] = {
           provider: cmd.provider,
           mode: cmd.mode,
-          ...(cmd.attested
+          ...(effectiveAttested
             ? {
                 attestation: {
                   acknowledgedAt: `2026-11-29T10:00:0${cmd.policyVersion}.000Z`,

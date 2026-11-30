@@ -447,20 +447,14 @@
 
    NOT COVERED — pre-existing light-theme debt this pass did NOT fix. Do not
    read the block below as uniformly AA-clean:
-     --accent on --accent-soft            3.91-4.4   (7 rules: 6 onboarding
-                                          wizard + .launchpad-pending__status.
-                                          Darkening --accent to fix it would
-                                          cost the brand mark more than it is
-                                          worth — move those rules to
-                                          --accent-bright instead.)
      --status-warning  #a66900            3.91       (16 `color:` rules)
      --info-teal       #089993            3.03       (1 rule)
      --text-subtle     rgba(26,22,18,.43) 2.71       (3 rules)
      --status-ok       #2c7b3b            4.53       (2 rules, marginal)
 
-   apps/desktop/e2e/a11y.spec.ts gates light as well as dark, but it only
-   proves the surfaces it drives — the onboarding wizard is not one of them.
-   A green gate is not a claim about the whole app.
+   apps/desktop/e2e/a11y.spec.ts gates light as well as dark across its audited
+   surfaces (including Get started). A green gate is not a claim about unaudited
+   surfaces.
 
    This is still a v1 light palette — designed, not Claude-Design-passed.
    Worth a polish pass before shipping wide; keep the contrast floor above
@@ -33068,7 +33062,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   border: 1px solid var(--accent-border);
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-bright);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
@@ -35141,6 +35135,44 @@ ul.transcript-message__list > li::marker {
   box-shadow:
     0 1px 0 var(--border-strong),
     0 6px 12px -6px color-mix(in srgb, var(--shadow-base) 26%, transparent);
+}
+
+@keyframes thread-markdown-table-sticky-y {
+  from {
+    transform: translateY(0px);
+  }
+
+  to {
+    transform: translateY(var(--table-sticky-max-y, 0px));
+  }
+}
+
+/* Drive scroll-ancestor sticky headers from a block view-timeline on
+   `.thread-markdown__table-wrap` (outside the horizontal
+   `.thread-markdown__table-scroll` container) so Chromium evaluates the
+   vertical translation synchronously on the compositor thread with zero
+   per-scroll JS transform lag. */
+@supports (animation-timeline: view()) {
+  .thread-markdown__table-wrap[data-sticky-mode="scroll-ancestor"] {
+    view-timeline-name: --table-sticky-y;
+    view-timeline-axis: block;
+    view-timeline-inset: var(--table-sticky-top-inset, 0px) 0px;
+  }
+
+  .thread-markdown__table-wrap[data-sticky-mode="scroll-ancestor"][data-sticky-timeline="true"]
+    .thread-markdown__thead
+    .thread-markdown__th {
+    will-change: transform;
+    animation-name: thread-markdown-table-sticky-y;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: --table-sticky-y;
+    animation-range:
+      exit-crossing var(--table-sticky-start-offset, 0px)
+      exit-crossing calc(
+        var(--table-sticky-start-offset, 0px) + var(--table-sticky-max-y, 0px)
+      );
+  }
 }
 
 .thread-markdown__table-wrap--native-sticky
@@ -60077,6 +60109,19 @@ button.stepped-bar__tick:focus-visible {
   gap: 8px;
   padding: 0 12px 12px 52px;
 }
+.get-started__antigravity-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.get-started__antigravity-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.get-started__antigravity-actions {
+  justify-content: flex-start;
+}
 .get-started__agent-note {
   margin: 0;
   color: var(--text-secondary);
@@ -60152,15 +60197,15 @@ button.stepped-bar__tick:focus-visible {
   pointer-events: none;
 }
 .get-started__check.is-checked {
-  border-color: var(--accent-border);
-  background: var(--accent);
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
   box-shadow: none;
 }
 .get-started__check.is-checked::after {
   width: 8px;
   height: 5px;
-  border-bottom: 2px solid var(--bg-panel);
-  border-left: 2px solid var(--bg-panel);
+  border-bottom: 2px solid var(--button-text);
+  border-left: 2px solid var(--button-text);
   content: "";
   transform: translateY(-1px) rotate(-45deg);
 }
@@ -60628,6 +60673,7 @@ button.stepped-bar__tick:focus-visible {
 }
 .onboarding-wizard__btn--accent-outline:hover:not(.is-soft-disabled) {
   background: var(--accent-soft);
+  color: var(--accent-bright);
 }
 /* Reads as not-yet-active but stays legible and clickable: a click in
    this state replays the acknowledgement flash instead of advancing. Not
@@ -60775,7 +60821,7 @@ button.stepped-bar__tick:focus-visible {
 .onboarding-wizard__welcome-num.is-current {
   background: var(--accent-soft);
   border-color: var(--accent-border);
-  color: var(--accent);
+  color: var(--accent-bright);
 }
 .onboarding-wizard__welcome-row-title {
   font: 650 13px/1.2 var(--font-sans, sans-serif);
@@ -60831,7 +60877,7 @@ button.stepped-bar__tick:focus-visible {
   top: 10px;
   right: 10px;
   font: 600 10px/1 var(--font-sans, sans-serif);
-  color: var(--accent);
+  color: var(--accent-bright);
   text-transform: uppercase;
   letter-spacing: 0.08em;
   background: var(--accent-soft);
@@ -61215,7 +61261,7 @@ button.stepped-bar__tick:focus-visible {
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   border-radius: 10px;
-  color: var(--accent);
+  color: var(--accent-bright);
   margin-bottom: 4px;
 }
 .onboarding-wizard__safety-multi-notice {
@@ -61437,7 +61483,7 @@ button.stepped-bar__tick:focus-visible {
 }
 .onboarding-wizard__provider-rec {
   font: 600 9px/1 var(--font-sans, sans-serif);
-  color: var(--accent);
+  color: var(--accent-bright);
   text-transform: uppercase;
   letter-spacing: 0.08em;
   background: var(--accent-soft);
@@ -61497,7 +61543,7 @@ button.stepped-bar__tick:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent);
+  color: var(--accent-bright);
 }
 .onboarding-wizard__done-summary {
   margin: 6px 0 0;
@@ -65168,6 +65214,23 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .todo-dispatch-chips__static svg {
   flex: none;
   color: var(--text-muted);
+}
+
+.todo-dispatch-chips__static--auto {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.todo-dispatch-chips__static--danger {
+  border-color: var(--accent-fill-strong);
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.todo-dispatch-chips__static--auto svg,
+.todo-dispatch-chips__static--danger svg {
+  color: currentColor;
 }
 
 .todo-dispatch__toggle {

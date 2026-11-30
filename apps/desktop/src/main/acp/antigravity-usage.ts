@@ -28,18 +28,19 @@ const INTERACTIVE_AUTH_PROMPT_PATTERN =
   /authentication required|please visit the url to log in|https:\/\/accounts\.google\.com\/o\/oauth2\/auth|paste the authorization code/i;
 
 type UsageProcess = OwnedChildProcess & { stdout: Readable | null; stderr?: Readable | null };
-type UsageProcessOptions = {
+export type AntigravityHeadlessUsageProcessOptions = {
   onStarted?: () => void;
+  onRawPayload?: (payload: unknown) => void;
   platform?: NodeJS.Platform;
   spawn?: (command: string, args: string[], options: SpawnOptions) => UsageProcess;
   terminate?: typeof terminateOwnedProcessTree;
 };
 
-export async function readAntigravityUsage(
+export async function readAntigravityHeadlessUsageJson(
   launch: AcpLaunchDescriptor,
   signal: AbortSignal,
-  processOptions: UsageProcessOptions = {},
-): Promise<AcpProviderStatus | undefined> {
+  processOptions: AntigravityHeadlessUsageProcessOptions = {},
+): Promise<unknown | undefined> {
   if (signal.aborted) return undefined;
   // The companion CLI uses the same sign-in and installed binary as agy acp.
   // A scratch cwd keeps the read out of the project and its local configuration.
@@ -71,7 +72,9 @@ export async function readAntigravityUsage(
       );
       if (!stdout || signal.aborted) return undefined;
       try {
-        return normalizeAntigravityUsageStatus(JSON.parse(stdout));
+        const parsed: unknown = JSON.parse(stdout);
+        processOptions.onRawPayload?.(parsed);
+        return parsed;
       } catch {
         return undefined;
       }
@@ -81,6 +84,15 @@ export async function readAntigravityUsage(
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
+}
+
+export async function readAntigravityUsage(
+  launch: AcpLaunchDescriptor,
+  signal: AbortSignal,
+  processOptions: AntigravityHeadlessUsageProcessOptions = {},
+): Promise<AcpProviderStatus | undefined> {
+  const payload = await readAntigravityHeadlessUsageJson(launch, signal, processOptions);
+  return payload === undefined ? undefined : normalizeAntigravityUsageStatus(payload);
 }
 
 async function nonInteractiveUsageEnv(
@@ -127,7 +139,7 @@ async function readCommandOutput(
   args: string[],
   ownerSignal: AbortSignal,
   timeoutMs: number,
-  options: UsageProcessOptions,
+  options: AntigravityHeadlessUsageProcessOptions,
 ): Promise<string | undefined> {
   if (ownerSignal.aborted) return undefined;
   const platform = options.platform ?? process.platform;
