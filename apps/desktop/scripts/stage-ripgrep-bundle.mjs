@@ -160,6 +160,9 @@ function crossMacSlice(platform) {
 }
 
 function cachedBundleMatches(manifest, requestedPlatform, assetPlatforms) {
+  // For a foreign slice, restage from the checksummed archive so cache reuse
+  // never depends on an executable version probe this host cannot run.
+  if (crossMacSlice(requestedPlatform)) return false;
   const metadataPath = join(outputRoot, "PWRAGENT-BUNDLE.json");
   if (!existsSync(metadataPath)) return false;
   try {
@@ -179,15 +182,10 @@ function cachedBundleMatches(manifest, requestedPlatform, assetPlatforms) {
     ) {
       return false;
     }
-    const slice = crossMacSlice(requestedPlatform);
-    const probe = spawnSync(slice ? "lipo" : stagedExecutable(), slice
-      ? ["-archs", stagedExecutable()]
-      : ["--version"], {
+    const probe = spawnSync(stagedExecutable(), ["--version"], {
       encoding: "utf8",
     });
-    return probe.status === 0 && (slice
-      ? probe.stdout.trim() === slice
-      : probe.stdout.startsWith(`ripgrep ${manifest.tag}`));
+    return probe.status === 0 && probe.stdout.startsWith(`ripgrep ${manifest.tag}`);
   } catch {
     return false;
   }

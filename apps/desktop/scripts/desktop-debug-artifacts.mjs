@@ -111,7 +111,9 @@ export function createDesktopDebugArtifact({
   env = process.env,
 } = {}) {
   const target = `${platform}-${arch}`;
-  if (!RELEASE_DEBUG_TARGETS.includes(target)) throw new Error(`Unsupported debug target: ${target}`);
+  if (target !== "darwin-universal" && !RELEASE_DEBUG_TARGETS.includes(target)) {
+    throw new Error(`Unsupported debug target: ${target}`);
+  }
   const pkg = JSON.parse(readFileSync(join(desktopRoot, "package.json"), "utf8"));
   const version = pkg.version;
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {

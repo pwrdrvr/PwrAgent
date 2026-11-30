@@ -89,6 +89,28 @@ it("selects Windows native tar rather than a PATH entry from Git", () => {
   expect(desktopDebugTarCommand("darwin")).toBe("tar");
 });
 
+it("retains the Universal preview archive while requiring an Intel archive for release publication", () => {
+  const { root, desktopRoot } = fixture();
+  try {
+    const { archive, manifest } = createDesktopDebugArtifact({
+      desktopRoot, repoRoot: root, platform: "darwin", arch: "universal", env: {},
+    });
+    expect(archive).toMatch(/-darwin-universal-debug\.tar\.gz$/);
+    expect(manifest).toMatchObject({ platform: "darwin", arch: "universal", releaseTag: null });
+
+    const published = ["darwin-x64", "darwin-arm64", "win32-x64", "linux-x64", "linux-arm64"]
+      .flatMap((target) => {
+        const name = `PwrAgent-1.2.3-${target}-debug.tar.gz`;
+        return [name, `${name}.sha256`];
+      });
+    expect(() => verifyPublishedDebugArtifacts(published, "1.2.3")).not.toThrow();
+    const withPreview = published.map((name) => name.replace("darwin-x64", "darwin-universal"));
+    expect(() => verifyPublishedDebugArtifacts(withPreview, "1.2.3")).toThrow("darwin-x64");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("retains usable hidden maps for the real lazy inline pixel-diff worker", async () => {
   const { root, desktopRoot, out } = fixture();
   try {
