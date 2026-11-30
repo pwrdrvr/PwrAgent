@@ -2724,8 +2724,8 @@ describe("AcpAgentClient", () => {
         threadId: "session-1",
         turnId: "turn-1",
         requestId: "0",
-        prompt: "Kimi Code CLI wants to run execute: npm view openclaw",
-        reason: "Kimi Code CLI wants to run execute: npm view openclaw",
+        prompt: "Kimi Code CLI wants to run a command",
+        reason: "Kimi Code CLI wants to run a command",
         command: "npm view openclaw",
         acpMethod: "session/request_permission",
         acpToolCallId: "run_shell_command_1",
@@ -2915,10 +2915,106 @@ describe("AcpAgentClient", () => {
     expect(requests[0]).toMatchObject({
       method: "item/commandExecution/requestApproval",
       params: {
-        prompt: "Kimi Code CLI wants to run execute: Bash",
-        reason: "Kimi Code CLI wants to run execute: Bash",
+        prompt: "Kimi Code CLI wants to run a command",
+        reason: "Kimi Code CLI wants to run a command",
         command: "node --version && pnpm --version",
         displayCommand: "node --version && pnpm --version",
+      },
+    });
+  });
+
+  it("formats execute permission prompts without repeating the command and forwards cwd", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      agentDisplayName: "Antigravity",
+      store,
+      transport,
+      now: () => 1000,
+      onRequest: (request) => {
+        requests.push(request);
+        return { decision: "accept" };
+      },
+    });
+
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+
+    // 1) Execute where title duplicates command + rawInput carries Cwd.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-1",
+          kind: "execute",
+          title: "pnpm test",
+          rawInput: {
+            CommandLine: "pnpm test",
+            Cwd: "/repo/apps/desktop",
+          },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      1,
+    );
+
+    expect(requests[0]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run a command",
+        reason: "Antigravity wants to run a command",
+        command: "pnpm test",
+        cwd: "/repo/apps/desktop",
+      },
+    });
+
+    // 2) Execute with a distinct descriptive title omits the robotic "execute:" prefix.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "cmd-2",
+          kind: "execute",
+          title: "Install dependencies",
+          rawInput: {
+            command: "pnpm install",
+          },
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      2,
+    );
+
+    expect(requests[1]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run Install dependencies",
+        command: "pnpm install",
+      },
+    });
+
+    // 3) Non-execute kind preserves existing wording.
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "fetch-1",
+          kind: "fetch",
+          title: "https://example.com",
+        },
+        options: [{ optionId: "allow", kind: "allow_once" }],
+      },
+      3,
+    );
+
+    expect(requests[2]).toMatchObject({
+      params: {
+        prompt: "Antigravity wants to run fetch: https://example.com",
       },
     });
   });

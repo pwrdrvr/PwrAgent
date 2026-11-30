@@ -108,6 +108,7 @@ import {
   type AcpProviderStatus,
 } from "./acp-provider-status.js";
 import {
+  isGenericShellToolTitle,
   readAcpMcpToolName,
   readAcpProviderTool,
   readAcpToolCommand,
@@ -3881,8 +3882,8 @@ export class AcpAgentClient {
             threadId: ctx.sessionId,
             ...(turnId ? { turnId } : {}),
             requestId: id == null ? `acp-terminal:${this.now()}` : String(id),
-            prompt: `${this.approvalRequesterName} wants to run ${displayCommand}`,
-            reason: `Run ${displayCommand}`,
+            prompt: `${this.approvalRequesterName} wants to run a command`,
+            reason: `${this.approvalRequesterName} wants to run a command`,
             command: displayCommand,
             displayCommand,
             cwd: created.cwd,
@@ -4410,9 +4411,11 @@ export class AcpAgentClient {
     const activeTurn = this.activeTurns.get(sessionId);
     const acpMcpToolName = mcpInspection?.displayToolName;
     const acpMcpToolDetail = mcpInspection?.displayDetail;
+    const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
+    const cwd = readPermissionCwd(toolCall);
     const basePrompt = mcpInspection
       ? mcpInspection.prompt
-      : permissionPrompt(this.approvalRequesterName, title, toolCall);
+      : permissionPrompt(this.approvalRequesterName, title, toolCall, command);
     const securityWarnings = [
       ...new Set(
         permissionOptions
@@ -4423,7 +4426,6 @@ export class AcpAgentClient {
     const prompt = securityWarnings.length > 0
       ? `${basePrompt}\n\nSecurity warning: ${securityWarnings.join(" ")}`
       : basePrompt;
-    const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
 
     return {
       method: "item/commandExecution/requestApproval",
@@ -4433,6 +4435,7 @@ export class AcpAgentClient {
         requestId,
         prompt,
         reason: prompt,
+        ...(cwd ? { cwd } : {}),
         ...(acpMcpToolName
           ? {
               acpMcpToolName,
@@ -5911,6 +5914,7 @@ function permissionPrompt(
   requesterName: string,
   title: string,
   toolCall: Record<string, unknown>,
+  command?: string,
 ): string {
   const contentText = readToolCallText(toolCall.content);
   if (
@@ -5919,10 +5923,37 @@ function permissionPrompt(
   ) {
     return contentText;
   }
-  const kind = typeof toolCall.kind === "string" ? toolCall.kind : undefined;
+  const kind = typeof toolCall.kind === "string" ? toolCall.kind.trim() : undefined;
+  const trimmedTitle = title.trim();
+  const trimmedCommand = command?.trim();
+  if (kind?.toLowerCase() === "execute") {
+    const titleDuplicatesCommand = Boolean(
+      trimmedCommand
+      && trimmedTitle
+      && (trimmedTitle === trimmedCommand || isGenericShellToolTitle(trimmedTitle)),
+    );
+    if (titleDuplicatesCommand || !trimmedTitle || trimmedTitle === "ACP tool call") {
+      return `${requesterName} wants to run a command`;
+    }
+    return `${requesterName} wants to run ${trimmedTitle}`;
+  }
   return kind
     ? `${requesterName} wants to run ${kind}: ${title}`
     : `${requesterName} wants to run ${title}`;
+}
+
+function readPermissionCwd(toolCall: Record<string, unknown>): string | undefined {
+  const rawInput = asRecord(toolCall.rawInput);
+  for (const source of [toolCall, rawInput]) {
+    if (!source) continue;
+    for (const key of ["cwd", "Cwd", "workingDirectory", "working_directory"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return undefined;
 }
 
 function isApprovalPromptText(text: string): boolean {
