@@ -837,10 +837,18 @@ export class ThreadWorkspaceService {
       sourceBranch: request.sourceBranch ?? candidate.sourceBranch,
     });
     const paths = [sourcePath, request.targetPath].filter((value): value is string => Boolean(value));
-    // Git reads and writes the source checkout (carrying its changes, or
-    // removing a worktree) and the destination when it exists; other threads
-    // can share either one.
-    const releaseCheckouts = await this.reserveMoveCheckouts(request, paths);
+    // Reserve the checkouts Git writes, which other threads can share: the
+    // source it carries changes out of or detaches, and for worktree to
+    // local the repository it switches and applies them in, which callers
+    // such as move_thread_workspace do not name as the target. A fresh start
+    // only reads its source and adds a new worktree, and Move to Project
+    // writes neither checkout.
+    const freshStart = Boolean(request.baseRef?.trim());
+    const writtenPaths = freshStart || request.direction === "to-project" ? [] : [
+      sourcePath,
+      request.direction === "worktree-to-local" ? request.repositoryPath ?? candidate.repositoryPath : undefined,
+    ];
+    const releaseCheckouts = await this.reserveMoveCheckouts(request, writtenPaths);
     let result: Awaited<ReturnType<typeof handoff>>;
     try {
       result = mayChangeSource

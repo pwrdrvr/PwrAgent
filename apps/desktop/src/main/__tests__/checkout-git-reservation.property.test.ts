@@ -26,11 +26,15 @@ import { registryContextStandIn } from "./helpers/registry-context-stand-in";
  *
  * A workspace move is Git work too. A thread in the linked worktree moves to
  * the main checkout it belongs to (worktree to local), and any other thread
- * moves its checkout's changes into a new worktree of its own (local to
+ * carries its checkout's changes into a new worktree of its own (local to
  * worktree). Either reads and writes its source checkout, and worktree to
- * local writes the shared main checkout as well. The move runs through the
- * real `handoffThreadWorkspace`; only Git's handoff is stood in, and it holds
- * both checkouts until the model finishes it.
+ * local switches and applies them in the shared main checkout as well. Like
+ * `move_thread_workspace`, the worktree-to-local request names no target:
+ * Git writes the repository it belongs to. A fresh start (`baseRef`) only
+ * reads its source and adds a new worktree, and Move to Project writes
+ * neither checkout, so neither may be refused as busy. The move runs through
+ * the real `handoffThreadWorkspace`; only Git's handoff is stood in, and it
+ * holds the checkouts it writes until the model finishes it.
  */
 
 const SPELLINGS = {
@@ -52,13 +56,15 @@ type ThreadName = typeof THREADS[number];
 
 type Command =
   | { kind: "git"; thread: ThreadName }
-  | { kind: "move"; thread: ThreadName }
+  | { kind: "move"; thread: ThreadName; how?: MoveKind }
   | { kind: "finishGit" }
   | { kind: "send"; thread: ThreadName }
   | { kind: "start"; thread: ThreadName }
   | { kind: "settle"; thread: ThreadName }
   | { kind: "gitInit" }
   | { kind: "tick" };
+/** Carry changes (the default), start fresh from a ref, or Move to Project. */
+type MoveKind = "carry" | "fresh" | "project";
 type Scenario = {
   folders: Record<ThreadName, Spelling>;
   commands: Command[];
@@ -78,7 +84,7 @@ const ALREADY_MOVING = "This thread is already moving workspaces.";
 const thread = fc.constantFrom(...THREADS);
 const command: fc.Arbitrary<Command> = fc.oneof(
   fc.record({ kind: fc.constant("git" as const), thread }),
-  fc.record({ kind: fc.constant("move" as const), thread }),
+  fc.record({ kind: fc.constant("move" as const), thread, how: fc.constantFrom<MoveKind>("carry", "fresh", "project") }),
   fc.constant({ kind: "finishGit" as const }),
   fc.record({ kind: fc.constant("send" as const), thread }),
   fc.record({ kind: fc.constant("start" as const), thread }),
@@ -214,12 +220,22 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
     }) as never,
   );
 
-  /** Git's side of a move: it writes the source checkout, and the destination when it exists. */
-  type HandoffStandIn = { threadId: string; direction: string; sourcePath?: string; targetPath?: string };
+  /**
+   * Git's side of a move, writing what the real handoff writes: the source
+   * when it carries changes, and for worktree to local the repository the
+   * worktree belongs to. A fresh start and Move to Project write neither.
+   */
+  type HandoffStandIn = {
+    threadId: string; direction: string; sourcePath?: string; repositoryPath?: string; targetPath?: string; baseRef?: string;
+  };
   async function handoff(request: HandoffStandIn) {
-    const toLocal = request.direction === "worktree-to-local";
-    const target = toLocal ? request.targetPath! : `/w/moved-${request.threadId}`;
-    const writes = [checkoutFor(request.sourcePath as Folder, initialized), ...toLocal ? [checkoutFor(target as Folder, initialized)] : []];
+    const toProject = request.direction === "to-project";
+    const toLocal = request.direction === "worktree-to-local" && !request.baseRef;
+    const target = toProject ? request.targetPath! : toLocal ? request.repositoryPath! : `/w/moved-${request.threadId}`;
+    const writes = toProject || request.baseRef ? [] : [
+      checkoutFor(request.sourcePath as Folder, initialized),
+      ...toLocal ? [checkoutFor(target as Folder, initialized)] : [],
+    ];
     for (const checkout of writes) {
       const other = heldIn(checkout);
       if (other) violations.push(`${request.threadId}'s move ran while ${other.thread}'s ${other.kind} held ${checkout}`);
@@ -231,12 +247,13 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
     gits.push(entry);
     await held.promise;
     gits.splice(gits.indexOf(entry), 1);
-    const linkedDirectory = toLocal
+    const local = toLocal || toProject;
+    const linkedDirectory = local
       ? { id: "local", kind: "local" as const, label: "repo", path: target }
       : { id: "worktree", kind: "worktree" as const, label: "repo", path: target, worktreePath: target };
     return {
-      repositoryPath: request.sourcePath!, targetPath: target, branch: "main", strategy: "clean",
-      workMode: toLocal ? "local" : "worktree", linkedDirectory, warnings: [],
+      repositoryPath: request.repositoryPath ?? target, targetPath: target, branch: "main", strategy: "clean",
+      workMode: local ? "local" : "worktree", linkedDirectory, warnings: [],
     };
   }
 
@@ -282,18 +299,25 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
     }), threadId);
   };
 
-  const move = (threadId: string) => {
+  const move = (threadId: string, how: MoveKind) => {
     const source = folders[threadId as ThreadName];
     const toLocal = checkoutOf(threadId) === "/w/linked";
-    const writes = [checkoutOf(threadId), ...toLocal ? ["/w/repo"] : []];
+    const writes = how === "carry" ? [checkoutOf(threadId), ...toLocal ? ["/w/repo"] : []] : [];
     const issuedBefore = issued + 1;
-    const quiet = quietIn(writes);
+    // The thread's own checkout counts too: its own turn refuses the move.
+    const quiet = quietIn([checkoutOf(threadId), ...writes]);
     enter(threadId);
     moving.set(threadId, (moving.get(threadId) ?? 0) + 1);
     moveWrites.add(writes);
-    const result = service.handoffThreadWorkspace(toLocal
-      ? { backend: "codex", threadId, direction: "worktree-to-local", sourcePath: source, repositoryPath: "/w/repo", targetPath: "/w/repo" }
-      : { backend: "codex", threadId, direction: "local-to-worktree", sourcePath: source, repositoryPath: source },
+    // Shaped as move_thread_workspace sends them: worktree to local names no
+    // target, and Move to Project names the thread's folder as its source.
+    const result = service.handoffThreadWorkspace(how === "project"
+      ? { backend: "codex", threadId, direction: "to-project", sourcePath: source, targetPath: "/w/repo" }
+      : toLocal
+        ? { backend: "codex", threadId, direction: "worktree-to-local", sourcePath: source, repositoryPath: "/w/repo",
+          ...how === "fresh" ? { baseRef: "main" } : {} }
+        : { backend: "codex", threadId, direction: "local-to-worktree", sourcePath: source, repositoryPath: source,
+          ...how === "fresh" ? { baseRef: "main" } : {} },
     ).finally(() => {
       leave(threadId);
       moveWrites.delete(writes);
@@ -305,13 +329,16 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
       // A move keeps its per-thread errors and refuses a busy checkout as a Git action does.
       expect([ACTIVE_TURN_HANDOFF_ERROR, ALREADY_MOVING, BUSY_CHECKOUT]).toContain(message);
       if (quiet && issued === issuedBefore) violations.push(`${threadId}'s move was refused on a quiet checkout: ${message}`);
+      if (writes.length === 0 && message === BUSY_CHECKOUT) {
+        violations.push(`${threadId}'s ${how} move was refused as busy, though it writes no shared checkout`);
+      }
     }), threadId);
   };
 
   try {
     for (const step of commands) {
       if (step.kind === "git") void gitAction(step.thread);
-      else if (step.kind === "move") void move(step.thread);
+      else if (step.kind === "move") void move(step.thread, step.how ?? "carry");
       else if (step.kind === "finishGit") gits[0]?.finish();
       else if (step.kind === "send") {
         void track(queue.submit({
@@ -336,7 +363,9 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
         const turn = running.get(step.thread);
         if (turn) {
           running.delete(step.thread);
-          await queue.releaseThread({ backend: "codex", threadId: step.thread, turnId: turn.turnId, status: "completed" });
+          // Not awaited: the release can start a queued send that waits at
+          // admission for a Git action only a later command finishes.
+          void track(queue.releaseThread({ backend: "codex", threadId: step.thread, turnId: turn.turnId, status: "completed" }), step.thread);
         }
       } else {
         await flush();
@@ -359,7 +388,9 @@ async function replay({ folders: generated, commands, unlisted = [] }: Scenario)
       for (const held of [...gits]) held.finish();
       for (const [threadId, turn] of [...running]) {
         running.delete(threadId);
-        await queue.releaseThread({ backend: "codex", threadId, turnId: turn.turnId, status: "completed" });
+        // Not awaited, for the same reason as `settle`: the next round
+        // finishes the Git action a released send can wait for.
+        void track(queue.releaseThread({ backend: "codex", threadId, turnId: turn.turnId, status: "completed" }), threadId);
       }
       await flush();
     }
@@ -475,7 +506,9 @@ describe("checkout-wide Git reservation", () => {
 
   // c moved from its linked worktree into the main checkout while a's turn
   // ran there: the destination is shared too. The tick lets the move reach
-  // Git before the replay's final drain settles a's turn.
+  // Git before the replay's final drain settles a's turn. Like an agent's
+  // move_thread_workspace, the request names no target path; a reservation
+  // of the target path alone missed it.
   it("refuses a move into a main checkout where another thread's turn runs", async () => {
     await replay({ folders: { a: "/w/repo", b: "/w/plain", c: "/w/linked" }, commands: [
       { kind: "send", thread: "a" }, { kind: "move", thread: "c" }, { kind: "tick" },
@@ -494,6 +527,42 @@ describe("checkout-wide Git reservation", () => {
     await replay({ folders: { a: "/w/repo", b: "/w/plain", c: "/w/linked" }, commands: [
       { kind: "send", thread: "a" }, { kind: "move", thread: "b" }, { kind: "finishGit" },
       { kind: "send", thread: "b" },
+    ] });
+  });
+
+  // Move to Project writes neither checkout; reserving them refused b's move
+  // while a's turn ran in the destination project.
+  it("admits Move to Project into a checkout where another thread's turn runs", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/plain", c: "/w/linked" }, commands: [
+      { kind: "send", thread: "a" }, { kind: "move", thread: "b", how: "project" }, { kind: "tick" },
+    ] });
+  });
+
+  // A fresh start only reads its source and adds a new worktree; reserving
+  // the source refused b's move while a's turn ran in the shared checkout.
+  it("admits a fresh-start move while another thread's turn runs in its source", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo/sub", c: "/w/linked" }, commands: [
+      { kind: "send", thread: "a" }, { kind: "move", thread: "b", how: "fresh" }, { kind: "tick" },
+    ] });
+  });
+
+  // The model's own settle step awaited the queue release, which started
+  // c's queued send; that waited at admission for a's Git action, which only
+  // a later command finishes, so the replay hung. Production finishes a Git
+  // action when Git exits, not on a later event.
+  it("settles a turn while its queued send waits for another thread's Git action", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/linked", c: "/w/repo" }, commands: [
+      { kind: "start", thread: "b" }, { kind: "send", thread: "c" }, { kind: "send", thread: "c" },
+      { kind: "git", thread: "a" }, { kind: "settle", thread: "c" }, { kind: "settle", thread: "a" },
+    ] });
+  });
+
+  // The final drain awaited b's release, whose queued send waited at
+  // admission for c's Git action, which only the next round finishes.
+  it("drains a queued send that waits for another thread's Git action", async () => {
+    await replay({ folders: { a: "/w/linked", b: "/w/repo", c: "/w/repo" }, commands: [
+      { kind: "send", thread: "a" }, { kind: "send", thread: "b" }, { kind: "send", thread: "b" },
+      { kind: "git", thread: "c" },
     ] });
   });
 
