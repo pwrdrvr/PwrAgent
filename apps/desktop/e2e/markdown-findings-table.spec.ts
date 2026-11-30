@@ -227,7 +227,8 @@ test("renders a wide assistant markdown findings table without crushing the colu
       .locator(".transcript-message--table-wide")
       .filter({ hasText: "Gateway Comparison Matrix" })
       .first();
-    const gatewayWrap = gatewayCard.locator(".thread-markdown__table-wrap");
+    // The toolbar sits above the table, so it lives in the frame, not the wrap.
+    const gatewayFrame = gatewayCard.locator(".thread-markdown__table-frame");
     await expect(gatewayCard).toBeVisible();
     await expect(gatewayCard.locator("table.thread-markdown__table")).toHaveAttribute(
       "data-pin-first-col",
@@ -289,8 +290,8 @@ test("renders a wide assistant markdown findings table without crushing the colu
     }
 
     // Open the popout table document viewer modal, filter rows, and close with Escape.
-    await gatewayWrap.hover();
-    await gatewayWrap.getByRole("button", { name: "Open table viewer" }).click();
+    await gatewayFrame.hover();
+    await gatewayFrame.getByRole("button", { name: "Open table viewer" }).click();
     const viewerDialog = app.window.getByRole("dialog", {
       name: "Table viewer: Gateway Comparison Matrix",
     });

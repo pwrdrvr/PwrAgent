@@ -849,10 +849,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               desktopApi: props.desktopApi,
               message: props.message,
               rewind,
-              segmentText:
-                segment.type === "table" && nonImageSegments.length > 1
-                  ? segment.text
-                  : undefined,
               sourceThreadLink,
               threadLinks,
               text: messageCopyText,
