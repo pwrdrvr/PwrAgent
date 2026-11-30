@@ -1014,6 +1014,26 @@ import {
 } from "./thread-inspection-summaries";
 import {
 } from "./thread-forge-helpers";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
+import {
+  buildCommitDraftPrompt,
+  COMMIT_MESSAGE_SCHEMA,
+  commitAndPushCheckout,
+  defaultThreadGitRunner,
+  formatDraftedCommitMessage,
+  readCommitDraftMaterial,
+  readCommitPushPlan,
+  switchCheckoutBranch,
+} from "./thread-git-actions";
 
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -17708,6 +17728,109 @@ export class DesktopBackendRegistry {
       branch,
       updatedAt: Date.now(),
     };
+  }
+
+  /**
+   * Switches the thread's primary checkout to another local branch and makes
+   * it the thread's expected branch, inside the same idle reservation, so no
+   * turn starts in between and the drift dialog never asks about a branch
+   * the operator chose.
+   */
+  async switchThreadBranch(request: SwitchThreadBranchRequest): Promise<SwitchThreadBranchResponse> {
+    const identity = { backend: request.backend, threadId: request.threadId };
+    const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) => {
+      const switched = await switchCheckoutBranch(defaultThreadGitRunner, cwd, request.branch);
+      if (!switched.ok) return switched;
+      // The checkout has switched; a failed metadata write must not report
+      // it as a failed switch. The drift check repairs the record later.
+      try {
+        await this.updateThreadExpectedBranch({ ...identity, branch: switched.branch });
+      } catch (error) {
+        backendRegistryLog.warn("switched thread branch but could not record it as expected", {
+          ...identity,
+          branch: switched.branch,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return switched;
+    });
+    if (result.ok) {
+      backendRegistryLog.info("switched thread branch", { ...identity, branch: result.branch, switched: result.switched });
+      await this.publishLocalEvent({
+        backend: request.backend,
+        notification: {
+          method: "navigation/threadDirectories/updated",
+          params: { reason: "selected-thread", threadIds: [request.threadId] },
+        },
+      } as unknown as AgentEvent);
+    }
+    return result;
+  }
+
+  async readThreadCommitPushPlan(
+    request: ReadThreadCommitPushPlanRequest,
+  ): Promise<ReadThreadCommitPushPlanResponse> {
+    const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
+    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    try {
+      return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
+    } catch (error) {
+      return { ok: false, reason: "failed", message: `Could not read this checkout. ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  /** Asks the Commit messages helper model for a draft of the uncommitted changes. */
+  async draftThreadCommitMessage(
+    request: DraftThreadCommitMessageRequest,
+  ): Promise<DraftThreadCommitMessageResponse> {
+    const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
+    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    const material = await readCommitDraftMaterial(defaultThreadGitRunner, cwd);
+    if (!material.stat && material.untracked.length === 0) {
+      return { ok: false, reason: "nothing_to_push", message: "There are no changes to describe." };
+    }
+    const { system, prompt } = buildCommitDraftPrompt(material);
+    const result = await this.generateStructuredObject({
+      helper: "commit_messages",
+      system,
+      prompt,
+      schema: COMMIT_MESSAGE_SCHEMA as unknown as Record<string, unknown>,
+      schemaName: "commit_message",
+      disableExecution: true,
+      timeoutMs: 90_000,
+      turnTimeoutMs: 60_000,
+    });
+    const message = result.status === "ok" ? formatDraftedCommitMessage(result.object) : undefined;
+    if (!message) {
+      return {
+        ok: false,
+        reason: "failed",
+        message: result.status === "unavailable"
+          ? "No helper model is available to draft a message. Write one instead."
+          : "The helper model did not return a message. Write one instead.",
+      };
+    }
+    return { ok: true, message };
+  }
+
+  /**
+   * Stages everything, commits it with the operator's message, and pushes
+   * the branch to its own name on the chosen remote, never forced. Runs in
+   * the idle reservation so an agent cannot write mid-commit.
+   */
+  async commitAndPushThread(request: CommitAndPushThreadRequest): Promise<CommitAndPushThreadResponse> {
+    const identity = { backend: request.backend, threadId: request.threadId };
+    const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) =>
+      await commitAndPushCheckout(defaultThreadGitRunner, cwd, {
+        message: typeof request.message === "string" ? request.message : "",
+        remote: typeof request.remote === "string" ? request.remote : "",
+      }));
+    backendRegistryLog.info("thread commit and push", {
+      ...identity,
+      ok: result.ok,
+      ...(result.ok ? { remote: result.remote, committed: Boolean(result.commit) } : { reason: result.reason }),
+    });
+    return result;
   }
 
   async retainThreadBranchDrift(

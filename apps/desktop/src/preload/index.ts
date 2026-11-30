@@ -117,12 +117,28 @@ import {
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import {
+  THREAD_GIT_COMMIT_AND_PUSH_CHANNEL,
+  THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL,
+  THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL,
+  THREAD_GIT_SWITCH_BRANCH_CHANNEL,
+} from "../shared/ipc";
 import type {
   ReadWorktreeReflinkCapabilitiesRequest,
   ReadWorktreeReflinkCapabilitiesResponse,
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import {
   NATIVE_VOICE_CAPABILITY_CHANNEL, NATIVE_VOICE_START_CHANNEL, NATIVE_VOICE_STOP_CHANNEL,
   NATIVE_VOICE_TEXT_CHANNEL, NATIVE_VOICE_EVENT_CHANNEL,
@@ -3679,6 +3695,22 @@ const desktopApi = Object.freeze({
     request: RunWorktreeReflinkRequest,
   ): Promise<RunWorktreeReflinkResponse> =>
     await ipcRenderer.invoke(WORKTREE_REFLINK_RUN_CHANNEL, request),
+  switchThreadBranch: async (
+    request: SwitchThreadBranchRequest,
+  ): Promise<SwitchThreadBranchResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_SWITCH_BRANCH_CHANNEL, request),
+  readThreadCommitPushPlan: async (
+    request: ReadThreadCommitPushPlanRequest,
+  ): Promise<ReadThreadCommitPushPlanResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_READ_COMMIT_PUSH_PLAN_CHANNEL, request),
+  draftThreadCommitMessage: async (
+    request: DraftThreadCommitMessageRequest,
+  ): Promise<DraftThreadCommitMessageResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_DRAFT_COMMIT_MESSAGE_CHANNEL, request),
+  commitAndPushThread: async (
+    request: CommitAndPushThreadRequest,
+  ): Promise<CommitAndPushThreadResponse> =>
+    await ipcRenderer.invoke(THREAD_GIT_COMMIT_AND_PUSH_CHANNEL, request),
   getGhStatus: async (request?: GetGhStatusRequest): Promise<GhStatus> =>
     await invokeWithStartupProfileTiming(
       "getGhStatus",

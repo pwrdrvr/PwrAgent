@@ -748,7 +748,7 @@ export type AppServerAcpSessionRuntimeState = {
  * or the probe failed.
  */
 export type ThreadGitWorkingState = {
-  /** Files with staged or unstaged modifications vs HEAD. */
+  /** Files with staged or unstaged modifications vs HEAD, plus untracked files. */
   dirtyFiles: number;
   /** Added lines across staged + unstaged changes vs HEAD. */
   dirtyAdditions: number;

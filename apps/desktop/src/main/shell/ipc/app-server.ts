@@ -260,6 +260,7 @@ import { subscribersForChannel } from "../window-channels";
 import { registerFactoryIpcHandlers, disposeFactoryIpcHandlers } from "./factory-ipc";
 import { registerThreadMaintenanceIpc, unregisterThreadMaintenanceIpc } from "./thread-maintenance-ipc";
 import { registerWorktreeReflinkIpc, unregisterWorktreeReflinkIpc } from "./worktree-reflink-ipc";
+import { registerThreadGitActionsIpc, unregisterThreadGitActionsIpc } from "./thread-git-actions-ipc";
 import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../../../shared/ipc";
 import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
 import { validateProjectCheckoutGroup } from "../../app-server/project-checkout-groups";
@@ -502,6 +503,7 @@ export function registerAppServerIpcHandlers(
   );
   registerThreadMaintenanceIpc();
   registerWorktreeReflinkIpc();
+  registerThreadGitActionsIpc();
   ipcMain.removeHandler(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL);
   ipcMain.handle(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL, async (event, request: SetProjectCheckoutGroupRequest) => {
     if (isFederationWindowWebContents(event.sender)) {
@@ -1874,6 +1876,7 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(NAVIGATION_DETACH_DIRECTORY_FROM_THREAD_CHANNEL);
   unregisterThreadMaintenanceIpc();
   unregisterWorktreeReflinkIpc();
+  unregisterThreadGitActionsIpc();
   ipcMain.removeHandler(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_GET_CODEX_RESTART_STATUS_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_RESTART_CODEX_CHANNEL);

@@ -20,6 +20,16 @@ import type {
   RunWorktreeReflinkRequest,
   RunWorktreeReflinkResponse,
 } from "@pwragent/shared/contracts/worktree-reflink";
+import type {
+  CommitAndPushThreadRequest,
+  CommitAndPushThreadResponse,
+  DraftThreadCommitMessageRequest,
+  DraftThreadCommitMessageResponse,
+  ReadThreadCommitPushPlanRequest,
+  ReadThreadCommitPushPlanResponse,
+  SwitchThreadBranchRequest,
+  SwitchThreadBranchResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
 import type { ServiceUiRequest, ServiceUiResponse } from "@pwragent/shared/contracts/federation-services";
 import type {
   ResearchHarnessCheck,
@@ -2150,6 +2160,22 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   runWorktreeReflink?: (
     request: RunWorktreeReflinkRequest
   ) => Promise<RunWorktreeReflinkResponse>;
+  /** Switches a thread's checkout to another local branch, when no turn runs. */
+  switchThreadBranch?: (
+    request: SwitchThreadBranchRequest
+  ) => Promise<SwitchThreadBranchResponse>;
+  /** Branch, remotes and changes Commit & push would act on. */
+  readThreadCommitPushPlan?: (
+    request: ReadThreadCommitPushPlanRequest
+  ) => Promise<ReadThreadCommitPushPlanResponse>;
+  /** A commit message the Commit messages helper model drafts from the diff. */
+  draftThreadCommitMessage?: (
+    request: DraftThreadCommitMessageRequest
+  ) => Promise<DraftThreadCommitMessageResponse>;
+  /** Commits every change in a thread's checkout and pushes its branch. */
+  commitAndPushThread?: (
+    request: CommitAndPushThreadRequest
+  ) => Promise<CommitAndPushThreadResponse>;
   getGlabStatus?: (request?: GetGlabStatusRequest) => Promise<GlabStatus>;
   pickGlabCommand?: () => Promise<PickGhCommandResponse>;
   getGhStatus?: (request?: GetGhStatusRequest) => Promise<GhStatus>;

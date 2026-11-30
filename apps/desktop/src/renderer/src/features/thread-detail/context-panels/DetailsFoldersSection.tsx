@@ -1,6 +1,7 @@
 import { memo, useId, useMemo, useState, type ReactNode } from "react";
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import {
+  isNavigationThreadRunning,
   pullRequestMatchesRepositoryKey,
   type NavigationThreadSummary,
   type PrSummary,
@@ -11,6 +12,8 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   BranchIcon,
+  ChevronDownIcon,
+  CommitIcon,
   EditsIcon,
   FolderIcon,
   FolderPlusIcon,
@@ -20,6 +23,7 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
 import { PrChip } from "../../pr-status/PrChip";
+import { BranchPicker, buildLocalBranchPickerOptions } from "../../composer/BranchPicker";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../../composer/native-picker-boundary";
 import { ProjectPicker } from "../../composer/ProjectPicker";
 import {
@@ -38,6 +42,7 @@ import {
 import { DetailsRowMenu, type DetailsRowMenuEntry } from "./DetailsRowMenu";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { useWorktreeStorageSession, WorktreeStorageDialog } from "../WorktreeStorageDialog";
+import { CommitPushDialog, type CommitPushApi } from "./CommitPushDialog";
 
 type LinkedDirectory = NavigationThreadSummary["linkedDirectories"][number];
 
@@ -52,11 +57,16 @@ type DetailsFoldersSectionProps = {
   desktopApi?: Pick<
     DesktopApi,
     | "attachDirectoryToThread"
+    | "commitAndPushThread"
     | "detachDirectoryFromThread"
+    | "draftThreadCommitMessage"
     | "onSettingsRuntimeChanged"
     | "pickDirectoryFromDisk"
+    | "readThreadCommitPushPlan"
     | "readWorktreeReflinkCapabilities"
+    | "refreshThreadGitWorkingState"
     | "runWorktreeReflink"
+    | "switchThreadBranch"
   >;
   onRefreshNavigation?: () => Promise<void>;
   onRestoreWorktree?: (
@@ -215,6 +225,58 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     }
   };
 
+  // Git writes run in the thread's primary checkout, on the machine that
+  // owns it; a federated thread's checkout is not here.
+  const ownsCheckout = !props.thread.federation?.ref.target;
+  const switchApi = ownsCheckout ? props.desktopApi?.switchThreadBranch : undefined;
+  const readPlan = ownsCheckout ? props.desktopApi?.readThreadCommitPushPlan : undefined;
+  const draftMessage = ownsCheckout ? props.desktopApi?.draftThreadCommitMessage : undefined;
+  const commitAndPush = ownsCheckout ? props.desktopApi?.commitAndPushThread : undefined;
+  // Kept by identity: the rail renders on every streamed delta.
+  const commitPushApi = useMemo<CommitPushApi | undefined>(
+    () => (readPlan && draftMessage && commitAndPush
+      ? {
+        readThreadCommitPushPlan: readPlan,
+        draftThreadCommitMessage: draftMessage,
+        commitAndPushThread: commitAndPush,
+      }
+      : undefined),
+    [commitAndPush, draftMessage, readPlan],
+  );
+  const turnRunning = isNavigationThreadRunning(props.thread);
+  const [switchingTo, setSwitchingTo] = useState<{ thread: string; branch: string }>();
+  const [gitNote, setGitNote] = useState<{ thread: string; tone: "error" | "status"; text: string }>();
+  const [commitOpenFor, setCommitOpenFor] = useState<string>();
+  const switching = switchingTo?.thread === threadKey ? switchingTo.branch : undefined;
+  const note = gitNote?.thread === threadKey ? gitNote : undefined;
+  const refreshAfterGitWrite = async (): Promise<void> => {
+    void props.desktopApi?.refreshThreadGitWorkingState?.({
+      backend: props.thread.source,
+      threadId: props.thread.id,
+      trigger: "user",
+    }).catch(() => undefined);
+    await props.onRefreshNavigation?.();
+  };
+  const switchBranch = async (next: string): Promise<void> => {
+    if (!switchApi || switching) return;
+    const thread = threadKey;
+    setGitNote(undefined);
+    setSwitchingTo({ thread, branch: next });
+    try {
+      const result = await switchApi({ backend: props.thread.source, threadId: props.thread.id, branch: next });
+      if (!result.ok) {
+        setGitNote({ thread, tone: "error", text: result.message });
+        return;
+      }
+      await refreshAfterGitWrite();
+    } catch (error) {
+      const details = error instanceof Error && error.message ? ` ${error.message}` : "";
+      setGitNote({ thread, tone: "error", text: `Could not switch branches.${details}` });
+    } finally {
+      setSwitchingTo(undefined);
+    }
+  };
+
   const folderMenu = (directory: LinkedDirectory, primary: boolean): DetailsRowMenuEntry[] => {
     const checkout = directory.worktreePath ?? directory.path;
     const entries: DetailsRowMenuEntry[] = [];
@@ -329,6 +391,25 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     ? primaryFolderPullRequests(props.thread)
     : (props.thread.prs ?? []).filter((pr) => pullRequestMatchesRepositoryKey(pr, gitTarget?.repositoryKey));
   const workingState = gitTarget === primaryDirectory ? props.thread.gitWorkingState : undefined;
+  const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
+  // Branch names come from the project's tracked directory: a worktree shares
+  // its repository's branches.
+  const branchDirectory = onPrimary && switchApi
+    ? findTrackedDirectory(props.trackedDirectories, gitTarget!.path)
+    : undefined;
+  const branchOptions = useMemo(
+    () => buildLocalBranchPickerOptions(branch, branchDirectory),
+    [branch, branchDirectory],
+  );
+  // The owner's dirtyFiles already counts untracked files.
+  const changedFiles = workingState?.dirtyFiles ?? 0;
+  const unpushedCommits = workingState?.unpushedCommits ?? 0;
+  const showCommitPush = onPrimary && Boolean(commitPushApi) && (changedFiles > 0 || unpushedCommits > 0);
+  const branchEyebrow = turnRunning
+    ? "Switching waits for the current turn to finish"
+    : changedFiles > 0
+      ? "Commit or stash this checkout's changes before switching"
+      : "Switch this thread's checkout to";
   const hasRecordedDirectory = directories.length === 0 && Boolean(props.thread.projectKey?.trim());
 
   if (directories.length === 0 && !hasRecordedDirectory && !canAttachDirectory) {
@@ -381,11 +462,41 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
       {gitTarget || hasRecordedDirectory ? (
         <ul className="details-rows details-rows--git" aria-label={gitTarget ? `Git for ${gitTarget.label}` : "Git"}>
           {branch ? (
-            <li className="details-row">
-              <BranchIcon size={14} aria-hidden="true" className="details-row__icon" />
-              <span className="details-row__text">
-                <span className="details-row__title details-row__mono">{branch}</span>
-              </span>
+            <li className="details-row details-row--branch">
+              {onPrimary && switchApi ? (
+                // Never disabled while switching: a disabled trigger drops
+                // keyboard focus to <body>. `switchBranch` ignores a second pick.
+                <BranchPicker
+                  ariaLabel="Branch"
+                  eyebrow={branchEyebrow}
+                  options={branchOptions}
+                  portal
+                  trigger={{
+                    className: "details-row__action",
+                    content: (
+                      <>
+                        <BranchIcon size={14} aria-hidden="true" className="details-row__icon" />
+                        <span className="details-row__text">
+                          <span className="details-row__title details-row__mono">
+                            {switching ? `Switching to ${switching}` : branch}
+                          </span>
+                        </span>
+                        <ChevronDownIcon size={12} aria-hidden="true" className="details-row__icon" />
+                      </>
+                    ),
+                  }}
+                  value={branch}
+                  onChange={(next) => { void switchBranch(next); }}
+                  onOpenChange={props.onPortaledInteractionChange}
+                />
+              ) : (
+                <>
+                  <BranchIcon size={14} aria-hidden="true" className="details-row__icon" />
+                  <span className="details-row__text">
+                    <span className="details-row__title details-row__mono">{branch}</span>
+                  </span>
+                </>
+              )}
               <CopyValueButton
                 label="Copy branch name"
                 value={branch}
@@ -393,6 +504,29 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                 onCopy={handleCopyPath}
                 onShowTooltip={props.showTooltip}
               />
+            </li>
+          ) : null}
+          {showCommitPush ? (
+            <li className="details-row">
+              <button
+                type="button"
+                className="details-row__action"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setGitNote(undefined);
+                  setCommitOpenFor(threadKey);
+                }}
+              >
+                <CommitIcon size={14} aria-hidden="true" className="details-row__icon" />
+                <span className="details-row__text">
+                  <span className="details-row__title">{changedFiles > 0 ? "Commit & push" : "Push"}</span>
+                </span>
+                {/* One fact, so the title never truncates at the rail's width:
+                    what the commit takes, or what the push sends. */}
+                <span className="details-row__meta">
+                  {changedFiles > 0 ? `${changedFiles} changed` : `${unpushedCommits} unpushed`}
+                </span>
+              </button>
             </li>
           ) : null}
           {gitTarget === primaryDirectory && props.onShowChanges ? (
@@ -429,6 +563,32 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
             </li>
           ))}
         </ul>
+      ) : null}
+      {note ? (
+        <p
+          className={`context-empty${note.tone === "error" ? " context-empty--error" : ""}`}
+          role={note.tone === "error" ? "alert" : "status"}
+        >
+          {note.text}
+        </p>
+      ) : null}
+      {commitPushApi && commitOpenFor === threadKey ? (
+        <CommitPushDialog
+          api={commitPushApi}
+          target={{ backend: props.thread.source, threadId: props.thread.id }}
+          turnActive={turnRunning}
+          onClose={() => setCommitOpenFor(undefined)}
+          onDone={(result) => {
+            setGitNote({
+              thread: threadKey,
+              tone: "status",
+              text: result.commit
+                ? `Committed ${result.commit} and pushed to ${result.remote}/${result.branch}.`
+                : `Pushed to ${result.remote}/${result.branch}.`,
+            });
+            void refreshAfterGitWrite();
+          }}
+        />
       ) : null}
       {attachedDirectories.length > 0 ? (
         <>
@@ -581,4 +741,14 @@ export function listAttachableDirectories(
   return tracked.filter((directory) => directory.path !== undefined
     && directory.localAvailability !== "unconfigured"
     && !linkedPaths.has(normalizeLinkedProjectPath(directory.path)));
+}
+
+/** The tracked project at `path`, whose git status lists the branches. */
+function findTrackedDirectory(
+  tracked: readonly NavigationDirectoryView[] | undefined,
+  path: string,
+): NavigationDirectoryView | undefined {
+  const wanted = normalizeLinkedProjectPath(path);
+  return tracked?.find((directory) => directory.path !== undefined
+    && normalizeLinkedProjectPath(directory.path) === wanted);
 }

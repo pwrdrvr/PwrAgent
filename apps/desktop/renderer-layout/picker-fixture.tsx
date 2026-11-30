@@ -4,9 +4,9 @@ import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
 import {
   BranchPicker,
-  ReviewBranchPicker,
   type LaunchpadBranchOption,
-} from "../src/renderer/src/features/composer/Composer";
+} from "../src/renderer/src/features/composer/BranchPicker";
+import { ReviewBranchPicker } from "../src/renderer/src/features/composer/Composer";
 import { ReactionPicker } from "../src/renderer/src/features/navigation/ReactionPicker";
 
 // Real branch names in the shapes that resized the panel: one long enough to
