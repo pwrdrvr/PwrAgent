@@ -1,6 +1,10 @@
 import { randomInt } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import fc from "fast-check";
+import {
+  REACTION_RECENTS_LIMIT,
+  REACTION_RECENTS_STORAGE_KEY,
+} from "../src/renderer/src/features/navigation/reaction-picker-model";
 
 /**
  * A popover with its own search field keeps one box while the operator types.
@@ -130,3 +134,76 @@ for (const picker of pickers) {
     expect(pageErrors).toEqual([]);
   });
 }
+
+/**
+ * The reaction picker opens on its Recent + Quick tab, so its fixed box is
+ * sized for that view: a full Recent row and the two Quick rows fill the body
+ * without scrolling and without a band of empty panel under them. Larger
+ * categories and search results scroll inside the same box. Sized for the
+ * longest category instead, the panel opened twice as tall as its rows.
+ */
+test("reaction picker's box fits its default Recent and Quick rows", async ({ page }) => {
+  // A full Recent row: as many recents as the picker keeps.
+  const recents = ["👀", "🚀", "🎉", "6️⃣", "5️⃣", "4️⃣", "3️⃣", "2️⃣", "1️⃣"]
+    .slice(0, REACTION_RECENTS_LIMIT);
+  expect(recents).toHaveLength(REACTION_RECENTS_LIMIT);
+  await page.evaluate(([key, value]) => {
+    window.localStorage.setItem(key, value);
+  }, [REACTION_RECENTS_STORAGE_KEY, JSON.stringify(recents)] as const);
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
+  await page.getByRole("button", { name: "Add reaction" }).click();
+  await expect(page.locator(".reaction-picker__section-label")).toHaveText(["Recent", "Quick"]);
+
+  const fit = await page.locator(".reaction-picker__body").evaluate((body) => {
+    const sections = body.querySelectorAll(".reaction-picker__section");
+    const last = sections[sections.length - 1];
+    const paddingBottom = Number.parseFloat(getComputedStyle(body).paddingBottom);
+    return {
+      overflow: body.scrollHeight - body.clientHeight,
+      emptyBelowRows:
+        body.getBoundingClientRect().bottom - paddingBottom - last.getBoundingClientRect().bottom,
+    };
+  });
+  expect(fit.overflow, "the default rows fit without scrolling").toBeLessThanOrEqual(0);
+  expect(fit.emptyBelowRows, "no empty band under the default rows").toBeLessThanOrEqual(2);
+});
+
+/**
+ * Quick is the picker's fixed palette, so all of it is on screen when the
+ * picker opens, whatever else the thread already carries. A thread with a
+ * reaction outside Recent and Quick adds an "On this thread" row; placed above
+ * Quick in the 264px box, it pushed Quick's second row below the fold.
+ */
+test("reaction picker opens with every Quick reaction visible on a reacted thread", async ({ page }) => {
+  const recents = ["👀", "🚀", "🎉", "6️⃣", "5️⃣", "4️⃣", "3️⃣", "2️⃣", "1️⃣"]
+    .slice(0, REACTION_RECENTS_LIMIT);
+  await page.evaluate(([key, value]) => {
+    window.localStorage.setItem(key, value);
+  }, [REACTION_RECENTS_STORAGE_KEY, JSON.stringify(recents)] as const);
+
+  // One row and two rows of reactions that are in neither Recent nor Quick.
+  const onThread = ["🦀", "🍕", "🌮", "🎸", "🧪", "🛰️", "🪐", "🧩", "🦉"];
+  for (const current of [onThread.slice(0, 1), onThread]) {
+    await page.goto(`/pickers.html?current=${encodeURIComponent(JSON.stringify(current))}`);
+    await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
+    await page.getByRole("button", { name: "Add reaction" }).click();
+    await expect(page.getByRole("group", { name: "On this thread" })).toBeVisible();
+
+    const hidden = await page.locator(".reaction-picker__body").evaluate((body) => {
+      const visible = body.getBoundingClientRect();
+      const quick = [...body.querySelectorAll(".reaction-picker__section")]
+        .find((section) => section.querySelector(".reaction-picker__section-label")?.textContent === "Quick");
+      if (!quick) {
+        return ["no Quick section"];
+      }
+      return [...quick.querySelectorAll(".reaction-picker__option")]
+        .filter((option) => {
+          const box = option.getBoundingClientRect();
+          return box.top < visible.top || box.bottom > visible.bottom;
+        })
+        .map((option) => option.getAttribute("aria-label") ?? option.textContent ?? "");
+    });
+    expect(hidden, `Quick reactions out of view with ${current.length} on the thread`).toEqual([]);
+  }
+});
