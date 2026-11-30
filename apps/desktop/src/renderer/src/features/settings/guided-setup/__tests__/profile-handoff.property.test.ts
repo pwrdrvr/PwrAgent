@@ -63,13 +63,19 @@ describe("opening a created profile", () => {
   it("graduates in-process without quitting or spawning in both dev and packaged builds", async () => {
     await fc.assert(
       fc.asyncProperty(
-        fc.constantFrom<ActivationBehavior>("activated", "focused-existing", "throws"),
+        fc.constantFrom<ActivationBehavior>(
+          "activated",
+          "focused-existing",
+          "not-bootstrap-mode",
+          "throws",
+        ),
         fc.boolean(),
-        async (activation, isDev) => {
+        fc.boolean(),
+        async (activation, isDev, openThrows) => {
           const { api, calls } = makeApi({
             activation,
             alive: "not-alive",
-            openThrows: false,
+            openThrows,
           });
           const outcome = await openCreatedProfile({
             api,
@@ -79,16 +85,26 @@ describe("opening a created profile", () => {
             warn: () => undefined,
           });
           expect(calls[0]).toBe("activate");
-          expect(calls).not.toContain("open");
           expect(calls).not.toContain("wait");
+          expect(calls).not.toContain("shutdown-messaging");
           if (activation === "activated") {
             expect(outcome.kind).toBe("handed-off");
+            expect(calls).not.toContain("open");
             expect(calls).not.toContain("quit");
           } else if (activation === "focused-existing") {
             expect(outcome.kind).toBe("handed-off");
+            expect(calls).not.toContain("open");
             expect(calls).toContain("quit");
+          } else if (activation === "not-bootstrap-mode") {
+            // Main authoritatively reported this instance is already active:
+            // open the new profile in its own window without stopping
+            // messaging or quitting the active profile (even in dev).
+            expect(calls).toContain("open");
+            expect(calls).not.toContain("quit");
+            expect(outcome.kind).toBe(openThrows ? "open-failed" : "opened");
           } else {
             expect(outcome.kind).toBe("open-failed");
+            expect(calls).not.toContain("open");
             expect(calls).not.toContain("quit");
           }
         },
@@ -139,7 +155,7 @@ describe("opening a created profile", () => {
   it("never quits, graduates in-process, or stops messaging in an active profile", async () => {
     await fc.assert(
       fc.asyncProperty(
-        fc.constantFrom<ActivationBehavior>("activated", "missing"),
+        fc.constantFrom<ActivationBehavior>("activated", "not-bootstrap-mode", "missing"),
         fc.constantFrom<AliveBehavior>("alive", "not-alive", "throws", "missing"),
         fc.boolean(),
         fc.boolean(),

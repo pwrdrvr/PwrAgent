@@ -67,6 +67,7 @@ import {
   initAutoUpdater,
   PWRAGENT_DEV_FAKE_UPDATE_ENV,
   PWRAGENT_DEV_FAKE_UPDATE_STEP_MS_ENV,
+  rebindAutoUpdaterConfigStoreSubscription,
   registerAppUpdateIpcHandlers,
 } from "./auto-updater";
 import { showAppLogWindow } from "./app-log-window";
@@ -344,6 +345,7 @@ let rendererWindowShutdownPromise: Promise<void> | undefined;
 let finalQuitPromise: Promise<void> | undefined;
 let quitInProgress = false;
 let bootstrapGraduationInProgress = false;
+let bootstrapGraduationTargetProfile: string | undefined;
 let bootstrapGraduationPromise: Promise<ActivateGraduatedBootstrapProfileResponse> | undefined;
 let startupWindowCreated = false;
 let profileFocusRequestWatcher: ProfileFocusRequestWatcher | null = null;
@@ -684,6 +686,12 @@ async function disposeMainProcessResources(source: string): Promise<void> {
     childProcessDiagnostics.snapshot("shutdown-started");
     try {
       await flushDiagnostics(source);
+      // Wait for any in-flight bootstrap graduation to abort or finish before
+      // closing windows and disposing owner services, so graduation cannot
+      // spin up active-profile state after mainProcessResourcesDisposed is set.
+      if (bootstrapGraduationPromise) {
+        await bootstrapGraduationPromise.catch(() => undefined);
+      }
       // Electron emits before-quit while renderer windows are still live. Close
       // them first so in-flight renderer work cannot cross the boundary where
       // IPC handlers and their backing stores are disposed.
@@ -1404,19 +1412,27 @@ async function activateGraduatedBootstrapProfile(
   sender?: Electron.WebContents,
 ): Promise<ActivateGraduatedBootstrapProfileResponse> {
   const { profile } = request;
-  if (!isBootstrapProfile()) {
-    return { profile, status: "not-bootstrap-mode" };
+  // Deduplicate in-flight graduation BEFORE checking `isBootstrapProfile()`:
+  // `disposeOwnerServicesForBootstrapGraduation()` clears app-state mode to
+  // `null` mid-transition, so a concurrent call arriving during that window
+  // must join the in-flight graduation rather than seeing `not-bootstrap-mode`.
+  if (bootstrapGraduationPromise) {
+    if (bootstrapGraduationTargetProfile === profile) {
+      return await bootstrapGraduationPromise;
+    }
+    await bootstrapGraduationPromise.catch(() => undefined);
   }
   if (quitInProgress || mainProcessShutdownPromise) {
     throw new Error("Cannot finish setup while PwrAgent is shutting down.");
+  }
+  if (!isBootstrapProfile()) {
+    return { profile, status: "not-bootstrap-mode" };
   }
   if (findLiveProfileRuntimeMarkers(profile).length > 0) {
     requestProfileInstanceFocus(profile);
     return { profile, status: "focused-existing" };
   }
-  if (bootstrapGraduationPromise) {
-    return await bootstrapGraduationPromise;
-  }
+  bootstrapGraduationTargetProfile = profile;
   bootstrapGraduationPromise = (async (): Promise<ActivateGraduatedBootstrapProfileResponse> => {
     bootstrapGraduationInProgress = true;
     mainLog.info("graduating bootstrap profile in-process", { profile });
@@ -1427,6 +1443,9 @@ async function activateGraduatedBootstrapProfile(
       unsubscribeFederationShortNames = undefined;
       await disposeOwnerServicesForBootstrapGraduation();
       integratedTerminalShutdownPromise = undefined;
+      if (quitInProgress || mainProcessShutdownPromise) {
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
       cleanupBootstrapProfile();
       setActiveProfileNameForBootstrapGraduation(profile);
       recordBootDecision({
@@ -1445,20 +1464,30 @@ async function activateGraduatedBootstrapProfile(
           shutdown: ownerServiceShutdownOptions(),
         },
       );
+      if (quitInProgress || mainProcessShutdownPromise) {
+        await disposeOwnerServicesForBootstrapGraduation().catch(() => undefined);
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
       installProfileFocusRequestWatcher();
       wireOwnerBoundIpcHandlers(ownerServices);
       installFederationMenuRefreshHandlers();
       rebindWindowConfigStoreSubscriptions();
+      rebindAutoUpdaterConfigStoreSubscription();
       refreshProfileMenus();
       const onboardingProjectSeedPromise = importSeededOnboardingProjects(ownerServices);
       ownerServices.service.setOnboardingProjectSeedPromise(onboardingProjectSeedPromise);
       await onboardingProjectSeedPromise;
+      if (quitInProgress || mainProcessShutdownPromise) {
+        await disposeOwnerServicesForBootstrapGraduation().catch(() => undefined);
+        throw new Error("Bootstrap graduation aborted because PwrAgent is shutting down.");
+      }
       ownerServices.prewarm(issueProviderDiscoveryPermit("startup"));
       reloadLocalWindowsForGraduatedProfile(sender);
       mainLog.info("graduated bootstrap profile in-process", { profile });
       return { profile, status: "activated" };
     } finally {
       bootstrapGraduationInProgress = false;
+      bootstrapGraduationTargetProfile = undefined;
       bootstrapGraduationPromise = undefined;
     }
   })();

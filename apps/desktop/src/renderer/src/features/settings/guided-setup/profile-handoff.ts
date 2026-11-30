@@ -54,7 +54,7 @@ export async function openCreatedProfile(params: {
   const { api, profile } = params;
   const warn = params.warn
     ?? ((message: string, detail?: unknown) => console.warn(message, detail));
-  const bootstrap = params.bootMode === "bootstrap";
+  let bootstrap = params.bootMode === "bootstrap";
 
   if (bootstrap && api?.activateGraduatedBootstrapProfile) {
     try {
@@ -71,6 +71,12 @@ export async function openCreatedProfile(params: {
           }
         }
         return { kind: "handed-off" };
+      }
+      if (activated.status === "not-bootstrap-mode") {
+        // Main authoritatively reported this instance is already running an
+        // active profile. Open the newly created profile in its own window
+        // without shutting down messaging or quitting the active profile.
+        bootstrap = false;
       }
     } catch (caught) {
       warn(`Guided setup: in-process graduation for "${profile}" failed`, caught);
