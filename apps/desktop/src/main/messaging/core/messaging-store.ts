@@ -1000,6 +1000,7 @@ function sanitizeBinding(binding: MessagingBindingRecord): MessagingBindingRecor
     authorizedActorIds: [...new Set(binding.authorizedActorIds)],
     monitorSurface: sanitizeSurfaceRef(binding.monitorSurface),
     pinnedStatusSurface: sanitizeSurfaceRef(binding.pinnedStatusSurface),
+    pinnedTodoSurface: sanitizeSurfaceRef(binding.pinnedTodoSurface),
     privateReplyContinuation: binding.privateReplyContinuation
       ? {
           ...binding.privateReplyContinuation,
@@ -1031,6 +1032,7 @@ function sanitizeBinding(binding: MessagingBindingRecord): MessagingBindingRecor
         ? binding.statusPresentation
         : undefined,
     statusSurface: sanitizeSurfaceRef(binding.statusSurface),
+    todoSurface: sanitizeSurfaceRef(binding.todoSurface),
     targetKind: normalizeMessagingBindingTargetKind(binding.targetKind),
   };
 }

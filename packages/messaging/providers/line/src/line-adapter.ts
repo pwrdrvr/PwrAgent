@@ -1463,7 +1463,7 @@ function titleForLineActionBubble(
     case "review":
       return intent.title;
     case "status":
-      return "Thread status";
+      return intent.id.startsWith("todo-") ? "Thread to-dos" : "Thread status";
     case "questionnaire": {
       const question = intent.questions[intent.currentIndex] ?? intent.questions[0];
       return question?.header || question?.question || "PwrAgent";

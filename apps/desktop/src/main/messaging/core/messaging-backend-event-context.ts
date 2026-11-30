@@ -7,6 +7,7 @@ import {
   type CodexAsyncQuestionReply,
 } from "@pwragent/shared/codex-async-questions";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
   AppServerBackendKind,
@@ -95,6 +96,7 @@ export interface MessagingBackendEventHost {
   readonly completePrivateReplyContinuation: (bindingId: string) => Promise<void>;
   readonly forgetAutomationTurn: (backend: AppServerBackendKind, threadId: ThreadIdentifier, turnId: string) => void;
   readonly forgetAgentMessagingOrigin: (backend: AppServerBackendKind, threadId: ThreadIdentifier, turnId: string) => void;
+  readonly handleThreadTodosChanged?: (event: ThreadTodosChangedEvent) => Promise<void>;
 }
 
 export interface MessagingBackendEventContext {

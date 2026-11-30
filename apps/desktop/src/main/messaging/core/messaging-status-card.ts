@@ -98,6 +98,7 @@ export function buildBindingStatusIntent(params: {
   createdAt: number;
   handoff?: MessagingWorkspaceHandoffContext;
   id: string;
+  openTodoCount?: number;
   responseModeDefault?: MessagingResponseMode;
   streamingResponsesDefault?: boolean;
   showStreamingOption?: boolean;
@@ -272,6 +273,9 @@ export function buildBindingStatusIntent(params: {
       params.binding.pendingSkillSelection
         ? `Pending skill: $${params.binding.pendingSkillSelection.name}`
         : undefined,
+      params.openTodoCount && params.openTodoCount > 0
+        ? `Open to-dos: ${params.openTodoCount}`
+        : undefined,
       contextUsageLine,
       accountLine,
       rateLimitsLine,
@@ -289,6 +293,7 @@ export function buildBindingStatusIntent(params: {
       fastMode,
       speed: supportsUltrafast ? speed : undefined,
       handoff: params.handoff,
+      openTodoCount: params.openTodoCount,
       permissionsMode,
       permissionsActionLabel,
       permissionsChoices: acpRuntimeChoices,
@@ -595,6 +600,7 @@ function buildStatusActions(params: {
   fastMode: boolean | undefined;
   speed?: string;
   handoff?: MessagingWorkspaceHandoffContext;
+  openTodoCount?: number;
   permissionsMode: string;
   permissionsActionLabel: string;
   permissionsChoices?: MessagingAcpRuntimeModeChoice[];
@@ -665,6 +671,17 @@ function buildStatusActions(params: {
         ]
       : []),
     ...(permissionsAction ? [permissionsAction] : []),
+    ...(params.openTodoCount && params.openTodoCount > 0
+      ? [
+          {
+            id: "status:todos",
+            label: `To-dos (${params.openTodoCount})`,
+            style: "secondary" as const,
+            fallbackText: "todos",
+            priority: 6,
+          },
+        ]
+      : []),
     ...(params.handoff
       ? [
           {

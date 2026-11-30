@@ -6,6 +6,7 @@ import {
 } from "@pwragent/shared/codex-async-questions";
 import { readProviderResponseBlockNotification } from "@pwragent/shared/provider-response-block";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
   AppServerThreadGuardianReviewDetail,
@@ -116,6 +117,20 @@ export class MessagingBackendEventRouter {
 
   private async handleBackendEventNow(event: AgentEvent): Promise<void> {
     const threadId = threadIdForBackendEvent(event);
+    if (
+      event.notification.method === "thread/todos/changed"
+      || event.notification.method === "thread/todoDetails/changed"
+    ) {
+      const params = event.notification.params as ThreadTodosChangedEvent;
+      await this.context.host().handleThreadTodosChanged?.({
+        ...params,
+        at: typeof params?.at === "number" ? params.at : this.context.now(),
+        ...(event.federationTarget?.scope === "remote"
+          ? { federationTarget: event.federationTarget }
+          : {}),
+      });
+      return;
+    }
     if (!threadId && event.notification.method === "account/updated") {
       await this.context.host().refreshStatusSurfacesForBackend(
         event.backend,

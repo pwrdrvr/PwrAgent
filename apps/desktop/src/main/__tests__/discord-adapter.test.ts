@@ -74,6 +74,10 @@ describe("DiscordAdapter", () => {
           description: "Show the current PwrAgent thread binding and controls.",
           name: "status",
         }),
+        createApplicationCommand("cmd-todos", {
+          description: "Show open to-do cards for the bound PwrAgent thread.",
+          name: "todos",
+        }),
         createApplicationCommand("cmd-continue", {
           description: "Continue a Claude thread after its session was deleted.",
           name: "continue",
@@ -186,7 +190,7 @@ describe("DiscordAdapter", () => {
         name: "resume",
       }),
     );
-    expect(api.createApplicationCommand).toHaveBeenCalledTimes(8);
+    expect(api.createApplicationCommand).toHaveBeenCalledTimes(9);
     expect(api.createApplicationCommand).toHaveBeenCalledWith(
       DISCORD_APP_ID,
       expect.objectContaining({
@@ -230,7 +234,7 @@ describe("DiscordAdapter", () => {
     await adapter.start(async () => {});
 
     expect(api.listApplicationCommands).toHaveBeenCalledWith(DISCORD_APP_ID);
-    expect(api.createApplicationCommand).toHaveBeenCalledTimes(10);
+    expect(api.createApplicationCommand).toHaveBeenCalledTimes(11);
     expect(api.createApplicationCommand).toHaveBeenCalledWith(
       DISCORD_APP_ID,
       expect.objectContaining({

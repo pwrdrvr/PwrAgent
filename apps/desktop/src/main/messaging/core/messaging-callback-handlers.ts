@@ -278,6 +278,12 @@ export class MessagingCallbackHandlers {
       return;
     }
 
+    const rawActionId = event.actionId ?? event.interaction.id;
+    if (rawActionId.startsWith("todo:")) {
+      await this.context.host().handleTodoCallback(event, rawActionId);
+      return;
+    }
+
     const queuedTurnAction = readQueuedTurnAction(event);
     if (queuedTurnAction) {
       await this.handleQueuedTurnCallback(event, queuedTurnAction);
@@ -1723,6 +1729,10 @@ export class MessagingCallbackHandlers {
       // refresh, same as an explicit Refresh tap.
       await this.context.host().clearActiveBindingSubmodeIntent(event, binding);
       await this.context.host().renderBindingStatus(binding, event);
+      return;
+    }
+    if (actionId === "status:todos") {
+      await this.context.host().presentTodos(event);
       return;
     }
     if (actionId === "status:skills") {

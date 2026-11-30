@@ -87,6 +87,7 @@ function sanitizeBinding(
     authorizedActorIds: [...new Set(binding.authorizedActorIds)],
     monitorSurface: sanitizeSurfaceRef(binding.monitorSurface),
     pinnedStatusSurface: sanitizeSurfaceRef(binding.pinnedStatusSurface),
+    pinnedTodoSurface: sanitizeSurfaceRef(binding.pinnedTodoSurface),
     privateReplyContinuation: binding.privateReplyContinuation
       ? {
           ...binding.privateReplyContinuation,
@@ -106,6 +107,7 @@ function sanitizeBinding(
       : undefined,
     routingState: sanitizeAdapterState(binding.routingState),
     statusSurface: sanitizeSurfaceRef(binding.statusSurface),
+    todoSurface: sanitizeSurfaceRef(binding.todoSurface),
     targetKind: normalizeMessagingBindingTargetKind(binding.targetKind),
   };
 }
