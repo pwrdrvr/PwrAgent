@@ -4698,6 +4698,18 @@ export class DesktopBackendRegistry {
           pendingState.expiresAt = Date.now() + reuseWindowMs;
           delete pendingState.promise;
           delete pendingState.providerRead;
+          if (
+            !normalizedParams.archived
+            && !nativeOnly
+            && (normalizedParams.backend === undefined || normalizedParams.backend === "codex")
+            && !normalizedParams.filter?.trim()
+            && normalizedParams.limit === undefined
+            && normalizedParams.maxPages === undefined
+            && !this.isIncompleteThreadList(threads)
+            && this.codexInventorySequences.has(threads)
+          ) {
+            pendingState.completeCodexInventory = true;
+          }
           if (params.backend === "codex" && !params.skipArchivedMetadataRefresh && !params.filter?.trim() && params.limit === undefined
             && params.maxPages === undefined && !this.isIncompleteThreadList(threads)) {
             const sequence = pendingState.observationSequence!;
@@ -4823,6 +4835,98 @@ export class DesktopBackendRegistry {
     // through the same read policy rather than treating its metadata as active.
     const archived = await this.listThreadsForResolution({ ...lookup, backend: "codex", archived: true }, lookupThreadId);
     return this.findThreadListRow(archived, threadId);
+  }
+
+  /**
+   * Resolve one active local thread for owner-scoped To-do filtering without
+   * scanning every backend or enriching directories. Matches the active local
+   * membership and title projection of `listThreads({ callerReason: "thread-todo-owners" })`.
+   */
+  async resolveLocalTodoOwner(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<AppServerThreadSummary | undefined> {
+    const threadId = params.threadId.trim();
+    if (!threadId) return undefined;
+    await this.subAgentStartupReconciliation;
+    if (this.isBootstrapModeFn()) return undefined;
+    if (params.backend === "codex" && this.isCodexBootstrapDeferredFn()) return undefined;
+
+    if (isAcpBackendId(params.backend)) {
+      const session = this.acpBackend.getSession(params.backend, threadId);
+      if (!session || session.hidden || session.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.acpBackend.sessionToThreadSummary(session);
+    }
+
+    if (params.backend === "claude") {
+      const observationSequence = this.reserveThreadInfoObservation();
+      const summary = await this.claudeBackend.readListedThreadSummary(threadId);
+      if (!summary || summary.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.withObservedThreadName(summary, observationSequence, false);
+    }
+
+    if (params.backend !== "codex") return undefined;
+
+    const observationSequence = this.reserveThreadInfoObservation();
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId,
+    });
+    if (overlay?.archiveTombstonedAt !== undefined) {
+      return undefined;
+    }
+
+    const cached = this.findThreadListCachedSummary(
+      { backend: "codex", threadId },
+      { requireFresh: true, archived: false },
+    );
+    if (cached) {
+      return cached.archivedAt === undefined
+        ? this.withObservedThreadName(cached, observationSequence, false)
+        : undefined;
+    }
+
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey("codex", threadId));
+    if (pending) {
+      if (pending.archivedAt !== undefined) return undefined;
+      return this.withObservedThreadName(
+        { ...pending, ...projectOverlayThreadTitle(pending, overlay) },
+        observationSequence,
+        false,
+      );
+    }
+
+    if (this.hasFreshCompleteCodexActiveListCache(Date.now())) {
+      return undefined;
+    }
+
+    const threads = await this.listThreads({
+      backend: "codex",
+      callerReason: "thread-todo-owners",
+      enrichDirectories: false,
+    });
+    const found = this.findThreadListRow(threads, threadId, "codex");
+    return found && found.archivedAt === undefined ? found : undefined;
+  }
+
+  private hasFreshCompleteCodexActiveListCache(now: number): boolean {
+    const latestCodex = this.latestCompleteCodexInventory.get(false) ?? 0;
+    for (const state of this.threadListCache.values()) {
+      if (
+        !state.archived
+        && state.completeCodexInventory
+        && state.threads
+        && (state.expiresAt ?? 0) > now
+        && (state.observationSequence ?? 0) >= latestCodex
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

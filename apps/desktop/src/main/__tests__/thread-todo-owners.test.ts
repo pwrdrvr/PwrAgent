@@ -87,4 +87,67 @@ describe("To-do owner eligibility", () => {
     expect(await listThreadTodosForAvailableOwners([card], async () => [{ id: "owner", source: "codex", title: "Restored owner" }]))
       .toEqual([{ ...card, threadTitle: "Restored owner" }]);
   });
+
+  it("uses targeted point lookup and scoped managed membership when distinct owners fit the point budget", async () => {
+    const cards = [
+      todo("c1", { threadId: "owner" }),
+      todo("c2", { threadId: "owner" }),
+    ];
+    const loadOwners = vi.fn(async () => []);
+    const resolveOwner = vi.fn(async () => ({ id: "owner", source: "codex" as const, title: "Point owner" }));
+    const readManagedKeys = vi.fn(() => new Set<string>());
+
+    expect(await listThreadTodosForAvailableOwners(cards, {
+      loadOwners,
+      resolveOwner,
+      maxPointLookups: 1,
+      readManagedKeys,
+    })).toEqual([
+      { ...cards[0], threadTitle: "Point owner" },
+      { ...cards[1], threadTitle: "Point owner" },
+    ]);
+    expect(loadOwners).not.toHaveBeenCalled();
+    expect(resolveOwner).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "owner" });
+    expect(readManagedKeys).toHaveBeenCalledExactlyOnceWith(["codex:owner"]);
+  });
+
+  it("rejects mismatched-backend, archived, and federated rows returned by point lookup", async () => {
+    const card = todo("same-id", { backend: "acp:grok" });
+    const loadOwners = vi.fn(async () => []);
+
+    expect(await listThreadTodosForAvailableOwners([card], {
+      loadOwners,
+      resolveOwner: async () => ({ id: "same-id", source: "codex", title: "Wrong backend" }),
+    })).toEqual([]);
+    expect(await listThreadTodosForAvailableOwners([card], {
+      loadOwners,
+      resolveOwner: async () => ({ id: "same-id", source: "acp:grok", title: "Archived", archivedAt: 10 }),
+    })).toEqual([]);
+    expect(await listThreadTodosForAvailableOwners([card], {
+      loadOwners,
+      resolveOwner: async () => ({ id: "same-id", source: "acp:grok", title: "Peer", federation: { instanceLabel: "Peer" } }),
+    })).toEqual([]);
+    expect(loadOwners).not.toHaveBeenCalled();
+  });
+
+  it("falls back to bulk owner loading and fleet managed scan above their scoped limits", async () => {
+    const cards = [todo("a"), todo("b"), todo("c")];
+    const loadOwners = vi.fn(async () => [
+      { id: "a", source: "codex" as const, title: "A" },
+      { id: "c", source: "codex" as const, title: "C" },
+    ]);
+    const resolveOwner = vi.fn(async () => undefined);
+    const readManagedKeys = vi.fn(() => new Set(["codex:c"]));
+
+    expect(await listThreadTodosForAvailableOwners(cards, {
+      loadOwners,
+      resolveOwner,
+      maxPointLookups: 1,
+      readManagedKeys,
+      maxScopedManagedKeys: 2,
+    })).toEqual([{ ...cards[0], threadTitle: "A" }]);
+    expect(readManagedKeys).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(resolveOwner).not.toHaveBeenCalled();
+    expect(loadOwners).toHaveBeenCalledTimes(1);
+  });
 });

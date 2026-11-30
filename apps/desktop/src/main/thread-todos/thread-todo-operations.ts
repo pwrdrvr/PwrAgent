@@ -27,7 +27,7 @@ import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { acpNativeAccessLevel } from "@pwragent/shared/acp-permission-mode";
 import { threadExecutionModeRank } from "@pwragent/shared/thread-todo-access";
-import { buildThreadIdentityKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   parseThreadTodoItemTexts,
   parseThreadTodoMessageTarget,
@@ -52,7 +52,9 @@ import { getThreadReviewService } from "../thread-reviews/thread-review-runtime"
 import { getReviewAutoFixArming, readReviewAutoFixStatus } from "../thread-reviews/review-auto-fix";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-owners";
+import { listThreadTodosForAvailableOwners, type TodoOwnerRef } from "../thread-todos/thread-todo-owners";
+
+const SCOPED_MANAGED_OWNER_LIMIT = 32;
 
 /**
  * To-dos need complete owner membership and titles. Share the sidebar's
@@ -72,19 +74,26 @@ export async function listLocalTodoOwnerThreads() {
   return await registry.listThreads({ ...request, requireComplete: true });
 }
 
+/** Targeted single-owner lookup; avoids scanning the entire profile inventory. */
+export async function resolveLocalTodoOwnerThread(owner: TodoOwnerRef) {
+  const registry = getDesktopBackendRegistry();
+  if (typeof registry.resolveLocalTodoOwner === "function") {
+    return await registry.resolveLocalTodoOwner(owner);
+  }
+  if (typeof registry.resolveThread === "function") {
+    return await registry.resolveThread(owner);
+  }
+  return (await listLocalTodoOwnerThreads()).find(
+    (thread) => thread.source === owner.backend && thread.id === owner.threadId,
+  );
+}
+
 /** Private managed sub-agent threads; their cards never reach the queue. */
 export function readManagedTodoThreadKeys(keys?: readonly string[]): ReadonlySet<string> {
   const store = getDesktopOverlayStore();
   return keys === undefined
     ? store.readManagedSubAgentThreadKeys()
     : store.readManagedSubAgentThreadKeysForOwners(keys);
-}
-
-async function listLocalTodoOwners() {
-  const threads = await listLocalTodoOwnerThreads();
-  const managed = readManagedTodoThreadKeys();
-  return managed.size === 0 ? threads
-    : threads.filter((thread) => !managed.has(buildThreadIdentityKey(thread.source, thread.id)));
 }
 
 /**
@@ -162,8 +171,17 @@ export const localThreadTodoOperations = {
         mergeMethods: todos.mergeMethodPreferences(),
       };
     }
+    const singleThreadScoped = Boolean(request.backend && request.threadId);
+    const available = await listThreadTodosForAvailableOwners(raw, {
+      loadOwners: listLocalTodoOwnerThreads,
+      ...(singleThreadScoped
+        ? { resolveOwner: resolveLocalTodoOwnerThread, maxPointLookups: 1 }
+        : {}),
+      readManagedKeys: readManagedTodoThreadKeys,
+      maxScopedManagedKeys: SCOPED_MANAGED_OWNER_LIMIT,
+    });
     return {
-      todos: await todos.withDispatchDefaults(await listThreadTodosForAvailableOwners(raw, listLocalTodoOwners)),
+      todos: await todos.withDispatchDefaults(available),
       mergeMethods: todos.mergeMethodPreferences(),
     };
   },
