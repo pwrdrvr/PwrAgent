@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -100,7 +101,7 @@ export function TranscriptImageGrid(props: {
   );
 }
 
-export function TranscriptImageTile(props: {
+export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   ariaLabel?: string;
   buttonClassName?: string;
   desktopApi?: Pick<DesktopApi, "copyText">;
@@ -140,6 +141,14 @@ export function TranscriptImageTile(props: {
     };
   }, []);
 
+  useEffect(() => {
+    setFailedSrc((current) => (current === props.imagePart.url ? current : undefined));
+  }, [props.imagePart.url]);
+
+  const handleImageError = useCallback(() => {
+    setFailedSrc(props.imagePart.url);
+  }, [props.imagePart.url]);
+
   const handleImageMetadata = useCallback(
     (next: TranscriptImageMetadata) => {
       setMetadataState((current) => {
@@ -148,6 +157,7 @@ export function TranscriptImageTile(props: {
           && current.metadata?.naturalWidth === next.naturalWidth
           && current.metadata?.naturalHeight === next.naturalHeight
           && current.metadata?.hasAlpha === next.hasAlpha
+          && current.metadata?.alphaPending === next.alphaPending
         ) {
           return current;
         }
@@ -303,7 +313,7 @@ export function TranscriptImageTile(props: {
         src={props.imagePart.url}
         alt={props.imagePart.alt ?? "Transcript image"}
         loading="lazy"
-        onError={() => setFailedSrc(props.imagePart.url)}
+        onError={handleImageError}
         onImageMetadata={handleImageMetadata}
       />
       {aspectClass === "ultra-tall" && dimensionsLabel ? (
@@ -367,7 +377,7 @@ export function TranscriptImageTile(props: {
       ) : null}
     </button>
   );
-}
+});
 
 function ContinuationTriangle(props: {
   direction: "up" | "down" | "left" | "right";

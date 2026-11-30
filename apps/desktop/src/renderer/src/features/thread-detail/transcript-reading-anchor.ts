@@ -8,7 +8,7 @@ const INNER_READING_BLOCKS = [
   ".transcript-activity__images > *",
   ".transcript-browser-use__preview-button",
 ].join(", ");
-const READING_BLOCK_SELECTOR = `:scope > *, ${INNER_READING_BLOCKS}`;
+const READING_BLOCK_SELECTOR = `:scope > :not(.transcript-user-turn), ${INNER_READING_BLOCKS}`;
 const IMAGE_LINES = [
   ".transcript-work-phase-group__images",
   ".transcript-message__image-grid",

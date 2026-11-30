@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
   ALPHA_PROBE_MAX_DIMENSION,
+  AsyncAlphaProbeCoordinator,
   GRID_THREE_COL_TILE_SIZE,
   GRID_TILE_GAP,
   GRID_TWO_COL_TILE_SIZE,
@@ -366,5 +367,295 @@ describe("pure-renderer alpha probe", () => {
         () => makeCanvas(securityError),
       ),
     ).toEqual({ status: "tainted", hasAlpha: false });
+  });
+
+  it("never skips uppercase DATA: or BLOB: schemes even when parameters or paths end with .jpg/.bmp", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("DATA:", "Data:", "dAtA:"),
+        fc.constantFrom("image/png", "image/webp", "image/gif", "image/svg+xml"),
+        fc.constantFrom("", ";name=photo.jpg", ";filename=clip.bmp"),
+        (scheme, mime, param) => {
+          expect(shouldSkipAlphaProbe(`${scheme}${mime}${param};base64,AAAA`)).toBe(false);
+        },
+      ),
+    );
+    expect(shouldSkipAlphaProbe("BLOB:https://example.test/photo.jpg")).toBe(false);
+  });
+});
+
+describe("coalesced async alpha probe coordinator model", () => {
+  type ProbeOp =
+    | { kind: "mount"; tileId: number; srcIndex: number }
+    | { kind: "unmount"; tileId: number }
+    | { kind: "resolve"; srcIndex: number }
+    | { kind: "reject"; srcIndex: number }
+    | { kind: "evict" };
+
+  type PendingDeferred = {
+    signal: AbortSignal;
+    resolve: (hasAlpha: boolean) => void;
+    reject: (error: Error) => void;
+  };
+
+  async function flushMicrotasks(): Promise<void> {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  async function replayCoordinator(params: {
+    capacity: number;
+    truthAlpha: boolean[];
+    ops: ProbeOp[];
+  }): Promise<{ probeStartsBySrc: number[] }> {
+    const cache = new TranscriptImageMetadataCache(params.capacity);
+    const coordinator = new AsyncAlphaProbeCoordinator(cache);
+    const srcs = params.truthAlpha.map((_, index) => `pwragent-image://file/img-${index}.png`);
+    const probeStartsBySrc = params.truthAlpha.map(() => 0);
+    const pendingBySrc = new Map<string, PendingDeferred[]>();
+    const activeTiles = new Map<
+      number,
+      { src: string; srcIndex: number; unsubscribe?: () => void; reported?: TranscriptImageMetadata }
+    >();
+
+    const runProbe = (src: string, signal: AbortSignal): Promise<boolean> => {
+      const srcIndex = srcs.indexOf(src);
+      probeStartsBySrc[srcIndex] += 1;
+      return new Promise<boolean>((resolve, reject) => {
+        const list = pendingBySrc.get(src) ?? [];
+        list.push({ signal, resolve, reject });
+        pendingBySrc.set(src, list);
+      });
+    };
+
+    const mountTile = (tileId: number, srcIndex: number) => {
+      const existing = activeTiles.get(tileId);
+      if (existing) {
+        existing.unsubscribe?.();
+        activeTiles.delete(tileId);
+      }
+      const src = srcs[srcIndex]!;
+      const width = 100 + srcIndex * 10;
+      const height = 100;
+      const cached = cache.get(src);
+      const tileState: {
+        src: string;
+        srcIndex: number;
+        unsubscribe?: () => void;
+        reported?: TranscriptImageMetadata;
+      } = { src, srcIndex };
+      activeTiles.set(tileId, tileState);
+
+      if (cached && cached.naturalWidth === width && cached.naturalHeight === height) {
+        tileState.reported = cached;
+        if (!cached.alphaPending) {
+          return;
+        }
+      } else {
+        const initial: TranscriptImageMetadata = {
+          naturalWidth: width,
+          naturalHeight: height,
+          hasAlpha: false,
+          alphaPending: true,
+        };
+        cache.set(src, initial);
+        tileState.reported = initial;
+      }
+
+      const startsBefore = probeStartsBySrc[srcIndex]!;
+      const hadLivePending = (pendingBySrc.get(src) ?? []).some((item) => !item.signal.aborted);
+      tileState.unsubscribe = coordinator.subscribe({
+        src,
+        naturalWidth: width,
+        naturalHeight: height,
+        runProbe,
+        onResolved: (metadata) => {
+          // Detached tiles must never receive late updates.
+          expect(activeTiles.get(tileId)).toBe(tileState);
+          tileState.reported = metadata;
+        },
+      });
+      if (hadLivePending) {
+        // Coalescing invariant: joining an active probe starts 0 extra IPC calls.
+        expect(probeStartsBySrc[srcIndex]).toBe(startsBefore);
+      }
+    };
+
+    for (const op of params.ops) {
+      if (op.kind === "mount") {
+        mountTile(op.tileId, op.srcIndex);
+      } else if (op.kind === "unmount") {
+        const existing = activeTiles.get(op.tileId);
+        if (!existing) continue;
+        existing.unsubscribe?.();
+        activeTiles.delete(op.tileId);
+      } else if (op.kind === "resolve") {
+        const src = srcs[op.srcIndex]!;
+        const deferred = pendingBySrc.get(src)?.shift();
+        if (!deferred) continue;
+        deferred.resolve(params.truthAlpha[op.srcIndex]!);
+        await flushMicrotasks();
+      } else if (op.kind === "reject") {
+        const src = srcs[op.srcIndex]!;
+        const deferred = pendingBySrc.get(src)?.shift();
+        if (!deferred) continue;
+        deferred.reject(new Error("IPC read failed"));
+        await flushMicrotasks();
+      } else if (op.kind === "evict") {
+        for (let i = 0; i < params.capacity; i += 1) {
+          cache.set(`pwragent-image://file/evict-${i}.png`, {
+            naturalWidth: 10,
+            naturalHeight: 10,
+            hasAlpha: false,
+          });
+        }
+      }
+
+      const livePendingCount = Array.from(pendingBySrc.values()).filter((list) =>
+        list.some((item) => !item.signal.aborted),
+      ).length;
+      expect(coordinator.inFlightCount).toBe(livePendingCount);
+    }
+
+    // Drain any remaining live probes with ground truth and verify convergence.
+    for (const [src, list] of pendingBySrc.entries()) {
+      const srcIndex = srcs.indexOf(src);
+      while (list.length > 0) {
+        const deferred = list.shift()!;
+        deferred.resolve(params.truthAlpha[srcIndex]!);
+      }
+    }
+    await flushMicrotasks();
+    expect(coordinator.inFlightCount).toBe(0);
+
+    // Every currently mounted tile whose probe succeeded (or was not rejected) must
+    // have settled with alphaPending !== true, and any resolved cache entry must
+    // never be left pending.
+    for (const tile of activeTiles.values()) {
+      const cached = cache.peek(tile.src);
+      if (cached && cached.alphaPending === false) {
+        expect(tile.reported?.alphaPending).not.toBe(true);
+      }
+    }
+
+    return { probeStartsBySrc };
+  }
+
+  it("retries instead of poisoning the cache when the sole subscriber unmounts before resolution", async () => {
+    const result = await replayCoordinator({
+      capacity: 4,
+      truthAlpha: [true],
+      ops: [
+        { kind: "mount", tileId: 1, srcIndex: 0 },
+        { kind: "unmount", tileId: 1 },
+        { kind: "resolve", srcIndex: 0 }, // late resolution of aborted probe
+        { kind: "mount", tileId: 2, srcIndex: 0 },
+        { kind: "resolve", srcIndex: 0 },
+      ],
+    });
+    expect(result.probeStartsBySrc).toEqual([2]);
+  });
+
+  it("coalesces concurrent subscribers to 1 IPC and keeps the probe alive if only one detaches", async () => {
+    const cache = new TranscriptImageMetadataCache(4);
+    const coordinator = new AsyncAlphaProbeCoordinator(cache);
+    const src = "pwragent-image://file/shared.png";
+    let starts = 0;
+    let resolveProbe!: (hasAlpha: boolean) => void;
+    let observedSignal!: AbortSignal;
+    const runProbe = (_s: string, signal: AbortSignal) => {
+      starts += 1;
+      observedSignal = signal;
+      return new Promise<boolean>((resolve) => {
+        resolveProbe = resolve;
+      });
+    };
+
+    cache.set(src, { naturalWidth: 200, naturalHeight: 200, hasAlpha: false, alphaPending: true });
+    const received1: TranscriptImageMetadata[] = [];
+    const received2: TranscriptImageMetadata[] = [];
+    const unsub1 = coordinator.subscribe({
+      src,
+      naturalWidth: 200,
+      naturalHeight: 200,
+      runProbe,
+      onResolved: (m) => received1.push(m),
+    });
+    const unsub2 = coordinator.subscribe({
+      src,
+      naturalWidth: 200,
+      naturalHeight: 200,
+      runProbe,
+      onResolved: (m) => received2.push(m),
+    });
+    expect(starts).toBe(1);
+
+    // Tile 1 unmounts while Tile 2 is still watching: must NOT abort.
+    unsub1();
+    expect(observedSignal.aborted).toBe(false);
+
+    resolveProbe(true);
+    await flushMicrotasks();
+
+    expect(received1).toEqual([]);
+    expect(received2).toEqual([
+      { naturalWidth: 200, naturalHeight: 200, hasAlpha: true, alphaPending: false },
+    ]);
+    expect(cache.peek(src)).toEqual({
+      naturalWidth: 200,
+      naturalHeight: 200,
+      hasAlpha: true,
+      alphaPending: false,
+    });
+    unsub2();
+  });
+
+  // Shrunk MBT counterexample: non-abort rejection must settle both cache and
+  // active subscribers to `{ hasAlpha: false, alphaPending: false }`.
+  it("settles active subscribers and cache when an async probe rejects without abort", async () => {
+    await replayCoordinator({
+      capacity: 1,
+      truthAlpha: [false, false, false],
+      ops: [
+        { kind: "mount", tileId: 0, srcIndex: 2 },
+        { kind: "reject", srcIndex: 2 },
+      ],
+    });
+  });
+
+  it("preserves coalescing, abort-safety, and convergence across arbitrary interleaved operations", async () => {
+    const opArb: fc.Arbitrary<ProbeOp> = fc.oneof(
+      fc.record({
+        kind: fc.constant("mount" as const),
+        tileId: fc.integer({ min: 0, max: 3 }),
+        srcIndex: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.record({
+        kind: fc.constant("unmount" as const),
+        tileId: fc.integer({ min: 0, max: 3 }),
+      }),
+      fc.record({
+        kind: fc.constant("resolve" as const),
+        srcIndex: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.record({
+        kind: fc.constant("reject" as const),
+        srcIndex: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.constant({ kind: "evict" as const }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 4 }),
+        fc.tuple(fc.boolean(), fc.boolean(), fc.boolean()),
+        fc.array(opArb, { minLength: 1, maxLength: 32, size: "max" }),
+        async (capacity, truthAlpha, ops) => {
+          await replayCoordinator({ capacity, truthAlpha, ops });
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 40) },
+    );
   });
 });

@@ -23,6 +23,8 @@ export type TranscriptImageMetadata = {
   naturalWidth: number;
   naturalHeight: number;
   hasAlpha: boolean;
+  /** True when synchronous canvas probe was tainted and async blob alpha probe has not yet resolved. */
+  alphaPending?: boolean;
 };
 
 export type SingleImageAspectClass =
@@ -323,7 +325,141 @@ export function setCachedTranscriptImageMetadata(
 
 export function clearTranscriptImageMetadataCache(): void {
   transcriptImageMetadataCache.clear();
+  transcriptImageAlphaProbeCoordinator.clear();
 }
+
+type AlphaProbeSubscriber = (metadata: TranscriptImageMetadata) => void;
+
+type InFlightAlphaProbe = {
+  controller: AbortController;
+  naturalWidth: number;
+  naturalHeight: number;
+  subscribers: Set<AlphaProbeSubscriber>;
+};
+
+export type AsyncAlphaProbeRunner = (
+  src: string,
+  signal: AbortSignal,
+) => Promise<boolean>;
+
+/**
+ * Coalesces concurrent async alpha probes for the same `src` into one in-flight
+ * operation, fans out the resolved `hasAlpha` to every mounted subscriber, and
+ * only aborts when the last subscriber detaches (leaving `alphaPending: true`
+ * in the cache so future mounts retry rather than permanently poisoning it).
+ */
+export class AsyncAlphaProbeCoordinator {
+  private readonly cache: TranscriptImageMetadataCache;
+  private readonly inFlight = new Map<string, InFlightAlphaProbe>();
+
+  constructor(cache: TranscriptImageMetadataCache) {
+    this.cache = cache;
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
+  subscribe(params: {
+    src: string;
+    naturalWidth: number;
+    naturalHeight: number;
+    runProbe: AsyncAlphaProbeRunner;
+    onResolved: AlphaProbeSubscriber;
+  }): () => void {
+    const { src, naturalWidth, naturalHeight, runProbe, onResolved } = params;
+    let entry = this.inFlight.get(src);
+    if (!entry) {
+      const controller = new AbortController();
+      const created: InFlightAlphaProbe = {
+        controller,
+        naturalWidth,
+        naturalHeight,
+        subscribers: new Set<AlphaProbeSubscriber>(),
+      };
+      this.inFlight.set(src, created);
+      entry = created;
+
+      void runProbe(src, controller.signal)
+        .then((hasAlpha) => {
+          if (this.inFlight.get(src) !== created || controller.signal.aborted) {
+            return;
+          }
+          this.inFlight.delete(src);
+          const resolved: TranscriptImageMetadata = {
+            naturalWidth: created.naturalWidth,
+            naturalHeight: created.naturalHeight,
+            hasAlpha,
+            alphaPending: false,
+          };
+          const cached = this.cache.peek(src);
+          if (
+            !cached
+            || (cached.naturalWidth === created.naturalWidth
+              && cached.naturalHeight === created.naturalHeight)
+          ) {
+            this.cache.set(src, resolved);
+          }
+          for (const subscriber of created.subscribers) {
+            subscriber(resolved);
+          }
+          created.subscribers.clear();
+        })
+        .catch(() => {
+          if (this.inFlight.get(src) !== created) {
+            return;
+          }
+          this.inFlight.delete(src);
+          if (!controller.signal.aborted) {
+            const settled: TranscriptImageMetadata = {
+              naturalWidth: created.naturalWidth,
+              naturalHeight: created.naturalHeight,
+              hasAlpha: false,
+              alphaPending: false,
+            };
+            const cached = this.cache.peek(src);
+            if (
+              cached
+              && cached.alphaPending
+              && cached.naturalWidth === created.naturalWidth
+              && cached.naturalHeight === created.naturalHeight
+            ) {
+              this.cache.set(src, settled);
+            }
+            for (const subscriber of created.subscribers) {
+              subscriber(settled);
+            }
+          }
+          created.subscribers.clear();
+        });
+    }
+
+    entry.subscribers.add(onResolved);
+    const activeEntry = entry;
+    return () => {
+      activeEntry.subscribers.delete(onResolved);
+      if (
+        activeEntry.subscribers.size === 0
+        && this.inFlight.get(src) === activeEntry
+      ) {
+        this.inFlight.delete(src);
+        activeEntry.controller.abort();
+      }
+    };
+  }
+
+  clear(): void {
+    for (const entry of this.inFlight.values()) {
+      entry.subscribers.clear();
+      entry.controller.abort();
+    }
+    this.inFlight.clear();
+  }
+}
+
+export const transcriptImageAlphaProbeCoordinator = new AsyncAlphaProbeCoordinator(
+  transcriptImageMetadataCache,
+);
 
 const OPAQUE_DATA_URL_MIME_PATTERN =
   /^data:image\/(?:jpe?g|bmp|x-ms-bmp)(?:[;,]|$)/i;
@@ -356,7 +492,7 @@ export function shouldSkipAlphaProbe(src: string): boolean {
   if (OPAQUE_DATA_URL_MIME_PATTERN.test(trimmed)) {
     return true;
   }
-  if (trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
+  if (/^(?:data|blob):/i.test(trimmed)) {
     return false;
   }
 

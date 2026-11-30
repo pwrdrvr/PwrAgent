@@ -23,19 +23,21 @@ export function TurnInputContent(props: {
   // them, as a sent message's images page in the transcript. The window's
   // gallery holds its own copy, so sending the message (which removes this
   // view) leaves an open lightbox where it is.
+  const hasResolvedImageParts = Boolean(props.imageParts && props.imageParts.length > 0);
   const images: AppServerThreadImagePart[] =
-    props.imageParts
-    ?? props.input.flatMap((item) =>
-      item.type === "image"
-        ? [{ type: "image" as const, url: item.url, alt: item.name ?? "Attached image" }]
-        : [],
-    );
+    hasResolvedImageParts
+      ? props.imageParts!
+      : props.input.flatMap((item) =>
+          item.type === "image"
+            ? [{ type: "image" as const, url: item.url, alt: item.name ?? "Attached image" }]
+            : [],
+        );
   const nonImageItems = props.input.filter(
     (item): item is Exclude<AppServerTurnInputItem, { type: "image" }> => {
       if (item.type === "image") {
         return false;
       }
-      if (props.imageParts && item.type === "localImage") {
+      if (hasResolvedImageParts && item.type === "localImage") {
         return false;
       }
       if (item.type === "text" && item.text.trim() === "") {

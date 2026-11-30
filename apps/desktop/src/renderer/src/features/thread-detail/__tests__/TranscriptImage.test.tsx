@@ -2,8 +2,11 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TranscriptImage } from "../TranscriptImage";
+import { TranscriptImageGrid } from "../TranscriptImageTile";
 import { TranscriptMessage } from "../TranscriptMessage";
 import { ImageLightbox } from "../ImageLightbox";
+import { createTranscriptReadingAnchor } from "../transcript-reading-anchor";
+import * as transcriptImageLayout from "../transcript-image-layout";
 import {
   TRANSCRIPT_IMAGE_IO_ROOT_MARGIN,
   clearTranscriptImageMetadataCache,
@@ -235,5 +238,208 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     expect(screen.getByRole("img", { name: "Opaque lightbox" })).not.toHaveAttribute(
       "data-has-alpha",
     );
+  });
+});
+
+describe("MBT and scaling regressions for transcript images", () => {
+  function setWindowPwragent(api: Record<string, unknown> | undefined): void {
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      writable: true,
+      value: api,
+    });
+  }
+
+  function stubTaintedImgAndAlphaBitmapCanvas(alphaPixels: number[]): void {
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({
+      width: 2,
+      height: 2,
+      close: vi.fn(),
+    })));
+    const originalCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((tagName: string) => {
+      if (tagName.toLowerCase() === "canvas") {
+        let lastSource: unknown;
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            clearRect: vi.fn(),
+            drawImage: (source: unknown) => {
+              lastSource = source;
+            },
+            getImageData: () => {
+              if (lastSource instanceof HTMLImageElement) {
+                throw new DOMException("Tainted canvas", "SecurityError");
+              }
+              return { data: new Uint8ClampedArray(alphaPixels) };
+            },
+          }),
+        } as unknown as HTMLCanvasElement;
+      }
+      return originalCreateElement(tagName);
+    }) as typeof document.createElement);
+  }
+
+  afterEach(() => {
+    setWindowPwragent(undefined);
+  });
+
+  it("shares O(1) IntersectionObserver across N lazy transcript images", () => {
+    const counts: number[] = [];
+    for (const n of [20, 40, 80]) {
+      let observerCreations = 0;
+      vi.stubGlobal("IntersectionObserver", class {
+        constructor(_callback: IntersectionObserverCallback) {
+          observerCreations += 1;
+        }
+        observe = vi.fn();
+        unobserve = vi.fn();
+        disconnect = vi.fn();
+      });
+      const images = Array.from({ length: n }, (_, index) => ({
+        type: "image" as const,
+        url: `https://example.test/shared-io-${n}-${index}.png`,
+        alt: `Shared IO ${index}`,
+      }));
+      const view = render(<TranscriptImageGrid align="start" images={images} />);
+      counts.push(observerCreations);
+      view.unmount();
+    }
+    expect(counts).toEqual([1, 1, 1]);
+  });
+
+  it("retries tainted async alpha probing after unmount-abort and coalesces concurrent tiles to 1 IPC", async () => {
+    const src = "pwragent-image://file/" + encodeURIComponent("file:///tmp/tainted-transparent.png");
+    let resolveFirst!: (value: { dataBase64: string; mimeType: string }) => void;
+    let resolveSecond!: (value: { dataBase64: string; mimeType: string }) => void;
+    let callCount = 0;
+    const readTranscriptImage = vi.fn(() => {
+      callCount += 1;
+      return new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
+        if (callCount === 1) resolveFirst = resolve;
+        else resolveSecond = resolve;
+      });
+    });
+    setWindowPwragent({ readTranscriptImage });
+    stubTaintedImgAndAlphaBitmapCanvas([255, 0, 0, 0, 255, 0, 0, 255]);
+
+    // 1. Mount tile, trigger tainted load, unmount before IPC resolves.
+    const firstView = render(
+      <TranscriptImageGrid align="start" images={[{ type: "image", url: src, alt: "First mount" }]} />,
+    );
+    const firstImg = firstView.getByAltText("First mount") as HTMLImageElement;
+    Object.defineProperty(firstImg, "naturalWidth", { configurable: true, value: 120 });
+    Object.defineProperty(firstImg, "naturalHeight", { configurable: true, value: 120 });
+    fireEvent.load(firstImg);
+    expect(readTranscriptImage).toHaveBeenCalledTimes(1);
+    firstView.unmount();
+    resolveFirst({ dataBase64: "AAAA", mimeType: "image/png" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 2. Remount 3 tiles sharing the same src: must retry (not poisoned), coalesce to 1 IPC, and fan out to all 3.
+    const secondView = render(
+      <TranscriptImageGrid
+        align="start"
+        images={[
+          { type: "image", url: src, alt: "Shared A" },
+          { type: "image", url: src, alt: "Shared B" },
+          { type: "image", url: src, alt: "Shared C" },
+        ]}
+      />,
+    );
+    for (const alt of ["Shared A", "Shared B", "Shared C"]) {
+      const img = secondView.getByAltText(alt) as HTMLImageElement;
+      Object.defineProperty(img, "naturalWidth", { configurable: true, value: 120 });
+      Object.defineProperty(img, "naturalHeight", { configurable: true, value: 120 });
+      fireEvent.load(img);
+    }
+    expect(readTranscriptImage).toHaveBeenCalledTimes(2);
+    resolveSecond({ dataBase64: "AAAA", mimeType: "image/png" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const buttons = secondView.getAllByRole("button");
+    expect(buttons.map((button) => button.getAttribute("data-has-alpha"))).toEqual([
+      "true",
+      "true",
+      "true",
+    ]);
+  });
+
+  it("avoids O(M * N) unchanged image-tile re-renders during streaming text updates", () => {
+    const recomputationsByN: number[] = [];
+    for (const n of [10, 20, 40]) {
+      const imgParts = Array.from({ length: n }, (_, index) => ({
+        type: "image" as const,
+        url: `https://example.test/stream-${n}-${index}.png`,
+        alt: `Stream ${index}`,
+      }));
+      const makeMessage = (text: string) => ({
+        type: "message" as const,
+        id: `stream-msg-${n}`,
+        role: "assistant" as const,
+        text,
+        parts: [...imgParts, { type: "text" as const, text }],
+      });
+      const view = render(
+        <TranscriptMessage parentThreadId="thread-1" skills={[]} message={makeMessage("chunk 0")} />,
+      );
+      const spy = vi.spyOn(transcriptImageLayout, "isSquareTileImageIntrinsic");
+      for (let chunk = 1; chunk <= 10; chunk += 1) {
+        view.rerender(
+          <TranscriptMessage parentThreadId="thread-1" skills={[]} message={makeMessage(`chunk ${chunk}`)} />,
+        );
+      }
+      recomputationsByN.push(spy.mock.calls.length);
+      spy.mockRestore();
+      view.unmount();
+    }
+    expect(recomputationsByN).toEqual([0, 0, 0]);
+  });
+
+  it("excludes the .transcript-user-turn wrapper from reading-anchor blocks so tiles anchor directly", () => {
+    const scroller = document.createElement("div");
+    const row = document.createElement("div");
+    row.id = "row-user-media";
+    row.className = "transcript-list__item";
+    const turn = document.createElement("div");
+    turn.className = "transcript-user-turn transcript-user-turn--has-media";
+    const media = document.createElement("div");
+    media.className = "transcript-user-turn__media";
+    const grid = document.createElement("div");
+    grid.className = "transcript-message__image-grid";
+    const tile = document.createElement("button");
+    tile.id = "tile-user-1";
+    const article = document.createElement("article");
+    article.className = "transcript-message transcript-message--user";
+
+    grid.appendChild(tile);
+    media.appendChild(grid);
+    turn.appendChild(media);
+    turn.appendChild(article);
+    row.appendChild(turn);
+    scroller.appendChild(row);
+    document.body.appendChild(scroller);
+
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 500, height: 500 } as DOMRect);
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 500 });
+    vi.spyOn(turn, "getBoundingClientRect").mockReturnValue({ top: 20, bottom: 400, height: 380 } as DOMRect);
+    vi.spyOn(tile, "getBoundingClientRect").mockReturnValue({ top: 33, bottom: 273, height: 240 } as DOMRect);
+    vi.spyOn(article, "getBoundingClientRect").mockReturnValue({ top: 277, bottom: 400, height: 123 } as DOMRect);
+
+    const anchor = createTranscriptReadingAnchor();
+    anchor.capture(scroller, ["row-user-media"], true);
+    vi.spyOn(tile, "getBoundingClientRect").mockReturnValue({ top: 83, bottom: 323, height: 240 } as DOMRect);
+    anchor.restore(scroller);
+    expect(scroller.scrollTop).toBe(50);
+
+    scroller.remove();
   });
 });

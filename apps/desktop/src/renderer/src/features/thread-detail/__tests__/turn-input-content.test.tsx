@@ -104,4 +104,17 @@ describe("queued message images", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
+
+  it("preserves localImage fallback items when imageParts is passed as an empty array", () => {
+    render(
+      <TurnInputContent
+        input={[
+          { type: "localImage", path: "/tmp/shot.png", name: "shot.png" },
+          { type: "text", text: "Inspect this" },
+        ]}
+        imageParts={[]}
+      />,
+    );
+    expect(screen.getByText("shot.png")).toBeInTheDocument();
+  });
 });
