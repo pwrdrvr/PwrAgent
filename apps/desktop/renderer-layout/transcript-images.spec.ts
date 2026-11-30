@@ -112,6 +112,77 @@ test("a mosaic in a narrow transcript shrinks as a whole and keeps its tiles' sh
   expect(report.problems).toEqual([]);
 });
 
+test("a failed or unavailable image keeps its mosaic tile and stays inside the gallery", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 2000 });
+  await page.goto("/transcript-images.html");
+  await page.waitForFunction(() => Boolean(window.transcriptImages));
+  await page.evaluate(() => {
+    const { sources } = window.transcriptImages;
+    const good = Object.values(sources)[0] as string;
+    const broken = "data:image/png;base64,AAAA";
+    const unavailable = { type: "image" as const, url: good, alt: "Gone", unavailableReason: "Image no longer available" };
+    window.transcriptImages.renderEntries([
+      {
+        type: "message", id: "two-with-broken", role: "user", text: "Two",
+        parts: [
+          { type: "text", text: "Two" },
+          { type: "image", url: good, alt: "Good A" },
+          { type: "image", url: broken, alt: "Broken A" },
+        ],
+      },
+      {
+        type: "message", id: "five-with-gone", role: "assistant", text: "",
+        parts: [
+          { type: "image", url: good, alt: "Good 1" },
+          unavailable,
+          { type: "image", url: good, alt: "Good 3" },
+          { type: "image", url: broken, alt: "Broken 4" },
+          { type: "image", url: good, alt: "Good 5" },
+        ],
+      },
+      { type: "message", id: "tail", role: "assistant", text: "Tail" },
+    ] as never);
+  });
+  const content = page.locator(".transcript-list__content");
+  await expect(content.locator(".transcript-message__image-fallback")).toHaveCount(3);
+
+  const problems = await content.evaluate((content) => {
+    const found: string[] = [];
+    const grids = content.querySelectorAll<HTMLElement>(
+      ".transcript-message__image-grid:is([data-grid-mode='grid-2'], [data-grid-mode='grid-3'])",
+    );
+    for (const grid of grids) {
+      const gridRect = grid.getBoundingClientRect();
+      const tileWidths = [...grid.querySelectorAll(":scope > .transcript-message__image-button")]
+        .map((tile) => tile.getBoundingClientRect().width);
+      for (const child of grid.children) {
+        const rect = child.getBoundingClientRect();
+        const name = `${grid.dataset.gridMode} ${child.className}`;
+        // A card's box stretches to its row, so unless it clips, check what
+        // it draws too.
+        const parts = getComputedStyle(child).overflow === "hidden"
+          ? [child]
+          : [child, ...child.querySelectorAll("*")];
+        for (const part of parts) {
+          const partRect = part.getBoundingClientRect();
+          if (partRect.width === 0 || partRect.height === 0) continue;
+          if (partRect.left < gridRect.left - 0.5 || partRect.right > gridRect.right + 0.5
+            || partRect.top < gridRect.top - 0.5 || partRect.bottom > gridRect.bottom + 0.5) {
+            found.push(`${name}: ${part.tagName.toLowerCase()} spills out of its gallery`);
+            break;
+          }
+        }
+        // A fallback card takes a whole tile, not one sixth-width track.
+        if (rect.width < Math.min(...tileWidths) - 1) {
+          found.push(`${name}: ${rect.width.toFixed(1)}px wide, narrower than a tile`);
+        }
+      }
+    }
+    return found;
+  });
+  expect(problems).toEqual([]);
+});
+
 for (const theme of ["dark", "light"] as const) {
   test(`the image gallery passes WCAG 2.2 AA in the ${theme} theme`, async ({ page }) => {
     await openGallery(page, theme);

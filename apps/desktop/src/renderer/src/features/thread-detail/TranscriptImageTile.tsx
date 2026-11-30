@@ -190,11 +190,22 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     [props.imagePart.url],
   );
 
+  // A fallback card in a mosaic takes the image's whole tile.
+  const layoutMode = props.layoutMode ?? "single";
+  const gridColumnStyle: CSSProperties | undefined = props.gridSpan
+    ? { gridColumn: `span ${props.gridSpan}` }
+    : undefined;
+
   // Nothing can serve these bytes here, so `url` is never loaded.
   const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
   if (unavailableReason) {
     return (
-      <div id={tileId} className="transcript-message__image-fallback">
+      <div
+        id={tileId}
+        className="transcript-message__image-fallback"
+        data-tile-layout={layoutMode}
+        style={gridColumnStyle}
+      >
         <div className="transcript-message__image-fallback-main">
           <span className="transcript-message__image-fallback-title">
             {unavailableReason}
@@ -206,7 +217,12 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
 
   if (failed) {
     return (
-      <div id={tileId} className="transcript-message__image-fallback">
+      <div
+        id={tileId}
+        className="transcript-message__image-fallback"
+        data-tile-layout={layoutMode}
+        style={gridColumnStyle}
+      >
         <div className="transcript-message__image-fallback-main">
           <span className="transcript-message__image-fallback-title">
             Image failed to load
@@ -229,7 +245,6 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     );
   }
 
-  const layoutMode = props.layoutMode ?? "single";
   const squareTileSize = tileSizeForSquareLayout(layoutMode);
   const singleFrame =
     layoutMode === "single"
@@ -265,9 +280,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
         width: `${singleFrame.width}px`,
         aspectRatio: `${singleFrame.width} / ${singleFrame.height}`,
       }
-    : props.gridSpan
-      ? { gridColumn: `span ${props.gridSpan}` }
-      : undefined;
+    : gridColumnStyle;
 
   const handlePointerDown = (event: {
     button: number;

@@ -38415,6 +38415,15 @@ ul.transcript-message__list > li::marker {
   background: var(--bg-panel-elevated);
 }
 
+/* In a mosaic the card takes its image's whole tile and clips a long path,
+   so the gallery keeps its rectangle. */
+.transcript-message__image-fallback:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]) {
+  justify-self: stretch;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
+}
+
 .transcript-message__image-fallback-main {
   display: grid;
   min-width: 0;
