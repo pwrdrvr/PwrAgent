@@ -107,4 +107,13 @@ describe("transcript pinned headers contract", () => {
     const padBottom = panes.match(/padding:\s*0 \d+px (\d+px)/)?.[1];
     expect(panes).toMatch(new RegExp(`\\* 1\\.55 \\+ ${padBottom}\\)`));
   });
+
+  it("uses tabular numerals on the work-phase toggle and keeps active labels legible without raw colors", () => {
+    const toggle = firstCssRuleBody(".transcript-work-phase-group__toggle,\n.transcript-work-phase-group__label");
+    expect(toggle).toMatch(/font-variant-numeric:\s*tabular-nums;/);
+    const activeToggle = ruleBody(
+      '.transcript-work-phase-group[data-active="true"] > .transcript-work-phase-group__header .transcript-work-phase-group__toggle:not(:hover)',
+    );
+    expect(activeToggle).toMatch(/color:\s*var\(--text-secondary\);/);
+  });
 });

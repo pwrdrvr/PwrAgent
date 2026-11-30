@@ -5300,4 +5300,63 @@ describe("ThreadContextPanel Details navigation", () => {
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Handoff to Local" }));
     expect(onRequestWorkspaceHandoff).toHaveBeenCalledExactlyOnceWith("worktree-to-local");
   });
+
+  it("appends + to the Details cost when Antigravity sub-agents are omitted upstream", () => {
+    const summary = {
+      backend: "acp:antigravity",
+      cachedInputTokens: 600_000,
+      currency: "USD",
+      inputTokens: 900_000,
+      omittedSubAgentCount: 2,
+      outputTokens: 24_000,
+      pricedUsageLineCount: 1,
+      provider: "google",
+      reasoningOutputTokens: 10_000,
+      threadId: "thread-1",
+      totalCostMicros: 1_367_000,
+      totalTokens: 924_000,
+      uncachedInputTokens: 300_000,
+      unpricedUsageLineCount: 0,
+      updatedAt: 1_000,
+      usageLineCount: 1,
+    };
+    const { rerender } = render(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={[baseBackend]}
+        pinned
+        pricing={{ lines: [], summaries: [summary] }}
+        thread={{ ...baseThread, source: "acp:antigravity" }}
+        onActiveTabChange={() => undefined}
+      />,
+    );
+    expect(screen.getByText("$1.37+")).toBeInTheDocument();
+
+    const { omittedSubAgentCount: _omitted, ...completeSummary } = summary;
+    rerender(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={[baseBackend]}
+        pinned
+        pricing={{ lines: [], summaries: [completeSummary] }}
+        thread={{ ...baseThread, source: "acp:antigravity" }}
+        onActiveTabChange={() => undefined}
+      />,
+    );
+    expect(screen.getByText("$1.37")).toBeInTheDocument();
+    expect(screen.queryByText("$1.37+")).toBeNull();
+
+    // Also honors top-level pricing.omittedSubAgentCount even when individual summaries omit it.
+    rerender(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={[baseBackend]}
+        pinned
+        pricing={{ lines: [], omittedSubAgentCount: 1, summaries: [completeSummary] }}
+        thread={{ ...baseThread, source: "acp:antigravity" }}
+        onActiveTabChange={() => undefined}
+      />,
+    );
+    expect(screen.getByText("$1.37+")).toBeInTheDocument();
+  });
 });

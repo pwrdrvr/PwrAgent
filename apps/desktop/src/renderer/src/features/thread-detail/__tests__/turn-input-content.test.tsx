@@ -72,7 +72,7 @@ describe("queued message images", () => {
       <ImageGalleryLayer />
     </>);
 
-    fireEvent.click(screen.getByRole("button", { name: /Expand transcript image 3/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Expand transcript image 2/ }));
     const dialog = screen.getByRole("dialog", { name: "Expanded image" });
     expect(within(dialog).getByText("Image 2 of 2")).toBeInTheDocument();
     expect(within(dialog).getByRole("button", { name: "Next image" }))
@@ -103,5 +103,18 @@ describe("queued message images", () => {
     expect(within(dialog).getByText("Image 2 of 2")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("preserves localImage fallback items when imageParts is passed as an empty array", () => {
+    render(
+      <TurnInputContent
+        input={[
+          { type: "localImage", path: "/tmp/shot.png", name: "shot.png" },
+          { type: "text", text: "Inspect this" },
+        ]}
+        imageParts={[]}
+      />,
+    );
+    expect(screen.getByText("shot.png")).toBeInTheDocument();
   });
 });

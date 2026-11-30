@@ -99,6 +99,7 @@ type PricingPanelProps = {
   pricing?: {
     snapshot?: ThreadPricingSnapshot;
     compactions?: ThreadCompactionRecord[];
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -144,6 +145,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     activeTurnId: props.activeTurnId, threadReasoningEffort: props.threadReasoningEffort, turnFailures: props.turnFailures,
   }), [props.display, props.pricing, props.subAgents, props.tokenMiserAccounting, props.activeTurnId, props.threadReasoningEffort, props.turnFailures]);
   const { summary, spendByModel, tokenMiserSummary, observedCostMicros, totals: pricingTotals } = model;
+  const omittedSubAgentCount = summary?.omittedSubAgentCount ?? model.omittedSubAgentCount ?? 0;
   const fallbackEstimate = !summary && model.totalRows === 0 ? model.fallbackEstimate : undefined;
   const roundedSummary = useMemo(() => summary?.currency === "USD"
     && tokenMiserSummary?.terms && tokenMiserSummary.decisionCount > 0
@@ -247,12 +249,23 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
                   roundedCostMicros: roundedSummary?.costMicros,
                 })}
               </span>
+              {(summary.omittedSubAgentCount ?? 0) > 0 ? (
+                <RailStatusChip tone="warning">Partial</RailStatusChip>
+              ) : null}
             </div>
             <div className="rail-summary-card__caption">
               {summary.pricedUsageLineCount.toLocaleString()} priced ·{" "}
               {summary.unpricedUsageLineCount.toLocaleString()} unpriced ·{" "}
               {formatTimestamp(summary.updatedAt)}
             </div>
+            {summary.omittedSubAgentCount && summary.omittedSubAgentCount > 0 ? (
+              <p className="context-empty context-empty--warning">
+                Parent thread only — excludes{" "}
+                {summary.omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+                sub-agent{summary.omittedSubAgentCount === 1 ? "" : "s"}.
+                {" "}Antigravity ACP does not report sub-agent token usage.
+              </p>
+            ) : null}
             {pricingTotals.hasAssumedPricing ? (
               <p className="context-empty context-empty--warning">
                 Includes assumed OpenRouter prices for models without direct provider rates. Actual provider charges may differ.
@@ -320,7 +333,17 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
           ) : null}
         </>
       ) : model.totalRows === 0 && !fallbackEstimate ? (
-        <p className="context-empty">No usage pricing recorded yet.</p>
+        <>
+          <p className="context-empty">No usage pricing recorded yet.</p>
+          {omittedSubAgentCount > 0 ? (
+            <p className="context-empty context-empty--warning">
+              Parent thread only — excludes{" "}
+              {omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+              sub-agent{omittedSubAgentCount === 1 ? "" : "s"}.
+              {" "}Antigravity ACP does not report sub-agent token usage.
+            </p>
+          ) : null}
+        </>
       ) : null}
 
       {/* The owner supplies family membership and stored totals. Include the
@@ -1077,9 +1100,10 @@ function formatSummaryEstimates(params: {
 }): string {
   const estimates: string[] = [];
   if (params.displayOptions.usd) {
-    estimates.push(params.roundedCostMicros === undefined
+    const usd = params.roundedCostMicros === undefined
       ? formatMoney(params.summary.totalCostMicros, params.summary.currency)
-      : formatRoundedSummaryMoney(params.roundedCostMicros));
+      : formatRoundedSummaryMoney(params.roundedCostMicros);
+    estimates.push((params.summary.omittedSubAgentCount ?? 0) > 0 ? `${usd}+` : usd);
   }
   if (
     params.displayOptions.codexCredits &&

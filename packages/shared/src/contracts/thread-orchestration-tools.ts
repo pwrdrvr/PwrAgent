@@ -54,6 +54,7 @@ export const PWRAGENT_THREAD_ORCHESTRATION_ERROR_CODES = [
   "requires_confirmation",
   "turn_start_failed",
   "project_paused",
+  "provider_automation_restricted",
   "internal_error",
 ] as const;
 
@@ -596,6 +597,56 @@ export type PwrAgentThreadOrchestrationRequest<
   };
 }[TOperation];
 
+export type ThreadOrchestrationTodoRedirect = {
+  id: string;
+  title: string;
+  actionType: "start_thread" | "send_message" | "start_review";
+};
+
+export type HandoffTaskRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
+export type SendMessageToThreadRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
+export type SteerThreadRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  requestId: string;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+  idempotentReplay?: boolean;
+};
+
+export type StartReviewRedirectedToTodoResult = {
+  redirectedToTodo: true;
+  disposition: "redirected_to_todo";
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  reviewBackend: AppServerBackendKind;
+  reason: string;
+  message: string;
+  todo: ThreadOrchestrationTodoRedirect;
+};
+
 export type PwrAgentThreadOrchestrationResponse =
   | {
       ok: true;
@@ -603,12 +654,16 @@ export type PwrAgentThreadOrchestrationResponse =
         | AttachThreadDirectoryResult
         | DetachThreadDirectoryResult
         | HandoffTaskResult
+        | HandoffTaskRedirectedToTodoResult
         | MoveThreadWorkspaceResult
         | RegisterThreadWorktreeResult
         | SendMessageToThreadResult
+        | SendMessageToThreadRedirectedToTodoResult
         | SteerThreadResult
+        | SteerThreadRedirectedToTodoResult
         | StopThreadResult
-        | StartReviewToolResult;
+        | StartReviewToolResult
+        | StartReviewRedirectedToTodoResult;
     }
   | {
       ok: false;

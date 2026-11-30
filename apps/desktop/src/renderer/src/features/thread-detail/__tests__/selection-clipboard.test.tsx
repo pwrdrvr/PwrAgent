@@ -1,7 +1,14 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
+import { serializeTableElementToMarkdown } from "../selection-clipboard";
 import { ThreadMarkdown } from "../ThreadMarkdown";
+
+// The inline styles every copied table cell carries, so a paste into Gmail,
+// Google Docs, or Word keeps its borders in any theme.
+const CELL = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+const HEADER = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
 
 const FEATURE_REQUEST = [
   "**Sandboxer feature request**",
@@ -248,23 +255,24 @@ describe("copying a transcript selection", () => {
 
     const parsed = document.createElement("div");
     parsed.innerHTML = html!;
-    const headerAligns = Array.from(parsed.querySelectorAll("thead th")).map(
+    expect(parsed.querySelector("table")?.getAttribute("style")).toBe("border-collapse:collapse");
+    const headerStyles = Array.from(parsed.querySelectorAll("thead th")).map(
       (cell) => cell.getAttribute("style"),
     );
-    const bodyAligns = Array.from(parsed.querySelectorAll("tbody tr:first-child td")).map(
+    const bodyStyles = Array.from(parsed.querySelectorAll("tbody tr:first-child td")).map(
       (cell) => cell.getAttribute("style"),
     );
-    expect(headerAligns).toEqual([
-      null,
-      "text-align: left",
-      "text-align: center",
-      "text-align: right",
+    expect(headerStyles).toEqual([
+      `${CELL};${HEADER}`,
+      `${CELL};${HEADER};text-align:left`,
+      `${CELL};${HEADER};text-align:center`,
+      `${CELL};${HEADER};text-align:right`,
     ]);
-    expect(bodyAligns).toEqual([
-      null,
-      "text-align: left",
-      "text-align: center",
-      "text-align: right",
+    expect(bodyStyles).toEqual([
+      CELL,
+      `${CELL};text-align:left`,
+      `${CELL};text-align:center`,
+      `${CELL};text-align:right`,
     ]);
   });
 
@@ -294,10 +302,10 @@ describe("copying a transcript selection", () => {
         cell.getAttribute("style"),
       ),
     ).toEqual([
-      "text-align: right",
-      "text-align: center",
-      "text-align: left",
-      null,
+      `${CELL};text-align:right`,
+      `${CELL};text-align:center`,
+      `${CELL};text-align:left`,
+      CELL,
     ]);
   });
 
@@ -362,5 +370,55 @@ describe("copying a transcript selection", () => {
       ),
       { numRuns: 5 },
     );
+  });
+
+  it("serializes a rendered formula table back to Markdown with TeX source and no formula controls", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| :---: | --- |",
+      String.raw`| $x^2$ | Area $\pi r^2$ |`,
+    ].join("\n");
+    const { container } = render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(container.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    expect(container.querySelector("td button")).toBeTruthy();
+
+    expect(serializeTableElementToMarkdown(container.querySelector("table")!)).toBe(markdown);
+  });
+
+  it("copies a selection across formula cells as TeX source", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| --- | --- |",
+      String.raw`| $x^2$ | $\pi r^2$ area |`,
+    ].join("\n");
+    const { container } = render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(container.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    select(container, "Formula", "area");
+
+    expect(copy(container).text).toBe(markdown);
+  });
+
+  it("keeps empty rows when serializing a rendered table back to Markdown", () => {
+    const markdown = [
+      "| A | B |",
+      "| --- | ---: |",
+      "|  |  |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(serializeTableElementToMarkdown(container.querySelector("table")!)).toBe(markdown);
   });
 });

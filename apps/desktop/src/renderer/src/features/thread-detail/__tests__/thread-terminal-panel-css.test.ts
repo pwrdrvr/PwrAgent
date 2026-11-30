@@ -88,4 +88,12 @@ describe("thread terminal panel layout", () => {
     expect(xterm.get("top")).toBe("0");
     expect(xterm.has("bottom")).toBe(false);
   });
+
+  it("places row close buttons on the right of the expanded text column, clear of the TERMINALS heading", () => {
+    const closeList = declarations(".thread-terminal-panel__close-list");
+    expect(closeList.get("right")).toBe("44px");
+    const text = declarations(".thread-terminal-panel__text");
+    expect(text.get("padding-left")).toBe("12px");
+    expect(text.get("padding-right")).toBe("26px");
+  });
 });

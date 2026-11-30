@@ -3,6 +3,7 @@ import { FACTORY_BUILDER_ISOLATION, type DurableTurnReceipt, type GetDurableTurn
 import { isFederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import { factoryWorkItemKey, parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { FACTORY_CPU_HOLD_MS, type FactoryCpuStatus } from "./resource-checkout-authority";
 
 const SAMPLE_MAX_AGE_MS = 30_000;
@@ -10,6 +11,7 @@ const LEGACY_DISPLAY_ID = /^[a-z][a-z0-9]*-[1-9][0-9]*$/i;
 const KNOWN_REJECTIONS = new Set([
   "request_invalid", "request_expired", "request_hash_mismatch", "request_too_large",
   "request_destination_unavailable", "request_quota_exceeded",
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
 ]);
 
 export type FactoryOwner = { instanceId: string; machineId: string };

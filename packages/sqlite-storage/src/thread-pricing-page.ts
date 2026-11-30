@@ -215,9 +215,11 @@ export class ThreadPricingPageIndex {
   page(params: {
     offset: number; limit: number; markerRevision: string; summaries: ThreadPricingSummary[];
     merged?: boolean; deferGates?: boolean; gateSelection?: PricingGateSelection;
+    omittedSubAgentCount?: number;
     markers: (lineIds: string[], pendingTurns: string[]) => ThreadCompactionRecord[];
   }): PricingHistoryPage {
     const { lines, totalRows } = this.groups.page(params.offset, params.limit, params.gateSelection);
+    const omittedSubAgentCount = params.omittedSubAgentCount ?? 0;
     // Live substitutions rebuild provider summaries from effective real rows.
     const base = params.merged ? [...this.summaries.values()]
       .sort((a, b) => a.summary.provider.localeCompare(b.summary.provider) || a.summary.currency.localeCompare(b.summary.currency)
@@ -236,7 +238,10 @@ export class ThreadPricingPageIndex {
     const withGaps = this.gapSummaries.size
       ? [...summaries.values()].sort((a, b) => a.provider.localeCompare(b.provider) || a.currency.localeCompare(b.currency))
       : base;
-    const summary = aggregateSummaries(withGaps) ?? (this.fallback && this.corrections?.adjust(this.fallback, undefined, true)) ?? this.fallback;
+    const rawSummary = aggregateSummaries(withGaps) ?? (this.fallback && this.corrections?.adjust(this.fallback, undefined, true)) ?? this.fallback;
+    const summary = rawSummary && omittedSubAgentCount > 0
+      ? { ...rawSummary, omittedSubAgentCount }
+      : rawSummary;
     // Only the newest displayed row for a turn can claim its pending marker,
     // including when an older row for that turn is the first row on a later page.
     const pendingTurns = lines.flatMap((line) => line.turnId && this.newestByTurn.get(line.turnId) === line.usageLineId ? [line.turnId] : []);
@@ -267,10 +272,11 @@ export class ThreadPricingPageIndex {
     const totals = this.running.summary();
     totals.totalCreditMicros += this.corrections?.totalCreditDelta ?? 0;
     return structuredClone({
-      revision: createHash("sha256").update(hash).update(params.markerRevision).update(JSON.stringify(base)).digest("base64url"),
+      revision: createHash("sha256").update(hash).update(params.markerRevision).update(JSON.stringify(base)).update(`:${omittedSubAgentCount}`).digest("base64url"),
       totalRows, groups, cards: [...cards.values()],
       lines,
       summary,
+      ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
       compactions: params.markers(lines.map((line) => line.usageLineId), pendingTurns),
       totals, spendByModel: this.models.groups(this.corrections && ((key, summary) => this.corrections!.adjust(summary, key))),
       lineTotals,

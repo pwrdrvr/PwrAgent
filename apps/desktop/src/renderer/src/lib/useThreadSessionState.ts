@@ -287,6 +287,45 @@ type ThinkingStateReason = {
   turnStatus?: string;
 };
 
+/** An open slower than this, from read to the frame after commit, is logged. */
+const SLOW_THREAD_HYDRATION_MS = 1_000;
+
+/**
+ * Logs a slow thread open after the frame that shows its transcript. The
+ * owner's read time, the IPC round trip, and the total split it between the
+ * main process, the bridge, and rendering.
+ */
+function reportSlowThreadHydration(params: {
+  logRendererDiagnostic: DesktopApi["logRendererDiagnostic"];
+  backend: string;
+  threadId: string;
+  startedAt: number;
+  readRoundTripMs: number;
+  mainReadMs: number | undefined;
+  entries: number;
+}): void {
+  const { logRendererDiagnostic, startedAt, ...details } = params;
+  if (!logRendererDiagnostic || typeof requestAnimationFrame !== "function") return;
+  // A hidden window runs no animation frames, so the wait would count the
+  // time it spent hidden as rendering.
+  if (typeof document === "undefined" || document.visibilityState !== "visible") return;
+  let hiddenBeforeFrame = false;
+  const onVisibilityChange = () => {
+    hiddenBeforeFrame = true;
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  requestAnimationFrame(() => setTimeout(() => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    const totalMs = Math.round(performance.now() - startedAt);
+    if (hiddenBeforeFrame || totalMs < SLOW_THREAD_HYDRATION_MS) return;
+    void logRendererDiagnostic({
+      level: "info",
+      message: "slow thread hydration",
+      details: { ...details, totalMs },
+    }).catch(() => undefined);
+  }, 0));
+}
+
 function createEmptyThreadSessionEntry(): ThreadSessionEntry {
   return {
     completionHydrationRetries: 0,
@@ -7216,6 +7255,7 @@ export function useThreadSessionState(params: {
         });
         const previousResponse = conditionalReadsRef.current.get(targetThreadKey);
         const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
+        const hydrationStartedAt = performance.now();
         const fetchedResponse = await readThread({
           display: {
             resource: "transcript",
@@ -7240,6 +7280,7 @@ export function useThreadSessionState(params: {
             || previousResponse.replayRevision !== fetchedResponse.replayRevision)) {
           throw new Error("Thread owner returned an unchanged page without a matching cached revision.");
         }
+        const readRoundTripMs = Math.round(performance.now() - hydrationStartedAt);
         const response = normalizeResponseImageBoundaryText(fetchedResponse.unchanged
           ? {
               ...previousResponse!,
@@ -7639,6 +7680,15 @@ export function useThreadSessionState(params: {
               : current.transientMessage,
           };
         });
+        reportSlowThreadHydration({
+          logRendererDiagnostic: desktopApi?.logRendererDiagnostic,
+          backend: targetThread.source,
+          threadId: targetThread.id,
+          startedAt: hydrationStartedAt,
+          readRoundTripMs,
+          mainReadMs: fetchedResponse.readDurationMs,
+          entries: response.replay.entries.length,
+        });
       } catch (error) {
         desktopApi?.recordStartupProfileEvent?.("thread-hydration:error", {
           backend: targetThread.source,
@@ -7661,6 +7711,7 @@ export function useThreadSessionState(params: {
       }
     },
     [
+      desktopApi?.logRendererDiagnostic,
       desktopApi?.readThread,
       desktopApi?.recordStartupProfileEvent,
       initialHistoryLimit,

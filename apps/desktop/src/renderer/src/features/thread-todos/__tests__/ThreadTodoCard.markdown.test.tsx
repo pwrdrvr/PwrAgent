@@ -172,7 +172,7 @@ describe("to-do prompt Markdown", () => {
     const table = ["| Name | Value |", "| -- | -- |", "| alpha | `42` |"].map((line) => innerPrefix + line).join("\n");
     renderCard({ ...todo, action: { type: "start_thread", prompt: table } });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Copy to-do" })); });
-    expect(clipboard.html).toContain("<table>");
+    expect(clipboard.html).toContain("<table style=\"border-collapse:collapse\"");
     render(<Composer />);
     const textbox = screen.getByRole("textbox", { name: "Paste target" });
     pasteClipboard(textbox, clipboard);

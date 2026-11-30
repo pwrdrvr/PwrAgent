@@ -121,15 +121,7 @@ execFileSync("python3", ["-c", "import ${module}; assert ${module}.measurement =
 
 it("retains status and path identity from Git and plans from the tested merge when main advances beyond the PR fork", async () => {
   await temporaryTree(async (root, write) => {
-    const git = (...args) => execFileSync("git", [
-      "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args,
-    ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const commit = (name) => {
-      git("add", "-A");
-      git("commit", "-m", name);
-      return git("rev-parse", "HEAD");
-    };
-    git("init", "-b", "main");
+    const { git, commit } = initGitTree(root);
     write("old file", "rename target");
     write("base-only", "good");
     const fork = commit("fork");
@@ -147,8 +139,7 @@ it("retains status and path identity from Git and plans from the tested merge wh
     expect(getPrDiff(root, { base: fork, head, changedFiles: 2 }, api).fallback).toMatch(/incomplete/);
     expect(getPrDiff(root, { base: fork, head, changedFiles: 1 }, [{ ...api[0], previous_filename: "wrong" }]).fallback).toMatch(/disagree/);
 
-    git("branch", "advanced", fork);
-    git("checkout", "advanced");
+    git("checkout", "-b", "advanced", fork);
     write("base-only", "broke on main");
     const base = commit("advance base");
     git("merge", "--no-ff", "feature");
@@ -173,14 +164,17 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("reset", "--hard", merge);
     git("commit", "--allow-empty", "-m", "not a merge");
     expect(getPrDiff(root, { base, head, changedFiles: 1 }, api).fallback).toMatch(/not the merge/);
-    git("reset", "--hard", "HEAD~1");
+  });
+});
 
+it("accepts an automatic merge when main advances in the same file and rejects an amended tree", async () => {
+  await temporaryTree(async (root, write) => {
+    const { git, commit } = initGitTree(root);
     // When main advances on an unrelated line of the SAME file edited by the
     // PR, patch(fork..head) differs from patch(base..merge) due to shifted
     // hunk line numbers and blob hashes, even though git merge-tree confirms
     // the merge is a clean auto-merge. Keep selection in that case while still
     // failing closed if the merge was amended.
-    git("checkout", "-b", "shared-base", fork);
     write("shared.ts", ["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8"].join("\n") + "\n");
     const sharedFork = commit("shared base");
     git("checkout", "-b", "shared-pr", sharedFork);
@@ -201,9 +195,16 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("commit", "--amend", "--no-edit");
     expect(getPrDiff(root, { base: sharedFork, head: sharedHead, changedFiles: 1 }, sharedApi).fallback)
       .toBe("advanced base changed the tested PR patch");
-    git("checkout", "advanced");
-    git("reset", "--hard", merge);
+  });
+});
 
+it("isolates the child patch when the tested merge includes a stacked PR's parent", async () => {
+  await temporaryTree(async (root, write) => {
+    const { git, commit } = initGitTree(root);
+    write("base-only", "fork");
+    const fork = commit("fork");
+    write("base-only", "advanced on main");
+    const base = commit("advance base");
     // GitHub can merge the declared parent into trunk before testing the
     // child. Only the incremental child patch should feed its selection.
     git("checkout", "-b", "stack-parent", fork);
@@ -218,10 +219,11 @@ it("retains status and path identity from Git and plans from the tested merge wh
     git("merge", "--no-ff", "stack-child");
     const stackApi = [{ filename: "child-only", status: "added" }];
     const event = { base: stackBase, head: stackHead, changedFiles: 1 };
-    expect(getPrDiff(root, event, stackApi)).toMatchObject({
+    const stack = getPrDiff(root, event, stackApi);
+    expect(stack).toMatchObject({
       stacked: true, testedBase, mergeFiles: [{ status: "A", file: "child-only" }],
     });
-    expect(getPrDiff(root, event, stackApi).fallback).toBeUndefined();
+    expect(stack.fallback).toBeUndefined();
     write("child-only", "different contents");
     git("add", "child-only");
     git("commit", "--amend", "--no-edit");
@@ -368,6 +370,40 @@ const value = (await import("./barrel.mjs")).default; assert.equal(new AsyncLoca
     }, "fixture.config.mjs");
   });
 }, 30_000);
+
+it("selects direct and shared-helper disk readers when app.css also has a Vitest import owner", async () => {
+  await temporaryTree(async (root, write) => {
+    const styles = "apps/desktop/src/renderer/src/styles/";
+    const stylesheet = `${styles}app.css`;
+    const imported = `${styles}__tests__/imported.test.mjs`;
+    const themeContract = `${styles}__tests__/theme-contract.test.mjs`;
+    const helperContract = `${styles}__tests__/helper-contract.test.mjs`;
+    const unrelated = `${styles}__tests__/unrelated.test.mjs`;
+    const original = ".contract { color: red; }";
+    const readStylesheet = 'import { readFileSync } from "node:fs"; const css = readFileSync(new URL("../app.css", import.meta.url), "utf8");';
+    const assertion = `import assert from "node:assert/strict"; assert.equal(css, ${JSON.stringify(original)});`;
+    write("fixture.config.mjs", 'export default { test: { include: ["**/*.test.mjs"] } };');
+    write(stylesheet, original);
+    write(imported, 'import "../app.css";');
+    write(themeContract, `${readStylesheet} ${assertion}`);
+    write(`${styles}__tests__/read-stylesheet.mjs`, `${readStylesheet} export { css };`);
+    write(helperContract, `import { css } from "./read-stylesheet.mjs"; ${assertion}`);
+    write(unrelated, 'export const activity = "Reading app.css";');
+
+    const runContract = () => spawnSync(process.execPath, [themeContract], { cwd: root, encoding: "utf8" });
+    expect(runContract().status).toBe(0);
+    write(stylesheet, ".contract { color: blue; }");
+    const broken = runContract();
+    expect(broken.status).toBe(1);
+    expect(broken.stderr).toContain("AssertionError");
+
+    await withVitestImpact(root, async (unit) => {
+      const plan = await planImpact(changes(stylesheet), { unit });
+      expect(plan.unit.mode).toBe("selected");
+      expect(plan.unit.selected.map(({ file }) => file)).toEqual([helperContract, imported, themeContract]);
+    }, "fixture.config.mjs");
+  });
+});
 
 it("widens when native execution fails to resolve a static import despite another test owning the changed file", async () => {
   await temporaryTree(async (root, write) => {
@@ -632,6 +668,36 @@ it("keeps recursive directory readers and preserves literal, fixture and product
         expect(selected, label).toContain(repositoryScan);
         expect(selected, label).toContain(unrelatedRendererScan);
       }
+    }, "fixture.config.mjs");
+  });
+}, 30_000);
+
+it("treats apps/desktop/renderer-layout inputs as Playwright-owned without widening unit or Electron E2E plans", async () => {
+  await temporaryTree(async (root, write) => {
+    const layoutFixture = "apps/desktop/renderer-layout/picker-fixture.tsx";
+    const layoutSpec = "apps/desktop/renderer-layout/pickers.spec.ts";
+    const component = `${source}picker.ts`;
+    const componentTest = `${source}picker.test.ts`;
+    const unrelatedTest = `${source}unrelated.test.ts`;
+    write("fixture.config.mjs", 'export default { test: { include: ["**/*.test.ts"] } };');
+    write(layoutFixture, "export const fixture = 1;");
+    write(layoutSpec, "export const spec = 1;");
+    write(component, "export const height = 240;");
+    write(componentTest, 'import { height } from "./picker"; export default height;');
+    write(unrelatedTest, "export default 1;");
+
+    await withVitestImpact(root, async (unit) => {
+      const e2e = { inventory: () => [spec], affected: () => [], testOnly: unit.testOnly };
+      const layoutOnly = await planImpact(changes(layoutFixture, layoutSpec), { unit, e2e });
+      expect(layoutOnly.unit.mode).toBe("selected");
+      expect(layoutOnly.unit.selected).toEqual([]);
+      expect(layoutOnly.e2e.mode).toBe("selected");
+      expect(layoutOnly.e2e.selected).toEqual([]);
+
+      const mixed = await planImpact(changes(component, layoutFixture), { unit, e2e });
+      expect(mixed.unit.mode).toBe("selected");
+      expect(mixed.unit.selected?.map(({ file }) => file)).toEqual([componentTest]);
+      expect(mixed.e2e.mode).toBe("full");
     }, "fixture.config.mjs");
   });
 }, 30_000);

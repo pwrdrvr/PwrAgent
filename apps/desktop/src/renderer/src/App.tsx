@@ -178,6 +178,7 @@ import {
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
 } from "./features/thread-detail/context-panels/context-tab";
+import type { ProviderStatusHostContext } from "./features/thread-detail/context-panels/ProviderStatusPanel";
 import { ThreadPlaceholderHeader } from "./features/thread-detail/ThreadPlaceholderHeader";
 import { handoffLaunchpadComposer } from "./features/composer/launchpad-composer-handoff";
 import { hasComposerDraftContent } from "./features/composer/useComposerDraftStore";
@@ -3829,17 +3830,16 @@ function DesktopAppShell(props: {
     setSidebarHiddenPersisted,
     sidebarHidden,
   ]);
-  // This instance, as the machine chips name it.
-  const localMachine: MachineChipValue = {
-    label: liveFederationHealth?.localLabel ?? "This machine",
-    shortLabel: federationLocalDisplayLabel(liveFederationHealth),
-    ...(liveFederationHealth?.localCelestialIcon
-      ? { celestialIcon: liveFederationHealth.localCelestialIcon }
-      : {}),
-    ...(liveFederationHealth?.instanceId
-      ? { instanceId: liveFederationHealth.instanceId }
-      : {}),
-  };
+  const { localMachine, threadMachine, providerHost } = useShellHostMachines(
+    liveFederationHealth,
+    navigation.selectedThread,
+    newThreadFederationTargets.length,
+    federationMachines,
+    activeFederationTarget,
+    windowFederationTarget,
+    windowBackendSummaries,
+    desktopApi,
+  );
   const selectedLaunchpadForMachine = navigation.selectedLaunchpad;
   const launchpadMachine = ((): LaunchpadMachineControl | undefined => {
     const windowTarget = readRendererFederationTarget();
@@ -3918,35 +3918,6 @@ function DesktopAppShell(props: {
               ),
           }
         : {}),
-    };
-  })();
-  // The thread header names the thread's machine wherever the launchpad
-  // showed its machine chip, so starting a thread leaves the machine put.
-  const selectedThreadForMachine = navigation.selectedThread;
-  const threadMachine = ((): MachineChipValue | undefined => {
-    const windowTarget = readRendererFederationTarget();
-    if (!selectedThreadForMachine
-      || (!windowTarget && newThreadFederationTargets.length === 0)) {
-      return undefined;
-    }
-    const target = selectedThreadForMachine.federation?.ref.target;
-    const ownerId = target && isRemoteFederationTarget(target)
-      ? target.instanceId
-      : windowTarget?.instanceId;
-    if (!ownerId) return localMachine;
-    const owner = federationMachines.find(
-      (candidate) => candidate.instanceId === ownerId,
-    );
-    return {
-      label: owner?.label
-        ?? selectedThreadForMachine.federation?.instanceLabel
-        ?? readRendererFederationLabel()
-        ?? ownerId,
-      shortLabel: owner?.shortLabel,
-      celestialIcon: owner?.celestialIcon,
-      instanceId: ownerId,
-      remote: true,
-      offline: owner?.availability === "offline",
     };
   })();
   const mastheadActions = {
@@ -4263,6 +4234,8 @@ function DesktopAppShell(props: {
         bindOptimisticUserMessageToTurn: session.bindOptimisticUserMessageToTurn,
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
+        providerHost,
+        onOpenProviderSettings: (focus?: string) => openSettingsSection("models", focus),
         onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:
@@ -5493,6 +5466,140 @@ function useShellBackendSummaries(
     windowBackendSummaries,
     backendSummaries: selectedPeerCatalog ? selectedPeerBackendSummaries : windowBackendSummaries,
   };
+}
+
+function useShellHostMachines(
+  liveFederationHealth: ReturnType<typeof useFederationHealth>["health"],
+  selectedThread: NavigationThreadSummary | undefined,
+  remoteTargetCount: number,
+  federationMachines: readonly {
+    instanceId: string;
+    label: string;
+    shortLabel?: string;
+    celestialIcon?: MachineChipValue["celestialIcon"];
+    availability?: string;
+  }[],
+  activeFederationTarget: FederationTarget | undefined,
+  windowFederationTarget: FederationTarget | undefined,
+  windowBackendSummaries: Pick<ReturnType<typeof useBackendSummaries>, "backends" | "error">,
+  desktopApi: DesktopApi | undefined,
+) {
+  // This instance, as the machine chips name it.
+  const localMachine: MachineChipValue = {
+    label: liveFederationHealth?.localLabel ?? "This machine",
+    shortLabel: federationLocalDisplayLabel(liveFederationHealth),
+    ...(liveFederationHealth?.localCelestialIcon
+      ? { celestialIcon: liveFederationHealth.localCelestialIcon }
+      : {}),
+    ...(liveFederationHealth?.instanceId
+      ? { instanceId: liveFederationHealth.instanceId }
+      : {}),
+  };
+  const threadMachine = resolveThreadMachine(
+    selectedThread,
+    remoteTargetCount,
+    localMachine,
+    federationMachines,
+  );
+  const providerHost = useProviderHostContext(
+    activeFederationTarget,
+    federationMachines,
+    selectedThread?.federation?.instanceLabel,
+    windowFederationTarget,
+    localMachine,
+    windowBackendSummaries,
+    desktopApi,
+  );
+  return { localMachine, threadMachine, providerHost };
+}
+
+function resolveThreadMachine(
+  selectedThread: NavigationThreadSummary | undefined,
+  remoteTargetCount: number,
+  localMachine: MachineChipValue,
+  federationMachines: readonly {
+    instanceId: string;
+    label: string;
+    shortLabel?: string;
+    celestialIcon?: MachineChipValue["celestialIcon"];
+    availability?: string;
+  }[],
+): MachineChipValue | undefined {
+  const windowTarget = readRendererFederationTarget();
+  if (!selectedThread || (!windowTarget && remoteTargetCount === 0)) {
+    return undefined;
+  }
+  const target = selectedThread.federation?.ref.target;
+  const ownerId = target && isRemoteFederationTarget(target)
+    ? target.instanceId
+    : windowTarget?.instanceId;
+  if (!ownerId) return localMachine;
+  const owner = federationMachines.find(
+    (candidate) => candidate.instanceId === ownerId,
+  );
+  return {
+    label: owner?.label
+      ?? selectedThread.federation?.instanceLabel
+      ?? readRendererFederationLabel()
+      ?? ownerId,
+    shortLabel: owner?.shortLabel,
+    celestialIcon: owner?.celestialIcon,
+    instanceId: ownerId,
+    remote: true,
+    offline: owner?.availability === "offline",
+  };
+}
+
+function useProviderHostContext(
+  activeFederationTarget: FederationTarget | undefined,
+  federationMachines: readonly { instanceId: string; label: string; shortLabel?: string }[],
+  selectedThreadInstanceLabel: string | undefined,
+  windowFederationTarget: FederationTarget | undefined,
+  localMachine: { label: string; shortLabel?: string },
+  windowBackendSummaries: Pick<ReturnType<typeof useBackendSummaries>, "backends" | "error">,
+  desktopApi: DesktopApi | undefined,
+): ProviderStatusHostContext | undefined {
+  const remoteId = activeFederationTarget && isRemoteFederationTarget(activeFederationTarget)
+    ? activeFederationTarget.instanceId
+    : undefined;
+  const activeMachine = remoteId
+    ? federationMachines.find((candidate) => candidate.instanceId === remoteId)
+    : undefined;
+  const remoteLabel = remoteId
+    ? (activeMachine?.shortLabel
+      ?? activeMachine?.label
+      ?? selectedThreadInstanceLabel
+      ?? readRendererFederationLabel()
+      ?? remoteId)
+    : undefined;
+  const localLabel = localMachine.shortLabel ?? localMachine.label;
+  return useMemo<ProviderStatusHostContext | undefined>(() => {
+    if (!remoteLabel) return undefined;
+    return {
+      remoteId,
+      remoteLabel,
+      ...(!windowFederationTarget
+        ? {
+            local: {
+              label: localLabel,
+              backends: windowBackendSummaries.backends,
+              backendError: windowBackendSummaries.error,
+              readUsageActivity: desktopApi?.readUsageActivity,
+              openUsageActivity: desktopApi?.openUsageActivity,
+            },
+          }
+        : {}),
+    };
+  }, [
+    remoteId,
+    remoteLabel,
+    windowFederationTarget,
+    localLabel,
+    windowBackendSummaries.backends,
+    windowBackendSummaries.error,
+    desktopApi?.readUsageActivity,
+    desktopApi?.openUsageActivity,
+  ]);
 }
 
 // Own window layout, including live drag width and startup preference adoption.

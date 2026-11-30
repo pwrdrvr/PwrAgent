@@ -790,3 +790,65 @@ it("keeps the Usage Activity card on ACP threads without the Codex account's lim
   expect(card).not.toHaveTextContent(/Weekly limit|OpenAI|68/);
   expect(readUsageActivity).not.toHaveBeenCalled();
 });
+
+it("marks Antigravity totals as partial when native sub-agents are omitted upstream", () => {
+  const pricing = {
+    lines: [{
+      backend: "acp:antigravity",
+      cachedInputCostMicros: 100_000,
+      cachedInputTokens: 600_000,
+      createdAt: 1_000,
+      currency: "USD",
+      inputTokens: 900_000,
+      model: "gemini-4-neon",
+      outputCostMicros: 367_000,
+      outputTokens: 24_000,
+      priceStatus: "priced" as const,
+      provider: "google",
+      reasoningOutputTokens: 10_000,
+      scope: "turn" as const,
+      source: "live" as const,
+      status: "finalized" as const,
+      threadId: "ag-thread",
+      totalCostMicros: 1_367_000,
+      totalTokens: 924_000,
+      uncachedInputCostMicros: 900_000,
+      uncachedInputTokens: 300_000,
+      usageLineId: "ag-turn-1",
+    }],
+    summaries: [{
+      backend: "acp:antigravity",
+      cachedInputTokens: 600_000,
+      currency: "USD",
+      inputTokens: 900_000,
+      omittedSubAgentCount: 2,
+      outputTokens: 24_000,
+      pricedUsageLineCount: 1,
+      provider: "google",
+      reasoningOutputTokens: 10_000,
+      threadId: "ag-thread",
+      totalCostMicros: 1_367_000,
+      totalTokens: 924_000,
+      uncachedInputTokens: 300_000,
+      unpricedUsageLineCount: 0,
+      updatedAt: 1_000,
+      usageLineCount: 1,
+    }],
+  };
+  const view = render(<PricingPanel pricing={pricing} thread={{ id: "ag-thread", source: "acp:antigravity", updatedAt: 1 }} />);
+  const card = view.container.querySelector(".pricing-summary-card")!;
+  expect(card.querySelector(".rail-summary-card__primary")).toHaveTextContent("$1.37+");
+  expect(card.querySelector(".rail-chip")).toHaveTextContent("Partial");
+  expect(card).toHaveTextContent("Parent thread only — excludes 2 Antigravity sub-agents. Antigravity ACP does not report sub-agent token usage.");
+});
+
+it("shows the Antigravity partial exclusion note before any parent usage line commits", () => {
+  const view = render(
+    <PricingPanel
+      pricing={{ lines: [], summaries: [], omittedSubAgentCount: 1 }}
+      thread={{ id: "ag-turn-1", source: "acp:antigravity", updatedAt: 1 }}
+    />,
+  );
+  expect(view.container).toHaveTextContent("No usage pricing recorded yet.");
+  expect(view.container).toHaveTextContent("Parent thread only — excludes 1 Antigravity sub-agent. Antigravity ACP does not report sub-agent token usage.");
+});

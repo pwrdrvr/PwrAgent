@@ -334,10 +334,14 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   read.mockResolvedValueOnce(inventory);
   await load();
 
-  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
+  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", {
     name: /Improve cache 1.*Draft pull request/,
   })).toBeVisible();
   expect(prRow(1)).toHaveAttribute("data-row-key", linked ? branch.outcomeId : "github:repo-A:1");
+  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
+  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
+    name: /Improve cache 1.*Draft pull request/,
+  })).toBeVisible();
 });
 
 it("shows local head divergence even if the published head and target have not moved", async () => {
@@ -642,14 +646,23 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   render(<FactoryWindow />);
   await load();
 
+  // Kanban is the default view: failing PR in Needs you, running/unopened PRs in Checks & Review.
   const failing = prRow(1);
   expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toBe(failing);
   expect(failing).toHaveTextContent("Checks failed on GitHub");
   expect(failing).toHaveTextContent("octo");
   expect(failing).toHaveTextContent("+12 −3");
   expect(failing).toHaveAccessibleName(/Verify needs you/);
-  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
   expect(prRow(3)).toHaveTextContent("Open to read evidence");
+
+  // Switch to List view to use the lane filters.
+  const viewSwitch = within(screen.getByRole("group", { name: "Board view" }));
+  expect(viewSwitch.getByRole("button", { name: "Kanban" })).toHaveAttribute("aria-pressed", "true");
+  await click(viewSwitch.getByRole("button", { name: "List" }));
+  expect(viewSwitch.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+
+  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
 
   const filters = within(screen.getByRole("group", { name: "Show lanes" }));
   expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
@@ -1055,4 +1068,294 @@ it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Sett
     action: "snooze_run",
     prNumber: 2,
   }));
+});
+
+it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread drawer actions, and 2D keyboard navigation", async () => {
+  const model = list(5);
+  // PR #1: Needs you (merge conflicts)
+  model.pullRequests[0]!.activity = { checks: "passed", author: "alice" };
+  model.pullRequests[0]!.localState = {
+    threads: [],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    mergeable: "conflicting",
+  };
+  // PR #2: Draft / Building (draft + active local agent thread)
+  model.pullRequests[1]!.draft = true;
+  model.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-build?backend=codex", running: true, snoozed: false, settled: false }],
+    agentRunning: true,
+    snoozed: false,
+    settled: false,
+  };
+  // PR #3: Checks & Review (checks running)
+  model.pullRequests[2]!.activity = { checks: "pending", author: "bob" };
+  // PR #4: Ready to land (checks passed + managed review settled + mergeable)
+  model.pullRequests[3]!.activity = { checks: "passed", author: "carol" };
+  model.pullRequests[3]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-ready?backend=codex", running: false, snoozed: false, settled: false }],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    managedReview: "settled",
+    mergeable: "mergeable",
+  };
+  // PR #5: Snoozed / Intake (snoozed local thread)
+  model.pullRequests[4]!.activity = { checks: "passed", author: "dave" };
+  model.pullRequests[4]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 3_600_000,
+    settled: false,
+  };
+
+  const openThread = vi.fn(async () => {});
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: openThread,
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
+  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Draft · Agent running");
+  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 3\b/ })).toHaveTextContent("Checks running");
+  expect(within(screen.getByRole("region", { name: "Ready to land" })).getByRole("button", { name: /^Improve cache 4\b/ })).toHaveTextContent("Mergeable");
+
+  // Snoozed / Intake shelf starts collapsed to stay out of the main visual path.
+  const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: /^Improve cache 5\b/ })).toBeNull();
+
+  // Expand Snoozed / Intake shelf to reveal PR #5.
+  await click(snoozedToggle);
+  expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 5\b/ })).toHaveTextContent("Snoozed");
+
+  // 2D keyboard navigation across columns with ArrowRight / ArrowLeft.
+  const card1 = prRow(1);
+  card1.focus();
+  fireEvent.keyDown(card1, { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(2));
+  fireEvent.keyDown(prRow(2), { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(3));
+  fireEvent.keyDown(prRow(3), { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(4));
+  fireEvent.keyDown(prRow(4), { key: "ArrowLeft" });
+  expect(document.activeElement).toBe(prRow(3));
+
+  // Clicking a Kanban card opens Decision Drawer with linked thread action, and Escape restores focus.
+  await click(prRow(4));
+  const drawer = within(screen.getByRole("complementary"));
+  expect(drawer.getByRole("region", { name: "Linked PwrAgent threads" })).toBeVisible();
+  expect(drawer.getByText("Managed review settled at current head")).toBeVisible();
+  await click(drawer.getByRole("button", { name: "Open thread" }));
+  expect(openThread).toHaveBeenCalledWith("pwragent://thread/t-ready?backend=codex");
+
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(document.activeElement).toBe(prRow(4));
+});
+
+it("persists Kanban / List view selection across remounts", async () => {
+  const model = list(1);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: vi.fn(),
+  });
+
+  const first = render(<FactoryWindow />);
+  await load();
+  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
+  first.unmount();
+
+  render(<FactoryWindow />);
+  expect(await screen.findByRole("group", { name: "Show lanes" })).toBeVisible();
+  expect(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+});
+
+it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR in Needs you after opening its drawer", async () => {
+  const birch = {
+    key: "directory:/example/birch",
+    label: "Birch",
+    path: "/example/birch",
+    origin: { owner: "northwind-labs", repository: "Birch" },
+  };
+  const asterModel = list(2);
+  asterModel.pullRequests[0]!.revision = { headOid, baseOid };
+  asterModel.pullRequests[0]!.activity = { checks: "passed", author: "alice" };
+  asterModel.pullRequests[0]!.localState = {
+    threads: [],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    mergeable: "conflicting",
+  };
+  asterModel.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/a-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 60_000,
+    settled: false,
+  };
+
+  const birchModel: FactoryProjectProjection = {
+    projectKey: birch.key,
+    repository: { host: "github.com", owner: "northwind-labs", name: "Birch", id: "repo-B" },
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [{
+      number: 9,
+      title: "Birch snoozed PR",
+      url: "https://github.com/northwind-labs/Birch/pull/9",
+      lifecycle: "open",
+      draft: false,
+      firstParty: true,
+      localState: {
+        threads: [{ threadRef: "pwragent://thread/b-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+        agentRunning: false,
+        snoozed: true,
+        snoozedUntil: Date.now() + 60_000,
+        settled: false,
+      },
+    }],
+  };
+
+  const read = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+    if (request.projectKey === birch.key) return birchModel;
+    if (!request.selection) return asterModel;
+    return {
+      ...asterModel,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: { ...asterModel.pullRequests[0]!, activity: undefined, localState: undefined },
+          revision: { headOid, baseOid },
+          revisionState: "current",
+          ci: "passed",
+          review: "inconclusive",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          receipts: [],
+          digest: "conflicting-fixture",
+        },
+      },
+    };
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, birch],
+    readFactoryProject: read,
+    openFactoryThread: vi.fn(async () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  // Clicking the conflicting PR loads evidence and MUST keep it in Needs you.
+  await click(prRow(1));
+  expect(screen.getByRole("complementary")).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
+
+  // Explicitly expand and then collapse Snoozed / Intake on Aster (sets user override = false).
+  const asterToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  await click(asterToggle);
+  expect(asterToggle).toHaveAttribute("aria-expanded", "true");
+  await click(asterToggle);
+  expect(asterToggle).toHaveAttribute("aria-expanded", "false");
+
+  // Switching to Birch (whose ONLY PR is snoozed) must reset the shelf override so Birch auto-expands.
+  await click(screen.getByRole("button", { name: /Aster/ }));
+  await click(await screen.findByRole("option", { name: /^Birch\b/ }));
+  const birchCard = await screen.findByRole("button", { name: /^Birch snoozed PR\b/ });
+  expect(birchCard).toBeVisible();
+});
+
+it("omits snoozed indicator on active Autopilot runs and does not mislabel external PRs as intake", async () => {
+  const model = list(2);
+  // PR #1: snoozed linked thread, but an active Autopilot run is working on it.
+  model.pullRequests[0]!.revision = { headOid, baseOid };
+  model.pullRequests[0]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 60_000,
+    settled: false,
+  };
+  // PR #2: external fork PR (lands in Snoozed / Intake shelf, but is NOT lane === "Intake").
+  model.pullRequests[1]!.firstParty = false;
+
+  const activeRun = {
+    id: "run-active-1",
+    projectKey,
+    repository: `${repo.owner}/${repo.name}`,
+    sourceKey: `manual_pr:${repo.id}:1`,
+    source: {
+      kind: "manual_pr" as const,
+      repository: `${repo.owner}/${repo.name}`,
+      repositoryId: repo.id,
+      prNumber: 1,
+      url: model.pullRequests[0]!.url,
+    },
+    title: "Improve cache 1",
+    referenceLabel: "#1",
+    prNumber: 1,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+      autopilot: { mode: "enforce" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+    },
+    stage: "build" as const,
+    status: "active" as const,
+    activeRole: "Builder" as const,
+    activeSummary: "Builder working",
+    changedFiles: [],
+    spec: { required: false, approved: false },
+    review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+
+  const snapshot = {
+    projectKey,
+    repository: `${repo.owner}/${repo.name}`,
+    policy: activeRun.policy,
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    runs: [activeRun],
+    observeLedger: [],
+  };
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    factoryAutopilot: vi.fn(async () => snapshot),
+    openFactoryThread: vi.fn(async () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  const card1 = await within(screen.getByRole("region", { name: "Draft / Building" }))
+    .findByRole("button", { name: /^Improve cache 1\b/ });
+  expect(card1).toHaveTextContent("Builder running");
+  expect(card1).not.toHaveTextContent("Snoozed");
+
+  const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  expect(snoozedToggle).not.toHaveTextContent(/intake$/i);
+  expect(snoozedToggle).not.toHaveTextContent(/\b1 intake\b/i);
 });

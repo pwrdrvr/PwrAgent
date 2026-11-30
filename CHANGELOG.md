@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.6.0-prerelease.2 - 2026-11-30
+
+- macOS Downloads - Ship separate native builds for Intel and Apple Silicon. Prepare, sign, and notarize them in parallel, with a shared update feed that selects the matching download. The legacy `PwrAgent.dmg` link now serves Intel. The Apple Silicon download keeps its existing link.
+- Folders & Git - Reserve the checkout while Git actions run so another thread using the same checkout observes the reservation.
+- Markdown Tables - Move the toolbar above the table and copy Markdown and styled HTML in one click.
+- Runtime - Update Electron and editor dependencies.
+
+## v1.6.0-prerelease.1 - 2026-11-30
+
+- Factory - Track work and PRs in a live Kanban or List view. Use semi-auto walkthroughs to step through queued decisions, or configure Autopilot for a repository. Autopilot defaults to Observe, which records proposed actions for review. Live actions follow repository policy and approval gates.
+- Terminal and Git - Run a command in the integrated terminal and see ACP terminal output inline. The terminal adds improved navigation and Nerd Font glyphs. Switch branches or commit and push from Details → Folders & Git, including for threads owned by a Federation peer.
+- Approvals and Transcript - Pending approval cards are more compact and show each command once. Code and diffs are easier to scan, images use stable layouts, and transcript prose supports right-to-left text. Claude Code reasoning and Codex compaction appear in the transcript when the provider reports them.
+- Navigation - Settle or snooze threads into folded sections and archive settled threads in bulk. Attention can filter waiting and failed work when it is present. Sidebar thread cards let you stop a running turn or open a peer terminal.
+- Composer and Details - Use a more compact composer with a shield access picker and Run menu. Details brings thread context together, and source-code links can open in the in-app reader. Messaging can show and run thread to-do cards from the pinned navigator.
+- Agent Setup - Install or update Codex from Get Started or Settings, including the OpenAI build. Use the guided sign-in steps for supported ACP providers, discover Claude skills from the composer, and connect through the official Grok Build ACP runtime.
+- Provider Automation - Restrict automated actions by provider. Eligible agent requests that hit a restriction become to-do cards for the operator to review and run.
+- Token Miser and Usage - Capture noisy foreground command output while retaining the exit status, failure details, and a way to retrieve exact output. Token Miser v2 has its own settings, and usage accounting includes automatic captures and provider-cap reporting for Codex, Antigravity, and Claude.
+- Research and Resources - Use built-in Decisions in native Research runs and discover resource checkouts on Federation owners.
+
 ## v1.5.2 - 2026-11-26
 
 - Composer and Reactions - Autocomplete and expand emoji shortcodes in the composer, render them in Markdown, and search the emoji catalog when adding a reaction. Improve Markdown table wrapping, alignment, and copying, including tables pasted without a delimiter row.

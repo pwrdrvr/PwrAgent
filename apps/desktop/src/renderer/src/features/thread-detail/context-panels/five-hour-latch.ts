@@ -94,13 +94,18 @@ export function createFiveHourLatchStore(): FiveHourLatchStore {
 export const fiveHourLatches = createFiveHourLatchStore();
 
 /**
- * A 5h window, as the latch keys it: by the limit itself, never by the
+ * A 5h window, as the latch keys it: by host and the limit itself, never by the
  * scope's display name, which changes ("All models") when a provider gains
- * a second scope.
+ * a second scope. Including `hostId` prevents a remote peer's latched warning
+ * from leaking onto the local machine (or another peer).
  */
 export function fiveHourLatchKey(
   provider: string,
   limit: { limitId?: string; windowKey?: string; name: string },
+  hostId?: string,
 ): string {
+  if (hostId !== undefined) {
+    return JSON.stringify([hostId, provider, limit.limitId ?? "", limit.windowKey ?? "", limit.name]);
+  }
   return JSON.stringify([provider, limit.limitId ?? "", limit.windowKey ?? "", limit.name]);
 }

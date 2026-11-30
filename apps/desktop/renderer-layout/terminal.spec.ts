@@ -98,7 +98,6 @@ async function replay(page: Page, scenario: Scenario) {
   await page.mouse.move(0, 0);
   await page.evaluate((height) => window.terminalLayout.reset(height), scenario.height);
 
-  const activePane = page.getByRole("tabpanel");
   const activeTab = page.getByRole("tab", { selected: true });
   const tabs = page.getByRole("tab");
   const grip = page.getByRole("separator", { name: "Resize terminal" });
@@ -107,7 +106,21 @@ async function replay(page: Page, scenario: Scenario) {
     await newTerminal.hover();
     await page.locator(".thread-terminal-panel__rail.is-open").waitFor();
   };
-  const waitForOutput = (text: string) => activePane.locator(".xterm-rows").getByText(text, { exact: true }).waitFor();
+  const waitForOutput = (text: string) =>
+    page.waitForFunction(
+      (expected) => {
+        const pane = document.querySelector<HTMLElement>('.thread-terminal-panel [role="tabpanel"]:not([hidden])');
+        if (!pane) return false;
+        const rows = pane.querySelector<HTMLElement>(".xterm-rows");
+        if (rows?.textContent?.includes(expected)) return true;
+        const viewport = pane.querySelector<HTMLElement & {
+          __pwragentReadTerminalBuffer?: () => { text: string };
+        }>(".integrated-terminal__viewport");
+        const buffer = viewport?.__pwragentReadTerminalBuffer?.();
+        return Boolean(buffer?.text.includes(expected));
+      },
+      text,
+    );
   const ended = new Set<string>();
   const failed = new Set<string>();
 
@@ -209,6 +222,53 @@ for (const { name, scenario } of regressions) {
     expect(errors).toEqual([]);
   });
 }
+
+test("expanded rail close button and tooltip stay clear of the TERMINALS header and tab labels", async ({ page }) => {
+  const errors = await openFixture(page);
+  await setWindowHeight(page, 720);
+  await page.evaluate(() => window.terminalLayout.reset(260));
+
+  const newTerminal = page.getByRole("button", { name: "New terminal", exact: true });
+  await newTerminal.hover();
+  const rail = page.locator(".thread-terminal-panel__rail.is-open");
+  await rail.waitFor();
+  await page.waitForFunction(() => {
+    const railEl = document.querySelector<HTMLElement>(".thread-terminal-panel__rail.is-open");
+    return Boolean(railEl && railEl.getBoundingClientRect().width >= 230);
+  });
+
+  const closeButton = rail.locator(".thread-terminal-panel__close").first();
+  await closeButton.hover();
+  const tooltip = page.locator(".viewport-tooltip");
+  await tooltip.waitFor();
+
+  const rects = await page.evaluate(() => {
+    const heading = document.querySelector<HTMLElement>(".thread-terminal-panel__heading")?.getBoundingClientRect();
+    const railEl = document.querySelector<HTMLElement>(".thread-terminal-panel__rail")?.getBoundingClientRect();
+    const label = document.querySelector<HTMLElement>(".thread-terminal-panel__name")?.getBoundingClientRect();
+    const close = document.querySelector<HTMLElement>(".thread-terminal-panel__close")?.getBoundingClientRect();
+    const tip = document.querySelector<HTMLElement>(".viewport-tooltip")?.getBoundingClientRect();
+    if (!heading || !railEl || !label || !close || !tip) {
+      throw new Error("Missing expanded rail geometry");
+    }
+    const overlaps = (a: DOMRect, b: DOMRect) =>
+      a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    return {
+      closeRightOfLabel: close.left >= label.left,
+      closeOverlapsHeading: overlaps(close, heading),
+      tooltipOverlapsHeading: overlaps(tip, heading),
+      tooltipOverlapsRail: overlaps(tip, railEl),
+      tooltipRightOfRailLeft: tip.right - railEl.left,
+    };
+  });
+
+  expect(rects.closeRightOfLabel).toBe(true);
+  expect(rects.closeOverlapsHeading).toBe(false);
+  expect(rects.tooltipOverlapsHeading).toBe(false);
+  expect(rects.tooltipOverlapsRail).toBe(false);
+  expect(rects.tooltipRightOfRailLeft).toBeLessThanOrEqual(2);
+  expect(errors).toEqual([]);
+});
 
 test.describe("terminal layout search", () => {
   const replaySeed = process.env.PWRAGENT_LAYOUT_SEED;

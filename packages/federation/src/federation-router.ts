@@ -12,6 +12,7 @@ import type {
   FederationServiceDataEnvelope,
 } from "@pwragent/shared/contracts/federation";
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { DurableTurnRequestError } from "./errors";
 
 export type FederationRouterConnection = {
@@ -354,9 +355,16 @@ export class FederationRouter {
       this.replyToSource(params, response);
       return { status: "handled", response };
     } catch (error) {
+      const errorCode =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
       const failure = this.errorEnvelope(params.envelope, {
         code: error instanceof FederationRoleDeniedError ? "capability_denied"
-          : error instanceof DurableTurnRequestError ? error.code : "handler_failed",
+          : error instanceof DurableTurnRequestError ? error.code
+            : errorCode === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+              ? PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+              : "handler_failed",
         message: error instanceof Error ? error.message : String(error),
       });
       this.replyToSource(params, failure);

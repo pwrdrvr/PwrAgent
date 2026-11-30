@@ -128,6 +128,9 @@ describe("thread info helpers", () => {
       member({ self: true, totalCostMicros: 1_000_000 }),
       member({ threadId: "c", totalCostMicros: 2_000_000, unpricedUsageLineCount: 1 }),
     ]))).toEqual({ state: "ready", ownMicros: 1_000_000, totalMicros: 3_000_000, subThreadCount: 1, partial: true });
+    expect(threadInfoCost(family([
+      member({ backend: "acp:antigravity", self: true, totalCostMicros: 1_367_000, omittedSubAgentCount: 1 }),
+    ]))).toEqual({ state: "ready", ownMicros: 1_367_000, totalMicros: 1_367_000, subThreadCount: 0, partial: true });
     expect(threadInfoCost(family([member({ self: true, unavailable: true })]))).toEqual({ state: "unavailable" });
   });
 

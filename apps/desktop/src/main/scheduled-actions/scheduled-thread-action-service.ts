@@ -32,7 +32,12 @@ import {
 import { isThreadLockRefusal } from "@pwragent/shared/thread-lock";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry.js";
+import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import { getMainLogger } from "../log.js";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service.js";
 import { ownerNotifications, requestShowThread } from "../owner-host.js";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton.js";
 import { AgentNotificationCenter } from "./agent-notification-center.js";
@@ -278,6 +283,19 @@ export class ScheduledThreadActionService {
     }
     if (request.scheduledFor > now + AGENT_FOLLOW_UP_MAX_DELAY_MS) {
       throw new AgentFollowUpRefusal("invalid_arguments", "A follow-up fires within a year. Ask the operator for an automation for a longer or recurring schedule.");
+    }
+    const followUpPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: request.backend,
+      callerOrigin: "agent",
+    });
+    if (followUpPolicy.decision === "require_human_dispatch") {
+      const reason =
+        followUpPolicy.reason
+        ?? formatProviderAutomationRestrictionReason({ provider: request.backend });
+      throw new AgentFollowUpRefusal(
+        "forbidden",
+        `${reason} Ask the operator directly or create a to-do card instead of scheduling an automatic follow-up.`,
+      );
     }
     const created = this.options.store.createAgentFollowUp({
       id: `scheduled-action:${randomUUID()}`,
@@ -727,6 +745,12 @@ export class ScheduledThreadActionService {
       }
       if (!action.turn) {
         throw new Error("Scheduled turn payload is missing.");
+      }
+      if (action.origin === "agent") {
+        assertDesktopProviderAutomationAllowed({
+          provider: action.backend,
+          callerOrigin: "automation",
+        });
       }
       const queueEntryId =
         action.queueEntryId ?? scheduledTurnQueueEntryId(action.id);

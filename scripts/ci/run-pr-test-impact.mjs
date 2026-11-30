@@ -30,8 +30,6 @@ if (kind === "unit") {
   const lanes = unitLaneCount(selected.length, group);
   const key = ({ project, file }) => JSON.stringify([project, file]);
   const expected = new Set(selected.map(key));
-  // The pool applies the shard with the configured sequencer, as a full lane
-  // does, and the CI reporter writes the report that the retry step reads.
   const ctx = await createVitest("test", {
     config: unitGroups[group].config,
     watch: false,
@@ -48,7 +46,10 @@ if (kind === "unit") {
     const totalLabel = plan.unit.total ? ` of ${plan.unit.total}` : "";
     summary(`Narrowed plan (${group}): ${specs.length}${totalLabel} test files in ${lanes} lane(s).`);
     await ctx.standalone();
-    const { testModules, unhandledErrors } = await ctx.runTestSpecifications(specs);
+    // Vitest 5.1.1 sorts explicit specs but leaves sharding to the caller.
+    const Sequencer = ctx.config.sequence.sequencer;
+    const laneSpecs = ctx.config.shard ? await new Sequencer(ctx).shard(specs) : specs;
+    const { testModules, unhandledErrors } = await ctx.runTestSpecifications(laneSpecs);
     // Preserve the CI reporter's distinct test failure code until close.
     if (unhandledErrors.length || testModules.some((module) => !module.ok())) process.exitCode ||= 1;
   } finally {

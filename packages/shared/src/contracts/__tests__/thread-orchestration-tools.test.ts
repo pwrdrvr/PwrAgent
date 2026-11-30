@@ -49,6 +49,7 @@ describe("thread orchestration tool contracts", () => {
       "requires_confirmation",
       "turn_start_failed",
       "project_paused",
+      "provider_automation_restricted",
       "internal_error",
     ]);
   });

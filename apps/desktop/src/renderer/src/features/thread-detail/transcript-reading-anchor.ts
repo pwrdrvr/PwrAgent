@@ -3,11 +3,12 @@
 const INNER_READING_BLOCKS = [
   ".transcript-work-phase-group__content > :is(article, aside)",
   ".transcript-work-phase-group__images > *",
+  ".transcript-user-turn > article",
   ".transcript-message__image-grid > *",
   ".transcript-activity__images > *",
   ".transcript-browser-use__preview-button",
 ].join(", ");
-const READING_BLOCK_SELECTOR = `:scope > *, ${INNER_READING_BLOCKS}`;
+const READING_BLOCK_SELECTOR = `:scope > :not(.transcript-user-turn), ${INNER_READING_BLOCKS}`;
 const IMAGE_LINES = [
   ".transcript-work-phase-group__images",
   ".transcript-message__image-grid",
@@ -156,7 +157,10 @@ export function createTranscriptReadingAnchor() {
       }
 
       // Text streaming inside an existing block doesn't affect the index.
-      if (target === row || target.matches(".transcript-work-phase-group__content")) {
+      if (
+        target === row
+        || target.matches(".transcript-work-phase-group__content, .transcript-user-turn")
+      ) {
         rowBlocks.delete(row);
         continue;
       }

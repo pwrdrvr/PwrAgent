@@ -78,9 +78,10 @@ describe("ThreadView with a missing worktree", () => {
 
     expect(screen.getByRole("region", { name: /worktree is gone/ })).toBeInTheDocument();
     expect(container.querySelector(".composer")).toBeNull();
-    // The terminal stays reachable from the thread header.
+    // The terminal stays reachable from the composer tools strip.
     const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
-    expect(toggle.closest(".thread-header")).not.toBeNull();
+    expect(toggle.closest(".composer__application-actions")).not.toBeNull();
+    expect(toggle.closest(".thread-header")).toBeNull();
     expect(toggle).toBeEnabled();
     expect(inComposerColumn(container.querySelector(".missing-worktree-card"))).toBe(true);
   });

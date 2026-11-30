@@ -1007,6 +1007,8 @@ export type ThreadReadEvaluationPricing = {
   summaryCount: number;
   usageLineCount: number;
   compactionCount: number;
+  /** Native Antigravity sub-agents omitted from pricing totals upstream. */
+  omittedSubAgentCount?: number;
   truncated: boolean;
 };
 

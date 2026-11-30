@@ -21,9 +21,9 @@ import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
+import { serializeTableElementToCsv } from "./table-clipboard";
 import {
   canOfferColumnPin,
-  serializeTableCellsToCsv,
   type PinFirstColumnRecommendation,
 } from "./table-sticky-model";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
@@ -109,18 +109,7 @@ export function TableDocumentModal(props: {
     if (!table) {
       return;
     }
-    const rows: string[][] = [];
-    const headerRow = table.querySelector("thead > tr");
-    if (headerRow) {
-      rows.push(extractRowCellTexts(headerRow));
-    }
-    table.querySelectorAll("tbody > tr").forEach((row) => {
-      if (row instanceof HTMLElement && row.hidden) {
-        return;
-      }
-      rows.push(extractRowCellTexts(row));
-    });
-    const csv = serializeTableCellsToCsv(rows);
+    const csv = serializeTableElementToCsv(table);
     void copyText(csv, props.desktopApi)
       .then(() => {
         if (csvTimerRef.current !== undefined) {
@@ -307,15 +296,4 @@ export function TableDocumentModal(props: {
     </div>,
     document.body,
   );
-}
-
-function extractRowCellTexts(row: Element): string[] {
-  const cells: string[] = [];
-  for (const child of Array.from(row.children)) {
-    const tag = child.tagName.toLowerCase();
-    if (tag === "th" || tag === "td") {
-      cells.push((child.textContent ?? "").replace(/\s+/g, " ").trim());
-    }
-  }
-  return cells;
 }

@@ -291,4 +291,48 @@ describe("ThreadTerminalPanel", () => {
       }
     });
   });
+
+  it("places row close button tooltips beside the rail without overlapping TERMINALS and keeps close buttons out of tablist", () => {
+    const terminals = controller("a");
+    renderPanel(terminals, [pane("a", { name: "zsh" }), pane("b", { name: "Tests" })]);
+    const rail = document.querySelector<HTMLElement>(".thread-terminal-panel__rail")!;
+    const closeButton = screen.getByRole("button", { name: "Close zsh" });
+    const tablist = screen.getByRole("tablist", { name: "Terminals" });
+    expect(tablist.contains(closeButton)).toBe(false);
+    expect(closeButton).not.toHaveAttribute("data-tooltip");
+
+    vi.spyOn(rail, "getBoundingClientRect").mockReturnValue({
+      top: 500, bottom: 760, left: 768, right: 1000, width: 232, height: 260, x: 768, y: 500, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(closeButton, "getBoundingClientRect").mockReturnValue({
+      top: 535, bottom: 555, left: 936, right: 956, width: 20, height: 20, x: 936, y: 535, toJSON: () => ({}),
+    } as DOMRect);
+
+    act(() => { closeButton.focus(); });
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent("Close zsh");
+    // Tooltip is placed cleanly to the left of the rail (left <= rail.left - gap).
+    expect(Number.parseFloat(tooltip.style.left)).toBeLessThan(768);
+    expect(Number.parseFloat(tooltip.style.top)).toBeGreaterThanOrEqual(530);
+    fireEvent.click(closeButton);
+    expect(terminals.closeTerminal).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "a" }));
+  });
+
+  it("cycles tabs and creates new terminals via keyboard shortcuts", () => {
+    const terminals = controller("a");
+    renderPanel(terminals, [pane("a"), pane("b"), pane("c")]);
+    const panel = screen.getByRole("region", { name: "Thread terminals" });
+
+    fireEvent.keyDown(panel, { key: "]", metaKey: true, shiftKey: true });
+    expect(terminals.selectTerminal).toHaveBeenLastCalledWith("codex:thread-a", "b");
+
+    fireEvent.keyDown(panel, { key: "[", metaKey: true, shiftKey: true });
+    expect(terminals.selectTerminal).toHaveBeenLastCalledWith("codex:thread-a", "c");
+
+    fireEvent.keyDown(panel, { key: "PageDown", ctrlKey: true });
+    expect(terminals.selectTerminal).toHaveBeenLastCalledWith("codex:thread-a", "b");
+
+    fireEvent.keyDown(panel, { key: "t", metaKey: true, shiftKey: true });
+    expect(terminals.createTerminal).toHaveBeenCalledWith("codex:thread-a", "/Users/dev/orbit", undefined);
+  });
 });

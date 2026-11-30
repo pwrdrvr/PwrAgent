@@ -1,3 +1,12 @@
+import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  EMPTY_PROVIDER_AUTOMATION_POLICIES,
+  normalizeProviderAutomationPolicies,
+  type DesktopProviderAutomationStatus,
+  type ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
+import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
 import { assertHotCpuCaptureRules, primaryHotCpuRule } from "@pwragent/shared/hot-cpu-rules";
 import { telegramBotAccountId } from "@pwragent/shared/messaging-id-validation";
 import { createTelegramConnectionId, telegramConnectionSecretName } from "./telegram-connections-config";
@@ -797,6 +806,7 @@ export class DesktopSettingsService {
       resolveDesktopConfigPath();
     this.configStore = options.configStore ?? new DesktopConfigStore({
       configPath: this.configPath,
+      appVersion: this.currentAppVersion() || undefined,
     });
     this.now = options.now ?? Date.now;
     this.startupCodexHome = options.codexHome ?? resolveCodexHomeForProfile(
@@ -1771,6 +1781,12 @@ export class DesktopSettingsService {
         helperModels: config.models?.helperModels ?? { helpers: {} },
         taskMonitorModels: config.models?.taskMonitorModels ?? {},
         autoCompaction: config.models?.autoCompaction ?? [],
+        providerAutomationPolicies: normalizeProviderAutomationPolicies(
+          config.models?.providerAutomationPolicies,
+        ),
+        providerAutomationStatus: this.buildProviderAutomationStatuses(
+          config.models?.providerAutomationPolicies,
+        ),
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -4051,6 +4067,53 @@ export class DesktopSettingsService {
   /** Saved `[[models.auto_compaction]]` rules, defaults excluded. */
   resolveAutoCompactionRules(): readonly DesktopAutoCompactionRule[] {
     return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
+  }
+
+  /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
+  resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
+    return (
+      this.readModelsConfig().providerAutomationPolicies
+      ?? EMPTY_PROVIDER_AUTOMATION_POLICIES
+    );
+  }
+
+  private buildProviderAutomationStatuses(
+    policies: ProviderAutomationPolicyTable | undefined,
+  ): Record<string, DesktopProviderAutomationStatus> {
+    const normalized = normalizeProviderAutomationPolicies(policies);
+    const knownProviders: AppServerBackendKind[] = [
+      "codex",
+      "claude",
+      "acp:antigravity",
+      "acp:gemini",
+      "acp:grok",
+      "acp:kimi",
+      "acp:qwen",
+    ];
+    const providers = new Set<AppServerBackendKind>(knownProviders);
+    for (const entry of Object.values(normalized)) {
+      providers.add(entry.provider);
+    }
+    const statuses: Record<string, DesktopProviderAutomationStatus> = {};
+    for (const provider of providers) {
+      const evaluation = evaluateProviderAutomationPolicy({
+        provider,
+        callerOrigin: "automation",
+        policies: normalized,
+        conditionalRule: getProviderAutomationConditionalRule(provider),
+      });
+      statuses[provider] = {
+        provider,
+        configuredMode: evaluation.configuredMode,
+        effectiveDecision: evaluation.decision,
+        source:
+          evaluation.source === "operator_caller" ? "default" : evaluation.source,
+        ...(evaluation.reason ? { reason: evaluation.reason } : {}),
+        ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
+        ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
+      };
+    }
+    return statuses;
   }
 
   resolveUsageAccountGroups(): Record<string, string> {

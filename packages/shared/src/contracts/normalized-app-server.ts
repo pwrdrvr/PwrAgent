@@ -1971,6 +1971,8 @@ export type AppServerReadThreadResponse = {
     snapshot?: import("../token-usage-pricing").ThreadPricingSnapshot;
     /** Observed context compactions, oldest first. */
     compactions?: ThreadCompactionRecord[];
+    /** Read-time count of native Antigravity sub-agents omitted upstream, even before parent summaries exist. */
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };

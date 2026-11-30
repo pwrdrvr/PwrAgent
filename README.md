@@ -11,7 +11,7 @@ Many threads across many repositories, each in its own Git worktree, on Codex,
 Gemini CLI, Grok Build, Kimi Code, or Qwen Code.</p>
 
 <p>
-  <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg"><img src="docs/assets/buttons/download-mac-universal.png" alt="Download for Mac — Universal, Intel and Apple Silicon" width="250"></a>
+  <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg"><img src="docs/assets/buttons/download-mac-intel.png" alt="Download for Mac — Intel" width="250"></a>
   <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent-arm64.dmg"><img src="docs/assets/buttons/download-mac-apple-silicon.png" alt="Download for Mac — Apple Silicon" width="250"></a>
   <a href="https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.Setup.exe"><img src="docs/assets/buttons/download-windows.png" alt="Download for Windows — x64 installer" width="250"></a>
 </p>
@@ -96,7 +96,7 @@ review and a pull request, is the part PwrAgent is for.
 
 | Platform | Download | Notes |
 |---|---|---|
-| macOS, Intel or not sure | [PwrAgent.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg) | Universal. Runs natively on Intel and Apple Silicon. |
+| macOS, Intel | [PwrAgent.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.dmg) | For Macs with an Intel processor. |
 | macOS, Apple Silicon | [PwrAgent-arm64.dmg](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent-arm64.dmg) | M1 or newer. The smaller download. |
 | macOS, Homebrew | `brew install --cask pwrdrvr/tap/pwragent` | Picks the right build for your Mac. |
 | Windows 10 / 11, x64 | [PwrAgent.Setup.exe](https://github.com/pwrdrvr/PwrAgent/releases/latest/download/PwrAgent.Setup.exe) | Per-user installer. |

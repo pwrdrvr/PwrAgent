@@ -1,6 +1,5 @@
 import {
   memo,
-  useId,
   useMemo,
   useRef,
   useEffect,
@@ -19,7 +18,6 @@ import {
 import { splitCombinedDelivery } from "@pwragent/shared/combined-delivery";
 import { stripCodexGitActionDirectives } from "@pwragent/shared/codex-git-action-directives";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
-import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
 import type {
   AppServerBackendKind,
   AppServerSkillSummary,
@@ -56,7 +54,7 @@ import { InstanceChip } from "../federation/InstanceGlyph";
 import { AsyncQuestionCard } from "./AsyncQuestionCard";
 import { LinearPasteMessage } from "./LinearPasteMessage";
 import { ThreadChip } from "./ThreadChip";
-import { TranscriptImage } from "./TranscriptImage";
+import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptActivity } from "./TranscriptActivity";
@@ -99,7 +97,11 @@ type TranscriptMessageProps = {
   onRewind?: (message: AppServerThreadMessageEntry) => void;
   rewindDisabledReason?: string;
   rewindOpen?: boolean;
+  /** Internal flag set when rendering a section inside a combined delivery bubble. */
+  insideCombinedDelivery?: boolean;
 };
+
+export { TranscriptImageGrid, TranscriptImageTile };
 
 type MessageRewindControl = {
   disabledReason?: string;
@@ -778,6 +780,99 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
   }
 
+  const detachUserMedia =
+    props.message.role === "user"
+    && !props.message.origin
+    && !props.insideCombinedDelivery
+    && imageParts.length > 0;
+
+  if (detachUserMedia) {
+    const nonImageSegments = messageSegments.filter(
+      (segment) =>
+        segment.type !== "images"
+        && !(segment.type === "text" && segment.part.text.trim() === ""),
+    );
+
+    if (nonImageSegments.length === 0) {
+      return (
+        <article className="transcript-message transcript-message--user-media-only">
+          {rewind || props.message.createdAt
+            ? renderMessageHeader({
+                continuation: false,
+                desktopApi: props.desktopApi,
+                message: props.message,
+                rewind,
+                sourceThreadLink,
+                threadLinks,
+                text: "",
+              })
+            : null}
+          <TranscriptImageGrid
+            align="end"
+            desktopApi={props.desktopApi}
+            images={imageParts}
+            onOpenImage={props.onOpenImage}
+          />
+        </article>
+      );
+    }
+
+    return (
+      <div className="transcript-user-turn transcript-user-turn--has-media">
+        <div className="transcript-user-turn__media">
+          <TranscriptImageGrid
+            align="end"
+            desktopApi={props.desktopApi}
+            images={imageParts}
+            seamBottom
+            onOpenImage={props.onOpenImage}
+          />
+        </div>
+        {nonImageSegments.map((segment, index) => (
+          <article
+            className={[
+              "transcript-message",
+              "transcript-message--user",
+              index === 0 ? "transcript-message--user-attached-below" : undefined,
+              segment.type === "table" ? "transcript-message--table" : undefined,
+              segment.type === "table" && segment.wide
+                ? "transcript-message--table-wide"
+                : undefined,
+              index > 0 ? "transcript-message--continuation" : undefined,
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            key={`${props.message.id}:${index}`}
+          >
+            {renderMessageHeader({
+              continuation: index > 0,
+              desktopApi: props.desktopApi,
+              message: props.message,
+              rewind,
+              sourceThreadLink,
+              threadLinks,
+              text: messageCopyText,
+            })}
+            <div className="transcript-message__text">
+              {renderMessageSegment({
+                segment,
+                index,
+                applications: props.applications,
+                desktopApi: props.desktopApi,
+                fileViewerContext: props.fileViewerContext,
+                imageAlign: "end",
+                imageParts,
+                onOpenImage: props.onOpenImage,
+                skills: props.skills,
+                threadLinkSource: props.threadLinkSource,
+              })}
+            </div>
+          </article>
+        ))}
+      </div>
+    );
+  }
+
   return (
     <>
       {messageSegments.map((segment, index) => (
@@ -800,10 +895,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             desktopApi: props.desktopApi,
             message: props.message,
             rewind,
-            segmentText:
-              segment.type === "table" && messageSegments.length > 1
-                ? segment.text
-                : undefined,
             sourceThreadLink,
             threadLinks,
             text: messageCopyText,
@@ -815,6 +906,10 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               applications: props.applications,
               desktopApi: props.desktopApi,
               fileViewerContext: props.fileViewerContext,
+              imageAlign:
+                props.message.role === "user" && !props.insideCombinedDelivery
+                  ? "end"
+                  : "start",
               imageParts,
               onOpenImage: props.onOpenImage,
               skills: props.skills,
@@ -1160,6 +1255,7 @@ function renderMessageSegment(params: {
     "copyText" | "openApplication" | "openMarkdownFileViewer" | "openPath" | "readMarkdownFile"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
+  imageAlign?: "start" | "end";
   imageParts?: AppServerThreadImagePart[];
   segment: MessagePartSegment;
   index: number;
@@ -1171,17 +1267,14 @@ function renderMessageSegment(params: {
     const imageSegment = params.segment;
 
     return (
-      <div key={`images:${params.index}`} className="transcript-message__image-grid">
-        {imageSegment.parts.map((imagePart, imageIndex) => (
-          <TranscriptImageTile
-            key={`image:${imageSegment.startIndex + imageIndex}:${imagePart.url}`}
-            desktopApi={params.desktopApi}
-            imagePart={imagePart}
-            imageNumber={imageSegment.startIndex + imageIndex + 1}
-            onOpenImage={params.onOpenImage}
-          />
-        ))}
-      </div>
+      <TranscriptImageGrid
+        key={`images:${params.index}`}
+        align={params.imageAlign ?? "start"}
+        desktopApi={params.desktopApi}
+        images={imageSegment.parts}
+        startNumber={imageSegment.startIndex + 1}
+        onOpenImage={params.onOpenImage}
+      />
     );
   }
 
@@ -1236,123 +1329,6 @@ function renderMessageSegment(params: {
   );
 }
 
-export function TranscriptImageTile(props: {
-  desktopApi?: Pick<DesktopApi, "copyText">;
-  imagePart: AppServerThreadImagePart;
-  imageNumber: number;
-  onOpenImage?: (image: AppServerThreadImagePart) => void;
-}): ReactNode {
-  const tileId = useId();
-  const [failed, setFailed] = useState(false);
-  const sourceLabel = useMemo(
-    () => formatTranscriptImageSourceLabel(props.imagePart.url),
-    [props.imagePart.url]
-  );
-
-  // Nothing can serve these bytes here, so `url` is never loaded.
-  const unavailableReason = transcriptImageUnavailableReason(props.imagePart);
-  if (unavailableReason) {
-    return (
-      <div id={tileId} className="transcript-message__image-fallback">
-        <div className="transcript-message__image-fallback-main">
-          <span className="transcript-message__image-fallback-title">
-            {unavailableReason}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
-  if (failed) {
-    return (
-      <div id={tileId} className="transcript-message__image-fallback">
-        <div className="transcript-message__image-fallback-main">
-          <span className="transcript-message__image-fallback-title">Image failed to load</span>
-          <code
-            className="transcript-message__image-fallback-path"
-            title={sourceLabel}
-          >
-            {sourceLabel}
-          </code>
-        </div>
-        <TranscriptCopyButton
-          className="transcript-copy-button--image-path"
-          copiedLabel="Copied image path"
-          desktopApi={props.desktopApi}
-          label="Copy image path"
-          text={sourceLabel}
-        />
-      </div>
-    );
-  }
-
-  return (
-    <button
-      id={tileId}
-      type="button"
-      className="transcript-message__image-button"
-      aria-label={`Expand transcript image ${props.imageNumber}`}
-      onMouseDown={(event) => {
-        // Preserve the native image menu without selecting the message.
-        if (event.button === 2) event.preventDefault();
-      }}
-      onClick={() => {
-        props.onOpenImage?.(props.imagePart);
-      }}
-    >
-      <TranscriptImage
-        className="transcript-message__image-preview"
-        src={props.imagePart.url}
-        alt={props.imagePart.alt ?? "Transcript image"}
-        loading="lazy"
-        onError={() => setFailed(true)}
-      />
-    </button>
-  );
-}
-
-function formatTranscriptImageSourceLabel(url: string): string {
-  const transcriptImageSourceUrl = decodeTranscriptImageProtocolUrl(url);
-  if (transcriptImageSourceUrl) {
-    return formatTranscriptImageSourceLabel(transcriptImageSourceUrl);
-  }
-
-  if (!url.startsWith("file://")) {
-    return url;
-  }
-
-  try {
-    return decodeURIComponent(new URL(url).pathname);
-  } catch {
-    const stripped = url.replace(/^file:\/\//, "");
-    try {
-      return decodeURIComponent(stripped);
-    } catch {
-      return stripped;
-    }
-  }
-}
-
-function decodeTranscriptImageProtocolUrl(url: string): string | undefined {
-  if (!url.startsWith("pwragent-image://")) {
-    return undefined;
-  }
-
-  try {
-    const parsed = new URL(url);
-    const segments = parsed.pathname.replace(/^\//, "").split("/");
-    if (parsed.hostname === "file" && segments.length === 1) {
-      return decodeURIComponent(segments[0] ?? "");
-    }
-    if (parsed.hostname === "federation" && segments.length === 2) {
-      return decodeURIComponent(segments[1] ?? "");
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function fileBadge(filePart: AppServerThreadFilePart): string {
   return filePart.mimeType === "application/pdf" || filePart.name.toLowerCase().endsWith(".pdf")
     ? "PDF"
@@ -1384,32 +1360,16 @@ function renderMessageHeader(params: {
   message: AppServerThreadMessageEntry;
   label?: string;
   rewind?: MessageRewindControl;
-  segmentText?: string;
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
   threadTitle?: string;
   text: string;
 }): ReactNode {
-  const segmentCopyButton = params.segmentText ? (
-    <TranscriptCopyButton
-      className="transcript-copy-button--segment"
-      copiedLabel="Copied table block"
-      desktopApi={params.desktopApi}
-      html={() => renderMarkdownToClipboardHtml(params.segmentText ?? "")}
-      label="Copy table block"
-      text={params.segmentText}
-    />
-  ) : null;
-
+  // A split-off table segment has no header of its own: its table carries
+  // Copy, Pin, and Expand in the toolbar above it.
   if (params.continuation) {
-    return segmentCopyButton ? (
-      <header className="transcript-message__header transcript-message__header--continuation">
-        <span className="transcript-message__header-actions">
-          {segmentCopyButton}
-        </span>
-      </header>
-    ) : null;
+    return null;
   }
 
   const attributionClassName =
@@ -1480,7 +1440,6 @@ function renderMessageHeader(params: {
         {sourceInstanceChip}
       </span>
       <span className="transcript-message__header-actions">
-        {segmentCopyButton}
         {params.rewind ? renderRewindButton(params.rewind) : null}
         {params.text ? (
           <TranscriptCopyButton
@@ -1542,6 +1501,7 @@ function renderCombinedDelivery(params: {
           <div className="transcript-delivery__member" key={`${message.id}:delivered:${index}`}>
             <TranscriptMessage
               {...params.props}
+              insideCombinedDelivery
               message={{
                 ...message,
                 id: `${message.id}:delivered:${index}`,

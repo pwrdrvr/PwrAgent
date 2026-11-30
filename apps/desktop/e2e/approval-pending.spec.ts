@@ -51,9 +51,10 @@ async function openApprovalPendingReplay() {
   await expect(
     app.window.getByRole("group", { name: "Pending approval" })
   ).toBeVisible();
-  await expect(app.window.getByText("Approval needed")).toBeVisible();
   const pendingApproval = app.window.getByRole("group", { name: "Pending approval" });
-  await expect(pendingApproval.getByText("Command:")).toBeVisible();
+  await expect(pendingApproval.getByText("Run command", { exact: true })).toBeVisible();
+  await expect(pendingApproval).not.toContainText("item/commandExecution/requestApproval");
+  await expect(pendingApproval.getByText("Command:")).toHaveCount(0);
   await expect(
     pendingApproval.locator("pre code")
   ).toHaveText(approvalCommand);
@@ -68,40 +69,48 @@ async function openApprovalPendingReplay() {
   await expect(
     app.window.getByRole("button", { name: "Approve once" })
   ).toBeVisible();
-  const allowPrefix = app.window.getByRole("button", {
+  await expect(
+    app.window.getByRole("button", { name: "Decline" })
+  ).toBeVisible();
+  await expect(
+    app.window.getByRole("button", { name: "Cancel turn" })
+  ).toBeVisible();
+  const moreButton = pendingApproval.getByRole("button", { name: "More" });
+  await expect(moreButton).toBeVisible();
+  await moreButton.click();
+  const menu = app.window.getByRole("menu", { name: "More approval choices" });
+  const allowPrefix = menu.getByRole("menuitem", {
     name: `Always allow prefix: ${approvalPrefix}`,
   });
   await expect(allowPrefix).toBeVisible();
-  await expect(allowPrefix).toHaveClass(/button--ghost/);
-  await expect(allowPrefix).toHaveClass(/transcript-request__action--detailed/);
   await expect(allowPrefix).toHaveAttribute(
     "title",
     `Always allow prefix: ${approvalPrefix}`
   );
-  const detail = allowPrefix.locator(".transcript-request__action-detail");
+  const detail = allowPrefix.locator(".transcript-request__menu-item-detail");
   await expect(detail).toHaveText(approvalCommand);
   await expect(detail).not.toContainText("PowerShell");
   const prefixLayout = await allowPrefix.evaluate((element) => {
-    const actions = element.closest(".transcript-request__actions");
+    const container = element.closest(".transcript-request__menu");
     const detail = element.querySelector("code");
     const actionRect = element.getBoundingClientRect();
-    const actionsRect = actions?.getBoundingClientRect();
+    const containerRect = container?.getBoundingClientRect();
     const style = detail ? window.getComputedStyle(detail) : undefined;
     return {
       actionHeight: actionRect.height,
       actionScrollWidth: element.scrollWidth,
       actionClientWidth: element.clientWidth,
-      fitsActions:
-        Boolean(actionsRect)
-        && actionRect.left >= actionsRect!.left
-        && actionRect.right <= actionsRect!.right,
+      fitsMenu:
+        Boolean(containerRect)
+        && actionRect.left >= containerRect!.left
+        && actionRect.right <= containerRect!.right,
       overflow: style?.overflow,
       textOverflow: style?.textOverflow,
       whiteSpace: style?.whiteSpace,
     };
   });
   expect(prefixLayout).toMatchObject({
-    fitsActions: true,
+    fitsMenu: true,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
@@ -110,9 +119,8 @@ async function openApprovalPendingReplay() {
     prefixLayout.actionClientWidth
   );
   expect(prefixLayout.actionHeight).toBeLessThan(60);
-  await expect(
-    app.window.getByRole("button", { name: "Cancel turn" })
-  ).toBeVisible();
+  await app.window.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
 
   return app;
 }

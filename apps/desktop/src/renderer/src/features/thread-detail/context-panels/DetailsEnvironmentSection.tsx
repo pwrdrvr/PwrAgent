@@ -43,8 +43,11 @@ type ThreadScoped<T> = { threadKey: string; value: T };
 export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps) {
   const { thread } = props;
   const threadKey = `${thread.source}:${thread.id}`;
-  const { selection, store: selections } = useEnvironmentSelection(thread);
+  const { selection, failure, store: selections } = useEnvironmentSelection(thread);
   const [startingState, setStarting] = useState<ThreadScoped<string>>();
+  // A command's failure is this section's own; a failed choice is the
+  // thread's, shared with the composer, which may have made it. Each has
+  // its own alert, so neither hides the other.
   const [errorState, setError] = useState<ThreadScoped<string>>();
   const starting = startingState?.threadKey === threadKey ? startingState.value : undefined;
   const error = errorState?.threadKey === threadKey ? errorState.value : undefined;
@@ -96,8 +99,7 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
       selections.apply(next);
       await props.onRefreshNavigation?.();
     } catch (reason) {
-      selections.fail(next);
-      setError({ threadKey, value: ipcErrorMessage(reason) });
+      selections.fail(next, ipcErrorMessage(reason));
     }
   };
   const run = async (actionId: string): Promise<void> => {
@@ -105,6 +107,9 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
     const runStarting = { threadKey, value: actionId };
     setStarting(runStarting);
     setError(undefined);
+    // Running a command moves on from the thread's failed choice, here and
+    // in the composer.
+    selections.dismiss(thread);
     try {
       await runAction({
         backend: thread.source,
@@ -193,6 +198,7 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
           })}
         </ul>
       ) : null}
+      {failure ? <p className="context-empty context-empty--error" role="alert">{failure.message}</p> : null}
       {error ? <p className="context-empty context-empty--error" role="alert">{error}</p> : null}
     </DetailsSection>
   );

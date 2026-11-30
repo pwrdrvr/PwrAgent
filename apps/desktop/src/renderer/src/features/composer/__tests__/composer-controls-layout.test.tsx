@@ -159,6 +159,47 @@ describe("composer controls layout", () => {
     expect(within(setup as HTMLElement).getByRole("button", { name: "Plan mode" })).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("places ComposerTerminalToggle beside the external editor and terminal buttons in Composer tools", () => {
+    const onToggle = vi.fn();
+    const { container } = render(
+      <Composer
+        applications={{
+          editors: [{ id: "vscode", kind: "editor", name: "VS Code", source: "application", canOpenWorkspace: true }],
+          terminals: [{ id: "ghostty", kind: "terminal", name: "Ghostty", source: "application", canOpenWorkspace: true }],
+          preferredEditorId: { value: "vscode", source: "config" },
+          preferredTerminalId: { value: "ghostty", source: "config" },
+          gh: {
+            enabled: { value: false, source: "default" },
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+          git: {
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+        }}
+        backends={[backendSummary()]}
+        disabled={false}
+        integratedTerminal={{ open: false, running: true, onToggle }}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+      />,
+    );
+
+    const tools = container.querySelector(".composer__application-actions") as HTMLElement;
+    expect(tools).not.toBeNull();
+    const vscode = within(tools).getByRole("button", { name: "VS Code" });
+    const ghostty = within(tools).getByRole("button", { name: "Ghostty" });
+    const terminalToggle = within(tools).getByRole("button", { name: "Show running integrated terminal" });
+    expect(vscode.compareDocumentPosition(ghostty) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(ghostty.compareDocumentPosition(terminalToggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(terminalToggle).toHaveClass("is-running");
+    expect(terminalToggle.closest("fieldset")).toBeNull();
+    fireEvent.click(terminalToggle);
+    expect(onToggle).toHaveBeenCalledOnce();
+  });
+
   it("merges project, checkout and machine into one Where pill on a new thread", () => {
     const launchpad: NavigationLaunchpadDraft = {
       directoryKey: "workspace:new-thread",

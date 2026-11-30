@@ -35,7 +35,9 @@ export class DurableTurnRequestService {
     queueEntryId?: (scope: string, requestId: string) => string;
     authorize: (scope: string, request: GetDurableTurnRequest) => Promise<void>;
     /** Refuse work before claiming it, while preserving the outcome of completed replays. */
-    admitTurn?: (request: DurableTurnPayload) => Promise<void>;
+    admitTurn?: (request: DurableTurnPayload, scope: string) => Promise<void>;
+    /** Refuse steer work before claiming it, while preserving completed replays. */
+    admitSteer?: (request: DurableSteerPayload, scope: string) => Promise<void>;
     dispatch: (request: DurableTurnPayload & { queueEntryId: string }, scope: string) => Promise<StartTurnResponse>;
     steer?: (request: DurableSteerPayload & { requestId: string }, scope: string) => Promise<ControlActiveTurnResponse>;
     isQueued?: (receipt: DurableTurnReceipt) => Promise<boolean>;
@@ -109,7 +111,12 @@ export class DurableTurnRequestService {
     }
 
     if (boundedStart && boundedStart.before <= this.now()) this.fail("request_expired");
-    if (operation === "startTurn" && this.options.admitTurn) await this.options.admitTurn(request as DurableTurnPayload);
+    if (operation === "startTurn" && this.options.admitTurn) {
+      await this.options.admitTurn(request as DurableTurnPayload, scope);
+    }
+    if (operation === "steerTurn" && this.options.admitSteer) {
+      await this.options.admitSteer(request as DurableSteerPayload, this.originalScope(scope));
+    }
 
     const admitted = this.transaction(() => {
       const existing = this.read(scope, clientRequest.id);

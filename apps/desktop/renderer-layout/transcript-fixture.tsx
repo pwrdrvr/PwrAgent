@@ -2,6 +2,9 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
+import { ImageGalleryLayer, openImageGallery } from "../src/renderer/src/features/thread-detail/ImageGalleryLayer";
+import { collectThreadImageGallery } from "../src/renderer/src/features/thread-detail/thread-image-gallery";
+import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
 
 const root = createRoot(document.getElementById("root")!);
@@ -63,6 +66,8 @@ const navigationMessages = Array.from({ length: 8 }, (_, index) =>
 );
 
 const defaultTranscript = {
+  activeTurnId: undefined as string | undefined,
+  activeTurnStartedAt: undefined as number | undefined,
   entries: [first, ...captures, final, ...tail],
   loading: false,
   loadingMore: false,
@@ -77,10 +82,26 @@ let panelHeight = 240;
 
 function draw() {
   flushSync(() => root.render(
-    <section className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
-      <TranscriptList {...transcript} threadId={threadId} parentThreadBackend="codex"
-        onOpenImage={() => undefined} onLoadOlder={async () => undefined} />
-    </section>,
+    <>
+      <section className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
+        <TranscriptList
+          {...transcript}
+          threadId={threadId}
+          parentThreadBackend="codex"
+          onOpenImage={(image) => {
+            const gallery = collectThreadImageGallery(transcript.entries);
+            const items = gallery.length > 0 ? gallery : [image];
+            const index = Math.max(0, items.findIndex((candidate) => candidate.url === image.url));
+            openImageGallery({
+              items: items.map((item) => ({ src: item.url, alt: item.alt ?? "Transcript image" })),
+              index,
+            });
+          }}
+          onLoadOlder={async () => undefined}
+        />
+      </section>
+      <ImageGalleryLayer />
+    </>,
   ));
 }
 
@@ -103,14 +124,30 @@ const transcriptLayout = {
     transcript = { ...defaultTranscript, entries, prependAnchorId: entries[0]!.id };
     draw();
   },
-  renderEntries(entries: AppServerThreadEntry[], options: { height?: number; activeTurnId?: string } = {}) {
+  renderEntries(
+    entries: AppServerThreadEntry[],
+    options: {
+      height?: number;
+      activeTurnId?: string;
+      activeTurnStartedAt?: number;
+      pendingStatusText?: string;
+      theme?: "dark" | "light";
+    } = {},
+  ) {
     flushSync(() => root.render(null));
+    if (options.theme) {
+      document.documentElement.dataset.theme = options.theme;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
     panelHeight = options.height ?? 560;
     threadId = "acp:grok:fixture";
     transcript = {
       ...defaultTranscript,
+      activeTurnId: options.activeTurnId,
+      activeTurnStartedAt: options.activeTurnStartedAt,
       entries,
-      pendingStatusText: options.activeTurnId ? "Thinking…" : "",
+      pendingStatusText: options.pendingStatusText ?? (options.activeTurnId ? "Thinking…" : ""),
       prependAnchorId: entries[0]?.id ?? "start",
     };
     draw();

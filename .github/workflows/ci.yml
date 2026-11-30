@@ -265,7 +265,8 @@ jobs:
               isNonProductPath(path) || path.startsWith("apps/desktop/e2e/")));
             core.setOutput("e2e_only", String(e2eOnly));
             const e2eNeedsPlan = !skipFullCi && files.every((file) => pathsOf(file).every((path) =>
-              isNonProductPath(path) || path.startsWith("apps/desktop/e2e/") || testSidePath.test(path)));
+              isNonProductPath(path) || path.startsWith("apps/desktop/e2e/")
+              || path.startsWith("apps/desktop/renderer-layout/") || testSidePath.test(path)));
             core.setOutput("e2e_needs_plan", String(e2eNeedsPlan));
 
             core.setOutput("plan_tests", String(!skipFullCi));
@@ -500,14 +501,12 @@ jobs:
         run: pnpm --filter @pwragent/desktop test:renderer-layout
 
   test:
-    # Four shards. The single lane reached its 10-minute step budget on
-    # 2026-10-10; two balanced lanes then reached it on 2026-11-17 because
-    # GitHub-hosted runner speed varies by about ±20% between jobs. Each lane
-    # keeps that budget rather than raising it. Balance the measured
-    # main-process and renderer outliers instead of giving one hash shard twice
-    # the test work. See docs/linux-unit-sharding.md. Setup before the test
-    # step costs about 30s per lane.
-    name: Test (lane ${{ matrix.lane }} of 4)
+    # Six balanced shards. The suite grew from 1,761s to ~2,517s of per-file
+    # work across 3,005 test files, making four-lane full/broad runs the PR
+    # critical-path bottleneck (6–9m). Small selected PRs still run 1–3 lanes
+    # via `pr-test-impact-plan`; broad/full runs fan out to six balanced lanes
+    # (~4m). See docs/linux-unit-sharding.md. Setup costs about 30s per lane.
+    name: Test (lane ${{ matrix.lane }} of 6)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [changes, install-deps, pr-test-impact-plan]
@@ -522,7 +521,7 @@ jobs:
       # Keep the other lane running after a failure so it still reports.
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '[1, 2, 3, 4]') }}
+        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -559,7 +558,7 @@ jobs:
         run: >-
           ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode == 'selected'
           && format('pnpm exec node scripts/ci/run-pr-test-impact.mjs unit linux {0}', matrix.lane)
-          || format('pnpm exec vitest run --config vitest.linux-ci.mts --shard={0}/4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
+          || format('pnpm exec vitest run --config vitest.linux-ci.mts --shard={0}/6 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
 
       - name: Verify the unit slice completed
         id: unit-completion
@@ -675,7 +674,7 @@ jobs:
             echo "- PASS \`Test\` lanes ($TEST_RESULT)" >> "$GITHUB_STEP_SUMMARY"
             echo "Every Test lane succeeded."
           else
-            echo "- FAIL \`Test\` lanes ($TEST_RESULT); see the failing \`Test (lane N of 4)\` job" >> "$GITHUB_STEP_SUMMARY"
+            echo "- FAIL \`Test\` lanes ($TEST_RESULT); see the failing \`Test (lane N of 6)\` job" >> "$GITHUB_STEP_SUMMARY"
             echo "::error::A Test lane did not succeed ($TEST_RESULT)."
             status=1
           fi
@@ -793,7 +792,7 @@ jobs:
         run: >-
           ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_mode == 'selected'
           && format('pnpm exec node scripts/ci/run-pr-test-impact.mjs unit windows-main {0}', matrix.lane)
-          || format('pnpm test --project desktop-main --shard={0}/4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
+          || format('pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --shard={0}/4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
 
       - name: Verify the unit slice completed
         id: unit-completion
@@ -1529,7 +1528,7 @@ jobs:
           if [[ "$UNIT_MODE" == "selected" ]]; then
             pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos ${{ matrix.lane }}
           else
-            pnpm test --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
+            pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
           fi
 
       - name: Verify the unit slice completed

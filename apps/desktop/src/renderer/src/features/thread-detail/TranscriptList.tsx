@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactElement,
   type ReactNode,
 } from "react";
 import type {
@@ -18,7 +17,6 @@ import type {
   AppServerThreadMessageEntry,
   AppServerThreadPlanEntry,
   AppServerTransientThreadMessageEntry,
-  AppServerThreadFileChangeKind,
   AppServerSkillSummary,
   AppServerThreadReplayPagination,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -26,11 +24,7 @@ import type {
   DesktopApplicationsSnapshot,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
-import type {
-  PendingRequestAction,
-  PendingRequestApprovalContext,
-  PendingRequestApprovalFileContext,
-} from "@pwragent/shared/pending-request-response";
+import type { PendingRequestAction } from "@pwragent/shared/pending-request-response";
 import type {
   NavigationThreadSummary,
   ThreadLaunchedThread,
@@ -50,6 +44,7 @@ import { anchorTurnUsageEntries } from "@pwragent/shared/thread-usage-display";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
+  pendingRequestNeedsTranscriptEntries,
 } from "@pwragent/shared/pending-request-response";
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import { TranscriptPrContextProvider } from "../pr-status/transcript-pr-context";
@@ -95,10 +90,10 @@ import {
 import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
+import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
 import { TranscriptActivity } from "./TranscriptActivity";
-import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
@@ -109,16 +104,15 @@ import {
   installDisclosureAnchor,
   registerTranscriptBottomGlueDetacher,
 } from "./transcript-scroll-fit";
-import { TranscriptDiff } from "./TranscriptDiff";
 import { TranscriptError } from "./TranscriptError";
 import type { PendingQuestionnaireState } from "./questionnaire";
 import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-elicitation";
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   buildTranscriptRenderItems,
+  resolveActiveTurnStartedAt,
   type TranscriptRenderItem,
 } from "./transcript-render-items";
-import { approvalDisplayCommand } from "./approval-display-command";
 import { readRendererSequence } from "./live-transcript-activity";
 import { usePendingMarkdownPreview } from "./usePendingMarkdownPreview";
 
@@ -402,358 +396,6 @@ function insertPendingEntry(
   }
 
   entries.splice(finalMessageIndex, 0, pendingEntry);
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-
-  return value as Record<string, unknown>;
-}
-
-function markdownCodeBlock(text: string, language: string): string {
-  const normalized = text.replace(/\r\n/g, "\n").trim();
-  const longestFence = [...normalized.matchAll(/`{3,}/g)].reduce(
-    (max, match) => Math.max(max, match[0].length),
-    2
-  );
-  const fence = "`".repeat(longestFence + 1);
-  const languageTag = language.trim();
-
-  return `${fence}${languageTag}\n${normalized}\n${fence}`;
-}
-
-
-function isKnownShellExecutable(command: string): boolean {
-  const executable = command
-    .trim()
-    .replace(/^["']|["']$/g, "")
-    .split(/[\\/]/)
-    .at(-1)
-    ?.toLowerCase();
-
-  return Boolean(
-    executable
-    && [
-      "bash",
-      "bash.exe",
-      "cmd.exe",
-      "dash",
-      "fish",
-      "ksh",
-      "powershell.exe",
-      "pwsh.exe",
-      "sh",
-      "tcsh",
-      "zsh",
-    ].includes(executable),
-  );
-}
-
-function execpolicyPrefixDetail(rawPrefix: unknown): string {
-  if (!Array.isArray(rawPrefix)) {
-    return "";
-  }
-
-  const prefix = rawPrefix
-    .filter((part): part is string => typeof part === "string" && Boolean(part.trim()))
-    .map((part) => part.trim());
-  const commandFlagIndex = isKnownShellExecutable(prefix[0] ?? "")
-    ? prefix.findIndex((part, index) =>
-        index > 0 && /^(?:-command|-c|-lc|\/c)$/i.test(part),
-      )
-    : -1;
-  const displayParts = commandFlagIndex > 0
-    ? prefix.slice(commandFlagIndex + 1)
-    : prefix;
-  const detail = displayParts.join(" ").trim();
-  const quote = detail[0];
-
-  if (
-    detail.length > 1
-    && (quote === "\"" || quote === "'")
-    && detail.at(-1) === quote
-  ) {
-    return detail.slice(1, -1).trim();
-  }
-
-  return detail || prefix.join(" ");
-}
-
-function pendingRequestActionPresentation(action: PendingRequestAction): {
-  detail?: string;
-  label: string;
-} {
-  if (action.decision !== "accept_with_execpolicy_amendment") {
-    return { label: action.label };
-  }
-
-  const responseDecision =
-    "decision" in action.response ? asRecord(action.response.decision) : undefined;
-  const amendment = asRecord(
-    responseDecision?.acceptWithExecpolicyAmendment
-    ?? responseDecision?.accept_with_execpolicy_amendment,
-  );
-  const detail = execpolicyPrefixDetail(
-    amendment?.execpolicy_amendment
-    ?? amendment?.proposed_execpolicy_amendment,
-  );
-  if (detail) {
-    return {
-      detail,
-      label: "Always allow prefix",
-    };
-  }
-
-  const separatorIndex = action.label.indexOf(": ");
-  if (separatorIndex > 0) {
-    return {
-      detail: action.label.slice(separatorIndex + 2),
-      label: action.label.slice(0, separatorIndex),
-    };
-  }
-
-  return { label: action.label };
-}
-
-function pendingRequestPrompt(
-  request: AppServerPendingRequestNotification,
-  context: PendingRequestApprovalContext | undefined,
-): string {
-  const prompt =
-    typeof request.params.prompt === "string" ? request.params.prompt.trim() : "";
-  const reason = typeof request.params.reason === "string" ? request.params.reason.trim() : "";
-  if (request.params.acpMcpToolName) {
-    const detail =
-      typeof request.params.acpMcpToolDetail === "string"
-        ? request.params.acpMcpToolDetail.trim()
-        : "";
-    const toolBlock = detail
-      ? `${request.params.acpMcpToolName}\n${detail}`
-      : request.params.acpMcpToolName;
-    return [prompt || reason, markdownCodeBlock(toolBlock, "")]
-      .filter(Boolean).join("\n\n");
-  }
-  const command = approvalDisplayCommand(request.params);
-  const commandBlock = command ? `Command:\n\n${markdownCodeBlock(command, "sh")}` : "";
-  const contextBlock = approvalContextMarkdown(context);
-
-  if (prompt && commandBlock) {
-    return [prompt, commandBlock, contextBlock].filter(Boolean).join("\n\n");
-  }
-  if (prompt) {
-    return [prompt, contextBlock].filter(Boolean).join("\n\n");
-  }
-  if (reason && commandBlock) {
-    return [reason, commandBlock, contextBlock].filter(Boolean).join("\n\n");
-  }
-  if (commandBlock) {
-    return [commandBlock, contextBlock].filter(Boolean).join("\n\n");
-  }
-  if (reason) {
-    return [reason, contextBlock].filter(Boolean).join("\n\n");
-  }
-
-  return [
-    "This turn is waiting for approval before it can continue.",
-    contextBlock,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function approvalContextMarkdown(
-  context: ReturnType<typeof buildPendingRequestApprovalContext>,
-): string {
-  if (!context) {
-    return "";
-  }
-
-  const lines: string[] = [];
-  if (context.action) {
-    lines.push(`Action: ${context.action}`);
-  }
-  const fileContexts = context.files?.length
-    ? context.files
-    : context.displayPath && context.path
-      ? [
-          {
-            action: context.action,
-            diff: context.diff,
-            displayPath: context.displayPath,
-            path: context.path,
-          },
-        ]
-      : [];
-
-  if (fileContexts.length === 1) {
-    const file = fileContexts[0]!;
-    if (file.action && file.action !== context.action) {
-      lines.push(`Action: ${file.action}`);
-    }
-    lines.push(`File: ${file.displayPath}`);
-  } else if (fileContexts.length > 1) {
-    lines.push("Files:");
-    for (const file of fileContexts) {
-      lines.push(`- ${file.displayPath}${file.action ? ` (${file.action})` : ""}`);
-    }
-  } else if (context.displayPath) {
-    lines.push(`File: ${context.displayPath}`);
-  }
-  if (context.displayGrantRoot) {
-    lines.push(`Write root: ${context.displayGrantRoot}`);
-  }
-  if (context.macosPermissions?.length) {
-    lines.push("macOS permissions:");
-    for (const permission of context.macosPermissions) {
-      lines.push(`- ${permission.label}: ${permission.access}`);
-    }
-  }
-
-  return lines.join("\n");
-}
-
-const APPROVAL_DIFF_INLINE_MAX_CHARS = 2_000;
-const APPROVAL_DIFF_INLINE_MAX_LINES = 18;
-const APPROVAL_DIFF_INLINE_MAX_LINE_CHARS = 240;
-
-function shouldExpandApprovalDiffByDefault(
-  file: PendingRequestApprovalFileContext,
-): boolean {
-  if (file.omittedReason || file.diffRef || file.diffRefs?.length || !file.diff) {
-    return false;
-  }
-  if (file.diff.length > APPROVAL_DIFF_INLINE_MAX_CHARS) {
-    return false;
-  }
-  const lines = file.diff.split(/\r?\n/);
-  return (
-    lines.length <= APPROVAL_DIFF_INLINE_MAX_LINES &&
-    lines.every((line) => line.length <= APPROVAL_DIFF_INLINE_MAX_LINE_CHARS)
-  );
-}
-
-function countDiffLines(diff: string | undefined): {
-  additions: number;
-  removals: number;
-} {
-  if (!diff) {
-    return { additions: 0, removals: 0 };
-  }
-  let additions = 0;
-  let removals = 0;
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("+++") || line.startsWith("---")) {
-      continue;
-    }
-    if (line.startsWith("+")) {
-      additions += 1;
-    } else if (line.startsWith("-")) {
-      removals += 1;
-    }
-  }
-  return { additions, removals };
-}
-
-function normalizeFileChangeKind(
-  value: string | undefined,
-): AppServerThreadFileChangeKind {
-  return value === "add" || value === "delete" || value === "update"
-    ? value
-    : "update";
-}
-
-function ApprovalDiffDisclosure(props: {
-  file: PendingRequestApprovalFileContext;
-}): ReactElement | null {
-  const diffId = useId();
-  const defaultExpanded = shouldExpandApprovalDiffByDefault(props.file);
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  const counts = countDiffLines(props.file.diff);
-  const additions = props.file.additions ?? counts.additions;
-  const removals = props.file.removals ?? counts.removals;
-  const hasDiff = Boolean(
-    props.file.diff ||
-      props.file.diffRef ||
-      props.file.diffRefs?.length ||
-      props.file.omittedReason,
-  );
-  if (!hasDiff) {
-    return null;
-  }
-
-  return (
-    <div className="transcript-request__diff">
-      <button
-        type="button"
-        className="transcript-request__diff-toggle"
-        aria-controls={diffId}
-        aria-expanded={expanded}
-        onClick={() => setExpanded((current) => !current)}
-      >
-        <span className="transcript-request__diff-chev" aria-hidden="true" />
-        <span>{expanded ? "Hide diff" : "Show diff"}</span>
-        <span className="transcript-request__diff-stat">
-          +{additions.toLocaleString()} -{removals.toLocaleString()}
-        </span>
-      </button>
-      <div id={diffId} hidden={!expanded}>
-        {expanded ? (
-          <TranscriptDiff
-            compact
-            detail={{
-              id: `approval-diff:${props.file.path}`,
-              kind: "write",
-              label: props.file.displayPath,
-              path: props.file.path,
-              fileDiff: {
-                kind: normalizeFileChangeKind(props.file.action),
-                diff: props.file.omittedReason ? "" : props.file.diff ?? "",
-                ...(props.file.diffRef ? { diffRef: props.file.diffRef } : {}),
-                ...(props.file.diffRefs ? { diffRefs: props.file.diffRefs } : {}),
-                additions,
-                removals,
-                ...(props.file.omittedReason
-                  ? { omittedReason: props.file.omittedReason }
-                  : {}),
-              },
-            }}
-          />
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function ApprovalDiffDisclosures(props: {
-  context: PendingRequestApprovalContext | undefined;
-}): ReactElement | null {
-  const files = props.context?.files?.length
-    ? props.context.files
-    : props.context?.path && props.context.displayPath
-      ? [
-          {
-            action: props.context.action,
-            diff: props.context.diff,
-            displayPath: props.context.displayPath,
-            path: props.context.path,
-          },
-        ]
-      : [];
-  if (!files.length) {
-    return null;
-  }
-  return (
-    <div className="transcript-request__diffs">
-      {files.map((file) => (
-        <ApprovalDiffDisclosure
-          file={file}
-          key={`${file.path}:${file.diffRef?.key ?? file.diff ?? ""}`}
-        />
-      ))}
-    </div>
-  );
 }
 
 /**
@@ -1127,25 +769,36 @@ export function TranscriptList(props: TranscriptListProps) {
       ),
     [props.transientMessage, props.transientMessages],
   );
-  const pendingApprovalContext = useMemo(
-    () =>
-      props.pendingRequest
-        ? buildPendingRequestApprovalContext(props.pendingRequest, {
-            directoryPaths: props.directoryPaths,
-            entries: transcriptEntries,
-          })
-        : undefined,
-    [props.directoryPaths, props.pendingRequest, transcriptEntries],
-  );
   // `directoryPaths` is rebuilt by the caller on every render, so passing the
-  // array itself would hand every transcript row a new prop on every streamed
-  // item.
+  // array itself would hand every transcript row and the pending approval card
+  // a new prop on every streamed item.
   // NUL is the one byte a path cannot contain, so the key round-trips a
   // directory name that holds a newline.
   const directoryPathsKey = (props.directoryPaths ?? []).join("\u0000");
   const stableDirectoryPaths = useMemo(
     () => (directoryPathsKey ? directoryPathsKey.split("\u0000") : undefined),
     [directoryPathsKey],
+  );
+  // Only file-change approvals without embedded or request-carried file lists
+  // infer files from transcript activity; keep command and self-contained
+  // approvals O(1) across unrelated streaming deltas.
+  const pendingApprovalEntries = useMemo(() => {
+    const request = props.pendingRequest;
+    if (!request || !pendingRequestNeedsTranscriptEntries(request)) {
+      return undefined;
+    }
+    return transcriptEntries;
+  }, [props.pendingRequest, transcriptEntries]);
+
+  const pendingApprovalContext = useMemo(
+    () =>
+      props.pendingRequest
+        ? buildPendingRequestApprovalContext(props.pendingRequest, {
+            directoryPaths: stableDirectoryPaths,
+            entries: pendingApprovalEntries,
+          })
+        : undefined,
+    [pendingApprovalEntries, props.pendingRequest, stableDirectoryPaths],
   );
   const previousWorkPhaseRows = useRef<WorkPhaseRows | undefined>(undefined);
   const projectedRows = useMemo(() => {
@@ -1194,15 +847,14 @@ export function TranscriptList(props: TranscriptListProps) {
       return undefined;
     }
 
-    const activeTurnStartedAtCandidates = [
+    const activeTurnStartedAt = resolveActiveTurnStartedAt(
+      transcriptEntries,
+      props.activeTurnId,
       props.activeTurnStartedAt,
-      transcriptEntries.find((entry) => entry.turn?.id === props.activeTurnId)
-        ?.turn?.startedAt,
-    ].filter((value): value is number => typeof value === "number");
-    if (activeTurnStartedAtCandidates.length === 0) {
+    );
+    if (typeof activeTurnStartedAt !== "number") {
       return undefined;
     }
-    const activeTurnStartedAt = Math.min(...activeTurnStartedAtCandidates);
 
     const firstEligibleAt =
       activeTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS + 1;
@@ -1323,6 +975,8 @@ export function TranscriptList(props: TranscriptListProps) {
       const body =
         item.type === "workPhaseGroup" ? (
           <TranscriptWorkPhaseGroup
+            active={item.active}
+            activeLabelSuffix={item.activeLabelSuffix}
             activeStartedAt={item.activeStartedAt}
             activeVerb={item.activeVerb}
             applications={props.applications}
@@ -2130,62 +1784,17 @@ export function TranscriptList(props: TranscriptListProps) {
             />
           ) : null}
           {props.pendingRequest ? (
-            <div className="transcript-request" role="group" aria-label="Pending approval">
-              <div className="transcript-request__header">
-                <span className="chip chip--mode">
-                  Approval needed
-                </span>
-                <span className="transcript-message__time">
-                  {props.pendingRequest.params.acpMcpToolName
-                    ? "MCP tool approval"
-                    : props.pendingRequest.method}
-                </span>
-              </div>
-              <ThreadMarkdown
-                applications={props.applications}
-                className="transcript-request__prompt"
-                desktopApi={props.desktopApi}
-                text={pendingRequestPrompt(
-                  props.pendingRequest,
-                  pendingApprovalContext,
-                )}
-                threadLinkSource={props.threadLinkSource}
-              />
-              <ApprovalDiffDisclosures context={pendingApprovalContext} />
-              <div className="transcript-request__actions">
-                {pendingRequestActions.map((action) => {
-                  const presentation = pendingRequestActionPresentation(action);
-                  return (
-                    <button
-                      aria-label={presentation.detail ? action.label : undefined}
-                      className={[
-                        "button",
-                        action.style === "primary" ? "button--primary" : "button--ghost",
-                        presentation.detail
-                          ? "transcript-request__action--detailed"
-                          : "",
-                      ].filter(Boolean).join(" ")}
-                      disabled={props.pendingRequestBusy}
-                      key={action.id}
-                      title={presentation.detail ? action.label : undefined}
-                      type="button"
-                      onClick={() => {
-                        void props.onRespondToPendingRequest?.(action);
-                      }}
-                    >
-                      <span className="transcript-request__action-label">
-                        {presentation.label}
-                      </span>
-                      {presentation.detail ? (
-                        <code className="transcript-request__action-detail">
-                          {presentation.detail}
-                        </code>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <PendingApprovalCard
+              actions={pendingRequestActions}
+              applications={props.applications}
+              busy={props.pendingRequestBusy}
+              context={pendingApprovalContext}
+              desktopApi={props.desktopApi}
+              directoryPaths={stableDirectoryPaths}
+              request={props.pendingRequest}
+              threadLinkSource={props.threadLinkSource}
+              onRespond={props.onRespondToPendingRequest}
+            />
           ) : null}
         </div>
       </div>

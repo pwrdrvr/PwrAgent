@@ -320,6 +320,29 @@ The hidden session's applied mode stays local to that session.
 Raw captures are under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-review-probe/`.
 
+### Antigravity sandbox and Git config includes
+
+The November 30, 2026 macOS probes of Antigravity 1.5.20 ran read-only commands
+inside the Auto-mode terminal sandbox on a host whose `~/.gitconfig` uses
+`includeIf` entries.
+
+| Command in the sandbox | Result |
+| --- | --- |
+| `cat ~/.gitconfig`, read the global excludes file | Exit 0 |
+| `cat` an included `~/.gitconfig-<name>`, `ls ~/.config/git`, `ls ~` | `Operation not permitted` |
+| `git log`, `git diff` | Exit 128: `fatal: unable to access '~/.gitconfig-<name>': Operation not permitted` |
+| `GIT_CONFIG_GLOBAL=/dev/null git log`, `git diff`, `git status` in a worktree whose common Git directory is outside the workspace | Exit 0, no permission request |
+
+Git 2.56 opens an `includeIf "hasconfig:remote.*.url:…"` include in every
+repository, even when no remote matches, and a `gitdir:` include in every
+repository under its folder. An unreadable include is fatal. In a live managed
+review the model then set `BypassSandbox: true`, and each bypass arrived as a
+`session/request_permission`. Managed reviews now decline those requests, tell
+the Antigravity reviewer to retry with `GIT_CONFIG_GLOBAL=/dev/null`, and raise
+a to-do card naming the unreadable file. Antigravity's worker log
+(`~/.gemini/antigravity-cli/log/acp-worker-*.log`) records the applied mode and
+each bypass.
+
 ### Antigravity ACP turn steering
 
 The November 23–24, 2026 macOS captures of Antigravity CLI `1.5.15` (`agy acp --process-per-session`) verified how Antigravity steers an active turn over ACP:
@@ -439,6 +462,37 @@ links them; with several untied launches it shows no line. Grok's
 `subagent_progress` carries only counts (`tool_call_count`, `tokens_used`,
 `duration_ms`), so Grok workers have no activity line. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/antigravity-subagent-activity/capture.json`.
+
+### Antigravity sub-agent token usage
+
+The November 29, 2026 capture of Antigravity CLI `1.5.19` (`agy acp --process-per-session`,
+`--allow-tools`, disposable directory with an 800-line contrived file) asked
+the parent to invoke a `research` sub-agent (`Model: "flash"`, `Role: "Fact Reader"`)
+and return the file's code after the sub-agent replied in the same turn:
+
+- `invoke_subagent`'s `tool_call` and `tool_call_update` (`status: "completed"`)
+  carried no `rawOutput`, `content`, `conversationId`, `usage`, or `_meta`.
+- While the worker ran, `agy acp` relayed only the worker's own tool calls on
+  the parent session (`toolCallId: "<childUuid>:<callId>"`) with no token usage,
+  model ID, or `_meta`.
+- The three `usage_update` notifications emitted during the turn (`16,620`,
+  `16,944`, `17,116`) summed to `50,680`, which matched `session/prompt`'s
+  `result.usage` identically (`inputTokens: 12987`, `cachedReadTokens: 37226`,
+  `cachedWriteTokens: 0`, `outputTokens: 467`, `thoughtTokens: 308`,
+  `totalTokens: 50680`). All sub-agent model calls were omitted upstream.
+- Follow-up ACP probes on the same build showed `session/list` omits the child
+  conversation ID, `session/load` on the child replays 4 transcript updates
+  with 0 `usage_update` notifications and no `usage` result (reporting only the
+  session default model), and `session/load` on the parent replays only parent
+  context fill.
+
+Because Antigravity ACP does not report sub-agent usage on the wire and PwrAgent
+never reads private harness files on disk, PwrAgent surfaces read-time
+`omittedSubAgentCount` provenance on Antigravity `ThreadPricingSummary` rows
+whenever recorded `acp-native:` sub-agents have no corresponding usage line,
+marking thread totals as partial (`+` and a `Partial` warning note in the
+Pricing panel, thread family card, and `evaluation.pricing`). Raw capture
+(ignored): `apps/desktop/.local/protocol-captures/antigravity-subagent-usage/capture-flash.json`.
 
 ### ACP authentication refusals (Grok, Kimi Code, Qwen Code, Gemini CLI)
 

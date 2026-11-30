@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { BackendRuntimeBuild, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { usageLimitProviderForBackend } from "@pwragent/shared/contracts/usage-activity";
 import { PopoutIcon } from "../../../icons";
@@ -16,7 +16,7 @@ import {
   UNSCOPED_RATE_LIMIT_LABEL,
   type RateLimitScopeGroup,
 } from "../../../lib/rate-limit-scopes";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
+import { createBackendSummariesRefreshEvent } from "../../../lib/useBackendSummaries";
 import { claudeProviderStatus } from "../../settings/claude-provider-status";
 import {
   useLocalUsagePace,
@@ -25,11 +25,23 @@ import {
 } from "../../federation-activity/useLocalUsagePace";
 import type { LimitAccount } from "../../federation-activity/usage-limits";
 import { ProviderLimitRow, ProviderLimitScopes } from "./ProviderLimitRow";
+import {
+  INITIAL_PROVIDER_HOST_VIEW,
+  providerHostRemoteKey,
+  reconcileProviderHostView,
+  resolveProviderStatusView,
+  type ProviderHostViewState,
+  type ProviderStatusHostContext,
+} from "./provider-status-host";
+
+export type { ProviderStatusHostContext };
 
 type ProviderStatusPanelProps = {
   backends: BackendSummary[];
   backendError?: string;
   desktopApi?: Pick<DesktopApi, "openUsageActivity" | "readUsageActivity">;
+  host?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
 };
 
 /**
@@ -44,19 +56,50 @@ type ProviderStatusPanelProps = {
  */
 export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: ProviderStatusPanelProps) {
   useEffect(() => {
-    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    window.dispatchEvent(createBackendSummariesRefreshEvent({ scope: "active" }));
   }, []);
-  const chartableBackends = props.backends.filter((backend) => backend.available
+  const [hostViewState, setHostViewState] = useState<ProviderHostViewState>(() =>
+    reconcileProviderHostView(INITIAL_PROVIDER_HOST_VIEW, props.host),
+  );
+  const remoteKey = providerHostRemoteKey(props.host);
+  const hasLocalHost = Boolean(props.host?.local);
+  useEffect(() => {
+    setHostViewState((current) => reconcileProviderHostView(current, props.host));
+    // Reconcile only when host identity or local toggle availability changes,
+    // never when a peer's display label resolves or renames.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteKey, hasLocalHost]);
+
+  const resolved = resolveProviderStatusView({
+    backends: props.backends,
+    backendError: props.backendError,
+    desktopApi: props.desktopApi,
+    host: props.host,
+    viewState: hostViewState,
+  });
+  const {
+    hasRemoteHost,
+    canToggleLocal,
+    viewingRemote,
+    remoteLabel,
+    localLabel,
+    displayedBackends,
+    displayedError,
+    readUsageActivity,
+    openUsageActivity,
+    allowSettingsJump,
+  } = resolved;
+
+  const chartableBackends = displayedBackends.filter((backend) => backend.available
     && usageLimitProviderForBackend(backend.kind) && backend.rateLimits?.some((limit) => limit.usedPercent !== undefined));
   const pace = useLocalUsagePace(
-    chartableBackends.length ? props.desktopApi?.readUsageActivity : undefined,
+    chartableBackends.length ? readUsageActivity : undefined,
     usagePaceRefreshKey(chartableBackends),
     usagePaceAccountKey(chartableBackends),
   );
   // Reset times are relative to the backends' latest refresh, not each render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const now = useMemo(() => Date.now(), [props.backends]);
-  const openUsageActivity = props.desktopApi?.openUsageActivity;
+  const now = useMemo(() => Date.now(), [displayedBackends]);
 
   return (
     <section className="context-panel__section">
@@ -73,11 +116,44 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
           </button>
         ) : null}
       </div>
-      {props.backendError ? (
-        <p className="context-empty">{props.backendError}</p>
-      ) : props.backends.length > 0 ? (
+      {hasRemoteHost ? (
+        <div className="provider-status__host-bar">
+          <span className={`provider-status__host-scope${viewingRemote ? " is-remote" : ""}`}>
+            {viewingRemote ? "Remote" : "Local"}
+          </span>
+          {canToggleLocal ? (
+            <div
+              className="automation-segmented automation-segmented--compact provider-status__host-switch"
+              role="group"
+              aria-label="Provider machine"
+            >
+              <button
+                type="button"
+                className={`automation-segmented__button${viewingRemote ? " is-active" : ""}`}
+                aria-pressed={viewingRemote}
+                onClick={() => setHostViewState({ remoteKey, mode: "remote" })}
+              >
+                {remoteLabel}
+              </button>
+              <button
+                type="button"
+                className={`automation-segmented__button${!viewingRemote ? " is-active" : ""}`}
+                aria-pressed={!viewingRemote}
+                onClick={() => setHostViewState({ remoteKey, mode: "local" })}
+              >
+                {localLabel}
+              </button>
+            </div>
+          ) : (
+            <span className="provider-status__host-name">{remoteLabel}</span>
+          )}
+        </div>
+      ) : null}
+      {displayedError ? (
+        <p className="context-empty">{displayedError}</p>
+      ) : displayedBackends.length > 0 ? (
         <ul className="backend-status-list">
-          {props.backends.map((backend) => (
+          {displayedBackends.map((backend) => (
             <li key={backend.kind} className="backend-status-list__item">
               <div className="backend-status-list__summary">
                 <span
@@ -95,7 +171,13 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
                   {backend.available ? "Available" : unavailableLabel(backend)}
                 </span>
               </div>
-              {backend.available ? null : <UnavailableDetail backend={backend} />}
+              {backend.available ? null : (
+                <UnavailableDetail
+                  backend={backend}
+                  remoteLabel={viewingRemote ? remoteLabel : undefined}
+                  onOpenProviderSettings={allowSettingsJump ? props.onOpenProviderSettings : undefined}
+                />
+              )}
               {backend.available && hasProviderMetadata(backend) ? (
                 <ProviderFacts
                   backend={backend}
@@ -222,9 +304,42 @@ function unavailableLabel(backend: BackendSummary): string {
   return backend.kind === "claude" ? claudeProviderStatus(backend.claude).label : "Unavailable";
 }
 
-function UnavailableDetail({ backend }: { backend: BackendSummary }) {
+function providerSettingsFocus(backend: BackendSummary): string | undefined {
+  if (backend.kind === "claude") return "claude";
+  if (backend.kind === "codex") return "codex";
+  if (backend.acp?.registryId) return backend.acp.registryId;
+  if (backend.kind.startsWith("acp:")) return backend.kind.slice("acp:".length) || undefined;
+  return undefined;
+}
+
+function UnavailableDetail({
+  backend,
+  remoteLabel,
+  onOpenProviderSettings,
+}: {
+  backend: BackendSummary;
+  remoteLabel?: string;
+  onOpenProviderSettings?: (focus?: string) => void;
+}) {
   const detail = backend.unavailableReason?.trim();
-  return detail ? <p className="backend-status-list__reason">{detail}</p> : null;
+  return (
+    <>
+      {detail ? <p className="backend-status-list__reason">{detail}</p> : null}
+      {remoteLabel ? (
+        <p className="backend-status-list__remote-note">
+          Manage in Settings on {remoteLabel}.
+        </p>
+      ) : onOpenProviderSettings ? (
+        <button
+          className="context-panel__section-action backend-status-list__action"
+          onClick={() => onOpenProviderSettings(providerSettingsFocus(backend))}
+          type="button"
+        >
+          Open {backend.label} Settings
+        </button>
+      ) : null}
+    </>
+  );
 }
 
 /**

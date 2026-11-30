@@ -32,6 +32,7 @@ export function initializeDesktopConfigStore(options?: {
     }
     desktopConfigStore = new DesktopConfigStore({
       configPath,
+      appVersion: options?.appVersion,
       storage: createDesktopConfigSnapshotStorage(),
       onDiagnostic: (event) => {
         log.debug("config-store-operation", event);

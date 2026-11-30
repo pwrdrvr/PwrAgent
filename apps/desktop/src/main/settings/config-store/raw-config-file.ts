@@ -110,8 +110,9 @@ function parseSavedConfigText(text: string, configPath: string): ParsedConfigTex
 export function writeRawConfigPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
+  appVersion?: string,
 ): ReturnType<typeof applyDesktopSettingsPatch> {
-  return applyDesktopSettingsPatch(configPath, patch);
+  return applyDesktopSettingsPatch(configPath, patch, { appVersion });
 }
 
 export function requireSavedMessagingSafetyAcknowledgment(configPath: string): void {

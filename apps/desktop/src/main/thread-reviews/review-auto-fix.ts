@@ -1,3 +1,4 @@
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import type {
   AppServerBackendKind,
   AppServerThreadMessageOrigin,
@@ -677,6 +678,14 @@ export class ReviewAutoFixDispatcher {
     const current = this.deps.getReview(id);
     const latest = current && reviewAutoFixMessage(current);
     if (!current || !latest || this.deps.isThreadArchived(current)) {
+      this.cancelReview(pending);
+      return;
+    }
+    const providerPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: current.backend,
+      callerOrigin: "automation",
+    });
+    if (providerPolicy.decision === "require_human_dispatch") {
       this.cancelReview(pending);
       return;
     }

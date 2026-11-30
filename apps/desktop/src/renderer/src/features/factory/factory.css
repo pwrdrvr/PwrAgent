@@ -19,8 +19,67 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px 20px;
-  align-items: baseline;
+  align-items: flex-start;
   justify-content: space-between;
+}
+
+.factory-heading-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.factory-heading-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+
+.factory-view-switch {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  height: 28px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel-elevated);
+}
+
+.factory-view-switch__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 11px;
+  border: 0;
+  border-inline-end: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.factory-view-switch__button:last-child {
+  border-inline-end: 0;
+}
+
+.factory-view-switch__button:hover:not([aria-pressed="true"]) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-view-switch__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.factory-view-switch__button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
 }
 
 .factory-heading h1,
@@ -143,6 +202,7 @@
 
 .factory-queue {
   padding: 8px 24px 20px;
+  container-type: inline-size;
 }
 
 .factory-queue-note,
@@ -1026,7 +1086,412 @@
 .factory-seat-pill[data-open="true"] {
   border-color: var(--accent-border);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-bright);
+}
+
+/* Compact 6-stage pipeline indicator inside Kanban cards */
+.factory-track--compact {
+  display: inline-grid;
+  grid-template-columns: repeat(6, 10px);
+  gap: 2px;
+  align-items: center;
+  flex: none;
+}
+
+.factory-track--compact .factory-stage {
+  height: 4px;
+  padding: 0;
+  margin: 0;
+  border-radius: 2px;
+  border: 0;
+  background: var(--border-strong);
+}
+
+.factory-track--compact .factory-stage[data-state="done"] {
+  background: var(--status-ok);
+}
+
+.factory-track--compact .factory-stage[data-state="active"] {
+  background: var(--text-primary);
+}
+
+.factory-track--compact .factory-stage[data-state="blocked"] {
+  background: var(--accent);
+}
+
+/* Live Kanban board layout */
+.factory-kanban-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-top: 8px;
+  min-width: 0;
+}
+
+.factory-kanban-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+  min-width: 0;
+}
+
+.factory-kanban-column {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.factory-kanban-column__header h2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding-block: 4px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.factory-column-mark {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  flex: none;
+}
+
+.factory-column-mark[data-column="Needs you"] {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.factory-column-mark[data-column="Draft / Building"] {
+  border-color: var(--text-secondary);
+  background: transparent;
+}
+
+.factory-column-mark[data-column="Checks & Review"] {
+  border-color: var(--info-text);
+  background: var(--info-text);
+}
+
+.factory-column-mark[data-column="Ready to land"] {
+  border-color: var(--status-ok);
+  background: var(--status-ok);
+}
+
+.factory-column-mark[data-column="Snoozed / Intake"] {
+  border-radius: 1px;
+  border-color: var(--text-muted);
+}
+
+.factory-kanban-cards,
+.factory-snoozed-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.factory-column-empty {
+  margin: 2px 0 0;
+  padding: 10px 8px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* Kanban cards */
+.factory-card {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-card:hover:not([aria-expanded="true"]) {
+  border-color: var(--border-strong);
+  background: var(--surface-overlay-hover);
+}
+
+.factory-card[aria-expanded="true"] {
+  border-color: var(--accent-border);
+  background: var(--bg-row-active);
+  box-shadow: inset 2px 0 0 0 var(--accent);
+}
+
+.factory-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.factory-card-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.factory-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  min-width: 0;
+}
+
+.factory-card-ref {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.factory-card-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 19px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.factory-card-pill[data-tone="danger"] {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.factory-card-pill[data-tone="warning"] {
+  border-color: var(--border-strong);
+  background: var(--bg-panel-elevated);
+  color: var(--status-warning-text);
+}
+
+.factory-card-pill[data-tone="accent"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.factory-card-pill[data-tone="success"] {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.factory-card-pill[data-tone="info"] {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info-text);
+}
+
+.factory-card-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.factory-card-pipeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.factory-card-reason {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.factory-card-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.factory-card-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
+  min-width: 0;
+}
+
+.factory-card-author,
+.factory-card-diff {
+  overflow-wrap: anywhere;
+}
+
+.factory-card-cues {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.factory-card-cue {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-secondary);
+}
+
+.factory-card-cue[data-running="true"] {
+  color: var(--accent-bright);
+}
+
+/* Collapsible muted Snoozed / Intake shelf */
+.factory-snoozed-shelf {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  min-width: 0;
+}
+
+.factory-snoozed-toggle {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: start;
+}
+
+.factory-snoozed-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-snoozed-toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.factory-snoozed-toggle__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.factory-snoozed-toggle__title {
+  color: var(--text-primary);
+}
+
+.factory-snoozed-toggle__hint {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.factory-snoozed-tray {
+  margin-top: 10px;
+}
+
+.factory-snoozed-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: 8px;
+}
+
+.factory-snoozed-tray .factory-card {
+  background: var(--bg-sidebar);
+}
+
+/* Linked PwrAgent threads inside Decision Drawer */
+.factory-linked-threads {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.factory-linked-thread {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-app);
+}
+
+.factory-linked-thread__info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.factory-linked-thread__id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 900px) {
+  .factory-kanban-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 520px) {
+  .factory-kanban-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Semi-auto guided walkthrough bar & card panel */

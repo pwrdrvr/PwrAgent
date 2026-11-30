@@ -551,7 +551,8 @@ export type ControlActiveTurnErrorCode =
   | "stale_target"
   | "unsupported_backend"
   | "unsupported_capability"
-  | "project_paused";
+  | "project_paused"
+  | "provider_automation_restricted";
 
 export type ControlActiveTurnResponse =
   | {

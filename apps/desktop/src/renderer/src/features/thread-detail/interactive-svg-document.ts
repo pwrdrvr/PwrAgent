@@ -22,6 +22,7 @@ const INTERACTIVE_SVG_CSP = [
 export function interactiveSvgDocument(
   source: string,
   colorScheme: "light" | "dark" = "light",
+  options?: { hasAlpha?: boolean },
 ): string | undefined {
   const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
   const svg = parsed.documentElement;
@@ -42,10 +43,13 @@ export function interactiveSvgDocument(
 
   const serialized = new XMLSerializer().serializeToString(svg);
   const rootWidth = interactiveSvgRootWidth(svg);
+  const svgBackground = options?.hasAlpha
+    ? "background-color: Canvas; background-image: linear-gradient(45deg, color-mix(in srgb, CanvasText 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, CanvasText 7%, transparent) 75%), linear-gradient(45deg, color-mix(in srgb, CanvasText 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, CanvasText 7%, transparent) 75%); background-size: 20px 20px; background-position: 0 0, 10px 10px;"
+    : "background: Canvas;";
   return `<!doctype html><html><head>
     <meta http-equiv="Content-Security-Policy" content="${INTERACTIVE_SVG_CSP}">
     <meta name="referrer" content="no-referrer">
-    <style>:root { color-scheme: ${colorScheme}; } html { height: 100%; overflow: auto; } body { display: flex; flex-direction: column; min-height: 100%; margin: 0; } body > svg { display: block; flex: none; width: ${rootWidth}; margin: auto; background: Canvas; border-radius: 4px; } body > svg[viewBox] { height: auto; }</style>
+    <style>:root { color-scheme: ${colorScheme}; } html { height: 100%; overflow: auto; } body { display: flex; flex-direction: column; min-height: 100%; margin: 0; } body > svg { display: block; flex: none; width: ${rootWidth}; margin: auto; ${svgBackground} border-radius: 4px; } body > svg[viewBox] { height: auto; }</style>
     <script>
       (function() {
         const replaceState = history.replaceState.bind(history);

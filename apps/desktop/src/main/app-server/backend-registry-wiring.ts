@@ -1584,6 +1584,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ports.stoppingRunningTurnsForShutdown
       || ports.threadHasActiveTurn(threadId, backend)
       || ports.threadHasBlockingWorkspaceMove({ backend, threadId })
+      // Another thread's Git action holds this thread's checkout.
+      || ports.threadCheckoutReserved({ backend, threadId })
       // A send waits behind a checkout restore like a queued message.
       || ports.checkoutRestores.has(buildThreadIdentityKey(backend, threadId)),
     isDispatchHeld: (entry) => restartGateHolds(ports.restartGate, {

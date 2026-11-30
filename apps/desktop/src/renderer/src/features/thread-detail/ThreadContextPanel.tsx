@@ -65,7 +65,7 @@ import type {
   ThreadTodosView,
 } from "../thread-todos/thread-todos-view";
 import { PrActivityPanel } from "./context-panels/PrActivityPanel";
-import { ProviderStatusPanel } from "./context-panels/ProviderStatusPanel";
+import { ProviderStatusPanel, type ProviderStatusHostContext } from "./context-panels/ProviderStatusPanel";
 import { useProviderGaugePeek } from "./context-panels/ProviderGaugePeek";
 import { SubAgentsPanel } from "./context-panels/SubAgentsPanel";
 import { PullRequestsPanel } from "./context-panels/PullRequestsPanel";
@@ -168,6 +168,9 @@ type ThreadContextPanelProps = {
   activeTurnId?: string;
   backendError?: string;
   backends: BackendSummary[];
+  /** Remote peer context and optional local fallback for the AI providers tab and hover peek. */
+  providerHost?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
   onRequestAntigravityQuota?: () => void;
   /** The owning peer's providers, for a thread that runs on another instance. */
   ownerBackends?: BackendSummary[];
@@ -203,6 +206,7 @@ type ThreadContextPanelProps = {
   platform?: string;
   pricing?: {
     compactions?: ThreadCompactionRecord[];
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -393,12 +397,14 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // The PR whose activity the PRs segment shows, chosen per thread.
   const [activityPr, setActivityPr] = useState<{ thread: string; key: string }>();
   const pricingSummaries = props.pricing?.summaries ?? [];
+  const threadCostPartial = (props.pricing?.omittedSubAgentCount ?? 0) > 0
+    || pricingSummaries.some((summary) => (summary.omittedSubAgentCount ?? 0) > 0);
   const threadCost = threadPricingSummaryEnabled
     && props.pricingDisplayOptions?.usd !== false
     && pricingSummaries.some((summary) => summary.currency === "USD")
-    ? formatTokenUsageMicrosAsUsd(pricingSummaries
+    ? `${formatTokenUsageMicrosAsUsd(pricingSummaries
       .filter((summary) => summary.currency === "USD")
-      .reduce((total, summary) => total + summary.totalCostMicros, 0))
+      .reduce((total, summary) => total + summary.totalCostMicros, 0))}${threadCostPartial ? "+" : ""}`
     : undefined;
   const detailsOpen = open && activeRailTab === "details";
   const terminalCount = props.backgroundTerminals?.terminals?.length ?? 0;
@@ -722,6 +728,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // Hovering the provider gauge peeks at usage without opening the rail.
   const providerPeek = useProviderGaugePeek({
     backends: props.backends,
+    remoteId: props.providerHost?.remoteId,
+    remoteLabel: props.providerHost?.remoteLabel,
     desktopApi: props.desktopApi,
     onOpenPanel: () => selectTab("providers"),
   });
@@ -1142,6 +1150,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             backends={props.backends}
             backendError={props.backendError}
             desktopApi={props.desktopApi}
+            host={props.providerHost}
+            onOpenProviderSettings={props.onOpenProviderSettings}
           />
         );
     }

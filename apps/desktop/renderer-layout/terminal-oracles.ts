@@ -41,18 +41,70 @@ function hitsNewTerminal(panel: HTMLElement): boolean {
   }
 }
 
+type TerminalViewportElement = HTMLElement & {
+  __pwragentReadTerminalBuffer?: () => {
+    cols: number;
+    rows: number;
+    rowHeight: number;
+    renderer: string;
+    text: string;
+  };
+};
+
 export function measureTerminalLayout(ptyRows: ReadonlyMap<string, number>) {
   const panel = requiredElement(document, ".thread-terminal-panel");
   const pane = requiredElement(panel, '[role="tabpanel"]:not([hidden])');
   const sessionId = pane.id.replace(/^terminal-panel-/, "");
-  const viewport = requiredElement(pane, ".integrated-terminal__viewport").getBoundingClientRect();
-  const rowList = requiredElement(pane, ".xterm-rows");
-  const rows = [...rowList.querySelectorAll<HTMLElement>(":scope > div")];
-  const rowBounds = rows.map((row) => row.getBoundingClientRect());
-  const rowClip = verticalClip(rowList);
-  const first = rowBounds[0];
-  const last = rowBounds.at(-1);
-  if (!first || !last || !first.height) throw new Error("xterm did not draw a row grid");
+  const viewportElement = requiredElement(pane, ".integrated-terminal__viewport") as TerminalViewportElement;
+  const viewport = viewportElement.getBoundingClientRect();
+  const rowList = pane.querySelector<HTMLElement>(".xterm-rows");
+  let firstTop: number;
+  let lastBottom: number;
+  let rowHeight: number;
+  let gridRows: number;
+  let paintedRows: number;
+
+  if (rowList) {
+    const rows = [...rowList.querySelectorAll<HTMLElement>(":scope > div")];
+    const rowBounds = rows.map((row) => row.getBoundingClientRect());
+    const rowClip = verticalClip(rowList);
+    const first = rowBounds[0];
+    const last = rowBounds.at(-1);
+    if (!first || !last || !first.height) throw new Error("xterm did not draw a row grid");
+    firstTop = first.top;
+    lastBottom = last.bottom;
+    rowHeight = first.height;
+    gridRows = rows.length;
+    paintedRows = rows.filter((row, index) => isFullyPainted(row, rowBounds[index]!, rowClip)).length;
+  } else {
+    const screen = requiredElement(pane, ".xterm-screen");
+    const screenBounds = screen.getBoundingClientRect();
+    const screenClip = verticalClip(screen);
+    const snapshot = viewportElement.__pwragentReadTerminalBuffer?.();
+    if (!snapshot || !snapshot.rows || !screenBounds.height) {
+      throw new Error("xterm did not draw a WebGL row grid");
+    }
+    const cellHeight = snapshot.rowHeight > 0 ? snapshot.rowHeight : screenBounds.height / snapshot.rows;
+    firstTop = screenBounds.top;
+    lastBottom = screenBounds.top + cellHeight * snapshot.rows;
+    rowHeight = cellHeight;
+    gridRows = snapshot.rows;
+    let visible = 0;
+    const screenVisible = screen.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    for (let index = 0; index < snapshot.rows; index += 1) {
+      const rowTop = screenBounds.top + index * cellHeight;
+      const rowBottom = rowTop + cellHeight;
+      if (
+        screenVisible
+        && screenBounds.width > 0
+        && rowTop >= screenClip.top - pixelTolerance
+        && rowBottom <= screenClip.bottom + pixelTolerance
+      ) {
+        visible += 1;
+      }
+    }
+    paintedRows = visible;
+  }
 
   const panelBounds = panel.getBoundingClientRect();
   const alert = pane.querySelector<HTMLElement>('[role="alert"]');
@@ -74,18 +126,18 @@ export function measureTerminalLayout(ptyRows: ReadonlyMap<string, number>) {
   return {
     sessionId,
     // O1: above the first row there is room only for padding and a visible error.
-    topGap: first.top - panelBounds.top - paintedAlertHeight,
+    topGap: firstTop - panelBounds.top - paintedAlertHeight,
     errorRow: alert ? (paintedAlertHeight > 0 ? "painted" : "unpainted") : "absent",
     // O2: every grid row and the ended bar must fit the paintable area.
-    gridRows: rows.length,
-    paintedRows: rows.filter((row, index) => isFullyPainted(row, rowBounds[index]!, rowClip)).length,
+    gridRows,
+    paintedRows,
     endedBar: ended ? (endedPainted ? "painted" : "clipped") : "absent",
     // O3: measure inside the viewport to exclude the shell's bottom padding.
-    bottomGap: viewport.bottom - last.bottom,
-    rowHeight: first.height,
+    bottomGap: viewport.bottom - lastBottom,
+    rowHeight,
     // O4: the grip stays off the first row and owns its press target.
     gripPoint,
-    gripClearance: first.top - gripBounds.bottom,
+    gripClearance: firstTop - gripBounds.bottom,
     gripHit: document.elementFromPoint(gripPoint.x, gripPoint.y) === grip,
     newTerminalHit: hitsNewTerminal(panel),
     // O5: the last size sent to the bridge is independent of the DOM grid.

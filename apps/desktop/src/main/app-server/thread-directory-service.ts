@@ -188,6 +188,8 @@ import {
 } from "./linked-directory-identity";
 import { refuseResolvedWorkMode } from "./required-work-mode";
 import { isPrimaryDirectoryForDetach } from "./thread-directory-detach";
+import { resolveFederatedCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import type { RegistryHostPorts } from "./registry-host-ports";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -1650,6 +1652,12 @@ export class ThreadDirectoryService {
     proxyLaunchpad?: NavigationLaunchpadDraft,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     let launchpad = proxyLaunchpad ?? await this.resolveMaterializedLaunchpad(request, options?.sourceInstanceId);
+    if (options?.messageOrigin) {
+      assertDesktopProviderAutomationAllowed({
+        provider: launchpad.backend,
+        callerOrigin: resolveFederatedCallerOrigin(options.messageOrigin),
+      });
+    }
     operation?.update({ backend: launchpad.backend, projectPath: launchpad.directoryPath, title: request.input?.find((item) => item.type === "text")?.text ?? launchpad.prompt });
     operation?.check();
     if (

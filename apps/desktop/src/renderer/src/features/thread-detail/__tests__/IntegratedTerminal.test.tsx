@@ -11,6 +11,7 @@ const xtermState = vi.hoisted(() => ({
     cols: number;
     rows: number;
     options: unknown;
+    unicode: { activeVersion: string };
     focus: ReturnType<typeof vi.fn>;
     handlers: Array<(data: string) => void>;
     emitData: (data: string) => void;
@@ -22,6 +23,7 @@ const xtermState = vi.hoisted(() => ({
     selectionHandlers: Array<() => void>;
     emitSelectionChange: (selection: string) => void;
     bufferLines: string[];
+    linkProviders: unknown[];
   }>,
   deferWriteCallbacks: false,
   deferParsing: false,
@@ -29,12 +31,19 @@ const xtermState = vi.hoisted(() => ({
   pendingWriteCallbacks: [] as Array<() => void>,
   replayDataEvents: new Map<string, string[]>(),
   fit: vi.fn(),
+  searchFindNext: vi.fn(() => true),
+  searchFindPrevious: vi.fn(() => true),
+  searchClearDecorations: vi.fn(),
+  searchResultsListener: undefined as ((event: { resultIndex: number; resultCount: number }) => void) | undefined,
+  webLinksHandler: undefined as ((event: MouseEvent, uri: string) => void) | undefined,
+  webglAttachCount: 0,
 }));
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
     cols = 80;
     rows = 24;
+    unicode = { activeVersion: "6" };
     focus = vi.fn();
     handlers: Array<(data: string) => void> = [];
     keyHandler?: (event: KeyboardEvent) => boolean;
@@ -57,12 +66,21 @@ vi.mock("@xterm/xterm", () => ({
         },
       },
     };
+    linkProviders: unknown[] = [];
 
     constructor(public options: unknown) {
       xtermState.instances.push(this);
     }
 
-    loadAddon = vi.fn();
+    loadAddon = vi.fn((addon?: { activate?: (terminal: unknown) => void }) => {
+      if (addon && typeof addon.activate === "function") {
+        addon.activate(this);
+      }
+    });
+    registerLinkProvider = vi.fn((provider: unknown) => {
+      this.linkProviders.push(provider);
+      return { dispose: vi.fn() };
+    });
     attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) {
       this.keyHandler = handler;
     }
@@ -112,11 +130,47 @@ vi.mock("@xterm/addon-fit", () => ({
   },
 }));
 
-// The real lookup caches per window, which would leak one test's fonts into
-// the next; each test decides what the lookup finds and when.
+vi.mock("@xterm/addon-unicode11", () => ({
+  Unicode11Addon: class {},
+}));
+
+vi.mock("@xterm/addon-search", () => ({
+  SearchAddon: class {
+    findNext = xtermState.searchFindNext;
+    findPrevious = xtermState.searchFindPrevious;
+    clearDecorations = xtermState.searchClearDecorations;
+    onDidChangeResults = (listener: (event: { resultIndex: number; resultCount: number }) => void) => {
+      xtermState.searchResultsListener = listener;
+      return { dispose: vi.fn() };
+    };
+  },
+}));
+
+vi.mock("@xterm/addon-web-links", () => ({
+  WebLinksAddon: class {
+    constructor(readonly handler?: (event: MouseEvent, uri: string) => void) {
+      xtermState.webLinksHandler = handler;
+    }
+    activate(terminal: { registerLinkProvider: (provider: unknown) => { dispose: () => void } }) {
+      terminal.registerLinkProvider({ provideLinks: (_y: number, cb: (links: undefined) => void) => cb(undefined) });
+    }
+    dispose = vi.fn();
+  },
+}));
+
+vi.mock("@xterm/addon-webgl", () => ({
+  WebglAddon: class {
+    activate() {
+      xtermState.webglAttachCount += 1;
+    }
+    onContextLoss = vi.fn(() => ({ dispose: vi.fn() }));
+    dispose = vi.fn();
+  },
+}));
+
 const nerdFontState = vi.hoisted(() => ({
-  discovered: undefined as string | undefined,
-  lookup: undefined as Promise<string | undefined> | undefined,
+  loadPromise: undefined as Promise<boolean> | undefined,
+  loadCalls: 0,
 }));
 
 vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
@@ -124,9 +178,10 @@ vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
     await importActual<typeof import("../../../lib/nerd-font-fallback")>();
   return {
     ...actual,
-    discoveredNerdFontFamily: () => nerdFontState.discovered,
-    discoverNerdFontFamily: () =>
-      nerdFontState.lookup ?? Promise.resolve(undefined),
+    ensureBundledNerdFontLoaded: () => {
+      nerdFontState.loadCalls += 1;
+      return nerdFontState.loadPromise ?? Promise.resolve(true);
+    },
   };
 });
 
@@ -148,8 +203,13 @@ describe("IntegratedTerminal", () => {
     xtermState.pendingWriteCallbacks.length = 0;
     xtermState.replayDataEvents.clear();
     xtermState.fit.mockClear();
-    nerdFontState.discovered = undefined;
-    nerdFontState.lookup = undefined;
+    xtermState.searchFindNext.mockClear();
+    xtermState.searchFindPrevious.mockClear();
+    xtermState.searchClearDecorations.mockClear();
+    xtermState.searchResultsListener = undefined;
+    xtermState.webglAttachCount = 0;
+    nerdFontState.loadPromise = undefined;
+    nerdFontState.loadCalls = 0;
     MockResizeObserver.instances = [];
     Object.defineProperty(window, "ResizeObserver", {
       configurable: true,
@@ -469,18 +529,17 @@ describe("IntegratedTerminal", () => {
     ).toBe(1);
   });
 
-  it("adds an installed Nerd Font behind the mono stack once it is found", async () => {
+  it("loads the bundled Symbols Nerd Font Mono face before opening with the cross-platform Nerd Font fallback stack", async () => {
     // A powerline prompt's icons are Nerd Font private-use glyphs that
     // nothing in --font-mono carries, so they drew as tofu boxes.
     document.documentElement.style.setProperty(
       "--font-mono",
       '"Geist Mono", "SF Mono", monospace',
     );
-    let resolveLookup: (family: string | undefined) => void = () => undefined;
-    nerdFontState.lookup = new Promise((resolve) => {
-      resolveLookup = resolve;
+    let resolveLoad: (loaded: boolean) => void = () => undefined;
+    nerdFontState.loadPromise = new Promise((resolve) => {
+      resolveLoad = resolve;
     });
-    const resizeIntegratedTerminal = vi.fn(async () => undefined);
     render(
       <IntegratedTerminal
         desktopApi={{
@@ -490,7 +549,6 @@ describe("IntegratedTerminal", () => {
             cwd: "/repo/a",
             shell: "/bin/zsh",
           })),
-          resizeIntegratedTerminal,
         }}
         threadKey="codex:thread-a"
         height={260}
@@ -498,28 +556,28 @@ describe("IntegratedTerminal", () => {
         onExit={() => undefined}
       />,
     );
+    await waitFor(() => expect(nerdFontState.loadCalls).toBe(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(xtermState.instances).toHaveLength(0);
+
+    await act(async () => {
+      resolveLoad(true);
+      await nerdFontState.loadPromise;
+    });
     await waitFor(() => expect(xtermState.instances).toHaveLength(1));
     const options = xtermState.instances[0]!.options as { fontFamily: string };
-    // The terminal opens without waiting on the 1.5s lookup.
-    expect(options.fontFamily).toBe('"Geist Mono", "SF Mono", monospace');
-
-    resolveLookup("MesloLGS NF");
-    await waitFor(() => {
-      expect(options.fontFamily).toBe(
-        '"Geist Mono", "SF Mono", "MesloLGS NF", monospace',
-      );
-    });
+    expect(options.fontFamily).toContain('"Geist Mono", "SF Mono", "Symbols Nerd Font Mono"');
+    expect(options.fontFamily).toContain('"MesloLGS NF"');
+    expect(options.fontFamily).toMatch(/monospace$/);
   });
 
-  it("opens with the Nerd Font when an earlier terminal already found it", async () => {
-    document.documentElement.style.setProperty(
-      "--font-mono",
-      '"Geist Mono", monospace',
-    );
-    nerdFontState.discovered = "Hack NFM";
+  it("enables Unicode 11, WebGL, link providers, and the Cmd/Ctrl+F terminal Find bar", async () => {
     render(
       <IntegratedTerminal
         desktopApi={{
+          platform: "darwin",
           createIntegratedTerminal: vi.fn(async () => ({
             sessionId: "session-1",
             threadKey: "codex:thread-a",
@@ -528,14 +586,130 @@ describe("IntegratedTerminal", () => {
           })),
         }}
         threadKey="codex:thread-a"
+        cwd="/repo/a"
         height={260}
         onClose={() => undefined}
         onExit={() => undefined}
       />,
     );
     await waitFor(() => expect(xtermState.instances).toHaveLength(1));
-    expect((xtermState.instances[0]!.options as { fontFamily: string }).fontFamily)
-      .toBe('"Geist Mono", "Hack NFM", monospace');
+    const terminal = xtermState.instances[0]!;
+    expect(terminal.unicode.activeVersion).toBe("11");
+    expect(xtermState.webglAttachCount).toBe(1);
+    expect(terminal.linkProviders.length).toBeGreaterThanOrEqual(2);
+
+    const openEvent = new KeyboardEvent("keydown", { key: "f", metaKey: true, cancelable: true });
+    act(() => {
+      expect(terminal.keyHandler!(openEvent)).toBe(false);
+    });
+    expect(openEvent.defaultPrevented).toBe(true);
+
+    const input = await screen.findByRole("textbox", { name: "Find in terminal" });
+    fireEvent.change(input, { target: { value: "error" } });
+    expect(xtermState.searchFindNext).toHaveBeenCalledWith(
+      "error",
+      expect.objectContaining({ incremental: true, caseSensitive: false, regex: false }),
+    );
+    act(() => {
+      xtermState.searchResultsListener?.({ resultIndex: 1, resultCount: 4 });
+    });
+    expect(screen.getByText("2 of 4")).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(xtermState.searchFindPrevious).toHaveBeenCalledWith(
+      "error",
+      expect.objectContaining({ caseSensitive: false, regex: false }),
+    );
+
+    terminal.focus.mockClear();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find in terminal" })).not.toBeInTheDocument();
+    expect(xtermState.searchClearDecorations).toHaveBeenCalled();
+    expect(terminal.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("activates OSC-8, web, and workspace file links using response.cwd when cwd prop is omitted and blocks secrets/remote tilde", async () => {
+    const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const fileViewerContext = {
+      key: "codex:thread-a",
+      title: "Thread A",
+      projectPath: "/repo/resolved",
+    };
+
+    try {
+      render(
+        <IntegratedTerminal
+          desktopApi={{
+            platform: "darwin",
+            createIntegratedTerminal: vi.fn(async () => ({
+              sessionId: "session-links",
+              threadKey: "codex:thread-a",
+              cwd: "/repo/resolved",
+              shell: "/bin/zsh",
+            })),
+            openMarkdownFileViewer,
+          }}
+          fileViewerContext={fileViewerContext}
+          threadKey="codex:thread-a"
+          height={260}
+          onClose={() => undefined}
+          onExit={() => undefined}
+        />,
+      );
+      await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("/repo/resolved"));
+      const terminal = xtermState.instances[0]!;
+      const click = { button: 0 } as MouseEvent;
+      const dummyRange = { start: { x: 1, y: 1 }, end: { x: 8, y: 1 } };
+
+      // 1. Web links addon opens allowed HTTP(S) URLs via window.open.
+      xtermState.webLinksHandler?.(click, "https://pwragent.ai/docs");
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/docs", "_blank", "noopener,noreferrer");
+
+      // 2. OSC-8 linkHandler routes https to external browser, previewable file:// to Files viewer, and blocks secrets.
+      const linkHandler = (terminal.options as {
+        linkHandler?: { activate: (event: MouseEvent, text: string, range: unknown) => void };
+      }).linkHandler;
+      expect(linkHandler).toBeDefined();
+      linkHandler!.activate(click, "https://pwragent.ai/osc8", dummyRange);
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/osc8", "_blank", "noopener,noreferrer");
+      linkHandler!.activate(click, "file:///repo/resolved/src/main.ts#L12C4", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/main.ts",
+          label: "main.ts",
+          line: 12,
+          column: 4,
+        },
+      });
+      linkHandler!.activate(click, "file:///repo/resolved/.env#L1", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(1);
+
+      // 3. Workspace file link provider resolves relative paths against response.cwd even with cwd prop omitted.
+      terminal.bufferLines = ["FAIL src/app.ts:42:7 and .env:1"];
+      const fileProvider = terminal.linkProviders[1] as {
+        provideLinks: (y: number, cb: (links: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined) => void) => void;
+      };
+      let provided: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined;
+      fileProvider.provideLinks(1, (links) => { provided = links; });
+      expect(provided).toHaveLength(1);
+      expect(provided![0]!.text).toBe("src/app.ts:42:7");
+      provided![0]!.activate(click, provided![0]!.text);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/app.ts",
+          label: "app.ts",
+          line: 42,
+          column: 7,
+        },
+      });
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(2);
+    } finally {
+      windowOpen.mockRestore();
+    }
   });
 
   it("opens xterm only after the mono faces load", async () => {

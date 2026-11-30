@@ -2003,10 +2003,10 @@ describe("AcpBackendAdapter", () => {
     );
 
     expect(requests[0]?.params.prompt).toBe(
-      "Kimi Code CLI wants to run execute: npm view openclaw",
+      "Kimi Code CLI wants to run a command",
     );
     expect(requests[0]?.params.reason).toBe(
-      "Kimi Code CLI wants to run execute: npm view openclaw",
+      "Kimi Code CLI wants to run a command",
     );
 
     transport.emitSessionUpdate(session.sessionId, {

@@ -7,6 +7,8 @@ export type HandoffInstanceThreadRequest = {
   operation: "copy" | "move";
   /** Native absolute path of an existing repository on the receiver. */
   targetRepositoryPath?: string;
+  /** True when initiated by an agent/automated caller rather than a direct operator click. */
+  automatedInitiator?: boolean;
 };
 
 export type HandoffInstanceThreadToolArgs = HandoffInstanceThreadRequest & {
@@ -37,6 +39,7 @@ export type ThreadHandoffGitReference = {
 export type ThreadHandoffPrepareRequest = {
   repository?: string;
   git?: ThreadHandoffGitReference;
+  automatedInitiator?: boolean;
 };
 
 export type ThreadHandoffPrepareResult = {

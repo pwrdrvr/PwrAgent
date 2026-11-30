@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { TerminalControlTail } from "./terminal-control-tail";
+import { appendTerminalFrameRestoreSequences } from "./terminal-frame-restore";
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
+import unicode11 from "@xterm/addon-unicode11";
 import type { Terminal } from "@xterm/headless";
 import type { TerminalSnapshot } from "./terminal-types";
 import { clampTerminalColumns, clampTerminalRows } from "./pty-resize";
@@ -16,18 +18,26 @@ export type TerminalOutputFrame = { seq: number; timestamp: number; data: string
  * divider, so the new shell's first prompt lands under the old history and
  * nobody mistakes the old output for the new shell's.
  */
+const CSI_SCROLL_REGION_PATTERN = new RegExp("\\x1b\\[\\d+;\\d+r");
+
 export function restoredHistoryPrelude(snapshot: { data: string }): string {
   // The serializer replays the saved program's state: an alternate screen
-  // (vim, less) and terminal modes such as mouse reporting. The new shell
-  // starts in a plain terminal, so leave all of that first.
+  // (vim, less), scroll regions, origin mode, open OSC-8 links, and terminal
+  // modes such as mouse reporting. The new shell starts in a plain terminal,
+  // so leave all of that without homing the cursor over restored lines.
   const leaveAltScreen = snapshot.data.includes("\x1b[?1049h") ? "\x1b[?1049l" : "";
-  return `${snapshot.data}${leaveAltScreen}${PLAIN_TERMINAL_MODES}\r\n`
+  const hasOriginOrScrollRegion = snapshot.data.includes("\x1b[?6h")
+    || CSI_SCROLL_REGION_PATTERN.test(snapshot.data);
+  const resetRegionAndOrigin = hasOriginOrScrollRegion
+    ? "\x1b[?6l\x1b[r\x1b[999;1H"
+    : "\x1b7\x1b[r\x1b8";
+  return `${snapshot.data}${leaveAltScreen}${resetRegionAndOrigin}${PLAIN_TERMINAL_MODES}\r\n`
     + "\x1b[2m── restored history · new shell ──\x1b[0m\r\n";
 }
 
-/** Attributes off, cursor shown, and every mode the serializer can restore
- *  returned to its default (see `SerializeAddon._serializeModes`). */
-const PLAIN_TERMINAL_MODES = "\x1b[0m\x1b[?25h\x1b[?1l\x1b[?66l\x1b[?2004l\x1b[4l\x1b[?6l\x1b[?45l"
+/** Attributes off, dangling OSC-8 closed, cursor shown, and every non-homing
+ *  mode the serializer can restore returned to its default. */
+const PLAIN_TERMINAL_MODES = "\x1b[0m\x1b]8;;\x07\x1b[?25h\x1b[?1l\x1b[?66l\x1b[?2004l\x1b[4l\x1b[?45l"
   + "\x1b[?1004l\x1b[?7h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
 /**
@@ -75,7 +85,7 @@ export class TerminalReplay {
   whenDrained(): Promise<void> { return this.queue; }
 
   constructor(cols: number, rows: number) {
-    // Both packages ship CommonJS. Default imports also work in the externalized
+    // These packages ship CommonJS. Default imports also work in the externalized
     // production ESM bundle; named imports only worked through Vitest's loader.
     this.terminal = new headless.Terminal({
       cols: clampTerminalColumns(cols),
@@ -84,6 +94,8 @@ export class TerminalReplay {
       allowProposedApi: true,
     });
     this.terminal.loadAddon(this.serializer);
+    this.terminal.loadAddon(new unicode11.Unicode11Addon());
+    this.terminal.unicode.activeVersion = "11";
   }
 
   append(data: string, timestamp = Date.now()): TerminalOutputFrame {
@@ -158,6 +170,8 @@ export class TerminalReplay {
       // A pathological screen with an SGR change per cell can exceed the
       // byte cap even without scrollback. Keep safe text, never cut ANSI.
       data = this.plainText().slice(-64 * 1024).replace(/\n/g, "\r\n");
+    } else {
+      data = appendTerminalFrameRestoreSequences(this.terminal, data, TERMINAL_SNAPSHOT_LIMIT);
     }
     return {
       data, pendingEscape: this.parsedTail || undefined, seq: this.parsedSeq, timestamp: this.updatedAt,

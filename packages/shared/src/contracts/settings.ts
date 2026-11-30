@@ -11,6 +11,10 @@ import type {
 } from "../helper-models";
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
+import type {
+  DesktopProviderAutomationPolicyEntry,
+  DesktopProviderAutomationStatus,
+} from "../provider-automation-policy";
 import type { ResearchHarnessConfig, ResearchHarnessSource, ResearchMathosConfig } from "../research-harness";
 import type {
   CodexModelProviderSettings,
@@ -1802,6 +1806,16 @@ export type DesktopSettingsSnapshot = {
      * builds. `effectiveAutoCompactionRules` merges the two.
      */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /**
+     * Per-provider automated invocation restriction policies saved in
+     * `[[models.provider_automation_policies]]`, keyed by backend id.
+     */
+    providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
+    /**
+     * Main-evaluated effective automation restriction status per provider
+     * (including conditional provider rules), keyed by backend id.
+     */
+    providerAutomationStatus?: Record<string, DesktopProviderAutomationStatus>;
     /** The decision model and its providers. Absent on older builds. */
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
@@ -2205,6 +2219,8 @@ export type DesktopSettingsConfigPatch = {
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     /** Replaces every saved auto-compaction rule. An empty list keeps only the defaults. */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
+    providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
     decisionModels?: DesktopDecisionModelSettings;
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */

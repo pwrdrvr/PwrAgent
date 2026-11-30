@@ -15,6 +15,10 @@ import type { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-
 import { getOwnerHostServices } from "../owner-host";
 import { assertOwnerExecutionPolicy } from "../owner-runtime-policy";
 import {
+  ProviderAutomationRestrictedError,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
+import {
   errorMessageFromTerminalNotification,
   finalTextFromTerminalNotification,
   prependAutomationRuntimeContext,
@@ -102,6 +106,20 @@ export class HeadlessAutomationTurns {
     turnId: string;
   }> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    const providerPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
+    if (providerPolicy.decision === "require_human_dispatch") {
+      backendRegistryLog.warn("blocked headless automation turn targeting restricted provider", {
+        agentThreadId: params.agentThreadId,
+        automationName: params.automationName,
+        automationRunId: params.automationRunId,
+        backend: params.backend,
+        reason: providerPolicy.reason,
+      });
+      throw new ProviderAutomationRestrictedError(providerPolicy);
+    }
     this.host().assertNotBootstrap("startAutomationHeadlessTurn");
     this.host().assertThreadOwnership();
     const overlay = await this.context.stores.threads.getThreadOverlayState({

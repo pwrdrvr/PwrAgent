@@ -275,19 +275,24 @@ it("supports sign-in pauses with an intervening mailbox connector call and a sec
     />,
   );
   try {
-    const items = view.getAllByRole("listitem");
+    const items = [...view.container.querySelectorAll<HTMLElement>(
+      ".transcript-list__content > .transcript-list__item",
+    )];
     expect(items.map((item) => item.getAttribute("data-entry-id"))).toEqual([
       "activity-login",
-      "activity-mail",
-      "commentary-mid",
+      null,
       "activity-invoices",
     ]);
     expect(within(items[0]!).getByText("Paused for a sign-in code")).toBeInTheDocument();
     expect(within(items[0]!).getByText("Sign-in required")).toBeInTheDocument();
     expect(within(items[0]!).getByText("Chrome")).toBeInTheDocument();
+    expect(within(items[1]!).getByRole("button", { name: "Working" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     expect(within(items[1]!).getByText("Used MCP gmail/search")).toBeInTheDocument();
-    expect(within(items[2]!).getByText("Continuing after code entry.")).toBeInTheDocument();
-    expect(within(items[3]!).getByText("Downloaded October invoice")).toBeInTheDocument();
+    expect(within(items[1]!).getByText("Continuing after code entry.")).toBeInTheDocument();
+    expect(within(items[2]!).getByText("Downloaded October invoice")).toBeInTheDocument();
   } finally {
     view.unmount();
   }

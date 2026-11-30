@@ -29,6 +29,8 @@ export type ThreadFamilyPricingMember = {
   usageLineCount: number;
   unpricedUsageLineCount: number;
   hasAssumedPricing?: true;
+  /** Native sub-agents omitted from this thread's totals upstream (Antigravity ACP). */
+  omittedSubAgentCount?: number;
   /**
    * The instance that owns the thread and keeps its total, when that is not
    * the machine that answered the read. Absent: the answering machine.
@@ -80,15 +82,27 @@ export function summarizeThreadFamilyPricing(params: {
   readAt: number;
 }): ReadThreadFamilyPricingResponse {
   const key = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
-  const totals = new Map<string, Pick<ThreadFamilyPricingMember, "totalCostMicros" | "usageLineCount" | "unpricedUsageLineCount" | "hasAssumedPricing">>();
+  const totals = new Map<string, Pick<ThreadFamilyPricingMember, "totalCostMicros" | "usageLineCount" | "unpricedUsageLineCount" | "hasAssumedPricing" | "omittedSubAgentCount">>();
   for (const summary of params.summaries) {
-    if (summary.currency !== "USD") continue;
     const memberKey = key(summary.backend, summary.threadId);
+    if (summary.currency !== "USD") {
+      if (summary.omittedSubAgentCount) {
+        const total = totals.get(memberKey) ?? { totalCostMicros: 0, usageLineCount: 0, unpricedUsageLineCount: 0 };
+        if (summary.omittedSubAgentCount > (total.omittedSubAgentCount ?? 0)) {
+          total.omittedSubAgentCount = summary.omittedSubAgentCount;
+        }
+        totals.set(memberKey, total);
+      }
+      continue;
+    }
     const total = totals.get(memberKey) ?? { totalCostMicros: 0, usageLineCount: 0, unpricedUsageLineCount: 0 };
     total.totalCostMicros += summary.totalCostMicros;
     total.usageLineCount += summary.usageLineCount;
     total.unpricedUsageLineCount += summary.unpricedUsageLineCount;
     if (summary.hasAssumedPricing) total.hasAssumedPricing = true;
+    if (summary.omittedSubAgentCount && summary.omittedSubAgentCount > (total.omittedSubAgentCount ?? 0)) {
+      total.omittedSubAgentCount = summary.omittedSubAgentCount;
+    }
     totals.set(memberKey, total);
   }
   const rootKey = params.root ? key(params.root.backend, params.root.threadId) : undefined;

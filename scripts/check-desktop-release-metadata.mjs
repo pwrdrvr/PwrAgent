@@ -38,6 +38,7 @@ const desktopReleaseRunbookPath = resolve(repoRoot, "docs/desktop-release-runboo
 const changelogPath = resolve(repoRoot, "CHANGELOG.md");
 // Free GitHub-hosted Apple Silicon. actool 26 needs a macOS 26 host.
 const macosRunner = "macos-26";
+const fullMacosUnitCommand = "pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4";
 
 function usage() {
   console.error("Usage: RELEASE_TAG=v1.0.0-alpha.4 pnpm release:check");
@@ -456,7 +457,7 @@ assertWorkflowJobContainsText(
 );
 for (const expected of [
   'PWRAGENT_REQUIRE_ACTOOL: "1"',
-  "pnpm test --shard=${{ matrix.lane }}/4",
+  fullMacosUnitCommand,
 ]) {
   assertWorkflowStepContainsText(ciWorkflow, ".github/workflows/ci.yml", "test-macos", "Test (unit)", expected);
 }
@@ -536,9 +537,10 @@ assertWorkflowStepContainsText(
   "Lint and typecheck",
   "run: pnpm lint",
 );
-for (const expected of ["lane: [1, 2, 3, 4]", "run: pnpm test --shard=${{ matrix.lane }}/4"]) {
-  assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "test", expected);
-}
+assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "test", "lane: [1, 2, 3, 4]");
+assertWorkflowStepContainsText(
+  releaseWorkflow, ".github/workflows/release.yml", "test", "Test (unit)", `run: ${fullMacosUnitCommand}`,
+);
 assertWorkflowJobRunner(
   previewBuildWorkflow,
   ".github/workflows/preview-build.yml",
@@ -646,38 +648,35 @@ assertWorkflowJobOrdersText(
   "Prepare stable-name Windows installer alias",
   "Upload Windows installer artifact",
 );
-for (const expected of [
-  "--sign-stage-only --no-publish",
-  "--sign-stage-only --no-publish --mac-arch=arm64",
-  "node apps/desktop/scripts/assemble-mac-release.mjs",
-  "apps/desktop/release-stage/dist/PwrAgent-macos-SHA256SUMS",
-  "Upload macOS release assets",
+for (const [job, expected] of [
+  ["prepare", "arch: [x64, arm64]"],
+  ["prepare", "--prepare-only --mac-arch=${{ matrix.arch }}"],
+  ["prepare", "desktop-release-signing-input-${{ matrix.arch }}"],
+  ["sign", "arch: [x64, arm64]"],
+  ["sign", "desktop-release-signing-input-${{ matrix.arch }}"],
+  ["sign", "EXPECTED_SHA256: ${{ needs.prepare.outputs[matrix.arch] }}"],
+  ["sign", "--sign-stage-only --no-publish --mac-arch=${{ matrix.arch }}"],
+  ["sign", "Upload signed macOS target"],
+  ["assemble-macos", "needs: sign"],
+  ["assemble-macos", "pattern: desktop-release-macos-*"],
+  ["assemble-macos", "name: desktop-release-artifacts"],
 ]) {
-  assertWorkflowJobContainsText(
-    releaseWorkflow,
-    ".github/workflows/release.yml",
-    "sign",
-    expected,
-  );
+  assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", job, expected);
 }
-for (const expected of [
-  "--prepare-only --mac-arch=arm64",
+for (const [job, earlier, later] of [
+  ["sign", "Verify signing input", "Expand signing input"],
+  ["sign", "--sign-stage-only --no-publish", "Upload signed macOS target"],
+  ["assemble-macos", "Download signed macOS targets", "node apps/desktop/scripts/assemble-mac-release.mjs"],
+  ["assemble-macos", "node apps/desktop/scripts/assemble-mac-release.mjs", "Upload macOS release assets"],
 ]) {
-  assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "prepare", expected);
+  assertWorkflowJobOrdersText(releaseWorkflow, ".github/workflows/release.yml", job, earlier, later);
 }
-assertWorkflowJobOrdersText(
+assertWorkflowStepContainsText(
   releaseWorkflow,
   ".github/workflows/release.yml",
   "sign",
-  "--sign-stage-only --no-publish --mac-arch=arm64",
-  "node apps/desktop/scripts/assemble-mac-release.mjs",
-);
-assertWorkflowJobOrdersText(
-  releaseWorkflow,
-  ".github/workflows/release.yml",
-  "sign",
-  "node apps/desktop/scripts/assemble-mac-release.mjs",
-  "Upload macOS release assets",
+  "Upload signed macOS target",
+  "retention-days: 90",
 );
 for (const unexpected of [
   "gh release upload",
@@ -692,7 +691,7 @@ for (const unexpected of [
 }
 for (const expected of [
   "linux-package",
-  "sign",
+  "assemble-macos",
   "windows-sign",
   "Checkout repository",
   "Download macOS release artifacts",
@@ -739,7 +738,7 @@ for (const expected of [
     expected,
   );
 }
-for (const dependency of ["linux-package", "sign", "windows-sign"]) {
+for (const dependency of ["linux-package", "assemble-macos", "windows-sign"]) {
   assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", "publish-release-assets", dependency);
 }
 for (const [first, second] of [
@@ -846,7 +845,7 @@ if (!asarVerifier.includes("PWRAGENT_ASAR_MODULE_ROOT")) {
   fail("apps/desktop/scripts/verify-asar-contents.mjs must accept the staged ASAR module root");
 }
 // Use the same manifest and import-closure check as both archive producers.
-for (const platform of ["macos", "windows"]) {
+for (const platform of ["macos-x64", "macos-arm64", "windows"]) {
   const result = spawnSync(process.execPath, [
     "--experimental-vm-modules",
     resolve(repoRoot, "scripts/release/check-signing-input.mjs"),
@@ -860,7 +859,7 @@ assertWorkflowJobContainsText(
   releaseWorkflow,
   ".github/workflows/release.yml",
   "prepare",
-  "check-signing-input.mjs macos",
+  "check-signing-input.mjs \"macos-$MAC_ARCH\"",
 );
 if (!windowsArchiveScript.includes("check-signing-input.mjs windows")) {
   fail("Windows archive must use the checked signing input manifest");

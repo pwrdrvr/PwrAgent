@@ -77,7 +77,7 @@ vi.mock("@xterm/xterm", async (importActual) => {
 });
 
 const nerdFontState = vi.hoisted(() => ({
-  lookup: undefined as Promise<string | undefined> | undefined,
+  loadPromise: undefined as Promise<boolean> | undefined,
 }));
 
 vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
@@ -85,9 +85,8 @@ vi.mock("../../../lib/nerd-font-fallback", async (importActual) => {
     await importActual<typeof import("../../../lib/nerd-font-fallback")>();
   return {
     ...actual,
-    discoveredNerdFontFamily: () => undefined,
-    discoverNerdFontFamily: () =>
-      nerdFontState.lookup ?? Promise.resolve(undefined),
+    ensureBundledNerdFontLoaded: () =>
+      nerdFontState.loadPromise ?? Promise.resolve(true),
   };
 });
 
@@ -425,7 +424,7 @@ function spacingCorrections(container: HTMLElement): string[] {
 describe("IntegratedTerminal render budget (real xterm)", () => {
   beforeEach(() => {
     xtermState.instances.length = 0;
-    nerdFontState.lookup = undefined;
+    nerdFontState.loadPromise = undefined;
     FakeResizeObserver.instances = [];
     dprListeners.clear();
     viewport.width = 720;
@@ -778,16 +777,14 @@ describe("IntegratedTerminal render budget (real xterm)", () => {
     expect(changed.widthReads).toBeLessThanOrEqual(distinctGlyphs(xterm));
   });
 
-  it("applies a late Nerd Font to a hidden pane without measuring, then measures once on show", async () => {
-    let resolveFont!: (family: string) => void;
-    nerdFontState.lookup = new Promise((resolve) => { resolveFont = resolve; });
+  it("includes bundled Symbols Nerd Font Mono on a hidden pane without measuring, then measures once on show", async () => {
+    let resolveFont!: (loaded: boolean) => void;
+    nerdFontState.loadPromise = new Promise((resolve) => { resolveFont = resolve; });
     const terminal = terminalApi();
     const { container, show } = mount(terminal.api, { visible: false });
-    const xterm = await attached();
-    resetCounters();
 
-    await act(async () => { resolveFont("Symbols Nerd Font Mono"); });
-    await settle();
+    await act(async () => { resolveFont(true); });
+    const xterm = await attached();
     expect(xterm.options.fontFamily).toContain("Symbols Nerd Font Mono");
     expect(budget()).toEqual({ widthReads: 0, rowRenders: 0 });
 
@@ -797,29 +794,18 @@ describe("IntegratedTerminal render budget (real xterm)", () => {
     expect(spacingCorrections(container)).toEqual([]);
   });
 
-  it("applies a late Nerd Font to a pane hidden after it was shown, then shows real spacing", async () => {
-    let resolveFont!: (family: string) => void;
-    nerdFontState.lookup = new Promise((resolve) => { resolveFont = resolve; });
+  it("keeps bundled Symbols Nerd Font Mono spacing intact across hide and show cycles", async () => {
     const terminal = terminalApi();
     const { container, show } = mount(terminal.api, { visible: true });
     const xterm = await attached();
+    expect(xterm.options.fontFamily).toContain("Symbols Nerd Font Mono");
     show({ visible: false });
     await settle();
     resetCounters();
 
-    // xterm 6.0 measured the default spacing glyph from the DOM, so a font
-    // change while hidden read 0 and left every span with an inline
-    // letter-spacing correction once the pane was shown again.
-    await act(async () => { resolveFont("Symbols Nerd Font Mono"); });
-    await settle();
-    expect(xterm.options.fontFamily).toContain("Symbols Nerd Font Mono");
-    const hidden = budget();
-    expect(hidden.rowRenders).toBe(0);
-    expect(hidden.widthReads).toBeLessThanOrEqual(1);
-
     show({ visible: true });
     await settle();
-    expect(budget().widthReads).toBeLessThanOrEqual(distinctGlyphs(xterm));
+    expect(budget().widthReads).toBe(0);
     expect(spacingCorrections(container)).toEqual([]);
   });
 

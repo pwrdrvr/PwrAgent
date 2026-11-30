@@ -1,4 +1,5 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
@@ -42,6 +43,7 @@ import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type Forge
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
+import { collectFactoryLocalPrStates, type FactoryLiveReviewRef } from "../factory/factory-local-pr-state";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -3962,6 +3964,46 @@ class DesktopAppServerService {
         return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
       },
       cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
+      readLocalPrStates: (repository, pullRequests, now) => {
+        let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
+        try {
+          registry = getDesktopBackendRegistry();
+        } catch {
+          registry = undefined;
+        }
+        return collectFactoryLocalPrStates(repository, pullRequests, now, {
+          linkedThreadKeys: (prKey) =>
+            this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)),
+          readOverlays: (backend, threadIds) =>
+            this.getOverlayStore().getThreadOverlayStates({ backend, threadIds }),
+          isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
+          hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+          liveReviews: () => {
+            if (!registry) return [];
+            const live: FactoryLiveReviewRef[] = [];
+            for (const record of registry.reviewsInProgress()) {
+              const pullRequests = record.context?.pullRequests?.length
+                ? record.context.pullRequests
+                : record.context?.pullRequest ? [record.context.pullRequest] : undefined;
+              live.push({
+                parentBackend: record.parentBackend,
+                parentThreadId: record.parentThreadId,
+                ...(pullRequests ? { pullRequests } : {}),
+                ...(record.context?.headCommit ? { headCommit: record.context.headCommit } : {}),
+              });
+            }
+            return live;
+          },
+          iterateThreadReviews: (identity) => {
+            try {
+              const store = (reviews ??= createThreadReviewStorage());
+              return typeof store?.iterate === "function" ? store.iterate({ ...identity, status: "all" }) : [];
+            } catch {
+              return [];
+            }
+          },
+        });
+      },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),
     });
@@ -9786,6 +9828,15 @@ class DesktopAppServerService {
         handsOff: (identity, pr) => {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : undefined;
+        },
+        providerAutomationBlockedReason: (backend) => {
+          const policy = evaluateDesktopProviderAutomationPolicy({
+            provider: backend,
+            callerOrigin: "pr_auto_dispatch",
+          });
+          return policy.decision === "require_human_dispatch"
+            ? (policy.reason ?? `${backend} requires direct operator dispatch.`)
+            : undefined;
         },
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),

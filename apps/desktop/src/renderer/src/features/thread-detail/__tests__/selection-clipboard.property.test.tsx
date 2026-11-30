@@ -1,8 +1,14 @@
 import fc from "fast-check";
+import katex from "katex";
 import { describe, expect, it } from "vitest";
 import { buildSelectionClipboard } from "../selection-clipboard";
+import { serializeTableCellsToCsv } from "../table-sticky-model";
+import { serializeTableElementToCsv, tableCellClipboardText } from "../table-clipboard";
 
 type Alignment = "" | "left" | "center" | "right";
+
+const COPIED_CELL_STYLE = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+const COPIED_HEADER_STYLE = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
 
 const alignmentArb = fc.constantFrom<Alignment>("", "left", "center", "right");
 const disallowedStyleArb = fc.constantFrom(
@@ -109,18 +115,23 @@ describe("buildSelectionClipboard table alignment properties", () => {
 
             const parsed = document.createElement("div");
             parsed.innerHTML = clipboard!.html;
+            // Exactly the copied-table styles plus the column's alignment:
+            // no other source style survives.
+            const expectedStyles = (header: boolean) =>
+              alignments.map((align) =>
+                [COPIED_CELL_STYLE, header ? COPIED_HEADER_STYLE : "", align ? `text-align:${align}` : ""]
+                  .filter(Boolean)
+                  .join(";"),
+              );
             const headerStyles = Array.from(parsed.querySelectorAll("thead th")).map(
               (cell) => cell.getAttribute("style"),
             );
-            const expectedStyles = alignments.map((align) =>
-              align ? `text-align: ${align}` : null,
-            );
-            expect(headerStyles).toEqual(expectedStyles);
+            expect(headerStyles).toEqual(expectedStyles(true));
             for (const row of Array.from(parsed.querySelectorAll("tbody tr"))) {
               const cellStyles = Array.from(row.querySelectorAll("td")).map(
                 (cell) => cell.getAttribute("style"),
               );
-              expect(cellStyles).toEqual(expectedStyles);
+              expect(cellStyles).toEqual(expectedStyles(false));
             }
           } finally {
             root.remove();
@@ -130,3 +141,101 @@ describe("buildSelectionClipboard table alignment properties", () => {
     );
   });
 });
+
+describe("table cell clipboard text properties", () => {
+  type Segment =
+    | { kind: "text"; value: string }
+    | { display: boolean; kind: "math"; tex: string };
+
+  const TEX_SOURCES = [
+    "x^2",
+    String.raw`\frac{a}{b}`,
+    String.raw`\pi r^2`,
+    String.raw`\sqrt{2}`,
+    "a, b",
+    String.raw`\text{"q"}`,
+  ];
+  const segmentArb: fc.Arbitrary<Segment> = fc.oneof(
+    fc.record({
+      kind: fc.constant("text" as const),
+      value: fc.stringMatching(/^[A-Za-z0-9 ,"]{1,10}$/),
+    }),
+    fc.record({
+      display: fc.boolean(),
+      kind: fc.constant("math" as const),
+      tex: fc.constantFrom(...TEX_SOURCES),
+    }),
+  );
+
+  // A cell as ThreadMarkdown renders it: KaTeX's MathML and visual layers,
+  // the formula's Copy button, and an aria-hidden decoration.
+  function renderCell(tag: "th" | "td", segments: Segment[]): HTMLTableCellElement {
+    const cell = document.createElement(tag);
+    for (const segment of segments) {
+      if (segment.kind === "text") {
+        cell.append(document.createTextNode(segment.value));
+        continue;
+      }
+      const formula = document.createElement("span");
+      formula.className = "math-formula";
+      formula.innerHTML = katex.renderToString(segment.tex, {
+        displayMode: segment.display,
+        throwOnError: false,
+      });
+      const copy = document.createElement("button");
+      copy.setAttribute("aria-label", "Copy formula");
+      copy.innerHTML = "<svg aria-hidden=\"true\"><path d=\"M0 0\"></path></svg>Copy";
+      formula.append(copy);
+      cell.append(formula);
+    }
+    const decoration = document.createElement("span");
+    decoration.setAttribute("aria-hidden", "true");
+    decoration.textContent = "↗";
+    cell.append(decoration);
+    return cell;
+  }
+
+  // Oracle: the cell's source, with each formula as the TeX it was written
+  // in, between the delimiters the Markdown copy uses.
+  function sourceText(segments: Segment[]): string {
+    return segments
+      .map((segment) =>
+        segment.kind === "text"
+          ? segment.value
+          : segment.display
+            ? ` $$${segment.tex}$$ `
+            : `$${segment.tex}$`,
+      )
+      .join("")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  it("reads formulas as their TeX source and drops controls and aria-hidden text", () => {
+    const cellArb = fc.array(segmentArb, { minLength: 1, maxLength: 4 });
+    fc.assert(
+      fc.property(
+        fc.array(fc.array(cellArb, { minLength: 1, maxLength: 3 }), { minLength: 1, maxLength: 3 }),
+        (rows) => {
+          const table = document.createElement("table");
+          const body = document.createElement("tbody");
+          for (const cells of rows) {
+            const row = document.createElement("tr");
+            for (const segments of cells) {
+              const cell = renderCell("td", segments);
+              expect(tableCellClipboardText(cell)).toBe(sourceText(segments));
+              row.append(cell);
+            }
+            body.append(row);
+          }
+          table.append(body);
+          expect(serializeTableElementToCsv(table)).toBe(
+            serializeTableCellsToCsv(rows.map((cells) => cells.map(sourceText))),
+          );
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+});
+

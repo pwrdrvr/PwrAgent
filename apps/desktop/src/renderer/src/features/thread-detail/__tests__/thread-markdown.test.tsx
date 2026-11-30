@@ -3031,6 +3031,180 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(firstRichCall[1]).toContain("<table");
   });
 
+  it("copies a table from its inline toolbar in one click as Markdown text with a styled HTML table", async () => {
+    const copyTextApi = vi.fn(async () => undefined);
+    const markdown = [
+      "| Item | Qty | Note |",
+      "| :--- | ---: | :---: |",
+      "| a \\| b | 2 | \"quoted\", comma |",
+    ].join("\n");
+    render(<ThreadMarkdown desktopApi={{ copyText: copyTextApi }} text={markdown} />);
+
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    expect(trigger).not.toHaveAttribute("aria-haspopup");
+    trigger.focus();
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(copyText).not.toHaveBeenCalled();
+    expect(copyTextWithHtml).toHaveBeenCalledTimes(1);
+    const [plain, html] = copyTextWithHtml.mock.calls[0] as unknown as [string, string];
+    expect(plain).toBe(markdown);
+    const cell = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+    const header = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
+    expect(html).toContain("<table style=\"border-collapse:collapse\" dir=\"ltr\">");
+    expect(html).toContain(`<th style="${cell};${header};text-align:left">Item</th>`);
+    expect(html).toContain(`<td style="${cell};text-align:left">a | b</td>`);
+    expect(html).toContain(`<td style="${cell};text-align:right">2</td>`);
+    expect(html).toContain(`<td style="${cell};text-align:center">&quot;quoted&quot;, comma</td>`);
+    expect(screen.getByText("Table copied")).toHaveAttribute("role", "status");
+    expect(trigger).toHaveAttribute("data-status", "copied");
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("announces each inline table copy through live regions that exist before it", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const status = container.querySelector<HTMLElement>('.thread-markdown__table-copy-status[role="status"]')!;
+    const alert = container.querySelector<HTMLElement>('.thread-markdown__table-copy-status[role="alert"]')!;
+    expect(status).toHaveTextContent("");
+    expect(alert).toHaveTextContent("");
+
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    const copyTable = async () => {
+      await act(async () => {
+        fireEvent.click(trigger);
+      });
+    };
+
+    await copyTable();
+    expect(status).toHaveTextContent("Table copied");
+    // A repeat copy empties the region first, so the same text is a change.
+    let emptied = false;
+    const observer = new MutationObserver(() => {
+      if (status.textContent === "") {
+        emptied = true;
+      }
+    });
+    observer.observe(status, { characterData: true, childList: true, subtree: true });
+    await copyTable();
+    observer.disconnect();
+    expect(copyTextWithHtml).toHaveBeenCalledTimes(2);
+    expect(status).toHaveTextContent("Table copied");
+    expect(emptied).toBe(true);
+
+    copyTextWithHtml.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await copyTable();
+    expect(alert).toHaveTextContent("Could not copy table");
+    expect(status).toHaveTextContent("");
+    expect(trigger).toHaveAttribute("data-status", "failed");
+    consoleError.mockRestore();
+  });
+
+  it("keeps a later table copy's confirmation for its full time when an earlier copy settles first", async () => {
+    render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    const writes: Array<() => void> = [];
+    const pendingWrite = () => new Promise<undefined>((resolve) => {
+      writes.push(() => resolve(undefined));
+    });
+    copyTextWithHtml
+      .mockImplementationOnce(pendingWrite)
+      .mockImplementationOnce(pendingWrite);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        fireEvent.click(trigger);
+      });
+      await act(async () => {
+        fireEvent.click(trigger);
+      });
+      expect(writes).toHaveLength(2);
+
+      // The first write lands, then the second 1000ms later.
+      await act(async () => {
+        writes[0]!();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      await act(async () => {
+        writes[1]!();
+      });
+      expect(trigger).toHaveAttribute("data-status", "copied");
+
+      // Past the first copy's reset time, but inside the second's.
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(trigger).toHaveAttribute("data-status", "copied");
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(trigger).toHaveAttribute("data-status", "idle");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+
+  it("copies formula cells as their TeX source in the table viewer's CSV", async () => {
+    const copyTextApi = vi.fn(async () => undefined);
+    const markdown = [
+      "| Formula | Note |",
+      "| --- | --- |",
+      String.raw`| $x^2$ | Area $\pi r^2$, approx |`,
+    ].join("\n");
+    render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown desktopApi={{ copyText: copyTextApi }} text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(document.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Open table viewer" }));
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => {
+      expect(dialog.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy CSV" }));
+    await waitFor(() => {
+      expect(copyTextApi).toHaveBeenCalledWith(
+        String.raw`Formula,Note` + "\r\n" + String.raw`$x^2$,"Area $\pi r^2$, approx"`,
+      );
+    });
+  });
+
+  it("copies formula cells as their TeX source from the inline Copy button", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| :---: | --- |",
+      String.raw`| $\frac{a}{b}$ | Area $\pi r^2$, approx |`,
+    ].join("\n");
+    render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(document.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy table" }));
+    });
+    const [plain, html] = copyTextWithHtml.mock.calls[0] as unknown as [string, string];
+    expect(plain).toBe(markdown);
+    expect(html).toContain(String.raw`$\frac{a}{b}$`);
+    expect(html).not.toContain("katex");
+  });
+
   it("withholds data-can-pin-col when the narrow-viewport guard blocks column 0 pinning", () => {
     const { container } = render(<ThreadMarkdown text={comparisonMatrixMarkdown} />);
     const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;

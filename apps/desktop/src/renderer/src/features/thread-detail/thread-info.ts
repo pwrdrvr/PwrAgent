@@ -79,7 +79,12 @@ export function threadInfoCost(family: ReadThreadFamilyPricingResponse): ThreadI
     ownMicros: self.totalCostMicros,
     totalMicros,
     subThreadCount: family.members.length - 1,
-    partial: family.members.some((member) => member.unavailable || member.unpricedUsageLineCount > 0),
+    partial: family.members.some(
+      (member) =>
+        member.unavailable
+        || member.unpricedUsageLineCount > 0
+        || (member.omittedSubAgentCount ?? 0) > 0,
+    ),
   };
 }
 

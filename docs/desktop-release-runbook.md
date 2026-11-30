@@ -3,7 +3,7 @@
 > MIT-licensed desktop release pipeline.
 
 This runbook covers cutting v1.x desktop releases. macOS releases ship as
-Apple Silicon (arm64) and universal Apple Silicon + Intel binaries; distribution is outside the Mac App
+separate Apple Silicon (arm64) and Intel (x64) binaries. Distribution is outside the Mac App
 Store via signed/notarized DMG with auto-update through `electron-updater`
 against GitHub Releases on `pwrdrvr/PwrAgent`. Linux releases ship DEB, RPM, pacman, and tar.gz artifacts for x64 and arm64.
 Native packages use `electron-updater`; portable tar.gz builds are updated manually.
@@ -20,49 +20,38 @@ requires both, and desktop assets can be visible during an npm failure.
 
 ## macOS architecture contract
 
-`release.mjs` defaults to universal, preserving local and preview workflows.
-Pass `--mac-arch=arm64` to prepare/package the Apple Silicon build. Its stage
-is `apps/desktop/release-stage-arm64/`; universal remains `release-stage/`.
-CI prepares both before the protected signing job and signs/notarizes each.
-The Dock plug-in, Electron, SQLite, node-pty, canvas and ripgrep use the target
-architecture. Universal keeps both canvas platform packages; arm64 omits Intel.
-Grok Build is no longer bundled in desktop installers; operators install or
-update SpaceXAI's official release on demand through PwrAgent's managed Grok
-installer.
+`release.mjs` defaults to Universal for local packages and previews. Pass
+`--mac-arch=x64` or `--mac-arch=arm64` for the native release targets. Each
+target has its own signing input and stage at `apps/desktop/release-stage-<arch>/`.
+The Dock plug-in, Electron, SQLite, node-pty, canvas, and ripgrep use the target
+architecture. Grok Build is installed on demand from SpaceXAI's official
+release through PwrAgent's managed installer.
 
-After both package commands, run:
+After packaging both targets locally, assemble the release assets:
 
 ```bash
 node apps/desktop/scripts/assemble-mac-release.mjs \
-  apps/desktop/release-stage/dist apps/desktop/release-stage-arm64/dist
+  apps/desktop/release-stage-x64/dist apps/desktop/release-stage-arm64/dist
 ```
 
-Assembly checks each ZIP's SHA-512, size, version and architecture-specific
-name, requires both blockmaps and DMGs, and writes one `latest-mac.yml` into
-the universal dist. Its `files` contains universal then arm64; legacy `path`
-and `sha512` still describe universal. Do not upload the arm64 stage's manifest
-separately. Both ZIPs retain their own `.blockmap`. The macOS checksum manifest
-is `PwrAgent-macos-SHA256SUMS`, including both stable DMG aliases.
+Assembly verifies each ZIP's SHA-512, size, version, and name. It requires each
+DMG and ZIP blockmap and writes one `latest-mac.yml` with x64 and arm64 entries
+in the x64 directory. The top-level `path` and `sha512` describe the x64 ZIP.
+`PwrAgent-macos-SHA256SUMS` covers the ZIPs, blockmaps, DMGs, and aliases.
 
-Keep existing versioned universal names and the `PwrAgent.dmg` alias forever.
-New names are `PwrAgent-${version}-arm64.dmg`,
-`PwrAgent-${version}-arm64-mac.zip`, and `PwrAgent-arm64.dmg`.
-The pinned electron-updater 6.8.9 chooses arm64 ZIPs on Apple Silicon (including
-Rosetta) and universal ZIPs on Intel from the existing `latest-mac.yml` URL.
-Older universal-only release feeds remain usable. Allow a full ZIP download
-on the first architecture transition because an older arm64 blockmap may not
-exist. Verify signed upgrade/relaunch on Apple Silicon, Rosetta and Intel
-before promoting the first paired release; unit routing checks do not prove
-Squirrel installation or notarization succeeds.
+The x64 DMG is published as `PwrAgent-<version>-x64.dmg` and `PwrAgent.dmg`.
+Apple Silicon uses `PwrAgent-<version>-arm64.dmg` and `PwrAgent-arm64.dmg`.
+The installed updater already selects the destination release's x64 ZIP on
+Intel and arm64 ZIP on Apple Silicon, including under Rosetta. The first x64
+upgrade from Universal may download a full ZIP because the old x64 blockmap
+does not exist. Older Universal assets stay on their original releases.
 
-Before promotion, confirm both targets and aliases are attached. The README's
-Apple Silicon link uses the latest release page during rollout so it does not
-point at an absent stable alias. Once the first paired stable release is
-promoted, it can link directly to `releases/latest/download/PwrAgent-arm64.dmg`.
-The website change belongs in `pwrdrvr/pwragent.ai`: add both choices and use
-high-entropy architecture hints only when available, with universal as the
-unknown/no-JavaScript fallback. Do not infer architecture from “Intel Mac OS X”
-in the UA string. Keep separate size badges for each artifact.
+Before promoting the first native-only release, verify signed install and
+relaunch from an existing Universal install on Intel, Apple Silicon, and
+Apple Silicon running the old app under Rosetta. Check that the Homebrew tap
+accepts the new x64 DMG and that the website offers both architecture choices.
+The website's architecture-unknown flow should show both choices and avoid
+inferring Intel from the macOS user-agent string.
 
 ### Paired build size baseline
 
@@ -267,7 +256,7 @@ git tag -s v1.0.0-alpha.7 -m "v1.0.0-alpha.7"
 git push origin v1.0.0-alpha.7
 ```
 
-The `Release Desktop (macOS universal + arm64 + Windows + Linux DEB)` workflow contains
+The `Release Desktop (macOS x64 + arm64 + Windows + Linux DEB)` workflow contains
 the desktop jobs below, plus shared-source/npm preflight, Outpost validation,
 npm publication and a final completion gate (unit tests fan out across four lanes and Linux packaging
 across two architectures). Every macOS job runs on the free GitHub-hosted
@@ -290,30 +279,35 @@ retained for the protected npm job; failure prevents desktop packaging.
    authoritative Homebrew/Winget channels, and runs `pnpm lint`, including
    native typecheck, licensing, syntax and typed Oxlint, and the repository's
    correctness gates. There is no formatting pass.
-3. `macOS unit tests (lane N of 4)` runs the complete workspace suite split
-   with `pnpm test --shard=<lane>/4`. All lanes select Xcode with actool 26 and
+3. `macOS unit tests (lane N of 4)` runs the complete workspace suite using
+   `vitest.macos-ci.mts` and `--shard=<lane>/4`. Full macOS CI uses the same
+   config. It assigns files to the lightest lane in descending order of
+   estimated work, using timings from the first-attempt JSON artifacts in
+   [release #165](https://github.com/pwrdrvr/PwrAgent/actions/runs/45769459670)
+   and [release #166](https://github.com/pwrdrvr/PwrAgent/actions/runs/45895559438).
+   The cost table records median passing file times of at least five seconds.
+   Other files use fixed estimates by project, so additions and renames are
+   included automatically. All lanes select Xcode with actool 26 and
    set `PWRAGENT_REQUIRE_ACTOOL=1`, so the icon compile test cannot silently skip.
    Each lane uses the same completion check and targeted retry as macOS CI.
    A run that shuts down cleanly with up to 20 failed tests can retry those
    tests once. The retry must also shut down cleanly.
    Incomplete runs, errors outside individual tests, and failed retries block
    release. The lane retains JSON timings and retry reports for seven days.
-4. `Prepare macOS signing input` runs
-   `apps/desktop/scripts/release.mjs --prepare-only` for both architectures.
-   It runs alongside lint/typecheck and the unit test lanes after cache setup.
-   These jobs have `contents: read`, explicit `id-token: none`, no Apple secrets,
-   and checkout credentials disabled. macOS signing, Linux packaging, and
-   Windows preparation require this job, lint/typecheck, and all four test lanes
-   to succeed.
-5. `Sign, notarize, package macOS`, gated by the protected `apple-signing`
-   environment, with `contents: read` and explicit `id-token: none`. It does
-   not check out the repository or run dependency installation/postinstall
-   scripts. It uses a fresh GitHub-hosted `macos-26` runner, downloads the
-   prepared artifact into `.release-input`, verifies its SHA-256 digest,
-   expands it into the workspace, and runs
-   `apps/desktop/scripts/release.mjs --sign-stage-only --no-publish` with the
-   environment-scoped Apple secrets. Node and the Apple certificate/toolchain
-   baseline come from the hosted image, as in the earlier working releases.
+4. `Prepare macOS signing input` runs independent x64 and arm64 jobs alongside
+   lint/typecheck and the unit tests. Each job builds and archives only its
+   target stage with the toolchain. Each archive has its own artifact and SHA-256
+   job output. Signing, Linux packaging, and Windows preparation wait for the
+   prepare matrix, lint/typecheck, and all four test lanes.
+5. `Sign, notarize, package macOS` uses one job per architecture behind the
+   protected `apple-signing` environment. Each runner verifies and expands only
+   its architecture's archive and invokes
+   `release.mjs --sign-stage-only --no-publish --mac-arch=<arch>`.
+   `Assemble macOS release assets` downloads both signed outputs, verifies
+   their updater metadata and ZIPs, and retains `desktop-release-artifacts`
+   for publication and Homebrew acquisition. Assembly has no signing secrets.
+   Each signed target is retained for 90 days so failed assembly can be
+   rerun with the original signed bytes.
 6. `Package Linux`, running on native Ubuntu x64 and arm64 GitHub-hosted
    runners. Each job runs `apps/desktop/scripts/release.mjs --linux
    --no-publish`, verifies the packaged ASAR, writes a stable download alias,
@@ -339,7 +333,7 @@ retained for the protected npm job; failure prevents desktop packaging.
    `PwrAgent.Setup.exe`, and records that copy in the Windows `SHA256SUMS`
    manifest. Cutting the alias here and nowhere earlier is what makes it a copy
    of a signed installer rather than of an unsigned intermediate.
-9. `Publish release assets`, which waits for successful macOS signing, both
+9. `Publish release assets`, which waits for successful macOS assembly, both
    Linux packages, and the signed Windows installer. Only then does it create
    the GitHub Release — always as a `Pre-release`, whatever the tag suffix —
    upload every platform's assets, and generate Linux `SHA256SUMS`. The step
@@ -447,18 +441,18 @@ so selecting Xcode 26 on `macos-15` crashes during the icon compile even when
 `actool --version` passes. The protected macOS signing job uses the same
 GitHub-hosted image for its electron-builder packaging step.
 
-The macOS no-secret prepare job:
+Each macOS prepare job:
 
 1. Verifies `THIRD_PARTY_LICENSES` matches a fresh deterministic generation.
 2. Builds main/preload/renderer with electron-vite.
 3. Runs `pnpm deploy --prod` to materialize a flat `node_modules` tree under
-   `apps/desktop/release-stage/`.
+   `apps/desktop/release-stage-<arch>/`.
 4. Seeds the stage with `out/`, `build/`, `electron-builder.yml`, `LICENSE`,
    and `THIRD_PARTY_LICENSES`.
 5. Archives the prepared stage plus the already-resolved `electron-builder`
-   toolchain into the `desktop-release-signing-input` workflow artifact.
+   toolchain into the `desktop-release-signing-input-<arch>` workflow artifact.
 
-The macOS environment-gated signing job:
+Each macOS environment-gated signing job:
 
 1. Verifies the prepared artifact SHA-256 from the build job output.
 2. Decodes `APPLE_API_KEY_BASE64` from the env to a temp `.p8` file on the
@@ -475,16 +469,13 @@ The macOS environment-gated signing job:
    `--publish never` and never creates a GitHub Release. The `Pre-release` flag
    on the published release comes from `Publish release assets`, which always
    passes `--prerelease`.
-5. Runs `electron-builder --mac --universal --publish never` from the
-   downloaded artifact, without invoking `pnpm install`, `npx`, or dependency
-   lifecycle scripts. `electron-builder` signs every
-   helper bundle individually, signs the main `.app`, submits to Apple's
-   notarization service via `notarytool`, staples the ticket, builds the DMG
-   and universal updater ZIP, and generates `latest-mac.yml` without creating
-   a GitHub Release.
-6. Repeats packaging for the separately prepared arm64 stage, merges updater
-   metadata, prepares `PwrAgent.dmg` (universal) and `PwrAgent-arm64.dmg`,
-   and transfers both signed targets to the all-platform publishing job.
+5. Runs electron-builder for the job's architecture with `--publish never`.
+   The protected job uses the archived toolchain without installing dependencies.
+   electron-builder signs the app and its helpers, submits the app to Apple
+   with `notarytool`, staples the ticket, and builds the DMG, ZIP, blockmap, and
+   per-target updater metadata.
+6. Uploads the signed target. The assembly job combines the native payloads,
+   writes updater metadata and DMG aliases, and retains the result for publication.
 
 The all-platform publishing job creates the GitHub Release only after the
 signed macOS, Windows, and Linux payloads are all available. It uploads the
@@ -629,7 +620,7 @@ gh release upload v1.0.0-beta.4 PwrAgent.dmg --repo pwrdrvr/PwrAgent --clobber
 ## Release-matched JavaScript debug artifacts
 
 Every new desktop release retains five separate debug archives, one for each
-packaged build: `darwin-universal`, `darwin-arm64`, `win32-x64`, `linux-x64`,
+packaged build: `darwin-x64`, `darwin-arm64`, `win32-x64`, `linux-x64`,
 and `linux-arm64`. GitHub Release asset names are
 `PwrAgent-<version>-<platform>-<arch>-debug.tar.gz`, each with a `.sha256`
 sidecar. Release CI also retains the intermediate archives for 30 days;

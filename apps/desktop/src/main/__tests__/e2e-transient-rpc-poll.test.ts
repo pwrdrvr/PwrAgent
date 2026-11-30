@@ -314,6 +314,7 @@ describe("desktop E2E fixture polls", () => {
       "composer-row.ts",
       "electron-app.ts",
       "star-map-window.ts",
+      "terminal-text.ts",
     ]);
   });
 

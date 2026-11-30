@@ -39,6 +39,11 @@ import {
   normalizeAutoCompactionRules,
   type DesktopAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
+import {
+  normalizeProviderAutomationPolicies,
+  type DesktopProviderAutomationPolicyEntry,
+  type ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import { normalizeModelProviderDefaults, providerPickerValue } from "@pwragent/shared/provider-picker";
 import {
   validateCodexModelProviders,
@@ -409,6 +414,7 @@ export type DesktopSettingsConfig = {
     helperModels?: DesktopHelperModelSettings;
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     autoCompaction?: DesktopAutoCompactionRule[];
+    providerAutomationPolicies?: ProviderAutomationPolicyTable;
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
@@ -655,13 +661,13 @@ export function acpAgentEnabledFor(
 export function applyDesktopSettingsPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
-  options?: { omitUnacknowledgedProviderEnables?: boolean },
+  options?: { omitUnacknowledgedProviderEnables?: boolean; appVersion?: string },
 ): DesktopSettingsPatchWriteResult {
   const source = fs.existsSync(configPath)
     ? fs.readFileSync(configPath, "utf8")
     : "";
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
-  const edits = desktopSettingsPatchToEdits(patch, tables);
+  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
   if (edits.length === 0) {
     return { changed: false, text: source };
   }
@@ -877,6 +883,7 @@ function appendRetiredExperimentalSettingComments(
 export function desktopSettingsPatchToEdits(
   patch: DesktopSettingsConfigPatch,
   currentTables: TomlTables = {},
+  appVersion = desktopPackage.version,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
 
@@ -975,7 +982,7 @@ export function desktopSettingsPatchToEdits(
     assertHotCpuCaptureRules(rules);
     edits.push(...hotCpuCaptureRulesEdits(rules));
     if (readHotCpuProfileTriggerMode(currentTables.general?.[LEGACY_HOT_CPU_TRIGGER[1]])
-      && !isPastReleaseSeries(desktopPackage.version, LEGACY_HOT_CPU_TRIGGER_KEPT_THROUGH)) {
+      && !isPastReleaseSeries(appVersion, LEGACY_HOT_CPU_TRIGGER_KEPT_THROUGH)) {
       set(LEGACY_HOT_CPU_TRIGGER, primaryHotCpuRule(rules));
       edits.push({
         op: "ensureCommentBefore",
@@ -2307,6 +2314,37 @@ export function desktopSettingsPatchToEdits(
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
       : { op: "deleteTableArray", path: ["models", "auto_compaction"] });
   }
+  if (patch.models?.providerAutomationPolicies !== undefined) {
+    // `[[models.provider_automation_policies]]`: a new key with no legacy
+    // shape. Pure default entries (`inherit_policy` with no attestation) are
+    // omitted so the file stores only explicit overrides or attestations.
+    const normalized = normalizeProviderAutomationPolicies(
+      patch.models.providerAutomationPolicies,
+    );
+    const entries = Object.values(normalized).map((entry) => ({
+      provider: entry.provider,
+      mode: entry.mode,
+      ...(entry.attestation
+        ? {
+            attestation_acknowledged_at: entry.attestation.acknowledgedAt,
+            attestation_confirmed_at: entry.attestation.confirmedAt,
+            attestation_policy_version: entry.attestation.policyVersion,
+          }
+        : {}),
+    }));
+    edits.push(
+      entries.length
+        ? {
+            op: "setTableArray",
+            path: ["models", "provider_automation_policies"],
+            value: entries,
+          }
+        : {
+            op: "deleteTableArray",
+            path: ["models", "provider_automation_policies"],
+          },
+    );
+  }
   if (patch.models?.decisionModels !== undefined) {
     // `[models.decision]`: new keys with no legacy shape. A key left at its
     // default is removed rather than written.
@@ -3039,6 +3077,9 @@ function normalizeDesktopConfig(
       ),
       taskMonitorModels: readTaskMonitorModels(models?.task_monitor_models),
       autoCompaction: readAutoCompactionRules(models?.auto_compaction),
+      providerAutomationPolicies: readProviderAutomationPolicies(
+        models?.provider_automation_policies,
+      ),
       decisionModels: normalizeDecisionModelSettings({
         model: decision?.model,
         cameraCues: decision?.camera_cues,
@@ -3578,6 +3619,10 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   );
   const autoCompaction = config.models?.autoCompaction;
   const hasAutoCompaction = Boolean(autoCompaction && autoCompaction.length > 0);
+  const providerAutomationPolicies = config.models?.providerAutomationPolicies;
+  const hasProviderAutomationPolicies = Boolean(
+    providerAutomationPolicies && Object.keys(providerAutomationPolicies).length > 0,
+  );
   const usageAccountGroups = config.models?.usageAccountGroups;
   const usageAccountNames = config.models?.usageAccountNames;
   const decisionModels = config.models?.decisionModels;
@@ -3601,6 +3646,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || hasHelperModels
     || hasTaskMonitorModels
     || hasAutoCompaction
+    || hasProviderAutomationPolicies
     || (usageAccountGroups && Object.keys(usageAccountGroups).length > 0)
     || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
     || decisionModels
@@ -3613,6 +3659,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(hasHelperModels ? { helperModels } : {}),
       ...(hasTaskMonitorModels ? { taskMonitorModels } : {}),
       ...(hasAutoCompaction ? { autoCompaction } : {}),
+      ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
       ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
@@ -4726,6 +4773,43 @@ function readAutoCompactionRules(
     }];
   }));
   return rules.length > 0 ? rules : undefined;
+}
+
+/**
+ * `[[models.provider_automation_policies]]` rows. A new key with no legacy
+ * shape: a malformed row is skipped, never the section.
+ */
+function readProviderAutomationPolicies(
+  value: TomlScalar | undefined,
+): Record<string, DesktopProviderAutomationPolicyEntry> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const rawEntries = value.flatMap((item) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      return [];
+    }
+    const acknowledgedAt = item.attestation_acknowledged_at;
+    const confirmedAt = item.attestation_confirmed_at;
+    const policyVersion = item.attestation_policy_version;
+    const attestation =
+      acknowledgedAt !== undefined
+      || confirmedAt !== undefined
+      || policyVersion !== undefined
+        ? {
+            acknowledgedAt,
+            confirmedAt,
+            policyVersion,
+          }
+        : undefined;
+    return [
+      {
+        provider: item.provider,
+        mode: item.mode,
+        ...(attestation ? { attestation } : {}),
+      },
+    ];
+  });
+  const normalized = normalizeProviderAutomationPolicies(rawEntries);
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
 /**

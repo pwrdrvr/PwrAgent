@@ -9,6 +9,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import {
+  fiveHourLatches,
+  fiveHourLatchKey,
+} from "../../thread-detail/context-panels/five-hour-latch";
 import { StarMapChatCard } from "../StarMapChatCard";
 import { StarMapContextCard } from "../StarMapSatelliteCards";
 
@@ -327,5 +331,56 @@ describe("star map context satellite data", () => {
     expect(
       satellite().getByText("Update StarMapSatelliteCards.tsx"),
     ).toBeTruthy();
+  });
+
+  it("shows the remote host indicator and isolates remote latches in StarMapContextCard", async () => {
+    fiveHourLatches.clear();
+    const remoteApi = buildApi();
+    remoteApi.listBackends = vi.fn(async () => ({
+      backends: [
+        {
+          kind: "codex",
+          label: "OpenAI",
+          available: true,
+          methods: [],
+          capabilities: {},
+          executionModes: [],
+          rateLimits: [
+            { name: "Weekly limit", usedPercent: 20, windowMinutes: 10_080 },
+            { name: "Individual limit", usedPercent: 90 },
+          ],
+        },
+      ],
+    })) as unknown as DesktopApi["listBackends"];
+
+    render(
+      <StarMapContextCard
+        cardKey={CARD_KEY}
+        desktopApi={remoteApi}
+        onClose={() => undefined}
+        rect={CONTEXT_RECT}
+        thread={remoteThread()}
+        zIndex={2}
+      />,
+    );
+
+    fireEvent.click(satellite().getByRole("tab", { name: /AI provider info/ }));
+    expect(await satellite().findByText("Remote")).toBeTruthy();
+    expect(satellite().getByText("Studio Mac")).toBeTruthy();
+
+    // Remote limits latch under the remote peer's id, never under "local".
+    await waitFor(() => {
+      expect(
+        fiveHourLatches.shown(
+          fiveHourLatchKey("codex", { name: "Individual limit" }, "pwr_peer"),
+        ),
+      ).toBe(true);
+    });
+    expect(
+      fiveHourLatches.shown(
+        fiveHourLatchKey("codex", { name: "Individual limit" }, "local"),
+      ),
+    ).toBe(false);
+    fiveHourLatches.clear();
   });
 });

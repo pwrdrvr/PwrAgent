@@ -150,7 +150,10 @@ import type {
   StarMapWorkspaceSnapshot,
   StarMapWorkspaceState,
 } from "@pwragent/shared/contracts/star-map";
-import type { SubAgentLens } from "@pwragent/shared/subagent-kind";
+import {
+  ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  type SubAgentLens,
+} from "@pwragent/shared/subagent-kind";
 import type { FailedSubAgentAttempt } from "@pwragent/shared/contracts/agent";
 import type { TokenMiserGateAccountingTotals } from "@pwragent/shared/token-miser-savings-summary";
 import {
@@ -241,6 +244,7 @@ type OpenPricingPage = {
   localIds: Set<string>;
   decorationKey?: string;
   version: number;
+  omittedSubAgentCount?: number;
   markers?: PricingPageMarkers;
   dirtyMarkers: Set<string>;
   dirty: Set<string>;
@@ -295,6 +299,7 @@ type ThreadSpendRead = ThreadPricingReadParams & {
 
 type ThreadPricingLedgerRead = {
   lines: ThreadUsageLineRecord[];
+  omittedSubAgentCount?: number;
   summaries: ThreadPricingSummary[];
 };
 // A live usage flush stamps one `updated_at` per batch, one line per turn
@@ -960,6 +965,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private readonly threadPricingCache = new Map<string, {
     dataVersion: number;
     ledgerVersion: number;
+    subAgentRevision: number;
+    basePricing: ThreadPricingLedgerRead;
     pricing: ThreadPricingLedgerRead;
   }>();
 
@@ -3690,25 +3697,41 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const db = this.stateDb.raw;
     const ledgerVersions = sqliteUsageLedgerVersions(db);
     if (!ledgerVersions || (db.inTransaction && !ownedSnapshot)) {
-      return this.materializeThreadPricing(params);
+      return this.withOmittedAntigravitySubAgentCount(params, this.materializeThreadPricing(params));
     }
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
+    const ledgerVersion = ledgerVersions.get(params.threadId) ?? 0;
+    const subAgentRevision = this.readAntigravitySubAgentRevision(params);
     const cached = this.threadPricingCache.get(key);
     this.threadPricingCache.delete(key);
     if (
       cached
       && cached.dataVersion === dataVersion
-      && cached.ledgerVersion === (ledgerVersions.get(params.threadId) ?? 0)
+      && cached.ledgerVersion === ledgerVersion
     ) {
-      this.threadPricingCache.set(key, cached);
-      return cached.pricing;
+      if (cached.subAgentRevision === subAgentRevision) {
+        this.threadPricingCache.set(key, cached);
+        return cached.pricing;
+      }
+      // Only sub-agents changed: reuse materialized lines and recompute the
+      // omitted Antigravity count without re-reading the ledger.
+      const pricing = this.withOmittedAntigravitySubAgentCount(params, cached.basePricing);
+      this.threadPricingCache.set(key, {
+        ...cached,
+        subAgentRevision,
+        pricing,
+      });
+      return pricing;
     }
-    const pricing = this.materializeThreadPricing(params);
+    const basePricing = this.materializeThreadPricing(params);
+    const pricing = this.withOmittedAntigravitySubAgentCount(params, basePricing);
     // Lazy repricing may have written; record the version after it.
     this.threadPricingCache.set(key, {
       dataVersion,
       ledgerVersion: ledgerVersions.get(params.threadId) ?? 0,
+      subAgentRevision: this.readAntigravitySubAgentRevision(params),
+      basePricing,
       pricing,
     });
     for (const staleKey of this.threadPricingCache.keys()) {
@@ -3745,10 +3768,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       };
       const stopCards = watchPricingRows(db, "thread_sub_agents", storageKey, (id) => {
         if (!page.cards.needs(id)) page.dirtyCards.add(id);
+        if (id.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) page.omittedSubAgentCount = undefined;
       });
       const stopLedger = watchPricingPage(db, backend, threadId, (table, id) => {
         // A TEMP trigger also fires for rolled-back writes. Read the final values
         // under a committed snapshot before applying any of these hints.
+        if (table === "thread_usage_lines") page.omittedSubAgentCount = undefined;
         if (table === "thread_compactions") {
           if (page.markers && id) page.dirtyMarkers.add(id);
           if (page.dirtyMarkers.size > 256) {
@@ -3800,6 +3825,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           page.index = undefined;
           page.markers = undefined;
           page.dirtyMarkers.clear();
+          if (version !== page.version) page.omittedSubAgentCount = undefined;
           page.version = version;
           page.decorationKey = overlay?.decorationKey;
         }
@@ -3900,9 +3926,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           }
         }
         page.dirtyMarkers.clear();
+        if (page.omittedSubAgentCount === undefined) {
+          page.omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(params);
+        }
+        const omittedSubAgentCount = this.reconcileLiveOmittedAntigravitySubAgentCount({
+          backend,
+          threadId,
+          storageKey,
+          committedOmittedCount: page.omittedSubAgentCount,
+          liveLines: overlay?.lines,
+        });
         const history = page.index.page({
           ...params, merged: Boolean(overlay?.lines?.size || page.localIds.size),
           markerRevision: page.markers.revision() + page.cards.revision(), summaries: this.readStoredPricingSummaries(params),
+          omittedSubAgentCount,
           markers: (lineIds, turns) => page.markers!.read(lineIds, turns),
         });
         const tokenMiserGateTotals = addTokenMiserGateAccountingTotals(this.subAgentTable.gateTotals(storageKey), page.cards.adjustment);
@@ -4207,9 +4244,183 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
        WHERE summary.backend = ? AND summary.thread_id = ?
        ORDER BY provider ASC, currency ASC`,
     );
-    return threads.flatMap((thread) =>
-      (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
-        .map((row) => ({ ...threadPricingSummaryFromRow(row), ...(row.has_assumed_pricing ? { hasAssumedPricing: true as const } : {}) })));
+    return threads.flatMap((thread) => {
+      const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(thread);
+      const rows = (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
+        .map((row) => ({
+          ...threadPricingSummaryFromRow(row),
+          ...(row.has_assumed_pricing ? { hasAssumedPricing: true as const } : {}),
+          ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
+        }));
+      if (rows.length > 0 || omittedSubAgentCount <= 0) {
+        return rows;
+      }
+      return [{
+        backend: thread.backend,
+        cachedInputTokens: 0,
+        currency: "USD",
+        inputTokens: 0,
+        omittedSubAgentCount,
+        outputTokens: 0,
+        pricedUsageLineCount: 0,
+        provider: "google",
+        reasoningOutputTokens: 0,
+        threadId: thread.threadId,
+        totalCostMicros: 0,
+        totalTokens: 0,
+        uncachedInputTokens: 0,
+        unpricedUsageLineCount: 0,
+        updatedAt: 0,
+        usageLineCount: 0,
+      }];
+    });
+  }
+
+  private readAntigravitySubAgentRevision(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+  }): number {
+    if (params.backend !== "acp:antigravity") {
+      return 0;
+    }
+    const storageKey = encodeThreadIdentityKeyForStorage(
+      buildThreadIdentityKey(params.backend, params.threadId),
+    );
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      "SELECT revision FROM thread_sub_agent_revisions WHERE thread_id = ?",
+    ).get(storageKey) as { revision: number } | undefined;
+    return row?.revision ?? 0;
+  }
+
+  /**
+   * Antigravity ACP omits `invoke_subagent` worker token usage upstream. Count
+   * recorded native Antigravity sub-agent cards that have no matching usage
+   * line so every pricing surface can mark the thread's total as parent-only.
+   * Pure indexed read: zero writes and O(log N) seek on non-Antigravity no-op.
+   */
+  private readOmittedAntigravitySubAgentCount(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+  }): number {
+    if (params.backend !== "acp:antigravity") {
+      return 0;
+    }
+    const storageKey = encodeThreadIdentityKeyForStorage(
+      buildThreadIdentityKey(params.backend, params.threadId),
+    );
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT count(*) AS count
+       FROM thread_sub_agents AS sub
+       WHERE sub.thread_id = ?
+         AND sub.monitor_id >= 'acp-native:'
+         AND sub.monitor_id < 'acp-native;'
+         AND NOT EXISTS (
+           SELECT 1 FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_source
+           WHERE line.backend = ?
+             AND line.thread_id = ?
+             AND line.source_item_id = sub.monitor_id
+             AND line.source_item_id IS NOT NULL
+             AND line.status != 'superseded'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_gate_child_source
+           WHERE line.backend = ?
+             AND line.parent_thread_id = ?
+             AND line.parent_thread_id IS NOT NULL
+             AND line.source_item_id = sub.monitor_id
+             AND line.source_item_id IS NOT NULL
+             AND line.status != 'superseded'
+         )`,
+    ).get(
+      storageKey,
+      params.backend,
+      params.threadId,
+      params.backend,
+      params.threadId,
+    ) as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  private reconcileLiveOmittedAntigravitySubAgentCount(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    storageKey: string;
+    committedOmittedCount: number;
+    liveLines?: ReadonlyMap<string, ThreadUsageLineRecord>;
+  }): number {
+    if (params.backend !== "acp:antigravity" || !params.liveLines?.size) {
+      return params.committedOmittedCount;
+    }
+    const touchedNativeIds = new Set<string>();
+    for (const line of params.liveLines.values()) {
+      if (line.sourceItemId?.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+        touchedNativeIds.add(line.sourceItemId);
+      }
+    }
+    if (touchedNativeIds.size === 0) {
+      return params.committedOmittedCount;
+    }
+    const hasSubAgent = prepareSqliteRead(
+      this.stateDb.raw,
+      "SELECT 1 FROM thread_sub_agents WHERE thread_id = ? AND monitor_id = ?",
+    );
+    const readCommittedCoverage = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT usage_line_id FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_source
+       WHERE backend = ? AND thread_id = ? AND source_item_id = ? AND source_item_id IS NOT NULL AND status != 'superseded'
+       UNION ALL
+       SELECT usage_line_id FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_gate_child_source
+       WHERE backend = ? AND parent_thread_id = ? AND parent_thread_id IS NOT NULL AND source_item_id = ? AND source_item_id IS NOT NULL AND status != 'superseded'`,
+    );
+    let delta = 0;
+    for (const monitorId of touchedNativeIds) {
+      if (!hasSubAgent.get(params.storageKey, monitorId)) {
+        continue;
+      }
+      const committedIds = (readCommittedCoverage.all(
+        params.backend,
+        params.threadId,
+        monitorId,
+        params.backend,
+        params.threadId,
+        monitorId,
+      ) as Array<{ usage_line_id: string }>).map((row) => row.usage_line_id);
+      const wasCovered = committedIds.length > 0;
+      let isCovered = committedIds.some((id) => !params.liveLines!.has(id));
+      if (!isCovered) {
+        for (const line of params.liveLines.values()) {
+          if (line.status !== "superseded" && line.sourceItemId === monitorId) {
+            isCovered = true;
+            break;
+          }
+        }
+      }
+      delta += (wasCovered ? 1 : 0) - (isCovered ? 1 : 0);
+    }
+    return Math.max(0, params.committedOmittedCount + delta);
+  }
+
+  private withOmittedAntigravitySubAgentCount(
+    params: { backend: ThreadOverlayState["backend"]; threadId: string },
+    pricing: ThreadPricingLedgerRead,
+  ): ThreadPricingLedgerRead {
+    if (params.backend !== "acp:antigravity") {
+      return pricing;
+    }
+    const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(params);
+    if (omittedSubAgentCount <= 0) {
+      return pricing;
+    }
+    return {
+      ...pricing,
+      omittedSubAgentCount,
+      summaries: pricing.summaries.map((summary) => ({
+        ...summary,
+        omittedSubAgentCount,
+      })),
+    };
   }
 
   private persistThreadUsagePricingRepairsSync(

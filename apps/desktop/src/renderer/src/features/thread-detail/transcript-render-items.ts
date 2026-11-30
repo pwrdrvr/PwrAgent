@@ -7,11 +7,6 @@ import type {
   AppServerThreadReasoningEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import {
-  classifyExplorationLabel,
-  formatExplorationSummary,
-} from "@pwragent/shared/command-action-labels";
-import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
 import { isAutoReviewActivityEntry, isHookActivityEntry } from "./protocol-activity-entries";
@@ -26,6 +21,10 @@ export type TranscriptRenderItem =
     }
   | {
       type: "workPhaseGroup";
+      /** True while the group represents live in-progress turn or review work. */
+      active?: boolean;
+      /** Suffix appended after the live elapsed duration, e.g. " · 4 tool updates". */
+      activeLabelSuffix?: string;
       activeStartedAt?: number;
       /** Verb for the live elapsed label, e.g. "Reviewing for 1m 20s". */
       activeVerb?: string;
@@ -73,7 +72,7 @@ export function buildTranscriptRenderItems(params: {
     // than streaming every commentary line the review writes along the way.
     const activeReview = reviewTurnIds.has(activeTurnId)
       ? {
-          startedAt: activeTurnStartedAt(
+          startedAt: resolveActiveTurnStartedAt(
             entries,
             activeTurnId,
             params.activeTurnStartedAt,
@@ -81,6 +80,11 @@ export function buildTranscriptRenderItems(params: {
           turnId: activeTurnId,
         }
       : undefined;
+    const classified = classifyTurnEntries(
+      entries,
+      params.backend,
+      activeReview ? undefined : activeTurnId,
+    );
     const groups = buildCompletedGroups(
       entries,
       activeReview ? undefined : activeTurnId,
@@ -88,6 +92,7 @@ export function buildTranscriptRenderItems(params: {
       reviewTurnIds,
       activeReview,
       params.backend,
+      classified,
     );
     const activeGroups = activeReview
       ? []
@@ -97,6 +102,7 @@ export function buildTranscriptRenderItems(params: {
           params.now,
           params.activeTurnStartedAt,
           params.alwaysVisibleEntryIds,
+          classified,
         );
     groups.push(...activeGroups);
     if (groups.length > 0) {
@@ -201,6 +207,8 @@ function groupAntigravityEdits(
 }
 
 type RenderGroup = {
+  active?: boolean;
+  activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
   collapsible: boolean;
@@ -227,15 +235,21 @@ function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
   if (
     cached
     && cached.id === candidate.id
-    && cached.label === candidate.label
+    && cached.active === candidate.active
     && cached.collapsible === candidate.collapsible
     && cached.defaultExpanded === candidate.defaultExpanded
     && cached.activeStartedAt === candidate.activeStartedAt
     && cached.activeVerb === candidate.activeVerb
+    && cached.activeLabelSuffix === candidate.activeLabelSuffix
     && cached.entries.length === candidate.entries.length
     && cached.entries.every((entry, index) => entry === candidate.entries[index])
   ) {
-    return cached;
+    if (cached.label === candidate.label) {
+      return cached;
+    }
+    const updated = { ...candidate, entries: cached.entries };
+    renderGroupCache.set(firstEntry, updated);
+    return updated;
   }
   renderGroupCache.set(firstEntry, candidate);
   return candidate;
@@ -251,18 +265,22 @@ function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
   return turnIds;
 }
 
-function activeTurnStartedAt(
-  entries: AppServerThreadEntry[],
+export function resolveActiveTurnStartedAt(
+  entries: readonly AppServerThreadEntry[],
   activeTurnId: string,
   fallbackStartedAt?: number,
 ): number | undefined {
-  const turn = entries.find((entry) => entry.turn?.id === activeTurnId)?.turn;
-  const startedAtCandidates = [fallbackStartedAt, turn?.startedAt].filter(
-    (value): value is number => typeof value === "number"
-  );
-  return startedAtCandidates.length > 0
-    ? Math.min(...startedAtCandidates)
-    : undefined;
+  let earliest = typeof fallbackStartedAt === "number" ? fallbackStartedAt : undefined;
+  for (const entry of entries) {
+    if (entry.turn?.id !== activeTurnId) {
+      continue;
+    }
+    const startedAt = entry.turn.startedAt;
+    if (typeof startedAt === "number" && (earliest === undefined || startedAt < earliest)) {
+      earliest = startedAt;
+    }
+  }
+  return earliest;
 }
 
 function buildActiveWorkGroups(
@@ -271,187 +289,99 @@ function buildActiveWorkGroups(
   now = Date.now(),
   fallbackStartedAt?: number,
   alwaysVisibleEntryIds?: ReadonlySet<string>,
+  classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
-  const startedAt = activeTurnStartedAt(entries, activeTurnId, fallbackStartedAt);
+  const startedAt = resolveActiveTurnStartedAt(entries, activeTurnId, fallbackStartedAt);
   const elapsedMs =
     typeof startedAt === "number" ? Math.max(now - startedAt, 0) : undefined;
+  const { interimReplies, trailingFileDiffs } =
+    classified ?? classifyTurnEntries(entries, undefined, activeTurnId);
 
-  const activeEntries: AppServerThreadEntry[] = [];
-  let tailStartIndex = entries.length;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    // The turn's total sits after its last entry; the work above it is
-    // still the turn's bottom work.
-    if (
-      activeEntries.length === 0
-      && turnUsageEntryTurnId(entry) === activeTurnId
-    ) {
-      continue;
+  const segments: AppServerThreadEntry[][] = [];
+  let currentSegment: AppServerThreadEntry[] = [];
+  const flushSegment = (): void => {
+    if (currentSegment.length > 0) {
+      if (hasConcreteWork(currentSegment, trailingFileDiffs)) {
+        segments.push(currentSegment);
+      }
+      currentSegment = [];
     }
-    // Live auto-review notices and launched to-do cards carry no turn and stay
-    // in view at top level without cutting off the work before them.
-    if (isStandaloneOverlayActivity(entry)) {
-      continue;
-    }
-    if (
-      staysInView(entry, alwaysVisibleEntryIds)
-      || entry.turn?.id !== activeTurnId
-      || !isConcreteWorkEntry(entry)
-    ) {
-      break;
-    }
-    activeEntries.push(entry);
-    tailStartIndex = index;
-  }
-  activeEntries.reverse();
-
-  const groups: RenderGroup[] = [];
-  const groupIds = new Set<string>();
-
-  // Fold earlier contiguous runs of 2+ concrete work entries before an interim
-  // assistant message, user steer, or pinned entry so a long turn does not
-  // leave an ungrouped wall of tool calls above the live work below.
-  let currentRun: AppServerThreadEntry[] = [];
-  const flushInterimRun = (): void => {
-    if (currentRun.length >= 2 && hasConcreteWork(currentRun)) {
-      const firstEntryId = currentRun[0]?.id ?? groups.length.toString();
-      const baseId = `work:${activeTurnId}:${firstEntryId}:interim`;
-      const id = groupIds.has(baseId) ? `${baseId}:${groups.length}` : baseId;
-      groupIds.add(id);
-      groups.push(reuseStableRenderGroup({
-        collapsible: true,
-        entries: currentRun,
-        id,
-        label: summarizeActiveWorkLabel(currentRun, "Previous work"),
-      }));
-    }
-    currentRun = [];
   };
 
-  for (let index = 0; index < tailStartIndex; index += 1) {
-    const entry = entries[index]!;
+  for (const entry of entries) {
+    // Live auto-review notices, hooks, denied guardian reviews, and launched
+    // to-do cards stay in view at top level without joining or splitting the
+    // active turn's work group.
     if (isStandaloneOverlayActivity(entry)) {
       continue;
     }
-    if (
+    const canJoin =
       !staysInView(entry, alwaysVisibleEntryIds)
       && entry.turn?.id === activeTurnId
-      && isConcreteWorkEntry(entry)
-    ) {
-      currentRun.push(entry);
+      && (
+        isWorkPhaseEntry(entry, trailingFileDiffs)
+        || interimReplies.has(entry)
+      );
+    if (!canJoin) {
+      flushSegment();
       continue;
     }
-    flushInterimRun();
+    currentSegment.push(entry);
   }
-  flushInterimRun();
+  flushSegment();
 
-  if (hasConcreteWork(activeEntries)) {
-    const pastThreshold =
-      typeof elapsedMs === "number"
-      && elapsedMs > ACTIVE_WORK_GROUP_THRESHOLD_MS;
-    if (pastThreshold) {
+  if (segments.length === 0) {
+    return [];
+  }
+
+  const pastThreshold =
+    typeof elapsedMs === "number"
+    && elapsedMs > ACTIVE_WORK_GROUP_THRESHOLD_MS;
+  const groups: RenderGroup[] = [];
+
+  for (const [segmentIndex, segmentEntries] of segments.entries()) {
+    if (segmentIndex === 0) {
+      if (pastThreshold) {
+        const activeLabelSuffix = toolUpdateCountSuffix(segmentEntries);
+        groups.push(reuseStableRenderGroup({
+          active: true,
+          activeStartedAt: startedAt,
+          ...(activeLabelSuffix ? { activeLabelSuffix } : {}),
+          collapsible: true,
+          defaultExpanded: true,
+          entries: segmentEntries,
+          id: `work:${activeTurnId}:active`,
+          label: `Working for ${formatElapsedMs(elapsedMs)}${activeLabelSuffix ?? ""}`,
+        }));
+      } else if (segmentEntries.length >= 2) {
+        groups.push(reuseStableRenderGroup({
+          active: true,
+          collapsible: true,
+          defaultExpanded: true,
+          entries: segmentEntries,
+          id: `work:${activeTurnId}:active`,
+          label: `Working${toolUpdateCountSuffix(segmentEntries) ?? ""}`,
+        }));
+      }
+    } else if (pastThreshold || segmentEntries.length >= 2) {
+      // A mid-turn user steer, async question, or rich media/browser card
+      // split the active turn into another work segment. Keep it expanded and
+      // collapsible without creating a second detached "Working for" wrapper;
+      // use "More work" only when an earlier work group was already emitted.
       groups.push(reuseStableRenderGroup({
-        activeStartedAt: startedAt,
+        active: true,
         collapsible: true,
         defaultExpanded: true,
-        entries: activeEntries,
-        id: `work:${activeTurnId}:active`,
-        label: `Working for ${formatElapsedMs(elapsedMs)}`,
-      }));
-    } else if (activeEntries.length >= 2) {
-      groups.push(reuseStableRenderGroup({
-        collapsible: true,
-        defaultExpanded: true,
-        entries: activeEntries,
-        id: `work:${activeTurnId}:active`,
-        label: summarizeActiveWorkLabel(activeEntries, "Working"),
+        entries: segmentEntries,
+        id: `work:${activeTurnId}:active:${segmentIndex}`,
+        label: groups.length === 0
+          ? `Working${toolUpdateCountSuffix(segmentEntries) ?? ""}`
+          : "More work",
       }));
     }
   }
 
   return groups;
-}
-
-function summarizeActiveWorkLabel(
-  entries: AppServerThreadEntry[],
-  fallback: "Working" | "Previous work",
-): string {
-  const readFiles = new Set<string>();
-  const editedFiles = new Set<string>();
-  let searches = 0;
-  let lists = 0;
-  let readItems = 0;
-  let commands = 0;
-  let otherTools = 0;
-  let countedEntries = 0;
-
-  for (const entry of entries) {
-    if (entry.type === "plan") {
-      countedEntries += 1;
-      otherTools += 1;
-      continue;
-    }
-    if (
-      entry.type !== "activity"
-      || (entry.tone === "warning"
-        && entry.status !== "failed"
-        && entry.summary.startsWith("Warning: Under-development features enabled:"))
-    ) {
-      continue;
-    }
-    countedEntries += 1;
-    if (entry.details.length === 0) {
-      otherTools += 1;
-      continue;
-    }
-    for (const detail of entry.details) {
-      if (detail.kind === "read") {
-        const exploration = classifyExplorationLabel(detail.label);
-        if (exploration === "file") {
-          readFiles.add(detail.path ?? detail.label);
-        } else if (exploration === "search" || /^Find\b/i.test(detail.label.trim())) {
-          searches += 1;
-        } else if (exploration === "list") {
-          lists += 1;
-        } else {
-          readItems += 1;
-        }
-      } else if (detail.kind === "write") {
-        editedFiles.add(detail.path ?? detail.id);
-      } else if (detail.kind === "command") {
-        commands += 1;
-      } else {
-        otherTools += 1;
-      }
-    }
-  }
-
-  const parts: string[] = [];
-  const exploration = formatExplorationSummary({
-    files: readFiles.size,
-    searches,
-    lists,
-    items: readItems,
-  });
-  if (exploration) {
-    parts.push(exploration);
-  }
-  if (editedFiles.size > 0) {
-    parts.push(`Edited ${editedFiles.size} ${editedFiles.size === 1 ? "file" : "files"}`);
-  }
-  if (commands > 0) {
-    parts.push(`Ran ${commands} ${commands === 1 ? "command" : "commands"}`);
-  }
-  if (otherTools > 0 && parts.length > 0) {
-    parts.push(`${otherTools} ${otherTools === 1 ? "update" : "updates"}`);
-  }
-  if (parts.length > 0) {
-    return parts.join(" · ");
-  }
-
-  return countedEntries >= 2
-    ? `${fallback} · ${countedEntries} tool updates`
-    : fallback;
 }
 
 function buildCompletedGroups(
@@ -461,6 +391,7 @@ function buildCompletedGroups(
   reviewTurnIds?: ReadonlySet<string>,
   activeReview?: { startedAt?: number; turnId: string },
   backend?: AppServerBackendKind,
+  classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
   const groups: RenderGroup[] = [];
   const groupIds = new Set<string>();
@@ -474,10 +405,8 @@ function buildCompletedGroups(
       lastReviewIndexByTurn.set(entry.turn.id, index);
     }
   });
-  const { interimReplies, trailingFileDiffs } = classifyCompletedTurnEntries(
-    entries,
-    backend,
-  );
+  const { interimReplies, trailingFileDiffs } =
+    classified ?? classifyTurnEntries(entries, backend);
   let currentEntries: AppServerThreadEntry[] = [];
   let currentTurnId: string | undefined;
 
@@ -517,6 +446,7 @@ function buildCompletedGroups(
       // stays open when the review completes.
       ...(liveReview
         ? {
+            active: true,
             activeStartedAt: liveReview.startedAt,
             activeVerb: "Reviewing",
           }
@@ -659,13 +589,16 @@ function openStoppedTurnTails(
  *    sole/last `final` answer from a late tool row, and an all-failed trailing
  *    tool call never folds the answer before it.
  */
-function classifyCompletedTurnEntries(
-  entries: AppServerThreadEntry[],
-  backend?: AppServerBackendKind,
-): {
+type ClassifiedTurnEntries = {
   interimReplies: Set<AppServerThreadEntry>;
   trailingFileDiffs: Set<AppServerThreadEntry>;
-} {
+};
+
+function classifyTurnEntries(
+  entries: AppServerThreadEntry[],
+  backend?: AppServerBackendKind,
+  activeTurnId?: string,
+): ClassifiedTurnEntries {
   const acpBackend = isAcpBackend(backend);
   const phaseTaggedTurnIds = new Set<string>();
   const fileDiffImmediatelyAfterAnswer = new Set<AppServerThreadEntry>();
@@ -695,7 +628,11 @@ function classifyCompletedTurnEntries(
       if (isTokenUsageActivity(entry) || isTerminalTurnFailureActivity(entry)) {
         continue;
       }
-      if (isFileDiffActivity(entry) && !entry.id.startsWith("live-tools-")) {
+      if (
+        isFileDiffActivity(entry)
+        && turnId !== activeTurnId
+        && !entry.id.startsWith("live-tools-")
+      ) {
         if (immediatelyAfterAnswer) {
           fileDiffImmediatelyAfterAnswer.add(entry);
         }
@@ -771,7 +708,8 @@ function classifyCompletedTurnEntries(
         !hasWorkOrReplyAfter
         && (
           entry.id.startsWith("live-diff-")
-          || (!acpBackend
+          || (turnId !== activeTurnId
+            && !acpBackend
             && !entry.id.startsWith("live-tools-")
             && !sawSteerAfterInTurn
             && fileDiffImmediatelyAfterAnswer.has(entry))
@@ -1116,6 +1054,25 @@ function readCompletedTurn(
     );
 }
 
+function toolUpdateCountSuffix(
+  entries: readonly AppServerThreadEntry[],
+): string | undefined {
+  let count = 0;
+  for (const entry of entries) {
+    if (
+      entry.type === "activity"
+      // Keep the startup notice available when expanded without counting it
+      // as tool work.
+      && !(entry.tone === "warning"
+        && entry.status !== "failed"
+        && entry.summary.startsWith("Warning: Under-development features enabled:"))
+    ) {
+      count += 1;
+    }
+  }
+  return count >= 2 ? ` · ${count} tool updates` : undefined;
+}
+
 // The heading is a count, never a digest of the work it hides. Tool labels
 // carry whole command lines and file paths, so quoting even three of them
 // wrapped the collapsed row across several lines of the detail it exists to
@@ -1132,20 +1089,7 @@ function workGroupLabel(
       && turn.completedAt > turn.startedAt + 60_000
       ? `${verb} for ${formatElapsedMs(turn.completedAt - turn.startedAt)}`
       : "Previous work";
-  const toolEntries = entries.filter(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity"
-      // Keep the startup notice available when expanded without counting it
-      // as tool work.
-      && !(entry.tone === "warning"
-        && entry.status !== "failed"
-        && entry.summary.startsWith("Warning: Under-development features enabled:")),
-  );
-  if (toolEntries.length < 2) {
-    return base;
-  }
-
-  return `${base} · ${toolEntries.length} tool updates`;
+  return `${base}${toolUpdateCountSuffix(entries) ?? ""}`;
 }
 
 function previousMessagesLabel(count: number): string {

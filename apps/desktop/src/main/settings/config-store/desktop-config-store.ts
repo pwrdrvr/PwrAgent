@@ -112,6 +112,7 @@ export class DesktopConfigStore {
 
   constructor(private readonly options: {
     configPath: string;
+    appVersion?: string;
     createFileWatcher?: ConfigFileWatcherFactory;
     storage?: DesktopConfigSnapshotStorage;
     discoverProvider?: ProviderDiscoverer;
@@ -281,7 +282,7 @@ export class DesktopConfigStore {
     const previous = this.snapshot;
     let written: ReturnType<typeof writeRawConfigPatch>;
     try {
-      written = writeRawConfigPatch(this.options.configPath, patch);
+      written = writeRawConfigPatch(this.options.configPath, patch, this.options.appVersion);
     } catch (error) {
       if (error instanceof Error && error.message === GITHUB_ENTERPRISE_HOSTS_CONFLICT) {
         this.reloadFromDisk("watch");

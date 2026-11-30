@@ -186,13 +186,21 @@ test("rejects a release test matrix that omits half the suite", () => {
 
 test.each([
   ["unit_macos_lanes || '[1, 2, 3, 4]'", "unit_macos_lanes || '[1, 2]'"],
-  ["pnpm test --shard=${{ matrix.lane }}/4", "pnpm test --shard=${{ matrix.lane }}/2"],
+  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/2"],
 ])("rejects a truncated full macOS CI fallback at %s", (before, after) => {
   const root = fixture();
   replace(root, ".github/workflows/ci.yml", before, after);
   const result = check(root);
   expect(result.status, result.stderr).toBe(1);
   expect(result.stderr).toContain("ci.yml test-macos");
+});
+
+test("rejects a release test step that falls back to unbalanced shards", () => {
+  const root = fixture();
+  replace(root, ".github/workflows/release.yml", "--config vitest.macos-ci.mts", "--config vitest.workspace.mts");
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("release.yml test Test (unit) must contain");
 });
 
 // A valid actool setting on another step cannot satisfy either unit step.
@@ -289,4 +297,13 @@ test("still rejects a signing archive that loses the reusable Linux helper", () 
   const result = check(root);
   expect(result.status).toBe(1);
   expect(result.stderr).toContain("release.mjs imports ./linux-release-artifacts.mjs, but signing input omits");
+});
+
+test("rejects short retention on the signed inputs needed to retry macOS assembly", () => {
+  const root = fixture();
+  replace(root, ".github/workflows/release.yml", "          retention-days: 90\n\n  assemble-macos:",
+    "          retention-days: 7\n\n  assemble-macos:");
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Upload signed macOS target must contain "retention-days: 90"');
 });

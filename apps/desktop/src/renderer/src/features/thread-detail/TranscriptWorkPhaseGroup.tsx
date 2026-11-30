@@ -22,6 +22,8 @@ import { collectThreadImageGallery } from "./thread-image-gallery";
 import { buildWorkPhaseDisplayItems } from "./work-phase-display-items";
 
 type TranscriptWorkPhaseGroupProps = {
+  active?: boolean;
+  activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
   applications?: DesktopApplicationsSnapshot;
@@ -64,6 +66,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
   return (
     <div
       className="transcript-work-phase-group"
+      data-active={props.active || typeof props.activeStartedAt === "number" ? "true" : undefined}
       data-expanded={props.collapsible && props.expanded ? "true" : undefined}
     >
       {props.collapsible ? (
@@ -84,6 +87,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
             <span className="transcript-work-phase-group__chevron" aria-hidden="true" />
             <span>
               <TranscriptWorkPhaseGroupLabel
+                activeLabelSuffix={props.activeLabelSuffix}
                 activeStartedAt={props.activeStartedAt}
                 activeVerb={props.activeVerb}
                 label={props.label}
@@ -94,6 +98,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
       ) : (
         <div className="transcript-work-phase-group__label">
           <TranscriptWorkPhaseGroupLabel
+            activeLabelSuffix={props.activeLabelSuffix}
             activeStartedAt={props.activeStartedAt}
             activeVerb={props.activeVerb}
             label={props.label}
@@ -139,6 +144,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
               desktopApi={props.desktopApi}
               imagePart={image}
               imageNumber={index + 1}
+              layoutMode="strip"
               onOpenImage={props.onOpenImage}
             />
           ))}
@@ -151,6 +157,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
 TranscriptWorkPhaseGroup.displayName = "TranscriptWorkPhaseGroup";
 
 function TranscriptWorkPhaseGroupLabel(props: {
+  activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
   label: string;
@@ -175,7 +182,7 @@ function TranscriptWorkPhaseGroupLabel(props: {
     return props.label;
   }
 
-  return `${props.activeVerb ?? "Working"} for ${formatElapsedMs(now - props.activeStartedAt)}`;
+  return `${props.activeVerb ?? "Working"} for ${formatElapsedMs(now - props.activeStartedAt)}${props.activeLabelSuffix ?? ""}`;
 }
 
 function renderEntry(params: {

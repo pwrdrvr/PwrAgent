@@ -17,12 +17,16 @@ type HastLikeNode = {
 // combining marks (`\p{M}`, NSM), Arabic-Indic / Extended Arabic-Indic digits
 // (AN/EN), neutral punctuation (CS/ET/ON), and noncharacter/unassigned gaps.
 const STRONG_RTL_CHAR_RE =
+  // Combining marks in these ranges are excluded by the lookahead.
+  // eslint-disable-next-line no-misleading-character-class
   /[\u200f\u061c]|(?!\p{M})(?:[\u0590-\u05ff\u0608\u060b\u060d\u0610-\u065f\u066d-\u06dc\u06df-\u06e8\u06ea-\u06ef\u06fa-\u07f5\u07fa-\u088f\u0892-\u08e1\u08e3-\u08ff\ufb1d-\ufb28\ufb2a-\ufbc2\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfc\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}])/u;
 
 // Any strong directional character: LRM (U+200E), RLM (U+200F), ALM (U+061C),
 // Unicode letters & letter-numbers (`\p{L}`, `\p{Nl}` such as Roman numerals),
 // or strong RTL punctuation/digits matched by `STRONG_RTL_CHAR_RE`.
 const FIRST_STRONG_CHAR_RE =
+  // Combining marks in these ranges are excluded by the lookahead.
+  // eslint-disable-next-line no-misleading-character-class
   /[\u200e\u200f\u061c]|[\p{L}\p{Nl}]|(?!\p{M})(?:[\u0590-\u05ff\u0608\u060b\u060d\u0610-\u065f\u066d-\u06dc\u06df-\u06e8\u06ea-\u06ef\u06fa-\u07f5\u07fa-\u088f\u0892-\u08e1\u08e3-\u08ff\ufb1d-\ufb28\ufb2a-\ufbc2\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfc\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}])/u;
 
 // Cap per-call container scans so streaming large neutral/numeric-only tables,

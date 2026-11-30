@@ -623,4 +623,67 @@ describe("AI provider gauge peek", () => {
     });
     expect(screen.getByRole("tabpanel", { name: /^Details/ })).toBeInTheDocument();
   });
+
+  it("shows the remote machine indicator in the peek when viewing a remote peer", async () => {
+    mockLayout();
+    render(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={BACKENDS}
+        providerHost={{ remoteLabel: "M4 Mini" }}
+        pinned={false}
+        thread={thread}
+        onActiveTabChange={vi.fn()}
+      />,
+    );
+
+    const card = await openPeek();
+    expect(card.querySelector(".provider-peek__host")).toHaveTextContent("RemoteM4 Mini");
+  });
+
+  it("omits the remote machine indicator in the peek for local providers", async () => {
+    renderPanel();
+    const card = await openPeek();
+    expect(card.querySelector(".provider-peek__host")).toBeNull();
+  });
+
+  it("does not leak a latched Individual cap from a remote machine to the local machine", async () => {
+    mockLayout();
+    const remoteBackends = [
+      backend("codex", "OpenAI", [
+        { name: "Weekly limit", usedPercent: 20, windowMinutes: 10_080 },
+        { name: "Individual limit", usedPercent: 90 },
+      ]),
+    ];
+    const localBackends = [
+      backend("codex", "OpenAI", [
+        { name: "Weekly limit", usedPercent: 20, windowMinutes: 10_080 },
+        { name: "Individual limit", usedPercent: 65 },
+      ]),
+    ];
+    const view = render(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={remoteBackends}
+        providerHost={{ remoteLabel: "M4 Mini" }}
+        pinned={false}
+        thread={thread}
+        onActiveTabChange={vi.fn()}
+      />,
+    );
+
+    const remoteCard = await openPeek();
+    expect(remoteCard).toHaveTextContent("Individual");
+
+    view.rerender(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={localBackends}
+        pinned={false}
+        thread={thread}
+        onActiveTabChange={vi.fn()}
+      />,
+    );
+    expect(peek()).not.toHaveTextContent("Individual");
+  });
 });

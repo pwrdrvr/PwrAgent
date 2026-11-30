@@ -189,7 +189,7 @@ export function createCodexAppServerGenerationPool(
   let status: Omit<CodexAppServerGenerationStatus, "current" | "draining"> = {};
 
   const invoke = (client: CodexAppServerClient, method: Method, args: unknown[]): unknown =>
-    (client[method] as Callback).apply(client, args);
+    Reflect.apply(client[method] as Callback, client, args);
   const live = (): Generation[] => generations.filter((generation) => generation.state !== "retired");
   // Clients a call may reach: an exited one would start its process again.
   const serving = (): Generation[] => live().filter((generation) => generation.state !== "exited");

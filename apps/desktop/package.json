@@ -1,7 +1,7 @@
 {
   "name": "@pwragent/desktop",
   "productName": "PwrAgent",
-  "version": "1.5.2",
+  "version": "1.6.0-prerelease.2",
   "private": true,
   "description": "Thread-centric coding agent desktop app",
   "homepage": "https://pwragent.ai",
@@ -67,7 +67,7 @@
     "@fontsource/geist-mono": "^5.3.0",
     "@fontsource/geist-sans": "^5.3.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "@napi-rs/canvas": "1.1.1",
+    "@napi-rs/canvas": "1.2.0",
     "@octokit/graphql": "^9.0.3",
     "@peculiar/x509": "^2.0.0",
     "@pwragent/agent-tools": "workspace:*",
@@ -97,7 +97,11 @@
     "@tiptap/starter-kit": "^3.22.5",
     "@tiptap/suggestion": "^3.22.5",
     "@xterm/addon-fit": "0.12.0-beta.333",
+    "@xterm/addon-search": "0.17.0-beta.331",
     "@xterm/addon-serialize": "0.15.0-beta.331",
+    "@xterm/addon-unicode11": "0.10.0-beta.331",
+    "@xterm/addon-web-links": "0.13.0-beta.331",
+    "@xterm/addon-webgl": "0.20.0-beta.330",
     "@xterm/headless": "6.1.0-beta.335",
     "@xterm/xterm": "6.1.0-beta.337",
     "abort-controller": "3.0.0",
@@ -159,8 +163,8 @@
     "vite": "^8.3.1"
   },
   "optionalDependencies": {
-    "@napi-rs/canvas-darwin-arm64": "1.1.1",
-    "@napi-rs/canvas-darwin-x64": "1.1.1",
-    "@napi-rs/canvas-win32-x64-msvc": "1.1.1"
+    "@napi-rs/canvas-darwin-arm64": "1.2.0",
+    "@napi-rs/canvas-darwin-x64": "1.2.0",
+    "@napi-rs/canvas-win32-x64-msvc": "1.2.0"
   }
 }

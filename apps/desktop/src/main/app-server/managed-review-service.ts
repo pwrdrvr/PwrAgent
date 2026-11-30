@@ -1,3 +1,14 @@
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+} from "@pwragent/shared/provider-automation-policy";
+import {
+  ProviderAutomationRestrictedError,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
+import type { RegistryHandlers } from "./backend-registry-handlers";
+import { buildReviewRedirectTodoInput } from "./provider-automation-todo-redirect";
 import type { ReviewStartOwner } from "./registry-turn-state";
 import type { TurnEventDelivery, TurnEventObserver } from "./turn-event-observer";
 import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } from "./backend-registry-notifications";
@@ -166,6 +177,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   readonly reservedAcpStartThreadKeys: Set<string>;
   readonly runtimeInstanceId: string;
   readonly threadInfoStore: ThreadInfoStore;
+  readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly tokenMiserService: TokenMiserService | undefined;
   readonly tokenMiserStore: TokenMiserStore | undefined;
@@ -697,6 +709,26 @@ export class ManagedReviewService {
     // thread reviewing itself otherwise failed the model check against the
     // Codex catalog, which named the wrong problem.
     this.assertReviewBackendSupported(reviewBackend);
+    // Automated/post-turn reviews (scheduled by an agent tool or Factory branch
+    // review) must honor the target reviewer's automation policy. Direct
+    // operator clicks (/review, To-Do Start review) omit both markers and pass.
+    if (turnAttribution || pinnedBranchReview) {
+      const callerOrigin = pinnedBranchReview ? "factory" : "review_agent";
+      const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
+        provider: reviewBackend,
+        callerOrigin,
+      });
+      if (reviewPolicy.decision === "require_human_dispatch") {
+        backendRegistryLog.warn("blocked automated managed review targeting restricted provider", {
+          callerOrigin,
+          parentBackend: params.backend,
+          parentThreadId: params.threadId,
+          reviewBackend,
+          reason: reviewPolicy.reason,
+        });
+        throw new ProviderAutomationRestrictedError(reviewPolicy);
+      }
+    }
     if (params.runMode !== undefined && ![
       "codex-sub-agent", "pwragent-sub-agent",
     ].includes(params.runMode)) {
@@ -1157,7 +1189,9 @@ export class ManagedReviewService {
           input: [{
             type: "text",
             text: buildManagedReviewPrompt(params.target, {
-              candidateLedger, pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              candidateLedger,
+              pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              antigravitySandbox: params.backend === "acp:antigravity",
             }),
           }],
           model: params.modelSettings.model,
@@ -2495,6 +2529,64 @@ export class ManagedReviewService {
         return threadOrchestrationFailure(
           "unsupported_backend",
           `${backend} cannot run reviews, and no other installed provider can run one for this thread.`,
+        );
+      }
+      const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
+        provider: reviewBackend,
+        callerOrigin: "review_agent",
+      });
+      if (reviewPolicy.decision === "require_human_dispatch") {
+        const reason =
+          reviewPolicy.reason
+          ?? formatProviderAutomationRestrictionReason({ provider: reviewBackend });
+        backendRegistryLog.warn("blocked agent start_review targeting restricted provider", {
+          backend,
+          reviewBackend,
+          threadId,
+          reason,
+        });
+        const todoHandler = this.host().threadTodoHandler;
+        if (todoHandler) {
+          try {
+            const created = await todoHandler.add(
+              { backend, threadId },
+              buildReviewRedirectTodoInput({
+                reviewBackend,
+                target,
+                reason,
+              }),
+            );
+            const providerLabel = providerAutomationDisplayName(reviewBackend);
+            return {
+              ok: true,
+              data: {
+                redirectedToTodo: true,
+                disposition: "redirected_to_todo",
+                backend,
+                threadId,
+                reviewBackend,
+                reason,
+                message: `${providerLabel} (${reviewBackend}) requires direct operator dispatch, so PwrAgent did not schedule an automated review. Created start_review to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to launch directly.`,
+                todo: {
+                  id: created.todo.id,
+                  title: created.todo.title,
+                  actionType: "start_review",
+                },
+              },
+            };
+          } catch (todoError) {
+            backendRegistryLog.warn("could not create redirect start_review to-do card", {
+              backend,
+              reviewBackend,
+              threadId,
+              error: todoError instanceof Error ? todoError.message : String(todoError),
+            });
+          }
+        }
+        return threadOrchestrationFailure(
+          PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+          `${reason} Raise a start_review to-do card or choose an unrestricted review provider.`,
+          { backend, reviewBackend, threadId },
         );
       }
       if (reviewBackend === "acp:antigravity" && configMode && sessionMode && configMode !== sessionMode) {
