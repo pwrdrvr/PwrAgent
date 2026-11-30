@@ -185,8 +185,10 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
   owner.registry = fixture.registry;
   const { registry, workspace } = fixture;
   const { settleLocalDirectoryUnpinned } = await import("../app-server/thread-settle-service");
+  const { undoLocalThreadPlacement } = await import("../app-server/thread-placement-undo");
   const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
   const counts: number[] = [];
+  const undoCounts: number[] = [];
   for (const size of [2, 4, 8]) {
     let threadId = "";
     for (let count = 0; count < size; count += 1) ({ threadId } = await registry.startThread({ backend: "codex", cwd: workspace }));
@@ -203,9 +205,20 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
     expect(settled.settled).toBe(size);
     counts.push(events.filter((method) => method === "thread/settled/updated" || method === "navigation/thread/seen"
       || method === "navigation/directory/seen").length);
+    events.length = 0;
+    expect(settled.undoToken).toBeDefined();
+    const stopUndo = registry.onEvent((event) => { events.push(event.notification.method); });
+    const undone = await undoLocalThreadPlacement([settled.undoToken!]);
+    stopUndo();
+    expect(undone.restored).toHaveLength(size);
+    expect(undone.skipped).toBe(0);
+    expect(await undoLocalThreadPlacement([settled.undoToken!])).toEqual({ restored: [], skipped: 1 });
+    undoCounts.push(events.filter((method) => method === "thread/settled/updated").length);
+    await settleLocalDirectoryUnpinned({ directoryKey: directoryKey!, threads: preview.candidates });
   }
   // Constant in the number of threads settled.
   expect(counts).toEqual([2, 2, 2]);
+  expect(undoCounts).toEqual([1, 1, 1]);
 });
 
 it("unsubscribes a settled Codex thread only while the owner has no pending approval", async () => {

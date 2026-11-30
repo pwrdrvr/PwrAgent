@@ -9,6 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   readSetThreadSettledRequest,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementResponse,
   readSettleDirectoryUnpinnedRequest,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
@@ -879,6 +881,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
   settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
   /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  undoThreadPlacementV1?(tokens: string[]): Promise<UndoThreadPlacementResponse>;
   setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
@@ -1656,6 +1659,13 @@ export function registerFederationBackendHandlers(params: {
       const request = readSettleDirectoryUnpinnedRequest(envelope.params);
       if (!request) throw new Error("Invalid Settle Unpinned request.");
       return await params.backend.settleDirectoryUnpinnedV1!(request);
+    });
+  }
+  if (params.backend.undoThreadPlacementV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.undoThreadPlacementV1, async (envelope) => {
+      const tokens = readUndoThreadPlacementTokens(envelope.params);
+      if (!tokens) throw new Error("Invalid thread Undo request.");
+      return await params.backend.undoThreadPlacementV1!(tokens);
     });
   }
   if (params.backend.setThreadSnoozeV1) {
@@ -2924,6 +2934,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
   ): Promise<SettleDirectoryUnpinnedResponse> {
     return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
+  }
+
+  async undoThreadPlacementV1(tokens: string[]): Promise<UndoThreadPlacementResponse> {
+    return await this.rpc.request<UndoThreadPlacementResponse>({
+      method: FEDERATION_BACKEND_METHODS.undoThreadPlacementV1,
+      params: tokens,
+    });
   }
 
   async setThreadSnoozeV1(

@@ -41,6 +41,23 @@ import { FEDERATION_MAX_FRAME_BYTES } from "../federation/federation-transport";
 import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
 
 describe("federation backend bridge", () => {
+  it("validates and forwards one batch of placement Undo tokens to its owner", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    router.registerConnection({ peerId: "viewer", capabilities: ["thread_navigation"],
+      sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+    const receipt = "00000000-0000-4000-8000-000000000001";
+    const undoThreadPlacementV1 = vi.fn(async () => ({ restored: [{ backend: "codex", threadId: "a" }], skipped: 0 }));
+    registerFederationBackendHandlers({ router, backend: { undoThreadPlacementV1 } as unknown as FederationBackendOperations });
+    const client = new FederationRemoteBackendClient(rpc);
+    await expect(client.undoThreadPlacementV1(["invalid"])).rejects.toThrow();
+    await expect(client.undoThreadPlacementV1([receipt, receipt])).resolves.toEqual({
+      restored: [{ backend: "codex", threadId: "a" }], skipped: 0,
+    });
+    expect(undoThreadPlacementV1).toHaveBeenCalledExactlyOnceWith([receipt]);
+  });
+
   it("passes the viewer's PR merge deadline from the envelope to the owner", async () => {
     const now = Date.now();
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES, now: () => now });

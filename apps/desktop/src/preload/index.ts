@@ -1,4 +1,6 @@
 import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
   SetThreadSettledRequest,
   SetThreadSettledResponse,
   SettleDirectoryUnpinnedRequest,
@@ -1376,6 +1378,8 @@ import {
   NAVIGATION_SET_THREAD_JOB_MONITOR_CREATION_CHANNEL,
   NAVIGATION_SET_THREAD_PIN_CHANNEL,
   NAVIGATION_SET_THREAD_SETTLED_CHANNEL,
+  NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL,
+  WINDOW_UNDO_THREAD_ACTION_CHANNEL,
   NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL,
   NAVIGATION_SET_THREAD_SNOOZE_CHANNEL,
   NAVIGATION_SET_THREAD_REACTION_CHANNEL,
@@ -3468,6 +3472,8 @@ const desktopApi = Object.freeze({
     request: SetThreadPinRequest,
   ): Promise<SetThreadPinResponse> =>
     await ipcRenderer.invoke(NAVIGATION_SET_THREAD_PIN_CHANNEL, request),
+  undoThreadPlacement: async (request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL, request),
   setThreadSettled: async (
     request: SetThreadSettledRequest,
   ): Promise<SetThreadSettledResponse> =>
@@ -3945,6 +3951,11 @@ const desktopApi = Object.freeze({
     return () => {
       ipcRenderer.off(WINDOW_OPEN_SETTINGS_CHANNEL, listener);
     };
+  },
+  onUndoThreadActionRequested: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener);
+    return () => { ipcRenderer.off(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener); };
   },
   onOpenMainViewRequested: (
     callback: (view: WindowOpenMainViewRequest) => void,

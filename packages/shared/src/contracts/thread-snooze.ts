@@ -281,6 +281,7 @@ export type SetThreadSnoozeResponse = {
   snoozedAt?: number;
   /** Present when the owner refused the request (for example, a wake time in the past). */
   refusal?: ThreadSnoozeRefusal;
+  undoToken?: string;
 };
 
 const isBackend = (value: unknown): value is AppServerBackendKind =>

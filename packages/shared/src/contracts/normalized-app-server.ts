@@ -1460,9 +1460,14 @@ export type ResolveMissingCodexThreadsResponse = {
   failedThreadIds: ThreadIdentifier[];
 };
 
+export const ARCHIVE_UNDO_SUPERSEDED_MESSAGE = "This archive was already undone or the thread was archived again.";
+
 export type RestoreThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  federationTarget?: FederationTarget;
+  /** Undo may only restore the archive that created its entry. */
+  expectedArchivedAt?: number;
 };
 
 export type RestoreThreadWorktreeResult = {

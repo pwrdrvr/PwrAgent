@@ -3481,6 +3481,8 @@ export type SetRemoteThreadLocalPinRequest = {
   ref: FederatedThreadRef;
   /** Rank within the viewer's pinned section. Null/undefined removes it. */
   pinnedRank?: string | null;
+  /** Compare the viewer's current rank before applying a delayed action. */
+  expectedPinnedRank?: string | null;
   /** Owner appends a new pin after its complete order; false removes it. */
   pinned?: boolean;
 };
@@ -3488,6 +3490,8 @@ export type SetRemoteThreadLocalPinRequest = {
 export type SetRemoteThreadLocalPinResponse = {
   ref: FederatedThreadRef;
   pinnedRank?: string;
+  /** Whether the compare-and-set changed the pin, when an expected rank was supplied. */
+  applied?: boolean;
 };
 
 export type AddRemoteThreadPinRequest = {

@@ -1,4 +1,6 @@
 import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
   SetThreadSettledRequest,
   SetThreadSettledResponse,
   SettleDirectoryUnpinnedRequest,
@@ -2011,6 +2013,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setThreadPin?: (
     request: SetThreadPinRequest
   ) => Promise<SetThreadPinResponse>;
+  undoThreadPlacement?: (request: UndoThreadPlacementRequest) => Promise<UndoThreadPlacementResponse>;
   setThreadSettled?: (
     request: SetThreadSettledRequest,
   ) => Promise<SetThreadSettledResponse>;
@@ -2479,6 +2482,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Main → renderer push: fires from View → Search Threads and View →
    * Automations, naming the screen to show.
    */
+  onUndoThreadActionRequested?: (callback: () => void) => () => void;
   onOpenMainViewRequested?: (
     callback: (view: WindowOpenMainViewRequest) => void,
   ) => () => void;

@@ -437,6 +437,9 @@ import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins, rejectNonUserDirectoryKey } from "./local-directory-pins";
 import {
   THREAD_SETTLE_FEDERATION_CAPABILITY,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementRequest,
+  type UndoThreadPlacementResponse,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
   type SettleDirectoryUnpinnedRequest,
@@ -448,6 +451,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
+import { undoLocalThreadPlacement } from "./thread-placement-undo";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
@@ -1859,9 +1863,13 @@ class DesktopAppServerService {
   async restoreThread(
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
+    const { federationTarget, ...ownerRequest } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await getDesktopFederationRuntime().remoteBackend(federationTarget).restoreThread(ownerRequest);
+    }
     const backend = request.backend ?? "codex";
     const response = await getDesktopBackendRegistry().restoreThread({
-      ...request,
+      ...ownerRequest,
       backend,
     });
 
@@ -8294,6 +8302,16 @@ class DesktopAppServerService {
     return response;
   }
 
+  async undoThreadPlacement(request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> {
+    const tokens = readUndoThreadPlacementTokens(request?.tokens);
+    if (!tokens) throw new Error("Invalid thread Undo request.");
+    const { federationTarget } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await remoteSettleOwner(federationTarget).undoThreadPlacementV1(tokens);
+    }
+    return await undoLocalThreadPlacement(tokens);
+  }
+
   /** Settle Unpinned…: preview, then settle the confirmed list, on the project's owner. */
   async settleDirectoryUnpinned(request: SettleDirectoryUnpinnedRequest): Promise<SettleDirectoryUnpinnedResponse> {
     rejectNonUserDirectoryKey(request.directoryKey);
@@ -8792,7 +8810,9 @@ class DesktopAppServerService {
       ref: request.ref,
       pinned: request.pinned,
       pinnedRank: request.pinnedRank,
+      expectedPinnedRank: request.expectedPinnedRank,
     });
+    if (result.applied === false) return { ref: request.ref, ...result };
     await getDesktopBackendRegistry().publishLocalEvent({
       backend: request.ref.backend,
       notification: {
@@ -8805,7 +8825,10 @@ class DesktopAppServerService {
         },
       },
     });
-    return { ref: request.ref, pinnedRank: result.pinnedRank };
+    return {
+      ref: request.ref, pinnedRank: result.pinnedRank,
+      ...(result.applied === true ? { applied: true } : {}),
+    };
   }
 
   async jumpSearchRemoteThreads(

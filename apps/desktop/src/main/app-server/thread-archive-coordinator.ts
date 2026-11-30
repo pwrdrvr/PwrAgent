@@ -1,3 +1,4 @@
+import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
 import type { RegistryHostPorts } from "./registry-host-ports";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { RegistryHandlers } from "./backend-registry-handlers";
@@ -2361,6 +2362,15 @@ export class ThreadArchiveCoordinator {
 
   private async restoreThreadWithoutLifecycleLock(request: RestoreThreadRequest): Promise<RestoreThreadResponse> {
     const backend = request.backend ?? "codex";
+    if (request.expectedArchivedAt !== undefined) {
+      const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId: request.threadId });
+      const archivedAt = overlay?.archiveTombstonedAt ?? overlay?.archiveRetentionStartedAt;
+      if ((archivedAt ?? -Infinity) > request.expectedArchivedAt
+        || (overlay?.archiveRestoredAt ?? -Infinity) > request.expectedArchivedAt
+        || (archivedAt === undefined && overlay?.archiveRestoredAt === request.expectedArchivedAt)) {
+        throw new Error(ARCHIVE_UNDO_SUPERSEDED_MESSAGE);
+      }
+    }
     if (backend === "claude") {
       const archivedThread = (await this.context.providers.claude.listThreads({ archived: true })).find((thread) => thread.id === request.threadId);
       if (!archivedThread) throw new Error("Archived Claude thread metadata was not found.");

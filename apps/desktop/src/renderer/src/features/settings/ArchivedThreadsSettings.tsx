@@ -18,6 +18,7 @@ import {
   type AppServerBackendKind,
   type AppServerThreadSummary,
   type ArchiveThreadCleanupResult,
+  type ArchiveThreadResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { ArchivePolicySettings } from "./ArchivePolicySettings";
 import { SearchIcon } from "../../icons";
@@ -82,6 +83,7 @@ export function ArchivedThreadsSettings(props: {
   onWriteConfig?: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
   desktopApi?: DesktopApi;
   onOpenThread?: (target: OpenThreadTarget) => void;
+  onThreadArchived?: (response: ArchiveThreadResponse, title: string, onRestored: () => void) => void;
 }) {
   const [state, setState] = useState<ArchivedThreadsState>({
     loading: true,
@@ -263,6 +265,10 @@ export function ArchivedThreadsSettings(props: {
       });
       const cleanupNotice = describeArchiveCleanup(response.cleanup);
       setRowAction(threadKey, cleanupNotice ? { notice: cleanupNotice } : undefined);
+      props.onThreadArchived?.(response, thread.title, () => {
+        setRestoredThreads((current) => new Map(current).set(threadKey, thread));
+        setRowAction(threadKey, undefined);
+      });
     } catch (error) {
       setRowAction(threadKey, {
         error: `Archive failed: ${errorMessage(error)}`,
