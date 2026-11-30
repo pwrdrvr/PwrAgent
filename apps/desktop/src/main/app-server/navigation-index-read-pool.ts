@@ -26,9 +26,9 @@ export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: numb
     threads: [],
     directories: [],
     inputRequestThreadKeys: [],
-    approvalRequestThreadKeys: [],
-    userInputRequestThreadKeys: [],
-    openQuestionThreadKeys: [],
+    ...(index.approvalRequestThreadKeys ? { approvalRequestThreadKeys: [] } : {}),
+    ...(index.userInputRequestThreadKeys ? { userInputRequestThreadKeys: [] } : {}),
+    ...(index.openQuestionThreadKeys ? { openQuestionThreadKeys: [] } : {}),
     ...(index.stacks ? { stacks: [] } : {}),
   }));
   for (const [offset, stack] of (index.stacks ?? []).entries()) {
