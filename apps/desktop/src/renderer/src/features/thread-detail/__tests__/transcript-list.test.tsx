@@ -6370,8 +6370,10 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
+    expect(screen.getByText("Run command")).toBeInTheDocument();
     expect(screen.getByText(/Network access is required/)).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
+    expect(screen.queryByText("item/commandExecution/requestApproval")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view dive"
     );
@@ -6399,14 +6401,14 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Kimi Code CLI wants to run Bash/)).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.getByText("Kimi Code CLI wants to run Bash")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "node --version && pnpm --version"
     );
   });
 
-  it("renders a durable command prefix as a secondary, structured action", () => {
+  it("renders a durable command prefix inside the overflow menu as a structured action", () => {
     render(
       <TranscriptList
         entries={[]}
@@ -6440,18 +6442,18 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    const action = screen.getByRole("button", {
+    expect(screen.getByRole("button", { name: "Decline" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+
+    const action = screen.getByRole("menuitem", {
       name: "Always allow prefix: python -m unittest package.tests.test_first package.tests.test_second",
     });
-    expect(action).toHaveClass("button--ghost", "transcript-request__action--detailed");
-    expect(action).not.toHaveClass("button--primary");
-    expect(action.querySelector(".transcript-request__action-label")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-label")).toHaveTextContent(
       "Always allow prefix"
     );
-    expect(action.querySelector(".transcript-request__action-detail")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).toHaveTextContent(
       "python -m unittest package.tests.test_first package.tests.test_second"
     );
-    expect(screen.getByRole("button", { name: "Decline" })).toBeInTheDocument();
   });
 
   it("keeps a Windows durable command prefix bounded and leads with the command", () => {
@@ -6487,22 +6489,22 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    const action = screen.getByRole("button", {
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const action = screen.getByRole("menuitem", {
       name: `Always allow prefix: ${powershell} -Command ${command}`,
     });
-    expect(action).toHaveClass("button--ghost", "transcript-request__action--detailed");
-    expect(action.querySelector(".transcript-request__action-label")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-label")).toHaveTextContent(
       "Always allow prefix"
     );
-    expect(action.querySelector(".transcript-request__action-detail")).toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).toHaveTextContent(
       command
     );
-    expect(action.querySelector(".transcript-request__action-detail")).not.toHaveTextContent(
+    expect(action.querySelector(".transcript-request__menu-item-detail")).not.toHaveTextContent(
       powershell
     );
   });
 
-  it("derives Kimi approval commands from prompt text when command is a shell title", () => {
+  it("derives Kimi approval commands from prompt text when command is a shell title without duplicating it", () => {
     const { container } = render(
       <TranscriptList
         entries={[]}
@@ -6522,8 +6524,9 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Requesting approval to Running: npm view pnpm/)).toBeInTheDocument();
+    const card = screen.getByRole("group", { name: "Pending approval" });
+    expect(card).toBeInTheDocument();
+    expect(screen.queryByText(/Requesting approval to Running:/)).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view pnpm"
     );
@@ -6559,7 +6562,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText("Command:")).toBeInTheDocument();
+    expect(screen.queryByText("Command:")).not.toBeInTheDocument();
     expect(container.querySelector(".transcript-request pre code")).toHaveTextContent(
       "npm view dive"
     );
@@ -6589,9 +6592,11 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
+    expect(screen.getByText("Edit file")).toBeInTheDocument();
     expect(screen.getByText(/Write access is required/)).toBeInTheDocument();
-    expect(screen.getByText(/File: \.github\/PULL_REQUEST_TEMPLATE\.md/)).toBeInTheDocument();
-    expect(screen.getByText(/Write root: \./)).toBeInTheDocument();
+    expect(screen.getByText(".github/PULL_REQUEST_TEMPLATE.md")).toBeInTheDocument();
+    expect(screen.getByText("Write root")).toBeInTheDocument();
+    expect(screen.getByText(".")).toBeInTheDocument();
   });
 
   it("shows file-change approval context carried by the request before activity exists", () => {
@@ -6625,7 +6630,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/File: \/Users\/fixture-user\/fixtureuser_rocks\.txt/)).toBeInTheDocument();
+    expect(screen.getByText("/Users/fixture-user/fixtureuser_rocks.txt")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
     expect(
       screen.getByText(
@@ -6664,7 +6669,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(
-      screen.getByText(/File: breakfasts\\eggs\\sunny-side-up\.md/),
+      screen.getByText("breakfasts\\eggs\\sunny-side-up.md"),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /diff/ })).not.toBeInTheDocument();
   });
@@ -6700,7 +6705,7 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(
-      screen.getByText(/File: breakfasts\\eggs\\sunny-side-up\.md/),
+      screen.getByText("breakfasts\\eggs\\sunny-side-up.md"),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /Hide diff.*\+2.*-0/ }),
@@ -6752,8 +6757,9 @@ Implementation notes remain in a readable bubble.`;
     );
 
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
-    expect(screen.getByText(/Action: add/)).toBeInTheDocument();
-    expect(screen.getByText(/File: pwragent-pr-refresh-body\.md/)).toBeInTheDocument();
+    expect(screen.getByText("Create file")).toBeInTheDocument();
+    expect(screen.getByText("add")).toBeInTheDocument();
+    expect(screen.getByText("pwragent-pr-refresh-body.md")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
     expect(screen.getByText(/Draft PR body/)).toBeInTheDocument();
   });

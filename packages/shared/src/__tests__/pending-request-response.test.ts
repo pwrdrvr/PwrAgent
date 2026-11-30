@@ -5,6 +5,7 @@ import {
   buildPendingRequestApprovalContext,
   buildPendingRequestResponse,
   formatApprovalPath,
+  pendingRequestNeedsTranscriptEntries,
 } from "../pending-request-response";
 
 function createRequest(
@@ -670,5 +671,57 @@ describe("item/permissions/requestApproval responses (PWR-247)", () => {
       permissions: {},
       scope: "turn",
     });
+  });
+
+  it("reports whether a pending approval needs transcript entries to infer files", () => {
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: "thread-1", requestId: "req-cmd", command: "pnpm test" },
+        }),
+      ),
+    ).toBe(false);
+
+    // Empty or pathless file-change arrays still require transcript activity fallback.
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: { threadId: "thread-1", requestId: "req-empty", changes: [], files: [{}] },
+        }),
+      ),
+    ).toBe(true);
+
+    // Embedded approval context files and item.changes satisfy file context without transcript entries.
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: {
+            threadId: "thread-1",
+            requestId: "req-embedded",
+            _pwragentApprovalContext: {
+              files: [{ path: "/repo/app/src/index.ts", action: "update" }],
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      pendingRequestNeedsTranscriptEntries(
+        createRequest({
+          method: "item/fileChange/requestApproval",
+          params: {
+            threadId: "thread-1",
+            requestId: "req-item-changes",
+            item: {
+              changes: [{ path: "/repo/app/src/app.ts", kind: { type: "update" } }],
+            },
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 });
