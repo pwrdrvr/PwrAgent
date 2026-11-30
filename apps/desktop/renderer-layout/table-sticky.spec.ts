@@ -94,7 +94,11 @@ test("drives sticky markdown table headers on the compositor thread without JS s
   expect(ltrAfterWheel.th1TopDelta).toBeLessThan(1.5);
 
   // Append streamed rows and scroll to the table's bottom to confirm ResizeObserver
-  // updates `--table-sticky-max-y` without header overhang.
+  // grows `--table-sticky-max-y` so the header clamps flush to the new bottom.
+  const maxYBefore = await page.evaluate(() => {
+    const wrap = document.querySelector<HTMLElement>('[data-section="ltr-table"] .thread-markdown__table-wrap')!;
+    return Number.parseFloat(wrap.style.getPropertyValue("--table-sticky-max-y"));
+  });
   await page.evaluate(() => window.tableStickyFixture?.render({ ltrRows: 24 }));
   const ltrBottom = await page.evaluate(async () => {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -110,12 +114,15 @@ test("drives sticky markdown table headers on the compositor thread without JS s
     const tableRect = table.getBoundingClientRect();
     const th0Rect = table.querySelector<HTMLElement>("thead th:first-child")!.getBoundingClientRect();
     return {
+      maxYAfter: Number.parseFloat(wrap.style.getPropertyValue("--table-sticky-max-y")),
       overhang: th0Rect.bottom - tableRect.bottom,
       phantomVerticalScroll: tableScroll.scrollHeight - tableScroll.clientHeight,
       stickyYVar: wrap.style.getPropertyValue("--table-sticky-y"),
     };
   });
   expect(ltrBottom.stickyYVar).toBe("");
+  expect(ltrBottom.maxYAfter).toBeGreaterThan(maxYBefore + 100);
+  expect(ltrBottom.overhang).toBeGreaterThanOrEqual(-1.5);
   expect(ltrBottom.overhang).toBeLessThanOrEqual(0.5);
   expect(ltrBottom.phantomVerticalScroll).toBeLessThanOrEqual(1);
 

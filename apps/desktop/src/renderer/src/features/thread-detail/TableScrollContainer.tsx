@@ -223,6 +223,7 @@ type ScrollAncestorCoordinator = {
     exitedWraps?: ReadonlyArray<HTMLDivElement>,
   ) => void;
   teardown: () => void;
+  unobserveWrap: (wrap: HTMLDivElement) => void;
   visibleTables: Set<StickyRegistration>;
   wrapToRegistration: Map<Element, StickyRegistration>;
 };
@@ -400,8 +401,8 @@ function getOrCreateScrollAncestorCoordinator(
     targetSubset?: Iterable<StickyRegistration>,
     exitedWraps?: ReadonlyArray<HTMLDivElement>,
   ): void => {
-    const targets = targetSubset ? Array.from(targetSubset) : Array.from(resolveTargets());
-    if (targets.length === 0) {
+    const initialTargets = targetSubset ? Array.from(targetSubset) : Array.from(resolveTargets());
+    if (initialTargets.length === 0) {
       if (exitedWraps) {
         for (const wrap of exitedWraps) {
           clearStickyHeader(wrap);
@@ -412,6 +413,22 @@ function getOrCreateScrollAncestorCoordinator(
 
     // Phase 1: batch all DOM geometry reads together (no interleaved writes).
     const viewport = measureViewport();
+    // If vertical scrollability flipped during a subset sync (for example a
+    // second table entering or resizing made a short container scrollable, or
+    // shrinking one table made it non-scrollable), widen to all visible tables
+    // so previously visible tables are never stranded with stale timeline state.
+    let targets = initialTargets;
+    if (
+      targetSubset
+      && lastKnownCanScrollY !== undefined
+      && lastKnownCanScrollY !== viewport.canScrollY
+    ) {
+      const widened = new Set<StickyRegistration>(resolveTargets());
+      for (const registration of initialTargets) {
+        widened.add(registration);
+      }
+      targets = Array.from(widened);
+    }
     lastKnownCanScrollY = viewport.canScrollY;
     const pending: Array<{
       state: StickyHeaderState;
@@ -640,13 +657,17 @@ function getOrCreateScrollAncestorCoordinator(
       for (const entry of entries) {
         if (entry.target === scrollAncestor) {
           viewportResized = true;
-        } else if (entry.target === observedContentRoot) {
+          continue;
+        }
+        if (entry.target === observedContentRoot) {
           contentRootResized = true;
-        } else {
-          const registration = wrapToRegistration.get(entry.target);
-          if (registration && visibleTables.has(registration)) {
-            resizedVisible.add(registration);
-          }
+        }
+        // Check table registration independently of observedContentRoot so a
+        // table wrap that is also scrollAncestor.firstElementChild still gets
+        // full timeline geometry updates on resize.
+        const registration = wrapToRegistration.get(entry.target);
+        if (registration && visibleTables.has(registration)) {
+          resizedVisible.add(registration);
         }
       }
 
@@ -706,12 +727,18 @@ function getOrCreateScrollAncestorCoordinator(
     if (firstChild === observedContentRoot) {
       return;
     }
-    if (observedContentRoot) {
+    if (observedContentRoot && !wrapToRegistration.has(observedContentRoot)) {
       resizeObserver.unobserve(observedContentRoot);
     }
     observedContentRoot = firstChild && firstChild !== scrollAncestor ? firstChild : null;
     if (observedContentRoot) {
       resizeObserver.observe(observedContentRoot);
+    }
+  };
+
+  const unobserveWrap = (wrap: HTMLDivElement): void => {
+    if (wrap !== observedContentRoot) {
+      resizeObserver?.unobserve(wrap);
     }
   };
 
@@ -723,6 +750,7 @@ function getOrCreateScrollAncestorCoordinator(
     scrollAncestor,
     syncGeometry,
     teardown,
+    unobserveWrap,
     visibleTables,
     wrapToRegistration,
   };
@@ -770,9 +798,11 @@ function registerStickyTable(
     coordinator.visibleTables.delete(registration);
     coordinator.wrapToRegistration.delete(wrap);
     coordinator.intersectionObserver?.unobserve(wrap);
-    coordinator.resizeObserver?.unobserve(wrap);
     if (coordinator.allTables.size === 0) {
       coordinator.teardown();
+    } else {
+      coordinator.unobserveWrap(wrap);
+      coordinator.ensureContentRootObserved();
     }
   };
 }

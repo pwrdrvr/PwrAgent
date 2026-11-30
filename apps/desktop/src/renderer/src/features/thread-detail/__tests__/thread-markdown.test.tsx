@@ -6,6 +6,7 @@ import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-renderin
 import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
 import { getCachedSyntaxHighlight } from "../syntax-highlight";
 import { ThreadMarkdown } from "../ThreadMarkdown";
+import { TableScrollContainer } from "../TableScrollContainer";
 import { findMarkdownAnchorTarget } from "../markdown-anchors";
 import { HtmlPreviewPreferencesProvider } from "../../../lib/html-preview-preferences";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
@@ -3523,6 +3524,8 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       for (const wrap of wraps) {
         const origSetAttr = wrap.setAttribute.bind(wrap);
         const origRemoveAttr = wrap.removeAttribute.bind(wrap);
+        const origSetProp = wrap.style.setProperty.bind(wrap.style);
+        const origRemoveProp = wrap.style.removeProperty.bind(wrap.style);
         wrap.setAttribute = (name: string, value: string) => {
           if (recording) trace.push("W");
           return origSetAttr(name, value);
@@ -3530,6 +3533,14 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
         wrap.removeAttribute = (name: string) => {
           if (recording) trace.push("W");
           return origRemoveAttr(name);
+        };
+        wrap.style.setProperty = (name: string, value: string | null) => {
+          if (recording) trace.push("W");
+          return origSetProp(name, value);
+        };
+        wrap.style.removeProperty = (name: string) => {
+          if (recording) trace.push("W");
+          return origRemoveProp(name);
         };
         const table = wrap.querySelector<HTMLTableElement>("table")!;
         const thead = table.querySelector("thead")!;
@@ -3552,56 +3563,90 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       expect(io).toBeDefined();
       expect(stickyRo).toBeDefined();
 
-      // Counterexample 1: duplicate [exit, enter] + mixed exit/enter in one IO batch
-      // must keep all reads before all writes (zero W->R layout thrash).
+      // Counterexample 1a: genuine mixed exit+enter IO batch where an armed table
+      // (wraps[0]) exits while another table (wraps[1]) enters must keep all reads
+      // strictly before all attribute/style writes (zero W->R layout thrash).
       act(() => {
         io.callback(
           [{ isIntersecting: true, target: wraps[0]! } as unknown as IntersectionObserverEntry],
           {} as IntersectionObserver,
         );
       });
+      expect(wraps[0]).toHaveAttribute("data-sticky-timeline", "true");
       trace.length = 0;
       recording = true;
       act(() => {
         io.callback(
           [
             { isIntersecting: false, target: wraps[0]! } as unknown as IntersectionObserverEntry,
-            { isIntersecting: true, target: wraps[0]! } as unknown as IntersectionObserverEntry,
             { isIntersecting: true, target: wraps[1]! } as unknown as IntersectionObserverEntry,
           ],
           {} as IntersectionObserver,
         );
       });
       recording = false;
-      const firstWrite = trace.indexOf("W");
-      const lastRead = trace.lastIndexOf("R");
-      expect(firstWrite).toBeGreaterThan(-1);
-      expect(lastRead).toBeLessThan(firstWrite);
+      const mixedFirstWrite = trace.indexOf("W");
+      const mixedLastRead = trace.lastIndexOf("R");
+      expect(mixedFirstWrite).toBeGreaterThan(-1);
+      expect(mixedLastRead).toBeLessThan(mixedFirstWrite);
+      expect(wraps[0]).not.toHaveAttribute("data-sticky-timeline");
+      expect(wraps[0]!.style.getPropertyValue("--table-sticky-max-y")).toBe("");
+      expect(wraps[1]).toHaveAttribute("data-sticky-timeline", "true");
+
+      // Counterexample 1b: duplicate [exit, enter] for the same table in one IO
+      // batch folds to the final state without W->R thrash or clearing the wrap.
+      trace.length = 0;
+      recording = true;
+      act(() => {
+        io.callback(
+          [
+            { isIntersecting: false, target: wraps[1]! } as unknown as IntersectionObserverEntry,
+            { isIntersecting: true, target: wraps[1]! } as unknown as IntersectionObserverEntry,
+            { isIntersecting: true, target: wraps[0]! } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+      recording = false;
+      const foldFirstWrite = trace.indexOf("W");
+      const foldLastRead = trace.lastIndexOf("R");
+      expect(foldFirstWrite).toBeGreaterThan(-1);
+      expect(foldLastRead).toBeLessThan(foldFirstWrite);
       expect(wraps[0]).toHaveAttribute("data-sticky-timeline", "true");
       expect(wraps[1]).toHaveAttribute("data-sticky-timeline", "true");
 
-      // Counterexample 2: becoming non-scrollable disarms data-sticky-timeline so
-      // Blink does not log inactive-timeline composite failures; becoming scrollable
-      // again re-arms it cleanly.
+      // Counterexample 2 + subset canScrollY flip: when a subset sync (per-table
+      // ResizeObserver or IO enter) observes scrollability flipping, it widens
+      // to all visible tables so previously visible tables are never stranded.
       scrollable = false;
       act(() => {
         stickyRo.callback(
-          [{ target: ancestor } as unknown as ResizeObserverEntry],
+          [{ target: wraps[1]! } as unknown as ResizeObserverEntry],
           {} as ResizeObserver,
         );
       });
       expect(wraps[0]).not.toHaveAttribute("data-sticky-timeline");
       expect(wraps[0]).not.toHaveAttribute("data-sticky-header");
+      expect(wraps[1]).not.toHaveAttribute("data-sticky-timeline");
 
+      // Re-enter wraps[1] after the container becomes scrollable again: the subset
+      // IO sync must widen and re-arm previously visible wraps[0] too.
+      act(() => {
+        io.callback(
+          [{ isIntersecting: false, target: wraps[1]! } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
       scrollable = true;
       act(() => {
-        stickyRo.callback(
-          [{ target: ancestor } as unknown as ResizeObserverEntry],
-          {} as ResizeObserver,
+        io.callback(
+          [{ isIntersecting: true, target: wraps[1]! } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
         );
       });
       expect(wraps[0]).toHaveAttribute("data-sticky-timeline", "true");
       expect(wraps[0]!.style.getPropertyValue("--table-sticky-top-inset")).toBe("0px");
+      expect(wraps[1]).toHaveAttribute("data-sticky-timeline", "true");
 
       // Counterexample 4: toggling an enclosing work-phase disclosure updates
       // --table-sticky-top-inset on scroll even without a contentRoot resize.
@@ -3757,6 +3802,120 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       }
       expect(gcrReads).toBeLessThanOrEqual(60);
       expect(styleWrites).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refreshes table timeline geometry on resize even when table wrap is scrollAncestor.firstElementChild", () => {
+    const ioRecords: Array<{ callback: IntersectionObserverCallback; targets: Set<Element> }> = [];
+    const roRecords: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("CSS", {
+      supports: (property: string, value?: string) =>
+        (property === "animation-timeline" && value === "view()")
+        || (property === "view-timeline-name" && value === "--table-sticky-y")
+        || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private readonly record: { callback: IntersectionObserverCallback; targets: Set<Element> };
+        constructor(callback: IntersectionObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          ioRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          roRecords.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+
+    try {
+      let tableHeight = 400;
+      const { container } = render(
+        <div className="file-preview__body" style={{ overflowY: "auto", height: "300px" }}>
+          <TableScrollContainer stickyHeader="scroll-ancestor">
+            <table className="thread-markdown__table">
+              <thead className="thread-markdown__thead">
+                <tr className="thread-markdown__tr">
+                  <th className="thread-markdown__th">Key</th>
+                  <th className="thread-markdown__th">Value</th>
+                </tr>
+              </thead>
+              <tbody className="thread-markdown__tbody">
+                <tr className="thread-markdown__tr">
+                  <td className="thread-markdown__td">A</td>
+                  <td className="thread-markdown__td">1</td>
+                </tr>
+              </tbody>
+            </table>
+          </TableScrollContainer>
+        </div>,
+      );
+
+      const ancestor = container.querySelector<HTMLDivElement>(".file-preview__body")!;
+      const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+      const table = wrap.querySelector<HTMLTableElement>("table")!;
+      const thead = table.querySelector("thead")!;
+      expect(ancestor.firstElementChild).toBe(wrap);
+
+      Object.defineProperties(ancestor, {
+        clientHeight: { configurable: true, get: () => 300 },
+        scrollHeight: { configurable: true, get: () => 1200 },
+      });
+      ancestor.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 300, left: 0, right: 600, width: 600, height: 300, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      wrap.getBoundingClientRect = () =>
+        ({ top: -1, bottom: tableHeight + 1, left: 0, right: 600, width: 600, height: tableHeight + 2, x: 0, y: -1, toJSON: () => ({}) }) as DOMRect;
+      table.getBoundingClientRect = () =>
+        ({ top: 0, bottom: tableHeight, left: 0, right: 600, width: 600, height: tableHeight, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      thead.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 40, left: 0, right: 600, width: 600, height: 40, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+      const io = ioRecords[0]!;
+      const stickyRo = roRecords.find((entry) => entry.targets.has(ancestor))!;
+      act(() => {
+        io.callback(
+          [{ isIntersecting: true, target: wrap } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect(wrap.style.getPropertyValue("--table-sticky-max-y")).toBe("360px");
+
+      // Resizing the aliased wrap/firstElementChild must still refresh --table-sticky-max-y.
+      tableHeight = 640;
+      act(() => {
+        stickyRo.callback(
+          [{ target: wrap } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(wrap.style.getPropertyValue("--table-sticky-max-y")).toBe("600px");
     } finally {
       vi.unstubAllGlobals();
     }

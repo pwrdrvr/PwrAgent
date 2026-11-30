@@ -550,16 +550,19 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
             return;
           }
 
-          // The timeline animation must never overhang past the table's bottom.
+          // The timeline animation must never overhang past the table's bottom,
+          // and startOffsetY must round to within 0.25px of the input start offset.
           expect(timeline.maxOffsetY).toBeGreaterThan(0);
           expect(timeline.maxOffsetY + headerHeight).toBeLessThanOrEqual(tableHeight);
           expect(timeline.startOffsetY).toBeGreaterThanOrEqual(0);
+          expect(Math.abs(timeline.startOffsetY - Math.max(0, tableStartOffset))).toBeLessThanOrEqual(0.25);
           expect(timeline.topInset).toBeGreaterThanOrEqual(0);
 
-          // Evaluating the CSS exit-crossing linear ramp at `tableTop` must
-          // stay within 0.5px of `computeStickyHeaderState` whenever stuck.
+          // Evaluating the CSS exit-crossing linear ramp from the true input
+          // wrap geometry (`tableTop - tableStartOffset`) must stay within 0.5px
+          // of `computeStickyHeaderState` whenever stuck, falsifying wrong startOffsetY.
           const effectiveTop = viewportTop + timeline.topInset;
-          const wrapTop = tableTop - timeline.startOffsetY;
+          const wrapTop = tableTop - tableStartOffset;
           const exitCrossingPx = effectiveTop - wrapTop;
           const progress = Math.min(
             1,
@@ -568,7 +571,7 @@ describe("computeStickyHeaderState properties and stateful scroll model", () => 
           const timelineOffsetY = progress * timeline.maxOffsetY;
           expect(timelineOffsetY + headerHeight).toBeLessThanOrEqual(tableHeight);
           if (jsState.active) {
-            expect(Math.abs(timelineOffsetY - jsState.offsetY)).toBeLessThanOrEqual(0.5);
+            expect(Math.abs(timelineOffsetY - jsState.offsetY)).toBeLessThanOrEqual(0.5 + 1e-9);
           }
         },
       ),
