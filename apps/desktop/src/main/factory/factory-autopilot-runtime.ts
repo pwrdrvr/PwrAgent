@@ -757,29 +757,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       policy,
       policyWarnings: warnings,
     });
-    if (options.readRunSpendUsd) {
-      for (const run of snapshot.runs) {
-        try {
-          const observedSpend = await options.readRunSpendUsd(run);
-          if (typeof observedSpend === "number" && Number.isFinite(observedSpend) && observedSpend > run.spendUsd) {
-            const updated = engine.applyEvent(projectKey, run.id, {
-              kind: "spend_recorded",
-              totalSpendUsd: observedSpend,
-              at: now(),
-            });
-            run.spendUsd = updated.run.spendUsd;
-          }
-        } catch {
-          // Non-fatal spend sync failure.
-        }
-      }
-      snapshot.todaySpendUsd = engine.readProjectSnapshot({
-        projectKey,
-        repository: snapshot.repository,
-        policy,
-        policyWarnings: warnings,
-      }).todaySpendUsd;
-    }
+    // Hydrate linked local threads FIRST so operator-linked thread spend is visible during spend sync.
     const linkedThreadsByPrUrl = options.resolveLinkedThreads
       ? await options.resolveLinkedThreads()
       : undefined;
@@ -790,6 +768,44 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         const linkedThread = key ? linkedThreadsByPrUrl[key] : undefined;
         return linkedThread ? { ...run, linkedThread } : run;
       });
+    }
+    if (options.readRunSpendUsd) {
+      let spendChanged = false;
+      for (const run of snapshot.runs) {
+        const hasAnyThread = Boolean(
+          run.threads.spec
+          || run.threads.builder
+          || run.threads.verifier
+          || run.threads.reviewer
+          || run.threads.steward
+          || run.linkedThread?.threadRef,
+        );
+        if (!hasAnyThread) continue;
+        try {
+          const observedSpend = await options.readRunSpendUsd(run);
+          if (typeof observedSpend === "number" && Number.isFinite(observedSpend) && observedSpend > run.spendUsd) {
+            const updated = engine.applyEvent(projectKey, run.id, {
+              kind: "spend_recorded",
+              totalSpendUsd: observedSpend,
+              at: now(),
+            });
+            if (updated.changed) {
+              run.spendUsd = updated.run.spendUsd;
+              spendChanged = true;
+            }
+          }
+        } catch {
+          // Non-fatal spend sync failure.
+        }
+      }
+      if (spendChanged) {
+        snapshot.todaySpendUsd = engine.readProjectSnapshot({
+          projectKey,
+          repository: snapshot.repository,
+          policy,
+          policyWarnings: warnings,
+        }).todaySpendUsd;
+      }
     }
     return snapshot;
   }
@@ -852,23 +868,35 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         requireLease();
         const { policy } = await readPolicy(parsed.projectKey);
         knownProjects.set(parsed.projectKey, { repository: parsed.repository });
-        for (const pr of parsed.pullRequests) {
-          if (pr.firstParty === false) continue;
-          const existingPrRun = engine.listRuns(parsed.projectKey, 200).find((r) => r.prNumber === pr.prNumber);
-          const prGuards = await readGuardsForContext({
-            projectKey: parsed.projectKey,
-            repository: parsed.repository,
-            prUrl: pr.url,
-            threadId: extractRunThreadId(existingPrRun),
-          });
-          const transition = engine.attachOrUpdateManualPr({
-            projectKey: parsed.projectKey,
-            repository: parsed.repository,
-            repositoryId: parsed.repositoryId,
-            policy,
-            ...pr,
-            guards: prGuards,
-          });
+        const eligiblePrs = parsed.pullRequests.filter((pr) => pr.firstParty !== false);
+        const existingRunsByPr = new Map<number, FactoryRun>();
+        if (options.readGuards && eligiblePrs.length > 0) {
+          for (const run of engine.listRuns(parsed.projectKey, 200)) {
+            if (run.prNumber !== undefined && !existingRunsByPr.has(run.prNumber)) {
+              existingRunsByPr.set(run.prNumber, run);
+            }
+          }
+        }
+        const batchItems = [];
+        for (const pr of eligiblePrs) {
+          const prGuards = options.readGuards
+            ? await readGuardsForContext({
+              projectKey: parsed.projectKey,
+              repository: parsed.repository,
+              prUrl: pr.url,
+              threadId: extractRunThreadId(existingRunsByPr.get(pr.prNumber)),
+            })
+            : undefined;
+          batchItems.push({ ...pr, guards: prGuards });
+        }
+        const transitions = engine.syncManualPrBatch({
+          projectKey: parsed.projectKey,
+          repository: parsed.repository,
+          repositoryId: parsed.repositoryId,
+          policy,
+          items: batchItems,
+        });
+        for (const transition of transitions) {
           if (transition.changed) await options.onTransition?.(transition);
         }
         return await buildSnapshot(parsed.projectKey, parsed.repository);
@@ -1210,15 +1238,31 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           settleThread: parsed.settleThread,
           linkedThread,
         });
-        if (run && result.closed) {
-          const transition = engine.applyEvent(parsed.projectKey, run.id, {
-            kind: "pr_observed",
-            prNumber: parsed.prNumber,
-            prUrl: parsed.prUrl,
-            lifecycle: "closed",
-            at: now(),
-          }, guards);
-          if (transition.changed) await options.onTransition?.(transition);
+        if (result.closed) {
+          if (run) {
+            const transition = engine.applyEvent(parsed.projectKey, run.id, {
+              kind: "pr_observed",
+              prNumber: parsed.prNumber,
+              prUrl: parsed.prUrl,
+              lifecycle: "closed",
+              at: now(),
+            }, guards);
+            if (transition.changed) await options.onTransition?.(transition);
+          } else {
+            const { policy } = await readPolicy(parsed.projectKey);
+            const created = engine.attachOrUpdateManualPr({
+              projectKey: parsed.projectKey,
+              repository,
+              repositoryId: repository || parsed.projectKey,
+              prNumber: parsed.prNumber,
+              title: `Pull request #${parsed.prNumber}`,
+              url: parsed.prUrl,
+              lifecycle: "closed",
+              policy,
+              guards,
+            });
+            if (created.changed) await options.onTransition?.(created);
+          }
         }
         const snapshot = await buildSnapshot(parsed.projectKey, repository || undefined);
         return { ...snapshot, actionResult: result };
@@ -1253,15 +1297,32 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           prUrl: parsed.prUrl,
           headOid: parsed.headOid ?? run?.headOid,
         });
-        if (run && result.merged) {
-          const transition = engine.applyEvent(parsed.projectKey, run.id, {
-            kind: "pr_observed",
-            prNumber: parsed.prNumber,
-            prUrl: parsed.prUrl,
-            lifecycle: "merged",
-            at: now(),
-          }, guards);
-          if (transition.changed) await options.onTransition?.(transition);
+        if (result.merged) {
+          if (run) {
+            const transition = engine.applyEvent(parsed.projectKey, run.id, {
+              kind: "pr_observed",
+              prNumber: parsed.prNumber,
+              prUrl: parsed.prUrl,
+              lifecycle: "merged",
+              at: now(),
+            }, guards);
+            if (transition.changed) await options.onTransition?.(transition);
+          } else {
+            const { policy } = await readPolicy(parsed.projectKey);
+            const created = engine.attachOrUpdateManualPr({
+              projectKey: parsed.projectKey,
+              repository,
+              repositoryId: repository || parsed.projectKey,
+              prNumber: parsed.prNumber,
+              title: `Pull request #${parsed.prNumber}`,
+              url: parsed.prUrl,
+              headOid: parsed.headOid,
+              lifecycle: "merged",
+              policy,
+              guards,
+            });
+            if (created.changed) await options.onTransition?.(created);
+          }
         }
         const snapshot = await buildSnapshot(parsed.projectKey, repository || undefined);
         return { ...snapshot, actionResult: result };

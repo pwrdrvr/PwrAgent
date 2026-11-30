@@ -633,6 +633,15 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
   let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
   let factoryClientAutoMergeRef: ReturnType<typeof createClientAutoMergeCoordinator> | undefined;
+  const MAX_TRACKED_AUTOPILOT_HOOKS = 200;
+  const setBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V) => {
+    map.set(key, value);
+    while (map.size > MAX_TRACKED_AUTOPILOT_HOOKS) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   const pendingQueuedReviewTriggers = new Map<string, {
     backend: AppServerBackendKind;
     threadId: string;
@@ -646,12 +655,22 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     previousHeadOid: string;
     threadRef?: string;
   }>();
+  const terminalPrLifecycles = new Map<string, "closed" | "merged">();
+  const recordTerminalPrLifecycle = (prUrl: string | undefined, lifecycle: "closed" | "merged") => {
+    const normalized = prUrl?.trim().split("#", 1)[0]?.split("?", 1)[0]?.replace(/\/+$/, "").toLowerCase();
+    if (!normalized) return;
+    setBoundedMap(terminalPrLifecycles, normalized, lifecycle);
+  };
   const resolveAutopilotLinkedThreads = () => {
     const attachments = getDesktopOverlayStore().listLocalThreadPullRequestAttachments?.() ?? [];
     return resolveLinkedThreadsForPrUrls({
       attachments,
       isThreadRunning: (thread) => Boolean(registry.threadSettleBusy(thread)),
       readThreadTitle: (thread) => registry.getCachedThreadSummary(thread)?.title,
+      readPrLifecycle: (prUrl) => {
+        const normalized = prUrl.trim().split("#", 1)[0]?.split("?", 1)[0]?.replace(/\/+$/, "").toLowerCase();
+        return normalized ? terminalPrLifecycles.get(normalized) : undefined;
+      },
     });
   };
   const squashMergeAutopilotPr = async (params: {
@@ -675,6 +694,28 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     if (guards.handsOff) throw new Error("Blocked by repository hands-off rule.");
     if (guards.mergeHeld) throw new Error("Blocked by active Continue After merge hold.");
     if (guards.forgeAutomationPaused) throw new Error("Forge Automation is paused for this project.");
+    if (params.headOid && params.repository) {
+      const live = await fetchGithubPrLiveSnapshot({
+        requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+        repository: params.repository,
+        prNumber: params.prNumber,
+      });
+      if (!live) {
+        throw new Error(`Unable to confirm current head SHA for #${params.prNumber} before squash merge.`);
+      }
+      if (live.lifecycle !== "open") {
+        throw new Error(`Pull request #${params.prNumber} is ${live.lifecycle}, not open.`);
+      }
+      if (live.draft) {
+        throw new Error(`Pull request #${params.prNumber} is still a draft.`);
+      }
+      if (live.headOid && live.headOid.toLowerCase() !== params.headOid.toLowerCase()) {
+        throw new Error(`Pull request #${params.prNumber} head moved from ${params.headOid.slice(0, 7)} to ${live.headOid.slice(0, 7)}; review new commits before merging.`);
+      }
+      if (live.mergeableState === "conflicting" || live.mergeableState === "dirty") {
+        throw new Error(`Pull request #${params.prNumber} has merge conflicts.`);
+      }
+    }
     if (linked) {
       const deps = desktopThreadPullRequestMergeDeps(async () => {});
       const result = await mergeThreadPullRequest(
@@ -686,6 +727,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           method: "squash",
         },
       );
+      recordTerminalPrLifecycle(params.prUrl, "merged");
       return { merged: true, summary: result.summary };
     }
     const fetcher = new GithubPrFetcher();
@@ -695,6 +737,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       assertCanMerge: () => {},
       checkStackOrder: true,
     });
+    recordTerminalPrLifecycle(params.prUrl, "merged");
     return { merged: true, summary: result.summary };
   };
   const dispatchAutopilotTransition = async (transition: Parameters<NonNullable<typeof factoryAutopilotExecutionRef>["handleTransition"]>[0]) => {
@@ -749,6 +792,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
               repository: target.repository,
               prNumber: target.prNumber,
             });
+            recordTerminalPrLifecycle(target.prUrl, "closed");
           },
           readThreadOpenPrUrls: (thread) => {
             const links = resolveAutopilotLinkedThreads();
@@ -801,7 +845,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             return { status: submitted.status };
           },
           scheduleReviewAfterQueuedTurn: ({ backend, threadId, queueEntryId, triggerReview }) => {
-            pendingQueuedReviewTriggers.set(queueEntryId, { backend, threadId, triggerReview });
+            setBoundedMap(pendingQueuedReviewTriggers, queueEntryId, { backend, threadId, triggerReview });
           },
         },
         {
@@ -1224,7 +1268,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           messageOrigin: { kind: "automation" },
         });
         if (submitted.status === "started" && run.prNumber && run.headOid) {
-          activeStewardTurns.set(`codex:${threadId}:${submitted.turnId}`, {
+          setBoundedMap(activeStewardTurns, `codex:${threadId}:${submitted.turnId}`, {
             projectKey: run.projectKey,
             runId: run.id,
             repository: run.repository,
@@ -1250,10 +1294,37 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       onTransition: dispatchAutopilotTransition,
       onError: (message, details) => mainLog.warn(message, details),
     });
-    service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
+    service.onPrStatusTransition((event) => {
+      if (event.pr.lifecycleState === "closed" || event.pr.lifecycleState === "merged") {
+        recordTerminalPrLifecycle(event.url, event.pr.lifecycleState);
+      }
+      factoryAutopilot.observePrStatusTransition(event);
+    });
     ownerSubscriptions.add(registry.onEvent((event) => {
       const method = event.notification.method;
       const params = (event.notification.params ?? {}) as Record<string, unknown>;
+      if (method === "thread/archived") {
+        const archivedThreadId = typeof params.threadId === "string" ? params.threadId : undefined;
+        if (archivedThreadId) {
+          for (const [entryId, pending] of pendingQueuedReviewTriggers.entries()) {
+            if (pending.backend === event.backend && pending.threadId === archivedThreadId) {
+              pendingQueuedReviewTriggers.delete(entryId);
+            }
+          }
+          const prefix = `${event.backend}:${archivedThreadId}:`;
+          for (const key of activeStewardTurns.keys()) {
+            if (key.startsWith(prefix)) activeStewardTurns.delete(key);
+          }
+        }
+      }
+      if (method === "turn/failed" || method === "turn/interrupted") {
+        const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
+        const turn = params.turn as { id?: string } | undefined;
+        const turnId = turn?.id ?? (typeof params.turnId === "string" ? params.turnId : undefined);
+        if (threadId && turnId) {
+          activeStewardTurns.delete(`${event.backend}:${threadId}:${turnId}`);
+        }
+      }
       if (method === "thread/turnQueue/updated") {
         const queueEntryId = typeof params.queueEntryId === "string" ? params.queueEntryId : undefined;
         const status = typeof params.status === "string" ? params.status : undefined;

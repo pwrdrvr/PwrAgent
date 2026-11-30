@@ -295,13 +295,16 @@ export function rowToWalkthroughCandidate(row: FactoryRow): FactoryWalkthroughCa
   const reviewApproved = row.pr?.activity?.review === "approved"
     || (row.run?.review.settled === true && row.run.review.openBlockers === 0)
     || Boolean(row.run?.seats?.satisfied);
+  const terminalRunLifecycle = row.run?.prLifecycle === "closed" || row.run?.prLifecycle === "merged"
+    ? row.run.prLifecycle
+    : undefined;
   return {
     row,
     key: row.key,
     lane: row.lane,
     prNumber: row.pr?.number ?? row.run?.prNumber,
     prUrl: row.pr?.url ?? row.run?.prUrl,
-    prLifecycle: row.pr?.lifecycle ?? row.run?.prLifecycle,
+    prLifecycle: terminalRunLifecycle ?? row.pr?.lifecycle ?? row.run?.prLifecycle,
     prDraft: row.pr?.draft ?? row.run?.prDraft,
     checksPassed,
     checksPending,

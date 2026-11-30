@@ -978,6 +978,19 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   // The copy is kept with the `prepare` that built it: write metrics wrap
   // `prepare`, and a statement compiled before they attach is never counted.
   private putThreadStatement?: { prepare: unknown; statement: BetterSqlite3.Statement };
+  private threadSpendStatement?: { prepare: unknown; statement: BetterSqlite3.Statement };
+  private localThreadPrAttachmentsCache?: {
+    dataVersion: number;
+    threadChanges: number;
+    rows: Array<{
+      backend: AppServerBackendKind;
+      threadId: string;
+      title?: string;
+      snoozedUntil?: number;
+      settledAt?: number;
+      prs: PrSummary[];
+    }>;
+  };
   private readonly subAgentTable: ThreadSubAgentTable;
   private readonly usageActivityTable: ThreadUsageActivityTable;
   /**
@@ -5587,6 +5600,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     settledAt?: number;
     prs: PrSummary[];
   }> {
+    const inTransaction = this.stateDb.raw.inTransaction;
+    const dataVersion = this.stateDb.raw.pragma("data_version", { simple: true }) as number;
+    const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
+    if (
+      !inTransaction
+      && this.localThreadPrAttachmentsCache
+      && this.localThreadPrAttachmentsCache.dataVersion === dataVersion
+      && this.localThreadPrAttachmentsCache.threadChanges === threadChanges
+    ) {
+      return this.localThreadPrAttachmentsCache.rows;
+    }
     const rows = this.stateDb.raw.prepare(`
       SELECT
         thread_id,
@@ -5642,6 +5666,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         prs: parsedPrs as PrSummary[],
       });
     }
+    if (!inTransaction) {
+      this.localThreadPrAttachmentsCache = { dataVersion, threadChanges, rows: results };
+    }
     return results;
   }
 
@@ -5651,11 +5678,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
    */
   readThreadsSpendUsd(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): number {
     if (threads.length === 0) return 0;
-    const stmt = this.stateDb.raw.prepare(`
-      SELECT COALESCE(SUM(total_cost_micros), 0) AS micros
-      FROM thread_pricing_summaries
-      WHERE backend = ? AND thread_id = ? AND currency = 'USD'
-    `);
+    const db = this.stateDb.raw;
+    const currentPrepare = Reflect.get(db, "prepare");
+    if (this.threadSpendStatement?.prepare !== currentPrepare) {
+      this.threadSpendStatement = {
+        // Only its identity is kept, never called unbound.
+        prepare: currentPrepare,
+        statement: db.prepare(`
+          SELECT COALESCE(SUM(total_cost_micros), 0) AS micros
+          FROM thread_pricing_summaries
+          WHERE backend = ? AND thread_id = ? AND currency = 'USD'
+        `),
+      };
+    }
+    const stmt = this.threadSpendStatement.statement;
     let totalMicros = 0;
     const seen = new Set<string>();
     for (const thread of threads) {

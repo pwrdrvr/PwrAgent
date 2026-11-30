@@ -2275,7 +2275,7 @@ export class FactoryAutopilotEngine {
       return { run: toPersist, changed: true, effects: reduced.effects, observeEntries: reduced.observeEntries };
     }
 
-    return this.applyEvent(existing.projectKey, existing.id, {
+    return this.applyEventWithGuards(existing, {
       kind: "pr_observed",
       prNumber: input.prNumber,
       prUrl: input.url,
@@ -2286,12 +2286,163 @@ export class FactoryAutopilotEngine {
       draft: input.draft,
       firstParty: input.firstParty,
       lifecycle: input.lifecycle,
+      mergeableState: input.mergeableState,
       changedFiles: input.changedFiles,
       checksState: input.checksState,
       reviewDecision: input.reviewDecision,
       queuedInMergeQueue: input.queuedInMergeQueue,
       at: now,
-    }, input.guards);
+    }, guards);
+  }
+
+  /**
+   * Batch-syncs a list of manual PRs in O(1) `listRuns` SQLite reads instead of
+   * scanning all runs per PR. Keeps spend and active-run counts updated
+   * incrementally as runs transition inside the batch.
+   */
+  syncManualPrBatch(input: {
+    projectKey: string;
+    repository: string;
+    repositoryId: string;
+    policy: FactoryPolicy;
+    items: ReadonlyArray<{
+      prNumber: number;
+      title: string;
+      url: string;
+      headOid?: string;
+      baseOid?: string;
+      mergeCommitOid?: string;
+      draft?: boolean;
+      firstParty?: boolean;
+      lifecycle?: "open" | "closed" | "merged";
+      mergeableState?: FactoryPrMergeableState;
+      changedFiles?: string[];
+      checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+      reviewDecision?: "approved" | "changes_requested" | "review_required";
+      queuedInMergeQueue?: boolean;
+      guards?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
+    }>;
+  }): FactoryAutopilotTransitionResult[] {
+    if (input.items.length === 0) return [];
+    const existingRuns = this.store.listRuns(input.projectKey, 200);
+    const bySourceKey = new Map<string, FactoryRun>();
+    const byPrNumber = new Map<number, FactoryRun>();
+    for (const run of existingRuns) {
+      bySourceKey.set(run.sourceKey, run);
+      if (run.prNumber !== undefined && !byPrNumber.has(run.prNumber)) {
+        byPrNumber.set(run.prNumber, run);
+      }
+    }
+    const startOfDay = startOfUtcDayMs(this.now());
+    let todaySpendUsd = computeSpendSince(existingRuns, startOfDay);
+    let activeRunCount = existingRuns.filter((run) => run.status === "active").length;
+
+    const results: FactoryAutopilotTransitionResult[] = [];
+    for (const pr of input.items) {
+      const now = this.now();
+      const sourceKey = `pr:${input.repositoryId}:${pr.prNumber}`;
+      const existing = bySourceKey.get(sourceKey) ?? byPrNumber.get(pr.prNumber);
+      const guards: FactoryAutopilotGuardState = {
+        todaySpendUsd,
+        activeRunCount,
+        handsOff: pr.guards?.handsOff,
+        mergeHeld: pr.guards?.mergeHeld,
+        forgeAutomationPaused: pr.guards?.forgeAutomationPaused,
+      };
+      if (!existing) {
+        const created = createManualPrRun({
+          projectKey: input.projectKey,
+          repository: input.repository,
+          repositoryId: input.repositoryId,
+          prNumber: pr.prNumber,
+          title: pr.title,
+          url: pr.url,
+          policy: input.policy,
+          headOid: pr.headOid,
+          baseOid: pr.baseOid,
+          draft: pr.draft,
+          firstParty: pr.firstParty,
+          lifecycle: pr.lifecycle,
+          mergeableState: pr.mergeableState,
+          changedFiles: pr.changedFiles,
+          checksState: pr.checksState,
+          reviewDecision: pr.reviewDecision,
+          now,
+        });
+        const reduced = reduceFactoryRun(created, {
+          kind: "pr_observed",
+          prNumber: pr.prNumber,
+          prUrl: pr.url,
+          title: pr.title,
+          headOid: pr.headOid,
+          baseOid: pr.baseOid,
+          mergeCommitOid: pr.mergeCommitOid,
+          draft: pr.draft,
+          firstParty: pr.firstParty,
+          lifecycle: pr.lifecycle,
+          mergeableState: pr.mergeableState,
+          changedFiles: pr.changedFiles,
+          checksState: pr.checksState,
+          reviewDecision: pr.reviewDecision,
+          queuedInMergeQueue: pr.queuedInMergeQueue,
+          at: now,
+        }, guards);
+        const toPersist = { ...reduced.run, revision: 1 };
+        this.store.saveRunAndObserveEntries(undefined, toPersist, reduced.observeEntries);
+        bySourceKey.set(toPersist.sourceKey, toPersist);
+        byPrNumber.set(pr.prNumber, toPersist);
+        if (toPersist.status === "active") activeRunCount += 1;
+        todaySpendUsd = roundUsd(todaySpendUsd + computeSpendSince([toPersist], startOfDay));
+        results.push({ run: toPersist, changed: true, effects: reduced.effects, observeEntries: reduced.observeEntries });
+        continue;
+      }
+
+      const wasActive = existing.status === "active";
+      const prevSpendToday = computeSpendSince([existing], startOfDay);
+      const reduced = this.applyEventWithGuards(existing, {
+        kind: "pr_observed",
+        prNumber: pr.prNumber,
+        prUrl: pr.url,
+        title: pr.title,
+        headOid: pr.headOid,
+        baseOid: pr.baseOid,
+        mergeCommitOid: pr.mergeCommitOid,
+        draft: pr.draft,
+        firstParty: pr.firstParty,
+        lifecycle: pr.lifecycle,
+        mergeableState: pr.mergeableState,
+        changedFiles: pr.changedFiles,
+        checksState: pr.checksState,
+        reviewDecision: pr.reviewDecision,
+        queuedInMergeQueue: pr.queuedInMergeQueue,
+        at: now,
+      }, guards);
+      if (reduced.changed) {
+        bySourceKey.set(reduced.run.sourceKey, reduced.run);
+        byPrNumber.set(pr.prNumber, reduced.run);
+        if (wasActive !== (reduced.run.status === "active")) {
+          activeRunCount += reduced.run.status === "active" ? 1 : -1;
+        }
+        const nextSpendToday = computeSpendSince([reduced.run], startOfDay);
+        if (nextSpendToday !== prevSpendToday) {
+          todaySpendUsd = roundUsd(Math.max(0, todaySpendUsd - prevSpendToday + nextSpendToday));
+        }
+      }
+      results.push(reduced);
+    }
+    return results;
+  }
+
+  private applyEventWithGuards(
+    existing: FactoryRun,
+    event: FactoryRunEvent,
+    guards: FactoryAutopilotGuardState,
+  ): FactoryAutopilotTransitionResult {
+    const result = reduceFactoryRun(existing, event, guards);
+    if (result.changed) {
+      this.store.saveRunAndObserveEntries(existing.revision, result.run, result.observeEntries);
+    }
+    return result;
   }
 
   startIssueRun(input: {

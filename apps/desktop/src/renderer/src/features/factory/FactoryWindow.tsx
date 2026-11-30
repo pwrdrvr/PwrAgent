@@ -368,17 +368,25 @@ function FactoryBoard(props: {
     return () => window.removeEventListener("focus", reread);
   }, [board, online, readScope, scope]);
 
-  const runsForProject = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
-    ? autopilotSnapshot.runs
-    : [];
-  const linkedThreadsByPrUrl = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
-    ? (autopilotSnapshot.linkedThreadsByPrUrl ?? {})
-    : {};
-  const evidence = new Map<number, FactoryEvidenceSnapshot>();
-  for (const [number, info] of board?.details ?? []) {
-    if (info.evidence) evidence.set(number, info.evidence);
-  }
-  const rows = factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
+  const runsForProject = useMemo(
+    () => (autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
+      ? autopilotSnapshot.runs
+      : []),
+    [autopilotSnapshot, projectKey],
+  );
+  const linkedThreadsByPrUrl = useMemo(
+    () => (autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
+      ? (autopilotSnapshot.linkedThreadsByPrUrl ?? {})
+      : {}),
+    [autopilotSnapshot, projectKey],
+  );
+  const rows = useMemo(() => {
+    const evidence = new Map<number, FactoryEvidenceSnapshot>();
+    for (const [number, info] of board?.details ?? []) {
+      if (info.evidence) evidence.set(number, info.evidence);
+    }
+    return factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
+  }, [board?.branch, board?.details, board?.inventory, linkedThreadsByPrUrl, runsForProject]);
   const walkthroughPartition = useMemo(
     () => partitionWalkthroughQueues(rows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
     [rows, passedKeys],
@@ -425,14 +433,21 @@ function FactoryBoard(props: {
     setAutopilotError(undefined);
     setAutopilotNotice(undefined);
     try {
-      const response = await autopilot(cmd) as { actionResult?: Record<string, unknown> } | undefined;
-      const next = await autopilot({
-        action: "snapshot",
-        projectKey: requestedKey,
-        repository: projectOriginRepo,
-      });
+      const response = await autopilot(cmd) as (Partial<FactoryAutopilotProjectSnapshot> & { actionResult?: Record<string, unknown> }) | undefined;
+      const isSnapshotResponse = Boolean(
+        response
+        && typeof response.projectKey === "string"
+        && Array.isArray(response.runs),
+      );
+      const next = isSnapshotResponse
+        ? (response as FactoryAutopilotProjectSnapshot)
+        : await autopilot({
+          action: "snapshot",
+          projectKey: requestedKey,
+          repository: projectOriginRepo,
+        }) as FactoryAutopilotProjectSnapshot;
       if (activeProjectKeyRef.current === requestedKey) {
-        setAutopilotSnapshot(next as FactoryAutopilotProjectSnapshot);
+        setAutopilotSnapshot(next);
         if (notice) {
           const actionResult = response?.actionResult;
           const refusal = typeof actionResult?.settleRefusal === "string" ? actionResult.settleRefusal : undefined;

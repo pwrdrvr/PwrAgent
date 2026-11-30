@@ -367,11 +367,15 @@ export function resolveLinkedThreadsForPrUrls(params: {
   for (const row of params.attachments) {
     const threadKey = `${row.backend}:${row.threadId}`;
     const openPrUrls: string[] = [];
+    const seenOpenNormalized = new Set<string>();
     for (const pr of row.prs) {
       if (typeof pr?.url !== "string" || !pr.url.trim()) continue;
+      const normalized = normalizeFactoryPrUrl(pr.url);
+      if (!normalized) continue;
       const liveLifecycle = params.readPrLifecycle?.(pr.url) ?? pr.lifecycleState;
       const isTerminal = liveLifecycle === "merged" || liveLifecycle === "closed";
-      if (!isTerminal) {
+      if (!isTerminal && !seenOpenNormalized.has(normalized)) {
+        seenOpenNormalized.add(normalized);
         openPrUrls.push(pr.url);
       }
     }
@@ -397,9 +401,15 @@ export function resolveLinkedThreadsForPrUrls(params: {
         openPrCount: openPrUrls.length,
         canCloseAndSettle: isLastOpen && row.settledAt === undefined && !running,
       };
-      // Prefer a non-settled / running thread if multiple threads reference the same PR.
+      // Strictly prefer unsettled threads over settled ones; among same settle state, prefer running.
       const existing = byPrUrl[normalized];
-      if (!existing || (existing.settledAt !== undefined && info.settledAt === undefined) || (!existing.running && info.running)) {
+      const existingSettled = existing?.settledAt !== undefined;
+      const nextSettled = info.settledAt !== undefined;
+      if (
+        !existing
+        || (existingSettled && !nextSettled)
+        || (existingSettled === nextSettled && !existing.running && info.running)
+      ) {
         byPrUrl[normalized] = info;
       }
     }
@@ -592,10 +602,27 @@ export function createClientAutoMergeCoordinator(
     async evaluateRun(run, prState) {
       if (!run.clientMergeQueue || run.clientMergeQueue.status !== "waiting") return;
       const guards = await ports.readGuards(run);
-      const decision = evaluateClientAutoMergeReadiness(run, prState, guards);
+      // Re-read the live run after async guard lookup to close any TOCTOU window
+      // where the operator cancelled client auto-merge, closed the PR, or a new head arrived.
+      const latest = engine.readRun(run.projectKey, run.id);
+      if (!latest?.clientMergeQueue || latest.clientMergeQueue.status !== "waiting") return;
+      const effectiveLifecycle = latest.prLifecycle === "closed" || latest.prLifecycle === "merged"
+        ? latest.prLifecycle
+        : prState.lifecycle;
+      const armedHead = latest.clientMergeQueue.headOid;
+      const effectiveHeadOid = prState.headOid && prState.headOid !== armedHead
+        ? prState.headOid
+        : latest.headOid && latest.headOid !== armedHead
+          ? latest.headOid
+          : (prState.headOid ?? latest.headOid);
+      const decision = evaluateClientAutoMergeReadiness(
+        latest,
+        { ...prState, lifecycle: effectiveLifecycle, headOid: effectiveHeadOid },
+        guards,
+      );
       if (!decision.ready) {
         if (decision.cancel) {
-          const cancelled = engine.applyEvent(run.projectKey, run.id, {
+          const cancelled = engine.applyEvent(latest.projectKey, latest.id, {
             kind: "client_merge_cancelled",
             reason: decision.reason,
             at: Date.now(),
@@ -605,11 +632,11 @@ export function createClientAutoMergeCoordinator(
         return;
       }
 
-      const key = `${run.id}:${decision.headOid}`;
+      const key = `${latest.id}:${decision.headOid}`;
       if (inFlight.has(key)) return;
       inFlight.add(key);
       try {
-        const merging = engine.applyEvent(run.projectKey, run.id, {
+        const merging = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "merging",
           reason: `Squash-merging commit ${decision.headOid.slice(0, 7)}…`,
@@ -618,12 +645,12 @@ export function createClientAutoMergeCoordinator(
         if (merging && ports.onTransition) await ports.onTransition(merging);
 
         const result = await ports.squashMergePullRequest({
-          run: merging?.run ?? run,
+          run: merging?.run ?? latest,
           prNumber: decision.prNumber,
           prUrl: decision.prUrl,
           headOid: decision.headOid,
         });
-        const settled = engine.applyEvent(run.projectKey, run.id, {
+        const settled = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: result.merged ? "merged" : "blocked",
           reason: result.summary,
@@ -633,11 +660,11 @@ export function createClientAutoMergeCoordinator(
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         ports.onError?.("Factory client auto-merge failed", {
-          runId: run.id,
+          runId: latest.id,
           prNumber: decision.prNumber,
           error: message,
         });
-        const blocked = engine.applyEvent(run.projectKey, run.id, {
+        const blocked = engine.applyEvent(latest.projectKey, latest.id, {
           kind: "client_merge_status_updated",
           status: "blocked",
           reason: message,
