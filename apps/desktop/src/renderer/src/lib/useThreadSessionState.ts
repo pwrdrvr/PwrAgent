@@ -306,9 +306,18 @@ function reportSlowThreadHydration(params: {
 }): void {
   const { logRendererDiagnostic, startedAt, ...details } = params;
   if (!logRendererDiagnostic || typeof requestAnimationFrame !== "function") return;
+  // A hidden window runs no animation frames, so the wait would count the
+  // time it spent hidden as rendering.
+  if (typeof document === "undefined" || document.visibilityState !== "visible") return;
+  let hiddenBeforeFrame = false;
+  const onVisibilityChange = () => {
+    hiddenBeforeFrame = true;
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
   requestAnimationFrame(() => setTimeout(() => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     const totalMs = Math.round(performance.now() - startedAt);
-    if (totalMs < SLOW_THREAD_HYDRATION_MS) return;
+    if (hiddenBeforeFrame || totalMs < SLOW_THREAD_HYDRATION_MS) return;
     void logRendererDiagnostic({
       level: "info",
       message: "slow thread hydration",

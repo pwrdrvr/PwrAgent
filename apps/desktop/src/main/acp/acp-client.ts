@@ -2249,6 +2249,9 @@ export class AcpAgentClient {
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
       metadata;
     this.rememberSessionIds(storedMetadata);
+    // A forced reload keeps the session marked loaded while its replay fills
+    // a fresh normalizer, so the fast path below must not read it mid-load.
+    await this.waitForSessionLoad(metadata.sessionId);
     // Showing an idle-closed session needs no reload; the next request
     // reloads it.
     if (
