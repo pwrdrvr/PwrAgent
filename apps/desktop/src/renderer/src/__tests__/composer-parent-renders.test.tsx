@@ -137,19 +137,22 @@ it("does not rerender the memoized composer on unrelated shell updates", async (
   expect(probe.renders - before).toBe(0);
 });
 
-it("toggles the selected thread's terminal from the header", async () => {
+it("toggles the selected thread's terminal from the composer prop", async () => {
   await setup();
   fireEvent.click(screen.getByRole("button", { name: "Second fixture" }));
   await waitFor(() => expect(probe.props?.thread?.id).toBe("thread-b"));
+  expect(screen.queryByRole("button", { name: /integrated terminal/i })).toBeNull();
+  expect(probe.props?.integratedTerminal?.open).toBe(false);
 
-  fireEvent.click(screen.getByRole("button", { name: "Open integrated terminal" }));
+  act(() => { probe.props!.integratedTerminal!.onToggle(); });
   const panel = await screen.findByTestId("terminal-probe");
   expect(panel).toHaveAttribute("data-thread-key", "codex:thread-b");
   expect(panel).toBeVisible();
-  expect(screen.getByRole("button", { name: "Hide integrated terminal" })).toHaveAttribute("aria-pressed", "true");
+  expect(probe.props?.integratedTerminal?.open).toBe(true);
 
-  fireEvent.click(screen.getByRole("button", { name: "Hide integrated terminal" }));
+  act(() => { probe.props!.integratedTerminal!.onToggle(); });
   expect(panel).not.toBeVisible();
+  expect(probe.props?.integratedTerminal?.open).toBe(false);
 });
 
 it("uses the newly selected thread in retained callbacks and respects abort", async () => {

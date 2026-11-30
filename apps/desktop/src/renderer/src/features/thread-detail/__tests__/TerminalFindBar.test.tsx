@@ -1,0 +1,78 @@
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TerminalFindBar } from "../TerminalFindBar";
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("TerminalFindBar", () => {
+  it("renders match counts, toggles options, navigates with Enter/Shift+Enter, and closes on Escape", () => {
+    const onQueryChange = vi.fn();
+    const onToggleCaseSensitive = vi.fn();
+    const onToggleRegex = vi.fn();
+    const onFindNext = vi.fn();
+    const onFindPrevious = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <TerminalFindBar
+        open
+        query="error"
+        caseSensitive={false}
+        regex={false}
+        resultIndex={1}
+        resultCount={5}
+        focusSequence={1}
+        onQueryChange={onQueryChange}
+        onToggleCaseSensitive={onToggleCaseSensitive}
+        onToggleRegex={onToggleRegex}
+        onFindNext={onFindNext}
+        onFindPrevious={onFindPrevious}
+        onClose={onClose}
+      />,
+    );
+
+    const input = screen.getByRole("textbox", { name: "Find in terminal" });
+    expect(input).toHaveFocus();
+    expect(screen.getByText("2 of 5")).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onFindNext).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(onFindPrevious).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Match case" }));
+    expect(onToggleCaseSensitive).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use regular expression" }));
+    expect(onToggleRegex).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows No results when a non-empty query has zero matches", () => {
+    render(
+      <TerminalFindBar
+        open
+        query="missing"
+        caseSensitive={false}
+        regex={false}
+        resultIndex={-1}
+        resultCount={0}
+        focusSequence={1}
+        onQueryChange={vi.fn()}
+        onToggleCaseSensitive={vi.fn()}
+        onToggleRegex={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrevious={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("No results")).toBeInTheDocument();
+  });
+});

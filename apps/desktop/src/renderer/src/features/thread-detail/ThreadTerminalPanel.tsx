@@ -6,8 +6,10 @@ import { InstanceChip } from "../federation/InstanceGlyph";
 import { copyText } from "../../lib/copy-text";
 import { tildifyPath } from "../../lib/tildify-path";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { IntegratedTerminalPane, IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 
 type TerminalState = "starting" | "running" | "unseen" | "exited" | "failed" | "saved";
@@ -86,9 +88,10 @@ const ICON_PROPS = {
 const RAIL_OPEN_DELAY_MS = 120;
 const RAIL_CLOSE_DELAY_MS = 180;
 
-export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttachSnippet, terminals, threadKey, panes, visible }: {
+export function ThreadTerminalPanel({ desktopApi, disconnected = false, fileViewerContext, onAttachSnippet, terminals, threadKey, panes, visible }: {
   desktopApi?: DesktopApi;
   disconnected?: boolean;
+  fileViewerContext?: MarkdownFileViewerContext;
   onAttachSnippet?: (snippet: string) => void;
   terminals: IntegratedTerminalsController;
   threadKey: string;
@@ -118,6 +121,25 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
   const listRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  // Rail tooltips open to the left of the rail so hovering or focusing a row
+  // close button or New terminal never covers the TERMINALS header or tab labels.
+  const getRailTooltipAnchorRect = useCallback((target: HTMLElement) => {
+    const button = target.getBoundingClientRect();
+    const rail = railRef.current?.getBoundingClientRect();
+    if (!rail || rail.width === 0) return button;
+    return { top: button.top, bottom: button.bottom, left: rail.left, right: rail.right };
+  }, []);
+  const getRailTooltipHorizontalBounds = useCallback(() => {
+    const rail = railRef.current?.getBoundingClientRect();
+    if (!rail || rail.left <= 0) return undefined;
+    return { left: 12, right: rail.left };
+  }, []);
+  const railTooltip = useViewportTooltip({
+    className: "viewport-tooltip",
+    placement: "beside",
+    getAnchorRect: getRailTooltipAnchorRect,
+    getHorizontalBounds: getRailTooltipHorizontalBounds,
+  });
   /** What the panel paints, which a short window can hold below `height`. */
   const [painted, setPainted] = useState<number>();
   useEffect(() => {
@@ -157,13 +179,18 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
     if (visible) return;
     clearTimeout(hoverTimer.current);
     pointerFocusRef.current = false;
+    railTooltip.hide();
     setMenu(undefined);
     setEditing(undefined);
     setHot(undefined);
     setHovered(false);
     setFocusWithin(false);
     setFocusRequest(undefined);
-  }, [visible]);
+  }, [railTooltip.hide, visible]);
+
+  useEffect(() => {
+    if (!open) railTooltip.hide();
+  }, [open, railTooltip.hide]);
 
   useEffect(() => {
     const sessionIds = new Set(panes.map((pane) => pane.sessionId));
@@ -264,6 +291,43 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
     terminals.selectTerminal(threadKey, pane.sessionId);
     setFocusRequest((current) => ({ sessionId: pane.sessionId, count: (current?.count ?? 0) + 1 }));
   };
+  const cycleTerminal = (delta: 1 | -1) => {
+    if (panes.length <= 1) return;
+    const currentIndex = Math.max(0, panes.findIndex((pane) => pane.sessionId === selectedId));
+    const nextIndex = (currentIndex + delta + panes.length) % panes.length;
+    openTerminal(panes[nextIndex]!);
+  };
+  const handlePanelKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (!visible || editing !== undefined) return;
+    const primaryMod = event.metaKey || event.ctrlKey;
+    if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      if (event.key === "PageDown") {
+        event.preventDefault();
+        cycleTerminal(1);
+        return;
+      }
+      if (event.key === "PageUp") {
+        event.preventDefault();
+        cycleTerminal(-1);
+        return;
+      }
+    }
+    if (!primaryMod || event.altKey || !event.shiftKey) return;
+    if (event.key === "]" || event.key === "}" || event.code === "BracketRight") {
+      event.preventDefault();
+      cycleTerminal(1);
+      return;
+    }
+    if (event.key === "[" || event.key === "{" || event.code === "BracketLeft") {
+      event.preventDefault();
+      cycleTerminal(-1);
+      return;
+    }
+    if (event.key.toLowerCase() === "t" && !disconnected) {
+      event.preventDefault();
+      terminals.createTerminal(threadKey, selected?.cwd, selected?.remote);
+    }
+  };
   const startRename = (pane: IntegratedTerminalPane, label: string) => {
     cancelRenameRef.current = false;
     setEditing(pane.sessionId);
@@ -284,7 +348,8 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
 
   return (
     <section ref={sectionRef} className="thread-terminal-panel" aria-label="Thread terminals" hidden={!visible}
-      style={{ "--integrated-terminal-height": `${height}px` } as CSSProperties}>
+      style={{ "--integrated-terminal-height": `${height}px` } as CSSProperties}
+      onKeyDown={handlePanelKeyDown}>
       <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
         aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
         onPointerDown={resize} onKeyDown={(event) => {
@@ -301,7 +366,7 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
             return (
               <div key={pane.sessionId} role="tabpanel" id={`terminal-panel-${pane.sessionId}`}
                 aria-labelledby={`terminal-tab-${pane.sessionId}`} hidden={pane !== selected}>
-                <IntegratedTerminal key={restartCount} desktopApi={desktopApi} threadKey={threadKey} sessionId={pane.sessionId}
+                <IntegratedTerminal key={restartCount} desktopApi={desktopApi} fileViewerContext={fileViewerContext} threadKey={threadKey} sessionId={pane.sessionId}
                   attachOnly={!pane.pending} newSession={pane.newSession} cwd={pane.cwd} remote={pane.remote} height={height} chrome="hosted"
                   resume={restartCount > 0} disconnected={disconnected}
                   visible={visible && pane === selected} onClose={() => terminals.closeTerminal(pane)}
@@ -356,8 +421,15 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
                   <InstanceChip icon={remote.celestialIcon} instanceId={remote.instanceId} label={remote.instanceLabel} />
                 ) : null}
               </span>
-              <button type="button" className="tooltip-target" aria-label="New terminal" data-tooltip="New terminal" disabled={disconnected}
-                onClick={() => terminals.createTerminal(threadKey, selected?.cwd, selected?.remote)}>
+              <button type="button" aria-label="New terminal" disabled={disconnected}
+                onMouseEnter={(event) => railTooltip.show(event.currentTarget, "New terminal")}
+                onMouseLeave={railTooltip.hide}
+                onFocus={(event) => railTooltip.show(event.currentTarget, "New terminal")}
+                onBlur={railTooltip.hide}
+                onClick={() => {
+                  railTooltip.hide();
+                  terminals.createTerminal(threadKey, selected?.cwd, selected?.remote);
+                }}>
                 <svg {...ICON_PROPS}><path d="M8 3v10M3 8h10" /></svg>
               </button>
             </div>
@@ -396,16 +468,35 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
                 })}
               </div>
               <div className="thread-terminal-panel__close-list">
-                {panes.map((pane, index) => (
-                  <button key={pane.sessionId} type="button"
-                    className={`thread-terminal-panel__close tooltip-target${pane === selected || hot === pane.sessionId ? " is-shown" : ""}`}
-                    aria-label={`Close ${labels[index]}`} data-tooltip={`Close ${labels[index]}`}
-                    tabIndex={open ? 0 : -1}
-                    onPointerEnter={() => setHot(pane.sessionId)} onPointerLeave={() => setHot(undefined)}
-                    onClick={() => terminals.closeTerminal(pane)}>
-                    <svg {...ICON_PROPS}><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
-                  </button>
-                ))}
+                {panes.map((pane, index) => {
+                  const closeLabel = `Close ${labels[index]}`;
+                  return (
+                    <button key={pane.sessionId} type="button"
+                      className={`thread-terminal-panel__close${pane === selected || hot === pane.sessionId ? " is-shown" : ""}`}
+                      aria-label={closeLabel}
+                      tabIndex={open ? 0 : -1}
+                      onPointerEnter={() => setHot(pane.sessionId)}
+                      onPointerLeave={() => setHot(undefined)}
+                      onMouseEnter={(event) => {
+                        if (open) railTooltip.show(event.currentTarget, closeLabel);
+                      }}
+                      onMouseLeave={railTooltip.hide}
+                      onFocus={(event) => {
+                        setHot(pane.sessionId);
+                        railTooltip.show(event.currentTarget, closeLabel);
+                      }}
+                      onBlur={() => {
+                        setHot(undefined);
+                        railTooltip.hide();
+                      }}
+                      onClick={() => {
+                        railTooltip.hide();
+                        terminals.closeTerminal(pane);
+                      }}>
+                      <svg {...ICON_PROPS}><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
+                    </button>
+                  );
+                })}
               </div>
               {editing && editingIndex >= 0 ? (
                 <form className="thread-terminal-panel__rename" style={{ "--row-index": editingIndex } as CSSProperties}
@@ -426,6 +517,7 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttach
           </div>
         </aside>
       </div>
+      {railTooltip.tooltipNode}
       {menu && menuOpen ? createPortal(<TerminalMenu
         menuRef={menuRef}
         menu={menu}

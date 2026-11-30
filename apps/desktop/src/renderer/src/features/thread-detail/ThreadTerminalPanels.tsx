@@ -5,6 +5,7 @@ import {
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type {
   IntegratedTerminalPane,
@@ -41,7 +42,8 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
   desktopApi?: DesktopApi;
   terminals: IntegratedTerminalsController;
   host: HTMLElement;
-  activeThread?: Pick<NavigationThreadSummary, "source" | "id" | "federation">;
+  activeThread?: Pick<NavigationThreadSummary, "source" | "id" | "federation">
+    & Partial<Pick<NavigationThreadSummary, "title" | "projectKey" | "linkedDirectories">>;
   peers?: readonly FederationPeerSummary[];
   onAttachSnippet?: (snippet: string) => void;
 }) {
@@ -63,6 +65,25 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
     buildThreadIdentityKey(activeThread.source, activeThread.id),
     target?.scope === "remote" ? target.instanceId : undefined,
   );
+  const activeFileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
+    if (!activeThread) return undefined;
+    const key = buildThreadIdentityKey(activeThread.source, activeThread.id);
+    const projectPath =
+      activeThread.projectKey
+      ?? activeThread.linkedDirectories?.[0]?.worktreePath
+      ?? activeThread.linkedDirectories?.[0]?.path;
+    const title = activeThread.title ? `Files - ${activeThread.title}` : "Files";
+    return {
+      key,
+      title,
+      thread: { backend: activeThread.source, threadId: activeThread.id },
+      ...(activeThread.title ? { threadTitle: activeThread.title } : {}),
+      ...(activeThread.federation?.ref.target
+        ? { federationTarget: activeThread.federation.ref.target }
+        : {}),
+      ...(projectPath ? { projectPath } : {}),
+    };
+  }, [activeThread]);
 
   return createPortal(
     <Suspense fallback={null}>
@@ -74,6 +95,7 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
             desktopApi={desktopApi}
             disconnected={remote !== undefined && disconnectedPeers.has(remote.instanceId)}
             onAttachSnippet={key === activeKey ? onAttachSnippet : undefined}
+            fileViewerContext={key === activeKey ? activeFileViewerContext : undefined}
             terminals={terminals}
             threadKey={threadKey}
             panes={panes}

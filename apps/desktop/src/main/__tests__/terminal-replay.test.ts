@@ -2,10 +2,86 @@ import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { SerializeAddon } from "@xterm/addon-serialize";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/headless";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { restoredHistoryPrelude, TerminalReplay, TERMINAL_SNAPSHOT_LIMIT } from "../terminal/terminal-replay";
 import { TerminalHistoryStore, type TerminalHistoryRecord } from "../terminal/terminal-history-store";
+
+type InternalTerminalCore = {
+  buffer: { scrollTop: number; scrollBottom: number };
+  coreService: { decPrivateModes: { origin: boolean } };
+  _inputHandler: {
+    _curAttrData: {
+      fg: number;
+      bg: number;
+      extended: { urlId: number };
+    };
+  };
+  _oscLinkService: {
+    getLinkData(linkId: number): { id?: string; uri: string } | undefined;
+  };
+};
+
+type InternalCell = {
+  getChars(): string;
+  getWidth(): number;
+  fg: number;
+  bg: number;
+  extended?: { urlId: number };
+};
+
+function createUnicodeTerminal(cols: number, rows: number): Terminal {
+  const terminal = new Terminal({ cols, rows, allowProposedApi: true });
+  terminal.loadAddon(new Unicode11Addon());
+  terminal.unicode.activeVersion = "11";
+  return terminal;
+}
+
+function terminalCore(terminal: Terminal): InternalTerminalCore {
+  return (terminal as unknown as { _core: InternalTerminalCore })._core;
+}
+
+function viewportOsc8Links(terminal: Terminal): Array<{ row: number; col: number; text: string; uri: string; id?: string }> {
+  const core = terminalCore(terminal);
+  const buffer = terminal.buffer.active;
+  const cell = buffer.getNullCell() as unknown as InternalCell;
+  const links: Array<{ row: number; col: number; text: string; uri: string; id?: string }> = [];
+  for (let row = 0; row < terminal.rows; row += 1) {
+    const line = buffer.getLine(buffer.baseY + row);
+    if (!line) continue;
+    let col = 0;
+    while (col < terminal.cols) {
+      line.getCell(col, cell as never);
+      const urlId = cell.extended?.urlId ?? 0;
+      const width = Math.max(1, cell.getWidth());
+      if (urlId === 0) {
+        col += width;
+        continue;
+      }
+      const data = core._oscLinkService.getLinkData(urlId);
+      const startCol = col;
+      let spanText = "";
+      while (col < terminal.cols) {
+        line.getCell(col, cell as never);
+        if ((cell.extended?.urlId ?? 0) !== urlId) break;
+        const w = cell.getWidth();
+        if (w > 0) spanText += cell.getChars() || " ";
+        col += Math.max(1, w);
+      }
+      if (data) links.push({ row, col: startCol, text: spanText, uri: data.uri, id: data.id });
+    }
+  }
+  return links;
+}
+
+function activePenLink(terminal: Terminal): { uri: string; id?: string } | undefined {
+  const core = terminalCore(terminal);
+  const urlId = core._inputHandler._curAttrData.extended.urlId;
+  if (!urlId) return undefined;
+  return core._oscLinkService.getLinkData(urlId);
+}
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
@@ -107,6 +183,112 @@ describe("TerminalReplay", () => {
     expect(plain.data).toBe("\uDC00hello");
     expect(plain.truncated).toBe(false);
     await replay.dispose();
+  });
+
+  it("preserves cursor position, active pen state, and OSC-8 links across snapshot restore", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          top: fc.integer({ min: 1, max: 3 }),
+          bottom: fc.integer({ min: 5, max: 8 }),
+          origin: fc.boolean(),
+          rowOffset: fc.integer({ min: 1, max: 3 }),
+          col: fc.integer({ min: 1, max: 18 }),
+          fg: fc.constantFrom("31", "32", "38;5;208", "38;2;12;34;56"),
+          bold: fc.boolean(),
+          linkText: fc.constantFrom("docs", "file.ts", "PR #12"),
+          linkId: fc.constantFrom("", "lnk1", "row-a"),
+          keepLinkOpen: fc.boolean(),
+        }),
+        async (sample) => {
+          const cols = 48;
+          const rows = 8;
+          const uri = `https://example.com/${sample.linkText.replace(/[^a-z0-9]/gi, "")}`;
+          const openLink = `\x1b]8;${sample.linkId ? `id=${sample.linkId}` : ""};${uri}\x07`;
+          const sgr = `\x1b[${sample.bold ? "1;" : ""}${sample.fg}m`;
+          const payload = [
+            `\x1b[${sample.top};${sample.bottom}r`,
+            sample.origin ? "\x1b[?6h" : "",
+            `\x1b[${sample.rowOffset};${sample.col}H`,
+            sgr,
+            openLink,
+            sample.linkText,
+            sample.keepLinkOpen ? "" : "\x1b]8;;\x07",
+          ].join("");
+
+          const replay = new TerminalReplay(cols, rows);
+          const oracle = createUnicodeTerminal(cols, rows);
+          const restored = createUnicodeTerminal(cols, rows);
+          try {
+            replay.append(payload, 1);
+            const snapshot = await replay.snapshot();
+            expect(Buffer.byteLength(snapshot.data)).toBeLessThanOrEqual(TERMINAL_SNAPSHOT_LIMIT);
+
+            await new Promise<void>((resolve) => oracle.write(payload, resolve));
+            await new Promise<void>((resolve) => restored.write(snapshot.data, resolve));
+
+            expect(text(restored)).toBe(text(oracle));
+            expect(restored.buffer.active.cursorX).toBe(oracle.buffer.active.cursorX);
+            expect(restored.buffer.active.cursorY).toBe(oracle.buffer.active.cursorY);
+            expect(terminalCore(restored).buffer.scrollTop).toBe(terminalCore(oracle).buffer.scrollTop);
+            expect(terminalCore(restored).buffer.scrollBottom).toBe(terminalCore(oracle).buffer.scrollBottom);
+            expect(terminalCore(restored).coreService.decPrivateModes.origin)
+              .toBe(terminalCore(oracle).coreService.decPrivateModes.origin);
+            expect(viewportOsc8Links(restored)).toEqual(viewportOsc8Links(oracle));
+            expect(activePenLink(restored)).toEqual(activePenLink(oracle));
+            expect(terminalCore(restored)._inputHandler._curAttrData.fg)
+              .toBe(terminalCore(oracle)._inputHandler._curAttrData.fg);
+            expect(terminalCore(restored)._inputHandler._curAttrData.bg)
+              .toBe(terminalCore(oracle)._inputHandler._curAttrData.bg);
+          } finally {
+            oracle.dispose();
+            restored.dispose();
+            await replay.dispose();
+          }
+        },
+      ),
+      { numRuns: 24 },
+    );
+  });
+
+  it("restores multi-line history without overwriting lines and closes dangling OSC-8 and scroll regions", async () => {
+    const saved = new TerminalReplay(48, 8);
+    saved.append("line 1\r\nline 2\r\n\x1b[2;6r\x1b[4;1Hline 4 \x1b]8;;https://example.com/open\x07open-link");
+    const snapshot = await saved.snapshot();
+    await saved.dispose();
+
+    const restored = createUnicodeTerminal(48, 8);
+    try {
+      await new Promise<void>((resolve) => restored.write(`${restoredHistoryPrelude(snapshot)}$ `, resolve));
+      const output = text(restored);
+      expect(output).toContain("line 1");
+      expect(output).toContain("line 2");
+      expect(output).toContain("line 4 open-link");
+      expect(output).toContain("restored history");
+      expect(output).toContain("$");
+      expect(terminalCore(restored).buffer.scrollTop).toBe(0);
+      expect(terminalCore(restored).buffer.scrollBottom).toBe(7);
+      expect(terminalCore(restored).coreService.decPrivateModes.origin).toBe(false);
+      expect(activePenLink(restored)).toBeUndefined();
+    } finally {
+      restored.dispose();
+    }
+  });
+
+  it("uses Unicode 11 character widths in headless replay to match renderer width", async () => {
+    const replay = new TerminalReplay(20, 4);
+    replay.append(`${"😀".repeat(10)}X\r\n😀ok`, 1);
+    const snapshot = await replay.snapshot();
+    const restored = createUnicodeTerminal(20, 4);
+    try {
+      await new Promise<void>((resolve) => restored.write(snapshot.data, resolve));
+      expect(restored.buffer.active.cursorY).toBe(2);
+      expect(restored.buffer.active.cursorX).toBe(4);
+      expect(text(restored)).toBe(`${"😀".repeat(10)}\nX\n😀ok`);
+    } finally {
+      restored.dispose();
+      await replay.dispose();
+    }
   });
 });
 

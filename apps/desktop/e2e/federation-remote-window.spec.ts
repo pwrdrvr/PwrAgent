@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, test, type Page } from "./fixtures/electron-test";
+import { expectTerminalText } from "./fixtures/terminal-text";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   ThreadPrAutoDispatchPending,
@@ -1162,9 +1163,7 @@ test.describe("federation remote window", () => {
         "echo PWRAGENT_REMOTE_QUIT_BLOCKER_READY; sleep 120",
       );
       await window.keyboard.press("Enter");
-      await expect(
-        window.locator(".integrated-terminal .xterm-rows"),
-      ).toContainText("PWRAGENT_REMOTE_QUIT_BLOCKER_READY", {
+      await expectTerminalText(window, "PWRAGENT_REMOTE_QUIT_BLOCKER_READY", {
         timeout: 30_000,
       });
       // The marker only proves `echo` finished. The owner derives the state
@@ -1292,9 +1291,7 @@ test.describe("federation remote window", () => {
 
       await remote.keyboard.type(`echo viewer-sees-${markerToken}`);
       await remote.keyboard.press("Enter");
-      await expect(
-        remote.locator(".integrated-terminal .xterm-rows"),
-      ).toContainText(`viewer-sees-${markerToken}`, { timeout: 30_000 });
+      await expectTerminalText(remote, `viewer-sees-${markerToken}`, { timeout: 30_000 });
 
       // Closing the pane releases the remote session (the owner reaps it
       // after its grace period).

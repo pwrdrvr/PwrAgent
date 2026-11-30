@@ -10,6 +10,7 @@ import {
   captureWhileFocused,
 } from "./fixtures/capture-window-placement";
 import { launchElectronApp } from "./fixtures/electron-app";
+import { expectTerminalText } from "./fixtures/terminal-text";
 import {
   startInProcessFederationGateway,
   type InProcessFederationGateway,
@@ -957,15 +958,15 @@ test("star-map webp — Orbit layout with a chat card and its terminal", async (
       .getByRole("button", { name: `Open terminal for ${SHOWCASE_CHAT_THREAD.title}` })
       .click();
     const terminal = map.locator(".star-map-terminal-card");
-    await expect(terminal.locator(".xterm-rows")).toContainText("storefront $", { timeout: 30_000 });
+    await expectTerminalText(terminal, "storefront $", { timeout: 30_000 });
     await terminal.locator(".integrated-terminal__viewport").click();
     for (const command of SHOWCASE_TERMINAL_COMMANDS) {
       await map.keyboard.type(command);
       await map.keyboard.press("Enter");
       await map.waitForTimeout(500);
     }
-    await expect(terminal.locator(".xterm-rows")).toContainText("Expose cart readiness");
-    await expect(terminal.locator(".xterm-rows")).toContainText("package.json");
+    await expectTerminalText(terminal, "Expose cart readiness");
+    await expectTerminalText(terminal, "package.json");
     await map.waitForTimeout(800);
 
     await bringToFront(app.electronApp, STAR_MAP_WINDOW_TITLE);

@@ -49340,6 +49340,97 @@ button.details-row {
   outline-offset: 2px;
 }
 
+.terminal-find-bar {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  padding: 4px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.terminal-find-bar__input {
+  width: 176px;
+  min-width: 96px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: 12px var(--font-mono);
+}
+
+.terminal-find-bar__input::placeholder {
+  color: var(--text-muted);
+}
+
+.terminal-find-bar__count {
+  min-width: 58px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.terminal-find-bar__count.is-empty {
+  color: var(--danger-text);
+}
+
+.terminal-find-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.terminal-find-bar__toggle,
+.terminal-find-bar__button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.terminal-find-bar__toggle:hover:not(.is-active),
+.terminal-find-bar__button:hover:not(:disabled) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.terminal-find-bar__toggle.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.terminal-find-bar__button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.terminal-find-bar__button svg {
+  width: 13px;
+  height: 13px;
+}
+
 .integrated-terminal__viewport {
   position: relative;
   width: 100%;
@@ -56260,13 +56351,6 @@ button.stepped-bar__tick:focus-visible {
   border-color: var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-muted);
-}
-
-/* In the thread header the terminal toggle sits with the panel toggles,
-   which are ghosts too. */
-.thread-header .composer__terminal-toggle:not(.is-active) {
-  border-color: transparent;
-  background: transparent;
 }
 
 /* A shell remains alive behind a collapsed integrated terminal panel. */
@@ -63660,7 +63744,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding-left: 32px;
+  padding-right: 26px;
+  padding-left: 12px;
   overflow: hidden;
 }
 .thread-terminal-panel__name, .thread-terminal-panel__text small {
@@ -63735,15 +63820,15 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 /* Close buttons stay outside the tablist (a tab may own no controls) and sit
-   at the left end of their row, away from the tile the pointer came in on.
-   Only the open rail shows them. */
+   on the right side of each expanded row's text area, clear of both the
+   TERMINALS heading's left edge and the 40px tile strip. Only the open rail
+   shows them. */
 .thread-terminal-panel__close-list {
-  /* Anchored to where the open rail's left edge will be, not to the rail's
-     current left edge, so the buttons never sweep across the tiles while the
-     rail widens under a pointer that is mid-click. */
+  /* Anchored just outside the 40px collapsed tile strip, so the buttons never
+     sweep across the tiles while the rail widens under a pointer mid-click. */
   position: absolute;
   top: 0;
-  right: 206px;
+  right: 44px;
   display: flex;
   flex-direction: column;
 }
@@ -63764,7 +63849,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   position: absolute;
   top: calc(var(--row-index, 0) * 30px + 4px);
   right: 44px;
-  left: 30px;
+  left: 10px;
   z-index: 1;
   margin: 0;
 }
