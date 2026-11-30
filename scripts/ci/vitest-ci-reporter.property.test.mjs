@@ -19,11 +19,14 @@ afterEach(() => {
 });
 
 const project = { name: "desktop-main" };
+// The reporter also logs each failed test as it finishes.
+const logger = { error() {} };
 const moduleOf = (index, failed) => {
   const test = {
     id: `t${index}`,
     fullName: `case ${index}`,
-    result: () => ({ state: failed ? "failed" : "passed" }),
+    project,
+    result: () => (failed ? { state: "failed", errors: [{ message: `case ${index} failed` }] } : { state: "passed" }),
     options: { mode: "run" },
   };
   return {
@@ -48,7 +51,7 @@ it("leaves a running report that a killed step can explain", () => {
       const start = 1_000_000;
       let clock = start;
       const reporter = new VitestReporter({ now: () => clock });
-      reporter.onInit({ config: { watch: false } });
+      reporter.onInit({ config: { watch: false }, logger });
       const modules = events.map((event, index) => moduleOf(index, event.failed));
       reporter.onTestRunStart(modules);
       const killAfter = killSeed % (events.length + 1);
@@ -94,7 +97,7 @@ it("replaces the running report with the final report", () => {
   const destination = path.join(directory, "unit-first.json");
   process.env.PWRAGENT_CI_TEST_REPORT = destination;
   const reporter = new VitestReporter({ now: () => 0 });
-  reporter.onInit({ config: { watch: true } });
+  reporter.onInit({ config: { watch: true }, logger });
   const module = moduleOf(0, false);
   reporter.onTestRunStart([module]);
   expect(JSON.parse(readFileSync(destination, "utf8")).reason).toBe("running");
@@ -112,7 +115,7 @@ it("never fails the run over a progress write", () => {
   directories.push(directory);
   const module = moduleOf(0, false);
   const reporter = new VitestReporter({ now: () => 0 });
-  reporter.onInit({ config: { watch: true } });
+  reporter.onInit({ config: { watch: true }, logger });
   // A test that builds a reporter has no report to write.
   expect(() => reporter.onTestRunStart([module])).not.toThrow();
   // The destination is unwritable, as when another process holds it.
@@ -127,7 +130,7 @@ it("writes the final report in place when the atomic rename is refused", () => {
   const destination = path.join(directory, "unit-first.json");
   process.env.PWRAGENT_CI_TEST_REPORT = destination;
   const reporter = new VitestReporter({ now: () => 0 });
-  reporter.onInit({ config: { watch: true } });
+  reporter.onInit({ config: { watch: true }, logger });
   const module = moduleOf(0, false);
   reporter.onTestRunStart([module]);
   reporter.onTestModuleCollected(module);
