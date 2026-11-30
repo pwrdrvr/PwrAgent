@@ -51,6 +51,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -14138,6 +14139,143 @@ command = "pnpm dev"
       await registry.close();
     },
   );
+
+  it("keeps answer screenshots as thread-owned files and names them in that question's answers", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-answer-images-"));
+    const sourcePath = path.join(root, "screen.png");
+    // A 1x1 PNG.
+    await writeFile(sourcePath, Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    ));
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+    });
+    const request = {
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread-answer-images",
+        turnId: "turn-1",
+        itemId: "input-1",
+        requestId: "input-1",
+        questions: [
+          { id: "scope", header: "", question: "Which mode?", isOther: true, options: [{ label: "Auto", description: "" }] },
+          { id: "choice", header: "", question: "Keep it?", isOther: false, options: [{ label: "Yes", description: "" }] },
+        ],
+      },
+    } as AppServerPendingRequestNotification;
+
+    try {
+      const responsePromise = codexClient.emitRequest(request);
+      await waitForCondition(() => events.length === 1);
+      const answer = {
+        backend: "codex" as const,
+        threadId: "thread-answer-images",
+        turnId: "turn-1",
+        requestId: "input-1",
+        response: { answers: { scope: { answers: ["Look at this"] }, choice: { answers: ["Yes"] } } },
+      };
+
+      // A screenshot on a choice-only question fails, keeps no copy, and the
+      // card stays answerable. Different bytes, so a kept copy would sit in
+      // its own content-addressed folder.
+      const refusedPath = path.join(root, "refused.png");
+      await writeFile(refusedPath, Buffer.concat([await readFile(sourcePath), Buffer.from([0])]));
+      await expect(registry.submitServerRequest({
+        ...answer,
+        answerImages: [{ questionId: "choice", image: { type: "localImage", name: "refused.png", path: refusedPath } }],
+      })).rejects.toThrow(/Other answer/);
+      expect(registry.getPendingRequestForThread({ backend: "codex", threadId: "thread-answer-images" })?.params.requestId)
+        .toBe("input-1");
+
+      await registry.submitServerRequest({
+        ...answer,
+        answerImages: [{ questionId: "scope", image: { type: "localImage", name: "screen.png", path: sourcePath } }],
+      });
+      const resolved = await responsePromise as { answers: Record<string, { answers: string[] }> };
+      expect(resolved.answers.choice).toEqual({ answers: ["Yes"] });
+      expect(resolved.answers.scope?.answers).toEqual([
+        "Look at this",
+        expect.stringMatching(/^Attached screenshot \(open the file to view it\):\n.+\.png$/u),
+      ]);
+      const ownedPath = resolved.answers.scope!.answers[1]!.split("\n")[1]!;
+      expect(path.isAbsolute(ownedPath)).toBe(true);
+      expect(ownedPath).not.toBe(sourcePath);
+      expect(ownedPath).toContain(path.join("state", "thread-assets"));
+      await expect(readFile(ownedPath)).resolves.toEqual(await readFile(sourcePath));
+      // Only the accepted screenshot's folder exists under the thread's assets.
+      expect(await readdir(path.dirname(path.dirname(ownedPath)))).toEqual([
+        path.basename(path.dirname(ownedPath)),
+      ]);
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("answers a questionnaire once when two answers with screenshots arrive together", async () => {
+    // Two surfaces (a second window, a messaging reply) can answer the same
+    // card. Keeping the screenshots awaits file copies, so both used to pass
+    // the pending check, both were accepted, and the loser's copy was kept.
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-answer-race-"));
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const firstPath = path.join(root, "first.png");
+    const secondPath = path.join(root, "second.png");
+    await writeFile(firstPath, png);
+    await writeFile(secondPath, Buffer.concat([png, Buffer.from([0])]));
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+    });
+    try {
+      const responsePromise = codexClient.emitRequest({
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "thread-answer-race",
+          turnId: "turn-1",
+          itemId: "input-1",
+          requestId: "input-1",
+          questions: [{ id: "scope", header: "", question: "Which mode?", isOther: true, options: null }],
+        },
+      } as AppServerPendingRequestNotification);
+      await waitForCondition(() => events.length === 1);
+      const answer = (text: string, imagePath: string) => registry.submitServerRequest({
+        backend: "codex",
+        threadId: "thread-answer-race",
+        turnId: "turn-1",
+        requestId: "input-1",
+        response: { answers: { scope: { answers: [text] } } },
+        answerImages: [{ questionId: "scope", image: { type: "localImage", name: path.basename(imagePath), path: imagePath } }],
+      });
+
+      const outcomes = await Promise.allSettled([answer("First", firstPath), answer("Second", secondPath)]);
+
+      expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["fulfilled", "rejected"]);
+      const resolved = await responsePromise as { answers: Record<string, { answers: string[] }> };
+      const winner = outcomes[0]!.status === "fulfilled" ? "First" : "Second";
+      expect(resolved.answers.scope?.answers[0]).toBe(winner);
+      expect(events.filter((event) => event.notification.method === "serverRequest/resolved")).toHaveLength(1);
+      // Only the accepted answer's screenshot is kept for the thread.
+      const ownedPath = resolved.answers.scope!.answers[1]!.split("\n")[1]!;
+      expect(await readdir(path.dirname(path.dirname(ownedPath)))).toHaveLength(1);
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 
   it("persists completed questionnaire answers with secret values redacted", async () => {
     const codexClient = new MockBackendClient({

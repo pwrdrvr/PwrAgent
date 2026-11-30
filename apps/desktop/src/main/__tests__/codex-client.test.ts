@@ -16194,6 +16194,8 @@ describe("CodexAppServerClient", () => {
           model: "gpt-5.5",
           serviceTier: "priority",
           config: {
+            allow_login_shell: false,
+            "features.shell_snapshot": false,
             "shell_environment_policy.set.PATH":
               "/Users/fixture-user/.nvm/versions/node/v24.14.1/bin:/usr/bin",
           },
@@ -16791,12 +16793,14 @@ describe("CodexAppServerClient", () => {
           serviceTier: "priority",
           cwd: "/Users/example/project",
           "config": {
+            allow_login_shell: false,
             features: {
               code_mode: {
                 output_reducer: {
                   descriptor_path: "/tmp/token-miser/code-mode-reducer.json",
                 },
               },
+              shell_snapshot: false,
             },
             "shell_environment_policy.set.PATH":
               "/Users/example/project/.venv/bin:/usr/bin",

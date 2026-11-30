@@ -1,5 +1,6 @@
 import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
+import { AcpQuotaRpcError } from "./acp-quota-holds.js";
 
 /**
  * One prompt against an ACP agent on a transport the caller owns and closes:
@@ -253,7 +254,7 @@ export async function runAcpEphemeralPrompt(
     ) {
       await bounded(transport.notify?.("session/cancel", { sessionId }));
     }
-    throw error instanceof AcpEphemeralPromptError
+    throw error instanceof AcpEphemeralPromptError || error instanceof AcpQuotaRpcError
       ? error
       : new AcpEphemeralPromptError(
           "protocol",

@@ -58,7 +58,8 @@ it("keeps managed installation passive until requested, then refreshes only loca
 it("only accepts a code from the window that started the attempt and refreshes models after verification", async () => {
   const refresh = vi.fn(async (probeCapabilities: boolean) => probeCapabilities
     ? { ...launch, command: "/example/new-agy" } : launch);
-  const dispose = registerAntigravitySetupIpc({ refresh });
+  const onVerifiedSignIn = vi.fn();
+  const dispose = registerAntigravitySetupIpc({ refresh, onVerifiedSignIn });
   try {
     const call = mock.handle.mock.calls[0]![1];
     const initiator = owner();
@@ -72,9 +73,11 @@ it("only accepts a code from the window that started the attempt and refreshes m
     await expect(call(initiator, { action: "submit", attemptId, code: "contrived" })).resolves.toEqual({ ok: true });
     expect(submitCode).toHaveBeenCalledExactlyOnceWith("contrived");
     expect(refresh.mock.calls).toEqual([[false]]);
+    expect(onVerifiedSignIn).not.toHaveBeenCalled();
     verification.resolve("/example/verified-agy");
     await expect(finished).resolves.toEqual({ ok: true, verifiedCommand: "/example/verified-agy" });
     expect(refresh.mock.calls).toEqual([[false], [true]]);
+    expect(onVerifiedSignIn).toHaveBeenCalledTimes(1);
     expect(initiator.sender.listenerCount("destroyed")).toBe(0);
   } finally {
     dispose();

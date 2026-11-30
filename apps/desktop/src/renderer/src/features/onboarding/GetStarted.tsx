@@ -2309,9 +2309,14 @@ function useGetStartedProjects(params: {
 /** Start in an existing profile registers the checked folders here. */
 async function registerCheckedProjects(api: DesktopApi | undefined, paths: readonly string[]): Promise<void> {
   if (!api?.registerDirectoryFromDisk) return;
-  for (const folder of paths) {
+  const baseRegisteredAt = Date.now();
+  for (let index = 0; index < paths.length; index += 1) {
+    const folder = paths[index]!;
     try {
-      const result = await api.registerDirectoryFromDisk({ path: folder });
+      const result = await api.registerDirectoryFromDisk({
+        path: folder,
+        registeredAt: Math.max(1, baseRegisteredAt - index),
+      });
       if (!result.ok) console.warn(`Get started: couldn't add ${folder}: ${result.message}`);
     } catch (caught) {
       console.warn(`Get started: couldn't add ${folder}`, caught);

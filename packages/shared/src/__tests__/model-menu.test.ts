@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildModelMenu, splitModelMenuOptions } from "../model-menu";
+import { buildModelMenu, findModelOption, splitModelMenuOptions } from "../model-menu";
 
 describe("model menu options", () => {
   it.each(["gpt-6.1-sol", "gpt-6.1-terra"])("moves GPT-6-Sol under Other when %s is available", (id) => {
@@ -80,5 +80,25 @@ describe("model menu options", () => {
     // A Codex catalog still files an unlabelled qualified id under its provider.
     expect(buildModelMenu({ kind: "codex", models: [{ id: "gpt-6-sol" }, { id: "@mathos/x" }] }).providerGroups)
       .toEqual([{ providerId: "mathos", label: "mathos", models: [{ id: "@mathos/x" }] }]);
+  });
+});
+
+describe("findModelOption", () => {
+  const options = [{ id: "opus" }, { id: "claude-sonnet-4-6[1m]" }, { id: "claude-opus-4-6" }];
+
+  it("prefers the exact id", () => {
+    expect(findModelOption([...options, { id: "claude-sonnet-4-6" }], "claude-sonnet-4-6")).toEqual({ id: "claude-sonnet-4-6" });
+  });
+
+  it("finds a Claude model's one row across the [1m] context suffix, both ways", () => {
+    // A thread saved before Claude's X and X[1m] rows merged, or before the
+    // Context window setting changed, still finds its model.
+    expect(findModelOption(options, "claude-sonnet-4-6")).toEqual({ id: "claude-sonnet-4-6[1m]" });
+    expect(findModelOption(options, "claude-opus-4-6[1M]")).toEqual({ id: "claude-opus-4-6" });
+  });
+
+  it("matches nothing for an unknown or missing id", () => {
+    expect(findModelOption(options, "claude-haiku-4-5")).toBeUndefined();
+    expect(findModelOption(options, undefined)).toBeUndefined();
   });
 });

@@ -3638,9 +3638,8 @@ describe("ThreadView", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
-    const where = screen.getByRole("dialog", { name: "Where this thread runs" });
-    fireEvent.click(within(where).getByRole("button", { name: /^Environment(?::|$)/ }));
+    const workspaceBar = screen.getByRole("group", { name: "New thread workspace" });
+    fireEvent.click(within(workspaceBar).getByRole("button", { name: /^Environment(?::|$)/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit environments…" }));
 
     expect(onEditEnvironments).toHaveBeenCalledWith("/Users/fixture-user/github/PwrAgnt");
@@ -3711,7 +3710,9 @@ describe("ThreadView", () => {
     expect(screen.getByRole("button", { name: "Start sub-thread" })).toBeInTheDocument();
     const input = screen.getByRole("textbox", { name: "New thread" });
     expect(input).toHaveAttribute("data-placeholder", "Start a sub-thread of Issue 193 Markdown attachments");
-    expect(screen.getByRole("button", { name: /^Where: .*new worktree from main$/ })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute("data-value", "worktree");
+    expect(screen.getByRole("button", { name: "New worktree" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
     expect(screen.queryByText("Not a Git repo")).not.toBeInTheDocument();
 
     fireEvent.click(within(source).getByRole("button", { name: "Open Issue 193 Markdown attachments" }));
@@ -3730,7 +3731,9 @@ describe("ThreadView", () => {
       .toHaveAttribute("data-placeholder", "Start a new thread in PwrAgnt");
     // Detach keeps the settings. With no git status probed yet, the parent
     // link was what offered a new worktree; the launchpad still is one.
-    expect(screen.getByRole("button", { name: /^Where: .*new worktree from main$/ })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute("data-value", "worktree");
+    expect(screen.getByRole("button", { name: "New worktree" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "New thread" })).toHaveFocus());
   });
 
@@ -3777,7 +3780,7 @@ describe("ThreadView", () => {
       />
     );
 
-    expect(screen.getByRole("button", { name: "Where: PwrAgnt, same worktree" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Same worktree" })).toBeDisabled();
     expect(screen.getByRole("heading", { name: "New sub-thread" })).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Sub-thread source" }))
       .toHaveTextContent("Issue 193 Markdown attachments");

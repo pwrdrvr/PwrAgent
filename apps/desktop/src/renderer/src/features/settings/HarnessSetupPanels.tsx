@@ -19,6 +19,7 @@ import {
 import { HarnessSetupChecklist, revealSettingsField } from "./HarnessSetupChecklist";
 import { ManagedRuntimeProgressStrip } from "./ManagedRuntimeProgress";
 import { SettingsCopyValue } from "./SettingsCopyValue";
+import { useClaudeSignInMethod } from "./ClaudeSignInMethod";
 import type { OpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import {
   ANTIGRAVITY_ACCOUNT_FIELD_ID,
@@ -34,12 +35,11 @@ import { GROK_RUNTIME_FIELD_ID } from "./GrokSetup";
 
 export const CODEX_PATH_FIELD_ID = "settings-codex-path";
 export const CODEX_AUTH_PROFILE_FIELD_ID = "settings-codex-auth-profile";
-export const CLAUDE_SIGN_IN_FIELD_ID = "settings-claude-sign-in";
+export { CLAUDE_SIGN_IN_FIELD_ID } from "./ClaudeSignInMethod";
 export const acpPathsFieldId = (registryId: string) => `settings-acp-${registryId}-paths`;
 export const acpManualPathFieldId = (registryId: string) => `settings-acp-${registryId}-manual-path`;
 
 const CLAUDE_SETUP_GUIDE_URL = "https://code.claude.com/docs/en/setup";
-const CLAUDE_SIGN_IN_COMMAND = "claude auth login";
 
 function isWindows(desktopApi?: DesktopApi): boolean {
   return desktopApi?.platform === "win32"
@@ -352,91 +352,81 @@ export function ClaudeSetupChecklist(props: {
     }
   };
 
-  const gateway = Boolean(installation?.gatewayUrl);
-  const loginCommand = installation?.loginCommand ?? CLAUDE_SIGN_IN_COMMAND;
-  const signIn = props.claudeSignIn?.onSignIn;
+  // Sign-in lives in the Account step: the Claude account and the LLM
+  // gateway are two answers to one question. A finished step opens it again
+  // through Change.
+  const [changingAccount, setChangingAccount] = useState(false);
+  const signInMethod = useClaudeSignInMethod({
+    backend: props.backend,
+    desktopApi,
+    onSignIn: props.claudeSignIn?.onSignIn,
+    signingIn: props.claudeSignIn?.signingIn,
+    onChecked: props.onChecked,
+    onFinished: () => setChangingAccount(false),
+  });
+  // A sign-in that changes the account, or a browser sign-in that finishes,
+  // closes Change: the step shows the new answer.
+  const signingIn = props.claudeSignIn?.signingIn === true;
+  const signInIdentity = `${installation?.authStatus ?? ""}|${installation?.authMethod ?? ""}`;
+  const lastSignIn = useRef({ identity: signInIdentity, signingIn });
+  useEffect(() => {
+    const last = lastSignIn.current;
+    lastSignIn.current = { identity: signInIdentity, signingIn };
+    if (last.identity !== signInIdentity || (last.signingIn && !signingIn)) setChangingAccount(false);
+  }, [signInIdentity, signingIn]);
 
   return (
-    <HarnessSetupChecklist
-      providerName="Claude"
-      status={status}
-      checkedAt={checkedAt}
-      checking={checking}
-      checkError={checkError}
-      onCheck={desktopApi?.testSettingsCredentials ? () => void check() : undefined}
-      onChange={{ account: () => revealSettingsField(CLAUDE_SIGN_IN_FIELD_ID) }}
-      controls={{
-        runtime: status.action === "install" ? (
-          <div className="settings-inline-actions">
-            {launch ? (
-              <button
-                type="button"
-                className="button button--primary"
-                onClick={() => launch({ flow: "agents", agent: "claude" })}
-              >
-                Install step by step
-              </button>
-            ) : null}
-            <a
-              className="button button--ghost"
-              href={CLAUDE_SETUP_GUIDE_URL}
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open install guide
-            </a>
-          </div>
-        ) : status.action === "check" ? (
-          <div className="settings-inline-actions">
-            <button type="button" className="button button--primary" disabled={checking} onClick={() => void check()}>
-              {checking ? "Checking…" : "Check now"}
-            </button>
-          </div>
-        ) : undefined,
-        account: status.action === "check" ? (
-          <div className="settings-inline-actions">
-            <button type="button" className="button button--primary" disabled={checking} onClick={() => void check()}>
-              {checking ? "Checking…" : "Check again"}
-            </button>
-          </div>
-        ) : status.action === "sign-in" || status.action === "sign-in-again" ? (
-          gateway ? (
+    <>
+      <HarnessSetupChecklist
+        providerName="Claude"
+        status={status}
+        checkedAt={checkedAt}
+        checking={checking}
+        checkError={checkError}
+        onCheck={desktopApi?.testSettingsCredentials ? () => void check() : undefined}
+        onChange={{ account: () => setChangingAccount((open) => !open) }}
+        openStep={changingAccount ? "account" : null}
+        controls={{
+          runtime: status.action === "install" ? (
             <div className="settings-inline-actions">
-              <button
-                type="button"
-                className="button button--primary"
-                onClick={() => revealSettingsField(CLAUDE_SIGN_IN_FIELD_ID)}
+              {launch ? (
+                <button
+                  type="button"
+                  className="button button--primary"
+                  onClick={() => launch({ flow: "agents", agent: "claude" })}
+                >
+                  Install step by step
+                </button>
+              ) : null}
+              <a
+                className="button button--ghost"
+                href={CLAUDE_SETUP_GUIDE_URL}
+                target="_blank"
+                rel="noreferrer"
               >
-                Sign in to your gateway
+                Open install guide
+              </a>
+            </div>
+          ) : status.action === "check" ? (
+            <div className="settings-inline-actions">
+              <button type="button" className="button button--primary" disabled={checking} onClick={() => void check()}>
+                {checking ? "Checking…" : "Check now"}
               </button>
             </div>
-          ) : (
-            <>
-              {signIn ? (
-                <div className="settings-inline-actions">
-                  <button type="button" className="button button--primary" onClick={signIn}>
-                    {status.action === "sign-in-again" ? "Sign in again" : "Sign in with browser"}
-                  </button>
-                </div>
-              ) : null}
-              <p className="settings-field__help">
-                {signIn
-                  ? "Opens Claude's sign-in page in your default browser. Prefer a terminal? Run this, then check again."
-                  : "Run this in your terminal, then check again."}
-              </p>
-              <SettingsCopyValue
-                value={loginCommand}
-                desktopApi={desktopApi}
-                label="Claude sign-in command"
-              />
-              <p className="settings-field__help">
-                Using an API key, Bedrock, Vertex AI or a gateway instead? Set that up under Sign-in below.
-              </p>
-            </>
-          )
-        ) : undefined,
-      }}
-    />
+          ) : undefined,
+          account: status.action === "check" ? (
+            <div className="settings-inline-actions">
+              <button type="button" className="button button--primary" disabled={checking} onClick={() => void check()}>
+                {checking ? "Checking…" : "Check again"}
+              </button>
+            </div>
+          ) : status.action === "sign-in" || status.action === "sign-in-again" || changingAccount
+            ? signInMethod.controls ?? undefined
+            : undefined,
+        }}
+      />
+      {signInMethod.dialogs}
+    </>
   );
 }
 

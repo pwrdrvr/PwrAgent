@@ -32,6 +32,7 @@ import type {
 } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { normalizeAutoReviewNotification } from "./auto-review";
+import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
 import { usageAccountKey } from "../usage-account-identity";
 import { nativeReviewTarget } from "@pwragent/shared/pull-request-review";
@@ -7576,7 +7577,7 @@ function buildThreadStartPayload(params: {
   return base;
 }
 
-function mergeCodexShellEnvironmentPolicyConfig(
+export function mergeCodexShellEnvironmentPolicyConfig(
   config: CodexThreadStartParams["config"] | undefined,
   runtime: CodexThreadEnvironmentRuntime | undefined,
   bundledToolsDirectory?: string,
@@ -7586,30 +7587,63 @@ function mergeCodexShellEnvironmentPolicyConfig(
   if (runtime?.executionTarget !== "local" || !runtime.shellEnvironment) {
     return sanitizedConfig;
   }
-  const hydratedEnvironment = buildShellEnvironment
-    ? buildShellEnvironment(runtime.shellEnvironment, bundledToolsDirectory)
-    : runtime.shellEnvironment;
-  const shellEnvironment = Object.fromEntries(
-    Object.entries(hydratedEnvironment).filter(
-      (entry): entry is [string, string] =>
-        typeof entry[0] === "string" &&
-        entry[0].length > 0 &&
-        typeof entry[1] === "string",
-    ),
+  const allowedEntries = Object.entries(runtime.shellEnvironment).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[0] === "string" &&
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      !entry[1].includes("\0") &&
+      isShellEnvironmentVariableName(entry[0]) &&
+      !isBlockedCapturedShellEnvironmentKey(entry[0]),
   );
-  if (!Object.keys(shellEnvironment).length) {
+  if (!allowedEntries.length) {
+    return sanitizedConfig;
+  }
+  const hasHydratedPath = allowedEntries.some(
+    ([key, value]) => key.toUpperCase() === "PATH" && value.trim().length > 0,
+  );
+  const filteredEnvironment = Object.fromEntries(allowedEntries);
+  // Only augment PATH via buildShellEnvironment when the hydrated environment
+  // actually supplies PATH; otherwise prependBundledToolsToPath would
+  // synthesize a bundled-tools-only PATH and shadow standard executables.
+  const hydratedEnvironment =
+    buildShellEnvironment && hasHydratedPath
+      ? buildShellEnvironment(filteredEnvironment, bundledToolsDirectory)
+      : filteredEnvironment;
+  const setEntries = Object.entries(hydratedEnvironment).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[0] === "string" &&
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      !entry[1].includes("\0") &&
+      isShellEnvironmentVariableName(entry[0]) &&
+      !isBlockedCapturedShellEnvironmentKey(entry[0]),
+  );
+  if (!setEntries.length) {
     return sanitizedConfig;
   }
   const baseConfig = isPlainRecord(sanitizedConfig) ? sanitizedConfig : {};
-  return Object.entries(shellEnvironment).reduce<Record<string, unknown>>(
-    (nextConfig, [key, value]) => {
-      if (isShellEnvironmentVariableName(key)) {
-        nextConfig[`shell_environment_policy.set.${key}`] = value;
-      }
-      return nextConfig;
-    },
-    { ...baseConfig },
-  ) as CodexThreadStartParams["config"];
+  const nextConfig: Record<string, unknown> = {
+    ...baseConfig,
+    // Hydrated threads supply an explicit toolchain PATH and env. Disable
+    // login-shell profile reloading (macOS path_helper / brew shellenv) and
+    // shell snapshots (captured lazy nvm wrapper functions) for this thread so
+    // the hydrated environment survives into tool subprocesses.
+    allow_login_shell: false,
+  };
+  if (isPlainRecord(baseConfig.features)) {
+    nextConfig.features = {
+      ...baseConfig.features,
+      shell_snapshot: false,
+    };
+    delete nextConfig["features.shell_snapshot"];
+  } else {
+    nextConfig["features.shell_snapshot"] = false;
+  }
+  for (const [key, value] of setEntries) {
+    nextConfig[`shell_environment_policy.set.${key}`] = value;
+  }
+  return nextConfig as CodexThreadStartParams["config"];
 }
 
 function sanitizeCodexShellEnvironmentPolicyConfig(

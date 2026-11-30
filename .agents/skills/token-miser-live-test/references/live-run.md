@@ -5,8 +5,12 @@
 Read [Running the App for Development](../../../../apps/desktop/docs/running-the-app.md#running-the-app-for-development)
 and [Desktop Runtime Configuration](../../../../docs/runtime-configuration.md).
 Run the following app commands from the checkout under test. Use the Node
-version in its `.nvmrc` on `PATH`. With nvm, run `nvm use`; verify with
-`node --version`. Keep the real home so the app can use its existing profile.
+version in its `.nvmrc` on `PATH`. Check `node --version` against `.nvmrc`
+once; if they already match (the default under a PwrAgent project environment),
+do not re-source `nvm.sh` or run `nvm use`. Only if they mismatch, prepend
+`PATH="$HOME/.nvm/versions/node/$(cat .nvmrc)/bin:$PATH"` (or run `nvm use`
+once in an interactive terminal). Keep the real home so the app can use its
+existing profile.
 
 ```sh
 .agents/skills/pwragent-dev-profile/scripts/pwragent-dev-profile.zsh status --root "$PWD"

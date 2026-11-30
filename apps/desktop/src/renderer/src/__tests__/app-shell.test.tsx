@@ -1076,7 +1076,6 @@ describe("App", () => {
     expect(machinePicker())
       .toHaveTextContent("Studio Mac / work");
 
-    fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
     fireEvent.click(screen.getByRole("button", { name: "Choose a project" }));
     expect(await screen.findByRole("option", { name: /PwrAgent/ }))
       .toBeInTheDocument();
@@ -4407,12 +4406,167 @@ describe("App", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       preferredBackend: "acp:grok",
     });
     await flushReactUpdates();
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledTimes(1);
+  });
+
+  it("lands on the newest registered project on startup when no thread exists", async () => {
+    const ensureDirectoryLaunchpad = vi.fn(
+      async (request: EnsureDirectoryLaunchpadRequest) => ({
+        launchpad: {
+          directoryKey: request.directoryKey,
+          directoryKind: request.directoryKind,
+          directoryLabel: request.directoryLabel,
+          directoryPath: request.directoryPath,
+          backend: "codex" as const,
+          executionMode: "default" as const,
+          prompt: "",
+          workMode: "local" as const,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        defaults: {
+          backend: "codex" as const,
+          executionMode: "default" as const,
+        },
+      }),
+    );
+
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        readSettings: async () => ({
+          snapshot: {
+            general: {
+              appearance: {
+                theme: { value: "system", source: "default" },
+                darkTheme: { value: "tangerine-dark", source: "default" },
+                lightTheme: { value: "tangerine-light", source: "default" },
+                themedDockIcon: { value: true, source: "default" },
+                terminalMinimumContrast: { value: false, source: "default" },
+                calmMotion: { value: false, source: "default" },
+                density: { value: "mission-control", source: "default" },
+                sidebarTextSize: { value: "md", source: "default" },
+                transcriptTextSize: { value: "md", source: "default" },
+              },
+            },
+            onboarding: {
+              completed: { value: true, source: "config" },
+              completedSource: { value: "wizard", source: "config" },
+            },
+            models: {
+              codex: {
+                path: { value: "", source: "default" },
+                profile: { value: "", source: "default" },
+                discovery: {
+                  selectedCommand: undefined,
+                  candidates: [],
+                },
+                profiles: {
+                  profileRoot: "/home/example/.codex/profiles",
+                  effectiveCodexHome: "/home/example/.codex",
+                  profiles: [],
+                },
+              },
+            },
+            imageUploads: {
+              pastedImageMaxPatches: { value: 1536, source: "default" },
+            },
+            experimental: {
+              fullAccessRiskWarningDismissed: {
+                value: false,
+                source: "default",
+              },
+            },
+          } as unknown as DesktopSettingsSnapshot,
+        }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [
+            {
+              kind: "codex" as const,
+              source: "builtin" as const,
+              label: "Codex",
+              available: true,
+              methods: ["thread/start", "turn/start"],
+              capabilities: {
+                listThreads: true,
+                createThread: true,
+                resumeThread: true,
+                renameThread: true,
+                readThread: true,
+                startTurn: true,
+                interruptTurn: true,
+                steerTurn: true,
+                transcriptPagination: true,
+                toolUse: true,
+                approvalRequests: true,
+                multiDirectoryThreads: true,
+              },
+              executionModes: [
+                {
+                  mode: "default" as const,
+                  label: "Default Access",
+                  available: true,
+                  isDefault: true,
+                },
+              ],
+            },
+          ],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all" as const,
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: [],
+          threads: [],
+          directories: [
+            {
+              key: "directory:/Users/harold/src/older-repo",
+              kind: "directory" as const,
+              label: "older-repo",
+              path: "/Users/harold/src/older-repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              latestUpdatedAt: 100,
+            },
+            {
+              key: "directory:/Users/harold/src/newest-repo",
+              kind: "directory" as const,
+              label: "newest-repo",
+              path: "/Users/harold/src/newest-repo",
+              threadKeys: [],
+              needsAttentionCount: 0,
+              latestUpdatedAt: 200,
+            },
+          ],
+          launchpadDefaults: {
+            backend: "codex" as const,
+            executionMode: "default" as const,
+          },
+        }),
+        ensureDirectoryLaunchpad,
+        onAgentEvent: () => () => undefined,
+      }),
+    });
+
+    await renderApp();
+
+    expect(
+      await screen.findByRole("textbox", { name: "New thread" }),
+    ).toBeInTheDocument();
+    expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
+      directoryKey: "directory:/Users/harold/src/newest-repo",
+      directoryKind: "directory",
+      directoryLabel: "newest-repo",
+      directoryPath: "/Users/harold/src/newest-repo",
+      currentBranch: undefined,
+      preferredBackend: "codex",
+    });
   });
 
   it("keeps the startup thread selection instead of opening the workspace composer", async () => {
@@ -4855,7 +5009,7 @@ describe("App", () => {
                 source: "default",
               },
             },
-          } as DesktopSettingsSnapshot,
+          } as unknown as DesktopSettingsSnapshot,
         }),
         listBackends: async () => ({
           fetchedAt: Date.now(),
@@ -5365,7 +5519,7 @@ describe("App", () => {
         expect(masthead).not.toBeNull();
         const newThreadButton = within(masthead).getByRole("button", { name: "New thread" });
         fireEvent.mouseEnter(newThreadButton.parentElement!);
-        fireEvent.click(await within(masthead).findByRole("menuitem", { name: "New chat without a directory" }));
+        fireEvent.click(await within(masthead).findByRole("menuitem", { name: "New scratch thread" }));
       }
 
       expect(await screen.findByRole("textbox", { name: "New thread" })).toBeInTheDocument();
@@ -5468,7 +5622,7 @@ describe("App", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       preferredBackend: undefined,
     });

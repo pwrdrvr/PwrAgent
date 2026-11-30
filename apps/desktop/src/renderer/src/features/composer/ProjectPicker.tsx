@@ -2,6 +2,10 @@ import type { NavigationDirectoryView as NavigationDirectorySummary } from "../.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { FolderIcon, SearchIcon } from "../../icons";
+import {
+  SCRATCH_THREAD_PICKER_LABEL,
+  SCRATCH_WORKSPACE_LABEL,
+} from "../../lib/scratch-workspace-labels";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useTodoFactMenuPlacement } from "../thread-todos/TodoFactMenu";
@@ -157,7 +161,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
 
   const sorted = useMemo(() => projectPickerRows(props.directories, query), [props.directories, query]);
 
-  const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? "No selected project";
+  const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? SCRATCH_WORKSPACE_LABEL;
   const isEmpty = !props.value;
 
   return (
@@ -241,7 +245,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
                 <span className="project-picker__no-directory-slash" />
               </span>
               <span className="project-picker__no-directory-text">
-                Chat without a directory
+                {SCRATCH_THREAD_PICKER_LABEL}
               </span>
             </button>
           ) : null}
