@@ -18,31 +18,20 @@ import type { AddThreadTodoInput } from "../thread-todos/thread-todo-service";
  * operator cannot read gives `Permission denied` (EACCES) instead.
  */
 const SANDBOXED_GIT_CONFIG_FAILURE =
-  /fatal: unable to access '([^'\n]+)': Operation not permitted/u;
+  /^fatal: unable to access '(.+)': Operation not permitted\r?$/mu;
 
 /** Keeps the card's detail within its limit. */
 const MAX_REPORTED_PATH_LENGTH = 300;
 
-/** First token of each shell segment, skipping `VAR=value` assignments. */
-function invokesGit(command: string): boolean {
-  return command.split(/&&|\|\||[;|\n]/u).some((segment) => {
-    const words = segment.trim().split(/\s+/u);
-    const program = words.find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word));
-    return program === "git" || program?.endsWith("/git") === true;
-  });
-}
-
 /**
  * The Git config file Antigravity's sandbox kept Git from reading, if this
- * command's output shows that failure. A URL is a network failure, not a
- * config read.
+ * command output shows that failure. The `fatal:` line is Git's own, so the
+ * command's shape (an `env` prefix, a subshell, a shell wrapper) does not
+ * matter. A URL is a network failure, not a config read.
  */
-export function readSandboxedGitConfigFailure(params: {
-  command?: string;
-  output?: string;
-}): string | undefined {
-  if (!params.command || !params.output || !invokesGit(params.command)) return undefined;
-  const path = SANDBOXED_GIT_CONFIG_FAILURE.exec(params.output)?.[1];
+export function readSandboxedGitConfigFailure(output: string | undefined): string | undefined {
+  if (!output) return undefined;
+  const path = SANDBOXED_GIT_CONFIG_FAILURE.exec(output)?.[1];
   if (!path || path.length > MAX_REPORTED_PATH_LENGTH || /^[a-z][a-z0-9+.-]*:\/\//iu.test(path)) {
     return undefined;
   }

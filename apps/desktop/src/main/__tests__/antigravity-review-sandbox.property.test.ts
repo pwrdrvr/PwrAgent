@@ -39,31 +39,39 @@ describe("managed review escalations", () => {
 
 describe("Antigravity sandboxed Git config failure", () => {
   it("names the file from the captured failure", () => {
-    expect(readSandboxedGitConfigFailure({
-      command: "git diff --stat --no-ext-diff abc123 def456 --",
-      output: SANDBOX_FAILURE,
-    })).toBe("/Users/me/.gitconfig-work");
+    expect(readSandboxedGitConfigFailure(SANDBOX_FAILURE)).toBe("/Users/me/.gitconfig-work");
   });
 
   it.each([
-    ["the operator cannot read the file either", "git log", "fatal: unable to access '/Users/me/.gitconfig-work': Permission denied\n"],
-    ["a network failure", "git fetch", "fatal: unable to access 'https://github.com/o/r.git/': Operation not permitted\n"],
-    ["a command other than git", "cat /Users/me/.gitconfig-work", SANDBOX_FAILURE],
-    ["git named only as an argument", "echo git", SANDBOX_FAILURE],
-  ])("ignores %s", (_case, command, output) => {
-    expect(readSandboxedGitConfigFailure({ command, output })).toBeUndefined();
+    ["the operator cannot read the file either", "fatal: unable to access '/Users/me/.gitconfig-work': Permission denied\n"],
+    ["a network failure", "fatal: unable to access 'https://github.com/o/r.git/': Operation not permitted\n"],
+    ["a quoted mention inside other text", "echo \"fatal: unable to access '/x': Operation not permitted\" done\n"],
+    ["no output", undefined],
+  ])("ignores %s", (_case, output) => {
+    expect(readSandboxedGitConfigFailure(output)).toBeUndefined();
   });
 
-  const pathArbitrary = fc.stringMatching(/^\/[A-Za-z0-9._\/-]{1,80}$/u);
-  const envPrefixArbitrary = fc.constantFrom("", "GIT_PAGER=cat ", "LC_ALL=C GIT_PAGER=cat ");
-  const leadArbitrary = fc.constantFrom("", "cd /repo && ", "true; ");
+  it("finds the file on a last line without a newline", () => {
+    expect(readSandboxedGitConfigFailure(SANDBOX_FAILURE.trimEnd())).toBe("/Users/me/.gitconfig-work");
+  });
 
-  it("finds the file wherever git runs in the command", () => {
-    fc.assert(fc.property(pathArbitrary, envPrefixArbitrary, leadArbitrary, (path, env, lead) => {
-      expect(readSandboxedGitConfigFailure({
-        command: `${lead}${env}git log --oneline -2`,
-        output: `fatal: unable to access '${path}': Operation not permitted\n`,
-      })).toBe(path);
+  it("finds a path with an apostrophe", () => {
+    expect(readSandboxedGitConfigFailure(
+      "fatal: unable to access '/Users/o'neil/.gitconfig-work': Operation not permitted\n",
+    )).toBe("/Users/o'neil/.gitconfig-work");
+  });
+
+  // The fatal line is Git's own, so it is found whatever wrapped the command
+  // and whatever else the command printed around it.
+  const pathArbitrary = fc.stringMatching(/^\/[A-Za-z0-9._'\/ -]{1,80}$/u);
+  const lineArbitrary = fc.constantFrom("", "warning: something\n", "On branch main\n");
+  const endingArbitrary = fc.constantFrom("\n", "\r\n");
+
+  it("finds the file in any surrounding output", () => {
+    fc.assert(fc.property(pathArbitrary, lineArbitrary, lineArbitrary, endingArbitrary, (path, before, after, ending) => {
+      expect(readSandboxedGitConfigFailure(
+        `${before}fatal: unable to access '${path}': Operation not permitted${ending}${after}`,
+      )).toBe(path);
     }));
   });
 
@@ -80,10 +88,9 @@ describe("Antigravity sandboxed Git config failure", () => {
   });
 
   it("ignores a path too long to report", () => {
-    expect(readSandboxedGitConfigFailure({
-      command: "git log",
-      output: `fatal: unable to access '/${"a".repeat(300)}': Operation not permitted`,
-    })).toBeUndefined();
+    expect(readSandboxedGitConfigFailure(
+      `fatal: unable to access '/${"a".repeat(300)}': Operation not permitted`,
+    )).toBeUndefined();
   });
 });
 

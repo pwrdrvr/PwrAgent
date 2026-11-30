@@ -25135,20 +25135,20 @@ export class DesktopBackendRegistry {
    */
   private noteSandboxedGitConfigFailure(
     threadId: string,
-    turnId: string | undefined,
     item: Record<string, unknown> | undefined,
   ): void {
     if (item?.type !== "commandExecution") return;
-    const path = readSandboxedGitConfigFailure({
-      command: readOptionalString(item.command),
-      output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
-    });
+    const path = readSandboxedGitConfigFailure(
+      readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+    );
     const handler = this.threadTodoHandler;
     if (!path || !handler) return;
+    // A hidden review child runs one review. Match it by thread alone, so a
+    // turn id that differs from the review record's cannot strand the card on
+    // a thread the operator never sees.
     const review = this.managedReviewService.findManagedReviewForChildRequest({
       backend: "acp:antigravity",
       reviewThreadId: threadId,
-      turnId,
     });
     const target: { backend: AppServerBackendKind; threadId: string } = review
       ? { backend: review.parentBackend, threadId: review.parentThreadId }
@@ -25229,7 +25229,6 @@ export class DesktopBackendRegistry {
       && notification.method === "item/completed") {
       this.noteSandboxedGitConfigFailure(
         notification.params.threadId,
-        notification.params.turnId ?? undefined,
         readRecord(notification.params.item),
       );
     }
