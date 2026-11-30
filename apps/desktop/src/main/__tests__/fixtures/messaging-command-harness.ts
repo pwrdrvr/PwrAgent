@@ -24,6 +24,7 @@ export function commandHarness(overrides: Partial<MessagingCommandHost> = {}) {
     requireRemoteScopeForBinding: async () => { trace.push("scope"); return true; },
     handleStatusCallback: async () => { trace.push("handoff"); },
     presentStatus: async () => { trace.push("status"); },
+    presentTodos: async () => { trace.push("todos"); },
     detachBinding: async () => { trace.push("detach"); },
     presentResumeBrowser: async event => { trace.push(event.args[0] === "--new" ? "new" : "resume"); },
     presentAgentBrowser: async () => { trace.push("agent"); },

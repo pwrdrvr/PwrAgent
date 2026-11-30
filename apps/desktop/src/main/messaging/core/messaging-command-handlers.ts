@@ -76,6 +76,10 @@ export class MessagingCommandHandlers {
       await this.context.host().presentStatus(event);
       return;
     }
+    if (verb === "todos") {
+      await this.context.host().presentTodos(event);
+      return;
+    }
     if (verb === "detach") {
       await this.context.host().detachBinding(event);
       return;

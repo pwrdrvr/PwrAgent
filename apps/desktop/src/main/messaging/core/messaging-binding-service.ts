@@ -481,8 +481,11 @@ export class MessagingBindingService {
     const stoppedBinding = await this.context.host().stopMonitoringForBinding(binding, event, {
       deliverStatus: options.deliverMonitorStatus,
     });
+    const retiredTodoBinding = this.context.host().retireBindingTodo
+      ? await this.context.host().retireBindingTodo!(stoppedBinding, event)
+      : stoppedBinding;
     await this.retireBindingStatus(
-      stoppedBinding,
+      retiredTodoBinding,
       event,
       { kind: "thread", thread: await this.context.host().readBoundNavigationThread(binding) },
     );
@@ -702,6 +705,9 @@ export class MessagingBindingService {
       binding.backend,
       federationTarget,
     );
+    const openTodoCount = this.context.host().readOpenTodoCount
+      ? await this.context.host().readOpenTodoCount!(binding)
+      : 0;
     const intent = buildBindingStatusIntent({
       id: this.context.host().newIntentId("status"),
       allowFullAccessEscalation: (await this.context.host().resolveFullAccessControls())
@@ -716,6 +722,7 @@ export class MessagingBindingService {
       handoff: this.context.backend.handoffThreadWorkspace
         ? handoffContextForBinding(binding, snapshot)
         : undefined,
+      openTodoCount,
       responseModeDefault: await this.context.host().responseModeForConversation(
         binding.channel,
       ),
