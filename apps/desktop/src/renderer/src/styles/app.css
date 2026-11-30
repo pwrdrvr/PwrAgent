@@ -12899,8 +12899,13 @@ button.stack-display__thread,
 
 /* A PR's menu can open from a row of the PR list, which stays open under
    it at the PR card's layer (`.pr-rollup-popover`, 140). */
-.thread-context-menu--pull-request {
+.thread-context-menu--pull-request,
+.file-link-context-menu {
   z-index: 145;
+}
+
+.file-link-context-menu {
+  min-width: 210px;
 }
 
 /* Native menu density: a 24px row of regular-weight 13px type, the size of
@@ -34482,6 +34487,10 @@ ul.transcript-message__list > li::marker {
   outline-offset: 2px;
 }
 
+.thread-markdown__file-icon-lead {
+  white-space: nowrap;
+}
+
 .thread-markdown__file-chip-icon {
   display: inline-block;
   margin-inline-end: 5px;
@@ -34501,34 +34510,7 @@ ul.transcript-message__list > li::marker {
   vertical-align: -1px;
 }
 
-.thread-markdown__editor-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-inline-start: 4px;
-  padding: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: 5px;
-  background: var(--bg-panel-hover);
-  color: var(--text-muted);
-  cursor: pointer;
-  vertical-align: text-bottom;
-}
-
-.thread-markdown__editor-link:hover {
-  border-color: var(--accent-border);
-  background: var(--bg-panel-elevated);
-  color: var(--accent-bright);
-}
-
-.thread-markdown__editor-link:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
-
-/* Copy for a file chip: the editor button's size and chrome, always shown. */
+/* Copy for a file chip: compact chrome, always shown. */
 .transcript-copy-button.thread-markdown__file-copy {
   width: 18px;
   height: 18px;
@@ -35449,11 +35431,13 @@ ul.transcript-message__list > li::marker {
 
 .file-preview__line[data-state="target"] {
   background: var(--accent-soft);
+  --syntax-token-comment: var(--text-secondary);
 }
 
 .file-preview__line[data-state="target"]::before {
   color: var(--accent-bright);
   font-weight: 600;
+  box-shadow: inset 2px 0 var(--accent);
 }
 
 .file-preview__line[data-state="error"]::before {

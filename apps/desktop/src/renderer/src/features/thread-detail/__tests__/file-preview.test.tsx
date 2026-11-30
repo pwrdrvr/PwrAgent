@@ -1,7 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FilePreviewBody, FilePreviewCopyButton } from "../FilePreview";
+import { ensureSyntaxLanguage, getCachedSyntaxHighlight } from "../syntax-highlight";
 
 function shownText(container: HTMLElement): string {
   return [...container.querySelectorAll(".file-preview__text")]
@@ -197,6 +198,101 @@ describe("file preview", () => {
     expect(shownText(container)).toBe(content);
   });
 
+  it("highlights a multi-line #L range and scrolls to its start line", () => {
+    const scrollIntoView = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      const content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+      const { container } = render(
+        <FilePreviewBody
+          content={content}
+          filePath="/repo/src/example.ts"
+          kind="code"
+          targetLine={2}
+          targetEndLine={4}
+        />,
+      );
+      const targets = [...container.querySelectorAll('[data-state="target"]')]
+        .map((line) => line.getAttribute("data-line"));
+      expect(targets).toEqual(["2", "3", "4"]);
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: "center" });
+      expect(scrollIntoView.mock.contexts[0]).toBe(
+        container.querySelector('[data-line="2"]'),
+      );
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("clamps a multi-line range that extends past the end of the file", () => {
+    const { container } = render(
+      <FilePreviewBody
+        content={"a\nb\nc"}
+        filePath="/repo/src/example.ts"
+        kind="code"
+        targetLine={2}
+        targetEndLine={99}
+      />,
+    );
+    expect([...container.querySelectorAll('[data-state="target"]')]
+      .map((line) => line.getAttribute("data-line"))).toEqual(["2", "3"]);
+  });
+
+  it("renders source code with syntax highlighting while preserving exact text", async () => {
+    const content = 'export function greet(name: string): string {\n  return `Hello, ${name}`;\n}\n';
+    const { container } = render(
+      <FilePreviewBody
+        content={content}
+        filePath="/repo/src/greet.ts"
+        kind="code"
+      />,
+    );
+    expect(screen.getByRole("region", { name: "Code contents" })).toBeInTheDocument();
+    expect(shownText(container)).toBe(content.replace(/\n$/, ""));
+    await waitFor(() => {
+      expect(container.querySelector('.file-preview__text span[style*="color"]')).not.toBeNull();
+    });
+    expect(shownText(container)).toBe(content.replace(/\n$/, ""));
+  });
+
+  it("highlights and caches synchronously when switching between two files of the same language", async () => {
+    await ensureSyntaxLanguage("typescript");
+    const fileA = "export const alpha: number = 1;\n";
+    const fileB = "export const beta: string = 'hello';\n";
+    const { container, rerender } = render(
+      <FilePreviewBody
+        content={fileA}
+        filePath="/repo/src/alpha.ts"
+        kind="code"
+      />,
+    );
+    expect(getCachedSyntaxHighlight(fileA.trimEnd(), "typescript")).toBeDefined();
+
+    rerender(
+      <FilePreviewBody
+        content={fileB}
+        filePath="/repo/src/beta.ts"
+        kind="code"
+      />,
+    );
+    expect(getCachedSyntaxHighlight(fileB.trimEnd(), "typescript")).toBeDefined();
+    expect(container.querySelector('.file-preview__text span[style*="color"]')).not.toBeNull();
+  });
+
+  it("ignores non-integer target line numbers instead of selecting arbitrary lines", () => {
+    const { container } = render(
+      <FilePreviewBody
+        content={"a\nb\nc"}
+        filePath="/repo/src/example.ts"
+        kind="code"
+        targetLine={1.5}
+        targetEndLine={2.5}
+      />,
+    );
+    expect(container.querySelectorAll('[data-state="target"]')).toHaveLength(0);
+  });
+
   it.each([
     ["json", "Copy JSON"],
     ["markdown", "Copy Markdown"],
@@ -205,6 +301,7 @@ describe("file preview", () => {
     ["toml", "Copy TOML"],
     ["csv", "Copy CSV"],
     ["text", "Copy text"],
+    ["code", "Copy code"],
   ] as const)("copies %s source as written", async (kind, label) => {
     const copyText = vi.fn(async () => undefined);
     render(<FilePreviewCopyButton content={"{ }"} desktopApi={{ copyText, copyRichText: vi.fn() }} kind={kind} />);

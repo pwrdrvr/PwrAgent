@@ -38,13 +38,15 @@ describe("Federation file pull", () => {
 
   it("hydrates inline files using the owner thread root and ignores viewer-supplied roots", async () => {
     await writeFile(path.join(directory, "code.ts"), "fixture");
+    await writeFile(path.join(directory, ".env.local"), "SECRET=fixture");
     const outside = path.join(root, "outside.md");
     await writeFile(outside, "outside");
     await symlink(outside, path.join(directory, "escape.md"));
-    const request = { references: ["report.md:7", "code.ts", "missing.md", "../outside.md", "escape.md"], thread: identity, projectPath: root };
+    const request = { references: ["report.md:7", "code.ts", ".env.local", "missing.md", "../outside.md", "escape.md"], thread: identity, projectPath: root };
     expect(await reader.resolveTranscript(request)).toEqual({ files: [
       { reference: "report.md:7", path: path.join(directory, "report.md"), line: 7, previewable: true },
-      { reference: "code.ts", path: path.join(directory, "code.ts"), previewable: false },
+      { reference: "code.ts", path: path.join(directory, "code.ts"), previewable: true },
+      { reference: ".env.local", path: path.join(directory, ".env.local"), previewable: false },
     ] });
     permissions.filePull = false;
     await expect(reader.resolveTranscript(request)).rejects.toThrow("disabled");
@@ -240,11 +242,21 @@ describe("Federation file pull", () => {
   it("rejects directories, unsupported paths and oversized files", async () => {
     await mkdir(path.join(directory, "folder.md"));
     await expect(pull(path.join(directory, "folder.md"))).rejects.toThrow("regular file");
-    await expect(pull(path.join(directory, "script.js"))).rejects.toThrow("file type that can be previewed");
+    await writeFile(path.join(directory, "script.js"), "export const ok = true;\n");
+    expect(await pull(path.join(directory, "script.js"))).toEqual({
+      path: path.join(directory, "script.js"),
+      content: "export const ok = true;\n",
+    });
+    await expect(pull(path.join(directory, "archive.zip"))).rejects.toThrow("file type that can be previewed");
     await expect(pull(path.join(directory, ".env"))).rejects.toThrow("file type that can be previewed");
+    await expect(pull(path.join(directory, ".env.local"))).rejects.toThrow("file type that can be previewed");
+    await expect(pull(path.join(directory, "server.key"))).rejects.toThrow("file type that can be previewed");
+    await expect(pull(path.join(directory, "rollout-2026.jsonl"))).rejects.toThrow("file type that can be previewed");
     await writeFile(path.join(directory, ".env"), "SECRET=1");
     await symlink(path.join(directory, ".env"), path.join(directory, "notes.txt"));
+    await symlink(path.join(directory, ".env"), path.join(directory, "main.ts"));
     await expect(pull(path.join(directory, "notes.txt"))).rejects.toThrow("file type that can be previewed");
+    await expect(pull(path.join(directory, "main.ts"))).rejects.toThrow("file type that can be previewed");
     await writeFile(path.join(directory, "large.md"), Buffer.alloc(FILE_PULL_MAX_BYTES + 1));
     await expect(pull(path.join(directory, "large.md"))).rejects.toThrow("too large");
   });

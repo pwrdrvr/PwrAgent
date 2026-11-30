@@ -2501,7 +2501,7 @@ Implementation notes remain in a readable bubble.`;
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path: "/repo/PwrAgent/AGENTS.md" });
     expect(openApplication).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: AGENTS.md" }));
+    fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
