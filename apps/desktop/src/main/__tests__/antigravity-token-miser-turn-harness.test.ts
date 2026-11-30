@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -83,17 +83,25 @@ function buildSyntheticOutput(params: {
   const prefix = params.sampleKind === "vitest-failure"
     ? "FAIL apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx\nAssertionError: expected scrollTop 240 to equal 200\n"
     : params.sampleKind === "oxlint-warnings"
-      ? "warning[eslint/no-unused-vars]: unused binding in src/main/example.ts:14\n"
+      ? "! eslint(no-unused-vars): unused binding in src/main/example.ts\n   ,-[apps/desktop/src/main/example.ts:14:7]\n"
       : params.sampleKind === "ripgrep-scroll-matches"
-        ? "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:42: const isGluedToBottomRef = useRef(true);\n"
+        ? "apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx:18: expect(el.scrollIntoView).toHaveBeenCalled();\n"
         : "Running 15 tests using 4 workers\n  ✓ renderer-layout/transcript.spec.ts:18 keeps reading anchor pinned\n";
   const fillerLine = params.sampleKind === "oxlint-warnings"
-    ? "  help: prefix unused variables with an underscore or remove the binding in the module\n"
-    : "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:188: // scroll anchor check line\n";
+    ? "  help: prefix unused variables with an underscore or remove the binding in src/main/example.ts\n"
+    : params.sampleKind === "ripgrep-scroll-matches"
+      ? "apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx:188: // scroll anchor test assertion padding\n"
+      : "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:188: // scroll anchor check line\n";
   const parts: string[] = [prefix];
   let byteCount = utf8ByteLength(prefix);
-  const sentinelLine = `apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:412: ${overCapSentinel}\n`;
-  const tailLine = `Summary: ${tailSentinel}\n`;
+  const sentinelLine = params.sampleKind === "oxlint-warnings"
+    ? `   ,-[apps/desktop/src/main/unrelated-example.ts:412:5] ${overCapSentinel}\n`
+    : `apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:412: ${overCapSentinel}\n`;
+  const tailLine = params.sampleKind === "oxlint-warnings"
+    ? `Found 0 errors and 370 warnings. ${tailSentinel}\n`
+    : params.sampleKind === "ripgrep-scroll-matches"
+      ? `apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:520: scrollToBottom(); // ${tailSentinel}\n`
+      : `Summary: ${tailSentinel}\n`;
   const reservedTail = utf8ByteLength(tailLine);
   let insertedSentinel = false;
 
@@ -119,10 +127,26 @@ function buildSyntheticOutput(params: {
   return { text: parts.join(""), overCapSentinel, tailSentinel };
 }
 
-function runShellAsync(command: string): Promise<{ stdout: string; exitCode: number }> {
+function createHarnessShimBinDir(rootDir: string): string {
+  const binDir = path.join(rootDir, "harness-bin");
+  mkdirSync(binDir, { recursive: true });
+  const stub = "#!/bin/sh\ncat \"$HARNESS_PAYLOAD_PATH\"\nexit \"${HARNESS_EXIT_CODE:-0}\"\n";
+  for (const name of ["pnpm", "rg"]) {
+    const filePath = path.join(binDir, name);
+    writeFileSync(filePath, stub, { encoding: "utf8", mode: 0o755 });
+    chmodSync(filePath, 0o755);
+  }
+  return binDir;
+}
+
+function runShellAsync(
+  command: string,
+  extraEnv?: Record<string, string>,
+): Promise<{ stdout: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn("/bin/sh", ["-c", command], {
       stdio: ["ignore", "pipe", "pipe"],
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
     });
     let stdout = "";
     let stderr = "";
@@ -263,8 +287,11 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
     )!;
 
     const sentinelsByGate = new Map<string, { overCapSentinel: string; tailSentinel: string }>();
+    const deliveredStdoutByGate = new Map<string, string>();
     const objectIdByGate = new Map<string, string>();
     const storedByToolUseId = new Map<string, string>();
+    const shimBinDir = createHarnessShimBinDir(directory);
+    const shimPath = `${shimBinDir}:${process.env.PATH ?? ""}`;
 
     reducer = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
@@ -309,6 +336,20 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
     for (const req of TURN_FIXTURE.requests) {
       await emitContextWindow(req.contextUsedTokens);
 
+      // Record active-turn edits matching the real Fix Flaky Lazy Image Test timeline
+      // before Vitest/oxlint verification gates run.
+      if (req.requestNumber === 40) {
+        reducer.recordTouchedFiles({
+          backend: TURN_FIXTURE.backend,
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          paths: [
+            "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+            "apps/desktop/e2e/renderer-layout/transcript.spec.ts",
+          ],
+        });
+      }
+
       // Replay any retrievals invoked in this request.
       const reqRetrievals = retrievalsByReq.get(req.requestNumber) ?? [];
       for (let i = 0; i < reqRetrievals.length; i++) {
@@ -343,10 +384,8 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
         });
         const payloadPath = path.join(directory, `${gate.gateKey}.txt`);
         writeFileSync(payloadPath, synthetic.text, "utf8");
-        // Wrap a benign command that prints the exact byte-sized sanitized payload
-        // with the exact exit code; use a non-inspection wrapper so every command
-        // exercises the full automatic shell wrapper + helper pipeline.
-        const emitterCmd = `sh -c 'cat "$1"; exit "$2"' -- '${payloadPath}' ${gate.exitCode}`;
+        // Execute the exact fixture command via our temp-PATH shim so search and
+        // lint/test/build command classification runs identically to live turns.
         const toolUseId = `tool-${gate.gateKey}`;
         const prepared = await reducer.prepareCommand({
           backend: TURN_FIXTURE.backend,
@@ -354,12 +393,17 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
           turnId: TURN_FIXTURE.turnId,
           toolUseId,
           toolName: "run_command",
-          command: emitterCmd,
+          command: gate.command,
         });
         expect(prepared).toBeDefined();
-        const ran = await runShellAsync(prepared!.wrappedCommand);
+        const ran = await runShellAsync(prepared!.wrappedCommand, {
+          PATH: shimPath,
+          HARNESS_PAYLOAD_PATH: payloadPath,
+          HARNESS_EXIT_CODE: String(gate.exitCode),
+        });
         expect(ran.exitCode).toBe(gate.exitCode);
         expect(ran.stdout).toContain(`Synthesized ${gate.gateKey} findings`);
+        deliveredStdoutByGate.set(gate.gateKey, ran.stdout);
         const confirmed = await reducer.confirmToolCompletion({
           backend: TURN_FIXTURE.backend,
           threadId: TURN_FIXTURE.threadId,
@@ -415,6 +459,26 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
         expect(call.prompt).toContain(sentinels.tailSentinel);
       }
     }
+
+    // 1b. PWR-266: verify rg gates receive structured production-first hits + __tests__/ summary
+    // and the 312 KB oxlint gate receives touched-file confirmation before middle truncation.
+    const rgAllCall = helperCalls.find((c) => c.gateKey === "gate-2-rg-all")!;
+    expect(rgAllCall.system).toContain("list exact file:line matches for production files first");
+    expect(rgAllCall.prompt).toContain("\"commandKind\":\"search\"");
+    expect(rgAllCall.prompt).toContain("Production matches (2 hits across 1 file):");
+    expect(rgAllCall.prompt).toContain("TranscriptList.tsx:412:");
+    expect(rgAllCall.prompt).toContain("Test matches (__tests__/ & tests");
+    const rgDelivered = deliveredStdoutByGate.get("gate-2-rg-all")!;
+    expect(rgDelivered.indexOf("Production matches (2 hits across 1 file):"))
+      .toBeLessThan(rgDelivered.indexOf("Test matches (__tests__/ & tests"));
+    expect(rgDelivered).toContain("TranscriptList.tsx:412:");
+
+    const oxlintCall = helperCalls.find((c) => c.gateKey === "gate-5-oxlint")!;
+    expect(oxlintCall.system).toContain("Active-turn touched files are listed in touchedFiles");
+    expect(oxlintCall.prompt).toContain("\"touchedFiles\":[\"TranscriptList.tsx\",\"transcript.spec.ts\"]");
+    expect(oxlintCall.prompt).toContain("0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts]");
+    expect(deliveredStdoutByGate.get("gate-5-oxlint"))
+      .toContain("0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts]");
 
     // 2. Verify live ACP context-window replay counts match the exact oracle
     // and baselineParentTokens remains honestly capped at AGY's 10,240-byte cap.
@@ -699,8 +763,39 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
           },
         });
 
+        // Emit active-turn Antigravity file edits so DesktopBackendRegistry records
+        // touched files in memory (zero SQLite writes) for the subsequent lint command.
+        await liveRegistry.publishLocalEvent({
+          backend: "acp:antigravity",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId,
+              turnId,
+              item: {
+                id: "edit-ag-wired-1",
+                type: "commandExecution",
+                status: "completed",
+                acpFileEdit: true,
+                path: "/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+              },
+            },
+          },
+        });
+        const liveReducer = (liveRegistry as unknown as {
+          automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
+        }).automaticCommandTokenMiser!;
+        expect(liveReducer.getTouchedFiles("acp:antigravity", threadId, turnId)).toEqual([
+          "/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+        ]);
+
+        const shimBinDir = createHarnessShimBinDir(directory);
         const payloadPath = path.join(directory, "wired-ag-payload.txt");
-        writeFileSync(payloadPath, "line output padding 0123456789abcdef\n".repeat(420), "utf8");
+        writeFileSync(
+          payloadPath,
+          "! eslint(no-unused-vars): unused var\n   ,-[apps/desktop/src/main/other.ts:10:5]\n".repeat(420),
+          "utf8",
+        );
         const bridgeHandler = internal.tokenMiserHookBridge?.options.handleAntigravityPreToolUse;
         expect(bridgeHandler).toBeDefined();
         const hookResponse = await bridgeHandler!({
@@ -709,15 +804,20 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
             id: toolUseId,
             name: "run_command",
             args: {
-              CommandLine: `sh -c 'cat "$1"' -- '${payloadPath}'`,
+              CommandLine: "OXLINT_THREADS=4 pnpm lint:oxlint",
               IsDaemon: false,
             },
           },
         });
         expect(hookResponse.overwrite?.CommandLine).toBeDefined();
-        const ran = await runShellAsync(hookResponse.overwrite!.CommandLine!);
+        const ran = await runShellAsync(hookResponse.overwrite!.CommandLine!, {
+          PATH: `${shimBinDir}:${process.env.PATH ?? ""}`,
+          HARNESS_PAYLOAD_PATH: payloadPath,
+          HARNESS_EXIT_CODE: "0",
+        });
         expect(ran.exitCode).toBe(0);
         expect(ran.stdout).toContain("Output reference:");
+        expect(ran.stdout).toContain("0 warnings/errors in touched files: [TranscriptList.tsx]");
 
         // Fire item/completed, 3 contextWindow replays, turn/completed, and next turn/started
         // concurrently to verify confirmation is awaited before replays, flush, and turn rollover.
@@ -780,6 +880,8 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
         expect(stored).toHaveLength(1);
         expect(stored[0]?.disposition).toBe("summarized");
         expect(stored[0]?.cachedReplayCount).toBe(1);
+        // Active-turn touched files were cleared on turn/completed.
+        expect(liveReducer.getTouchedFiles("acp:antigravity", threadId, turnId)).toEqual([]);
       } finally {
         await liveRegistry.close();
         disposeDesktopSettingsService();

@@ -334,3 +334,62 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     expect(blockedPass?.action).toBe("digest");
   } finally { fetch.mockRestore(); }
 });
+
+it("evaluateAutomatic forwards touchedFiles and structured rg/lint instructions into helper requests", async () => {
+  const f = fixture("none", true);
+  const helper = boundedCommandHelper(f.settings, {}, undefined, f.route)!;
+
+  f.claude.generateStructuredObject.mockResolvedValueOnce({
+    status: "ok",
+    model: "claude-haiku-4-5",
+    object: {
+      disposition: "summarize",
+      summary: "0 errors, 370 warnings; 0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts].",
+    },
+  });
+  const lintResult = await helper.evaluateAutomatic!(
+    {
+      ...evidence,
+      command: "OXLINT_THREADS=4 pnpm lint:oxlint",
+      bytes: 312_742,
+      providerCapBytes: 10_240,
+      commandKind: "lint_test_build",
+      touchedFiles: ["TranscriptList.tsx", "transcript.spec.ts"],
+      helperInput: "Touched-file check:\n0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts]",
+    },
+    new AbortController().signal,
+  );
+  expect(lintResult?.action).toBe("summarize");
+  const lintReq = f.claude.generateStructuredObject.mock.calls[0]![0];
+  expect(lintReq.prompt).toContain("\"touchedFiles\":[\"TranscriptList.tsx\",\"transcript.spec.ts\"]");
+  expect(lintReq.prompt).toContain("\"commandKind\":\"lint_test_build\"");
+  expect(lintReq.system).toContain("Active-turn touched files are listed in touchedFiles");
+  expect(lintReq.system).toContain("0 warnings/errors in touched files");
+  expect(lintReq.system).not.toContain("For search (rg/grep) output");
+
+  f.claude.generateStructuredObject.mockResolvedValueOnce({
+    status: "ok",
+    model: "claude-haiku-4-5",
+    object: {
+      disposition: "summarize",
+      summary: "Production: TranscriptList.tsx:42, 188. Tests: __tests__/transcript-list.test.tsx (14 hits).",
+    },
+  });
+  const searchResult = await helper.evaluateAutomatic!(
+    {
+      ...evidence,
+      command: "rg -n \"scrollIntoView|scrollTop\" apps/desktop/src/renderer/",
+      bytes: 39_000,
+      providerCapBytes: 10_240,
+      commandKind: "search",
+      helperInput: "Structured search summary:\nProduction matches (2 hits across 1 file):\nTranscriptList.tsx:42: scrollTop",
+    },
+    new AbortController().signal,
+  );
+  expect(searchResult?.action).toBe("summarize");
+  const searchReq = f.claude.generateStructuredObject.mock.calls[1]![0];
+  expect(searchReq.prompt).toContain("\"commandKind\":\"search\"");
+  expect(searchReq.system).toContain("For search (rg/grep) output, list exact file:line matches for production files first");
+  expect(searchReq.system).toContain("__tests__/");
+  expect(searchReq.system).not.toContain("Active-turn touched files");
+});

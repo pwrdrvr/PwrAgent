@@ -8,10 +8,18 @@ import {
   AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES,
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
+  buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
   isInspectionCommand,
 } from "../token-miser/automatic-command-reducer";
+import {
+  classifyAutomaticCommandKind,
+  extractStructuredSearchSummary,
+  extractTouchedFileDiagnostics,
+  extractTouchedFilesFromItem,
+  formatTouchedFileLabels,
+} from "../token-miser/automatic-command-context";
 import {
   estimateTokenCount,
   TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
@@ -1128,5 +1136,194 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const stored = await store.listMetadata("t-claude");
     expect(stored).toHaveLength(1);
     expect(stored[0]?.disposition).toBe("summarized");
+  });
+
+  it("extracts active-turn touched files from Antigravity, Claude, and fileChange items while ignoring failed edits", () => {
+    expect(extractTouchedFilesFromItem({
+      type: "commandExecution",
+      acpFileEdit: true,
+      status: "completed",
+      path: "/Users/alice/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+    })).toEqual([
+      "/Users/alice/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+    ]);
+
+    expect(extractTouchedFilesFromItem({
+      type: "dynamicToolCall",
+      toolName: "Edit",
+      status: "in_progress",
+      arguments: { file_path: "/Users/alice/repo/apps/desktop/e2e/renderer-layout/transcript.spec.ts" },
+    })).toEqual([
+      "/Users/alice/repo/apps/desktop/e2e/renderer-layout/transcript.spec.ts",
+    ]);
+
+    expect(extractTouchedFilesFromItem({
+      type: "dynamicToolCall",
+      toolName: "NotebookEdit",
+      status: "in_progress",
+      arguments: { notebook_path: "notebooks/analysis.ipynb" },
+    })).toEqual(["notebooks/analysis.ipynb"]);
+
+    expect(extractTouchedFilesFromItem({
+      type: "fileChange",
+      status: "completed",
+      changes: [
+        { path: "packages/shared/src/index.ts" },
+        { path: "apps/desktop/src/main/index.ts" },
+      ],
+    })).toEqual(["packages/shared/src/index.ts", "apps/desktop/src/main/index.ts"]);
+
+    // Declined, failed, or read-only items do not register touched files.
+    expect(extractTouchedFilesFromItem({
+      type: "commandExecution",
+      acpFileEdit: true,
+      status: "declined",
+      path: "/Users/alice/repo/src/ignored.ts",
+    })).toEqual([]);
+    expect(extractTouchedFilesFromItem({
+      type: "dynamicToolCall",
+      toolName: "Read",
+      status: "completed",
+      arguments: { file_path: "/Users/alice/repo/src/read-only.ts" },
+    })).toEqual([]);
+
+    expect(formatTouchedFileLabels([
+      "/Users/alice/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+      "/Users/alice/repo/apps/desktop/e2e/renderer-layout/transcript.spec.ts",
+    ])).toEqual(["TranscriptList.tsx", "transcript.spec.ts"]);
+
+    expect(formatTouchedFileLabels([
+      "/Users/alice/repo/packages/shared/src/index.ts",
+      "/Users/alice/repo/apps/desktop/src/main/index.ts",
+    ])).toEqual(["src/index.ts", "main/index.ts"]);
+
+    expect(formatTouchedFileLabels([
+      "/Users/alice/repo/packages/shared/src/index.ts",
+      "/Users/alice/repo/packages/owner-core/src/index.ts",
+    ])).toEqual(["shared/src/index.ts", "owner-core/src/index.ts"]);
+  });
+
+  it("extracts touched-file warnings before >48 KB middle truncation or confirms 0 warnings in touched files", () => {
+    const touched = [
+      "/Users/alice/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx",
+      "/Users/alice/repo/apps/desktop/e2e/renderer-layout/transcript.spec.ts",
+    ];
+    const unrelatedWarning = [
+      "! eslint(no-unused-vars): Variable 'unused' is declared but never used.",
+      "   ,-[apps/desktop/src/main/unrelated/noise.ts:42:7]",
+      " 42 | const unused = 1;",
+      "    :       ^^^^^^",
+      "   `----",
+      "  help: Remove the unused binding.",
+      "",
+    ].join("\n");
+    // 1. Clean touched files across a 120 KB oxlint run.
+    const cleanOutput = unrelatedWarning.repeat(600) + "\nFound 0 errors and 600 warnings.\n";
+    expect(Buffer.byteLength(cleanOutput, "utf8")).toBeGreaterThan(100_000);
+
+    const cleanHelperInput = buildAutomaticHelperInput({
+      output: cleanOutput,
+      command: "OXLINT_THREADS=4 pnpm lint:oxlint",
+      touchedFiles: touched,
+      maxBytes: 48_000,
+    });
+    expect(cleanHelperInput).toContain("0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts]");
+    expect(cleanHelperInput).toContain("bytes omitted from middle");
+    expect(cleanHelperInput).not.toContain("/Users/alice/");
+
+    const cleanDigest = buildDeterministicCommandDigest({
+      command: "OXLINT_THREADS=4 pnpm lint:oxlint",
+      exitCode: 0,
+      output: cleanOutput,
+      handle: "o-oxlint-clean",
+      providerCapBytes: TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
+      touchedFiles: touched,
+    });
+    expect(cleanDigest?.text).toContain("0 warnings/errors in touched files: [TranscriptList.tsx, transcript.spec.ts]");
+
+    // 2. Warning in one touched file buried in the middle (~60 KB in), while the second touched file is clean.
+    const middleTouchedWarning = [
+      "! eslint(react-hooks/exhaustive-deps): React Hook useEffect has a missing dependency: 'anchorId'.",
+      "   ,-[apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:318:6]",
+      " 318 |   }, [items]);",
+      "     :      ^^^^^^^",
+      "   `----",
+      "  help: Include 'anchorId' in the dependency array.",
+      "",
+    ].join("\n");
+    const dirtyOutput = unrelatedWarning.repeat(300) + middleTouchedWarning + unrelatedWarning.repeat(300)
+      + "\nFound 0 errors and 601 warnings.\n";
+
+    const dirtyHelperInput = buildAutomaticHelperInput({
+      output: dirtyOutput,
+      command: "OXLINT_THREADS=4 pnpm lint:oxlint",
+      touchedFiles: touched,
+      maxBytes: 48_000,
+    });
+    expect(dirtyHelperInput).toContain("TranscriptList.tsx:318:6");
+    expect(dirtyHelperInput).toContain("React Hook useEffect has a missing dependency");
+    expect(dirtyHelperInput).toContain("0 warnings/errors in [transcript.spec.ts]");
+    expect(dirtyHelperInput).toContain("bytes omitted from middle");
+
+    // 3. Generic basename disambiguation: editing packages/shared/src/index.ts must not match
+    // apps/desktop/src/main/index.ts or packages/owner-core/src/index.ts.
+    const genericDiag = extractTouchedFileDiagnostics({
+      lines: [
+        "! eslint(no-explicit-any): Unexpected any.",
+        "   ,-[apps/desktop/src/main/index.ts:12:5]",
+        "   ,-[packages/owner-core/src/index.ts:24:3]",
+      ],
+      touchedFiles: ["/Users/alice/repo/packages/shared/src/index.ts"],
+    });
+    expect(genericDiag?.matchedLineCount).toBe(0);
+    expect(genericDiag?.statusLine).toBe("0 warnings/errors in touched files: [src/index.ts]");
+  });
+
+  it("structures oversized rg/grep digests with exact file:line production hits first and __tests__/ counts separately", () => {
+    expect(classifyAutomaticCommandKind("rg -n \"scrollIntoView\" apps/desktop/src/")).toBe("search");
+    expect(classifyAutomaticCommandKind("Grep \"scrollIntoView\" in apps/desktop")).toBe("search");
+    expect(classifyAutomaticCommandKind("OXLINT_THREADS=4 pnpm lint:oxlint")).toBe("lint_test_build");
+    expect(classifyAutomaticCommandKind("pnpm --filter @pwragent/desktop test:renderer-layout foo.spec.ts")).toBe("lint_test_build");
+
+    const testLines = Array.from(
+      { length: 180 },
+      (_, i) => `apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx:${20 + i}: expect(el.scrollIntoView).toHaveBeenCalledTimes(${i});`,
+    );
+    const prodLines = [
+      "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:42: const isGluedToBottomRef = useRef(true);",
+      "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:188: container.scrollTo({ top: nextTop });",
+      "apps/desktop/src/renderer/src/features/thread-detail/ThreadView.tsx:95: row.scrollIntoView({ block: 'nearest' });",
+    ];
+    // Place noisy __tests__/ lines first in raw output.
+    const rawRg = [...testLines, ...prodLines].join("\n") + "\n";
+    expect(Buffer.byteLength(rawRg, "utf8")).toBeGreaterThan(18_000);
+
+    const digest = buildDeterministicCommandDigest({
+      command: "rg -n \"scrollIntoView|scrollTo|isGluedToBottomRef\" apps/desktop/src/renderer/src/features/thread-detail/",
+      exitCode: 0,
+      output: rawRg,
+      handle: "o-rg-1",
+      providerCapBytes: TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
+      touchedFiles: ["/repo/apps/desktop/src/renderer/src/features/thread-detail/ThreadView.tsx"],
+    });
+    expect(digest).toBeDefined();
+    const prodIdx = digest!.text.indexOf("Production matches (3 hits across 2 files):");
+    const testIdx = digest!.text.indexOf("Test matches (__tests__/ & tests — 180 hits across 1 file):");
+    expect(prodIdx).toBeGreaterThan(-1);
+    expect(testIdx).toBeGreaterThan(prodIdx);
+    // Touched production file is prioritized ahead of untouched production files.
+    expect(digest!.text.indexOf("ThreadView.tsx:95:")).toBeLessThan(digest!.text.indexOf("TranscriptList.tsx:42:"));
+    expect(digest!.text).toContain("transcript-list.test.tsx: 180 hits");
+    expect(digest!.text).not.toContain("expect(el.scrollIntoView).toHaveBeenCalledTimes(0)");
+
+    // When a search has ONLY test matches (e.g., scoped to __tests__/), list exact file:line test hits.
+    const testOnly = extractStructuredSearchSummary({
+      lines: testLines.slice(0, 5),
+      maxBytes: 2_000,
+    });
+    expect(testOnly?.productionHitCount).toBe(0);
+    expect(testOnly?.testHitCount).toBe(5);
+    expect(testOnly?.text).toContain("Production matches: 0 hits.");
+    expect(testOnly?.text).toContain("transcript-list.test.tsx:20:");
   });
 });

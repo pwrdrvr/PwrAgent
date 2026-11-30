@@ -1,12 +1,17 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
   buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
   type AutomaticCommandBackend,
 } from "../token-miser/automatic-command-reducer";
+import {
+  extractStructuredSearchSummary,
+  formatTouchedFileLabels,
+} from "../token-miser/automatic-command-context";
 import {
   estimateTokenCount,
   takeUtf8Prefix,
@@ -245,5 +250,114 @@ describe("automatic command Token Miser properties", () => {
       ),
       { numRuns: 40 },
     );
+  });
+
+  it("extracts middle-buried touched-file warnings or confirms 0 warnings before middle truncation while honoring byte caps", () => {
+    const fileArb = fc.constantFrom(
+      "apps/desktop/src/renderer/TranscriptList.tsx",
+      "apps/desktop/e2e/renderer-layout/transcript.spec.ts",
+      "packages/shared/src/router-core.ts",
+      "apps/desktop/src/main/token-miser/automatic-command-reducer.ts",
+    );
+    fc.assert(
+      fc.property(
+        fileArb,
+        fc.boolean(),
+        fc.integer({ min: 1_536, max: 6_144 }),
+        (touchedPath, hasMiddleWarning, maxBytes) => {
+          const filler = "! eslint(no-unused-vars): unused var\n   ,-[src/unrelated/other.ts:10:5]\n  help: remove binding\n\n".repeat(90);
+          const middleHit = hasMiddleWarning
+            ? `! eslint(react-hooks/exhaustive-deps): missing dep in touched file\n   ,-[${touchedPath}:215:9]\n  help: add missing dependency\n\n`
+            : "";
+          const output = `${filler}${middleHit}${filler}`;
+          const result = buildAutomaticHelperInput({
+            output,
+            command: "OXLINT_THREADS=4 pnpm lint:oxlint",
+            touchedFiles: [`/Users/dev/repo/${touchedPath}`],
+            maxBytes,
+          });
+          expect(utf8ByteLength(result)).toBeLessThanOrEqual(maxBytes);
+          expect(hasLoneSurrogate(result)).toBe(false);
+          expect(result.includes("\uFFFD")).toBe(false);
+          const label = formatTouchedFileLabels([`/Users/dev/repo/${touchedPath}`])[0]!;
+          expect(result).not.toContain("/Users/dev/");
+          if (hasMiddleWarning) {
+            expect(result).toContain(`${touchedPath}:215:9`);
+            expect(result).toContain("missing dep in touched file");
+          } else {
+            expect(result).toContain(`0 warnings/errors in touched files: [${label}]`);
+          }
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+
+  it("extractStructuredSearchSummary counts production and __tests__ hits accurately, puts production file:line first, and respects byte caps", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 30 }),
+        fc.integer({ min: 1, max: 40 }),
+        fc.integer({ min: 512, max: 4_096 }),
+        (prodHits, testHits, maxBytes) => {
+          const lines: string[] = [];
+          // Put test lines FIRST in raw rg output to verify production hits are hoisted ahead of them.
+          for (let i = 0; i < testHits; i++) {
+            lines.push(`apps/desktop/src/renderer/__tests__/transcript-list.test.tsx:${10 + i}: scrollIntoView mock ${i}`);
+          }
+          for (let i = 0; i < prodHits; i++) {
+            lines.push(`apps/desktop/src/renderer/TranscriptList.tsx:${100 + i}: scrollIntoView({ block: "nearest" });`);
+          }
+          const summary = extractStructuredSearchSummary({ lines, maxBytes });
+          expect(summary).toBeDefined();
+          expect(summary!.productionHitCount).toBe(prodHits);
+          expect(summary!.testHitCount).toBe(testHits);
+          expect(utf8ByteLength(summary!.text)).toBeLessThanOrEqual(maxBytes);
+          const prodIdx = summary!.text.indexOf("Production matches");
+          const testIdx = summary!.text.indexOf("Test matches");
+          expect(prodIdx).toBeGreaterThanOrEqual(0);
+          expect(testIdx).toBeGreaterThan(prodIdx);
+          expect(summary!.text).toContain("TranscriptList.tsx:100:");
+          expect(summary!.text).toContain(`${testHits} hit`);
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("bounds in-memory per-turn touched files at 32 entries, isolates turns, and clears on endTurn", async () => {
+    const reducer = new AutomaticCommandTokenMiser({
+      store: {} as never,
+      isEnabledForThread: async () => false,
+    });
+    try {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 35, max: 60 }),
+          (count) => {
+            const paths = Array.from({ length: count }, (_, i) => `/repo/src/file-${i}.ts`);
+            reducer.recordTouchedFiles({
+              backend: "acp:antigravity",
+              threadId: "t-prop",
+              turnId: "turn-a",
+              paths,
+            });
+            const tracked = reducer.getTouchedFiles("acp:antigravity", "t-prop", "turn-a");
+            expect(tracked.length).toBeLessThanOrEqual(32);
+            expect(tracked.length).toBe(32);
+            // Most recently touched file is always retained.
+            expect(tracked[tracked.length - 1]).toBe(`/repo/src/file-${count - 1}.ts`);
+            // Other turns and backends remain isolated.
+            expect(reducer.getTouchedFiles("acp:antigravity", "t-prop", "turn-b")).toEqual([]);
+            expect(reducer.getTouchedFiles("claude", "t-prop", "turn-a")).toEqual([]);
+          },
+        ),
+        { numRuns: 15 },
+      );
+      await reducer.endTurn("acp:antigravity", "t-prop", "turn-a");
+      expect(reducer.getTouchedFiles("acp:antigravity", "t-prop", "turn-a")).toEqual([]);
+    } finally {
+      await reducer.close();
+    }
   });
 });

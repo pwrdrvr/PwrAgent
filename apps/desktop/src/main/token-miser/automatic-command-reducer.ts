@@ -17,6 +17,13 @@ import {
   AUTOMATIC_HELPER_INPUT_MAX_BYTES,
   type BoundedCommandHelper,
 } from "./bounded-command-helper.js";
+import {
+  classifyAutomaticCommandKind,
+  extractStructuredSearchSummary,
+  extractTouchedFileDiagnostics,
+  formatTouchedFileLabels,
+  normalizeTouchedFilePath,
+} from "./automatic-command-context.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
 import { getMainLogger } from "../log.js";
 
@@ -33,6 +40,8 @@ export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
+const MAX_TOUCHED_FILES_PER_TURN = 32;
+const MAX_TOUCHED_FILE_TURNS = 256;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
 const DEFAULT_MAX_WAIT_ITERATIONS = 640; // 640 * 25ms = 16s fail-open ceiling (covers 3s decision + 10s helper)
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
@@ -193,6 +202,7 @@ export function buildDeterministicCommandDigest(params: {
   minNetSavingsBytes?: number;
   minReductionRatio?: number;
   prefixNote?: string;
+  touchedFiles?: readonly string[];
 }): {
   text: string;
   summary: string;
@@ -337,9 +347,46 @@ export function buildDeterministicCommandDigest(params: {
   const header = `[Token Miser] ${commandLabel}${exitText} — ${totalLines.toLocaleString("en-US")} lines, ${originalBytes.toLocaleString("en-US")} bytes${noiseNote}.`;
   const footer = `Output reference: ${params.handle} (use read_token_miser_output or search_token_miser_output with objectId "${params.handle}" for exact lines)`;
 
+  const commandKind = classifyAutomaticCommandKind(params.command);
+  const wantsStructuredSearch = commandKind === "search"
+    && (originalBytes > AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES || originalBytes > params.providerCapBytes);
+  const wantsTouchedDiagnostics = Boolean(params.touchedFiles?.length)
+    && (commandKind === "lint_test_build" || originalBytes > AUTOMATIC_HELPER_INPUT_MAX_BYTES);
+  const cleanedLines = (wantsStructuredSearch || wantsTouchedDiagnostics)
+    ? (params.output.includes("\u001b") ? rawLines.map(cleanLine) : rawLines)
+    : undefined;
+  const touchedDiagnostics = wantsTouchedDiagnostics && cleanedLines
+    ? extractTouchedFileDiagnostics({
+        lines: cleanedLines,
+        touchedFiles: params.touchedFiles!,
+        completeOutputScanned: originalBytes <= utf8ByteLength(params.output),
+        maxBytes: Math.min(1_800, maxDigestBytes),
+      })
+    : undefined;
+  const structuredSearch = wantsStructuredSearch && cleanedLines
+    ? extractStructuredSearchSummary({
+        lines: cleanedLines,
+        touchedFiles: params.touchedFiles,
+        maxBytes: Math.min(2_400, maxDigestBytes),
+      })
+    : undefined;
+
   const sections: string[] = [];
   if (params.prefixNote?.trim()) {
     sections.push(params.prefixNote.trim());
+  }
+  if (touchedDiagnostics) {
+    if (touchedDiagnostics.matchedLineCount > 0) {
+      sections.push(touchedDiagnostics.text);
+    } else if (
+      !params.prefixNote?.includes(touchedDiagnostics.statusLine)
+      && !params.prefixNote?.toLowerCase().includes("0 warnings/errors in touched files")
+    ) {
+      sections.push(`Touched-file status: ${touchedDiagnostics.statusLine}`);
+    }
+  }
+  if (structuredSearch) {
+    sections.push(structuredSearch.text);
   }
   if (failures.length > 0) {
     sections.push(`Errors / failures:\n${failures.join("\n")}`);
@@ -350,10 +397,10 @@ export function buildDeterministicCommandDigest(params: {
   if (diffHeaders.length > 0) {
     sections.push(`Changed hunks:\n${diffHeaders.join("\n")}`);
   }
-  if (head.length > 0) {
+  if (!structuredSearch && head.length > 0) {
     sections.push(`Head:\n${head.join("\n")}`);
   }
-  if (tail.length > 0) {
+  if (!structuredSearch && tail.length > 0) {
     sections.push(`Tail:\n${tail.join("\n")}`);
   }
 
@@ -372,8 +419,12 @@ export function buildDeterministicCommandDigest(params: {
 
   const summary = params.prefixNote?.trim()
     ? takeUtf8Prefix(params.prefixNote.trim(), 320)
-    : `${commandLabel}${exitText}: ${totalLines} lines (${originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
+    : touchedDiagnostics
+      ? takeUtf8Prefix(`${commandLabel}${exitText}: ${touchedDiagnostics.statusLine}`, 320)
+      : `${commandLabel}${exitText}: ${totalLines} lines (${originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
   const usefulDetails = [
+    ...(touchedDiagnostics ? [touchedDiagnostics.statusLine] : []),
+    ...(structuredSearch ? structuredSearch.topProductionLines.slice(0, 3) : []),
     ...failures.slice(0, 4),
     ...summaries.slice(0, 2),
   ].slice(0, 6);
@@ -385,11 +436,12 @@ export function buildDeterministicCommandDigest(params: {
   );
   const detail = takeUtf8Prefix(
     [
+      ...(touchedDiagnostics ? [`Touched files: ${touchedDiagnostics.statusLine}`] : []),
       ...(failures.length > 0 ? [`Failures:\n${failures.join("\n")}`] : []),
       ...(summaries.length > 0 ? [`Summary:\n${summaries.join("\n")}`] : []),
       ...(diffHeaders.length > 0 ? [`Diff headers:\n${diffHeaders.join("\n")}`] : []),
-      ...(head.length > 0 ? [`Head:\n${head.join("\n")}`] : []),
-      ...(tail.length > 0 ? [`Tail:\n${tail.join("\n")}`] : []),
+      ...(!structuredSearch && head.length > 0 ? [`Head:\n${head.join("\n")}`] : []),
+      ...(!structuredSearch && tail.length > 0 ? [`Tail:\n${tail.join("\n")}`] : []),
     ].join("\n\n"),
     2_048,
   );
@@ -456,6 +508,7 @@ export type AutomaticCommandTokenMiserOptions = {
 
 export class AutomaticCommandTokenMiser {
   private readonly slots = new Map<string, ActiveSlot>();
+  private readonly touchedFilesByTurn = new Map<string, string[]>();
   private closed = false;
   private nextSweepAt = 0;
   private sweep?: Promise<void>;
@@ -473,6 +526,60 @@ export class AutomaticCommandTokenMiser {
 
   private slotKey(backend: AutomaticCommandBackend, threadId: string, toolUseId: string): string {
     return JSON.stringify([backend, threadId, toolUseId]);
+  }
+
+  private turnKey(backend: AutomaticCommandBackend, threadId: string, turnId: string): string {
+    return JSON.stringify([backend, threadId, turnId]);
+  }
+
+  /**
+   * Records edited or written file paths for an active turn in memory only
+   * (zero SQLite writes). Bounded per turn and across turns.
+   */
+  recordTouchedFiles(params: {
+    backend: AutomaticCommandBackend;
+    threadId: string;
+    turnId: string;
+    paths: readonly string[];
+  }): void {
+    if (this.closed || !params.threadId || !params.turnId || params.paths.length === 0) {
+      return;
+    }
+    const key = this.turnKey(params.backend, params.threadId, params.turnId);
+    const existing = this.touchedFilesByTurn.get(key) ?? [];
+    let changed = false;
+    for (const rawPath of params.paths) {
+      const normalized = normalizeTouchedFilePath(rawPath);
+      if (!normalized) continue;
+      const existingIndex = existing.indexOf(normalized);
+      if (existingIndex !== -1) {
+        existing.splice(existingIndex, 1);
+      }
+      existing.push(normalized);
+      if (existing.length > MAX_TOUCHED_FILES_PER_TURN) {
+        existing.shift();
+      }
+      changed = true;
+    }
+    if (!changed) return;
+    // Refresh Map insertion order so FIFO eviction drops the stalest turns.
+    this.touchedFilesByTurn.delete(key);
+    this.touchedFilesByTurn.set(key, existing);
+    while (this.touchedFilesByTurn.size > MAX_TOUCHED_FILE_TURNS) {
+      const oldest = this.touchedFilesByTurn.keys().next().value;
+      if (typeof oldest !== "string") break;
+      this.touchedFilesByTurn.delete(oldest);
+    }
+  }
+
+  getTouchedFiles(
+    backend: AutomaticCommandBackend,
+    threadId: string,
+    turnId: string,
+  ): readonly string[] {
+    if (!threadId || !turnId) return [];
+    const entries = this.touchedFilesByTurn.get(this.turnKey(backend, threadId, turnId));
+    return entries ? [...entries] : [];
   }
 
   getOriginalCommand(
@@ -656,6 +763,9 @@ export class AutomaticCommandTokenMiser {
         return;
       }
 
+      const touchedFiles = this.getTouchedFiles(slot.backend, slot.threadId, slot.turnId);
+      const touchedFileLabels = formatTouchedFileLabels(touchedFiles);
+      const commandKind = classifyAutomaticCommandKind(slot.originalCommand);
       const handle = this.options.store.issueOutputHandle();
       const baseDigest = buildDeterministicCommandDigest({
         command: slot.originalCommand,
@@ -664,6 +774,7 @@ export class AutomaticCommandTokenMiser {
         originalBytes,
         handle,
         providerCapBytes,
+        ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
       });
       if (!baseDigest || slot.closed) {
         if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
@@ -688,7 +799,10 @@ export class AutomaticCommandTokenMiser {
       if (helper?.evaluateAutomatic && !slot.closed) {
         const helperInput = buildAutomaticHelperInput({
           output: rawText,
+          command: slot.originalCommand,
           digestDetail: baseDigest.detail,
+          originalBytes,
+          ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
           maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
         });
         const decision = await helper.evaluateAutomatic(
@@ -703,6 +817,8 @@ export class AutomaticCommandTokenMiser {
             detail: baseDigest.detail,
             helperInput,
             providerCapBytes,
+            commandKind,
+            ...(touchedFileLabels.length > 0 ? { touchedFiles: touchedFileLabels } : {}),
           },
           slot.abortController.signal,
         ).catch(() => undefined);
@@ -775,6 +891,7 @@ export class AutomaticCommandTokenMiser {
               ? OVER_CAP_DIGEST_TARGET_BYTES
               : undefined,
             prefixNote,
+            ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
           });
           if (enrichedDigest) {
             digest = enrichedDigest;
@@ -942,6 +1059,9 @@ export class AutomaticCommandTokenMiser {
     }
     const originalBytes = utf8ByteLength(params.output);
     const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.backend);
+    const touchedFiles = this.getTouchedFiles(params.backend, params.threadId, params.turnId);
+    const touchedFileLabels = formatTouchedFileLabels(touchedFiles);
+    const commandKind = classifyAutomaticCommandKind(params.commandLabel);
     const handle = this.options.store.issueOutputHandle();
     const baseDigest = buildDeterministicCommandDigest({
       command: params.commandLabel,
@@ -949,6 +1069,7 @@ export class AutomaticCommandTokenMiser {
       originalBytes,
       handle,
       providerCapBytes,
+      ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
     });
     if (!baseDigest) {
       return undefined;
@@ -965,7 +1086,10 @@ export class AutomaticCommandTokenMiser {
       const controller = new AbortController();
       const helperInput = buildAutomaticHelperInput({
         output: params.output,
+        command: params.commandLabel,
         digestDetail: baseDigest.detail,
+        originalBytes,
+        ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
         maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
       });
       const decision = await helper.evaluateAutomatic(
@@ -980,6 +1104,8 @@ export class AutomaticCommandTokenMiser {
           detail: baseDigest.detail,
           helperInput,
           providerCapBytes,
+          commandKind,
+          ...(touchedFileLabels.length > 0 ? { touchedFiles: touchedFileLabels } : {}),
         },
         controller.signal,
       ).catch(() => undefined);
@@ -1043,6 +1169,7 @@ export class AutomaticCommandTokenMiser {
             ? OVER_CAP_DIGEST_TARGET_BYTES
             : undefined,
           prefixNote,
+          ...(touchedFiles.length > 0 ? { touchedFiles } : {}),
         });
         if (enrichedDigest) {
           digest = enrichedDigest;
@@ -1115,6 +1242,16 @@ export class AutomaticCommandTokenMiser {
     threadId: string,
     turnId?: string,
   ): Promise<void> {
+    if (turnId !== undefined) {
+      this.touchedFilesByTurn.delete(this.turnKey(backend, threadId, turnId));
+    } else {
+      const prefix = JSON.stringify([backend, threadId]).slice(0, -1) + ",";
+      for (const key of this.touchedFilesByTurn.keys()) {
+        if (key.startsWith(prefix)) {
+          this.touchedFilesByTurn.delete(key);
+        }
+      }
+    }
     const matching: Array<[string, ActiveSlot]> = [];
     for (const entry of this.slots.entries()) {
       const slot = entry[1];
@@ -1132,6 +1269,7 @@ export class AutomaticCommandTokenMiser {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.touchedFilesByTurn.clear();
     const all = [...this.slots.entries()];
     await Promise.all(all.map(([key, slot]) => this.disposeSlot(key, slot, true)));
   }
@@ -1365,7 +1503,10 @@ async function readBoundedTextFile(
 
 export function buildAutomaticHelperInput(params: {
   output: string;
+  command?: string;
   digestDetail?: string;
+  touchedFiles?: readonly string[];
+  originalBytes?: number;
   maxBytes?: number;
 }): string {
   const maxBytes = Math.max(512, Math.floor(params.maxBytes ?? AUTOMATIC_HELPER_INPUT_MAX_BYTES));
@@ -1373,17 +1514,79 @@ export function buildAutomaticHelperInput(params: {
     ? params.output.replace(ANSI_ESCAPE_PATTERN, "")
     : params.output;
   const cleanedBuf = Buffer.from(cleaned, "utf8");
-  if (cleanedBuf.length <= maxBytes) {
+  const commandKind = params.command ? classifyAutomaticCommandKind(params.command) : "general";
+  const needsSearchSummary = commandKind === "search"
+    && (cleanedBuf.length > AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES || cleanedBuf.length > maxBytes);
+  const needsTouchedScan = Boolean(params.touchedFiles?.length)
+    && (commandKind === "lint_test_build" || cleanedBuf.length > maxBytes);
+
+  if (!needsSearchSummary && !needsTouchedScan && cleanedBuf.length <= maxBytes) {
     return cleaned;
   }
-  const detailHeader = params.digestDetail?.trim()
-    ? `Extracted diagnostics:\n${takeUtf8Prefix(params.digestDetail.trim(), Math.min(4_096, Math.floor(maxBytes / 6)))}\n\nRaw output excerpt:\n`
+
+  const prioritySections: string[] = [];
+  if (needsSearchSummary || needsTouchedScan) {
+    const cleanedLines = cleaned.split(/\r?\n/u);
+    if (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] === "") {
+      cleanedLines.pop();
+    }
+    if (needsTouchedScan) {
+      const touchedBudget = Math.max(256, Math.min(6_144, Math.floor(maxBytes / 4)));
+      const touchedDiag = extractTouchedFileDiagnostics({
+        lines: cleanedLines,
+        touchedFiles: params.touchedFiles!,
+        completeOutputScanned: params.originalBytes === undefined
+          || params.originalBytes <= utf8ByteLength(params.output),
+        maxLines: 48,
+        maxBytes: touchedBudget,
+      });
+      if (touchedDiag) {
+        prioritySections.push(`Touched-file check (scanned before truncation):\n${touchedDiag.text}`);
+      }
+    }
+    if (needsSearchSummary) {
+      const searchBudget = Math.max(320, Math.min(8_192, Math.floor(maxBytes / 3)));
+      const searchSummary = extractStructuredSearchSummary({
+        lines: cleanedLines,
+        touchedFiles: params.touchedFiles,
+        maxProductionLines: 60,
+        maxTestFilesListed: 16,
+        maxBytes: searchBudget,
+      });
+      if (searchSummary) {
+        prioritySections.push(
+          `Structured search summary (production file:line hits first; tests summarized separately):\n${searchSummary.text}`,
+        );
+      }
+    }
+  }
+
+  const rawPriorityHeader = prioritySections.length > 0
+    ? `${prioritySections.join("\n\n")}\n\n`
     : "";
-  const detailBytes = Buffer.byteLength(detailHeader, "utf8");
+  const priorityCap = Math.max(256, Math.floor(maxBytes / 2));
+  const priorityHeader = rawPriorityHeader
+    ? (Buffer.byteLength(rawPriorityHeader, "utf8") <= priorityCap
+        ? rawPriorityHeader
+        : `${takeUtf8Prefix(rawPriorityHeader.trimEnd(), priorityCap - 2)}\n\n`)
+    : "";
+
+  if (!priorityHeader && cleanedBuf.length <= maxBytes) {
+    return cleaned;
+  }
+  if (priorityHeader && Buffer.byteLength(priorityHeader, "utf8") + 12 + cleanedBuf.length <= maxBytes) {
+    return `${priorityHeader}Raw output:\n${cleaned}`;
+  }
+
+  const detailHeader = params.digestDetail?.trim()
+    ? `Extracted diagnostics:\n${takeUtf8Prefix(params.digestDetail.trim(), Math.min(4_096, Math.floor(maxBytes / 6)))}\n\n`
+    : "";
+  const prefixBlock = `${priorityHeader}${detailHeader}Raw output excerpt:\n`;
+  const prefixBytes = Buffer.byteLength(prefixBlock, "utf8");
   const separatorReserve = 96;
-  const remaining = Math.max(256, maxBytes - detailBytes - separatorReserve);
+  const remaining = Math.max(128, maxBytes - prefixBytes - separatorReserve);
   const headBudget = Math.floor(remaining * 0.55);
-  const tailBudget = Math.max(128, remaining - headBudget);
+  const tailBudget = Math.max(64, remaining - headBudget);
   const headSlice = trimIncompleteTrailingUtf8(cleanedBuf.subarray(0, headBudget));
   const tailSlice = trimLeadingUtf8Continuations(
     cleanedBuf.subarray(Math.max(headSlice.length, cleanedBuf.length - tailBudget)),
@@ -1391,7 +1594,7 @@ export function buildAutomaticHelperInput(params: {
   const omitted = Math.max(0, cleanedBuf.length - headSlice.length - tailSlice.length);
   const marker = `\n[... ${omitted.toLocaleString("en-US")} bytes omitted from middle ...]\n`;
   return takeUtf8Prefix(
-    `${detailHeader}${headSlice.toString("utf8")}${marker}${tailSlice.toString("utf8")}`,
+    `${prefixBlock}${headSlice.toString("utf8")}${marker}${tailSlice.toString("utf8")}`,
     maxBytes,
   );
 }

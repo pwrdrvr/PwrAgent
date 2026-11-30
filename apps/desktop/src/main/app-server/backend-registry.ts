@@ -187,6 +187,7 @@ import {
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { buildIncomingWorkSummary } from "./thread-work-notification";
 import { stackFileReadsFromItem, ThreadCorrespondenceStore } from "./thread-correspondence-store";
+import { extractTouchedFilesFromItem } from "../token-miser/automatic-command-context";
 import type { StackNotice } from "@pwragent/shared/contracts/thread-system-messages";
 import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinator";
 import type { StackThreadActivity } from "../stacks/stack-reader";
@@ -24561,6 +24562,28 @@ export class DesktopBackendRegistry {
           rejected: item.status === "declined" || item.status === "cancelled",
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
         });
+      }
+    }
+    if (!event.federationTarget
+      && (event.backend === "acp:antigravity" || event.backend === "claude")
+      && (notification.method === "item/started" || notification.method === "item/completed")
+      && this.automaticCommandTokenMiser) {
+      const touchedPaths = extractTouchedFilesFromItem(notification.params.item);
+      if (touchedPaths.length > 0) {
+        const rawTurnId = notification.params.turnId;
+        const turnId = (typeof rawTurnId === "string" && rawTurnId.trim() ? rawTurnId.trim() : undefined)
+          ?? this.context.turnState.activeTurnIdForThread({
+            backend: event.backend,
+            threadId: notification.params.threadId,
+          });
+        if (turnId) {
+          this.automaticCommandTokenMiser.recordTouchedFiles({
+            backend: event.backend,
+            threadId: notification.params.threadId,
+            turnId,
+            paths: touchedPaths,
+          });
+        }
       }
     }
     if (!event.federationTarget
