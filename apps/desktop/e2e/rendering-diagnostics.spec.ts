@@ -484,15 +484,21 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     expect(pulseStarts.every((iterations) => iterations === 1)).toBe(true);
     expect(pulses.animations.some(([, , , infinite]) => infinite)).toBe(false);
 
-    // Start the former CSS loop while the dots are still onscreen so Chromium
-    // commits its compositor opacity animations before moving them offscreen.
-    // Starting an opacity loop on already-offscreen elements lets Chromium cull
-    // compositor promotion and throttle BeginFrame wakes on macOS CI.
+    // Cancel any live dip and block new ones during the positive control.
+    // Chromium can reject compositor startup when two animations target the
+    // same opacity, even though both report "running".
+    await app.window.emulateMedia({ reducedMotion: "reduce" });
+    await expect.poll(() => app.window.evaluate(() =>
+      document.getAnimations().some((animation) => animation.id === "status-blink"))).toBe(false);
+    await takePulseStarts();
+
+    // Start the isolated CSS loop onscreen. Chromium can skip compositor
+    // startup entirely if the dots are already outside the visible area.
     await app.window.evaluate(() => {
       const style = document.createElement("style");
       style.id = "former-blink";
       style.textContent = `@keyframes former-status-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-        .status-dot--blink { animation: former-status-blink 1.6s ease-in-out infinite; }`;
+        .live-strip__list .status-dot--blink { animation: former-status-blink 1.6s ease-in-out infinite; }`;
       document.head.append(style);
     });
     await expect.poll(() => dots.evaluateAll(async (elements) => {
@@ -518,20 +524,18 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
       requestAnimationFrame(() => resolve())));
     const formerOffscreen = await capture(3);
 
-    // Remove the former CSS loop and wait out any dip that started before the
-    // move, using the actual animations, before measuring the shared timer.
+    // Restore motion with the dots still offscreen. The capture spans a full
+    // shared timer period and the probe records even dips between samples.
     await app.window.evaluate(() => document.getElementById("former-blink")!.remove());
     await expect.poll(() => dots.evaluateAll((elements) =>
       elements.flatMap((element) => element.getAnimations())
         .filter((animation) => animation instanceof CSSAnimation
           && animation.animationName === "former-status-blink").length)).toBe(0);
-    await app.window.evaluate(async () => {
-      await Promise.all(document.getAnimations()
-        .filter((animation) => animation.id === "status-blink")
-        .map((animation) => animation.finished));
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    });
+    await app.window.emulateMedia({ reducedMotion: "no-preference" });
+    await app.window.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve())));
     const pulsesOffscreen = await capture(5);
+    expect(await takePulseStarts()).toEqual([]);
 
     console.log(JSON.stringify({ statusPulseFramesPerSecond: {
       still, pulses, formerOffscreen, pulsesOffscreen,
