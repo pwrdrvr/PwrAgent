@@ -153,30 +153,41 @@ export function selectNoProjects(
 
 /**
  * Merge folders picked manually via Add folder… with discovered projects.
- * Already-discovered folders stay deduplicated in place; brand-new folders
- * appear at the top so the operator sees them immediately without expanding
- * Review all.
+ * Manually picked folders stay promoted to the top (preserving discovered
+ * agent/recency metadata when also discovered) so a late discovery answer
+ * never hides an operator-picked folder behind Review all.
  */
 export function mergeManualProjects(
   discovered: readonly ProjectCandidate[],
   manualPaths: readonly string[],
 ): ProjectCandidate[] {
-  const seen = new Set(discovered.map((candidate) => candidate.key));
-  const added: ProjectCandidate[] = [];
+  if (manualPaths.length === 0) return [...discovered];
+  const discoveredByKey = new Map<string, ProjectCandidate>();
+  for (const candidate of discovered) {
+    discoveredByKey.set(candidate.key, candidate);
+  }
+  const promotedKeys = new Set<string>();
+  const promoted: ProjectCandidate[] = [];
   for (const rawPath of manualPaths) {
     const key = projectKey(rawPath);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    added.push({
-      key,
-      path: key,
-      label: folderLabel(key),
-      agents: [],
-      rank: added.length,
-    });
+    if (!key || promotedKeys.has(key)) continue;
+    promotedKeys.add(key);
+    const existing = discoveredByKey.get(key);
+    if (existing) {
+      promoted.push(existing);
+    } else {
+      promoted.push({
+        key,
+        path: key,
+        label: folderLabel(key),
+        agents: [],
+        rank: promoted.length,
+      });
+    }
   }
-  if (added.length === 0) return [...discovered];
-  return [...added, ...discovered].map((candidate, rank) => ({
+  if (promoted.length === 0) return [...discovered];
+  const rest = discovered.filter((candidate) => !promotedKeys.has(candidate.key));
+  return [...promoted, ...rest].map((candidate, rank) => ({
     ...candidate,
     rank,
   }));

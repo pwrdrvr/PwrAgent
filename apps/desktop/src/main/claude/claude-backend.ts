@@ -937,16 +937,34 @@ export class ClaudeBackend {
   async signIn(): Promise<void> {
     this.options.assertOwnerAdmission?.();
     if (this.closing) throw new Error("Claude backend is closing.");
-    this.signInOperation ??= this.runSignIn().finally(() => { this.signInOperation = undefined; });
+    if (!this.signInOperation) {
+      const controller = new AbortController();
+      this.signInController = controller;
+      const op = this.runSignIn(controller).finally(() => {
+        if (this.signInOperation === op) this.signInOperation = undefined;
+        if (this.signInController === controller) this.signInController = undefined;
+      });
+      this.signInOperation = op;
+    }
     await this.signInOperation;
   }
 
   cancelSignIn(): void {
-    this.signInController?.abort();
+    const controller = this.signInController;
+    this.signInController = undefined;
+    this.signInOperation = undefined;
+    controller?.abort();
   }
 
-  private async runSignIn(): Promise<void> {
+  private async runSignIn(controller: AbortController): Promise<void> {
+    const throwIfCancelled = (): void => {
+      if (!controller.signal.aborted) return;
+      const cancelled = new Error("Claude Code sign-in was cancelled.");
+      cancelled.name = "AbortError";
+      throw cancelled;
+    };
     if (!this.installation.executable) await this.discover({ models: false });
+    throwIfCancelled();
     const executable = this.installation.executable;
     if (!executable) throw new Error(CLAUDE_SETUP_INSTRUCTIONS);
     if (this.installation.gatewayUrl) {
@@ -954,22 +972,20 @@ export class ClaudeBackend {
       throw new Error("Claude Code signs in through an LLM gateway. Sign in from Settings → AI Providers → Claude.");
     }
     const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
-    const controller = new AbortController();
-    this.signInController = controller;
+    throwIfCancelled();
     const signal = AbortSignal.any([this.discoveryController.signal, controller.signal]);
-    try {
-      await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
-        executable, env, signal,
-      ));
-    } finally {
-      if (this.signInController === controller) this.signInController = undefined;
-    }
-    if (this.closing || controller.signal.aborted) return;
+    await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
+      executable, env, signal,
+    ));
+    throwIfCancelled();
+    if (this.closing) return;
     // Older turns may still report results for the credentials this login replaced.
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     // A probe started before login finished can still report the old account.
     await this.discovery?.promise.catch(() => {});
+    throwIfCancelled();
     await this.discover({ models: false });
+    throwIfCancelled();
     if (!this.closing) await this.reportAuthStatus();
   }
 

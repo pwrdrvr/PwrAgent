@@ -823,6 +823,87 @@ describe("Get started", () => {
     expect(dialog).not.toHaveTextContent("default");
     expect(dialog).toHaveTextContent(/connect a coding agent later in Settings/i);
   });
+
+  it("cancels an in-flight Codex login on unmount and guards rapid Antigravity install clicks", async () => {
+    const installGate = Promise.withResolvers<{ ok: true; runtime: { status: "installed" } }>();
+    const antigravitySetup = vi.fn(async (request: { action: string }) => {
+      if (request.action === "read") return { ok: true as const, runtime: { status: "not-installed" } };
+      if (request.action === "install") return installGate.promise;
+      return { ok: true as const };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({ fetchedAt: 1, entries: [acpEntry("antigravity", false)] })),
+    });
+    renderGetStarted({ desktopApi });
+    await screen.findByRole("button", { name: "Check again" });
+
+    // Rapid double-click on Install Antigravity must only dispatch one install IPC.
+    fireEvent.click(screen.getByRole("button", { name: /More agents/ }));
+    const installBtn = within(agentRow("Antigravity")).getByRole("button", { name: "Install Antigravity" });
+    fireEvent.click(installBtn);
+    fireEvent.click(installBtn);
+    const installCalls = antigravitySetup.mock.calls.filter(([req]) => req.action === "install");
+    expect(installCalls).toHaveLength(1);
+    installGate.resolve({ ok: true, runtime: { status: "installed" } });
+
+    // Starting Codex sign-in then unmounting GetStarted cancels the main-process login child.
+    fireEvent.click(within(agentRow("Codex")).getByRole("button", { name: "Sign in with ChatGPT" }));
+    await within(agentRow("Codex")).findByRole("button", { name: "Cancel" });
+    cleanup();
+    expect(desktopApi.cancelCodexAuthProfileLogin).toHaveBeenCalledWith({ profile: "" });
+  });
+
+  it("does not re-render GetStarted every second while Antigravity sign-in counts down and stops its timer on expiry", async () => {
+    const waitGate = Promise.withResolvers<{ ok: true }>();
+    const antigravitySetup = vi.fn(async (request: { action: string }) => {
+      if (request.action === "read") return { ok: true as const, runtime: { status: "installed" } };
+      if (request.action === "start") {
+        return { ok: true as const, expiresAt: Date.now() + 3_000 };
+      }
+      if (request.action === "wait") return waitGate.promise;
+      return { ok: true as const };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery: vi.fn(async () => ({ snapshot: snapshot(false) })),
+      antigravitySetup: antigravitySetup as unknown as DesktopApi["antigravitySetup"],
+      listAcpAgents: vi.fn(async () => ({
+        fetchedAt: 1,
+        entries: [acpEntry("antigravity", true, { unavailableReason: "Antigravity requires sign-in." })],
+      })),
+    });
+
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    await screen.findByText("Antigravity", { selector: ".get-started__agent-name" });
+    const signInBtn = await within(agentRow("Antigravity")).findByRole("button", { name: "Sign in with Google" });
+
+    // Switch to fake timers only after async discovery settles, so Testing Library waitFor isn't affected.
+    vi.useFakeTimers();
+    const clearSpy = vi.spyOn(window, "clearInterval");
+    try {
+      await act(async () => {
+        fireEvent.click(signInBtn);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(within(agentRow("Antigravity")).getByLabelText(/Authorization code/i)).toBeInTheDocument();
+
+      // Advance past the 3-second expiry; the countdown interval must stop on expiry (clearInterval called).
+      const clearsBefore = clearSpy.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBefore);
+      expect(within(agentRow("Antigravity")).getByText(/0:00/)).toBeInTheDocument();
+
+      waitGate.resolve({ ok: true });
+      cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Get started projects", () => {

@@ -229,36 +229,61 @@ import { isBootstrapProfile } from "../../profile-service";
 const settingsIpcLog = getMainLogger("pwragent:settings");
 const ACP_UPDATE_SNOOZE_MS = 24 * 60 * 60_000;
 // Codex profile login runs through @pwrdrvr/codex-discovery's
-// CodexLoginManager. Track one manager per profile so cancelling one profile's
-// in-flight `codex login` child (`dispose()`) stops only that profile without
-// disturbing another profile's login.
-const codexLoginManagers = new Map<string, CodexLoginManager>();
+// CodexLoginManager. Track one active generation/manager per profile so:
+// - cancelling one profile stops only that profile (even while resolving the
+//   Codex command before spawn),
+// - a stale pre-cancel start cannot spawn or clobber a newer retry, and
+// - finished or failed logins do not retain managers across profiles.
+type ActiveCodexLogin = {
+  generation: number;
+  manager?: CodexLoginManager;
+};
+const activeCodexLogins = new Map<string, ActiveCodexLogin>();
+let nextCodexLoginGeneration = 0;
 
-function getCodexLoginManager(profile: string): CodexLoginManager {
-  let manager = codexLoginManagers.get(profile);
-  if (!manager) {
-    manager = new CodexLoginManager({
-      openExternal: (url: string) => shell.openExternal(url),
-      logger: getMainLogger("pwragent:codex-login"),
-    });
-    codexLoginManagers.set(profile, manager);
-  }
+function beginCodexProfileLogin(profile: string): number {
+  const previous = activeCodexLogins.get(profile);
+  previous?.manager?.dispose();
+  const generation = ++nextCodexLoginGeneration;
+  activeCodexLogins.set(profile, { generation });
+  return generation;
+}
+
+function isCurrentCodexLogin(profile: string, generation: number): boolean {
+  return activeCodexLogins.get(profile)?.generation === generation;
+}
+
+function attachCodexLoginManager(profile: string, generation: number): CodexLoginManager | undefined {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return undefined;
+  const manager = new CodexLoginManager({
+    openExternal: (url: string) => shell.openExternal(url),
+    logger: getMainLogger("pwragent:codex-login"),
+  });
+  entry.manager = manager;
   return manager;
 }
 
+function finishCodexProfileLogin(profile: string, generation: number): void {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return;
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
+}
+
 function cancelCodexProfileLogin(profile: string): { cancelled: boolean } {
-  const manager = codexLoginManagers.get(profile);
-  if (!manager) return { cancelled: false };
-  codexLoginManagers.delete(profile);
-  manager.dispose();
+  const entry = activeCodexLogins.get(profile);
+  if (!entry) return { cancelled: false };
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
   return { cancelled: true };
 }
 
 function disposeAllCodexLoginManagers(): void {
-  for (const manager of codexLoginManagers.values()) {
-    manager.dispose();
+  for (const entry of activeCodexLogins.values()) {
+    entry.manager?.dispose();
   }
-  codexLoginManagers.clear();
+  activeCodexLogins.clear();
 }
 
 function getService(service?: DesktopSettingsService): DesktopSettingsService {
@@ -2219,15 +2244,39 @@ export function registerSettingsIpcHandlers(
         );
       }
       const codexHome = resolveRequiredCodexProfileHome(profile);
-      const command = await resolveCodexCommandForProfileWorkflow(
-        getService(service),
-      );
+      const generation = beginCodexProfileLogin(profile);
       try {
-        const login = await getCodexLoginManager(profile).startProfileLogin({
+        const command = await resolveCodexCommandForProfileWorkflow(
+          getService(service),
+        );
+        const manager = attachCodexLoginManager(profile, generation);
+        if (!manager) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        const login = await manager.startProfileLogin({
           codexHome,
           command,
           profile,
         });
+        if (!isCurrentCodexLogin(profile, generation)) {
+          manager.dispose();
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        if (!login.started) {
+          finishCodexProfileLogin(profile, generation);
+        }
         if (login.authenticated && (codexAuthState.isBlocked(codexHome)
           || pendingCodexProviderRecovery.has(codexHome.replace(/\\/g, "/")))) {
           const status = await checkCodexProfileAuthStatus(getService(service), { profile });
@@ -2235,6 +2284,17 @@ export function registerSettingsIpcHandlers(
         }
         return login;
       } catch (error) {
+        const wasCurrent = isCurrentCodexLogin(profile, generation);
+        finishCodexProfileLogin(profile, generation);
+        if (!wasCurrent) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
         // The codex-discovery CodexLoginManager rejects when `codex login`
         // exits without emitting a login link (e.g. it printed "Not logged
         // in"). The renderer catches this rejection to surface the failure
@@ -2276,8 +2336,13 @@ export function registerSettingsIpcHandlers(
     async (
       _event,
       request: CheckDesktopCodexAuthProfileStatusRequest,
-    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> =>
-      await checkCodexProfileAuthStatus(getService(service), request),
+    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> => {
+      const status = await checkCodexProfileAuthStatus(getService(service), request);
+      if (status.authenticated) {
+        cancelCodexProfileLogin(status.profile);
+      }
+      return status;
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);

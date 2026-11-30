@@ -262,4 +262,25 @@ describe("Get started project rules", () => {
       },
     ));
   });
+
+  it("keeps manually picked folders visible in the top slice even when discovery ranks them past PRECHECKED_PROJECT_COUNT", () => {
+    fc.assert(fc.property(
+      arbInput.filter(({ observations }) => rankProjectCandidates(observations).length > PRECHECKED_PROJECT_COUNT),
+      fc.integer({ min: 0, max: 3 }),
+      ({ observations }, variant) => {
+        const discovered = rankProjectCandidates(observations);
+        const tailCandidate = discovered.at(-1)!;
+        expect(tailCandidate.rank).toBeGreaterThanOrEqual(PRECHECKED_PROJECT_COUNT);
+
+        // Operator explicitly picks an older folder via Add folder… (in any slash spelling).
+        const merged = mergeManualProjects(discovered, [spell(tailCandidate.path, variant)]);
+        const { shown } = splitProjectCandidates(merged);
+        const promoted = shown.find((candidate) => candidate.key === tailCandidate.key);
+        expect(promoted).toBeDefined();
+        // Discovered metadata (agents, recency) is preserved on the promoted row.
+        expect(promoted?.agents).toEqual(tailCandidate.agents);
+        expect(promoted?.lastActiveAt).toBe(tailCandidate.lastActiveAt);
+      },
+    ));
+  });
 });

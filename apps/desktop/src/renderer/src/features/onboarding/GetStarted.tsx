@@ -721,7 +721,7 @@ type AntigravitySetupModel = {
   signInStep?: AntigravitySignInStep;
   signInError?: string;
   signInCancelled: boolean;
-  secondsRemaining: number;
+  expiresAt: number;
   linkCopied: boolean;
   startSignIn: () => Promise<void>;
   submitCode: (code: string) => Promise<void>;
@@ -941,6 +941,15 @@ export function useGetStartedAgents(params: {
     }).catch(() => undefined);
   }, []);
 
+  useEffect(() => () => {
+    if (!signInInitiatedRef.current) return;
+    codexLoginAttemptRef.current += 1;
+    signInInitiatedRef.current = false;
+    void apiRef.current?.cancelCodexAuthProfileLogin?.({
+      profile: codexAuthProfileRef.current,
+    }).catch(() => undefined);
+  }, []);
+
   const turnOn = useCallback(async (id: AcpAgentId): Promise<void> => {
     setError(undefined);
     const saved = await settingsRef.current.writeConfig({
@@ -1117,12 +1126,12 @@ function useAntigravitySetup(params: {
   const request = desktopApi?.antigravitySetup;
   const [supported, setSupported] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const installingRef = useRef(false);
   const [installError, setInstallError] = useState<string>();
   const [signInStep, setSignInStep] = useState<AntigravitySignInStep>();
   const [signInError, setSignInError] = useState<string>();
   const [signInCancelled, setSignInCancelled] = useState(false);
   const [expiresAt, setExpiresAt] = useState(0);
-  const [secondsRemaining, setSecondsRemaining] = useState(0);
   const [linkCopied, setLinkCopied] = useState(false);
   const attemptRef = useRef<string | undefined>(undefined);
   const progress = useManagedRuntimeProgress(desktopApi, "antigravity", { installing });
@@ -1154,30 +1163,32 @@ function useAntigravitySetup(params: {
     };
   }, [request]);
 
-  useEffect(() => {
-    if (signInStep !== "code") return;
-    const update = () => setSecondsRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
-    update();
-    const timer = window.setInterval(update, 1_000);
-    return () => window.clearInterval(timer);
-  }, [expiresAt, signInStep]);
-
   const install = useCallback(async (): Promise<void> => {
-    if (!request) return;
+    if (!request || installingRef.current) return;
+    installingRef.current = true;
     setInstalling(true);
     setInstallError(undefined);
-    const result = await send({ action: "install" });
-    setInstalling(false);
-    if (!result.ok) {
-      setInstallError(result.message);
-      return;
+    try {
+      const result = await send({ action: "install" });
+      if (!result.ok) {
+        setInstallError(result.message);
+        return;
+      }
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      await refresh();
+    } finally {
+      installingRef.current = false;
+      setInstalling(false);
     }
-    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
-    await refresh();
   }, [refresh, request, send]);
 
   const startSignIn = useCallback(async (): Promise<void> => {
     if (!request) return;
+    const previousId = attemptRef.current;
+    if (previousId) {
+      attemptRef.current = undefined;
+      void send({ action: "cancel", attemptId: previousId });
+    }
     const id = crypto.randomUUID();
     attemptRef.current = id;
     setSignInError(undefined);
@@ -1254,7 +1265,7 @@ function useAntigravitySetup(params: {
     signInStep,
     signInError,
     signInCancelled,
-    secondsRemaining,
+    expiresAt,
     linkCopied,
     startSignIn,
     submitCode,
@@ -1897,6 +1908,33 @@ function AntigravityInstallPanel(props: {
   );
 }
 
+function AntigravityExpiryCountdown(props: { expiresAt: number }) {
+  const { expiresAt } = props;
+  const remainingNow = () => Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  const [secondsRemaining, setSecondsRemaining] = useState(remainingNow);
+
+  useEffect(() => {
+    const first = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    setSecondsRemaining(first);
+    if (first === 0) return undefined;
+    const timer = window.setInterval(() => {
+      const next = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setSecondsRemaining(next);
+      if (next === 0) {
+        window.clearInterval(timer);
+      }
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt]);
+
+  return (
+    <>
+      {Math.floor(secondsRemaining / 60)}:
+      {String(secondsRemaining % 60).padStart(2, "0")}
+    </>
+  );
+}
+
 function AntigravitySignInPanel(props: {
   setup: AntigravitySetupModel;
   manualOpen: boolean;
@@ -1927,8 +1965,7 @@ function AntigravitySignInPanel(props: {
         <form className="get-started__antigravity-form" autoComplete="off" onSubmit={handleSubmit}>
           <p className="get-started__agent-note">
             Finish signing in with Google, then paste the code from the browser. This link expires in{" "}
-            {Math.floor(setup.secondsRemaining / 60)}:
-            {String(setup.secondsRemaining % 60).padStart(2, "0")}.
+            <AntigravityExpiryCountdown expiresAt={setup.expiresAt} />.
           </p>
           <label className="get-started__antigravity-field">
             <span className="get-started__command-label">Authorization code</span>
