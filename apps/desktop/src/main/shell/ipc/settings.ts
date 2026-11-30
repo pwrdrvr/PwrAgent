@@ -136,6 +136,7 @@ import {
   SETTINGS_REPLACE_SECRET_CHANNEL,
   SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL,
   SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+  SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
   SETTINGS_TEST_CREDENTIALS_CHANNEL,
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
@@ -227,15 +228,38 @@ import { isBootstrapProfile } from "../../profile-service";
 
 const settingsIpcLog = getMainLogger("pwragent:settings");
 const ACP_UPDATE_SNOOZE_MS = 24 * 60 * 60_000;
-// Codex profile login now runs through @pwrdrvr/codex-discovery's
-// CodexLoginManager (extracted from this file's inline flow). PwrAgnt owns the
-// instance so the Electron seam — `shell.openExternal` — is injected and the
-// in-flight login children are killed on dispose (mirrors the old
-// `activeCodexLoginProcesses` map).
-const codexLoginManager = new CodexLoginManager({
-  openExternal: (url: string) => shell.openExternal(url),
-  logger: getMainLogger("pwragent:codex-login"),
-});
+// Codex profile login runs through @pwrdrvr/codex-discovery's
+// CodexLoginManager. Track one manager per profile so cancelling one profile's
+// in-flight `codex login` child (`dispose()`) stops only that profile without
+// disturbing another profile's login.
+const codexLoginManagers = new Map<string, CodexLoginManager>();
+
+function getCodexLoginManager(profile: string): CodexLoginManager {
+  let manager = codexLoginManagers.get(profile);
+  if (!manager) {
+    manager = new CodexLoginManager({
+      openExternal: (url: string) => shell.openExternal(url),
+      logger: getMainLogger("pwragent:codex-login"),
+    });
+    codexLoginManagers.set(profile, manager);
+  }
+  return manager;
+}
+
+function cancelCodexProfileLogin(profile: string): { cancelled: boolean } {
+  const manager = codexLoginManagers.get(profile);
+  if (!manager) return { cancelled: false };
+  codexLoginManagers.delete(profile);
+  manager.dispose();
+  return { cancelled: true };
+}
+
+function disposeAllCodexLoginManagers(): void {
+  for (const manager of codexLoginManagers.values()) {
+    manager.dispose();
+  }
+  codexLoginManagers.clear();
+}
 
 function getService(service?: DesktopSettingsService): DesktopSettingsService {
   return service ?? getDesktopSettingsService();
@@ -2199,7 +2223,7 @@ export function registerSettingsIpcHandlers(
         getService(service),
       );
       try {
-        const login = await codexLoginManager.startProfileLogin({
+        const login = await getCodexLoginManager(profile).startProfileLogin({
           codexHome,
           command,
           profile,
@@ -2224,6 +2248,25 @@ export function registerSettingsIpcHandlers(
         });
         throw error;
       }
+    },
+  );
+
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+    (
+      _event,
+      request: { profile: string },
+    ): { profile: string; cancelled: boolean } => {
+      const rawProfile = typeof request?.profile === "string" ? request.profile : "";
+      const profile = rawProfile.trim() === "" ? "" : normalizeProfileName(rawProfile);
+      if (rawProfile.trim() !== "" && !profile) {
+        throw new Error(
+          `Codex profile name "${rawProfile}" must contain at least one letter or number.`,
+        );
+      }
+      const { cancelled } = cancelCodexProfileLogin(profile);
+      return { profile, cancelled };
     },
   );
 
@@ -2721,7 +2764,7 @@ export function disposeSettingsIpcHandlers(): void {
   disposeAntigravitySetup = undefined;
   disposeGrokSetup?.();
   disposeGrokSetup = undefined;
-  codexLoginManager.dispose();
+  disposeAllCodexLoginManagers();
   pendingCodexProviderRecovery.clear();
   recentAcpRefreshes.clear();
   providerCatalogRefresh?.dispose();
@@ -2748,6 +2791,7 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CREATE_CODEX_AUTH_PROFILE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_PICK_GLAB_COMMAND_CHANNEL);

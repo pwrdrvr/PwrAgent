@@ -127,6 +127,74 @@ export function checkedProjectPaths(
     .map((candidate) => candidate.path);
 }
 
+/** Check every candidate currently in the list, including collapsed rows. */
+export function selectAllProjects(
+  candidates: readonly ProjectCandidate[],
+  choices: ProjectChoices = new Map(),
+): ProjectChoices {
+  const next = new Map(choices);
+  for (const candidate of candidates) {
+    next.set(candidate.key, true);
+  }
+  return next;
+}
+
+/** Uncheck every candidate currently in the list, including top-ranked rows. */
+export function selectNoProjects(
+  candidates: readonly ProjectCandidate[],
+  choices: ProjectChoices = new Map(),
+): ProjectChoices {
+  const next = new Map(choices);
+  for (const candidate of candidates) {
+    next.set(candidate.key, false);
+  }
+  return next;
+}
+
+/**
+ * Merge folders picked manually via Add folder… with discovered projects.
+ * Already-discovered folders stay deduplicated in place; brand-new folders
+ * appear at the top so the operator sees them immediately without expanding
+ * Review all.
+ */
+export function mergeManualProjects(
+  discovered: readonly ProjectCandidate[],
+  manualPaths: readonly string[],
+): ProjectCandidate[] {
+  const seen = new Set(discovered.map((candidate) => candidate.key));
+  const added: ProjectCandidate[] = [];
+  for (const rawPath of manualPaths) {
+    const key = projectKey(rawPath);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    added.push({
+      key,
+      path: key,
+      label: folderLabel(key),
+      agents: [],
+      rank: added.length,
+    });
+  }
+  if (added.length === 0) return [...discovered];
+  return [...added, ...discovered].map((candidate, rank) => ({
+    ...candidate,
+    rank,
+  }));
+}
+
+/** Record a manually picked folder as checked without flipping existing rows. */
+export function addManualProjectChoice(
+  listed: readonly ProjectCandidate[],
+  choices: ProjectChoices,
+  rawPath: string,
+): { choices: ProjectChoices; key?: string } {
+  const key = projectKey(rawPath);
+  if (!key) return { choices };
+  const next = new Map(keepListedChoices(listed, choices));
+  next.set(key, true);
+  return { choices: next, key };
+}
+
 /** The rows shown before Review all, and the rows it reveals. */
 export function splitProjectCandidates(
   candidates: readonly ProjectCandidate[],

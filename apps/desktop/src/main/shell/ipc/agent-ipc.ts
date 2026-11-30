@@ -167,6 +167,7 @@ import {
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
+  AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
   AGENT_CLAUDE_GATEWAY_CHANNEL,
   AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL,
   AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL,
@@ -1249,6 +1250,12 @@ export function registerAgentIpcHandlers(): void {
     await registry.signInClaude();
   });
 
+  ipcMain.removeHandler(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL);
+  ipcMain.handle(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL, (event): void => {
+    if (federationTargetForChannelSubscriber(event.sender)) throw new Error("Sign in on the machine running Claude Code.");
+    registry.cancelClaudeSignIn();
+  });
+
   ipcMain.removeHandler(AGENT_CLAUDE_GATEWAY_CHANNEL);
   ipcMain.handle(AGENT_CLAUDE_GATEWAY_CHANNEL, async (event, request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> => {
     if (federationTargetForChannelSubscriber(event.sender)) throw new Error("Sign in on the machine running Claude Code.");
@@ -1731,6 +1738,7 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_UNDO_THREAD_REWIND_CHANNEL);
   ipcMain.removeHandler(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL);
   ipcMain.removeHandler(AGENT_SIGN_IN_CLAUDE_CHANNEL);
+  ipcMain.removeHandler(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(AGENT_CLAUDE_GATEWAY_CHANNEL);
   ipcMain.removeHandler(AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL);
   ipcMain.removeHandler(AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL);

@@ -15684,6 +15684,10 @@ export class DesktopBackendRegistry {
     await this.claudeBackend.signIn();
   }
 
+  cancelClaudeSignIn(): void {
+    this.claudeBackend.cancelSignIn();
+  }
+
   async claudeGateway(request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> {
     const policy = getOwnerHostServices().runtimePolicy;
     if (policy && !policy.enabledBackends.includes("claude")) throw new Error("Claude is disabled on this instance.");

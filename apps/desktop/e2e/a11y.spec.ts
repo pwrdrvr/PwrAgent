@@ -615,6 +615,33 @@ function registerSharedAudit({
 }
 
 registerSharedAudit({
+  key: "get-started",
+  title: "Get started onboarding dialog has no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    env: NO_FORGE_ACCESS,
+  }),
+  exercise: async (app, scan) => {
+    await clickApplicationMenuItem(app.electronApp, "Help", "Replay Onboarding…");
+    const dialog = app.window.getByRole("dialog", { name: "Get started" });
+    await expect(dialog).toBeVisible();
+    const checkAgain = dialog
+      .getByRole("region", { name: /^Agents/ })
+      .locator(".get-started__section-head")
+      .getByRole("button");
+    await expect(checkAgain).toHaveText("Check again", { timeout: 20_000 });
+    await scan(app.window, "Get started");
+
+    const more = dialog.getByRole("button", { name: /^More agents/ });
+    if (await more.count()) {
+      await more.click();
+      await expect(dialog.locator('li[data-agent="antigravity"]')).toBeVisible();
+      await scan(app.window, "Get started with more agents expanded");
+    }
+  },
+});
+
+registerSharedAudit({
   key: "factory",
   title: "populated Factory board and evidence drawer have no violations",
   launch: (appearance) => launchAuditApp({

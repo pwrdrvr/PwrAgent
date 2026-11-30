@@ -1569,6 +1569,54 @@ describe("settings ipc", () => {
     expect(children[1]?.kill).toHaveBeenCalledOnce();
   });
 
+  it("cancels only the requested profile's active Codex login process", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
+    tempRoots.push(tempRoot);
+    const codexHome = path.join(tempRoot, "codex");
+    vi.stubEnv("CODEX_HOME", codexHome);
+    const service = {
+      resolveCodexCommand: vi.fn(async () => ({
+        command: "/Applications/Codex.app/Contents/Resources/codex",
+        source: "config" as const,
+      })),
+    } as unknown as DesktopSettingsService;
+    const loginUrl =
+      "https://auth.openai.com/oauth/authorize?client_id=codex&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback";
+    const children: Array<ReturnType<typeof createMockSpawnChild>> = [];
+    childProcessMocks.spawn.mockImplementation(() => {
+      const child = createMockSpawnChild((spawnedChild) => {
+        queueMicrotask(() => {
+          spawnedChild.stdout.emit("data", `If your browser did not open:\n${loginUrl}\n`);
+        });
+      });
+      child.pid = 700 + children.length;
+      children.push(child);
+      return child;
+    });
+    const { registerSettingsIpcHandlers, disposeSettingsIpcHandlers } = await import(
+      "../shell/ipc/settings"
+    );
+    const {
+      SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+      SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+    } = await import("../../shared/ipc");
+
+    disposeSettingsIpcHandlers();
+    registerSettingsIpcHandlers(service);
+
+    await handlers.get(SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL)?.({}, { profile: "work" });
+    await handlers.get(SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL)?.({}, { profile: "personal" });
+
+    expect(
+      await handlers.get(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL)?.({}, { profile: "work" }),
+    ).toEqual({ cancelled: true, profile: "work" });
+    expect(children[0]?.kill).toHaveBeenCalledOnce();
+    expect(children[1]?.kill).not.toHaveBeenCalled();
+
+    disposeSettingsIpcHandlers();
+    expect(children[1]?.kill).toHaveBeenCalledOnce();
+  });
+
   it("treats Codex login exit without a link as authenticated when status passes", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
     tempRoots.push(tempRoot);

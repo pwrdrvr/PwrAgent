@@ -794,6 +794,7 @@ export class ClaudeBackend {
   private authSequence = 0;
   private authObservation = { sequence: 0, expired: false };
   private signInOperation?: Promise<void>;
+  private signInController?: AbortController;
   private gatewaySignIn?: ClaudeGatewaySignInSession;
   private discovery?: { models: boolean; promise: Promise<void> };
   private modelDiscovery?: Promise<void>;
@@ -940,6 +941,10 @@ export class ClaudeBackend {
     await this.signInOperation;
   }
 
+  cancelSignIn(): void {
+    this.signInController?.abort();
+  }
+
   private async runSignIn(): Promise<void> {
     if (!this.installation.executable) await this.discover({ models: false });
     const executable = this.installation.executable;
@@ -949,10 +954,17 @@ export class ClaudeBackend {
       throw new Error("Claude Code signs in through an LLM gateway. Sign in from Settings → AI Providers → Claude.");
     }
     const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
-    await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
-      executable, env, this.discoveryController.signal,
-    ));
-    if (this.closing) return;
+    const controller = new AbortController();
+    this.signInController = controller;
+    const signal = AbortSignal.any([this.discoveryController.signal, controller.signal]);
+    try {
+      await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
+        executable, env, signal,
+      ));
+    } finally {
+      if (this.signInController === controller) this.signInController = undefined;
+    }
+    if (this.closing || controller.signal.aborted) return;
     // Older turns may still report results for the credentials this login replaced.
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     // A probe started before login finished can still report the old account.
@@ -4196,6 +4208,7 @@ export class ClaudeBackend {
 
   private async closeResources(): Promise<void> {
     this.closing = true;
+    this.signInController?.abort();
     this.gatewaySignIn?.cancel();
     this.discoveryController.abort();
     this.unsubscribePlanLimits();
