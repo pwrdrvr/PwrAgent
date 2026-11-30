@@ -20,6 +20,8 @@ import { registryContextStandIn } from "./helpers/registry-context-stand-in";
  * until the model settles it. Each thread names its folder with one of the
  * spellings below; the stand-in resolver maps spellings to the checkout the
  * real resolver returns for them (pinned in thread-checkout-identity.test.ts).
+ * `/w/plain` has no Git metadata until a `gitInit` command creates it, after
+ * which `/w/plain/sub` belongs to the `/w/plain` checkout too.
  */
 
 const SPELLINGS = {
@@ -28,8 +30,12 @@ const SPELLINGS = {
   "/w/repo/sub": "/w/repo",
   "/w/link": "/w/repo",
   "/w/linked": "/w/linked",
+  "/w/plain": "/w/plain",
+  "/w/plain/sub": "/w/plain/sub",
 } as const;
 type Spelling = keyof typeof SPELLINGS;
+const checkoutFor = (folder: Spelling, initialized: boolean): string =>
+  initialized && folder === "/w/plain/sub" ? "/w/plain" : SPELLINGS[folder];
 const THREADS = ["a", "b", "c"] as const;
 type ThreadName = typeof THREADS[number];
 
@@ -39,8 +45,18 @@ type Command =
   | { kind: "send"; thread: ThreadName }
   | { kind: "start"; thread: ThreadName }
   | { kind: "settle"; thread: ThreadName }
+  | { kind: "gitInit" }
   | { kind: "tick" };
-type Scenario = { folders: Record<ThreadName, Spelling>; commands: Command[] };
+type Scenario = {
+  folders: Record<ThreadName, Spelling>;
+  commands: Command[];
+  /**
+   * Threads the owner has not listed: only a provider lookup finds their
+   * folder. Their own starts never wait (a documented gap), so the generated
+   * property leaves this empty; a pinned case covers a Git action's scan.
+   */
+  unlisted?: ThreadName[];
+};
 
 const BUSY_TURN = "Wait for the current turn to finish, then try again.";
 const BUSY_CHECKOUT = "Another thread is using this checkout. Wait for it to finish, then try again.";
@@ -53,6 +69,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   fc.record({ kind: fc.constant("send" as const), thread }),
   fc.record({ kind: fc.constant("start" as const), thread }),
   fc.record({ kind: fc.constant("settle" as const), thread }),
+  fc.constant({ kind: "gitInit" as const }),
   fc.constant({ kind: "tick" as const }),
 );
 const spelling = fc.constantFrom(...(Object.keys(SPELLINGS) as Spelling[]));
@@ -72,19 +89,29 @@ async function flush(rounds = 4): Promise<void> {
   }
 }
 
-async function replay({ folders, commands }: Scenario): Promise<void> {
-  const checkoutOf = (name: string) => SPELLINGS[folders[name as ThreadName]];
-  /** Turns running, by thread, with the checkout each runs in. */
-  const running = new Map<string, { turnId: string; checkout: string }>();
+async function replay({ folders, commands, unlisted = [] }: Scenario): Promise<void> {
+  let initialized = false;
+  /** The checkout a thread's folder belongs to now. */
+  const checkoutOf = (name: string) => checkoutFor(folders[name as ThreadName], initialized);
+  const summary = (threadId: string) => ({
+    id: threadId, source: "codex", linkedDirectories: [], projectKey: folders[threadId as ThreadName],
+  });
+  /** Turns running, by thread. */
+  const running = new Map<string, { turnId: string }>();
   /** Git actions holding a checkout, oldest first. */
-  const gits: Array<{ thread: string; checkout: string; finish: () => void }> = [];
+  const gits: Array<{ thread: string; finish: () => void }> = [];
+  /** Threads with a Git action in flight; only they may read as moving workspaces. */
+  const gitThreads = new Map<string, number>();
   const violations: string[] = [];
-  /** Operations still in flight, with the checkout each one targets. */
+  /** Operations still in flight, with the thread each one is for. */
   const unsettled = new Map<Promise<unknown>, string>();
   let turns = 0;
 
+  /** Counts sends, starts and Git actions issued, so a quiet check can tell nothing followed. */
+  let issued = 0;
   const track = <T,>(promise: Promise<T>, threadId: string) => {
-    unsettled.set(promise, checkoutOf(threadId));
+    issued += 1;
+    unsettled.set(promise, threadId);
     void promise.finally(() => unsettled.delete(promise)).catch(() => {});
     return promise;
   };
@@ -92,10 +119,10 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
     // A provider runs one turn per thread and refuses a second start.
     if (running.has(threadId)) throw new Error("thread has an active turn");
     const checkout = checkoutOf(threadId);
-    const git = gits.find((held) => held.checkout === checkout);
+    const git = gits.find((held) => checkoutOf(held.thread) === checkout);
     if (git) violations.push(`turn in ${threadId} ran while ${git.thread}'s Git action held ${checkout}`);
     const turnId = `turn-${++turns}`;
-    running.set(threadId, { turnId, checkout });
+    running.set(threadId, { turnId });
     return { backend: "codex" as const, threadId, turnId };
   };
 
@@ -107,7 +134,10 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
     admitCheckout: async (identity) => await service.admitTurnCheckout(identity),
   });
   const queue = new ThreadTurnQueue({
-    isThreadActive: (identity) => running.has(identity.threadId) || service.threadHasBlockingWorkspaceMove(identity),
+    // As wired in backend-registry-wiring.ts.
+    isThreadActive: (identity) => running.has(identity.threadId)
+      || service.threadHasBlockingWorkspaceMove(identity)
+      || service.threadCheckoutReserved(identity),
     startTurn: async (entry) => await lifecycle.run(entry, async () => beginTurn(entry.threadId)),
   });
   closers.push(() => queue.close());
@@ -118,9 +148,12 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
         withThreadLifecycleMutation: async <T,>(_identity: unknown, work: (finish: () => void) => Promise<T>) => await work(() => {}),
       } as never,
       gitWorkspaceHandoffService: {} as never,
+      // The linked worktree's folder resolves a macrotask later, so a Git
+      // action's busy-thread scan can yield to other starts part way through.
       resolveCheckoutIdentity: async (cwd: string) => {
-        await Promise.resolve();
-        return SPELLINGS[cwd as Spelling];
+        if (cwd === "/w/linked") await new Promise<void>((resolve) => setImmediate(resolve));
+        else await Promise.resolve();
+        return checkoutFor(cwd as Spelling, initialized);
       },
     },
     () => ({
@@ -131,33 +164,38 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
       threadHasActiveTurn: (threadId: string) => running.has(threadId),
       pendingStartedThreads: new Map(),
       threadInfoStore: {
-        getSummary: ({ threadId }: { threadId: string }) => ({
-          id: threadId, source: "codex", linkedDirectories: [], projectKey: folders[threadId as ThreadName],
-        }),
+        getSummary: ({ threadId }: { threadId: string }) =>
+          unlisted.includes(threadId as ThreadName) ? undefined : summary(threadId),
       },
-      findThreadForWorkspaceHandoff: async ({ threadId }: { threadId: string }) => ({
-        id: threadId, source: "codex", linkedDirectories: [], projectKey: folders[threadId as ThreadName],
-      }),
+      findThreadForWorkspaceHandoff: async ({ threadId }: { threadId: string }) => summary(threadId),
     }) as never,
   );
 
   const gitAction = (threadId: string) => {
     const checkout = checkoutOf(threadId);
-    // Nothing in flight targets this checkout and no turn runs in it: the
-    // action must be admitted, so a fix cannot pass by refusing everything.
-    const quiet = ![...unsettled.values()].includes(checkout)
-      && ![...running.values()].some((turn) => turn.checkout === checkout);
+    // Nothing in flight targets this checkout, no turn runs in it, and
+    // nothing is issued before the outcome: the action must be admitted, so
+    // a fix cannot pass by refusing everything.
+    const issuedBefore = issued + 1;
+    const quiet = ![...unsettled.values()].some((other) => checkoutOf(other) === checkout)
+      && ![...running.keys()].some((other) => checkoutOf(other) === checkout);
+    gitThreads.set(threadId, (gitThreads.get(threadId) ?? 0) + 1);
     const result = service.withIdleThreadCheckout({ backend: "codex", threadId }, async () => {
-      const other = gits.find((held) => held.checkout === checkout);
-      if (other) violations.push(`${threadId}'s Git action ran while ${other.thread}'s held ${checkout}`);
-      const turn = [...running].find(([, candidate]) => candidate.checkout === checkout);
-      if (turn) violations.push(`${threadId}'s Git action ran during ${turn[0]}'s turn in ${checkout}`);
+      const now = checkoutOf(threadId);
+      const other = gits.find((held) => checkoutOf(held.thread) === now);
+      if (other) violations.push(`${threadId}'s Git action ran while ${other.thread}'s held ${now}`);
+      const turn = [...running.keys()].find((candidate) => checkoutOf(candidate) === now);
+      if (turn) violations.push(`${threadId}'s Git action ran during ${turn}'s turn in ${now}`);
       const held = Promise.withResolvers<void>();
-      const entry = { thread: threadId, checkout, finish: () => held.resolve() };
+      const entry = { thread: threadId, finish: () => held.resolve() };
       gits.push(entry);
       await held.promise;
       gits.splice(gits.indexOf(entry), 1);
       return { ok: true as const };
+    }).finally(() => {
+      const remaining = (gitThreads.get(threadId) ?? 1) - 1;
+      if (remaining) gitThreads.set(threadId, remaining);
+      else gitThreads.delete(threadId);
     });
     return track(result.then((outcome) => {
       if (outcome.ok) return;
@@ -165,7 +203,7 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
       // The per-thread refusals keep their reasons and messages.
       expect([`busy:${BUSY_TURN}`, `busy:${BUSY_CHECKOUT}`, `locked:${MOVING}`])
         .toContain(`${refusal.reason}:${refusal.message}`);
-      if (quiet) violations.push(`${threadId}'s Git action was refused on a quiet checkout: ${refusal.message}`);
+      if (quiet && issued === issuedBefore) violations.push(`${threadId}'s Git action was refused on a quiet checkout: ${refusal.message}`);
     }), threadId);
   };
 
@@ -179,6 +217,10 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
         }), step.thread);
       } else if (step.kind === "start") {
         void track(lifecycle.run({ backend: "codex", threadId: step.thread }, async () => beginTurn(step.thread)), step.thread);
+      } else if (step.kind === "gitInit") {
+        // A Git action keys its reservation when it starts; the model does
+        // not move a checkout under one that is in flight.
+        if (gitThreads.size === 0) initialized = true;
       } else if (step.kind === "settle") {
         const turn = running.get(step.thread);
         if (turn) {
@@ -189,6 +231,14 @@ async function replay({ folders, commands }: Scenario): Promise<void> {
         await flush();
       }
       await flush(1);
+      // Another thread's Git action holds a thread's sends in the queue; it
+      // never reads as that thread moving workspaces, which wakes refuse as
+      // busy and only the thread's own idle event would retry.
+      for (const name of THREADS) {
+        if (!gitThreads.has(name) && service.threadHasBlockingWorkspaceMove({ backend: "codex", threadId: name })) {
+          violations.push(`${name} read as moving workspaces during another thread's Git action`);
+        }
+      }
     }
     // Drain: finish every Git action and settle every turn until nothing
     // waits. A queued send starts from a drain the queue schedules itself.
@@ -233,6 +283,42 @@ describe("checkout-wide Git reservation", () => {
   it("refuses a second thread's Git action while the checkout is reserved", async () => {
     await replay({ folders: { a: "/w/repo/sub", b: "/w/repo/", c: "/w/linked" }, commands: [
       { kind: "git", thread: "a" }, { kind: "git", thread: "b" },
+    ] });
+  });
+
+  // Thread b's turn ran, and a second start in b waited for a's reservation.
+  // The busy-thread scan skipped b as a waiter and ran a's commit during
+  // b's turn; c's slower checkout lookup let that start arrive mid-scan.
+  it("refuses a Git action while a thread with a waiting start still runs a turn", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, commands: [
+      { kind: "send", thread: "c" }, { kind: "send", thread: "b" }, { kind: "git", thread: "a" },
+      { kind: "start", thread: "b" },
+    ] });
+  });
+
+  // Thread b's start waits on thread a's reservation, which records b on the
+  // reserved checkout. b then read as moving workspaces, so its wakes were
+  // refused as busy with no idle event of b's own to retry them.
+  it("never reads another thread's Git action as this thread's workspace move", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo/sub", c: "/w/linked" }, commands: [
+      { kind: "git", thread: "a" }, { kind: "start", thread: "b" }, { kind: "tick" }, { kind: "finishGit" },
+    ] });
+  });
+
+  // b's folder was resolved before `git init` above it; a cached key kept b
+  // in its own checkout, and a's commit ran during b's turn.
+  it("resolves a folder's checkout again after Git metadata appears above it", async () => {
+    await replay({ folders: { a: "/w/plain", b: "/w/plain/sub", c: "/w/linked" }, commands: [
+      { kind: "git", thread: "b" }, { kind: "finishGit" }, { kind: "gitInit" },
+      { kind: "send", thread: "b" }, { kind: "git", thread: "a" },
+    ] });
+  });
+
+  // b runs a turn but the owner has not listed it yet; the scan's known-only
+  // lookup found no folder for b, and a's commit ran during b's turn.
+  it("finds an unlisted busy thread's checkout before a Git action runs", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, unlisted: ["b"], commands: [
+      { kind: "send", thread: "b" }, { kind: "git", thread: "a" },
     ] });
   });
 

@@ -159,6 +159,11 @@ export class ThreadTurnStartLifecycle {
     return this.pending.has(buildThreadIdentityKey(identity.backend, identity.threadId));
   }
 
+  /** Starts in flight for the thread, each nested or concurrent start counted. */
+  pendingCount(identity: TurnStartIdentity): number {
+    return this.pending.get(buildThreadIdentityKey(identity.backend, identity.threadId)) ?? 0;
+  }
+
   async run<T>(identity: TurnStartIdentity, start: () => Promise<T>): Promise<T> {
     this.host.assertAvailable(identity);
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);

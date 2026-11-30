@@ -324,8 +324,6 @@ export class ThreadWorkspaceService {
   }
 
   private readonly resolveCheckoutIdentity: (cwd: string) => Promise<string>;
-  /** Checkout keys by folder, resolved once per folder. */
-  private readonly checkoutIdentities = new Map<string, string>();
   /**
    * Checkouts a Git action holds, by checkout key. Threads in local work
    * mode share one checkout, so the hold covers every thread in it.
@@ -507,7 +505,7 @@ export class ThreadWorkspaceService {
   ): Promise<T | ThreadGitActionRefusal> {
     const busy: ThreadGitActionRefusal = { ok: false, reason: "busy", message: THREAD_GIT_BUSY_MESSAGE };
     const key = buildThreadIdentityKey(request.backend, request.threadId);
-    if (this.workspaceMutations.has(key) || this.threadHasOwnWorkspaceMove(request)) {
+    if (this.workspaceMutations.has(key) || this.threadHasBlockingWorkspaceMove(request)) {
       return { ok: false, reason: "locked", message: "This thread is moving workspaces." };
     }
     const { threadStarts, threadTurnQueue } = this.host();
@@ -524,7 +522,9 @@ export class ThreadWorkspaceService {
       if (!cwd) {
         return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
       }
-      const checkout = await this.checkoutIdentity(cwd);
+      // Resolved each time, never cached: `git init` above a folder, a new
+      // worktree, or a retargeted symlink changes which checkout it is in.
+      const checkout = await this.resolveCheckoutIdentity(cwd);
       this.threadCheckouts.set(key, { ...request, checkout });
       if (this.checkoutReservations.has(checkout)) {
         return { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
@@ -600,20 +600,8 @@ export class ThreadWorkspaceService {
       this.threadCheckouts.delete(key);
       return undefined;
     }
-    const checkout = await this.checkoutIdentity(cwd);
-    this.threadCheckouts.set(key, { backend: identity.backend, threadId: identity.threadId, checkout });
-    return checkout;
-  }
-
-  /**
-   * A folder's checkout key, resolved once per folder: a folder does not
-   * change which checkout it belongs to.
-   */
-  private async checkoutIdentity(cwd: string): Promise<string> {
-    const known = this.checkoutIdentities.get(cwd);
-    if (known !== undefined) return known;
     const checkout = await this.resolveCheckoutIdentity(cwd);
-    this.checkoutIdentities.set(cwd, checkout);
+    this.threadCheckouts.set(key, { backend: identity.backend, threadId: identity.threadId, checkout });
     return checkout;
   }
 
@@ -641,10 +629,34 @@ export class ThreadWorkspaceService {
         this.admittedTurnThreads.delete(threadKey);
         continue;
       }
-      if (this.checkoutWaiters.has(threadKey)) continue;
-      if (await this.knownThreadCheckout(identity) === checkout) return threadKey;
+      // Waiters are counted per start: a thread whose turn runs, or with
+      // another start past admission, still occupies its checkout.
+      const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
+      if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
+        && waiting >= host.threadStarts.pendingCount(identity)) continue;
+      if (await this.busyThreadCheckout(identity) === checkout) return threadKey;
     }
     return undefined;
+  }
+
+  /**
+   * A busy thread's checkout for a Git action's scan. A thread the owner has
+   * not listed yet falls back to the provider lookup the action's own thread
+   * uses; unlike a turn start, a Git action can wait for a listing.
+   */
+  private async busyThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+    const known = await this.knownThreadCheckout(identity);
+    if (known !== undefined) return known;
+    try {
+      const cwd = await this.resolveThreadPrimaryCheckout(identity);
+      return cwd ? await this.resolveCheckoutIdentity(cwd) : undefined;
+    } catch (error) {
+      backendRegistryLog.warn("could not resolve a busy thread's checkout for a Git action", {
+        ...identity,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 
   /** The directory a thread's turns run in, from the owner's own record. */
@@ -679,6 +691,8 @@ export class ThreadWorkspaceService {
       return await this.threadArchiveCoordinator.withThreadLifecycleMutation(request, work);
     } finally {
       this.workspaceMutations.delete(key);
+      // A move can leave the checkout; the next lookup records the new one.
+      this.threadCheckouts.delete(key);
       threadTurnQueue.scheduleThreadDrain(request);
     }
   }
@@ -2234,20 +2248,21 @@ export class ThreadWorkspaceService {
   }
 
   /**
-   * Whether the thread's turns must wait: it is moving workspaces, or a Git
-   * action holds the checkout it last started a turn in, whichever thread
-   * runs that action.
+   * Whether a Git action, whichever thread runs it, holds the checkout this
+   * thread last resolved to. The turn queue holds the thread's sends while
+   * it does and drains them at release; it is not a refusal, so wakes that
+   * read a refusal as busy are not stranded waiting for this thread's own
+   * idle event.
    */
-  threadHasBlockingWorkspaceMove(params: {
+  threadCheckoutReserved(params: {
     backend: AppServerBackendKind;
     threadId: string;
   }): boolean {
     const checkout = this.threadCheckouts.get(buildThreadIdentityKey(params.backend, params.threadId))?.checkout;
-    return this.threadHasOwnWorkspaceMove(params)
-      || (checkout !== undefined && this.checkoutReservations.has(checkout));
+    return checkout !== undefined && this.checkoutReservations.has(checkout);
   }
 
-  private threadHasOwnWorkspaceMove(params: {
+  threadHasBlockingWorkspaceMove(params: {
     backend: AppServerBackendKind;
     threadId: string;
   }): boolean {
