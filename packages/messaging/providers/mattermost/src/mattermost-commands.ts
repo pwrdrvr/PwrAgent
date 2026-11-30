@@ -114,6 +114,12 @@ const CANONICAL_COMMAND_BASES: readonly CanonicalCommandBase[] = [
     autoCompleteDesc: "Show the current PwrAgent thread binding and controls.",
   },
   {
+    base: "todos",
+    displayNameSuffix: "To-dos",
+    description: "Show open to-do cards for the bound PwrAgent thread.",
+    autoCompleteDesc: "Show open to-do cards for the bound PwrAgent thread.",
+  },
+  {
     base: "continue",
     displayNameSuffix: "Continue",
     description: "Continue a Claude thread after its session was deleted.",

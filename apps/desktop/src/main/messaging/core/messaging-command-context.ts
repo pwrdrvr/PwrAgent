@@ -14,6 +14,7 @@ export interface MessagingCommandHost {
   readonly requireRemoteScopeForBinding: (event: MessagingInboundEvent, binding: MessagingBindingRecord | undefined, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly handleStatusCallback: (event: MessagingInboundCallbackEvent, actionId: string) => Promise<void>;
   readonly presentStatus: (event: MessagingInboundEvent) => Promise<void>;
+  readonly presentTodos: (event: MessagingInboundEvent) => Promise<void>;
   readonly detachBinding: (event: MessagingInboundEvent) => Promise<void>;
   readonly presentResumeBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
   readonly presentAgentBrowser: (event: MessagingInboundCommandEvent, options?: { cancelDestination?: MessagingBrowseSessionRecord["cancelDestination"]; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;

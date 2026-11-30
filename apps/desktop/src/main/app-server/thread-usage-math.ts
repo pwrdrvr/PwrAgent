@@ -33,6 +33,7 @@ import {
 import { type TaskMonitorUsageSnapshot } from "@pwragent/shared/contracts/task-monitor-tools";
 import {
   estimateTokenCount,
+  tokenMiserMetadataBackend,
   type TokenMiserObjectMetadata,
 } from "../token-miser/token-miser-types";
 import {
@@ -1123,6 +1124,29 @@ export function tokenMiserSubAgentProjectionChanged(
       !== JSON.stringify(next.tokenMiserAccounting);
 }
 
+function resolveTokenMiserOriginalModel(
+  rawModel: string | undefined,
+  pricingContext: { at: number; fastMode?: boolean; serviceTier?: string },
+): string | undefined {
+  if (!rawModel) return undefined;
+  if (!rawModel.includes(",")) return rawModel;
+  const candidates = rawModel
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part, index, list) => part.length > 0 && list.indexOf(part) === index);
+  const priced = candidates.filter((model) => Boolean(estimateTokenUsageCost({
+    ...pricingContext,
+    cachedInputTokens: 0,
+    model,
+    outputTokens: 0,
+    uncachedInputTokens: 1,
+  })));
+  if (priced.length === 0) return undefined;
+  // Multi-model Claude turn lines (e.g. "claude-haiku-5-5, claude-opus-5-5")
+  // include auxiliary Haiku turns alongside the primary tool-calling model.
+  return priced.find((model) => !/\bhaiku\b/i.test(model)) ?? priced[0];
+}
+
 export function buildTokenMiserSubAgentAccounting(params: {
   entry: TokenMiserObjectMetadata;
   gateUsageLine?: ThreadUsageLineRecord;
@@ -1133,19 +1157,28 @@ export function buildTokenMiserSubAgentAccounting(params: {
   // The stamp is what lets a review-turn gate price at all — the reviewer has
   // no usage line — and what keeps a mid-turn gate priced before its parent
   // line lands.
-  const originalModel = params.parentUsageLine?.model ?? params.entry.parentModel;
   const originalServiceTier =
     params.parentUsageLine?.serviceTier ?? params.entry.parentServiceTier;
+  const originalModel = resolveTokenMiserOriginalModel(
+    params.parentUsageLine?.model ?? params.entry.parentModel,
+    {
+      at: params.entry.createdAt,
+      fastMode: params.parentUsageLine?.fastMode,
+      serviceTier: originalServiceTier,
+    },
+  );
   const policyPassThrough =
     params.entry.disposition === "passed_through"
     && !params.entry.helperUsage;
+  const deterministicDecision = policyPassThrough
+    || (!params.entry.helperUsage && (params.entry.backend === "claude" || params.entry.backend === "acp:antigravity"));
   const gateModel = params.gateUsageLine?.model
-    ?? (policyPassThrough ? "policy" : undefined);
+    ?? (policyPassThrough ? "policy" : deterministicDecision ? "deterministic" : undefined);
   if (
     !originalModel
     || !gateModel
-    || (!policyPassThrough && params.gateUsageLine?.priceStatus !== "priced")
-    || (!policyPassThrough && params.gateUsageLine?.currency !== "USD")
+    || (!deterministicDecision && params.gateUsageLine?.priceStatus !== "priced")
+    || (!deterministicDecision && params.gateUsageLine?.currency !== "USD")
   ) {
     return undefined;
   }
@@ -1163,10 +1196,14 @@ export function buildTokenMiserSubAgentAccounting(params: {
   });
   const revealedParentTokens =
     estimateTokenCount(params.entry.replacementCharacters)
-    + estimateTokenCount(params.entry.retrievedCharacters);
+    + estimateTokenCount(params.entry.retrievedCharacters)
+    + (params.entry.retrievalRequestUncachedTokens ?? 0);
+  const retrievalRequestOutputTokens =
+    params.entry.retrievalRequestOutputTokens ?? 0;
   const revealedCost = estimateTokenUsageCost({
     ...pricingParams,
     uncachedInputTokens: revealedParentTokens,
+    outputTokens: retrievalRequestOutputTokens,
   });
   const cachedReplayCount = params.entry.replayTrackingVersion === 2
     ? params.entry.cachedReplayCount ?? 0
@@ -1196,15 +1233,17 @@ export function buildTokenMiserSubAgentAccounting(params: {
     return undefined;
   }
   const gateCostMicros = params.gateUsageLine?.totalCostMicros ?? 0;
+  const revealedParentCostMicros =
+    revealedCost.uncachedInputCostMicros + revealedCost.outputCostMicros;
   const savingsMicros =
     baselineCost.uncachedInputCostMicros
     + cachedBaselineCost.cachedInputCostMicros
     - gateCostMicros
-    - revealedCost.uncachedInputCostMicros
+    - revealedParentCostMicros
     - cachedRevealedCost.cachedInputCostMicros;
   return {
     currency: "USD",
-    decisionSource: policyPassThrough ? "policy" : "helper",
+    decisionSource: deterministicDecision ? "policy" : "helper",
     ...(params.entry.disposition
       ? { disposition: params.entry.disposition }
       : {}),
@@ -1219,7 +1258,7 @@ export function buildTokenMiserSubAgentAccounting(params: {
     gateTotalTokens: params.gateUsageLine?.totalTokens ?? 0,
     gateCostMicros,
     revealedParentTokens,
-    revealedParentCostMicros: revealedCost.uncachedInputCostMicros,
+    revealedParentCostMicros,
     cachedRevealedTokens,
     cachedRevealedCostMicros: cachedRevealedCost.cachedInputCostMicros,
     savingsMicros,
@@ -1232,7 +1271,13 @@ export function tokenMiserMonitorId(entry: TokenMiserObjectMetadata): string {
 
 export function priceBoundedCommandDelivery(entry: TokenMiserObjectMetadata, parent?: ThreadUsageLineRecord) {
   if (!parent?.model) return undefined;
-  const { model, serviceTier, fastMode } = parent;
+  const { serviceTier, fastMode } = parent;
+  const model = resolveTokenMiserOriginalModel(parent.model, {
+    at: entry.createdAt,
+    fastMode,
+    serviceTier,
+  });
+  if (!model) return undefined;
   const cost = (uncachedInputTokens: number) => estimateTokenUsageCost({
     at: entry.createdAt, model, serviceTier, fastMode,
     uncachedInputTokens, cachedInputTokens: 0, outputTokens: 0,
@@ -1266,7 +1311,7 @@ export function resolveTokenMiserGateAccounting(params: {
   const usage = gateUsageLine ? undefined : params.helperUsage();
   if (!gateUsageLine && usage) {
     gateUsageLine = buildTaskMonitorUsageLine({
-      backend: "codex",
+      backend: tokenMiserMetadataBackend(entry),
       accountKey: entry.helperUsage?.accountKey,
       model: entry.helperUsage?.model,
       monitorId,

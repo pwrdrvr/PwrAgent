@@ -174,6 +174,7 @@ describe("discord adapter", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",

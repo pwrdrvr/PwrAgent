@@ -188,3 +188,58 @@ it("does not reuse retrieval usage across turns, threads, missing cache usage or
   await store.confirmModelVisibleRetrievals({ threadId: "owner", output: delivery!.text });
   expect((await store.readMetadata(next.objectId))?.retrievalRequestCachedTokens).toBeUndefined();
 });
+
+it("budgets automatic non-Codex command confirmation and direct MCP retrieval commits", async () => {
+  const { store, root, stateDb } = await fixture();
+  // Warm the output handle block outside the measured reduction.
+  const warmupHandle = store.issueOutputHandle();
+  expect(warmupHandle).toBe("o1");
+  if (!isSqliteWriteMetricsEnabled()) attachSqliteWriteMetrics({ db: stateDb.raw, dbPath: path.join(root, "state.db") });
+
+  const handle = store.issueOutputHandle();
+  const { result: staged, writes: stagedWrites } = await measureSqliteWrites(() => store.stage({
+    ...params,
+    backend: "acp:antigravity",
+    handle,
+    toolUseId: "ag-call-1",
+    toolName: "run_command",
+  }));
+  // Staging keeps the original output in RAM only: zero SQLite writes before confirmation.
+  expect(stagedWrites.commits).toBe(0);
+
+  const { writes: confirmed } = await measureSqliteWrites(() => staged.commit());
+  expectSqliteWriteBudget({
+    scenario: "token-miser-auto-command-confirm",
+    note: "One confirmed automatic non-Codex command reduction (warm handle block; ~1.65 MB/day at 100 reduced commands/day; zero writes on skipped, small, or rejected commands).",
+    writes: confirmed,
+  });
+
+  // In-memory context-window tracking for Antigravity ACP costs 0 SQLite writes
+  // and charges the full retrieval round-trip inside the existing retrieval commit.
+  const { writes: ctxWrites } = await measureSqliteWrites(() => {
+    store.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: "owner",
+      usedTokens: 180_000,
+    });
+  });
+  expect(ctxWrites.commits).toBe(0);
+
+  const { writes: retrieved } = await measureSqliteWrites(() => store.confirmDirectRetrieval({
+    objectId: handle,
+    threadId: "owner",
+    backend: "acp:antigravity",
+    bytes: 512,
+  }));
+  expectSqliteWriteBudget({
+    scenario: "token-miser-direct-retrieval",
+    note: "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).",
+    writes: retrieved,
+  });
+  expect(await store.readMetadata(staged.metadata.objectId)).toMatchObject({
+    retrievalRequestCachedTokens: 180_000,
+    retrievalRequestUncachedTokens: 9_000,
+    retrievalRequestOutputTokens: 1_000,
+    cachedRevealedTokens: 180_000,
+  });
+});

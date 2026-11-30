@@ -4297,6 +4297,7 @@ function DesktopAppShell(props: {
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
         launchpadError: navigation.launchpadError,
+        onClearLaunchpadError: navigation.clearLaunchpadError,
         onProviderSelected: refreshSelectedAcpProvider,
         onShowNotice: showAppNotice,
         onReloadThread: async () => {
@@ -4390,8 +4391,11 @@ function DesktopAppShell(props: {
         onAttachDirectoryReferences: handleAttachDirectoryReferences,
         onClearPickDirectoryError: navigation.clearPickDirectoryError,
         setExecutionModeError: navigation.setThreadExecutionModeError,
+        onClearExecutionModeError: navigation.clearSetThreadExecutionModeError,
         setThreadModelSettingsError: navigation.setThreadModelSettingsError,
+        onClearThreadModelSettingsError: navigation.clearSetThreadModelSettingsError,
         skillError: skills.error,
+        onClearSkillError: skills.clearError,
         skillCatalogTargetKey: skills.skillCatalogTargetKey,
         skillLoading: skills.loading,
         codexSkillProfiles: remoteSkillProfileOwner

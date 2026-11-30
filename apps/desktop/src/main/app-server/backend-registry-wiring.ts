@@ -73,6 +73,7 @@ import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { READ_MCP_CONTEXT } from "../mcp-connections/mcp-gateway-context";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import { getTokenMiserBridgeDescriptorPath, TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
 import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
 import { TOKEN_MISER_DIAGNOSTICS_DIRNAME } from "../token-miser/token-miser-types";
@@ -199,6 +200,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   let tokenMiserDiagnostics: RegistryDependencies["tokenMiserDiagnostics"];
   let tokenMiserStore = options?.tokenMiserStore;
   let tokenMiserServiceValue: RegistryDependencies["tokenMiserService"];
+  let automaticCommandTokenMiser: RegistryDependencies["automaticCommandTokenMiser"];
   let tokenMiserHookBridge: RegistryDependencies["tokenMiserHookBridge"];
   let tokenMiserCodeModeReducerDescriptorPath: RegistryDependencies["tokenMiserCodeModeReducerDescriptorPath"];
   let tokenMiserPluginManager: RegistryDependencies["tokenMiserPluginManager"];
@@ -904,11 +906,71 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
     });
     tokenMiserServiceValue = tokenMiserService;
+    automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
+          backend,
+          await ports.resolveTokenMiserThreadOverride(backend, threadId),
+        );
+      },
+      resolveParentModel: (backend, threadId) =>
+        ports.resolveTokenMiserParentModel(threadId, backend),
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
+    });
     tokenMiserHookBridge = new TokenMiserHookBridge({
       stateDir: tokenMiserStateDir,
       service: tokenMiserService,
       instanceId: runtimeInstanceId,
       activationNonce: tokenMiserActivationNonce,
+      handleAntigravityPreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser || !payload || typeof payload !== "object") {
+          return { decision: "ask" };
+        }
+        const record = payload as Record<string, unknown>;
+        const conversationId = typeof record.conversationId === "string" ? record.conversationId.trim() : "";
+        const toolCall = record.toolCall && typeof record.toolCall === "object"
+          ? record.toolCall as Record<string, unknown>
+          : undefined;
+        const toolCallId = typeof toolCall?.id === "string" ? toolCall.id.trim() : "";
+        const toolName = typeof toolCall?.name === "string" ? toolCall.name.trim() : "run_command";
+        const args = toolCall?.args && typeof toolCall.args === "object"
+          ? toolCall.args as Record<string, unknown>
+          : undefined;
+        const commandLine = typeof args?.CommandLine === "string" ? args.CommandLine : "";
+        if (!conversationId || !toolCallId || !commandLine) {
+          return { decision: "ask" };
+        }
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:antigravity",
+          conversationId,
+        );
+        if (!threadId) {
+          return { decision: "ask" };
+        }
+        const turnId = context.turnState.activeTurnIdForThread({
+          backend: "acp:antigravity",
+          threadId,
+        });
+        if (!turnId) {
+          return { decision: "ask" };
+        }
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "acp:antigravity",
+          threadId,
+          turnId,
+          toolUseId: toolCallId,
+          toolName,
+          command: commandLine,
+          isDaemon: args?.IsDaemon === true,
+        });
+        return prepared
+          ? { decision: "ask", overwrite: { CommandLine: prepared.wrappedCommand } }
+          : { decision: "ask" };
+      },
     });
     tokenMiserCodeModeReducerDescriptorPath =
       tokenMiserHookBridge.codeModeReducerDescriptorPath;
@@ -917,6 +979,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       profileName: resolveActiveProfileName(),
       executablePath: process.execPath,
       hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
+    });
+  }
+  if (!automaticCommandTokenMiser && tokenMiserStore) {
+    automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
+          backend,
+          await ports.resolveTokenMiserThreadOverride(backend, threadId),
+        );
+      },
+      resolveParentModel: (backend, threadId) =>
+        ports.resolveTokenMiserParentModel(threadId, backend),
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
   }
   const acpWorktreeRepositoryResolver =
@@ -1032,8 +1111,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               forgePrToolHandler: ports.gatedForgePrToolHandler,
               forgeToolPolicy: ports.resolveForgeToolPolicy(),
               threadOrchestrationHandler: ports.threadOrchestrationHandler,
-              tokenMiserStore: context.backend === "codex" && context.tokenMiserEnabled ? ports.tokenMiserStore : undefined,
-              tokenMiserFocused: ports.tokenMiserService?.focused,
+              tokenMiserStore: (
+                context.backend === "codex"
+                  ? Boolean(context.tokenMiserEnabled)
+                  : ports.resolveAutomaticTokenMiserEnabled(
+                      context.backend,
+                      context.threadId
+                        ? await ports.resolveTokenMiserThreadOverride(context.backend, context.threadId)
+                        : undefined,
+                    )
+              ) ? ports.tokenMiserStore : undefined,
+              tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
               boundedCommandCapture: ["acp:antigravity", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
                 ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
@@ -1123,6 +1211,51 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       backend: "claude", threadId, prompt, source,
     }),
     recordSubAgents: async (params) => await ports.recordClaudeSubAgents(params),
+    ...(automaticCommandTokenMiser
+      ? {
+          tokenMiser: {
+            prepareBashCommand: async (params) =>
+              await automaticCommandTokenMiser!.prepareCommand({
+                backend: "claude",
+                threadId: params.threadId,
+                turnId: params.turnId,
+                toolUseId: params.toolUseId,
+                toolName: "Bash",
+                command: params.command,
+                runInBackground: params.runInBackground,
+              }),
+            getOriginalBashCommand: (threadId, toolUseId) =>
+              automaticCommandTokenMiser!.getOriginalCommand("claude", threadId, toolUseId),
+            confirmBashCompletion: async (params) => {
+              await automaticCommandTokenMiser!.confirmToolCompletion({
+                backend: "claude",
+                threadId: params.threadId,
+                toolUseId: params.toolUseId,
+                output: params.output,
+                rejected: params.rejected,
+              });
+            },
+            discardBashCommand: async (threadId, toolUseId) => {
+              await automaticCommandTokenMiser!.confirmToolCompletion({
+                backend: "claude",
+                threadId,
+                toolUseId,
+                rejected: true,
+              });
+            },
+            reducePostToolUseOutput: async (params) =>
+              await automaticCommandTokenMiser!.reducePostToolUseOutput({
+                backend: "claude",
+                threadId: params.threadId,
+                turnId: params.turnId,
+                toolUseId: params.toolUseId,
+                toolName: params.toolName,
+                commandLabel: params.commandLabel,
+                output: params.output,
+              }),
+          },
+        }
+      : {}),
     planLimits: planLimits,
     ...options?.claudeBackendOptions,
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
@@ -1155,6 +1288,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedMcpGatewayAvailable: mcpGatewayTools !== undefined,
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
+    ...(process.platform !== "win32" && tokenMiserHookBridge
+      ? {
+          antigravityTokenMiserHook: {
+            executablePath: process.execPath,
+            hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
+            bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
+            ensureBridgeStarted: async () => {
+              await tokenMiserHookBridge?.start();
+            },
+          },
+        }
+      : {}),
     discoverLocalAcpAgents:
       options?.discoverLocalAcpAgents
       ?? (options?.useMachineAcpDiscovery
@@ -1808,7 +1953,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             const accountKey = await ports.captureUsageAccount("acp:grok");
             const result = await generateAcpStructuredObject({
               ...request, backend: "acp:grok", cwd: await resolveAcpHelperWorkspace(),
-              system: request.system ?? "", turnTimeoutMs: BOUNDED_HELPER_TIMEOUT_MS, maxOutputChars: 1024,
+              system: request.system ?? "",
+              turnTimeoutMs: request.turnTimeoutMs ?? BOUNDED_HELPER_TIMEOUT_MS,
+              maxOutputChars: 2_400,
               run: (prompt) => acpBackend.runEphemeralPrompt("acp:grok", { ...prompt, allowPrompt: grokHelperEnabled }),
             });
             return { ...result, accountKey };
@@ -1819,7 +1966,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return { ...result, accountKey };
           } },
         });
-      } catch {
+      } catch (error) {
+        backendRegistryLog.warn("Token Miser bounded command helper resolution failed", {
+          backend: caller.backend,
+          threadId: caller.threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         return undefined;
       }
     },
@@ -1840,6 +1992,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     tokenMiserDiagnostics,
     tokenMiserStore,
     tokenMiserService: tokenMiserServiceValue,
+    automaticCommandTokenMiser,
     tokenMiserHookBridge,
     tokenMiserCodeModeReducerDescriptorPath,
     tokenMiserStateDir,

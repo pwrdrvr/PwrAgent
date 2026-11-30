@@ -138,6 +138,8 @@ export interface MessagingCallbackHost {
   readonly deliverNewThreadPromptFailure: (pending: PendingNewThreadPromptWindow, error: unknown) => Promise<void>;
   readonly applyNewThreadAcpRuntimeMode: (session: MessagingBrowseSessionRecord, event: MessagingInboundEvent, navigation: MessagingNewThreadNavigation, selection: AcpRuntimeRiskWarningContext & { kind: "new-thread"; }) => Promise<void>;
   readonly applyBindingAcpRuntimeMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent, selection: AcpRuntimeRiskWarningContext & { kind: "thread"; }) => Promise<void>;
+  readonly handleTodoCallback: (event: MessagingInboundCallbackEvent, actionId: string) => Promise<void>;
+  readonly presentTodos: (event: MessagingInboundEvent) => Promise<void>;
   readonly recordFullAccessPolicyViolation: (context: FullAccessEscalationContext, event: MessagingInboundEvent) => Promise<void>;
   readonly queueAuditKey: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => string;
   readonly pendingQueueAuditMessages: Map<string, PendingQueueAuditMessage>;

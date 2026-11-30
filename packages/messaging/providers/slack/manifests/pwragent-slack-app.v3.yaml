@@ -28,6 +28,9 @@ features:
     - command: /pwragent_status
       description: show binding and controls; /status handoff opens workspace moves
       should_escape: false
+    - command: /pwragent_todos
+      description: show open to-do cards for the bound thread
+      should_escape: false
     - command: /pwragent_continue
       description: continue a Claude thread after its session was deleted
       should_escape: false

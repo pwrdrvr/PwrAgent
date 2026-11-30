@@ -30,6 +30,7 @@ import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, disposeDesktopAutomationService } from "./automations/desktop-automation-service";
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
@@ -1177,6 +1178,13 @@ wireOwnerRendererEvents();
       queues.events.emit("operatorRequestsChanged", { reason: "questions" });
     }
   }));
+  const onThreadTodosChanged = (event: ThreadTodosChangedEvent) => {
+    void messagingRuntime.handleThreadTodosChanged(event);
+  };
+  queues.events.on("threadTodosChanged", onThreadTodosChanged);
+  ownerSubscriptions.add(() => {
+    queues.events.off("threadTodosChanged", onThreadTodosChanged);
+  });
   // The prewarm starts after the shell creates its window. Admit saved
   // navigation before owner metadata or a window can start a live listing.
   if (bootMode === "active-profile" && config.read("onboarding").completed) registry.markStartupProviderRefreshPending();

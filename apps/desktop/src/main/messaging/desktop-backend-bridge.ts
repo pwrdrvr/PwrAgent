@@ -92,6 +92,19 @@ import type {
   FederationThreadSelection,
 } from "@pwragent/shared/contracts/federation";
 import type { ListBackendsRequest, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
+import type {
+  ListThreadTodosRequest,
+  ListThreadTodosResponse,
+  ResolveThreadTodoRequest,
+  RunThreadTodoActionRequest,
+  SetThreadTodoAccessRequest,
+  ThreadTodoMutationResponse,
+} from "@pwragent/shared/contracts/thread-todos";
+import type {
+  ThreadTodoOperation,
+  ThreadTodoOperationRequest,
+  ThreadTodoOperationResponse,
+} from "../federation/federation-thread-todos";
 import type { MessagingImagePart } from "@pwragent/messaging-interface";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import { buildFederatedThreadRef, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
@@ -134,6 +147,7 @@ export type DesktopMessagingFederationBridge = {
     shortLabel?: string;
     capabilities: FederationCapability[];
   }>;
+  knownLocalInstanceId?(): string | undefined;
   health(): Promise<FederationHealthStatus>;
   onRemoteBackendEvent(
     listener: (event: AgentEvent) => void | Promise<void>,
@@ -153,6 +167,11 @@ export type DesktopMessagingFederationBridge = {
     selectionOverride?: FederationThreadSelection,
     rpcOptions?: { deadlineAt?: number },
   ): Promise<NavigationSnapshot>;
+  requestThreadTodoOperation?<K extends ThreadTodoOperation>(
+    target: FederationRemoteTarget,
+    operation: K,
+    request: ThreadTodoOperationRequest<K>,
+  ): Promise<ThreadTodoOperationResponse<K>>;
 };
 
 const bridgeLog = getMainLogger("pwragent:messaging-backend-bridge");
@@ -1298,6 +1317,101 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       return await remote.listBackends(stripFederationTarget(request));
     }
     return await this.registry.listBackends(request);
+  }
+
+  async listThreadTodos(
+    request: ListThreadTodosRequest = {},
+  ): Promise<ListThreadTodosResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        return { todos: [] };
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "listTodos",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return await localThreadTodoOperations.listTodos(request);
+  }
+
+  async resolveThreadTodo(
+    request: ResolveThreadTodoRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do resolution is not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "resolveTodo",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return localThreadTodoOperations.resolveTodo(request);
+  }
+
+  async runThreadTodoAction(
+    request: RunThreadTodoActionRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do dispatch is not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "runAction",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return await localThreadTodoOperations.runAction(request);
+  }
+
+  async setThreadTodoAccess(
+    request: SetThreadTodoAccessRequest,
+  ): Promise<ThreadTodoMutationResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      if (!this.federation?.requestThreadTodoOperation) {
+        throw new Error("Remote thread to-do access updates are not available.");
+      }
+      const { federationTarget, ...remoteRequest } = request;
+      return await this.federation.requestThreadTodoOperation(
+        federationTarget,
+        "setAccess",
+        remoteRequest,
+      );
+    }
+    const { localThreadTodoOperations } = await import("../thread-todos/thread-todo-operations");
+    return localThreadTodoOperations.setAccess(request);
+  }
+
+  async listTodoMachineTargets(): Promise<Array<{
+    instanceId?: string;
+    label: string;
+    isLocal: boolean;
+  }>> {
+    const localInstanceId = this.federation?.knownLocalInstanceId?.();
+    const peers = this.federation?.connectedPeerTargets() ?? [];
+    return [
+      {
+        ...(localInstanceId ? { instanceId: localInstanceId } : {}),
+        label: "This machine",
+        isLocal: true,
+      },
+      ...peers
+        .filter((peer) => peer.capabilities.includes("thread_navigation"))
+        .map((peer) => ({
+          instanceId: peer.target.instanceId,
+          label: peer.label,
+          isLocal: false,
+        })),
+    ];
   }
 
   async setThreadExecutionMode(

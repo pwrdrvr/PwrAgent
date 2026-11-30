@@ -25,6 +25,10 @@ import type {
   ReviewRunMode,
 } from "@pwragent/shared/contracts/agent";
 import type { ComposerSkillToken } from "./ComposerInputTypes";
+import {
+  createComposerErrorDismissalRegistry,
+  type ComposerErrorDismissalRegistry,
+} from "./composer-error-state";
 
 export type ComposerDraftSnapshot = {
   threadOwner?: ComposerThreadOwner;
@@ -168,6 +172,7 @@ export function hasComposerDraftContent(
 export type ComposerDraftHydrationStatus = "memory-only" | "loading" | "ready" | "failed";
 
 export type ComposerDraftStore = {
+  errorDismissals?: ComposerErrorDismissalRegistry;
   retainScopeOwner?: (scopeKey: string, owner: ComposerThreadOwner) => () => void;
   getScopeOwner?: (scopeKey: string) => ComposerThreadOwner | undefined;
   delete(scopeKey: string): void;
@@ -303,6 +308,10 @@ export function useComposerDraftStore(): ComposerDraftStore {
   const draftPresenceListenersRef = useRef(new Set<() => void>());
   // Per-scope listeners for `subscribeDraft`, notified on every write.
   const draftListenersRef = useRef(new Map<string, Set<() => void>>());
+  const errorDismissalsRef = useRef<ComposerErrorDismissalRegistry | undefined>(undefined);
+  if (!errorDismissalsRef.current) {
+    errorDismissalsRef.current = createComposerErrorDismissalRegistry();
+  }
 
   return useMemo(() => {
     const getScopeOwner = (scopeKey: string): ComposerThreadOwner | undefined => {
@@ -521,6 +530,7 @@ export function useComposerDraftStore(): ComposerDraftStore {
         syncDraftPresence(scopeKey);
         notifyDraftChange(scopeKey);
       },
+      errorDismissals: errorDismissalsRef.current,
     };
   }, []);
 }

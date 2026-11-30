@@ -13,6 +13,11 @@ import { MessagingNewThreadWorkflow } from "./messaging-new-thread-workflow";
 import type { MessagingNewThreadHost } from "./messaging-new-thread-context";
 import { MessagingReviewWorkflow } from "./messaging-review-workflow";
 import type { MessagingReviewHost } from "./messaging-review-context";
+import {
+  MessagingTodoWorkflow,
+  type MessagingTodoChildAttachmentResult,
+  type MessagingTodoWorkflowHost,
+} from "./messaging-todo-workflow";
 import { MessagingQueueRecoveries, type MessagingQueuedTurnEntry } from "./messaging-queue-recoveries";
 import { MessagingTurns } from "./messaging-turn-state";
 import { MessagingAccessControl } from "./messaging-access-control";
@@ -48,6 +53,10 @@ import {
   describeProviderResponseBlock,
 } from "@pwragent/shared/provider-response-block";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type {
+  ThreadTodosChangedEvent,
+  ThreadTodoStartedThread,
+} from "@pwragent/shared/contracts/thread-todos";
 import type {
   ThreadIncomingWorkSummary,
   AppServerBackendKind,
@@ -381,6 +390,8 @@ export class MessagingController {
   private newThreadHostPorts?: MessagingNewThreadHost;
   private readonly reviewWorkflow: MessagingReviewWorkflow;
   private reviewHostPorts?: MessagingReviewHost;
+  private readonly todoWorkflow: MessagingTodoWorkflow;
+  private todoHostPorts?: MessagingTodoWorkflowHost;
 
   private readonly agentToolWorkflow: MessagingAgentTools;
   private agentToolHostPorts?: MessagingAgentToolHost;
@@ -423,6 +434,14 @@ export class MessagingController {
       now: () => this.now(),
       get logger() { return readLogger(); },
       host: () => this.reviewHost(),
+    });
+    this.todoWorkflow = new MessagingTodoWorkflow({
+      get store() { return readStore(); },
+      get backend() { return readBackend(); },
+      get capabilityProfile() { return readCapabilityProfile(); },
+      now: () => this.now(),
+      get logger() { return readLogger(); },
+      host: () => this.todoHost(),
     });
     this.commandHandlers = new MessagingCommandHandlers({
       get store() { return readStore(); },
@@ -1061,12 +1080,98 @@ export class MessagingController {
     };
   }
 
+  private todoHost(): MessagingTodoWorkflowHost {
+    return this.todoHostPorts ??= {
+      filterBindingsForChannel: (...args) => this.filterBindingsForChannel(...args),
+      deliver: (...args) => this.deliver(...args),
+      storePendingIntent: (...args) => this.storePendingIntent(...args),
+      newIntentId: (...args) => this.newIntentId(...args),
+      getBackendSummary: (...args) => this.getBackendSummary(...args),
+      requirePermission: (...args) => this.accessControl.requirePermission(...args),
+      actorHasPermission: (...args) => this.accessControl.actorHasPermission(...args),
+      requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
+      requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
+      rememberHumanMessagingSource: (...args) => this.rememberHumanMessagingSource(...args),
+      resolveFullAccessControls: (...args) => this.accessControl.resolveFullAccessControls(...args),
+      resolveFullAccessWarning: (...args) => this.accessControl.resolveFullAccessWarning(...args),
+      deliverFullAccessPolicyError: (...args) => this.accessControl.deliverFullAccessPolicyError(...args),
+      recordFullAccessPolicyViolation: (...args) => this.accessControl.recordFullAccessPolicyViolation(...args),
+      presentReviewPicker: (...args) => this.reviewWorkflow.presentReviewPicker(...args),
+      attachStartedThreadToChildConversation: (...args) => this.attachStartedThreadToChildConversation(...args),
+      desktopActivityLog: (...args) => this.desktopActivityLog(...args),
+    };
+  }
+
+  private async attachStartedThreadToChildConversation(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundEvent;
+    startedThread: ThreadTodoStartedThread;
+    title: string;
+    localInstanceId?: string;
+  }): Promise<MessagingTodoChildAttachmentResult> {
+    const turnId = `todo-dispatch:${this.now()}`;
+    const liveOrigin: ActiveAgentMessagingOrigin = {
+      binding: params.binding,
+      event: params.event,
+    };
+    const ownerRemoteInstanceId =
+      params.binding.federatedThread?.target.scope === "remote"
+        ? params.binding.federatedThread.target.instanceId
+        : undefined;
+    const resolvedInstanceId = params.startedThread.instanceId ?? ownerRemoteInstanceId;
+    const attachInstanceId =
+      resolvedInstanceId
+      && params.localInstanceId
+      && resolvedInstanceId === params.localInstanceId
+        ? undefined
+        : resolvedInstanceId;
+    const response = await this.agentToolWorkflow.attachThreadHereFromAgentMessagingOrigin(
+      {
+        operation: "attach_thread_here",
+        context: {
+          backend: params.binding.backend,
+          threadId: params.binding.threadId,
+          turnId,
+        },
+        args: {
+          backend: params.startedThread.backend,
+          threadId: params.startedThread.threadId,
+          ...(attachInstanceId
+            ? { instanceId: attachInstanceId }
+            : {}),
+          placement: "new_child",
+          targetKind: "thread",
+          title: params.title,
+        },
+      },
+      liveOrigin,
+    );
+    if (
+      response.ok
+      && "outcome" in response.data
+      && response.data.outcome === "created_and_attached"
+    ) {
+      const conversation = response.data.createdConversation ?? response.data.conversation;
+      return {
+        attached: true,
+        conversationId: conversation.id,
+        conversationKind: conversation.kind,
+        conversationTitle: conversation.title,
+      };
+    }
+    return {
+      attached: false,
+      ...(!response.ok ? { reason: response.error.message } : {}),
+    };
+  }
+
   private commandHost(): MessagingCommandHost {
     return this.commandHostPorts ??= {
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
       requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
       handleStatusCallback: (...args) => this.callbackHandlers.handleStatusCallback(...args),
       presentStatus: (...args) => this.presentStatus(...args),
+      presentTodos: (...args) => this.todoWorkflow.presentTodosCommand(...args),
       detachBinding: (...args) => this.bindingService.detachBinding(...args),
       presentResumeBrowser: (...args) => this.browse.presentResumeBrowser(...args),
       presentAgentBrowser: (...args) => this.browse.presentAgentBrowser(...args),
@@ -1117,6 +1222,8 @@ export class MessagingController {
       get streamingResponsesDefault() { return readController().streamingResponsesDefault; },
       requireRemoteScope: (...args) => this.accessControl.requireRemoteScope(...args),
       desktopActivityLog: (...args) => this.desktopActivityLog(...args),
+      readOpenTodoCount: (...args) => this.todoWorkflow.readOpenTodoCount(...args),
+      retireBindingTodo: (...args) => this.todoWorkflow.retireBindingTodo(...args),
     };
   }
 
@@ -1230,6 +1337,8 @@ export class MessagingController {
       deliverNewThreadPromptFailure: (...args) => this.inboundTurns.deliverNewThreadPromptFailure(...args),
       applyNewThreadAcpRuntimeMode: (...args) => this.newThreadWorkflow.applyNewThreadAcpRuntimeMode(...args),
       applyBindingAcpRuntimeMode: (...args) => this.threadSettings.applyBindingAcpRuntimeMode(...args),
+      handleTodoCallback: (...args) => this.todoWorkflow.handleTodoCallback(...args),
+      presentTodos: (...args) => this.todoWorkflow.presentTodosCommand(...args),
       recordFullAccessPolicyViolation: (...args) => this.accessControl.recordFullAccessPolicyViolation(...args),
       queueAuditKey: (...args) => this.queueAuditKey(...args),
       get pendingQueueAuditMessages() { return readController().pendingQueueAuditMessages; },
@@ -1312,11 +1421,17 @@ export class MessagingController {
       completePrivateReplyContinuation: (...args) => this.completePrivateReplyContinuation(...args),
       forgetAutomationTurn: (...args) => this.forgetAutomationTurn(...args),
       forgetAgentMessagingOrigin: (...args) => this.forgetAgentMessagingOrigin(...args),
+      handleThreadTodosChanged: (...args) => this.handleThreadTodosChanged(...args),
     };
   }
 
   handleBackendEvent(event: AgentEvent): Promise<void> {
     return this.backendEventRouter.handleBackendEvent(event);
+  }
+
+  async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
+    if (this.disposed) return;
+    await this.todoWorkflow.handleThreadTodosChanged(event);
   }
 
   deliverAppUpdateNotice(

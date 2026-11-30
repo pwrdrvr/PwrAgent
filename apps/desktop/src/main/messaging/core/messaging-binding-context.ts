@@ -49,4 +49,6 @@ export interface MessagingBindingHost {
   readonly streamingResponsesDefault: boolean;
   readonly requireRemoteScope: (event: MessagingInboundEvent, target: FederationTarget | undefined, auditAction: string, opts?: { notify?: boolean; }) => Promise<boolean>;
   readonly desktopActivityLog: () => MessagingActivityStorage | undefined;
+  readonly readOpenTodoCount?: (binding: MessagingBindingRecord) => Promise<number>;
+  readonly retireBindingTodo?: (binding: MessagingBindingRecord, event?: MessagingInboundEvent) => Promise<MessagingBindingRecord>;
 }

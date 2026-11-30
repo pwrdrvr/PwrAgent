@@ -55,6 +55,7 @@ export function buildFilePreviewText(
       return finish({ text: content, tokens: tokenizeYaml(content) });
     case "toml":
       return finish({ text: content, tokens: tokenizeToml(content) });
+    case "code":
     case "text":
       return finish({ text: content });
   }

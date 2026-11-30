@@ -1130,7 +1130,7 @@ export function useViewportTooltip(options: {
       }
     };
     // A press inside an enterable card is on one of its controls.
-    const onPointerDown = (event: PointerEvent): void => {
+    const onPointerOrContextMenu = (event: Event): void => {
       if (
         interactiveRef.current
         && event.target instanceof Node
@@ -1145,7 +1145,8 @@ export function useViewportTooltip(options: {
     window.addEventListener("resize", hide);
     window.addEventListener("scroll", onScroll, { capture: true });
     document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown, { capture: true });
+    document.addEventListener("pointerdown", onPointerOrContextMenu, { capture: true });
+    document.addEventListener("contextmenu", onPointerOrContextMenu, { capture: true });
     return () => {
       unsubscribeNativeDrag();
       stopObserving();
@@ -1153,7 +1154,8 @@ export function useViewportTooltip(options: {
       window.removeEventListener("resize", hide);
       window.removeEventListener("scroll", onScroll, { capture: true });
       document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      document.removeEventListener("pointerdown", onPointerOrContextMenu, { capture: true });
+      document.removeEventListener("contextmenu", onPointerOrContextMenu, { capture: true });
     };
   }, [active, hide, loseAnchor, observedTarget, scheduleAnchorSettle, state?.targetTop, state?.targetBottom, state?.targetLeft, state?.targetRight]);
 

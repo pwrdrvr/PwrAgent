@@ -33,6 +33,11 @@ export const MESSAGING_COMMAND_CATALOG = [
     helpAction: true,
   },
   {
+    verb: "todos",
+    description: "show open to-do cards for the bound thread",
+    helpAction: false,
+  },
+  {
     verb: "continue",
     description: "continue a Claude thread after its session was deleted",
     helpAction: false,

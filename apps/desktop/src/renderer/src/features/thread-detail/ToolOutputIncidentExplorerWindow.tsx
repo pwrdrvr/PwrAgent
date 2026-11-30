@@ -286,7 +286,8 @@ export function ToolOutputIncidentExplorerWindow() {
       + (activeTokenMiser.estimatedCachedReplayTokensSaved ?? 0)
     : 0;
   const tokenMiserEnabled =
-    settings.snapshot?.experimental.tokenMiserEnabled.value ?? false;
+    (settings.snapshot?.experimental.tokenMiserEnabled.value ?? false)
+    || (settings.snapshot?.experimental.tokenMiserBoundedCommands?.value ?? false);
   const tokenMiserComparison = useMemo(
     () => buildTokenMiserContextComparison(allInvocations, activeTokenMiser),
     [activeTokenMiser, allInvocations],

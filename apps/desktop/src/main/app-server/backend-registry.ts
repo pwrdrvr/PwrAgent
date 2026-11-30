@@ -635,6 +635,7 @@ import {
   type TokenMiserActivationStatus,
 } from "../token-miser/token-miser-types";
 import { TokenMiserDiagnostics } from "../token-miser/token-miser-diagnostics";
+import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import { BoundedCommandCapture } from "../token-miser/bounded-command";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -2074,6 +2075,7 @@ export class DesktopBackendRegistry {
   private readonly tokenMiserStore?: TokenMiserStore;
   private readonly tokenMiserDiagnostics?: TokenMiserDiagnostics;
   private readonly tokenMiserService?: TokenMiserService;
+  private readonly automaticCommandTokenMiser?: AutomaticCommandTokenMiser;
   private readonly tokenMiserHookBridge?: TokenMiserHookBridge;
   private tokenMiserCodeModeReducerDescriptorPath?: string;
   private readonly tokenMiserServerCapabilities = new WeakMap<
@@ -2123,6 +2125,7 @@ export class DesktopBackendRegistry {
   private readonly isBootstrapModeFn: () => boolean;
   private readonly ownerAdmission?: ThreadOwnerAdmission;
   private readonly turnEventObservers: TurnEventObservers;
+  private readonly pendingAutomaticCommandConfirmations = new Map<string, Set<Promise<void>>>();
   constructor(
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
@@ -2183,6 +2186,7 @@ export class DesktopBackendRegistry {
     this.tokenMiserDiagnostics = dependencies.tokenMiserDiagnostics;
     this.tokenMiserStore = dependencies.tokenMiserStore;
     this.tokenMiserService = dependencies.tokenMiserService;
+    this.automaticCommandTokenMiser = dependencies.automaticCommandTokenMiser;
     this.tokenMiserHookBridge = dependencies.tokenMiserHookBridge;
     this.tokenMiserCodeModeReducerDescriptorPath = dependencies.tokenMiserCodeModeReducerDescriptorPath;
     this.tokenMiserStateDir = dependencies.tokenMiserStateDir;
@@ -2537,8 +2541,10 @@ export class DesktopBackendRegistry {
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
       get resolveTokenMiserBoundedCommands() { return current().resolveTokenMiserBoundedCommands; },
+      get resolveBoundedCommandHelper() { return current().resolveBoundedCommandHelper; },
       boundedCommandsEnabled: (override?: boolean) => current().boundedCommandsEnabled(override),
       get resolveTokenMiserEnabledFn() { return current().resolveTokenMiserEnabledFn; },
+      resolveAutomaticTokenMiserEnabled: (...args: Parameters<typeof this.resolveAutomaticTokenMiserEnabled>) => this.resolveAutomaticTokenMiserEnabled(...args),
       resolveTokenMiserEnabledForOverride: (...args: Parameters<typeof this.resolveTokenMiserEnabledForOverride>) => this.resolveTokenMiserEnabledForOverride(...args),
       resolveTokenMiserParentModel: (...args: Parameters<ThreadUsageLedger["resolveTokenMiserParentModel"]>) => this.threadUsageLedger.resolveTokenMiserParentModel(...args),
       get resolveTokenMiserPollingReviewsEnabledFn() { return current().resolveTokenMiserPollingReviewsEnabledFn; },
@@ -5247,11 +5253,14 @@ export class DesktopBackendRegistry {
     const captureEnabled = process.platform !== "win32"
       && ["codex", "claude", "acp:antigravity"].includes(backend)
       && this.resolveTokenMiserBoundedCommands();
+    const legacyAutomaticEnabled = process.platform !== "win32"
+      && (backend === "claude" || backend === "acp:antigravity")
+      && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
         .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
-      ...(backend === "codex" || captureEnabled ? {
+      ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
           enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
           defaultEnabled: this.resolveTokenMiserDefaultEnabledFn(),
@@ -6922,9 +6931,9 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
-    const captureState = backend === "acp:antigravity" && request.includeAccounting === true
-      ? await this.readCaptureTokenMiserState(backend, request.threadId)
-      : undefined;
+    const tokenMiserState = backend === "acp:antigravity"
+      ? await this.readAutomaticTokenMiserState(backend, request.threadId)
+      : { tokenMiserEnabled: false };
     const source = { backend, threadId: request.threadId };
     let transcript = replayWithReviewMetadata;
     if (appendTranscriptOverlays && this.correspondenceStore.hasRecords(source)) {
@@ -6958,9 +6967,7 @@ export class DesktopBackendRegistry {
       fetchedAt: Date.now(),
       ...(pricing ? { pricing } : {}),
       threadId: request.threadId,
-      ...(captureState ?? (overlay?.tokenMiserEnabled !== undefined
-        ? { tokenMiserEnabled: overlay.tokenMiserEnabled }
-        : {})),
+      ...tokenMiserState,
       ...(overlay?.monitorJobSuggestionsEnabled !== undefined
         ? { monitorJobSuggestionsEnabled: overlay.monitorJobSuggestionsEnabled }
         : {}),
@@ -8546,9 +8553,12 @@ export class DesktopBackendRegistry {
 
   /** Cards whose stored row live state replaces: unpersisted gates and held native-worker usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
-    if (backend !== "codex") return [];
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") return [];
+    const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
+      .map((card) => card.monitorId);
+    if (backend !== "codex") return liveTokenMiserIds;
     return [
-      ...this.threadUsageLedger.liveTokenMiserSubAgentRecords.get(threadId)?.keys() ?? [],
+      ...liveTokenMiserIds,
       ...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)?.keys() ?? [],
     ];
   }
@@ -8560,7 +8570,9 @@ export class DesktopBackendRegistry {
     monitorIds: readonly string[];
   }): Promise<ThreadSubAgentSummary[]> {
     const stored = await this.overlayStore.getThreadSubAgents(params);
-    return params.backend === "codex" ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored) : stored;
+    return params.backend === "codex" || params.backend === "claude" || params.backend === "acp:antigravity"
+      ? this.mergeLiveTokenMiserSubAgents(params.threadId, stored, params.backend)
+      : stored;
   }
 
   /**
@@ -8661,17 +8673,20 @@ export class DesktopBackendRegistry {
       );
       const pendingRequest = this.getPendingRequestForThread({ backend, threadId: request.threadId });
       const target = { backend, threadId: request.threadId };
-      const [pricing, toolAccounting, captureState] = request.includeAccounting !== false
-        && (request.includeAllToolInvocations || request.includeAccounting === true)
-        ? await Promise.all([
-          this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target),
-          this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
-            .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting })),
-          request.includeAccounting === true ? this.readCaptureTokenMiserState(backend, request.threadId) : undefined,
-        ])
-        : [];
+      const [pricing, toolAccounting, tokenMiserState] = await Promise.all([
+        request.includeAccounting !== false
+          && (request.includeAllToolInvocations || request.includeAccounting === true)
+          ? this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target)
+          : undefined,
+        request.includeAccounting !== false
+          && (request.includeAllToolInvocations || request.includeAccounting === true)
+          ? this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
+              .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting }))
+          : undefined,
+        this.readAutomaticTokenMiserState(backend, request.threadId),
+      ]);
       return { ...target, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus,
-        ...captureState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
+        ...tokenMiserState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -9303,21 +9318,24 @@ export class DesktopBackendRegistry {
 
   listLiveTokenMiserSubAgents(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId);
+    return this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend);
   }
 
   readLiveSubAgentRevisionSource(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): unknown {
-    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId);
+    return this.threadUsageLedger.readLiveSubAgentRevisionSource(threadId, backend);
   }
 
   mergeLiveTokenMiserSubAgents(
     threadId: string,
     persisted: readonly ThreadSubAgentSummary[] | undefined,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
-    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted);
+    return this.threadUsageLedger.mergeLiveTokenMiserSubAgents(threadId, persisted, backend);
   }
 
   /**
@@ -18347,6 +18365,7 @@ export class DesktopBackendRegistry {
         },
       },
       { name: "bounded-command-capture", close: () => this.boundedCommandCapture.close() },
+      { name: "automatic-command-token-miser", close: () => this.automaticCommandTokenMiser?.close() },
       ...this.captureStores.splice(0).map((store, index) => ({
         name: `capture-${index}`,
         close: () => store.close(),
@@ -19554,21 +19573,25 @@ export class DesktopBackendRegistry {
               : {}),
           }, undefined, codexStartDelivery);
           if (
-            backend === "codex"
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
               || notification.method === "turn/cancelled"
             )
           ) {
-            this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            if (backend === "codex") {
+              this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-              notification as Extract<
-                AppServerNotification,
-                { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
-              >,
-            );
+            if (backend === "codex") {
+              await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
+                notification as Extract<
+                  AppServerNotification,
+                  { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
+                >,
+              );
+            }
           }
         } finally {
           if (codexStartDelivery) this.context.turnState.endStartDelivery(codexStartDelivery);
@@ -22435,10 +22458,25 @@ export class DesktopBackendRegistry {
     return this.resolveTokenMiserBoundedCommands() && (override ?? this.resolveTokenMiserDefaultEnabledFn());
   }
 
-  private async readCaptureTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+  private resolveAutomaticTokenMiserEnabled(
+    backend: AppServerBackendKind,
+    threadOverride: boolean | undefined,
+  ): boolean {
+    if (backend === "codex") {
+      return this.resolveTokenMiserEnabledForOverride(threadOverride);
+    }
+    if (backend === "claude" || backend === "acp:antigravity") {
+      return process.platform !== "win32"
+        && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
+        && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
+    }
+    return false;
+  }
+
+  private async readAutomaticTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
     const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
     return {
-      tokenMiserEnabled: process.platform !== "win32" && this.boundedCommandsEnabled(override),
+      tokenMiserEnabled: this.resolveAutomaticTokenMiserEnabled(backend, override),
       ...(override !== undefined ? { tokenMiserOverride: override } : {}),
     };
   }
@@ -24470,6 +24508,42 @@ export class DesktopBackendRegistry {
     return work;
   }
 
+  private trackAutomaticCommandConfirmation(
+    backend: AppServerBackendKind,
+    threadId: string,
+    task: Promise<void>,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    let bucket = this.pendingAutomaticCommandConfirmations.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      this.pendingAutomaticCommandConfirmations.set(key, bucket);
+    }
+    const tracked = task.finally(() => {
+      const current = this.pendingAutomaticCommandConfirmations.get(key);
+      current?.delete(tracked);
+      if (current?.size === 0) {
+        this.pendingAutomaticCommandConfirmations.delete(key);
+      }
+    });
+    bucket.add(tracked);
+    return tracked;
+  }
+
+  private async drainAutomaticCommandConfirmations(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    const key = `${backend}:${threadId}`;
+    while (true) {
+      const pending = this.pendingAutomaticCommandConfirmations.get(key);
+      if (!pending || pending.size === 0) {
+        return;
+      }
+      await Promise.allSettled([...pending]);
+    }
+  }
+
   private async emit(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     const notification = event.notification;
     this.boundedCommandCapture.observeIntent(event, this.resolveTokenMiserBoundedCommands);
@@ -24489,12 +24563,50 @@ export class DesktopBackendRegistry {
         });
       }
     }
+    if (!event.federationTarget
+      && event.backend === "acp:antigravity"
+      && notification.method === "item/completed"
+      && this.automaticCommandTokenMiser) {
+      const item = readRecord(notification.params.item);
+      if (item?.type === "commandExecution" && typeof item.id === "string") {
+        const confirmation = this.automaticCommandTokenMiser.confirmToolCompletion({
+          backend: "acp:antigravity",
+          threadId: notification.params.threadId,
+          toolUseId: item.id,
+          output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+          rejected: item.status === "declined" || item.status === "cancelled",
+        }).then(() => undefined).catch((error) => {
+          backendRegistryLog.warn("Could not confirm Antigravity Token Miser command", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        await this.trackAutomaticCommandConfirmation("acp:antigravity", notification.params.threadId, confirmation);
+      }
+    }
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
+    if (!event.federationTarget
+      && event.backend === "acp:antigravity"
+      && (
+        notification.method === "thread/contextWindow/updated"
+        || notification.method === "turn/started"
+        || isTerminal
+      )) {
+      await this.drainAutomaticCommandConfirmations(event.backend, notification.params.threadId);
+    }
     let releaseBoundedCommands: Promise<void> | undefined;
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
+        if (event.backend === "claude" || event.backend === "acp:antigravity") {
+          await this.automaticCommandTokenMiser?.endTurn(
+            event.backend,
+            notification.params.threadId,
+            turnId,
+          ).catch((error) => backendRegistryLog.warn("Could not clean up automatic Token Miser slots", {
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        }
         try {
           this.tokenMiserStore?.flushBoundedCommandReads(notification.params.threadId, {
             backend: event.backend, threadId: notification.params.threadId, turnId,
@@ -24597,13 +24709,17 @@ export class DesktopBackendRegistry {
 
   private emitEvent(event: AgentEvent, codexStatusSequence?: number, codexStartDelivery?: CodexStartDeliveryReceipt): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
-    if (event.backend === "codex" && event.notification.method === "turn/started") {
+    if (
+      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity")
+      && event.notification.method === "turn/started"
+    ) {
       const notification = event.notification as {
         params: { threadId: string; turnId?: string; turn: { id: string } };
       };
       this.tokenMiserStore?.startTurn(
         notification.params.threadId,
         turnIdFromStartedNotification(notification),
+        event.backend,
       );
     }
     // Capture ownership before terminal handling removes the monitor record.

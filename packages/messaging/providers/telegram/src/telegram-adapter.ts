@@ -105,6 +105,7 @@ const TELEGRAM_COMMAND_DESCRIPTIONS: Record<MessagingCommandVerb, string> = {
   agent: "Choose or create a PwrAgent Agent",
   new: "Start a new PwrAgent thread",
   status: "Show the current PwrAgent binding",
+  todos: "Show open to-do cards for this thread",
   continue: "Continue a Claude thread after its session was deleted",
   detach: "Detach this chat from PwrAgent",
   monitor: "Monitor recent PwrAgent threads",

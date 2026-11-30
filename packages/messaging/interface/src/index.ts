@@ -2017,6 +2017,7 @@ export type MessagingBindingRecord = {
   monitor?: MessagingMonitorState;
   monitorSurface?: MessagingSurfaceRef;
   pinnedStatusSurface?: MessagingSurfaceRef;
+  pinnedTodoSurface?: MessagingSurfaceRef;
   pendingSkillSelection?: MessagingPendingSkillSelection;
   /**
    * Restart-safe, one-shot route created when an Agent asks for a private
@@ -2032,6 +2033,7 @@ export type MessagingBindingRecord = {
    */
   statusPresentation?: "automatic" | "on_demand";
   statusSurface?: MessagingSurfaceRef;
+  todoSurface?: MessagingSurfaceRef;
   threadDisplay?: MessagingThreadDisplaySummary;
 };
 
