@@ -54,9 +54,12 @@ export type AntigravityBillingClassification = {
  */
 export function detectAntigravityAlternateCredentialEnvVars(
   env: NodeJS.ProcessEnv = process.env,
+  options?: { caseSensitive?: boolean },
 ): string[] {
   const detected: string[] = [];
-  if (process.platform !== "win32" || env === process.env) {
+  const caseSensitive =
+    options?.caseSensitive ?? (process.platform !== "win32" || env === process.env);
+  if (caseSensitive) {
     for (const key of ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS) {
       const value = env[key];
       if (typeof value === "string" && value.trim().length > 0) {

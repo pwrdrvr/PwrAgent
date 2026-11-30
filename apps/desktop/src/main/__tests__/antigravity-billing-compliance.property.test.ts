@@ -616,6 +616,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     try {
       let nowMs = Date.UTC(2026, 10, 30, 12, 0, 0);
       let probeCalls = 0;
+      const firstProbeStarted = Promise.withResolvers<void>();
       const firstProbe = Promise.withResolvers<unknown>();
       const detectorA = new AntigravityBillingDetector({
         now: () => nowMs,
@@ -625,6 +626,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
           probeCalls += 1;
           options?.onStarted?.();
           if (probeCalls === 1) {
+            firstProbeStarted.resolve();
             return await firstProbe.promise;
           }
           return makeCliPayload("consumer_oauth");
@@ -668,7 +670,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
       // Concurrent force refreshes in-process join single-flight; cross-profile instance is blocked by exclusive root lock.
       const p1 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
       const p2 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
-      await Promise.resolve();
+      await firstProbeStarted.promise;
       const crossProfileWhileLocked = await detectorB.refresh({
         launch: TEST_LAUNCH,
         env: {},
@@ -910,13 +912,22 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
           return Reflect.get(t, prop, receiver);
         },
       });
-      expect(detectAntigravityAlternateCredentialEnvVars(proxy)).toEqual(["GEMINI_API_KEY"]);
+      expect(
+        detectAntigravityAlternateCredentialEnvVars(proxy, { caseSensitive: true }),
+      ).toEqual(["GEMINI_API_KEY"]);
       return { ownKeysCalls, getCalls };
     };
     const small = measureEnvScan(50);
     const large = measureEnvScan(500);
     expect(large.getCalls).toBe(small.getCalls);
     expect(large.ownKeysCalls).toBe(0);
+    // Windows plain-object fallback still matches mixed-case env variable names.
+    expect(
+      detectAntigravityAlternateCredentialEnvVars(
+        { gemini_api_key: "configured" },
+        { caseSensitive: false },
+      ),
+    ).toEqual(["GEMINI_API_KEY"]);
   });
 
   it("classifies ACP metadata and CLI payloads conservatively (consumer signals win over API labels)", () => {
