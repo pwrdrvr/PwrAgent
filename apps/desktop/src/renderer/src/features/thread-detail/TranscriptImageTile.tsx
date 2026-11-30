@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
@@ -24,6 +25,8 @@ import {
   isSquareTileImageIntrinsic,
   type TranscriptImageMetadata,
 } from "./transcript-image-layout";
+
+const MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO = 1.25;
 
 export type TranscriptImageTileLayoutMode =
   | "single"
@@ -49,7 +52,6 @@ function tileSizeForSquareLayout(
 export function TranscriptImageGrid(props: {
   images: AppServerThreadImagePart[];
   align: "start" | "end";
-  seamBottom?: boolean;
   className?: string;
   buttonClassName?: string;
   imageClassName?: string;
@@ -70,17 +72,22 @@ export function TranscriptImageGrid(props: {
       : layout.mode === "grid-3"
         ? "grid-3"
         : "single";
-  const lastRowStart =
-    layout.columns > 0
-      ? Math.floor((props.images.length - 1) / layout.columns) * layout.columns
-      : 0;
   const startNumber = props.startNumber ?? 1;
+  const mosaic = tileLayoutMode !== "single";
 
   return (
     <div
       className={props.className ?? "transcript-message__image-grid"}
       data-grid-mode={layout.mode}
       data-grid-align={props.align}
+      style={
+        mosaic
+          ? {
+              width: `${layout.maxWidth}px`,
+              gridAutoRows: `${layout.tileSize}px`,
+            }
+          : undefined
+      }
     >
       {props.images.map((imagePart, index) => (
         <TranscriptImageTile
@@ -89,11 +96,11 @@ export function TranscriptImageGrid(props: {
           buttonClassName={props.buttonClassName}
           desktopApi={props.desktopApi}
           forceTransparentBackground={props.forceTransparentBackground}
+          gridSpan={mosaic ? layout.tileSpans[index] : undefined}
           imageClassName={props.imageClassName}
           imageNumber={startNumber + index}
           imagePart={imagePart}
           layoutMode={tileLayoutMode}
-          seamBottom={Boolean(props.seamBottom && index >= lastRowStart)}
           onOpenImage={props.onOpenImage}
         />
       ))}
@@ -106,11 +113,12 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
   buttonClassName?: string;
   desktopApi?: Pick<DesktopApi, "copyText">;
   forceTransparentBackground?: boolean;
+  /** Mosaic grid tracks this tile spans; a short last row's tiles span more. */
+  gridSpan?: number;
   imageClassName?: string;
   imagePart: AppServerThreadImagePart;
   imageNumber: number;
   layoutMode?: TranscriptImageTileLayoutMode;
-  seamBottom?: boolean;
   onOpenImage?: (image: AppServerThreadImagePart) => void;
 }): ReactNode {
   const tileId = useId();
@@ -235,9 +243,26 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
       ? metadata.hasAlpha
       : Boolean(props.forceTransparentBackground);
   const aspectClass = singleFrame?.aspectClass;
+  const strip = aspectClass === "ultra-tall" || aspectClass === "ultra-wide";
   const dimensionsLabel =
-    metadata && (aspectClass === "ultra-tall" || aspectClass === "ultra-wide")
+    metadata && strip
       ? formatImageDimensionsLabel(metadata.naturalWidth, metadata.naturalHeight)
+      : undefined;
+  // A portrait capture cropped into a mosaic tile keeps its top (a phone's
+  // status bar and title) rather than an arbitrary middle slice.
+  const cropAnchor = singleFrame
+    ? singleFrame.cropAnchor
+    : metadata && imageFit === "cover"
+        && metadata.naturalHeight > metadata.naturalWidth * MOSAIC_TOP_CROP_MIN_HEIGHT_RATIO
+      ? "top"
+      : "center";
+  const frameStyle: CSSProperties | undefined = singleFrame
+    ? {
+        width: `${singleFrame.width}px`,
+        aspectRatio: `${singleFrame.width} / ${singleFrame.height}`,
+      }
+    : props.gridSpan
+      ? { gridColumn: `span ${props.gridSpan}` }
       : undefined;
 
   const handlePointerDown = (event: {
@@ -285,17 +310,11 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
       className={props.buttonClassName ?? "transcript-message__image-button"}
       data-tile-layout={layoutMode}
       data-image-fit={imageFit}
+      data-image-state={metadata ? "loaded" : "pending"}
       data-aspect-class={aspectClass}
+      data-crop-anchor={cropAnchor === "center" ? undefined : cropAnchor}
       data-has-alpha={hasAlpha ? "true" : undefined}
-      data-seam-bottom={props.seamBottom ? "true" : undefined}
-      style={
-        singleFrame
-          ? {
-              width: `${singleFrame.width}px`,
-              height: `${singleFrame.height}px`,
-            }
-          : undefined
-      }
+      style={frameStyle}
       aria-label={buttonAriaLabel}
       onPointerDown={handlePointerDown}
       onPointerUp={clearPointerDown}
@@ -318,62 +337,18 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
         onError={handleImageError}
         onImageMetadata={handleImageMetadata}
       />
-      {aspectClass === "ultra-tall" && dimensionsLabel ? (
+      {strip && dimensionsLabel ? (
         <>
           <span
-            className="transcript-image__fade transcript-image__fade--top"
+            className="transcript-image__fade"
+            data-fade-edge={aspectClass === "ultra-tall" ? "bottom" : "right"}
             aria-hidden="true"
           />
-          <span
-            className="transcript-image__fade transcript-image__fade--bottom"
-            aria-hidden="true"
-          />
-          <span
-            className="transcript-image__cue transcript-image__cue--top"
-            data-cue-direction="up"
-            aria-hidden="true"
-          >
-            <ContinuationTriangle direction="up" />
-          </span>
-          <span
-            className="transcript-image__cue transcript-image__cue--bottom"
-            data-cue-direction="down"
-            aria-hidden="true"
-          >
-            <ContinuationTriangle direction="down" />
+          <span className="transcript-image__cue" aria-hidden="true">
+            <ContinuationTriangle
+              direction={aspectClass === "ultra-tall" ? "down" : "right"}
+            />
             <span className="transcript-image__cue-dims">{dimensionsLabel}</span>
-          </span>
-        </>
-      ) : null}
-      {aspectClass === "ultra-wide" && dimensionsLabel ? (
-        <>
-          <span
-            className="transcript-image__fade transcript-image__fade--left"
-            aria-hidden="true"
-          />
-          <span
-            className="transcript-image__fade transcript-image__fade--right"
-            aria-hidden="true"
-          />
-          <span
-            className="transcript-image__cue transcript-image__cue--left"
-            data-cue-direction="left"
-            aria-hidden="true"
-          >
-            <ContinuationTriangle direction="left" />
-          </span>
-          <span
-            className="transcript-image__cue transcript-image__cue--right"
-            data-cue-direction="right"
-            aria-hidden="true"
-          >
-            <ContinuationTriangle direction="right" />
-          </span>
-          <span
-            className="transcript-image__cue transcript-image__cue--dims-corner"
-            aria-hidden="true"
-          >
-            {dimensionsLabel}
           </span>
         </>
       ) : null}
@@ -382,16 +357,12 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
 });
 
 function ContinuationTriangle(props: {
-  direction: "up" | "down" | "left" | "right";
+  direction: "down" | "right";
 }): ReactNode {
   const points =
-    props.direction === "up"
-      ? "4,1 7.5,7 0.5,7"
-      : props.direction === "down"
-        ? "0.5,1 7.5,1 4,7"
-        : props.direction === "left"
-          ? "7,0.5 7,7.5 1,4"
-          : "1,0.5 7,4 1,7.5";
+    props.direction === "down"
+      ? "0.5,1 7.5,1 4,7"
+      : "1,0.5 7,4 1,7.5";
   return (
     <svg
       className="transcript-image__cue-arrow"

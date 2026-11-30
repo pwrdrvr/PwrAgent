@@ -1,0 +1,91 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+
+// The realistic image gallery (transcript-images-fixture.tsx): every message
+// shape that carries images, with the captures operators actually paste.
+
+async function openGallery(page: Page, theme: "dark" | "light") {
+  // Keep every lazy image within the viewport so the whole gallery decodes.
+  await page.setViewportSize({ width: 900, height: 5800 });
+  await page.goto("/transcript-images.html");
+  await page.waitForFunction(() => Boolean(window.transcriptImages));
+  await page.evaluate((theme) => {
+    window.transcriptImages.setTheme(theme);
+    window.transcriptImages.render();
+  }, theme);
+  const content = page.locator(".transcript-list__content");
+  const imageCount = await content.locator("img[alt]").count();
+  await expect.poll(() => content.locator("img").evaluateAll((images: HTMLImageElement[]) =>
+    images.filter((image) => image.complete && image.naturalWidth > 0).length,
+  )).toBe(imageCount);
+  await expect(content.locator('button[data-image-state="pending"]')).toHaveCount(0);
+  return content;
+}
+
+test("every image frame hugs its picture and every user-role gallery sits outside its bubble", async ({ page }) => {
+  const content = await openGallery(page, "dark");
+  const report = await content.evaluate((content) => {
+    const problems: string[] = [];
+    const buttons = [...content.querySelectorAll<HTMLButtonElement>(
+      "button.transcript-message__image-button, button.transcript-activity__image-button",
+    )];
+    for (const button of buttons) {
+      const image = button.querySelector("img")!;
+      const name = image.alt;
+      const frame = button.getBoundingClientRect();
+      const picture = image.getBoundingClientRect();
+      const fit = button.dataset.imageFit;
+      if (fit === "cover") {
+        // Covered frames (singles with their own aspect, strips, mosaic
+        // tiles) are filled edge to edge: no bars anywhere.
+        for (const edge of ["left", "top", "right", "bottom"] as const) {
+          if (Math.abs(frame[edge] - picture[edge]) >= 1) {
+            problems.push(`${name}: ${edge} bar of ${Math.abs(frame[edge] - picture[edge]).toFixed(1)}px`);
+          }
+        }
+        if (button.dataset.tileLayout === "single" && !button.dataset.aspectClass?.startsWith("ultra")) {
+          const frameRatio = frame.width / frame.height;
+          const naturalRatio = image.naturalWidth / image.naturalHeight;
+          if (Math.abs(frameRatio - naturalRatio) / naturalRatio > 0.01) {
+            problems.push(`${name}: frame ratio ${frameRatio.toFixed(3)} vs image ${naturalRatio.toFixed(3)}`);
+          }
+        }
+      } else if (fit === "intrinsic") {
+        // A small picture shows at its own size, never enlarged.
+        if (Math.abs(picture.width - image.naturalWidth) >= 1 || Math.abs(picture.height - image.naturalHeight) >= 1) {
+          problems.push(`${name}: intrinsic image drawn at ${picture.width}×${picture.height}`);
+        }
+        if (frame.width > Math.max(44, image.naturalWidth) + 1 || frame.height > Math.max(44, image.naturalHeight) + 1) {
+          problems.push(`${name}: intrinsic frame ${frame.width}×${frame.height} wider than its target`);
+        }
+      } else {
+        problems.push(`${name}: unexpected fit ${fit ?? "none"}`);
+      }
+
+      // A user-role message's gallery is never inside a bordered bubble,
+      // except a combined delivery's flat member sections.
+      const bubble = button.closest("article.transcript-message--user, article.transcript-message--injected");
+      if (bubble && !button.closest(".transcript-delivery")) {
+        problems.push(`${name}: inside a ${bubble.className} bubble`);
+      }
+    }
+    return { problems, buttons: buttons.length };
+  });
+
+  expect(report.buttons).toBeGreaterThan(20);
+  expect(report.problems).toEqual([]);
+});
+
+for (const theme of ["dark", "light"] as const) {
+  test(`the image gallery passes WCAG 2.2 AA in the ${theme} theme`, async ({ page }) => {
+    await openGallery(page, theme);
+    const results = await new AxeBuilder({ page })
+      .include(".transcript-list__content")
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .analyze();
+    expect(results.violations.map((violation) => ({
+      id: violation.id,
+      targets: violation.nodes.map((node) => node.target.join(" ")),
+    }))).toEqual([]);
+  });
+}

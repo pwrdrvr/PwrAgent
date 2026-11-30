@@ -308,8 +308,9 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalWidth).toBe(848);
       expect(metrics.naturalHeight).toBe(372);
       expect(Math.abs(renderedRatio - naturalRatio)).toBeLessThan(0.05);
-      expect(metrics.renderedWidth).toBeLessThanOrEqual(metrics.buttonWidth);
-      expect(metrics.renderedHeight).toBeLessThanOrEqual(metrics.buttonHeight);
+      // The frame hugs the picture: no letterbox bars around it.
+      expect(Math.abs(metrics.renderedWidth - metrics.buttonWidth)).toBeLessThan(1);
+      expect(Math.abs(metrics.renderedHeight - metrics.buttonHeight)).toBeLessThan(1);
     });
 
     await test.step("keep the small image at intrinsic size inside its fixed 2-col tile", async () => {
@@ -321,8 +322,8 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(40);
       expect(metrics.renderedWidth).toBeCloseTo(80, 0);
       expect(metrics.renderedHeight).toBeCloseTo(40, 0);
-      expect(metrics.buttonWidth).toBeCloseTo(128, 0);
-      expect(metrics.buttonHeight).toBeCloseTo(128, 0);
+      expect(metrics.buttonWidth).toBeCloseTo(180, 0);
+      expect(metrics.buttonHeight).toBeCloseTo(180, 0);
     });
 
     await test.step("keep the tiny image intrinsic inside its fixed 2-col tile", async () => {
@@ -334,8 +335,8 @@ test("fits wide, small, and tiny pasted transcript images", async () => {
       expect(metrics.naturalHeight).toBe(8);
       expect(metrics.renderedWidth).toBeCloseTo(12, 0);
       expect(metrics.renderedHeight).toBeCloseTo(8, 0);
-      expect(metrics.buttonWidth).toBeCloseTo(128, 0);
-      expect(metrics.buttonHeight).toBeCloseTo(128, 0);
+      expect(metrics.buttonWidth).toBeCloseTo(180, 0);
+      expect(metrics.buttonHeight).toBeCloseTo(180, 0);
     });
   } finally {
     await app.close();
