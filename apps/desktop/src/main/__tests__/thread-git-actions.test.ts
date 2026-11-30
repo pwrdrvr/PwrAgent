@@ -116,6 +116,23 @@ describe("commitAndPushCheckout", () => {
       .resolves.toMatchObject({ ok: false, reason: "nothing_to_push" });
   });
 
+  it("leaves the index as it was when a hook rejects the commit", async () => {
+    const { checkout } = await makeRepository("hook");
+    await git(checkout, "switch", "-c", "topic/hook");
+    await writeFile(path.join(checkout, "README.md"), "staged\n");
+    await git(checkout, "add", "README.md");
+    await writeFile(path.join(checkout, "README.md"), "staged then edited\n");
+    await writeFile(path.join(checkout, "new.txt"), "untracked\n");
+    const before = await git(checkout, "status", "--porcelain");
+    const hook = path.join(checkout, ".git", "hooks", "pre-commit");
+    await writeFile(hook, "#!/bin/sh\necho rejected by hook >&2\nexit 1\n", { mode: 0o755 });
+
+    const result = await commitAndPushCheckout(defaultThreadGitRunner, checkout, { message: "fix: a", remote: "origin" });
+    expect(result).toMatchObject({ ok: false, reason: "failed" });
+    expect(result.ok ? "" : result.message).toContain("rejected by hook");
+    expect(await git(checkout, "status", "--porcelain")).toBe(before);
+  });
+
   it("does not push when the commit fails, and never forces", async () => {
     const calls: string[][] = [];
     const fake: ThreadGitRunner = async (_cwd, args) => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type {
   CommitAndPushThreadResponse,
   ThreadCommitPushPlan,
@@ -60,6 +60,11 @@ export function CommitPushDialog(props: {
   const editedRef = useRef(false);
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
+  // Read through a ref: the rail re-renders on every streamed delta, and a
+  // caller that passes a fresh `api` object must not re-read the checkout or
+  // ask the helper model for another draft each time.
+  const apiRef = useRef(api);
+  useLayoutEffect(() => { apiRef.current = api; });
   const dialogRef = useModalDialog({
     initialFocus: cancelRef,
     onClose: () => {
@@ -69,7 +74,7 @@ export function CommitPushDialog(props: {
 
   const requestDraft = useCallback((): void => {
     setDraft("drafting");
-    void api.draftThreadCommitMessage({ backend, threadId }).then((result) => {
+    void apiRef.current.draftThreadCommitMessage({ backend, threadId }).then((result) => {
       if (!mountedRef.current) return;
       if (!result.ok) {
         setDraft("failed");
@@ -80,12 +85,12 @@ export function CommitPushDialog(props: {
     }, () => {
       if (mountedRef.current) setDraft("failed");
     });
-  }, [api, backend, threadId]);
+  }, [backend, threadId]);
 
   // One read per opening; a draft only when there is something to describe.
   useEffect(() => {
     let current = true;
-    void api.readThreadCommitPushPlan({ backend, threadId }).then((result) => {
+    void apiRef.current.readThreadCommitPushPlan({ backend, threadId }).then((result) => {
       if (!current) return;
       if (!result.ok) {
         setPlanState({ kind: "error", message: result.message });
@@ -99,7 +104,7 @@ export function CommitPushDialog(props: {
       if (current) setPlanState({ kind: "error", message: reason instanceof Error ? reason.message : String(reason) });
     });
     return () => { current = false; };
-  }, [api, backend, requestDraft, threadId]);
+  }, [backend, requestDraft, threadId]);
 
   const plan = planState.kind === "ready" ? planState.plan : undefined;
   const chosen = plan?.remotes.find((entry) => entry.name === remote);
@@ -113,7 +118,7 @@ export function CommitPushDialog(props: {
     if (running || blocked || !runnable || !chosen) return;
     setRunning(true);
     setError(undefined);
-    void api.commitAndPushThread({ backend, threadId, message, remote: chosen.name }).then((result) => {
+    void apiRef.current.commitAndPushThread({ backend, threadId, message, remote: chosen.name }).then((result) => {
       if (!mountedRef.current) return;
       setRunning(false);
       if (result.ok) {

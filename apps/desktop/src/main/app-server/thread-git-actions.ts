@@ -212,11 +212,15 @@ export async function commitAndPushCheckout(
   const branch = plan.branch!;
   let commit: string | undefined;
   if (decision.commit) {
+    // The index as the operator left it, so a commit a hook rejects does not
+    // leave every change staged in its place.
+    const indexTree = await readOptional(git, cwd, ["write-tree"]);
     try {
       await git(cwd, ["add", "--all"], { timeoutMs: WRITE_TIMEOUT_MS });
       // The message goes as one argument; Git keeps its blank-line body.
       await git(cwd, ["commit", "--message", request.message.trim()], { timeoutMs: WRITE_TIMEOUT_MS });
     } catch (error) {
+      if (indexTree) await readOptional(git, cwd, ["read-tree", indexTree]);
       return failed("The commit failed.", error);
     }
     commit = await readOptional(git, cwd, ["rev-parse", "--short", "HEAD"]);

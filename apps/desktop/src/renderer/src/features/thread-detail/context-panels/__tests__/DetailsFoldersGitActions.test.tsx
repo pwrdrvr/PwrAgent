@@ -155,6 +155,25 @@ describe("Details › Folders & git Commit & push", () => {
     await waitFor(() => expect(onRefreshNavigation).toHaveBeenCalledOnce());
   });
 
+  it("reads the checkout and drafts once, however often the rail re-renders", async () => {
+    const api = commitApi();
+    const props = (desktopApi: typeof api) => section({
+      desktopApi, thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1 } },
+    });
+    const view = render(props(api));
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Commit & push" });
+    await within(dialog).findByDisplayValue("feat: draft");
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Push to" }));
+    fireEvent.click(screen.getByRole("option", { name: /fork\/topic\/x/ }));
+    // A streamed delta re-renders the rail with a fresh desktopApi object.
+    for (let index = 0; index < 3; index += 1) view.rerender(props({ ...api }));
+    await waitFor(() => expect(within(dialog).queryByText("Drafting…")).toBeNull());
+    expect(api.readThreadCommitPushPlan).toHaveBeenCalledOnce();
+    expect(api.draftThreadCommitMessage).toHaveBeenCalledOnce();
+    expect(within(dialog).getByRole("combobox", { name: "Push to" })).toHaveTextContent("fork/topic/x");
+  });
+
   it("does not replace a message typed before the draft arrives", async () => {
     let resolveDraft: (value: { ok: true; message: string }) => void = () => undefined;
     const api = {

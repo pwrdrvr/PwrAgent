@@ -229,16 +229,20 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   // owns it; a federated thread's checkout is not here.
   const ownsCheckout = !props.thread.federation?.ref.target;
   const switchApi = ownsCheckout ? props.desktopApi?.switchThreadBranch : undefined;
-  const commitPushApi: CommitPushApi | undefined = ownsCheckout
-    && props.desktopApi?.readThreadCommitPushPlan
-    && props.desktopApi.draftThreadCommitMessage
-    && props.desktopApi.commitAndPushThread
-    ? {
-      readThreadCommitPushPlan: props.desktopApi.readThreadCommitPushPlan,
-      draftThreadCommitMessage: props.desktopApi.draftThreadCommitMessage,
-      commitAndPushThread: props.desktopApi.commitAndPushThread,
-    }
-    : undefined;
+  const readPlan = ownsCheckout ? props.desktopApi?.readThreadCommitPushPlan : undefined;
+  const draftMessage = ownsCheckout ? props.desktopApi?.draftThreadCommitMessage : undefined;
+  const commitAndPush = ownsCheckout ? props.desktopApi?.commitAndPushThread : undefined;
+  // Kept by identity: the rail renders on every streamed delta.
+  const commitPushApi = useMemo<CommitPushApi | undefined>(
+    () => (readPlan && draftMessage && commitAndPush
+      ? {
+        readThreadCommitPushPlan: readPlan,
+        draftThreadCommitMessage: draftMessage,
+        commitAndPushThread: commitAndPush,
+      }
+      : undefined),
+    [commitAndPush, draftMessage, readPlan],
+  );
   const turnRunning = isNavigationThreadRunning(props.thread);
   const [switchingTo, setSwitchingTo] = useState<{ thread: string; branch: string }>();
   const [gitNote, setGitNote] = useState<{ thread: string; tone: "error" | "status"; text: string }>();
@@ -459,9 +463,10 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           {branch ? (
             <li className="details-row details-row--branch">
               {onPrimary && switchApi ? (
+                // Never disabled while switching: a disabled trigger drops
+                // keyboard focus to <body>. `switchBranch` ignores a second pick.
                 <BranchPicker
                   ariaLabel="Branch"
-                  disabled={Boolean(switching)}
                   eyebrow={branchEyebrow}
                   options={branchOptions}
                   portal

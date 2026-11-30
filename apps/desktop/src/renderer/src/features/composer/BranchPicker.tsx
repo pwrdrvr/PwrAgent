@@ -505,13 +505,18 @@ export function formatBranchRelativeTime(
  * Local branches an existing thread's checkout can switch to, most recently
  * touched first, for the Details rail's branch row. Remote-tracking refs are
  * left out: switching creates no branch. The thread's own branch is the
- * current one, not "in use", even though its worktree holds it.
+ * current one, not "in use", even though its worktree holds it. The project
+ * checkout's branch is "in use" for a thread in another worktree: Git
+ * reports it as `currentBranch`, not `inUse`, and refuses to switch to it.
+ * A detached HEAD shows as a pinned "Detached HEAD" row, so the trigger
+ * names it instead of the first branch.
  */
 export function buildLocalBranchPickerOptions(
   threadBranch: string | undefined,
   directory?: NavigationDirectorySummary,
 ): LaunchpadBranchOption[] {
   const current = normalizeSelectableLaunchpadBranch(threadBranch);
+  const checkedOutInProject = normalizeSelectableLaunchpadBranch(directory?.gitStatus?.currentBranch);
   const defaultBranch = normalizeSelectableLaunchpadBranch(directory?.gitStatus?.defaultBranch);
   const details = directory?.gitStatus?.branchDetails ?? [];
   const names = details.length > 0
@@ -519,7 +524,9 @@ export function buildLocalBranchPickerOptions(
     : directory?.gitStatus?.branches ?? [];
   const detailByName = new Map(details.map((detail) => [detail.name, detail]));
   const seen = new Set<string>();
-  const options: LaunchpadBranchOption[] = [];
+  const options: LaunchpadBranchOption[] = threadBranch?.trim().toUpperCase() === "HEAD"
+    ? [{ name: "HEAD", label: "Detached HEAD", pinned: true, current: true }]
+    : [];
   for (const candidate of [...names, current]) {
     const name = normalizeSelectableLaunchpadBranch(candidate);
     if (!name || seen.has(name)) continue;
@@ -528,7 +535,7 @@ export function buildLocalBranchPickerOptions(
     options.push({
       name,
       lastCommitAt: detail?.lastCommitAt,
-      inUse: name !== current && detail?.inUse === true,
+      inUse: name !== current && (detail?.inUse === true || name === checkedOutInProject),
       current: name === current,
       isDefault: name === defaultBranch,
     });

@@ -17740,7 +17740,18 @@ export class DesktopBackendRegistry {
     const identity = { backend: request.backend, threadId: request.threadId };
     const result = await this.threadWorkspaceService.withIdleThreadCheckout(identity, async (cwd) => {
       const switched = await switchCheckoutBranch(defaultThreadGitRunner, cwd, request.branch);
-      if (switched.ok) await this.updateThreadExpectedBranch({ ...identity, branch: switched.branch });
+      if (!switched.ok) return switched;
+      // The checkout has switched; a failed metadata write must not report
+      // it as a failed switch. The drift check repairs the record later.
+      try {
+        await this.updateThreadExpectedBranch({ ...identity, branch: switched.branch });
+      } catch (error) {
+        backendRegistryLog.warn("switched thread branch but could not record it as expected", {
+          ...identity,
+          branch: switched.branch,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       return switched;
     });
     if (result.ok) {
