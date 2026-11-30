@@ -95,7 +95,7 @@ import {
 import type { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import { executionModeSettings } from "./execution-mode-settings";
 import { normalizeLinkedDirectoryIdentityPath } from "./linked-directory-identity";
-import { buildManagedReviewPrompt, managedReviewAcpRuntime } from "./managed-review";
+import { antigravityReviewCommands, buildManagedReviewPrompt, managedReviewAcpRuntime } from "./managed-review";
 import {
   buildReviewOutputFromCandidateLedger,
   ManagedReviewCandidateLedger,
@@ -1150,7 +1150,6 @@ export class ManagedReviewService {
         parentRuntime: parentSession?.acpRuntime,
         runtimeCapabilities: this.context.providers.acp.getInstalledAgent(params.backend)
           ?.runtimeCapabilities,
-        requireCallerMode: params.agentAntigravityAccess !== undefined,
       });
       const rawInheritedExecutionMode =
         (inheritsParentSession
@@ -1173,7 +1172,6 @@ export class ManagedReviewService {
         cwd: params.cwd,
         executionMode,
         acpRuntime,
-        requiredAntigravityMode: params.agentAntigravityAccess?.mode,
         // The replay re-selects the parent's model, so it carries the parent's
         // level. The review's level belongs to the review's model, and the
         // turn below applies the two together.
@@ -1182,6 +1180,9 @@ export class ManagedReviewService {
         managedReview: true,
       });
       const candidateLedger = thread.managedReviewLedgerAvailable === true;
+      const antigravityCommands = params.backend === "acp:antigravity" && thread.executionMode !== "full-access"
+        ? antigravityReviewCommands(this.context.providers.acp.getSession(params.backend, thread.threadId)?.acpRuntime)
+        : undefined;
       try {
         const turn = await this.host().startAcpTurn({
           backend: params.backend,
@@ -1191,12 +1192,11 @@ export class ManagedReviewService {
             text: buildManagedReviewPrompt(params.target, {
               candidateLedger,
               pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
-              antigravitySandbox: params.backend === "acp:antigravity",
+              antigravityCommands,
             }),
           }],
           model: params.modelSettings.model,
           reasoningEffort: params.modelSettings.reasoningEffort,
-          requiredAntigravityMode: params.agentAntigravityAccess?.mode,
           ...(candidateLedger ? { managedReviewLedger: true } : {}),
         });
         return {
@@ -2460,11 +2460,10 @@ export class ManagedReviewService {
     try {
       const { backend, threadId } = request.context;
       // Capture access while the requesting turn is live. An operator's
-      // later mode change on the parent cannot grant the queued review Auto.
+      // later switch to Full Access on the parent cannot grant it to the
+      // queued review.
       const caller = backend === "acp:antigravity"
         ? this.context.providers.acp.getSession(backend, threadId) : undefined;
-      const configMode = caller?.acpRuntime?.configValues?.mode;
-      const sessionMode = caller?.acpRuntime?.currentModeId;
       const { target, cwd, runMode: requestedRunMode } = request.args;
       const turn = { backend, threadId, turnId: invokingTurnId };
       const idempotencyKey = JSON.stringify(["agent-review", invokingTurnId]);
@@ -2589,11 +2588,7 @@ export class ManagedReviewService {
           { backend, reviewBackend, threadId },
         );
       }
-      if (reviewBackend === "acp:antigravity" && configMode && sessionMode && configMode !== sessionMode) {
-        return threadOrchestrationFailure("forbidden", "The caller's Antigravity session mode could not be confirmed.");
-      }
       const agentAntigravityAccess = reviewBackend === "acp:antigravity" ? {
-        mode: configMode ?? sessionMode ?? "default",
         fullAccess: caller?.executionMode === "full-access" && caller.antigravityFullAccessConfirmed === true,
       } : undefined;
       const reviewBackendDiffers = reviewBackend !== backend;

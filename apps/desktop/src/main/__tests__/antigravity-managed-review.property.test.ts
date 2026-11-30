@@ -38,7 +38,7 @@ type ProbeOptions = {
   cachedMenu?: readonly AntigravityMode[];
   sessionMenu: readonly AntigravityMode[];
   agentRequested?: boolean;
-  changeParentModeBeforeDispatch?: AntigravityMode;
+  changeParentToFullAccessBeforeDispatch?: boolean;
   startUnrelatedThread?: boolean;
   stateDb?: StateDb;
 };
@@ -282,12 +282,11 @@ async function runAntigravityManagedReview(options: ProbeOptions) {
         args: { target: review.target, runMode: review.runMode },
       });
       expect(result?.structuredContent?.status).toBe("scheduled");
-      const nextMode = options.changeParentModeBeforeDispatch;
-      if (nextMode) {
+      if (options.changeParentToFullAccessBeforeDispatch) {
         const parent = sessions.getSession(ANTIGRAVITY_BACKEND, threadId)!;
-        sessions.upsertSession({ ...parent, acpRuntime: {
-          currentModeId: nextMode, configValues: { mode: nextMode }, updatedAt: 2_000,
-        } });
+        sessions.upsertSession({
+          ...parent, executionMode: "full-access", antigravityFullAccessConfirmed: true, updatedAt: 2_000,
+        });
       }
       await registry.publishLocalEvent({ backend, notification: {
         method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
@@ -389,32 +388,40 @@ describe("Antigravity managed review mode and access", () => {
     }
   });
 
-  it.each(["default", "plan", "accept-edits", "auto"] as const)("keeps an agent-requested review in its caller's %s mode", async (parentMode) => {
-    // An agent's tool call carries its existing access to the child.
+  // Rule: a review runs read-only commands like a Codex review, which pins
+  // approvals to never inside the sandbox. Antigravity's Default and Plan ask
+  // for every command and a review declines them all, so an agent-requested
+  // review in its caller's Default or Plan mode could not run git at all.
+  it.each(ALL_MODES)("runs an agent-requested review from a caller in %s in Auto, without Full Access", async (parentMode) => {
     const result = await runAntigravityManagedReview({
       parentBackend: ANTIGRAVITY_BACKEND, parentExecutionMode: "default", parentMode,
       agentRequested: true, cachedMenu: ALL_MODES, sessionMenu: ALL_MODES,
     });
+    expect(result.agentReviewStatuses).not.toContain("failed");
     expect(result.spawnedFullAccess).toEqual([false]);
-    expect(result.promptModes).toEqual([parentMode]);
+    expect(result.promptModes).toEqual(["auto"]);
+    expect(result.promptTexts[0]).toContain("GIT_CONFIG_GLOBAL=/dev/null git");
+    expect(result.promptTexts[0]).not.toMatch(/shell commands are unavailable/i);
   });
 
-  it("keeps the requesting turn's access when its parent switches to Auto before dispatch", async () => {
+  it("keeps the requesting turn's access when its parent switches to Full Access before dispatch", async () => {
     const result = await runAntigravityManagedReview({
       parentBackend: ANTIGRAVITY_BACKEND, parentExecutionMode: "default", parentMode: "plan",
-      agentRequested: true, changeParentModeBeforeDispatch: "auto", cachedMenu: ALL_MODES, sessionMenu: ALL_MODES,
+      agentRequested: true, changeParentToFullAccessBeforeDispatch: true,
+      cachedMenu: ALL_MODES, sessionMenu: ALL_MODES,
     });
-    expect(result.promptModes).toEqual(["plan"]);
+    expect(result.spawnedFullAccess).toEqual([false]);
+    expect(result.promptModes).toEqual(["auto"]);
   });
 
-  it("refuses to prompt when the agent review child cannot confirm the caller's mode", async () => {
+  it("tells an agent-requested reviewer that commands are unavailable when its session has no Auto", async () => {
     const result = await runAntigravityManagedReview({
       parentBackend: ANTIGRAVITY_BACKEND, parentExecutionMode: "default", parentMode: "plan",
-      agentRequested: true, cachedMenu: ALL_MODES, sessionMenu: ["auto", "default"],
+      agentRequested: true, cachedMenu: ALL_MODES, sessionMenu: ["default", "plan"],
     });
-    expect(result.agentReviewStatuses).toEqual(["failed"]);
-    expect(result.promptModes).toEqual([]);
-    expect(result.closedChildSessions).toEqual(["antigravity-review-child-1"]);
+    expect(result.promptModes).toEqual(["default"]);
+    expect(result.promptTexts[0]).toMatch(/shell commands are unavailable/i);
+    expect(result.promptTexts[0]).not.toContain("GIT_CONFIG_GLOBAL");
   });
 
   it("keeps an Auto review's mode out of subsequent threads' defaults", async () => {

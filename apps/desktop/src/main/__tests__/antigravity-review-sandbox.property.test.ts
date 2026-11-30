@@ -98,9 +98,19 @@ describe("Antigravity review prompt", () => {
   const target = { type: "baseBranch" as const, branch: "main" };
 
   it("tells an Antigravity reviewer how to run git in its sandbox", () => {
-    const prompt = buildManagedReviewPrompt(target, { antigravitySandbox: true });
+    const prompt = buildManagedReviewPrompt(target, { antigravityCommands: "sandboxed" });
     expect(prompt).toContain("Never request a sandbox bypass");
     expect(prompt).toContain("GIT_CONFIG_GLOBAL=/dev/null git");
+  });
+
+  // Rule: the prompt describes the commands the reviewer can actually run.
+  // Default and Plan ask for every command, and a review declines them all.
+  it("tells an Antigravity reviewer without Auto that shell commands are unavailable", () => {
+    const prompt = buildManagedReviewPrompt(target, { antigravityCommands: "unavailable" });
+    expect(prompt).toMatch(/shell commands are unavailable/i);
+    expect(prompt).toMatch(/file-reading/);
+    expect(prompt).not.toContain("sandbox");
+    expect(prompt).not.toContain("GIT_CONFIG_GLOBAL");
   });
 
   it("leaves other reviewers without the sandbox guidance", () => {
@@ -113,7 +123,7 @@ describe("Antigravity review prompt", () => {
       url: "https://github.com/o/r/pull/1",
       snapshot: { mergeBaseCommit: "a".repeat(40), headCommit: "b".repeat(40) },
     } as Parameters<typeof buildManagedReviewPrompt>[0], {
-      antigravitySandbox: true,
+      antigravityCommands: "sandboxed",
       pinnedPatchFile: "review.patch",
     });
     expect(prompt).toContain("do not run git");

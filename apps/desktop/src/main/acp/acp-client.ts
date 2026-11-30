@@ -1987,8 +1987,6 @@ export class AcpAgentClient {
     hidden?: boolean;
     managedReview?: boolean;
     taskMonitor?: true;
-    /** An agent-requested review cannot prompt until the caller's mode is confirmed. */
-    requiredAntigravityMode?: string;
     mcpServers?: "default" | "none";
     additionalMcpRegistration?: AcpMcpRegistrationSource;
     additionalDirectories?: string[];
@@ -2071,20 +2069,19 @@ export class AcpAgentClient {
       throw new Error("ACP session/new did not return a session id");
     }
     const appSessionId = params.sessionId ?? sessionId;
-    if (handoff || params.requiredAntigravityMode) {
+    if (handoff) {
       try {
         const fullAccessWorker = this.options.antigravityFullAccess === true;
-        const mode = params.requiredAntigravityMode ?? (fullAccessWorker ? "default" : handoff?.mode);
+        const mode = fullAccessWorker ? "default" : handoff.mode;
         if (mode) {
           result = await this.confirmAntigravityMode(
             sessionId,
             result,
             mode,
-            params.requiredAntigravityMode !== undefined
-              || !fullAccessWorker || (handoff?.mode !== undefined && handoff.mode !== "default"),
+            !fullAccessWorker || (handoff.mode !== undefined && handoff.mode !== "default"),
           );
         }
-        if (handoff && rolloutStore) rolloutStore.appendUpdate({
+        if (rolloutStore) rolloutStore.appendUpdate({
           backendId: this.options.backendId,
           sessionId: appSessionId,
           receivedAt: now,

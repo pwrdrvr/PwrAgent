@@ -36,13 +36,16 @@ export type BuildManagedReviewPromptOptions = {
   candidateLedger?: boolean;
   pinnedPatchFile?: string;
   /**
-   * The reviewer runs commands in Antigravity's terminal sandbox, which can
-   * stop Git on a global config include it cannot read.
+   * How an Antigravity reviewer's shell commands run in its session's mode.
+   * `sandboxed`: native Auto runs them in the terminal sandbox, which can stop
+   * Git on a global config include it cannot read. `unavailable`: Default and
+   * Plan ask for every command, and a review declines the request.
    */
-  antigravitySandbox?: boolean;
+  antigravityCommands?: "sandboxed" | "unavailable";
 };
 
 const ANTIGRAVITY_SANDBOX_GIT_GUIDANCE = "Shell commands run inside Antigravity's terminal sandbox. Never request a sandbox bypass; it is declined and the command does not run. If git stops with `fatal: unable to access '<file>': Operation not permitted` for a Git config file, rerun the same read-only git command as `GIT_CONFIG_GLOBAL=/dev/null git ...`.";
+const ANTIGRAVITY_NO_COMMANDS_GUIDANCE = "Shell commands are unavailable in this review: this session's mode asks permission for every command, and the review declines it. Do not run git or any other shell command. Inspect the repository using file-reading and file-search tools only.";
 
 export function buildManagedReviewPrompt(
   target: AppServerReviewTarget,
@@ -56,7 +59,9 @@ export function buildManagedReviewPrompt(
   return [
     "Perform a code review. Do not modify files or mutate git state. Do not run commands that require elevated permissions; approval requests during a review are declined.",
     instructions,
-    ...(options?.antigravitySandbox && !pinnedPatch ? [ANTIGRAVITY_SANDBOX_GIT_GUIDANCE] : []),
+    ...(pinnedPatch ? [] : options?.antigravityCommands === "sandboxed"
+      ? [ANTIGRAVITY_SANDBOX_GIT_GUIDANCE]
+      : options?.antigravityCommands === "unavailable" ? [ANTIGRAVITY_NO_COMMANDS_GUIDANCE] : []),
     useLedgerTools
       ? MANAGED_REVIEW_LEDGER_GUIDANCE
       : MANAGED_REVIEW_STATIC_GUIDANCE,
@@ -67,20 +72,30 @@ export function buildManagedReviewPrompt(
 }
 
 /**
+ * How an Antigravity review child's shell commands run in the mode its
+ * session actually applied. A session without native Auto falls back to a
+ * mode that asks for every command, which a review declines.
+ */
+export function antigravityReviewCommands(
+  runtime: BackendAcpSessionRuntimeState | undefined,
+): "sandboxed" | "unavailable" {
+  return (runtime?.currentModeId ?? runtime?.configValues?.mode) === "auto" ? "sandboxed" : "unavailable";
+}
+
+/**
  * Runtime state for a managed review child session on an ACP backend.
  *
  * Antigravity has no built-in code review command, and its `default` and
  * `plan` modes ask for approval on every terminal command including read-only
- * `git log` and `git diff` inspection. Operator-requested reviews select
- * native `auto`, with the usual session start fallback if it is unavailable.
- * Agent-requested reviews confirm the caller's mode during session creation,
- * before replaying the remaining runtime options here.
+ * `git log` and `git diff` inspection. A review declines every approval
+ * request, so every review, operator- or agent-requested, selects native
+ * `auto`, with the usual session start fallback if it is unavailable. That
+ * matches a Codex review, which pins approvals to never inside its sandbox.
  */
 export function managedReviewAcpRuntime(params: {
   backend: AcpBackendId;
   parentRuntime?: BackendAcpSessionRuntimeState;
   runtimeCapabilities?: BackendAcpRuntimeCapabilities;
-  requireCallerMode?: boolean;
   now?: number;
 }): BackendAcpSessionRuntimeState | undefined {
   if (params.backend !== "acp:antigravity") {
@@ -102,7 +117,7 @@ export function managedReviewAcpRuntime(params: {
   const mirroredModeOption = findAcpMirroredModeConfigOption(
     params.runtimeCapabilities,
   );
-  const modeConfigOption = !params.requireCallerMode && mirroredModeOption?.values.some(
+  const modeConfigOption = mirroredModeOption?.values.some(
     (value) => value.value === "auto",
   )
     ? mirroredModeOption
@@ -120,7 +135,7 @@ export function managedReviewAcpRuntime(params: {
   return {
     ...rest,
     ...(configValues ? { configValues } : {}),
-    ...(!params.requireCallerMode ? { currentModeId: "auto" } : {}),
+    currentModeId: "auto",
     updatedAt: params.now ?? Date.now(),
   };
 }
