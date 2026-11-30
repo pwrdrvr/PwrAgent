@@ -828,6 +828,7 @@ import {
   type PullRequestReferenceResolver,
   type QuietRestartTarget,
   type QuitThreadSource,
+  type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
   type StartingTurnOrigin,
@@ -1061,20 +1062,6 @@ function logBackendLifecycleNotification(
 
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 let threadListCacheSequence = 0;
-
-type RegistryThreadListParams = {
-  archived?: boolean;
-  backend?: AppServerBackendKind;
-  callerReason?: ThreadListCallerReason;
-  enrichDirectories?: boolean;
-  skipPendingDirectoryEnrichment?: boolean;
-  requireComplete?: boolean;
-  filter?: string;
-  forceRefresh?: boolean;
-  limit?: number;
-  maxPages?: number;
-  skipArchivedMetadataRefresh?: boolean;
-};
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
   return callerReason === "archive-cleanup"
