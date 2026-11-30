@@ -5,14 +5,12 @@ import {
   AsyncAlphaProbeCoordinator,
   GRID_THREE_COL_TILE_SIZE,
   GRID_TILE_GAP,
+  GRID_TRACK_COUNT,
   GRID_TWO_COL_TILE_SIZE,
+  IMAGE_MIN_TARGET_SIZE,
   SINGLE_IMAGE_DEFAULT_WIDTH,
   SINGLE_IMAGE_FRAME_HEIGHT,
   SINGLE_IMAGE_MAX_WIDTH,
-  SINGLE_IMAGE_MIN_WIDTH,
-  SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX,
-  SINGLE_IMAGE_ULTRA_TALL_WIDTH,
-  SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN,
   TRANSCRIPT_IMAGE_METADATA_CACHE_CAPACITY,
   TranscriptImageMetadataCache,
   classifySingleImageAspect,
@@ -22,47 +20,63 @@ import {
   probeImageSourceAlpha,
   scanImageDataForAlpha,
   shouldSkipAlphaProbe,
+  transcriptImageGridRows,
   type ProbeCanvasElement,
   type TranscriptImageMetadata,
 } from "../transcript-image-layout";
 
-describe("transcript image count-based grid layout", () => {
-  it("deterministically maps every positive image count to fixed vertical geometry", () => {
+// Tiles per row: rows of three, a remainder of one folded into two rows of
+// two; two and four are their own 2-column mosaics.
+function oracleRows(count: number): number[] {
+  if (count === 2) return [2];
+  if (count === 4) return [2, 2];
+  const rows: number[] = [];
+  let left = count;
+  while (left > 0) {
+    if (left === 4) { rows.push(2, 2); break; }
+    if (left === 2) { rows.push(2); break; }
+    if (left === 1) { rows.push(1); break; }
+    rows.push(3);
+    left -= 3;
+  }
+  return rows;
+}
+
+describe("transcript image mosaic grid layout", () => {
+  it("fills every row of a multi-image gallery edge to edge with fixed row heights", () => {
     fc.assert(
       fc.property(fc.integer({ min: 1, max: 60 }), (count) => {
         const layout = computeTranscriptImageGridLayout(count);
         if (count === 1) {
-          expect(layout).toEqual({
+          expect(layout).toMatchObject({
             mode: "single",
-            columns: 1,
-            tileSize: undefined,
-            rowCount: 1,
+            rows: [1],
+            tileSpans: [GRID_TRACK_COUNT],
             reservedHeight: SINGLE_IMAGE_FRAME_HEIGHT,
             maxWidth: SINGLE_IMAGE_MAX_WIDTH,
           });
           return;
         }
-        if (count === 2 || count === 4) {
-          const rows = Math.ceil(count / 2);
-          expect(layout).toEqual({
-            mode: "grid-2",
-            columns: 2,
-            tileSize: GRID_TWO_COL_TILE_SIZE,
-            rowCount: rows,
-            reservedHeight: rows * GRID_TWO_COL_TILE_SIZE + (rows - 1) * GRID_TILE_GAP,
-            maxWidth: 2 * GRID_TWO_COL_TILE_SIZE + GRID_TILE_GAP,
-          });
-          return;
+        const twoColumn = count === 2 || count === 4;
+        const tileSize = twoColumn ? GRID_TWO_COL_TILE_SIZE : GRID_THREE_COL_TILE_SIZE;
+        const columns = twoColumn ? 2 : 3;
+        expect(layout.mode).toBe(twoColumn ? "grid-2" : "grid-3");
+        expect(layout.rows).toEqual(oracleRows(count));
+        // No tile ever sits alone on a row of a multi-image gallery.
+        expect(layout.rows.every((tiles) => tiles >= 2 && tiles <= columns)).toBe(true);
+        // Each row's tiles span every grid track: the gallery is a rectangle.
+        let cursor = 0;
+        for (const tiles of layout.rows) {
+          const spans = layout.tileSpans.slice(cursor, cursor + tiles);
+          expect(spans.reduce((total, span) => total + span, 0)).toBe(GRID_TRACK_COUNT);
+          cursor += tiles;
         }
-        const rows = Math.ceil(count / 3);
-        expect(layout).toEqual({
-          mode: "grid-3",
-          columns: 3,
-          tileSize: GRID_THREE_COL_TILE_SIZE,
-          rowCount: rows,
-          reservedHeight: rows * GRID_THREE_COL_TILE_SIZE + (rows - 1) * GRID_TILE_GAP,
-          maxWidth: 3 * GRID_THREE_COL_TILE_SIZE + 2 * GRID_TILE_GAP,
-        });
+        expect(cursor).toBe(count);
+        expect(layout.tileSpans).toHaveLength(count);
+        expect(layout.reservedHeight).toBe(
+          layout.rowCount * tileSize + (layout.rowCount - 1) * GRID_TILE_GAP,
+        );
+        expect(layout.maxWidth).toBe(columns * tileSize + (columns - 1) * GRID_TILE_GAP);
       }),
     );
   });
@@ -71,85 +85,127 @@ describe("transcript image count-based grid layout", () => {
     expect(computeTranscriptImageGridLayout(0).mode).toBe("empty");
     expect(computeTranscriptImageGridLayout(-3).reservedHeight).toBe(0);
   });
+
+  it("lays out the canonical gallery sizes", () => {
+    expect(transcriptImageGridRows(3)).toEqual([3]);
+    expect(transcriptImageGridRows(5)).toEqual([3, 2]);
+    expect(transcriptImageGridRows(7)).toEqual([3, 2, 2]);
+    expect(computeTranscriptImageGridLayout(5).tileSpans).toEqual([2, 2, 2, 3, 3]);
+  });
 });
 
-describe("single-image zero-wiggle sizing and extreme aspect classification", () => {
-  it("preserves exact 0px vertical height delta before and after decode for all natural dimensions", () => {
-    const preDecode = computeSingleImageFrameLayout(undefined);
-    expect(preDecode.height).toBe(SINGLE_IMAGE_FRAME_HEIGHT);
-    expect(preDecode.width).toBe(SINGLE_IMAGE_DEFAULT_WIDTH);
+describe("single-image frames hug their image", () => {
+  const dimension = fc.integer({ min: 1, max: 12_000 });
 
+  it("never shows letterbox or pillarbox bars and never upscales a picture", () => {
     fc.assert(
-      fc.property(
-        fc.integer({ min: 1, max: 12_000 }),
-        fc.integer({ min: 1, max: 12_000 }),
-        (naturalWidth, naturalHeight) => {
-          const postDecode = computeSingleImageFrameLayout({
-            naturalWidth,
-            naturalHeight,
-          });
-          expect(postDecode.height).toBe(preDecode.height);
-          expect(postDecode.width).toBeGreaterThanOrEqual(SINGLE_IMAGE_MIN_WIDTH);
-          expect(postDecode.width).toBeLessThanOrEqual(SINGLE_IMAGE_MAX_WIDTH);
+      fc.property(dimension, dimension, (naturalWidth, naturalHeight) => {
+        const frame = computeSingleImageFrameLayout({ naturalWidth, naturalHeight });
+        const ratio = naturalWidth / naturalHeight;
 
-          const isSmall =
-            naturalWidth <= SINGLE_IMAGE_MAX_WIDTH
-            && naturalHeight <= SINGLE_IMAGE_FRAME_HEIGHT;
-          const ratio = naturalWidth / naturalHeight;
+        expect(frame.width).toBeLessThanOrEqual(SINGLE_IMAGE_MAX_WIDTH);
+        expect(frame.height).toBeLessThanOrEqual(SINGLE_IMAGE_FRAME_HEIGHT);
+        expect(frame.width).toBeGreaterThanOrEqual(IMAGE_MIN_TARGET_SIZE);
+        expect(frame.height).toBeGreaterThanOrEqual(IMAGE_MIN_TARGET_SIZE);
 
-          if (isSmall) {
-            expect(postDecode.aspectClass).toBe("small");
-            expect(postDecode.intrinsicCentered).toBe(true);
-            expect(postDecode.objectFit).toBe("contain");
-          } else if (ratio < SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX) {
-            expect(postDecode.aspectClass).toBe("ultra-tall");
-            expect(postDecode.width).toBe(SINGLE_IMAGE_ULTRA_TALL_WIDTH);
-            expect(postDecode.objectFit).toBe("cover");
-          } else if (ratio > SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN) {
-            expect(postDecode.aspectClass).toBe("ultra-wide");
-            expect(postDecode.width).toBe(SINGLE_IMAGE_MAX_WIDTH);
-            expect(postDecode.objectFit).toBe("cover");
-          } else {
-            expect(postDecode.aspectClass).toBe("normal");
-            expect(postDecode.objectFit).toBe("contain");
-            expect(postDecode.intrinsicCentered).toBe(false);
-          }
-        },
-      ),
+        if (frame.aspectClass === "ultra-tall" || frame.aspectClass === "ultra-wide") {
+          // A strip too extreme to fit is cropped from its start, never boxed.
+          expect(frame.objectFit).toBe("cover");
+          expect(frame.cropAnchor).toBe(frame.aspectClass === "ultra-tall" ? "top" : "left");
+          return;
+        }
+        if (frame.intrinsicCentered) {
+          // A picture that already fits shows at its own size; only the 44px
+          // pointer target can be larger than it.
+          expect(naturalWidth).toBeLessThanOrEqual(SINGLE_IMAGE_MAX_WIDTH);
+          expect(naturalHeight).toBeLessThanOrEqual(SINGLE_IMAGE_FRAME_HEIGHT);
+          expect(frame.width).toBe(Math.max(IMAGE_MIN_TARGET_SIZE, naturalWidth));
+          expect(frame.height).toBe(Math.max(IMAGE_MIN_TARGET_SIZE, naturalHeight));
+          return;
+        }
+        // Otherwise the frame has the picture's own aspect ratio, to within
+        // the half pixel each side rounds by, and the picture fills it.
+        expect(Math.abs(frame.width - frame.height * ratio)).toBeLessThanOrEqual(
+          0.5 + 0.5 * ratio,
+        );
+        expect(frame.objectFit).toBe("cover");
+        expect(frame.cropAnchor).toBe("center");
+        expect(frame.width).toBeLessThanOrEqual(naturalWidth);
+        expect(frame.height).toBeLessThanOrEqual(naturalHeight);
+      }),
     );
   });
 
-  it("classifies canonical extreme-aspect and small examples accurately", () => {
-    expect(computeSingleImageFrameLayout({ naturalWidth: 100, naturalHeight: 9000 })).toEqual({
-      width: 180,
-      height: 240,
-      aspectClass: "ultra-tall",
-      objectFit: "cover",
-      intrinsicCentered: false,
+  it("decodes portrait, landscape, and tall strips into the height reserved before load", () => {
+    const reserved = computeSingleImageFrameLayout(undefined);
+    expect(reserved).toMatchObject({
+      width: SINGLE_IMAGE_DEFAULT_WIDTH,
+      height: SINGLE_IMAGE_FRAME_HEIGHT,
+      aspectClass: "unknown",
     });
-    expect(computeSingleImageFrameLayout({ naturalWidth: 4000, naturalHeight: 120 })).toEqual({
-      width: 380,
-      height: 240,
-      aspectClass: "ultra-wide",
-      objectFit: "cover",
-      intrinsicCentered: false,
-    });
-    expect(computeSingleImageFrameLayout({ naturalWidth: 1200, naturalHeight: 800 })).toEqual({
-      width: 360,
-      height: 240,
+    fc.assert(
+      fc.property(dimension, dimension, (naturalWidth, naturalHeight) => {
+        const frame = computeSingleImageFrameLayout({ naturalWidth, naturalHeight });
+        const fitsReservedRow =
+          naturalHeight > SINGLE_IMAGE_FRAME_HEIGHT
+          && SINGLE_IMAGE_FRAME_HEIGHT * (naturalWidth / naturalHeight)
+            <= SINGLE_IMAGE_MAX_WIDTH;
+        if (fitsReservedRow) {
+          expect(frame.height).toBe(reserved.height);
+        }
+        // Anything else can only settle shorter, never taller.
+        expect(frame.height).toBeLessThanOrEqual(reserved.height);
+      }),
+    );
+  });
+
+  it("classifies the shapes operators actually paste", () => {
+    // iPhone portrait: the 1.6.0-prerelease.2 regression framed this
+    // 1179×2556 capture in a 160×240 box with bars on both sides.
+    expect(computeSingleImageFrameLayout({ naturalWidth: 1179, naturalHeight: 2556 })).toEqual({
+      width: 129,
+      height: 280,
       aspectClass: "normal",
-      objectFit: "contain",
+      objectFit: "cover",
+      cropAnchor: "center",
       intrinsicCentered: false,
     });
-    expect(computeSingleImageFrameLayout({ naturalWidth: 80, naturalHeight: 40 })).toEqual({
-      width: 160,
-      height: 240,
+    expect(computeSingleImageFrameLayout({ naturalWidth: 2880, naturalHeight: 1800 })).toMatchObject({
+      width: 448,
+      height: 280,
+      aspectClass: "normal",
+    });
+    expect(computeSingleImageFrameLayout({ naturalWidth: 2400, naturalHeight: 1000 })).toMatchObject({
+      width: 520,
+      height: 217,
+      aspectClass: "wide",
+    });
+    expect(computeSingleImageFrameLayout({ naturalWidth: 100, naturalHeight: 9000 })).toMatchObject({
+      width: 100,
+      height: 280,
+      aspectClass: "ultra-tall",
+      cropAnchor: "top",
+    });
+    expect(computeSingleImageFrameLayout({ naturalWidth: 4000, naturalHeight: 120 })).toMatchObject({
+      width: 520,
+      height: 96,
+      aspectClass: "ultra-wide",
+      cropAnchor: "left",
+    });
+    expect(computeSingleImageFrameLayout({ naturalWidth: 32, naturalHeight: 32 })).toMatchObject({
+      width: 44,
+      height: 44,
       aspectClass: "small",
-      objectFit: "contain",
       intrinsicCentered: true,
     });
-    // Small portrait fits completely inside 380×240 without cropping.
     expect(classifySingleImageAspect(40, 120)).toBe("small");
+    // Pre-fix counterexample: drawn at 380×240 with 195px of bars.
+    expect(computeSingleImageFrameLayout({ naturalWidth: 381, naturalHeight: 159 })).toMatchObject({
+      width: 381,
+      height: 159,
+      aspectClass: "small",
+      intrinsicCentered: true,
+    });
   });
 });
 
