@@ -95,4 +95,67 @@ describe("ProviderAutomationPolicySettings", () => {
       claude: { provider: "claude", mode: "require_human_dispatch" },
     });
   });
+
+  it("drops allow-mode attestation when switching away from allow", async () => {
+    const onSave = vi.fn(async (_policies: ProviderAutomationPolicyTable) => true);
+    const attestation = {
+      acknowledgedAt: "2026-11-30T10:00:00.000Z",
+      confirmedAt: "2026-11-30T10:30:00.000Z",
+      policyVersion: 1,
+    };
+    const { rerender } = render(
+      <ProviderAutomationPolicySettings
+        backendId="acp:antigravity"
+        providerLabel="Antigravity"
+        policies={{
+          "acp:antigravity": {
+            provider: "acp:antigravity",
+            mode: "allow",
+            attestation,
+          },
+        }}
+        onSave={onSave}
+      />,
+    );
+
+    const trigger = screen.getByRole("combobox", {
+      name: "Antigravity automated invocations policy",
+    });
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("option", { name: /Require operator click/i }));
+    });
+    expect(onSave).toHaveBeenLastCalledWith({
+      "acp:antigravity": {
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      },
+    });
+
+    rerender(
+      <ProviderAutomationPolicySettings
+        backendId="acp:antigravity"
+        providerLabel="Antigravity"
+        policies={{
+          "acp:antigravity": {
+            provider: "acp:antigravity",
+            mode: "allow",
+            attestation,
+          },
+        }}
+        onSave={onSave}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("combobox", { name: "Antigravity automated invocations policy" }),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("option", { name: /Follow provider policy/i }));
+    });
+    expect(onSave).toHaveBeenLastCalledWith({});
+  });
 });

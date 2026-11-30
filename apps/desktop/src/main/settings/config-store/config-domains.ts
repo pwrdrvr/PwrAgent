@@ -35,6 +35,7 @@ import {
   MIN_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MIN_SPEND_ALERT_THRESHOLD_USD,
 } from "@pwragent/shared/contracts/settings";
+import type { AntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
 import {
   normalizeProviderAutomationPolicies,
   type ProviderAutomationPolicyMode,
@@ -87,6 +88,8 @@ export type ProviderProjection = Readonly<{
     enabled: boolean;
     commandOverride?: string;
     automationPolicyMode?: ProviderAutomationPolicyMode;
+    automationRestrictionDisabled?: boolean;
+    apiBillingAttestation?: AntigravityApiBillingAttestation;
   }>;
   lastKnownGood?: Readonly<{
     /** Configuration dependency fingerprint this observation verified. Older
@@ -193,6 +196,14 @@ export function normalizeConfigDomains(params: {
       const backendId = provider === "codex" ? "codex" : `acp:${provider}`;
       const automationPolicyMode =
         config.models?.providerAutomationPolicies?.[backendId]?.mode;
+      const antigravityAutomationRestrictionDisabled =
+        provider === "antigravity"
+          ? config.acpAgents?.antigravity?.automationRestrictionDisabled
+          : undefined;
+      const antigravityApiBillingAttestation =
+        provider === "antigravity"
+          ? config.acpAgents?.antigravity?.apiBillingAttestation
+          : undefined;
       const dependencyFingerprint = providerDependencyFingerprint({
         commandOverride,
         enabled,
@@ -238,6 +249,12 @@ export function normalizeConfigDomains(params: {
           enabled,
           ...(commandOverride ? { commandOverride } : {}),
           ...(automationPolicyMode ? { automationPolicyMode } : {}),
+          ...(antigravityAutomationRestrictionDisabled !== undefined
+            ? { automationRestrictionDisabled: antigravityAutomationRestrictionDisabled }
+            : {}),
+          ...(antigravityApiBillingAttestation
+            ? { apiBillingAttestation: antigravityApiBillingAttestation }
+            : {}),
         },
         ...(lastKnownGood
           ? { lastKnownGood }

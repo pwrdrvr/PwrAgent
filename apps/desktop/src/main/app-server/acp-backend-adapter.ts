@@ -59,6 +59,7 @@ import {
   type AcpPromptContentBlock,
 } from "../acp/acp-client";
 import type { AcpProviderStatus } from "../acp/acp-provider-status";
+import { getAntigravityBillingDetector } from "../acp/antigravity-billing-singleton.js";
 import { readAntigravityUsage } from "../acp/antigravity-usage.js";
 import { withAntigravityUsageCooldown } from "../acp/antigravity-usage-cooldown.js";
 import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
@@ -1914,8 +1915,18 @@ export class AcpBackendAdapter {
     launch: AcpLaunchDescriptor,
     signal: AbortSignal,
   ): Promise<AcpProviderStatus | undefined> {
+    const billingRevision = getAntigravityBillingDetector().getSessionRevision();
     const probe = withAntigravityUsageCooldown((onStarted) => (
-      (this.options.readAntigravityUsage ?? readAntigravityUsage)(launch, signal, { onStarted })
+      (this.options.readAntigravityUsage ?? readAntigravityUsage)(launch, signal, {
+        onStarted,
+        onRawPayload: (payload) => {
+          getAntigravityBillingDetector().observeUsagePayload(payload, {
+            commandIdentity: launch.command,
+            env: { ...process.env, ...launch.env },
+            expectedSessionRevision: billingRevision,
+          });
+        },
+      })
     ), this.options.antigravityUsageRoot, Date.now, () => {
       if (signal.aborted) return false;
       this.options.assertOwnerAdmission?.();

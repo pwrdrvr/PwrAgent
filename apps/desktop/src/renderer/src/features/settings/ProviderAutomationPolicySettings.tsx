@@ -49,16 +49,19 @@ function buildNextPolicyTable(params: {
 }): ProviderAutomationPolicyTable {
   const current = params.policies[params.backendId];
   const next: ProviderAutomationPolicyTable = { ...params.policies };
+  // Switching away from "allow" revokes any prior allow-mode attestation so
+  // re-enabling "allow" later always goes through the attestation gate again.
+  const nextAttestation = params.mode === "allow" ? current?.attestation : undefined;
   if (
     params.mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
-    && !current?.attestation
+    && !nextAttestation
   ) {
     delete next[params.backendId];
   } else {
     next[params.backendId] = {
       provider: params.backendId,
       mode: params.mode,
-      ...(current?.attestation ? { attestation: current.attestation } : {}),
+      ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
   }
   return normalizeProviderAutomationPolicies(next);
@@ -95,6 +98,12 @@ export function ProviderAutomationPolicySettings(props: {
   status?: DesktopProviderAutomationStatus;
   saving?: boolean;
   onSave?: (policies: ProviderAutomationPolicyTable) => Promise<boolean>;
+  /**
+   * Optional interceptor before persisting a mode change. Return `false` to
+   * cancel the immediate save (for example, to open Antigravity's API-rate
+   * billing attestation gate when switching to `"allow"`).
+   */
+  onBeforeModeChange?: (nextMode: ProviderAutomationPolicyMode) => boolean;
   renderProviderExtension?: ProviderAutomationPolicyExtensionRenderer;
   variant?: "section" | "field";
 }) {
@@ -111,6 +120,10 @@ export function ProviderAutomationPolicySettings(props: {
 
   const handleModeChange = async (nextMode: ProviderAutomationPolicyMode) => {
     if (!props.onSave || nextMode === configuredMode) return;
+    if (props.onBeforeModeChange?.(nextMode) === false) {
+      setSaveError(undefined);
+      return;
+    }
     setUpdating(true);
     setSaveError(undefined);
     try {

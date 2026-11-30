@@ -6,6 +6,7 @@ import { getAppStateMode } from "../storage/desktop-runtime-storage";
 import { withAntigravityModelCatalog } from "./acp-capability-freshness.js";
 import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
 import { acpAgentLaunchIdentity } from "./acp-launch-descriptor.js";
+import { getAntigravityBillingDetector } from "./antigravity-billing-singleton.js";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 import { discoverAcpRuntimeCapabilities, type AcpRuntimeDiscoveryResult } from "./acp-runtime-discovery.js";
 
@@ -117,11 +118,20 @@ export async function probeAcpRuntimeCapabilities(
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onStage ? { onStage: options.onStage } : {}),
     };
+    const antigravityBillingRevision = record.registryId === "antigravity"
+      ? getAntigravityBillingDetector().getSessionRevision()
+      : undefined;
     const discover = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
       ? discoverManagedAntigravityCapabilities : discoverAcpRuntimeCapabilities;
     const result = await discover(record, discoveryOptions);
     options?.signal?.throwIfAborted();
     let capabilities = result.runtimeCapabilities;
+    if (capabilities && record.registryId === "antigravity") {
+      getAntigravityBillingDetector().observeAcpCapabilities(capabilities, {
+        commandIdentity: record.launchDescriptor?.command ?? record.activeCommand,
+        expectedSessionRevision: antigravityBillingRevision,
+      });
+    }
     if (capabilities && record.registryId === "antigravity" && record.runtimeCapabilities?.status === "stale") {
       // A sparse response can describe the protocol without answering the
       // model question. Keep the carried catalog until a model list arrives.

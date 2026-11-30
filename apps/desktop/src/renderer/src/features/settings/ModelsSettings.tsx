@@ -82,6 +82,7 @@ import {
   CodexSetupChecklist,
 } from "./HarnessSetupPanels";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
+import type { AntigravityComplianceUpdate } from "./AntigravitySetup";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
@@ -230,6 +231,10 @@ export function ModelsSettings(props: {
   /** Persist the per-provider automated invocation policy table. */
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  /** Persist Antigravity's automated-invocation attestation and override state. */
+  onSaveAntigravityCompliance?: (
+    update: AntigravityComplianceUpdate,
   ) => Promise<boolean>;
   /** Optional provider-specific automation policy extension slot (used by PWR-271). */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
@@ -1059,6 +1064,7 @@ export function ModelsSettings(props: {
           saving={props.saving}
           snapshot={props.snapshot}
           onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+          onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
           renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}

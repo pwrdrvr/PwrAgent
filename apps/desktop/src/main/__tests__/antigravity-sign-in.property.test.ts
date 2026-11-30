@@ -495,4 +495,41 @@ describe("Antigravity personal sign-in", () => {
       await attempt.cancel();
     }
   });
+
+  it("invokes onSignInCompleted as soon as Google OAuth login exits 0 even if the follow-up ACP session probe fails", async () => {
+    const login = new FixtureChild();
+    const probe = new FixtureChild();
+    const started = Promise.withResolvers<void>();
+    const onSignInCompleted = vi.fn(async () => undefined);
+    let call = 0;
+    const signIn = new AntigravitySignIn({
+      openExternal: vi.fn(async () => undefined),
+      onSignInCompleted,
+      spawn: (_command, args) => {
+        call += 1;
+        if (call === 1) {
+          started.resolve();
+          return login;
+        }
+        expect(args).toEqual(["acp", "--log-file", expect.any(String)]);
+        queueMicrotask(() => probe.close(1));
+        return probe;
+      },
+    });
+
+    const attempt = signIn.start(SELECTED);
+    try {
+      await started.promise;
+      login.stdout.write(`${AUTH_URL}\n`);
+      await attempt.ready;
+      attempt.submitCode(FIXTURE_CODE);
+      login.close(0);
+      await expect(attempt.completed).rejects.toThrow(
+        /^Antigravity could not verify sign-in by opening an ACP session\.$/u,
+      );
+      expect(onSignInCompleted).toHaveBeenCalledExactlyOnceWith(SELECTED.command);
+    } finally {
+      await attempt.cancel();
+    }
+  });
 });

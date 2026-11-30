@@ -2,6 +2,7 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
+import { ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS } from "@pwragent/shared/antigravity-billing";
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { isSafeExternalOpenUrl } from "../external-url-policy.js";
@@ -17,13 +18,9 @@ const MAX_AUTH_URL_LENGTH = 16_384;
 const MAX_STARTUP_OUTPUT_BYTES = 128 * 1024;
 const GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/auth";
 const ANTIGRAVITY_CALLBACK = "https://antigravity.google/oauth-callback";
-const ALTERNATE_CREDENTIAL_ENV = new Set([
-  "AGY_ADC_AUTH",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "GOOGLE_APPLICATION_CREDENTIALS",
-  "GOOGLE_GENAI_USE_VERTEXAI",
-]);
+export const ALTERNATE_CREDENTIAL_ENV = new Set<string>(
+  ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS,
+);
 
 export type AntigravitySignInAttempt = {
   /** Resolves when the validated Google sign-in page has been opened. */
@@ -40,6 +37,12 @@ export type AntigravitySignInOptions = {
   openExternal: (url: string) => Promise<void>;
   spawn?: (command: string, args: string[], options: SpawnOptions) => ReturnType<AcpStdioSpawn>;
   scheduleTimeout?: (expire: () => void, delayMs: number) => () => void;
+  /**
+   * Invoked after Google OAuth sign-in and its fresh ACP session probe both
+   * succeed, before `completed` resolves. Used to invalidate cached billing
+   * probes and automatically re-enable the automated-invocation restriction.
+   */
+  onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
 };
 
 type LoginInput = { writeCode?: (code: string) => void; url?: string };
@@ -139,6 +142,11 @@ export class AntigravitySignIn {
           managedAntigravityFallback: false,
         };
         await this.runLogin(exact, signal, input, onReady);
+        // Once Google OAuth login exits 0, consumer OAuth credentials are
+        // active on this machine. Invalidate cached API-billing state and
+        // re-enable the automation restriction immediately (even if the
+        // follow-up ACP session probe fails or is cancelled).
+        await this.options.onSignInCompleted?.(hold.command);
         signal.throwIfAborted();
         await this.probe(exact, signal);
         signal.throwIfAborted();
