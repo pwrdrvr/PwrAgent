@@ -849,10 +849,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               desktopApi: props.desktopApi,
               message: props.message,
               rewind,
-              segmentText:
-                segment.type === "table" && nonImageSegments.length > 1
-                  ? segment.text
-                  : undefined,
               sourceThreadLink,
               threadLinks,
               text: messageCopyText,
@@ -899,10 +895,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             desktopApi: props.desktopApi,
             message: props.message,
             rewind,
-            segmentText:
-              segment.type === "table" && messageSegments.length > 1
-                ? segment.text
-                : undefined,
             sourceThreadLink,
             threadLinks,
             text: messageCopyText,
@@ -1368,32 +1360,16 @@ function renderMessageHeader(params: {
   message: AppServerThreadMessageEntry;
   label?: string;
   rewind?: MessageRewindControl;
-  segmentText?: string;
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
   threadTitle?: string;
   text: string;
 }): ReactNode {
-  const segmentCopyButton = params.segmentText ? (
-    <TranscriptCopyButton
-      className="transcript-copy-button--segment"
-      copiedLabel="Copied table block"
-      desktopApi={params.desktopApi}
-      html={() => renderMarkdownToClipboardHtml(params.segmentText ?? "")}
-      label="Copy table block"
-      text={params.segmentText}
-    />
-  ) : null;
-
+  // A split-off table segment has no header of its own: its table carries
+  // Copy, Pin, and Expand in the toolbar above it.
   if (params.continuation) {
-    return segmentCopyButton ? (
-      <header className="transcript-message__header transcript-message__header--continuation">
-        <span className="transcript-message__header-actions">
-          {segmentCopyButton}
-        </span>
-      </header>
-    ) : null;
+    return null;
   }
 
   const attributionClassName =
@@ -1464,7 +1440,6 @@ function renderMessageHeader(params: {
         {sourceInstanceChip}
       </span>
       <span className="transcript-message__header-actions">
-        {segmentCopyButton}
         {params.rewind ? renderRewindButton(params.rewind) : null}
         {params.text ? (
           <TranscriptCopyButton

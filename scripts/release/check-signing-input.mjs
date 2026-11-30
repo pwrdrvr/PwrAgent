@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +41,16 @@ const requiredPaths = {
 // The protected jobs do not install dependencies. These are the CommonJS
 // entry points release.mjs uses from the extracted signing input, so loading
 // them proves the staged package manager closure survived archiving.
-const runtimeModules = ["electron-builder", "@electron/asar"];
+export const runtimeModules = ["electron-builder", "@electron/asar"];
+
+// Workspace packages that must never leak into the pruned macOS signing
+// toolchain archive (they belong only to dev/test or already live in the
+// deployed release stages).
+const forbiddenMacosToolchainPrefixes = [
+  "electron@",
+  "playwright-core@",
+  "typescript@",
+];
 
 // Parse without executing release entry points (which package apps or exit).
 // Node's module parser handles multiline imports and re-exports, including
@@ -96,6 +105,19 @@ export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
       throw new Error(
         `${platform} signing input cannot load ${module} from the staged toolchain: ${error.message}`,
       );
+    }
+  }
+  if (platform.startsWith("macos-")) {
+    const pnpmStore = resolve(sourceRoot, "node_modules/.pnpm");
+    if (existsSync(pnpmStore)) {
+      const leaked = readdirSync(pnpmStore).filter((entry) => (
+        forbiddenMacosToolchainPrefixes.some((prefix) => entry.startsWith(prefix))
+      ));
+      if (leaked.length > 0) {
+        throw new Error(
+          `${platform} signing input includes non-toolchain workspace packages in node_modules/.pnpm: ${leaked.join(", ")}`,
+        );
+      }
     }
   }
 }

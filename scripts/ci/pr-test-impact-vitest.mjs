@@ -6,6 +6,8 @@ import { createVitest } from "vitest/node";
 import { namesFile, scalingAuditDirectory, testSidePath, unownedScalingAuditInputs } from "./pr-test-impact.mjs";
 
 const codeFile = /\.[cm]?[jt]sx?$/;
+const rendererStylesheet = /^apps\/desktop\/src\/renderer\/src\/styles\/[^/]+\.css$/;
+const readsFile = /\breadFile(?:Sync)?\b/;
 // A test that lists directories can read a file that no module imports.
 const enumeratesFiles = /readdirSync|readdir\(|opendir|globSync|fast-glob|tinyglobby|\bglob\(|ls-files/;
 // A loader whose specifier is computed can load a file that it only names
@@ -188,10 +190,10 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       const specFiles = new Map(specs.map((spec) => [fileOf(spec), spec]));
       const specsAmong = (files) => [...files].filter((file) => specFiles.has(file));
       // Files that name a changed file in a string.
-      const literalOwners = (file, loadersOnly = false) => {
+      const literalOwners = (file, sourceFilter) => {
         const named = namesFile(file);
         return [...edges.keys()].filter((candidate) => candidate !== file && named(text(candidate))
-          && (!loadersOnly || computedLoader.test(text(candidate))));
+          && (!sourceFilter || sourceFilter.test(text(candidate))));
       };
 
       const selected = new Map();
@@ -237,7 +239,10 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
           const owners = reached.filter((spec) => affected.has(spec));
           if (!owners.length) return { mode: "full", reason: "no Vitest graph owner for changed source", file };
           owners.forEach((spec) => add(spec, { file, reason: spec === file ? "edited test" : "Vitest related source" }));
-          if (codeFile.test(file)) reference(literalOwners(file, true));
+          // A stylesheet can have an import owner and still be read from
+          // disk by contracts that Vitest cannot link to it.
+          if (rendererStylesheet.test(file)) reference(literalOwners(file, readsFile));
+          else if (codeFile.test(file)) reference(literalOwners(file, computedLoader));
           continue;
         }
         if (isTypeOnly(root, file)) {

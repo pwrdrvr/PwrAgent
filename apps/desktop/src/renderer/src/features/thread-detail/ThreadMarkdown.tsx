@@ -170,7 +170,9 @@ const CodeBlockContext = createContext(false);
 const MarkdownLinkContext = createContext(false);
 const TableBodySectionContext = createContext(false);
 
-const MarkdownCodeApiContext = createContext<Pick<DesktopApi, "copyText"> | undefined>(undefined);
+const MarkdownCodeApiContext = createContext<
+  Pick<DesktopApi, "copyText" | "copyRichText"> | undefined
+>(undefined);
 const MarkdownFragmentLinkContext = createContext<
   ((event: MouseEvent<HTMLAnchorElement>, href: string) => void) | undefined
 >(undefined);
@@ -962,23 +964,38 @@ const markdownComponents: Components = {
       dataTableProperty(tableProps.node, "dataTableRows", "data-table-rows"),
     );
     const allowPopout = viewerConfig?.allowPopout !== false;
-    const handleExpand = useCallback(
-      (context: TableExpandContext) => {
+    const copyApi = useContext(MarkdownCodeApiContext);
+    // The table's own source, so a copy keeps its alignment row, escaped
+    // pipes, and TeX exactly as written; the rendered table is the fallback.
+    const resolveTableMarkdown = useCallback(
+      (tableElement: HTMLTableElement | null): string => {
         const rawSource = sourceForNode(renderState.sourceMarkdownText, tableProps.node);
-        const fallbackMarkdown = context.tableElement
-          ? serializeTableElementToMarkdown(context.tableElement)
+        const fallbackMarkdown = tableElement
+          ? serializeTableElementToMarkdown(tableElement)
           : "";
         const baseMarkdown = normalizeExtractedTableMarkdown(
           rawSource,
           fallbackMarkdown,
         );
-        if (!baseMarkdown) {
+        return baseMarkdown
+          ? appendMarkdownReferenceDefinitions(
+            baseMarkdown,
+            renderState.sourceMarkdownText,
+          )
+          : "";
+      },
+      [renderState, tableProps.node],
+    );
+    const copyOptions = useMemo(
+      () => ({ desktopApi: copyApi, resolveMarkdown: resolveTableMarkdown }),
+      [copyApi, resolveTableMarkdown],
+    );
+    const handleExpand = useCallback(
+      (context: TableExpandContext) => {
+        const markdown = resolveTableMarkdown(context.tableElement);
+        if (!markdown) {
           return;
         }
-        const markdown = appendMarkdownReferenceDefinitions(
-          baseMarkdown,
-          renderState.sourceMarkdownText,
-        );
         const title = extractTableTitleFromMarkdown(
           renderState.sourceMarkdownText,
           nodeStartOffset(tableProps.node),
@@ -996,6 +1013,7 @@ const markdownComponents: Components = {
         columnCount,
         pinRecommendation,
         renderState,
+        resolveTableMarkdown,
         rowCount,
         tableProps.node,
       ],
@@ -1008,6 +1026,7 @@ const markdownComponents: Components = {
 
     return (
       <TableScrollContainer
+        copy={allowPopout ? copyOptions : undefined}
         dir={tableDir}
         onExpand={allowPopout ? handleExpand : undefined}
         pinRecommendation={pinRecommendation}

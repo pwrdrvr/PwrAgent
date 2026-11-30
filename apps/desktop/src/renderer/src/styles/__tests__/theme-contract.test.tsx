@@ -2909,25 +2909,41 @@ describe("Tangerine Terminal theme contract", () => {
     expect(cellLogicalRule).toContain("text-align: start;");
     expect(cellLogicalRule).not.toContain("text-align: left;");
 
+    // The toolbar is a row above the table at its inline end, never a layer
+    // over the header row.
     const tableActionsRule = extractRuleBody(css, ".thread-markdown__table-actions");
-    expect(tableActionsRule).toContain("inset-inline-end: 6px;");
-    expect(tableActionsRule).not.toContain("right: 6px;");
+    expect(tableActionsRule).toContain("justify-content: flex-end;");
+    expect(tableActionsRule).not.toContain("position: absolute;");
+    expect(tableActionsRule).not.toContain("right:");
 
     const pinActionVisibleRule = extractRuleBody(
       css,
-      ".thread-markdown__table-wrap[data-can-pin-col=\"true\"] .thread-markdown__table-action--pin",
+      ".thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"])\n  .thread-markdown__table-action--pin",
     );
     expect(pinActionVisibleRule).toContain("display: inline-flex;");
 
     const emptyActionBarRule = extractRuleBody(
       css,
-      ".thread-markdown__table-wrap:not([data-can-pin-col=\"true\"])\n  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand))",
+      ".thread-markdown__table-frame:not(:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"]))\n  > .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy))",
     );
     expect(emptyActionBarRule).toContain("display: none;");
 
     const tableViewerRule = extractRuleBody(css, ".table-viewer-modal__content");
     expect(tableViewerRule).toContain("width:");
     expect(tableViewerRule).toContain("height:");
+
+    // The viewer's table scrolls inside the dialog only while every box from
+    // the markdown column down to the scroll box is a shrinkable flex item.
+    // The frame sits between the column and the wrap, so it must fill too;
+    // otherwise it grows to the table's height and the body clips the rows.
+    const viewerFillRule = extractRuleBody(
+      css,
+      ".table-viewer-modal__markdown > .thread-markdown__table-frame,\n.table-viewer-modal__markdown .thread-markdown__table-wrap--native-sticky",
+    );
+    expect(viewerFillRule).toContain("display: flex;");
+    expect(viewerFillRule).toContain("flex: 1 1 auto;");
+    expect(viewerFillRule).toContain("flex-direction: column;");
+    expect(viewerFillRule).toContain("min-height: 0;");
   });
 
   it("bounds long transcript code and quote blocks with their own vertical scroll", () => {
