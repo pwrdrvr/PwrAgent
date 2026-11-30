@@ -2921,7 +2921,7 @@ describe("Tangerine Terminal theme contract", () => {
 
     const emptyActionBarRule = extractRuleBody(
       css,
-      ".thread-markdown__table-wrap:not([data-can-pin-col=\"true\"])\n  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand))",
+      ".thread-markdown__table-wrap:not([data-can-pin-col=\"true\"])\n  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy))",
     );
     expect(emptyActionBarRule).toContain("display: none;");
 

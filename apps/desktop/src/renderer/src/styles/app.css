@@ -34983,7 +34983,6 @@ ul.transcript-message__list > li::marker {
 
 .thread-markdown__table-wrap:hover .thread-markdown__table-actions,
 .thread-markdown__table-wrap:focus-within .thread-markdown__table-actions,
-.thread-markdown__table-actions:has(.thread-markdown__table-action--copy[aria-expanded="true"]),
 .thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
   opacity: 1;
 }
@@ -35026,15 +35025,6 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-wrap:not([data-can-pin-col="true"])
   .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy)) {
   display: none;
-}
-
-.thread-markdown__table-action--copy[aria-expanded="true"] {
-  background: var(--bg-panel-hover);
-  color: var(--text-primary);
-}
-
-.thread-markdown__table-copy-menu {
-  max-width: calc(100vw - 16px);
 }
 
 .thread-markdown__table-copy-status {

@@ -17,7 +17,7 @@ import {
   type PinnedColumnState,
   type StickyHeaderState,
 } from "./table-sticky-model";
-import { TableCopyMenu, type TableCopyOptions } from "./TableCopyMenu";
+import { TableCopyButton, type TableCopyOptions } from "./TableCopyButton";
 
 export { computeHorizontalScrollEdges, type HorizontalScrollEdges };
 
@@ -614,7 +614,7 @@ export function TableScrollContainer(props: {
             </button>
           ) : null}
           {props.copy ? (
-            <TableCopyMenu
+            <TableCopyButton
               desktopApi={props.copy.desktopApi}
               getTable={getTableElement}
               resolveMarkdown={props.copy.resolveMarkdown}

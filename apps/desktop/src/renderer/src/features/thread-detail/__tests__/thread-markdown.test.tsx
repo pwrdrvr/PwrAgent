@@ -3031,7 +3031,7 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(firstRichCall[1]).toContain("<table");
   });
 
-  it("copies a narrow table from its inline toolbar as Markdown, CSV, or styled HTML without opening the viewer", async () => {
+  it("copies a table from its inline toolbar in one click as Markdown text with a styled HTML table", async () => {
     const copyTextApi = vi.fn(async () => undefined);
     const markdown = [
       "| Item | Qty | Note |",
@@ -3041,45 +3041,16 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     render(<ThreadMarkdown desktopApi={{ copyText: copyTextApi }} text={markdown} />);
 
     const trigger = screen.getByRole("button", { name: "Copy table" });
-    expect(trigger).toHaveAttribute("aria-haspopup", "menu");
-    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).not.toHaveAttribute("aria-haspopup");
     trigger.focus();
-    fireEvent.click(trigger);
-    const menu = screen.getByRole("menu", { name: "Copy table" });
-    expect(trigger).toHaveAttribute("aria-expanded", "true");
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-      "Copy as Markdown",
-      "Copy as CSV",
-      "Copy as HTML",
-    ]);
-    await waitFor(() => {
-      expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
+    await act(async () => {
+      fireEvent.click(trigger);
     });
 
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
-    await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith(markdown, expect.anything());
-    });
     expect(screen.queryByRole("menu")).toBeNull();
-    expect(await screen.findByText("Table copied as Markdown")).toHaveAttribute("role", "status");
-    expect(trigger).toHaveAttribute("data-status", "copied");
-    expect(document.activeElement).toBe(trigger);
     expect(screen.queryByRole("dialog")).toBeNull();
-
-    fireEvent.click(trigger);
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as CSV" }));
-    await waitFor(() => {
-      expect(copyText).toHaveBeenLastCalledWith(
-        "Item,Qty,Note\r\na | b,2,\"\"\"quoted\"\", comma\"",
-        expect.anything(),
-      );
-    });
-
-    fireEvent.click(trigger);
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as HTML" }));
-    await waitFor(() => {
-      expect(copyTextWithHtml).toHaveBeenCalledTimes(1);
-    });
+    expect(copyText).not.toHaveBeenCalled();
+    expect(copyTextWithHtml).toHaveBeenCalledTimes(1);
     const [plain, html] = copyTextWithHtml.mock.calls[0] as unknown as [string, string];
     expect(plain).toBe(markdown);
     const cell = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
@@ -3089,6 +3060,9 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(html).toContain(`<td style="${cell};text-align:left">a | b</td>`);
     expect(html).toContain(`<td style="${cell};text-align:right">2</td>`);
     expect(html).toContain(`<td style="${cell};text-align:center">&quot;quoted&quot;, comma</td>`);
+    expect(screen.getByText("Table copied")).toHaveAttribute("role", "status");
+    expect(trigger).toHaveAttribute("data-status", "copied");
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("announces each inline table copy through live regions that exist before it", async () => {
@@ -3100,17 +3074,14 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(alert).toHaveTextContent("");
 
     const trigger = screen.getByRole("button", { name: "Copy table" });
-    const copyAs = async (name: string) => {
-      fireEvent.click(trigger);
+    const copyTable = async () => {
       await act(async () => {
-        fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name }));
+        fireEvent.click(trigger);
       });
     };
 
-    await copyAs("Copy as CSV");
-    await waitFor(() => {
-      expect(status).toHaveTextContent("Table copied as CSV");
-    });
+    await copyTable();
+    expect(status).toHaveTextContent("Table copied");
     // A repeat copy empties the region first, so the same text is a change.
     let emptied = false;
     const observer = new MutationObserver(() => {
@@ -3119,54 +3090,20 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       }
     });
     observer.observe(status, { characterData: true, childList: true, subtree: true });
-    await copyAs("Copy as CSV");
-    await waitFor(() => {
-      expect(copyText).toHaveBeenCalledTimes(2);
-      expect(status).toHaveTextContent("Table copied as CSV");
-    });
+    await copyTable();
     observer.disconnect();
+    expect(copyTextWithHtml).toHaveBeenCalledTimes(2);
+    expect(status).toHaveTextContent("Table copied");
     expect(emptied).toBe(true);
 
-    copyText.mockRejectedValueOnce(new Error("Clipboard denied"));
-    await copyAs("Copy as Markdown");
-    await waitFor(() => {
-      expect(alert).toHaveTextContent("Could not copy table");
-    });
+    copyTextWithHtml.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await copyTable();
+    expect(alert).toHaveTextContent("Could not copy table");
     expect(status).toHaveTextContent("");
     expect(trigger).toHaveAttribute("data-status", "failed");
     consoleError.mockRestore();
   });
 
-  it("closes the inline table Copy menu on Escape, Tab, and an outside press", async () => {
-    render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
-    const trigger = screen.getByRole("button", { name: "Copy table" });
-    trigger.focus();
-
-    fireEvent.click(trigger);
-    const menu = screen.getByRole("menu", { name: "Copy table" });
-    await waitFor(() => {
-      expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
-    });
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as CSV" }));
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as HTML" }));
-    pressEscape();
-    await waitFor(() => {
-      expect(screen.queryByRole("menu")).toBeNull();
-    });
-    expect(document.activeElement).toBe(trigger);
-
-    fireEvent.click(trigger);
-    expect(screen.getByRole("menu")).toBeInTheDocument();
-    fireEvent.pointerDown(document.body);
-    await waitFor(() => {
-      expect(screen.queryByRole("menu")).toBeNull();
-    });
-    expect(copyText).not.toHaveBeenCalled();
-    expect(copyTextWithHtml).not.toHaveBeenCalled();
-  });
 
   it("copies formula cells as their TeX source in the table viewer's CSV", async () => {
     const copyTextApi = vi.fn(async () => undefined);
@@ -3197,7 +3134,7 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     });
   });
 
-  it("copies formula cells as their TeX source from the inline Copy menu", async () => {
+  it("copies formula cells as their TeX source from the inline Copy button", async () => {
     const markdown = [
       "| Formula | Note |",
       "| :---: | --- |",
@@ -3212,21 +3149,13 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       expect(document.querySelectorAll("td .katex")).toHaveLength(2);
     });
 
-    const trigger = screen.getByRole("button", { name: "Copy table" });
-    fireEvent.click(trigger);
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as CSV" }));
-    await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith(
-        "Formula,Note\r\n" + String.raw`$\frac{a}{b}$,"Area $\pi r^2$, approx"`,
-        undefined,
-      );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy table" }));
     });
-
-    fireEvent.click(trigger);
-    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as Markdown" }));
-    await waitFor(() => {
-      expect(copyText).toHaveBeenLastCalledWith(markdown, undefined);
-    });
+    const [plain, html] = copyTextWithHtml.mock.calls[0] as unknown as [string, string];
+    expect(plain).toBe(markdown);
+    expect(html).toContain(String.raw`$\frac{a}{b}$`);
+    expect(html).not.toContain("katex");
   });
 
   it("withholds data-can-pin-col when the narrow-viewport guard blocks column 0 pinning", () => {
