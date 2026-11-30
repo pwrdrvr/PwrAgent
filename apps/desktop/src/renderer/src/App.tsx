@@ -4360,6 +4360,7 @@ function DesktopAppShell(props: {
             }
           : {}),
         selectedDirectory: navigation.selectedDirectory,
+        selectedWorkspaceDirectories: navigation.selectedWorkspaceDirectories,
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,

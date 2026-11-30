@@ -87,6 +87,35 @@ describe("Details › Folders & git branch row", () => {
     expect(onRefreshNavigation).not.toHaveBeenCalled();
   });
 
+  it("switches a peer's thread on its owner, from the owner's branches", async () => {
+    const switchThreadBranch = vi.fn(async () => ({ ok: true as const, branch: "owner/feature", switched: true }));
+    const refreshThreadGitWorkingState = vi.fn(async () => ({ scheduled: true }));
+    const onRefreshNavigation = vi.fn(async () => undefined);
+    render(section({
+      desktopApi: { switchThreadBranch, refreshThreadGitWorkingState },
+      onRefreshNavigation,
+      thread: peerThread,
+      // This machine has a checkout at the same path, with other branches.
+      ownerWorkspaceDirectories: [{
+        key: checkout.id, label: "Project", path: checkout.path,
+        gitStatus: { currentBranch: "main", branchDetails: [{ name: "main", inUse: true }, { name: "owner/feature" }] },
+      }],
+    }));
+    const list = openBranchPicker();
+    expect(within(list).getAllByRole("option").map((option) => option.getAttribute("aria-label")))
+      .toEqual(["topic/x", "main", "owner/feature"]);
+    expect(within(list).queryByRole("option", { name: "topic/y" })).toBeNull();
+
+    fireEvent.click(within(list).getByRole("option", { name: "owner/feature" }));
+    await waitFor(() => expect(onRefreshNavigation).toHaveBeenCalledOnce());
+    expect(switchThreadBranch).toHaveBeenCalledExactlyOnceWith({
+      backend: "claude", threadId: "owner-t1", branch: "owner/feature", federationTarget: peerTarget,
+    });
+    expect(refreshThreadGitWorkingState).toHaveBeenCalledWith({
+      backend: "claude", threadId: "owner-t1", federationTarget: peerTarget, trigger: "user",
+    });
+  });
+
   it("keeps a federated thread's branch read-only", () => {
     render(section({
       desktopApi: { switchThreadBranch: vi.fn() },
@@ -96,6 +125,16 @@ describe("Details › Folders & git branch row", () => {
     expect(screen.getByText("topic/x")).toBeVisible();
   });
 });
+
+const peerTarget = { scope: "remote" as const, instanceId: "peer" };
+const peerThread = {
+  ...thread,
+  federation: {
+    ref: { backend: "claude", threadId: "owner-t1", target: peerTarget },
+    instanceLabel: "Peer",
+    capabilities: ["thread_git_actions_v1", "turn_control"],
+  },
+} as NavigationThreadSummary;
 
 const plan = (overrides: Partial<Extract<ReadThreadCommitPushPlanResponse, { ok: true }>> = {}) => ({
   ok: true as const,
@@ -155,6 +194,35 @@ describe("Details › Folders & git Commit & push", () => {
     });
     expect(screen.getByRole("status")).toHaveTextContent("Committed abc1234 and pushed to fork/topic/x.");
     await waitFor(() => expect(onRefreshNavigation).toHaveBeenCalledOnce());
+  });
+
+  it("reads, drafts, commits and pushes a peer's thread on its owner", async () => {
+    const api = commitApi();
+    render(section({
+      desktopApi: api,
+      thread: { ...peerThread, gitWorkingState: { ...clean, dirtyFiles: 1 } },
+    }));
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Commit & push" });
+    await within(dialog).findByDisplayValue("feat: draft");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Commit & push" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const owned = { backend: "claude", threadId: "owner-t1", federationTarget: peerTarget };
+    expect(api.readThreadCommitPushPlan).toHaveBeenCalledExactlyOnceWith(owned);
+    expect(api.draftThreadCommitMessage).toHaveBeenCalledExactlyOnceWith(owned);
+    expect(api.commitAndPushThread).toHaveBeenCalledExactlyOnceWith({ ...owned, message: "feat: draft", remote: "origin" });
+  });
+
+  it("offers no Commit & push on an owner that predates it", () => {
+    render(section({
+      desktopApi: commitApi(),
+      thread: {
+        ...peerThread,
+        federation: { ...peerThread.federation!, capabilities: ["turn_control"] },
+        gitWorkingState: { ...clean, dirtyFiles: 1 },
+      },
+    }));
+    expect(screen.queryByRole("button", { name: /Commit & push/ })).toBeNull();
   });
 
   it("reads the checkout and drafts once, however often the rail re-renders", async () => {

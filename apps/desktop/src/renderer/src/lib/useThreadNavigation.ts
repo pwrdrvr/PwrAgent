@@ -45,6 +45,7 @@ import {
   buildLaunchpadComposerScopeKey,
   buildStartingLaunchpadComposerScopeKey,
 } from "../features/composer/launchpad-composer-scope";
+import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { loadedThreadRows, loadedDirectoryRows, indexLoadedThreadRows, indexLoadedDirectoryRows, type NavigationLoadedRows, type NavigationPresentedThread, type NavigationDirectoryView as NavigationDirectorySummary } from "./navigation-loaded-rows";
 import { readNavigationUnlinkPlan } from "./navigation-unlink-plan";
 import { readNavigationActionDetail, readNavigationActionThread } from "./navigation-action-authority";
@@ -3552,6 +3553,8 @@ export function useThreadNavigation(
   /** Select an existing launchpad without creating or resetting its draft. */
   selectDirectoryLaunchpad: (directoryKey: string) => void;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedItemKey?: string;
   selectedLaunchpad?: NavigationLaunchpadDraft;
   selectedThread?: NavigationThreadSummary;
@@ -11591,6 +11594,7 @@ export function useThreadNavigation(
     selectDirectoryLaunchpad,
     selectPendingLaunchpad,
     selectedDirectory,
+    selectedWorkspaceDirectories: selectedDetail.state?.detail?.workspaceDirectories,
     selectedItemKey: displaySelectionKey,
     selectedLaunchpad,
     selectedThread,

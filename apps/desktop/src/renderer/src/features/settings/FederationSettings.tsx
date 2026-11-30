@@ -2108,6 +2108,7 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   thread_pull_request_merge_v1: "merge pull requests",
   thread_dependencies_v1: "manage Continue After waits",
   thread_settle_snooze: "settle threads",
+  thread_git_actions_v1: "switch branches and commit & push",
   // Keeping a contact's attribution is negotiation, not a remote action.
   thread_dependency_provenance_v1: "",
   project_forge_automation: "pause project forge activity",

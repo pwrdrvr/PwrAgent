@@ -43,6 +43,13 @@ import { DetailsRowMenu, type DetailsRowMenuEntry } from "./DetailsRowMenu";
 import { openExternalUrl } from "../../../lib/open-external-url";
 import { useWorktreeStorageSession, WorktreeStorageDialog } from "../WorktreeStorageDialog";
 import { CommitPushDialog, type CommitPushApi } from "./CommitPushDialog";
+import { isFederationViewerWindow } from "../../../lib/federation-window";
+import {
+  normalizeLinkedProjectPath,
+  resolveBranchPickerGitStatus,
+  resolveThreadGitActionTarget,
+  type OwnerWorkspaceDirectory,
+} from "./thread-git-action-owner";
 
 type LinkedDirectory = NavigationThreadSummary["linkedDirectories"][number];
 
@@ -89,6 +96,8 @@ type DetailsFoldersSectionProps = {
   onPortaledInteractionChange?: (open: boolean) => void;
   /** Tracked projects, which Attach folder offers before the disk picker. */
   trackedDirectories?: readonly NavigationDirectoryView[];
+  /** The owner's read of each of the thread's folders, from its selected detail. */
+  ownerWorkspaceDirectories?: readonly OwnerWorkspaceDirectory[];
 };
 
 /**
@@ -225,13 +234,29 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     }
   };
 
-  // Git writes run in the thread's primary checkout, on the machine that
-  // owns it; a federated thread's checkout is not here.
-  const ownsCheckout = !props.thread.federation?.ref.target;
-  const switchApi = ownsCheckout ? props.desktopApi?.switchThreadBranch : undefined;
-  const readPlan = ownsCheckout ? props.desktopApi?.readThreadCommitPushPlan : undefined;
-  const draftMessage = ownsCheckout ? props.desktopApi?.draftThreadCommitMessage : undefined;
-  const commitAndPush = ownsCheckout ? props.desktopApi?.commitAndPushThread : undefined;
+  // Git writes run in the thread's primary checkout, on the instance that
+  // owns it. A peer's thread names its owner, which runs them when it can.
+  const gitActionTarget = resolveThreadGitActionTarget(props.thread);
+  const gitBackend = gitActionTarget?.backend;
+  const gitThreadId = gitActionTarget?.threadId;
+  const gitOwnerInstanceId = gitActionTarget?.federationTarget?.scope === "remote"
+    ? gitActionTarget.federationTarget.instanceId
+    : undefined;
+  // Kept by identity: the dialog re-reads the checkout when its target changes.
+  const gitOwner = useMemo(
+    () => (gitBackend && gitThreadId
+      ? {
+        backend: gitBackend,
+        threadId: gitThreadId,
+        ...(gitOwnerInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: gitOwnerInstanceId } } : {}),
+      }
+      : undefined),
+    [gitBackend, gitOwnerInstanceId, gitThreadId],
+  );
+  const switchApi = gitOwner ? props.desktopApi?.switchThreadBranch : undefined;
+  const readPlan = gitOwner ? props.desktopApi?.readThreadCommitPushPlan : undefined;
+  const draftMessage = gitOwner ? props.desktopApi?.draftThreadCommitMessage : undefined;
+  const commitAndPush = gitOwner ? props.desktopApi?.commitAndPushThread : undefined;
   // Kept by identity: the rail renders on every streamed delta.
   const commitPushApi = useMemo<CommitPushApi | undefined>(
     () => (readPlan && draftMessage && commitAndPush
@@ -250,20 +275,19 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   const switching = switchingTo?.thread === threadKey ? switchingTo.branch : undefined;
   const note = gitNote?.thread === threadKey ? gitNote : undefined;
   const refreshAfterGitWrite = async (): Promise<void> => {
-    void props.desktopApi?.refreshThreadGitWorkingState?.({
-      backend: props.thread.source,
-      threadId: props.thread.id,
-      trigger: "user",
-    }).catch(() => undefined);
+    if (gitOwner) {
+      void props.desktopApi?.refreshThreadGitWorkingState?.({ ...gitOwner, trigger: "user" })
+        .catch(() => undefined);
+    }
     await props.onRefreshNavigation?.();
   };
   const switchBranch = async (next: string): Promise<void> => {
-    if (!switchApi || switching) return;
+    if (!switchApi || !gitOwner || switching) return;
     const thread = threadKey;
     setGitNote(undefined);
     setSwitchingTo({ thread, branch: next });
     try {
-      const result = await switchApi({ backend: props.thread.source, threadId: props.thread.id, branch: next });
+      const result = await switchApi({ ...gitOwner, branch: next });
       if (!result.ok) {
         setGitNote({ thread, tone: "error", text: result.message });
         return;
@@ -392,14 +416,20 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     : (props.thread.prs ?? []).filter((pr) => pullRequestMatchesRepositoryKey(pr, gitTarget?.repositoryKey));
   const workingState = gitTarget === primaryDirectory ? props.thread.gitWorkingState : undefined;
   const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
-  // Branch names come from the project's tracked directory: a worktree shares
-  // its repository's branches.
-  const branchDirectory = onPrimary && switchApi
-    ? findTrackedDirectory(props.trackedDirectories, gitTarget!.path)
+  // Branch names come from the owner's repository: a worktree shares its
+  // repository's branches.
+  const branchGitStatus = onPrimary && switchApi
+    ? resolveBranchPickerGitStatus({
+      directory: gitTarget!,
+      remoteOwner: Boolean(gitOwner?.federationTarget),
+      trackedProjectsAreOwners: isFederationViewerWindow(),
+      ownerWorkspaceDirectories: props.ownerWorkspaceDirectories,
+      trackedDirectories: props.trackedDirectories,
+    })
     : undefined;
   const branchOptions = useMemo(
-    () => buildLocalBranchPickerOptions(branch, branchDirectory),
-    [branch, branchDirectory],
+    () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
+    [branch, branchGitStatus],
   );
   // The owner's dirtyFiles already counts untracked files.
   const changedFiles = workingState?.dirtyFiles ?? 0;
@@ -572,10 +602,10 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           {note.text}
         </p>
       ) : null}
-      {commitPushApi && commitOpenFor === threadKey ? (
+      {commitPushApi && gitOwner && commitOpenFor === threadKey ? (
         <CommitPushDialog
           api={commitPushApi}
-          target={{ backend: props.thread.source, threadId: props.thread.id }}
+          target={gitOwner}
           turnActive={turnRunning}
           onClose={() => setCommitOpenFor(undefined)}
           onDone={(result) => {
@@ -719,10 +749,6 @@ export function dedupeLinkedProjectDirectories(
   return deduped;
 }
 
-function normalizeLinkedProjectPath(value: string): string {
-  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
 /**
  * Tracked projects a thread can still attach: each has a local path (a peer's
  * placeholder project has none here), and none is already one of the
@@ -741,14 +767,4 @@ export function listAttachableDirectories(
   return tracked.filter((directory) => directory.path !== undefined
     && directory.localAvailability !== "unconfigured"
     && !linkedPaths.has(normalizeLinkedProjectPath(directory.path)));
-}
-
-/** The tracked project at `path`, whose git status lists the branches. */
-function findTrackedDirectory(
-  tracked: readonly NavigationDirectoryView[] | undefined,
-  path: string,
-): NavigationDirectoryView | undefined {
-  const wanted = normalizeLinkedProjectPath(path);
-  return tracked?.find((directory) => directory.path !== undefined
-    && normalizeLinkedProjectPath(directory.path) === wanted);
 }
