@@ -198,4 +198,59 @@ describe("Run in terminal transcript UI actions", () => {
     expect(secondId).not.toBe(firstId);
     expect(result.current.pendingCommandBySession[secondId]?.command).toBe("echo after-close");
   });
+
+  it("ignores a closing live settled session when runInTerminal is called before async IPC broadcast", async () => {
+    let emitSessions!: (event: { sessions: Array<Record<string, unknown>> }) => void;
+    let resolveClose!: () => void;
+    const desktopApi = {
+      listIntegratedTerminals: vi.fn(async () => [
+        {
+          sessionId: "live-session-1",
+          threadKey: "codex:live-close",
+          cwd: "/w",
+          shell: "/bin/zsh",
+          panelHidden: false,
+          status: "running",
+          createdAt: 1,
+        },
+      ]),
+      onIntegratedTerminalSessions: vi.fn((cb: (event: { sessions: Array<Record<string, unknown>> }) => void) => {
+        emitSessions = cb;
+        return () => {};
+      }),
+      closeIntegratedTerminal: vi.fn(
+        () => new Promise<void>((resolve) => { resolveClose = resolve; }),
+      ),
+      setIntegratedTerminalPanelHidden: vi.fn(async () => undefined),
+    } as unknown as DesktopApi;
+
+    const { result } = renderHook(() => useIntegratedTerminals(desktopApi));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.sessions).toHaveLength(1);
+
+    // Close the settled live session and immediately click Run in terminal before the close IPC resolves/broadcasts.
+    act(() => {
+      result.current.closeTerminal({ threadKey: "codex:live-close", sessionId: "live-session-1" });
+      result.current.runInTerminal({ threadKey: "codex:live-close", command: "pnpm test", cwd: "/w" });
+    });
+
+    // Must spawn a brand-new pane rather than queueing onto the closing live-session-1.
+    expect(result.current.pendingCommandBySession["live-session-1"]).toBeUndefined();
+    const pendingEntries = Object.entries(result.current.pendingCommandBySession);
+    expect(pendingEntries).toHaveLength(1);
+    const [newSessionId, pendingCmd] = pendingEntries[0]!;
+    expect(newSessionId).not.toBe("live-session-1");
+    expect(pendingCmd.command).toBe("pnpm test");
+
+    // When the close IPC completes and broadcasts session removal, the new pane's command survives.
+    await act(async () => {
+      resolveClose();
+      emitSessions({ sessions: [] });
+      await Promise.resolve();
+    });
+    expect(result.current.pendingCommandBySession[newSessionId]?.command).toBe("pnpm test");
+    expect(result.current.panes.some((pane) => pane.sessionId === newSessionId)).toBe(true);
+  });
 });

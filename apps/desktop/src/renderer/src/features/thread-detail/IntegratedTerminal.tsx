@@ -133,6 +133,7 @@ export function IntegratedTerminal({
   onExitRef.current = onExit;
   const onAttachSnippetRef = useRef(onAttachSnippet);
   onAttachSnippetRef.current = onAttachSnippet;
+  const attachSnippetEnabled = Boolean(onAttachSnippet);
   const [hasSelection, setHasSelection] = useState(false);
   const hasSelectionRef = useRef(false);
   // `cwd` is a create-time hint only — main resolves it (falling back to the
@@ -173,6 +174,14 @@ export function IntegratedTerminal({
     if (!terminal) return;
     terminal.options.minimumContrastRatio = minimumContrastRatio(minimumContrast);
   }, [minimumContrast]);
+
+  useEffect(() => {
+    if (!attachSnippetEnabled) return;
+    const next = terminalRef.current?.hasSelection() ?? false;
+    if (next === hasSelectionRef.current) return;
+    hasSelectionRef.current = next;
+    setHasSelection(next);
+  }, [attachSnippetEnabled]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;

@@ -102,4 +102,23 @@ describe("run-in-terminal helpers", () => {
     // Must not scan all 4,005 scrollback rows: only trailing blanks + 120 logical lines (+ 1 wrapped row).
     expect(getLineCalls).toBeLessThanOrEqual(135);
   });
+
+  it("preserves trailing spaces on preceding physical rows of a soft-wrapped logical line", () => {
+    const rows = [
+      { isWrapped: false, raw: "git commit -m " },
+      { isWrapped: true, raw: "\"fix\"      " },
+    ];
+    const buffer = {
+      length: rows.length,
+      getLine: (index: number) => {
+        const row = rows[index]!;
+        return {
+          isWrapped: row.isWrapped,
+          translateToString: (trimRight?: boolean) => (trimRight ? row.raw.trimEnd() : row.raw),
+        };
+      },
+    };
+
+    expect(readTerminalBufferTail(buffer, 10)).toBe("git commit -m \"fix\"");
+  });
 });

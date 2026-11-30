@@ -215,7 +215,13 @@ export class TerminalReplay {
     const result = this.queue.then(() => {
       const text = sanitizePlainTerminalText(this.plainText());
       let start = Math.max(0, text.length - 64 * 1024);
-      if (/[\uDC00-\uDFFF]/.test(text[start] ?? "")) start++;
+      if (
+        start > 0
+        && /[\uDC00-\uDFFF]/.test(text[start] ?? "")
+        && /[\uD800-\uDBFF]/.test(text[start - 1] ?? "")
+      ) {
+        start++;
+      }
       return { data: text.slice(start), seq: this.parsedSeq, timestamp: this.updatedAt, truncated: start > 0 };
     });
     this.queue = result.then(() => undefined, () => undefined);

@@ -644,6 +644,18 @@ export class AcpAgentClient {
       lastPersistedFingerprint?: string;
     }
   >();
+  /** Maps `${sessionId}\0${toolCallId}` to the shared embedded-terminal binding for incremental updates. */
+  private readonly embeddedToolCallBindings = new Map<
+    string,
+    {
+      sessionId: string;
+      toolCallId: string;
+      terminalIds: string[];
+      title?: string;
+      kind?: string;
+      lastPersistedFingerprint?: string;
+    }
+  >();
   private readonly mcpBridge?: AcpMcpBridge;
   private readonly sessionFsHandlers = new Map<string, AcpClientRequestHandler>();
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
@@ -1548,6 +1560,7 @@ export class AcpAgentClient {
     this.openUrlElicitations.clear();
     this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
     this.embeddedTerminalToolCalls.clear();
+    this.embeddedToolCallBindings.clear();
     await this.clientTerminals.disposeAll().catch(() => undefined);
     await this.mcpBridge?.disposeAll().catch(() => undefined);
     this.grokBackgroundSessions.clear();
@@ -3947,25 +3960,30 @@ export class AcpAgentClient {
     const kind = typeof update.kind === "string" && update.kind.trim()
       ? update.kind.trim()
       : undefined;
+    let sharedBinding:
+      | {
+          sessionId: string;
+          toolCallId: string;
+          terminalIds: string[];
+          title?: string;
+          kind?: string;
+          lastPersistedFingerprint?: string;
+        }
+      | undefined;
     if (toolCallId) {
       // Share one mutable binding object across all terminalIds belonging to
       // the same tool call so multi-terminal tool calls keep every sibling
-      // terminal's output intact on later live/exit/release updates.
-      let sharedBinding:
-        | {
-            sessionId: string;
-            toolCallId: string;
-            terminalIds: string[];
-            title?: string;
-            kind?: string;
-            lastPersistedFingerprint?: string;
+      // terminal's output intact across incremental tool_call_update events
+      // and later live/exit/release updates.
+      const toolCallKey = `${sessionId}\0${toolCallId}`;
+      sharedBinding = this.embeddedToolCallBindings.get(toolCallKey);
+      if (!sharedBinding) {
+        for (const terminalId of terminalIds) {
+          const candidate = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
+          if (candidate && candidate.toolCallId === toolCallId) {
+            sharedBinding = candidate;
+            break;
           }
-        | undefined;
-      for (const terminalId of terminalIds) {
-        const candidate = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
-        if (candidate && candidate.toolCallId === toolCallId) {
-          sharedBinding = candidate;
-          break;
         }
       }
       if (!sharedBinding) {
@@ -3985,6 +4003,22 @@ export class AcpAgentClient {
           sharedBinding.terminalIds.push(terminalId);
         }
       }
+      this.embeddedToolCallBindings.delete(toolCallKey);
+      this.embeddedToolCallBindings.set(toolCallKey, sharedBinding);
+      while (this.embeddedToolCallBindings.size > 128) {
+        const oldestToolCallKey = this.embeddedToolCallBindings.keys().next().value;
+        if (typeof oldestToolCallKey !== "string") break;
+        const evicted = this.embeddedToolCallBindings.get(oldestToolCallKey);
+        this.embeddedToolCallBindings.delete(oldestToolCallKey);
+        if (evicted) {
+          for (const evictedTerminalId of evicted.terminalIds) {
+            const termKey = `${evicted.sessionId}\0${evictedTerminalId}`;
+            if (this.embeddedTerminalToolCalls.get(termKey) === evicted) {
+              this.embeddedTerminalToolCalls.delete(termKey);
+            }
+          }
+        }
+      }
       for (const terminalId of sharedBinding.terminalIds) {
         const key = `${sessionId}\0${terminalId}`;
         this.embeddedTerminalToolCalls.delete(key);
@@ -3996,12 +4030,15 @@ export class AcpAgentClient {
         }
       }
     }
-    return enrichAcpToolUpdateWithTerminalSnapshots(update, (terminalId) =>
-      this.clientTerminals.readRetainedTerminal(
-        sessionId,
-        terminalId,
-        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
-      ),
+    return enrichAcpToolUpdateWithTerminalSnapshots(
+      update,
+      (terminalId) =>
+        this.clientTerminals.readRetainedTerminal(
+          sessionId,
+          terminalId,
+          MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+        ),
+      sharedBinding?.terminalIds,
     );
   }
 
@@ -4200,6 +4237,11 @@ export class AcpAgentClient {
     for (const key of this.embeddedTerminalToolCalls.keys()) {
       if (key.startsWith(`${sessionId}\0`)) {
         this.embeddedTerminalToolCalls.delete(key);
+      }
+    }
+    for (const key of this.embeddedToolCallBindings.keys()) {
+      if (key.startsWith(`${sessionId}\0`)) {
+        this.embeddedToolCallBindings.delete(key);
       }
     }
     this.mcpBridge?.stopSessionCalls(sessionId);

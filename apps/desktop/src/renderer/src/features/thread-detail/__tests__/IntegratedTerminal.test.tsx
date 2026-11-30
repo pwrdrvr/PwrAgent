@@ -1204,6 +1204,54 @@ describe("IntegratedTerminal", () => {
     expect(onAttachSnippet.mock.calls[1]?.[0]).toContain("AssertionError: boom");
     expect(onAttachSnippet.mock.calls[1]?.[0]).not.toContain("\x1b");
   });
+
+  it("re-syncs hasSelection when selection changes while onAttachSnippet is undefined", async () => {
+    const onAttachSnippet = vi.fn();
+    const api = {
+      ...terminalApiStub(),
+      createIntegratedTerminal: vi.fn(async () => ({
+        sessionId: "session-snip-sync",
+        threadKey: "codex:thread-a",
+        cwd: "/repo/a",
+        shell: "/bin/zsh",
+      })),
+    };
+    const renderPane = (attach?: (snippet: string) => void) => (
+      <IntegratedTerminal
+        desktopApi={api}
+        threadKey="codex:thread-a"
+        sessionId="session-snip-sync"
+        label="zsh"
+        height={260}
+        onAttachSnippet={attach}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />
+    );
+
+    const view = render(renderPane(undefined));
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    const terminal = xtermState.instances[0]!;
+
+    // Select text while onAttachSnippet is temporarily undefined.
+    act(() => {
+      terminal.emitSelectionChange("selected while disabled");
+    });
+
+    // When onAttachSnippet becomes defined, button reflects the active selection.
+    view.rerender(renderPane(onAttachSnippet));
+    expect(screen.getByRole("button", { name: "Add selection to prompt" })).toBeInTheDocument();
+
+    // Clear selection while onAttachSnippet is undefined again.
+    view.rerender(renderPane(undefined));
+    act(() => {
+      terminal.emitSelectionChange("");
+    });
+
+    // When onAttachSnippet returns, button reflects the cleared selection.
+    view.rerender(renderPane(onAttachSnippet));
+    expect(screen.getByRole("button", { name: "Attach terminal output to prompt" })).toBeInTheDocument();
+  });
 });
 
 function mockAnimationFrames() {

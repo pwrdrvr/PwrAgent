@@ -581,4 +581,44 @@ describe("Agent terminal output inspection tools", () => {
       removeTempStateDbDir(temp.tempDir);
     }
   });
+
+  it("does not drop characters after a lone high surrogate when plain pagination reads with maxChars=1", async () => {
+    const fakeReplay = {
+      readPlain: async () => ({ data: "\uD800X", seq: 1, timestamp: 100, truncated: false }),
+      read: () => ({ frames: [], nextSeq: 1, truncated: false, hasMore: false }),
+      range: () => ({ firstSeq: 1, lastSeq: 1, firstTimestamp: 100, lastTimestamp: 100 }),
+    } as unknown as TerminalReplay;
+
+    const { source } = createFakeSource({
+      ownerInstanceId: "inst-lone-surrogate",
+      sessions: [makeSummary("term-lone", "codex:thread-a")],
+      replays: new Map([["term-lone", fakeReplay]]),
+    });
+    const reader = new TerminalOutputReader(source);
+
+    const page1 = await reader.read(THREAD_A, {
+      ownerInstanceId: "inst-lone-surrogate",
+      terminalId: "term-lone",
+      format: "plain",
+      maxChars: 1,
+    });
+    expect(page1.available).toBe(true);
+    if (!page1.available || page1.kind !== "screen_snapshot") return;
+    expect(page1.data).toBe("\uD800");
+    expect(page1.gap).toBe(false);
+    expect(page1.hasMore).toBe(true);
+
+    const page2 = await reader.read(THREAD_A, {
+      ownerInstanceId: "inst-lone-surrogate",
+      terminalId: "term-lone",
+      format: "plain",
+      cursor: page1.nextCursor ?? undefined,
+      maxChars: 1,
+    });
+    expect(page2.available).toBe(true);
+    if (!page2.available || page2.kind !== "screen_snapshot") return;
+    expect(page2.data).toBe("X");
+    expect(page2.gap).toBe(false);
+    expect(page2.hasMore).toBe(false);
+  });
 });

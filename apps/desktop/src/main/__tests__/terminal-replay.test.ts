@@ -99,6 +99,15 @@ describe("TerminalReplay", () => {
     expect(replay.read().frames[0]?.data).toContain("\x1b[32m");
     await replay.dispose();
   });
+
+  it("does not mark an untruncated plain screen as truncated when it starts with a lone low surrogate", async () => {
+    const replay = new TerminalReplay(80, 4);
+    vi.spyOn(replay as unknown as { plainText: () => string }, "plainText").mockReturnValue("\uDC00hello");
+    const plain = await replay.readPlain();
+    expect(plain.data).toBe("\uDC00hello");
+    expect(plain.truncated).toBe(false);
+    await replay.dispose();
+  });
 });
 
 // Operation budget for attach. A thread view remount attaches every pane of

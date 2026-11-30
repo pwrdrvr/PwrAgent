@@ -256,7 +256,11 @@ export class TerminalOutputReader {
     // A one-character budget cannot carry a surrogate pair. Skip it with an
     // explicit gap rather than split Unicode or return a stuck cursor.
     let gap = false;
-    if (end < screen.data.length && /[\uD800-\uDBFF]/.test(screen.data[end - 1] ?? "")) {
+    if (
+      end < screen.data.length
+      && /[\uD800-\uDBFF]/.test(screen.data[end - 1] ?? "")
+      && /[\uDC00-\uDFFF]/.test(screen.data[end] ?? "")
+    ) {
       if (end - offset > 1) {
         end -= 1;
       } else {

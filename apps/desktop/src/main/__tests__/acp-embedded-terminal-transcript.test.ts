@@ -13,6 +13,7 @@ import {
 import {
   enrichAcpToolUpdateWithTerminalSnapshots,
   extractAcpToolCallTerminalIds,
+  MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
 } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
@@ -426,6 +427,171 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
       await new Promise((resolve) => setTimeout(resolve, 20));
 
       expect(rolloutUpdates.length - beforeTicks).toBe(1);
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("preserves [output truncated] and signal notes within the 256 KiB budget without splitting surrogate pairs", () => {
+    const fullBudgetOutput = `${"🚀".repeat(2000)}${"Z".repeat(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - 4000)}`;
+    const truncatedSingle = enrichAcpToolUpdateWithTerminalSnapshots(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-cap-1",
+        content: [{ type: "terminal", terminalId: "term-cap-1" }],
+      },
+      () => ({
+        terminalId: "term-cap-1",
+        command: "dump",
+        args: [],
+        displayCommand: "dump",
+        cwd: "/repo",
+        output: fullBudgetOutput,
+        truncated: true,
+        exitStatus: { exitCode: null, signal: "SIGTERM" },
+        released: true,
+        updatedAt: 1,
+      }),
+    );
+    const singleOutput = String(truncatedSingle.output ?? "");
+    expect(singleOutput.startsWith("[output truncated]\n")).toBe(true);
+    expect(singleOutput.endsWith("[terminated by SIGTERM]")).toBe(true);
+    expect(singleOutput.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+
+    // Oversized output with truncated=false must also be marked truncated within budget.
+    const oversizedUntruncated = enrichAcpToolUpdateWithTerminalSnapshots(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-cap-2",
+        content: [{ type: "terminal", terminalId: "term-cap-2" }],
+      },
+      () => ({
+        terminalId: "term-cap-2",
+        command: "dump",
+        args: [],
+        displayCommand: "dump",
+        cwd: "/repo",
+        output: `${"A".repeat(100)}😀${"B".repeat(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES)}`,
+        truncated: false,
+        exitStatus: { exitCode: 0, signal: null },
+        released: true,
+        updatedAt: 2,
+      }),
+    );
+    const oversizedOutput = String(oversizedUntruncated.output ?? "");
+    expect(oversizedOutput.startsWith("[output truncated]\n")).toBe(true);
+    expect(oversizedOutput.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    expect(/^\[output truncated\]\n[\uDC00-\uDFFF]/.test(oversizedOutput)).toBe(false);
+
+    // Multi-terminal combined output exceeding 256 KiB preserves [output truncated] and stays bounded.
+    const combinedMulti = enrichAcpToolUpdateWithTerminalSnapshots(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-cap-multi",
+        content: [
+          { type: "terminal", terminalId: "t-a" },
+          { type: "terminal", terminalId: "t-b" },
+        ],
+      },
+      (id) => ({
+        terminalId: id,
+        command: id,
+        args: [],
+        displayCommand: id,
+        cwd: "/repo",
+        output: id === "t-a"
+          ? "A".repeat(200 * 1024)
+          : `${"😀".repeat(10)}${"B".repeat(200 * 1024)}`,
+        truncated: false,
+        exitStatus: { exitCode: 0, signal: null },
+        released: true,
+        updatedAt: 3,
+      }),
+    );
+    const combinedStr = String(combinedMulti.output ?? "");
+    expect(combinedStr.startsWith("[output truncated]\n")).toBe(true);
+    expect(combinedStr.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    expect(/^\[output truncated\]\n[\uDC00-\uDFFF]/.test(combinedStr)).toBe(false);
+  });
+
+  it("preserves sibling terminal outputs and exitCode across incremental multi-terminal tool_call_update events", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const children: FakeChild[] = [];
+    const terminalHost = new AcpClientTerminalHost({
+      spawn: () => {
+        const child = createFakeChild();
+        children.push(child);
+        return child;
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:embedded-incremental-multi",
+      store,
+      transport,
+      clientTerminalHost: terminalHost,
+      processExecutionMode: "full-access",
+    });
+
+    try {
+      await client.initialize();
+      const started = await client.startSession({ cwd: workspaceDir, executionMode: "full-access" });
+      const sessionId = started.sessionId;
+      const t1 = (await transport.emitRequest("terminal/create", {
+        sessionId, command: "step1", cwd: workspaceDir,
+      })) as { terminalId: string };
+      const t2 = (await transport.emitRequest("terminal/create", {
+        sessionId, command: "step2", cwd: workspaceDir,
+      })) as { terminalId: string };
+
+      // Initial tool_call references only t1.
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-inc-multi",
+        title: "Two-step command",
+        kind: "execute",
+        status: "in_progress",
+        content: [{ type: "terminal", terminalId: t1.terminalId }],
+      });
+
+      children[0]!.stdout.write("STEP1_FAILURE\n");
+      children[0]!.finish(2, null);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId: t1.terminalId });
+
+      // Incremental tool_call_update attaches only t2 for the same toolCallId.
+      children[1]!.stdout.write("STEP2_CLEANUP\n");
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-inc-multi",
+        status: "in_progress",
+        content: [{ type: "terminal", terminalId: t2.terminalId }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const midRead = client.readReplay(sessionId);
+      const midDetail = midRead.entries
+        .filter((entry) => entry.type === "activity")
+        .flatMap((entry) => entry.details)
+        .find((detail) => detail.kind === "command");
+      expect(midDetail?.command?.output).toContain("STEP1_FAILURE");
+      expect(midDetail?.command?.output).toContain("STEP2_CLEANUP");
+      expect(midDetail?.command?.exitCode).toBe(2);
+
+      // Subsequent t2 exit broadcast must still keep t1 output and failing exitCode 2.
+      children[1]!.finish(0, null);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId: t2.terminalId });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const finalRead = client.readReplay(sessionId);
+      const finalDetail = finalRead.entries
+        .filter((entry) => entry.type === "activity")
+        .flatMap((entry) => entry.details)
+        .find((detail) => detail.kind === "command");
+      expect(finalDetail?.command?.output).toContain("STEP1_FAILURE");
+      expect(finalDetail?.command?.output).toContain("STEP2_CLEANUP");
+      expect(finalDetail?.command?.exitCode).toBe(2);
     } finally {
       await client.dispose();
       db.close();

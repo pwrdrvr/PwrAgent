@@ -247,7 +247,7 @@ export function readTerminalBufferTail(
     let current = buffer.getLine(index);
     let logicalChars = 0;
     while (current) {
-      const text = current.translateToString(true);
+      const text = current.translateToString(wrappedParts.length === 0);
       wrappedParts.push(text);
       logicalChars += text.length;
       if (!current.isWrapped || index === 0 || logicalChars >= charBudget) {

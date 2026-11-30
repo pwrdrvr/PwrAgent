@@ -56,6 +56,7 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const [selectedByThread, setSelectedByThread] = useState<Record<string, string>>({});
   const [pendingCommandBySession, setPendingCommandBySession] = useState<Record<string, PendingTerminalCommand>>({});
   const nextCommandIdRef = useRef(0);
+  const closingSessionIdsRef = useRef<Set<string>>(new Set());
   const localRef = useRef(localPanes);
   localRef.current = localPanes;
   const sessionsRef = useRef(sessions);
@@ -66,12 +67,25 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   useEffect(() => {
     let cancelled = false;
     let broadcastApplied = false;
+    const pruneClosing = (nextSessions: IntegratedTerminalSessionSummary[]) => {
+      if (closingSessionIdsRef.current.size === 0) return;
+      const present = new Set(nextSessions.map((session) => session.sessionId));
+      for (const closingId of closingSessionIdsRef.current) {
+        if (!present.has(closingId)) {
+          closingSessionIdsRef.current.delete(closingId);
+        }
+      }
+    };
     const unsubscribe = desktopApi?.onIntegratedTerminalSessions?.((event) => {
       broadcastApplied = true;
+      pruneClosing(event.sessions);
       setSessions(event.sessions);
     });
     void desktopApi?.listIntegratedTerminals?.().then((next) => {
-      if (!cancelled && !broadcastApplied) setSessions(next);
+      if (!cancelled && !broadcastApplied) {
+        pruneClosing(next);
+        setSessions(next);
+      }
     }).catch(() => undefined);
     return () => { cancelled = true; unsubscribe?.(); };
   }, [desktopApi]);
@@ -127,7 +141,9 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
     return sessionId;
   }, [selectTerminal]);
   const setHidden = useCallback((threadKey: string, hidden: boolean, cwd?: string, remote?: IntegratedTerminalPaneRemote) => {
-    const currentSessions = sessionsRef.current;
+    const currentSessions = sessionsRef.current.filter(
+      (session) => !closingSessionIdsRef.current.has(session.sessionId),
+    );
     const currentLocal = localRef.current;
     const group = currentSessions.filter((session) => session.threadKey === threadKey && session.remote?.instanceId === remote?.instanceId);
     const pending = Object.values(currentLocal).filter((pane) => pane.threadKey === threadKey && pane.remote?.instanceId === remote?.instanceId);
@@ -156,7 +172,9 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
     const { threadKey, command, cwd, remote } = request;
     if (!command.trim()) return;
     const remoteInstanceId = remote?.instanceId;
-    const currentSessions = sessionsRef.current;
+    const currentSessions = sessionsRef.current.filter(
+      (session) => !closingSessionIdsRef.current.has(session.sessionId),
+    );
     const currentLocal = localRef.current;
     const currentPanes: IntegratedTerminalPane[] = [
       ...currentSessions.map((session) => ({
@@ -213,6 +231,7 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const closeTerminal = useCallback((pane: { threadKey: string; sessionId?: string }) => {
     if (!pane.sessionId) return;
     const sessionId = pane.sessionId;
+    closingSessionIdsRef.current.add(sessionId);
     if (sessionId in localRef.current) {
       const updated = { ...localRef.current };
       delete updated[sessionId];
@@ -229,7 +248,9 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
       delete next[sessionId];
       return next;
     });
-    void desktopApi?.closeIntegratedTerminal?.({ sessionId });
+    void Promise.resolve(desktopApi?.closeIntegratedTerminal?.({ sessionId })).catch(() => {
+      closingSessionIdsRef.current.delete(sessionId);
+    });
   }, [desktopApi]);
   const renameTerminal = useCallback((sessionId: string, name: string) => {
     void desktopApi?.renameIntegratedTerminal?.({ sessionId, name });

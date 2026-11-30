@@ -333,31 +333,80 @@ export function extractAcpToolCallTerminalIds(
   return ids;
 }
 
+const ACP_TERMINAL_TRUNCATED_MARKER = "[output truncated]";
+const ACP_TERMINAL_TRUNCATED_PREFIX = `${ACP_TERMINAL_TRUNCATED_MARKER}\n`;
+
+function sliceBoundedTailText(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (maxChars <= 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  if (text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  let start = text.length - maxChars;
+  if (
+    start > 0
+    && /[\uDC00-\uDFFF]/.test(text[start] ?? "")
+    && /[\uD800-\uDBFF]/.test(text[start - 1] ?? "")
+  ) {
+    start += 1;
+  }
+  return { text: text.slice(start), truncated: true };
+}
+
 function formatRetainedAcpTerminalOutput(
   snapshot: AcpRetainedTerminalSnapshot,
+  maxChars: number = MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
 ): string | undefined {
-  let output = snapshot.output;
-  if (output.length > MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
-    let start = output.length - MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES;
-    if (/[\uDC00-\uDFFF]/.test(output[start] ?? "")) start += 1;
-    output = output.slice(start);
+  let body = snapshot.output;
+  let truncated = snapshot.truncated;
+  if (body.startsWith(ACP_TERMINAL_TRUNCATED_PREFIX)) {
+    body = body.slice(ACP_TERMINAL_TRUNCATED_PREFIX.length);
+    truncated = true;
+  } else if (body === ACP_TERMINAL_TRUNCATED_MARKER) {
+    body = "";
+    truncated = true;
   }
-  if (snapshot.truncated && !output.startsWith("[output truncated]")) {
-    output = output ? `[output truncated]\n${output}` : "[output truncated]";
-  }
-  if (snapshot.exitStatus?.signal && snapshot.exitStatus.exitCode === null) {
-    const signalNote = `[terminated by ${snapshot.exitStatus.signal}]`;
-    if (!output) {
-      output = signalNote;
-    } else if (!output.includes(signalNote)) {
-      output = appendBoundedTailText(
-        output,
-        output.endsWith("\n") ? signalNote : `\n${signalNote}`,
-        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
-      );
+  const signalNote = snapshot.exitStatus?.signal && snapshot.exitStatus.exitCode === null
+    ? `[terminated by ${snapshot.exitStatus.signal}]`
+    : undefined;
+  const includeSignalNote = Boolean(signalNote && !body.includes(signalNote));
+  const suffixFor = (content: string): string => {
+    if (!includeSignalNote || !signalNote) return "";
+    if (!content) return signalNote;
+    return content.endsWith("\n") ? signalNote : `\n${signalNote}`;
+  };
+
+  if (!truncated) {
+    const suffix = suffixFor(body);
+    if (body.length + suffix.length <= maxChars) {
+      const result = `${body}${suffix}`;
+      return result.length > 0 ? result : undefined;
     }
+    truncated = true;
   }
-  return output.length > 0 ? output : undefined;
+
+  if (body.length === 0) {
+    const combined = includeSignalNote && signalNote
+      ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
+      : ACP_TERMINAL_TRUNCATED_MARKER;
+    return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  }
+
+  const suffix = suffixFor(body);
+  const bodyBudget = Math.max(0, maxChars - ACP_TERMINAL_TRUNCATED_PREFIX.length - suffix.length);
+  if (bodyBudget === 0) {
+    const fallback = includeSignalNote && signalNote
+      ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
+      : ACP_TERMINAL_TRUNCATED_MARKER;
+    return fallback.length <= maxChars ? fallback : fallback.slice(0, maxChars);
+  }
+  const slicedBody = sliceBoundedTailText(body, bodyBudget).text;
+  const finalSuffix = suffixFor(slicedBody);
+  return `${ACP_TERMINAL_TRUNCATED_PREFIX}${slicedBody}${finalSuffix}`;
 }
 
 /**
@@ -368,8 +417,11 @@ function formatRetainedAcpTerminalOutput(
 export function enrichAcpToolUpdateWithTerminalSnapshots(
   update: Record<string, unknown>,
   resolveTerminal: (terminalId: string) => AcpRetainedTerminalSnapshot | undefined,
+  boundTerminalIds?: readonly string[],
 ): Record<string, unknown> {
-  const terminalIds = extractAcpToolCallTerminalIds(update);
+  const terminalIds = boundTerminalIds && boundTerminalIds.length > 0
+    ? boundTerminalIds
+    : extractAcpToolCallTerminalIds(update);
   if (terminalIds.length === 0) {
     return update;
   }
@@ -384,13 +436,24 @@ export function enrichAcpToolUpdateWithTerminalSnapshots(
   const formattedOutputs = snapshots
     .map((snapshot) => formatRetainedAcpTerminalOutput(snapshot))
     .filter((value): value is string => value !== undefined);
-  const combinedOutput = formattedOutputs.length > 0
-    ? appendBoundedTailText(
-        undefined,
-        formattedOutputs.join("\n"),
-        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
-      )
-    : undefined;
+  let combinedOutput: string | undefined;
+  if (formattedOutputs.length === 1) {
+    combinedOutput = formattedOutputs[0];
+  } else if (formattedOutputs.length > 1) {
+    const joined = formattedOutputs.join("\n");
+    if (joined.length <= MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
+      combinedOutput = joined;
+    } else {
+      const tailBudget = Math.max(
+        0,
+        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - ACP_TERMINAL_TRUNCATED_PREFIX.length,
+      );
+      const tail = sliceBoundedTailText(joined, tailBudget).text;
+      combinedOutput = tail.startsWith(ACP_TERMINAL_TRUNCATED_MARKER)
+        ? tail
+        : `${ACP_TERMINAL_TRUNCATED_PREFIX}${tail}`;
+    }
+  }
   const enriched: Record<string, unknown> = { ...update };
   if (!readAcpToolCommand(update) && first.displayCommand) {
     enriched.command = first.displayCommand;
