@@ -540,6 +540,7 @@ async function listInstanceBackends(
             // the UI's mapping rather than making callers guess a model ID.
             modelOptions: models,
             ...(defaultModel ? { defaultModel } : {}),
+            ...(summary.executionModes?.length ? { executionModes: summary.executionModes } : {}),
           };
         }),
     };

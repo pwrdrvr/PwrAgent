@@ -1231,3 +1231,92 @@ describe("thread to-do dispatch provenance", () => {
     expect(sendThreadTodoMessage).toHaveBeenCalledWith(request);
   });
 });
+
+describe("thread to-do peer start access resolution", () => {
+  const modeEntries = (...available: Array<"default" | "auto" | "full-access">) =>
+    (["default", "auto", "full-access"] as const).map((mode) => ({ mode, label: mode, available: available.includes(mode) }));
+
+  function setupPeerAccess(params: {
+    sourceMode: "default" | "auto" | "full-access";
+    cardMode?: "default" | "auto" | "full-access";
+    peerModes?: Array<"default" | "auto" | "full-access">;
+  }) {
+    const { registry } = fakeRegistry({
+      model: "gpt-6.1-sol",
+      reasoningEffort: "high",
+      executionMode: params.sourceMode,
+    });
+    const federation = vi.fn<PwrAgentFederationHandler>(async (request) =>
+      request.operation === "list_instance_projects"
+        ? {
+            ok: true,
+            data: {
+              instanceId: "peer",
+              instanceLabel: "M5 Max",
+              isLocal: false,
+              complete: true,
+              projects: [{ key: "peer-repo", label: "repo", path: "/peer/repo", kind: "directory", hasLaunchpad: true, backend: "claude" }],
+              ...(params.peerModes
+                ? {
+                    backends: [{
+                      backend: "claude",
+                      label: "Claude",
+                      models: ["opus"],
+                      executionModes: modeEntries(...params.peerModes),
+                    }],
+                  }
+                : {}),
+            } as ListInstanceProjectsResult,
+          }
+        : {
+            ok: true,
+            data: {
+              backend: "claude",
+              threadId: "peer-thread",
+              isLocal: false,
+              instanceId: "peer",
+              instanceLabel: "M5 Max",
+            } as CreateInstanceThreadResult,
+          });
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      federation,
+    });
+    const run = () => runners.startThreadOnInstance!({
+      instanceId: "peer",
+      sourceBackend: "codex",
+      sourceThreadId: "source-thread",
+      project: { key: "local-repo", label: "repo", path: "/local/repo" },
+      crossProject: false,
+      todo: CARD,
+      modelSettings: { backend: "claude", model: "opus" },
+      action: {
+        type: "start_thread",
+        prompt: "Go",
+        ...(params.cardMode ? { executionMode: params.cardMode } : {}),
+      },
+    });
+    const createdArgs = () => federation.mock.calls
+      .map(([request]) => request)
+      .find((request) => request.operation === "create_instance_thread")?.args;
+    return { run, createdArgs };
+  }
+
+  it("lowers an inherited mode that the peer provider lacks to Default Access, matching the card", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "auto", peerModes: ["default", "full-access"] });
+    await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(createdArgs()).toMatchObject({ executionMode: "default" });
+  });
+
+  it("refuses a card mode that the peer provider does not offer", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "default", cardMode: "full-access", peerModes: ["default", "auto"] });
+    await expect(run()).rejects.toThrow("Claude does not offer Full Access. Choose one of its modes.");
+    expect(createdArgs()).toBeUndefined();
+  });
+
+  it("passes through the card mode when an older peer omits executionModes", async () => {
+    const { run, createdArgs } = setupPeerAccess({ sourceMode: "default", cardMode: "full-access" });
+    await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(createdArgs()).toMatchObject({ executionMode: "full-access" });
+  });
+});

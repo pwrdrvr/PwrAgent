@@ -1126,6 +1126,7 @@ export function createThreadTodoRunners(params: {
             // repository the card's project clones.
             const localProjects = listLocalProjects();
             const candidates: ListInstanceProjectsResult["projects"] = [];
+            let peerBackends: ListInstanceProjectsResult["backends"];
             const cursors = new Set<string>();
             let cursor: string | undefined;
             let projects: ListInstanceProjectsResult;
@@ -1140,6 +1141,7 @@ export function createThreadTodoRunners(params: {
               if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
                 throw new Error("The peer project listing is not complete and cannot be continued.");
               }
+              peerBackends ??= projects.backends;
               candidates.push(...projects.projects);
               if (projects.complete) break;
               cursor = projects.nextCursor!;
@@ -1156,6 +1158,30 @@ export function createThreadTodoRunners(params: {
                 ? `${projects.instanceLabel} has no checkout of ${repository} (${project.label} here).`
                 : `${projects.instanceLabel} has no project named ${project.label}.`);
             }
+            const peerProject = candidates.find((entry) => entry.key === counterpart.key);
+            const peerDestinationBackend = destinationSettings?.backend ?? peerProject?.backend;
+            const peerBackend = peerDestinationBackend
+              ? peerBackends?.find((entry) => entry.backend === peerDestinationBackend)
+              : undefined;
+            // Peer starts carry PwrAgent execution modes only, checked against
+            // the peer's catalog with the same rules the card shows.
+            const peerAccess = peerDestinationBackend && peerBackend?.executionModes?.length
+              ? resolveThreadTodoStartAccess({
+                  card: action.executionMode ? { executionMode: action.executionMode } : {},
+                  sourceBackend,
+                  sourceExecutionMode: source.executionMode,
+                  destination: {
+                    kind: peerBackend.backend,
+                    label: peerBackend.label,
+                    executionModes: peerBackend.executionModes,
+                  },
+                  destinationBackend: peerDestinationBackend,
+                })
+              : undefined;
+            if (peerAccess?.status === "refused") {
+              throw new ThreadTodoError("invalid_arguments", peerAccess.message);
+            }
+            const executionMode = peerAccess?.executionMode ?? action.executionMode ?? source.executionMode;
             // create_instance_thread's signed shape carries no steps, so a
             // peer that answers threadTodos.raisePlan gets them right after
             // the start; the thread's first tool call comes seconds later.
@@ -1185,7 +1211,7 @@ export function createThreadTodoRunners(params: {
                 instanceId,
                 projectKey: counterpart.key,
                 input: peerPrompt,
-                executionMode: action.executionMode ?? source.executionMode,
+                executionMode,
                 ...(destinationSettings
                   ? {
                       backend: destinationSettings.backend,
