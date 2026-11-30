@@ -169,23 +169,26 @@ describe("AutoCompactionSettings", () => {
       model: fc.constantFrom("*", "gemini-*", "gpt-*", "claude-*", "gpt-5.4", "gemini-4-neon"),
       enabled: fc.boolean(),
     });
+    const backends = ["codex", "claude", "acp:antigravity", "acp:gemini", "acp:opencode"] as const;
     fc.assert(fc.property(
       fc.array(ruleArb, { maxLength: 6 }),
-      fc.constantFrom("codex", "claude", "acp:antigravity", "acp:gemini", "acp:opencode"),
-      (saved, backendId) => {
-        const visible = autoCompactionRulesForProvider(saved, backendId);
-        const ownModels = new Set(saved.filter((rule) => rule.provider === backendId).map((rule) => rule.model));
-        for (const model of ownModels) {
-          expect(visible.some((rule) => rule.provider === backendId && rule.model === model)).toBe(true);
-        }
-        for (const rule of visible) {
-          expect(rule.provider === backendId || rule.provider === "*").toBe(true);
-          if (rule.provider === "*") {
-            expect(ownModels.has(rule.model)).toBe(false);
+      (saved) => {
+        for (const backendId of backends) {
+          const visible = autoCompactionRulesForProvider(saved, backendId);
+          const ownModels = new Set(saved.filter((rule) => rule.provider === backendId).map((rule) => rule.model));
+          for (const model of ownModels) {
+            expect(visible.some((rule) => rule.provider === backendId && rule.model === model)).toBe(true);
           }
-        }
-        if (saved.length === 0 && backendId !== "acp:antigravity") {
-          expect(visible).toEqual([]);
+          for (const rule of visible) {
+            expect(rule.provider === backendId || rule.provider === "*").toBe(true);
+            if (rule.provider === "*") {
+              expect(ownModels.has(rule.model)).toBe(false);
+            }
+            if (rule.source === "builtin" || rule.overridesBuiltin) {
+              expect(rule.provider).toBe(backendId);
+              expect(backendId).toBe("acp:antigravity");
+            }
+          }
         }
       },
     ), { numRuns: 5 });

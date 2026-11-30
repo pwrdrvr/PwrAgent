@@ -122,4 +122,18 @@ describe("auto-compaction rules", () => {
       },
     ));
   });
+
+  it("never leaks built-in defaults onto providers other than Antigravity regardless of saved rules", () => {
+    fc.assert(fc.property(
+      fc.array(ruleArb, { maxLength: 8 }),
+      fc.constantFrom("codex", "claude", "acp:gemini", "acp:opencode"),
+      fc.constantFrom("gemini-4-neon", "gemini-3-pro", "gpt-5", "claude-sonnet-5-5"),
+      (saved, backend, model) => {
+        const matched = matchAutoCompactionRule(effectiveAutoCompactionRules(saved), { backend, model });
+        if (!matched) return;
+        expect(matched.source).not.toBe("builtin");
+        expect(matched.overridesBuiltin).not.toBe(true);
+      },
+    ));
+  });
 });
