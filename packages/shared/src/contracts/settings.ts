@@ -2854,11 +2854,17 @@ export type WaitForDesktopProfileAliveRequest = {
    *  Caller should set it tight enough that a UI hang doesn't
    *  feel broken (the wizard's Done screen is showing). */
   timeoutMs?: number;
+  /** When true, wait until the target profile's main window reports
+   *  that its renderer is ready, avoiding any blind post-heartbeat sleep. */
+  waitForRendererReady?: boolean;
 };
 
 export type WaitForDesktopProfileAliveResponse = {
   profile: string;
   alive: boolean;
+  /** True when the target profile's runtime marker confirmed that its
+   *  main window became visible / finished loading. */
+  rendererReady?: boolean;
   /** How long we waited before the marker showed up (or the
    *  timeout fired). For telemetry / debugging only. */
   waitedMs: number;
@@ -2902,6 +2908,22 @@ export type GraduateDesktopBootstrapConfigToProfileResponse = {
    *  it (a no-op graduation is always recoverable). */
   reason?: "not-bootstrap-mode" | "no-bootstrap-config";
   targetProfile: string;
+};
+
+export type ActivateGraduatedBootstrapProfileRequest = {
+  profile: string;
+};
+
+export type ActivateGraduatedBootstrapProfileResponse = {
+  profile: string;
+  /**
+   * - `activated`: bootstrap graduated in-process into `profile` and the main
+   *   window is reloading directly into the active profile.
+   * - `focused-existing`: another live PwrAgent instance already owns
+   *   `profile` and was asked to focus its window.
+   * - `not-bootstrap-mode`: the process is already running an active profile.
+   */
+  status: "activated" | "focused-existing" | "not-bootstrap-mode";
 };
 
 export type DeleteDesktopPwrAgentProfileRequest = {

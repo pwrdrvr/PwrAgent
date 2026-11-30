@@ -11147,6 +11147,10 @@ export function getDesktopAppServerService(): DesktopAppServerService {
   return appServerService;
 }
 
+export function disposeDesktopAppServerService(): void {
+  appServerService = undefined as unknown as DesktopAppServerService;
+}
+
 /**
  * Test seam: swap in a fresh owner service so no test sees PR registries,
  * caches or budgets an earlier test left behind. Run

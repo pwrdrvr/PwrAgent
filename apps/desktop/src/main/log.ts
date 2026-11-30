@@ -197,6 +197,15 @@ export function resolveMainLogFileNameForProfile(profileName: string): string {
   return `profile-${profileName}.main.log`;
 }
 
+export function switchMainLogProfile(profileName: string): void {
+  if (!initialized || !electronLog.transports?.file) {
+    return;
+  }
+  electronLog.transports.file.fileName = resolveMainLogFileNameForProfile(
+    profileName,
+  );
+}
+
 export function getMainLogFilePath(): string | undefined {
   try {
     return electronLog.transports?.file?.getFile().path;

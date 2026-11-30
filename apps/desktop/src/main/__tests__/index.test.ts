@@ -374,6 +374,7 @@ vi.mock("../shell/window", () => ({
   isFederationWindowWebContents: vi.fn(() => false),
   listRearmableHotCpuProfiles: listRearmableHotCpuProfilesMock,
   rearmHotCpuProfile: rearmHotCpuProfileMock,
+  rebindWindowConfigStoreSubscriptions: vi.fn(),
   stopWindowDiagnostics: stopWindowDiagnosticsMock,
   syncHotCpuProfilersFromSettings: vi.fn(),
 }));
@@ -653,6 +654,7 @@ vi.mock("../log", () => ({
   getMainLogFilePath: vi.fn(() => "/tmp/profile-dev.main.log"),
   initializeMainLogger: initializeMainLoggerMock,
   resolveMainLogProfileName: resolveMainLogProfileNameMock,
+  switchMainLogProfile: vi.fn(),
   getMainLogger: vi.fn(() => ({
     info: mainLogInfoMock,
     warn: mainLogWarnMock,
@@ -692,12 +694,14 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
 }; return { ...mocked, initializeDesktopFederationRuntime: mocked.getDesktopFederationRuntime, getExistingDesktopFederationRuntime: mocked.getDesktopFederationRuntime }; });
 
 vi.mock("../runtime-messaging-lease", () => { const mocked = {
+  disposeRuntimeMessagingLeaseCoordinator: vi.fn(),
   getRuntimeMessagingLeaseCoordinator: getRuntimeMessagingLeaseCoordinatorMock,
   getExistingRuntimeMessagingLeaseCoordinator:
     getExistingRuntimeMessagingLeaseCoordinatorMock,
 }; return { ...mocked, initializeRuntimeMessagingLeaseCoordinator: mocked.getRuntimeMessagingLeaseCoordinator }; });
 
 vi.mock("../runtime-federation-lease", () => { const mocked = {
+  disposeRuntimeFederationLeaseCoordinator: vi.fn(),
   getRuntimeFederationLeaseCoordinator: getRuntimeFederationLeaseCoordinatorMock,
   getExistingRuntimeFederationLeaseCoordinator:
     getExistingRuntimeFederationLeaseCoordinatorMock,
@@ -708,6 +712,7 @@ vi.mock("../state/app-state", () => ({
   hadExistingAppStateDatabase: vi.fn(() => true),
   getAppStateDb: vi.fn(() => ({ raw: { prepare: () => ({ all: () => [] }) }, getMeta: () => undefined })),
   disposeAppState: disposeAppStateMock,
+  markProfileRendererReady: vi.fn(),
   stopProfileRuntimeHeartbeatRefresh: stopProfileRuntimeHeartbeatRefreshMock,
   isAppStateInitialized: isAppStateInitializedMock,
   getAppOverlayStore: vi.fn(() => ({
@@ -757,7 +762,12 @@ vi.mock("../profile", () => ({
   resolvePwragentRoot: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root")),
   PWRAGENT_PROFILE_AUTO_CREATE_ENV: "PWRAGENT_PROFILE_AUTO_CREATE",
   buildDockProfileSnapshot: buildDockProfileSnapshotMock,
+  findLiveProfileRuntimeMarkers: vi.fn(() => []),
+  requestProfileInstanceFocus: vi.fn(() => false),
+  resolveActiveProfileDir: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", "default")),
   resolveActiveProfileName: resolveActiveProfileNameMock,
+  resolveProfileDir: vi.fn((name: string) => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", name)),
+  setActiveProfileNameForBootstrapGraduation: vi.fn((name: string) => name),
   getProcessRuntimeIdentity: () => ({ instanceId: "runtime-v2-startup-fixture", startedAt: 1 }),
   isProfileRuntimeIdentityLive: vi.fn(() => false),
   startProfileFocusRequestWatcher: startProfileFocusRequestWatcherMock,
