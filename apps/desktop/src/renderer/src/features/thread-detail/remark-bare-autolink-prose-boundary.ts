@@ -59,7 +59,8 @@ const MAX_REPARSES = 16;
  */
 export function remarkBareAutolinkProseBoundary(this: MarkdownProcessor) {
   return (tree: MdastNode, file: unknown): void => {
-    const source = String(file);
+    // Positions start after a byte-order mark, so drop it to compare offsets.
+    const source = String(file).replace(/^\uFEFF/, "");
     if (!PROSE_URL_TERMINATOR.test(source)) {
       return;
     }
@@ -119,7 +120,8 @@ function countBelow(sorted: readonly number[], value: number): number {
 }
 
 function endTokenizedLinks(parser: MarkdownProcessor, tree: MdastNode, source: string): void {
-  const marks: number[] = [];
+  const marked = new Set<number>();
+  let marks: number[] = [];
   let markers: number[] = [];
   let current = tree;
   let text = source;
@@ -128,12 +130,12 @@ function endTokenizedLinks(parser: MarkdownProcessor, tree: MdastNode, source: s
     collectTerminatorOffsets(current, text, found);
     const added = found
       .map((offset) => offset - countBelow(markers, offset))
-      .filter((offset) => !marks.includes(offset));
+      .filter((offset) => !marked.has(offset));
     if (added.length === 0) {
       break;
     }
-    marks.push(...new Set(added));
-    marks.sort((a, b) => a - b);
+    added.forEach((offset) => marked.add(offset));
+    marks = [...marked].sort((a, b) => a - b);
     markers = marks.map((mark, index) => mark + index);
     text = marks
       .map((mark, index) => source.slice(marks[index - 1] ?? 0, mark))

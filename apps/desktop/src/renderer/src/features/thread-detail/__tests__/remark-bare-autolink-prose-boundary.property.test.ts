@@ -206,4 +206,28 @@ describe("remarkBareAutolinkProseBoundary", () => {
     expect(serialize(tree)).toBe(`root(${expected})`);
     expect(positionErrors(tree, text)).toEqual([]);
   });
+
+  it("ends a link in a document that starts with a byte-order mark", () => {
+    const text = "\uFEFF请看https://example.com/docs，然后";
+    const tree = withBoundary(text);
+    expect(serialize(tree)).toBe("root(paragraph(请看<https://example.com/docs|https://example.com/docs>，然后))");
+    // Positions count from after the mark, as GFM's own do.
+    expect(positionErrors(tree, text.slice(1))).toEqual([]);
+  });
+
+  // Container prefixes shift columns; each paragraph is one line so its text
+  // nodes span their own source.
+  it.each([
+    ["a quote", "> 引用https://example.com/x，好\n>\n> **再https://example.com/y**。"],
+    ["a list", "- 项https://example.com/x，好\n- 二**https://example.com/y**。\n  1. 三https://example.com/z，好"],
+    ["a table", "| 链接 | 说明 |\n| --- | --- |\n| 看https://example.com/x，好 | **https://example.com/y**。 |"],
+  ])("maps positions back inside %s", (_name, text) => {
+    const tree = withBoundary(text);
+    expect(links(tree).map((link) => link.url)).toEqual([
+      "https://example.com/x",
+      "https://example.com/y",
+      ...text.includes("/z") ? ["https://example.com/z"] : [],
+    ]);
+    expect(positionErrors(tree, text)).toEqual([]);
+  });
 });
