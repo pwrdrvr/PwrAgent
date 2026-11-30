@@ -269,6 +269,7 @@ export function addUsageLineToSummary(
     backend: summary.backend,
     ...(summary.hasAssumedPricing || (line.priceStatus === "priced" && line.pricingCatalogId === OPENROUTER_ASSUMED_PRICING_CATALOG_ID)
       ? { hasAssumedPricing: true as const } : {}),
+    ...(summary.omittedSubAgentCount ? { omittedSubAgentCount: summary.omittedSubAgentCount } : {}),
     cachedInputTokens: summary.cachedInputTokens + line.cachedInputTokens,
     currency: summary.currency,
     inputTokens: summary.inputTokens + line.inputTokens,

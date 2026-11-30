@@ -267,4 +267,61 @@ describe("ThreadFamilyPricingCard", () => {
       delete (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget;
     }
   });
+
+  it("marks family and member totals as partial when Antigravity sub-agents are omitted upstream", async () => {
+    const antigravityFamily: ReadThreadFamilyPricingResponse = {
+      readAt: family.readAt,
+      members: [
+        member("parent", 1_367_000, { backend: "acp:antigravity", self: true, omittedSubAgentCount: 1 }),
+        member("child", 500_000, { backend: "acp:antigravity", title: "Follow-up", omittedSubAgentCount: 2 }),
+      ],
+    };
+    render(
+      <ThreadLinkProvider onShowThread={vi.fn()} threads={[]}>
+        <ThreadFamilyPricingCard
+          desktopApi={{ readThreadFamilyPricing: async () => antigravityFamily }}
+          backend="acp:antigravity"
+          threadId="parent"
+          subThreadCount={1}
+        />
+      </ThreadLinkProvider>,
+    );
+
+    expect(await screen.findByText("$1.87+")).toBeInTheDocument();
+    expect(screen.getByText("sub-threads $0.50+")).toBeInTheDocument();
+    expect(screen.getByText("Excludes 3 Antigravity sub-agents (not reported over ACP)")).toBeInTheDocument();
+    expect(screen.getByText("Excludes Antigravity sub-agents")).toBeInTheDocument();
+    expect(screen.getByText("This thread").closest(".thread-family-pricing__row")).toHaveTextContent("$1.37+");
+    expect(screen.getByRole("button", { name: /Follow-up/ })).toHaveTextContent("$0.50+");
+  });
+
+  it("marks folded sub-thread subtotals partial when a folded Antigravity sub-thread omits sub-agents", async () => {
+    const foldedAntigravity: ReadThreadFamilyPricingResponse = {
+      readAt: family.readAt,
+      members: [
+        member("parent", 1_840_000, { backend: "acp:antigravity", self: true }),
+        member("c1", 920_000, { backend: "acp:antigravity" }),
+        member("c2", 610_000, { backend: "acp:antigravity" }),
+        member("c3", 330_000, { backend: "acp:antigravity" }),
+        member("c4", 160_000, { backend: "acp:antigravity" }),
+        member("folded-1", 50_000, { backend: "acp:antigravity", omittedSubAgentCount: 1 }),
+        member("folded-2", 30_000, { backend: "acp:antigravity" }),
+      ],
+    };
+    render(
+      <ThreadLinkProvider onShowThread={vi.fn()} threads={[]}>
+        <ThreadFamilyPricingCard
+          desktopApi={{ readThreadFamilyPricing: async () => foldedAntigravity }}
+          backend="acp:antigravity"
+          threadId="parent"
+          subThreadCount={6}
+        />
+      </ThreadLinkProvider>,
+    );
+
+    expect(await screen.findByText("$3.94+")).toBeInTheDocument();
+    expect(screen.getByText("sub-threads $2.10+")).toBeInTheDocument();
+    const fold = screen.getByRole("button", { name: /2 more sub-threads/ });
+    expect(fold).toHaveTextContent("$0.080+");
+  });
 });

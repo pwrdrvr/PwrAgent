@@ -295,6 +295,7 @@ type ThreadSpendRead = ThreadPricingReadParams & {
 
 type ThreadPricingLedgerRead = {
   lines: ThreadUsageLineRecord[];
+  omittedSubAgentCount?: number;
   summaries: ThreadPricingSummary[];
 };
 // A live usage flush stamps one `updated_at` per batch, one line per turn
@@ -3690,7 +3691,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const db = this.stateDb.raw;
     const ledgerVersions = sqliteUsageLedgerVersions(db);
     if (!ledgerVersions || (db.inTransaction && !ownedSnapshot)) {
-      return this.materializeThreadPricing(params);
+      return this.withOmittedAntigravitySubAgentCount(params, this.materializeThreadPricing(params));
     }
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
@@ -3702,7 +3703,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && cached.ledgerVersion === (ledgerVersions.get(params.threadId) ?? 0)
     ) {
       this.threadPricingCache.set(key, cached);
-      return cached.pricing;
+      return this.withOmittedAntigravitySubAgentCount(params, cached.pricing);
     }
     const pricing = this.materializeThreadPricing(params);
     // Lazy repricing may have written; record the version after it.
@@ -3717,7 +3718,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
       this.threadPricingCache.delete(staleKey);
     }
-    return pricing;
+    return this.withOmittedAntigravitySubAgentCount(params, pricing);
   }
 
   /** An open ledger projects committed rows and owner-local substitutions under one SQLite snapshot. */
@@ -3903,6 +3904,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         const history = page.index.page({
           ...params, merged: Boolean(overlay?.lines?.size || page.localIds.size),
           markerRevision: page.markers.revision() + page.cards.revision(), summaries: this.readStoredPricingSummaries(params),
+          omittedSubAgentCount: this.readOmittedAntigravitySubAgentCount(params),
           markers: (lineIds, turns) => page.markers!.read(lineIds, turns),
         });
         const tokenMiserGateTotals = addTokenMiserGateAccountingTotals(this.subAgentTable.gateTotals(storageKey), page.cards.adjustment);
@@ -4207,9 +4209,104 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
        WHERE summary.backend = ? AND summary.thread_id = ?
        ORDER BY provider ASC, currency ASC`,
     );
-    return threads.flatMap((thread) =>
-      (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
-        .map((row) => ({ ...threadPricingSummaryFromRow(row), ...(row.has_assumed_pricing ? { hasAssumedPricing: true as const } : {}) })));
+    return threads.flatMap((thread) => {
+      const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(thread);
+      const rows = (statement.all(thread.backend, thread.threadId) as Array<ThreadPricingSummaryRow & { has_assumed_pricing: number }>)
+        .map((row) => ({
+          ...threadPricingSummaryFromRow(row),
+          ...(row.has_assumed_pricing ? { hasAssumedPricing: true as const } : {}),
+          ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
+        }));
+      if (rows.length > 0 || omittedSubAgentCount <= 0) {
+        return rows;
+      }
+      return [{
+        backend: thread.backend,
+        cachedInputTokens: 0,
+        currency: "USD",
+        inputTokens: 0,
+        omittedSubAgentCount,
+        outputTokens: 0,
+        pricedUsageLineCount: 0,
+        provider: "google",
+        reasoningOutputTokens: 0,
+        threadId: thread.threadId,
+        totalCostMicros: 0,
+        totalTokens: 0,
+        uncachedInputTokens: 0,
+        unpricedUsageLineCount: 0,
+        updatedAt: 0,
+        usageLineCount: 0,
+      }];
+    });
+  }
+
+  /**
+   * Antigravity ACP omits `invoke_subagent` worker token usage upstream. Count
+   * recorded native Antigravity sub-agent cards that have no matching usage
+   * line so every pricing surface can mark the thread's total as parent-only.
+   * Pure indexed read: zero writes and O(log N) seek on non-Antigravity no-op.
+   */
+  private readOmittedAntigravitySubAgentCount(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+  }): number {
+    if (params.backend !== "acp:antigravity") {
+      return 0;
+    }
+    const storageKey = encodeThreadIdentityKeyForStorage(
+      buildThreadIdentityKey(params.backend, params.threadId),
+    );
+    const row = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT count(*) AS count
+       FROM thread_sub_agents AS sub
+       WHERE sub.thread_id = ?
+         AND sub.monitor_id >= 'acp-native:'
+         AND sub.monitor_id < 'acp-native;'
+         AND NOT EXISTS (
+           SELECT 1 FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_source
+           WHERE line.backend = ?
+             AND line.thread_id = ?
+             AND line.source_item_id = sub.monitor_id
+             AND line.status != 'superseded'
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_gate_child_source
+           WHERE line.backend = ?
+             AND line.parent_thread_id = ?
+             AND line.source_item_id = sub.monitor_id
+             AND line.status != 'superseded'
+         )`,
+    ).get(
+      storageKey,
+      params.backend,
+      params.threadId,
+      params.backend,
+      params.threadId,
+    ) as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  private withOmittedAntigravitySubAgentCount(
+    params: { backend: ThreadOverlayState["backend"]; threadId: string },
+    pricing: ThreadPricingLedgerRead,
+  ): ThreadPricingLedgerRead {
+    if (params.backend !== "acp:antigravity") {
+      return pricing;
+    }
+    const omittedSubAgentCount = this.readOmittedAntigravitySubAgentCount(params);
+    if (omittedSubAgentCount <= 0) {
+      return pricing;
+    }
+    return {
+      ...pricing,
+      omittedSubAgentCount,
+      summaries: pricing.summaries.map((summary) => ({
+        ...summary,
+        omittedSubAgentCount,
+      })),
+    };
   }
 
   private persistThreadUsagePricingRepairsSync(

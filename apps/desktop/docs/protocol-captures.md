@@ -440,6 +440,37 @@ links them; with several untied launches it shows no line. Grok's
 `duration_ms`), so Grok workers have no activity line. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/antigravity-subagent-activity/capture.json`.
 
+### Antigravity sub-agent token usage
+
+The November 29, 2026 capture of Antigravity CLI `1.5.19` (`agy acp --process-per-session`,
+`--allow-tools`, disposable directory with an 800-line contrived file) asked
+the parent to invoke a `research` sub-agent (`Model: "flash"`, `Role: "Fact Reader"`)
+and return the file's code after the sub-agent replied in the same turn:
+
+- `invoke_subagent`'s `tool_call` and `tool_call_update` (`status: "completed"`)
+  carried no `rawOutput`, `content`, `conversationId`, `usage`, or `_meta`.
+- While the worker ran, `agy acp` relayed only the worker's own tool calls on
+  the parent session (`toolCallId: "<childUuid>:<callId>"`) with no token usage,
+  model ID, or `_meta`.
+- The three `usage_update` notifications emitted during the turn (`16,620`,
+  `16,944`, `17,116`) summed to `50,680`, which matched `session/prompt`'s
+  `result.usage` identically (`inputTokens: 12987`, `cachedReadTokens: 37226`,
+  `cachedWriteTokens: 0`, `outputTokens: 467`, `thoughtTokens: 308`,
+  `totalTokens: 50680`). All sub-agent model calls were omitted upstream.
+- Follow-up ACP probes on the same build showed `session/list` omits the child
+  conversation ID, `session/load` on the child replays 4 transcript updates
+  with 0 `usage_update` notifications and no `usage` result (reporting only the
+  session default model), and `session/load` on the parent replays only parent
+  context fill.
+
+Because Antigravity ACP does not report sub-agent usage on the wire and PwrAgent
+never reads private harness files on disk, PwrAgent surfaces read-time
+`omittedSubAgentCount` provenance on Antigravity `ThreadPricingSummary` rows
+whenever recorded `acp-native:` sub-agents have no corresponding usage line,
+marking thread totals as partial (`+` and a `Partial` warning note in the
+Pricing panel, thread family card, and `evaluation.pricing`). Raw capture
+(ignored): `apps/desktop/.local/protocol-captures/antigravity-subagent-usage/capture-flash.json`.
+
 ### ACP authentication refusals (Grok, Kimi Code, Qwen Code, Gemini CLI)
 
 The November 28, 2026 macOS captures ran each CLI in an isolated empty `HOME`
