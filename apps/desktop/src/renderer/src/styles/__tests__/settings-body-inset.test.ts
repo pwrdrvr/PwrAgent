@@ -13,24 +13,27 @@ import { cssRuleBody } from "./css-rule-body";
  * card's left border (and `.settings-field__sub` collapses to `max-width: 28ch`).
  */
 describe("Settings card body inset contract", () => {
-  it("insets direct text, status, help, sub, and error rows inside settings bodies and field stacks", () => {
+  it("insets direct text, status, help, sub, and error rows inside settings bodies and top-level field stacks", () => {
     const rule = cssRuleBody(
-      ":where(.settings-section__body, .settings-fields) > :where(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error)",
+      ":where(.settings-section__body, .settings-section__body > .settings-fields) > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error)",
     );
     expect(rule).toMatch(/\bpadding:\s*12px\s+18px\s*[;}]?/);
     expect(rule).toMatch(/\bmax-width:\s*none\s*[;}]?/);
     expect(rule).toMatch(/\bmargin:\s*0\s*[;}]?/);
   });
 
-  it("insets direct inline-action rows inside settings bodies and field stacks", () => {
+  it("insets direct inline-action rows inside settings bodies and top-level field stacks without affecting nested field controls", () => {
     const rule = cssRuleBody(
-      ":where(.settings-section__body, .settings-fields) > :where(.settings-inline-actions)",
+      ":where(.settings-section__body, .settings-section__body > .settings-fields) > :is(.settings-inline-actions)",
     );
     expect(rule).toMatch(/\bpadding:\s*12px\s+18px\s+14px\s*[;}]?/);
   });
 
-  it("insets About license/changelog actions and Settings Federation connection summaries", () => {
-    expect(cssRuleBody(".settings-license-actions")).toMatch(/\bpadding:\s*14px\s+18px\s+18px\s*[;}]?/);
-    expect(cssRuleBody(".settings-section__body > .federation-connections")).toMatch(/\bpadding:\s*14px\s+18px\s*[;}]?/);
+  it("insets About error rows without doubling child padding and insets Settings Federation connection summaries", () => {
+    expect(cssRuleBody(".settings-license-actions")).not.toMatch(/\bpadding:\s*14px\s+18px\b/);
+    expect(cssRuleBody(".settings-license-actions > .settings-row__error")).toMatch(/\bpadding:\s*0\s+18px\s*[;}]?/);
+    const federationRule = cssRuleBody(".settings-section__body > .federation-connections");
+    expect(federationRule.trim().split("\n")).toHaveLength(2);
+    expect(federationRule).toMatch(/\bpadding:\s*14px\s+18px\s*[;}]?/);
   });
 });
