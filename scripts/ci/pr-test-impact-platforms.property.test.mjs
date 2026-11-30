@@ -105,7 +105,7 @@ it("scopes macOS and Windows native lanes on main pushes without losing native o
   expect(portableMain.lanes["e2e-macos"]).toEqual([]);
   expect(portableMain.lanes["e2e-windows"]).toEqual([]);
   expect(portableMain.lanes["e2e-linux-a11y"]).toEqual([]);
-  expect(portableMain.lanes["unit-windows-main"]).toEqual([1, 2]);
+  expect(portableMain.lanes["unit-windows-main"]).toEqual([1, 2, 3, 4]);
   expect(portableMain.lanes["unit-windows-renderer"]).toEqual([]);
   expect(portableMain.lanes["e2e-linux"]).toEqual([1, 2, 3, 4, 5, 6]);
 

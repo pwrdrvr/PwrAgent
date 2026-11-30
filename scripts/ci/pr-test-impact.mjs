@@ -480,7 +480,7 @@ export function listAffectedE2eFiles(root, base, config = "apps/desktop/playwrig
 export const unitGroups = {
   linux: { config: "vitest.linux-ci.mts", lanes: 4, laneSize: 150 },
   macos: { config: "vitest.workspace.mts", lanes: 4, laneSize: 150 },
-  "windows-main": { config: "vitest.workspace.mts", lanes: 4, laneSize: 60, projects: ["desktop-main"] },
+  "windows-main": { config: "vitest.workspace.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
     config: "vitest.workspace.mts", lanes: 2, laneSize: 150,
     projects: ["desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"],
@@ -490,7 +490,7 @@ export const unitGroups = {
 export const unitGroupFiles = (selected, group) => selected.filter(({ project }) => !unitGroups[group].projects
   || unitGroups[group].projects.includes(project));
 
-// A lane holds `laneSize` selected files (60 for Windows real-FS/Git tests,
+// A lane holds `laneSize` selected files (25 for Windows real-Git/process tests,
 // 150 for POSIX/portable suites). A group never uses more lanes than its full
 // run does, so a wide selection is no slower than the full suite.
 export const unitLaneCount = (files, group) => Math.min(unitGroups[group].lanes, Math.ceil(files / unitGroups[group].laneSize));
