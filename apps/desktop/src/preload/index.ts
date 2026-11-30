@@ -369,7 +369,6 @@ import type {
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
   ListCodexHooksResponse,
-  SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -898,6 +897,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { WindowControlAction, WindowOpenMainViewRequest } from "../shared/ipc";
+import type { SubmitServerRequestDispatchRequest } from "../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
@@ -3348,7 +3348,7 @@ const desktopApi = Object.freeze({
   ): Promise<SaveCodexEnvironmentDocumentResponse> =>
     await ipcRenderer.invoke(CODEX_ENVIRONMENT_EDITOR_SAVE_CHANNEL, request),
   submitServerRequest: async (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ): Promise<SubmitServerRequestResponse> =>
     await ipcRenderer.invoke(AGENT_SUBMIT_SERVER_REQUEST_CHANNEL, request),
   trustCodexProject: async (

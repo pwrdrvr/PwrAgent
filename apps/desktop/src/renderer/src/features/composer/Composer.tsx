@@ -19,6 +19,7 @@ import {
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { findModelOption } from "@pwragent/shared/model-menu";
 import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
@@ -183,6 +184,7 @@ import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
 import { ComposerRunSplit } from "./ComposerRunSplit";
 import { ComposerWhere, ComposerWhereSection } from "./ComposerWhere";
+import { LaunchpadWorkspaceBar } from "./LaunchpadWorkspaceBar";
 import type { ScheduledThreadAction, ScheduledThreadReviewPayload } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
@@ -420,7 +422,6 @@ import {
 import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
-import { ProjectPicker } from "./ProjectPicker";
 import {
   LaunchpadMachineChip,
   type LaunchpadMachineControl,
@@ -5737,6 +5738,16 @@ function useComposerController(props: ComposerProps) {
     turnFailureAcknowledgements.reportQueueFailure(failureScope, message);
     setSendError(message);
   };
+  const reportedQueueRepliesRef = useRef(new Set<string>());
+  const reportAcceptedReply = useCallback((thread: NavigationThreadSummary, queueEntryId?: string): void => {
+    if (queueEntryId) {
+      const reported = reportedQueueRepliesRef.current;
+      if (reported.has(queueEntryId)) return;
+      reported.add(queueEntryId);
+      if (reported.size > 128) reported.delete(reported.values().next().value!);
+    }
+    props.onUserRepliedToThread?.(thread);
+  }, [props.onUserRepliedToThread]);
   const releaseHeldQueuedTurn = async (
     queued: QueuedTurnDraft,
     scopeKey = composerScopeKey,
@@ -5768,7 +5779,7 @@ function useComposerController(props: ComposerProps) {
           }
         }
         if (props.thread) {
-          props.onUserRepliedToThread?.(props.thread);
+          reportAcceptedReply(props.thread, queued.queueEntryId);
         }
         if (!response.turnId || !terminalTurnKeysRef.current.has(`${composerScopeKey}:${response.turnId}`)) {
           props.onPendingStatusChange?.("Thinking");
@@ -7139,6 +7150,7 @@ function useComposerController(props: ComposerProps) {
               displayText?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
+              origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
               paused?: unknown;
@@ -7291,6 +7303,9 @@ function useComposerController(props: ComposerProps) {
                 candidate.queueEntryId === turnQueueRecord.queueEntryId,
             );
           if (queued) {
+            if (turnQueueRecord.status === "started" && turnQueueRecord.origin === "manual") {
+              reportAcceptedReply(thread, turnQueueRecord.queueEntryId);
+            }
             removeQueuedTurnInScope(queueScopeKey, queued);
           }
         }
@@ -7491,6 +7506,7 @@ function useComposerController(props: ComposerProps) {
     props.thread,
     pendingSteer,
     queuedTurn,
+    reportAcceptedReply,
   ]);
 
   useEffect(() => {
@@ -8710,7 +8726,7 @@ function useComposerController(props: ComposerProps) {
       // the await would clear the thread out of the Attention work queue even
       // when the send threw — a message that never left, on a lens whose whole
       // purpose is to not lose work silently.
-      props.onUserRepliedToThread?.(props.thread);
+      if (response.queueStatus !== "queued") reportAcceptedReply(props.thread, response.queueEntryId);
       if (response.queueStatus === "queued") {
         if (optimisticMessageId) {
           props.removeOptimisticMessage?.(optimisticMessageId);
@@ -8734,9 +8750,6 @@ function useComposerController(props: ComposerProps) {
                 : {}),
             }),
           );
-          if (submittedScopeIsVisible()) {
-            updateSending(false);
-          }
         } else {
           enqueueQueuedTurn({
             ...(queued ?? {
@@ -8749,6 +8762,7 @@ function useComposerController(props: ComposerProps) {
             queueEntryId,
           });
         }
+        if (submittedScopeIsVisible()) updateSending(false);
       } else {
         if (backendQueueSubmission) {
           removeQueuedTurnInScope(
@@ -9612,7 +9626,8 @@ function useComposerController(props: ComposerProps) {
       // Steering is a reply too, and like the send path this only counts once
       // the backend has taken it — a throw below must leave the thread in the
       // Attention queue.
-      if (response.disposition !== "held") {
+      if (response.disposition === "steered" || response.disposition === "started"
+        || (response.disposition === "queued" && !response.queueEntryId)) {
         props.onUserRepliedToThread?.(props.thread);
       }
       if (response.disposition === "queued") {
@@ -12040,7 +12055,7 @@ function useComposerController(props: ComposerProps) {
       ? `This thread runs on ${threadProviderLabel}. To use another provider, hand it off to a new thread.`
       : undefined;
     const selectedModelOption: BackendModelOption | undefined =
-      modelOptions.find((option) => option.id === currentSettings?.model) ??
+      findModelOption(modelOptions, currentSettings?.model) ??
       (currentSettings?.model
         ? { id: currentSettings.model, label: currentSettings.model }
         : getDefaultModelOption(modelBackend));
@@ -13625,6 +13640,11 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
+    const quotaHoldLabel = backend?.quotaHeldUntil === undefined
+      ? undefined
+      : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+        })}`;
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -13874,6 +13894,8 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
+        const heldForQuota = Boolean(quotaHoldLabel && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired));
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
@@ -13886,6 +13908,8 @@ function useComposerController(props: ComposerProps) {
           ? "Waiting for scheduled first message"
           : queued.steerWhenReady
           ? "Steer when ready"
+          : heldForQuota
+          ? quotaHoldLabel
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason
@@ -13936,7 +13960,7 @@ function useComposerController(props: ComposerProps) {
                 ? index === 0
                   ? "Paused queued message"
                   : `Paused queued message ${index + 1}`
-                : queued.manualReleaseRequired
+                : queued.manualReleaseRequired || heldForQuota
                 ? index === 0
                   ? "Held queued message"
                   : `Held queued message ${index + 1}`
@@ -14013,6 +14037,7 @@ function useComposerController(props: ComposerProps) {
                   disabled={
                     props.disabled
                     || sending
+                    || heldForQuota
                     || (Boolean(activeTurnId) && Boolean(queued.scheduledActionId))
                     || (!queued.queueEntryId && !queued.scheduledActionId)
                   }
@@ -16075,24 +16100,6 @@ function useComposerController(props: ComposerProps) {
       && filesystemFederationTarget?.scope !== "remote" ? props.launchpad : undefined;
   }
 
-  /** "new worktree from main", "local checkout on fix/x" or "same worktree". */
-  function launchpadCheckoutLabel(): string | undefined {
-    if (!props.launchpad) return undefined;
-    if (props.directory?.kind !== "directory" && !isSubthreadLaunchpadKey(props.launchpad.directoryKey)) {
-      return undefined;
-    }
-    if (launchpadWorkspaceValue === "worktree") {
-      const base = normalizeSelectableLaunchpadBranch(props.launchpad.branchName)
-        ?? normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch)
-        ?? props.directory?.gitStatus?.defaultBranch;
-      return base ? `new worktree from ${base}` : "new worktree";
-    }
-    const local = launchpadWorkspaceOptions.find((option) => option.value === "local")?.label;
-    if (local === "Same worktree") return "same worktree";
-    const branch = props.directory?.gitStatus?.currentBranch;
-    return branch ? `local checkout on ${branch}` : "local checkout";
-  }
-
   function renderLaunchpadMachineChip(): ReactNode {
     if (!props.launchpad || !launchpadMachine) return null;
     return (
@@ -16121,161 +16128,101 @@ function useComposerController(props: ComposerProps) {
     );
   }
 
-  function renderLaunchpadWhere(): ReactNode {
+  function renderLaunchpadWorkspaceBar(): ReactNode {
     if (!props.launchpad) return null;
     const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
-    const projectLabel = props.directory?.kind === "directory"
-      ? props.directory.label
-      : props.launchpad.directoryLabel || "No selected project";
-    const checkoutLabel = launchpadCheckoutLabel();
     return (
-      <ComposerWhere
-        disabled={launchpadSubmitting}
-        label={checkoutLabel ? `Where: ${projectLabel}, ${checkoutLabel}` : `Where: ${projectLabel}`}
-        mode={launchpadWorkspaceValue === "worktree" && checkoutLabel ? "worktree" : "local"}
-        panelLabel="Where this thread runs"
-      >
-        {hasProjectPicker ? (
-          <ComposerWhereSection label="Project">
-            <ProjectPicker
-              value={
-                props.directory && props.directory.kind === "directory"
-                  ? props.directory
-                  : undefined
-              }
-              directories={props.directories ?? []}
-              disabled={launchpadSubmitting}
-              nativePickingDisabled={Boolean(filesystemFederationTarget)}
-              pickError={props.pickDirectoryError}
-              picking={props.pickingDirectory}
-              onSelect={(directory) => {
-                props.onClearPickDirectoryError?.();
-                prepareDraftRetarget(
-                  directory.key,
-                  props.launchpad?.federationTarget,
-                );
-                props.onSelectDirectoryFromPicker?.(directory);
-              }}
-              onSelectNoDirectory={
-                props.onSelectNoDirectoryFromPicker
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onSelectNoDirectoryFromPicker?.();
-                    }
-                  : undefined
-              }
-              onPickFromDisk={
-                props.onPickAndRegisterDirectory
-                  ? () => {
-                      props.onClearPickDirectoryError?.();
-                      props.onPickAndRegisterDirectory?.();
-                    }
-                  : undefined
-              }
-            />
-          </ComposerWhereSection>
-        ) : null}
-        <ComposerWhereSection label="Checkout">
-          <ComposerDropdown
-            ariaLabel="Workspace mode"
-            compact
-            disabled={
-              launchpadSubmitting ||
-              !props.onUpdateLaunchpad ||
-              launchpadWorkspaceOptions.length <= 1
-            }
-            value={launchpadWorkspaceValue}
-            options={launchpadWorkspaceOptions.map((option) => ({
-              label: option.label,
-              value: option.value,
-            }))}
-            tooltip={
-              props.directory?.gitStatus?.worktreeCreationAvailable === false
-                ? props.directory.gitStatus.worktreeCreationUnavailableReason
-                : undefined
-            }
-            onPointerEnter={
-              props.directory?.gitStatus?.worktreeCreationAvailable === false
-              && props.desktopApi?.refreshDirectoryGitStatuses
-                ? () => {
-                    void props.desktopApi?.refreshDirectoryGitStatuses?.({
-                      directoryKeys: [props.launchpad!.directoryKey],
-                      federationTarget: filesystemFederationTarget,
-                      force: true,
-                    });
-                  }
-                : undefined
-            }
-            onChange={(value) => {
-              handleLaunchpadPatch({
-                workMode: value as NavigationLaunchpadDraft["workMode"],
-              });
-            }}
-          />
-          {launchpadWorkspaceValue === "worktree" && launchpadBranchPickerOptions.length > 0 ? (
-            <div className="composer-where__branch">
-              <BranchPicker
-                ariaLabel="Base branch"
-                id="launchpad-branch"
-                disabled={launchpadSubmitting}
-                projectLabel={props.directory?.label}
-                value={
-                  normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
-                  normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
-                  props.directory?.gitStatus?.defaultBranch ??
-                  ""
-                }
-                options={launchpadBranchPickerOptions}
-                onChange={(value) => {
-                  handleLaunchpadPatch({ branchName: value || undefined });
-                }}
-              />
-            </div>
-          ) : null}
-        </ComposerWhereSection>
-        {launchpadMachine && props.launchpadMachineChipHost === undefined ? (
-          <ComposerWhereSection label="Machine">
-            {renderLaunchpadMachineChip()}
-          </ComposerWhereSection>
-        ) : null}
-        {launchpadCodexEnvironmentOptions.length > 0 ? (
-          // The environment's setup script runs in the checkout chosen
-          // above, so it is chosen here too.
-          <ComposerWhereSection label="Environment">
-            <ComposerDropdown
-              ariaLabel="Environment"
-              busy={
-                props.environmentSetup?.phase === "setup"
-                && props.environmentSetup.status === "running"
-              }
-              compact
-              disabled={launchpadSubmitting}
-              menuAction={environmentMenuAction}
-              icon={FileCodeIcon}
-              value={props.launchpad.codexEnvironmentId ?? ""}
-              options={[
-                { label: "No environment", value: "" },
-                ...launchpadCodexEnvironmentOptions.map((environment) => ({
-                  label: environment.name,
-                  value: environment.id,
-                })),
-              ]}
-              onChange={(value) => {
-                const environment = launchpadCodexEnvironmentOptions.find(
-                  (candidate) => candidate.id === value,
-                );
-                handleLaunchpadPatch({
-                  codexEnvironmentId: environment?.id,
-                  codexEnvironmentExecutionTarget: environment
-                    ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
-                    : undefined,
-                  codexEnvironmentActionId: undefined,
+      <LaunchpadWorkspaceBar
+        launchpad={props.launchpad}
+        directory={props.directory}
+        directories={props.directories ?? []}
+        disabled={launchpadSubmitting || preparingSend}
+        canUpdateLaunchpad={Boolean(props.onUpdateLaunchpad)}
+        isSameWorktreeSubthread={isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey)}
+        workspaceValue={launchpadWorkspaceValue}
+        workspaceOptions={launchpadWorkspaceOptions}
+        worktreeUnavailableReason={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+            ? props.directory.gitStatus.worktreeCreationUnavailableReason
+            : undefined
+        }
+        onRefreshWorktreeAvailability={
+          props.directory?.gitStatus?.worktreeCreationAvailable === false
+          && props.desktopApi?.refreshDirectoryGitStatuses
+            ? () => {
+                void props.desktopApi?.refreshDirectoryGitStatuses?.({
+                  directoryKeys: [props.launchpad!.directoryKey],
+                  federationTarget: filesystemFederationTarget,
+                  force: true,
                 });
-              }}
-            />
-          </ComposerWhereSection>
-        ) : null}
-      </ComposerWhere>
+              }
+            : undefined
+        }
+        onChangeWorkMode={(workMode) => {
+          handleLaunchpadPatch({ workMode });
+        }}
+        branchValue={
+          normalizeSelectableLaunchpadBranch(props.launchpad.branchName) ??
+          normalizeSelectableLaunchpadBranch(props.directory?.gitStatus?.currentBranch) ??
+          props.directory?.gitStatus?.defaultBranch ??
+          ""
+        }
+        branchOptions={launchpadBranchPickerOptions}
+        onChangeBranch={(branchName) => {
+          handleLaunchpadPatch({ branchName });
+        }}
+        environmentOptions={launchpadCodexEnvironmentOptions}
+        environmentBusy={
+          props.environmentSetup?.phase === "setup"
+          && props.environmentSetup.status === "running"
+        }
+        environmentMenuAction={environmentMenuAction}
+        onChangeEnvironment={(value) => {
+          const environment = launchpadCodexEnvironmentOptions.find(
+            (candidate) => candidate.id === value,
+          );
+          handleLaunchpadPatch({
+            codexEnvironmentId: environment?.id,
+            codexEnvironmentExecutionTarget: environment
+              ? props.launchpad?.codexEnvironmentExecutionTarget ?? "local"
+              : undefined,
+            codexEnvironmentActionId: undefined,
+          });
+        }}
+        hasProjectPicker={hasProjectPicker}
+        nativePickingDisabled={Boolean(filesystemFederationTarget)}
+        pickDirectoryError={props.pickDirectoryError}
+        pickingDirectory={props.pickingDirectory}
+        onSelectDirectory={(directory) => {
+          props.onClearPickDirectoryError?.();
+          prepareDraftRetarget(
+            directory.key,
+            props.launchpad?.federationTarget,
+          );
+          props.onSelectDirectoryFromPicker?.(directory);
+        }}
+        onSelectNoDirectory={
+          props.onSelectNoDirectoryFromPicker
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onSelectNoDirectoryFromPicker?.();
+              }
+            : undefined
+        }
+        onPickDirectoryFromDisk={
+          props.onPickAndRegisterDirectory
+            ? () => {
+                props.onClearPickDirectoryError?.();
+                props.onPickAndRegisterDirectory?.();
+              }
+            : undefined
+        }
+        machineChip={
+          launchpadMachine && props.launchpadMachineChipHost === undefined
+            ? renderLaunchpadMachineChip()
+            : undefined
+        }
+      />
     );
   }
 
@@ -16492,7 +16439,6 @@ function useComposerController(props: ComposerProps) {
             />
           ) : null}
 
-          {renderLaunchpadWhere()}
           {props.launchpadMachineChipHost
             ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
             : null}
@@ -17687,6 +17633,7 @@ function useComposerController(props: ComposerProps) {
               : "",
           ].filter(Boolean).join(" ")}
         >
+        {renderLaunchpadWorkspaceBar()}
         <fieldset className="composer__pending-controls" disabled={preparingSend}>
         <div className="composer__input-wrap" ref={inputWrapRef}>
           {isReviewComposerOpen ? (

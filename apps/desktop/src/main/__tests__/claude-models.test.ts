@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import type { ModelInfo, Query, query } from "@anthropic-ai/claude-agent-sdk";
 import { claudeModelOptions, discoverClaudeModels, readClaudeMetadata } from "../claude/claude-models";
 
-const catalogLog = vi.hoisted(() => ({ info: vi.fn() }));
+const catalogLog = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
 vi.mock("../log", () => ({ getMainLogger: () => catalogLog }));
 
 const model = (value: string, displayName: string, extra: Partial<ModelInfo> = {}): ModelInfo => ({
@@ -48,7 +48,7 @@ describe("Claude model catalog", () => {
     ]);
   });
 
-  it("logs aggregate catalog provenance without custom names or model IDs", () => {
+  it("logs which model ids Claude Code served, without their display names", () => {
     catalogLog.info.mockClear();
     claudeModelOptions([
       model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
@@ -57,8 +57,10 @@ describe("Claude model catalog", () => {
     ], { source: "session", cliVersion: "2.1.296" });
     expect(catalogLog.info.mock.calls).toEqual([["Claude model catalog received", {
       source: "session", cliVersion: "2.1.296", modelCount: 3,
+      modelIds: ["opus", "sonnet", "private-deployment-id"],
       versionedNameCount: 1, resolvedGenericNameCount: 1,
     }]]);
+    expect(JSON.stringify(catalogLog.info.mock.calls)).not.toContain("Private organization model");
   });
 
   it("uses versioned CLI names, keeps the latest family versions primary, and removes the duplicate default row", () => {
@@ -189,7 +191,7 @@ describe("Claude model catalog", () => {
       const pending = discoverClaudeModels({ executable: "/fixture/claude", env: {},
         query: () => ({ supportedModels, close }) as unknown as Query });
       const assertion = expect(pending).rejects.toThrow();
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(25_000);
       await assertion;
       expect(close).toHaveBeenCalledOnce();
       expect(vi.getTimerCount()).toBe(0);

@@ -1,260 +1,86 @@
-import { useEffect, useRef, useState } from "react";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { ClaudeGatewaySignInProgress } from "@pwragent/shared/contracts/claude-gateway";
-import type { DesktopApi } from "../../lib/desktop-api";
-import { ClaudeGatewaySignInDialog, ClaudeGatewayStopDialog, claudeGatewayErrorMessage } from "./ClaudeGatewaySignInDialog";
+import type { ClaudeContextWindowSetting } from "@pwragent/shared/contracts/settings";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
-import { SettingsCopyValue } from "./SettingsCopyValue";
-import { CLAUDE_SIGN_IN_FIELD_ID } from "./HarnessSetupPanels";
 
 const CLAUDE_TOKEN_GUIDE_URL = "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token";
-const CLAUDE_SIGN_IN_COMMAND = "claude auth login";
-const CLAUDE_PROVIDERS_GUIDE_URL = "https://code.claude.com/docs/en/third-party-integrations";
 
-type ClaudeSignInMode = "account" | "gateway";
-
+/**
+ * Claude Code's runtime facts and the launch choices PwrAgent makes for it.
+ * Signing in, to a Claude account or an LLM gateway, is the Setup
+ * checklist's Account step.
+ */
 export function ClaudeSettings(props: {
   backend?: BackendSummary;
-  desktopApi?: DesktopApi;
-  onSignIn?: () => void;
-  signingIn?: boolean;
-  /** A gateway sign-in or sign-out finished; re-read Claude's summary. */
-  onChecked: () => Promise<void>;
+  contextWindow?: ClaudeContextWindowSetting;
+  onContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
 }) {
-  const onCheckedRef = useRef(props.onChecked);
-  useEffect(() => {
-    onCheckedRef.current = props.onChecked;
-  }, [props.onChecked]);
   const installation = props.backend?.claude;
   const executable = installation?.executable;
-  const loginCommand = installation?.loginCommand ?? CLAUDE_SIGN_IN_COMMAND;
-  const apiKey = installation?.authStatus === "signed-in" && installation.authMethod === "api-key";
   const signedIn = installation?.authStatus === "signed-in";
-  const external = signedIn && installation.authMethod === "external";
-  const gatewaySignedIn = signedIn && installation.authMethod === "gateway";
-  const gatewayConfigured = gatewaySignedIn || Boolean(installation?.gatewayUrl);
-  const canSignInToGateway = Boolean(props.desktopApi?.claudeGateway && installation?.gatewaySignIn);
-  // The switch follows what Claude Code reports until the operator picks.
-  const [chosenMode, setChosenMode] = useState<ClaudeSignInMode>();
-  const mode: ClaudeSignInMode = chosenMode ?? (gatewayConfigured ? "gateway" : "account");
-  const [urlDraft, setUrlDraft] = useState<string>();
-  const gatewayUrl = urlDraft ?? installation?.gatewayUrl ?? "";
-  const [starting, setStarting] = useState(false);
-  const [gatewayError, setGatewayError] = useState<string>();
-  const [signIn, setSignIn] = useState<{ progress: ClaudeGatewaySignInProgress; url: string }>();
-  const [stopping, setStopping] = useState<{ busy: boolean; error?: string }>();
-  const [signingOut, setSigningOut] = useState(false);
+  const method = signedIn ? installation?.authMethod ?? "claude-account" : undefined;
+  const models = props.backend?.launchpadOptions?.models ?? [];
 
-  const refresh = () => { void onCheckedRef.current().catch(() => {}); };
-  const startGatewaySignIn = async (): Promise<void> => {
-    const api = props.desktopApi;
-    if (!api?.claudeGateway) return;
-    setStarting(true);
-    setGatewayError(undefined);
-    setSignIn(undefined);
-    try {
-      const result = await api.claudeGateway({ action: "start", url: gatewayUrl });
-      if (result.progress) setSignIn({ progress: result.progress, url: gatewayUrl.trim() });
-    } catch (caught) {
-      setGatewayError(claudeGatewayErrorMessage(caught));
-    } finally {
-      setStarting(false);
-    }
-  };
-  const signOut = async (forget: boolean): Promise<void> => {
-    const api = props.desktopApi;
-    if (!api?.claudeGateway) return;
-    await api.claudeGateway({ action: "signOut", forget });
-    // Read the summary before the switch stops being pinned to the choice.
-    await onCheckedRef.current().catch(() => {});
-  };
-  const chooseMode = (next: ClaudeSignInMode) => {
-    if (next === "account" && gatewayConfigured) {
-      setStopping({ busy: false });
-      return;
-    }
-    setGatewayError(undefined);
-    setChosenMode(next);
-  };
-
+  if (!executable) return null;
   return (
-    // Setup above carries Claude's status; this section holds the runtime
-    // facts and the sign-in method controls that change it.
     <SettingsSection
-      title="Runtime and sign-in"
+      title="Runtime"
       description="Uses your installed Claude Code, or the copy bundled with PwrAgent if yours is older."
     >
       <div className="settings-fields">
-        {executable ? (
+        <SettingsField
+          label="Claude Code"
+          control={
+            <div className="settings-gh-status">
+              <span className="settings-pathrow__path" title={executable}>
+                Path: {formatFilesystemPath(executable)}
+              </span>
+              <span className="settings-pathrow__path">
+                {installation?.source === "bundled" ? "Bundled with PwrAgent" : "Installed"}
+                {installation?.version ? ` · ${installation.version}` : ""}
+              </span>
+            </div>
+          }
+        />
+        {signedIn && models.length > 0 ? (
           <SettingsField
-            label="Claude Code"
-            control={
-              <div className="settings-gh-status">
-                <span className="settings-pathrow__path" title={executable}>
-                  Path: {formatFilesystemPath(executable)}
-                </span>
-                <span className="settings-pathrow__path">
-                  {installation?.source === "bundled" ? "Bundled with PwrAgent" : "Installed"}
-                  {installation?.version ? ` · ${installation.version}` : ""}
-                </span>
-              </div>
-            }
+            label="Models"
+            sub={method === "gateway"
+              ? "What your gateway offers, as Claude Code reports it. Check again in Setup to read the list now."
+              : "What Claude Code offers this sign-in. Check again in Setup to read the list now."}
+            control={<span>{claudeModelSummary(models)}</span>}
           />
         ) : null}
-        {executable && external ? (
+        {props.onContextWindowChange ? (
           <SettingsField
-            label="Sign-in"
-            fieldId={CLAUDE_SIGN_IN_FIELD_ID}
-            sub="Claude Code is set up for another provider, such as Bedrock, Vertex AI, Foundry, or an API key. PwrAgent uses that setup as it is."
+            label="Context window"
+            sub="1M uses each model’s 1M-token window when it has one, as Claude Code does by default. Standard runs every model at its standard window, so long threads compact sooner. New turns use the change."
             control={
-              <div className="settings-inline-actions">
-                <a className="button button--secondary" href={CLAUDE_PROVIDERS_GUIDE_URL} target="_blank" rel="noreferrer">
-                  Open provider guide
-                </a>
-              </div>
-            }
-          />
-        ) : null}
-        {executable && !external && (canSignInToGateway || gatewayConfigured) ? (
-          <SettingsField
-            label="Sign-in"
-            fieldId={CLAUDE_SIGN_IN_FIELD_ID}
-            sub="How Claude Code reaches a model."
-            control={
-              <SegmentedControl<ClaudeSignInMode>
-                label="Claude sign-in method"
+              <SegmentedControl<ClaudeContextWindowSetting>
+                label="Claude context window"
                 options={[
-                  { label: "Claude account", value: "account" },
-                  { label: "LLM gateway", value: "gateway" },
+                  { label: "1M when available", value: "1m" },
+                  { label: "Standard", value: "standard" },
                 ]}
-                value={mode}
-                onChange={chooseMode}
+                value={props.contextWindow ?? "1m"}
+                onChange={props.onContextWindowChange}
               />
             }
           />
         ) : null}
-        {executable && !external && mode === "gateway" && gatewaySignedIn ? (
-          <SettingsField
-            label="Gateway"
-            sub="Claude Code renews the gateway token itself."
-            control={
-              <div className="settings-fields">
-                <span className="settings-pathrow__path" title={installation?.gatewayUrl}>
-                  {installation?.gatewayUrl ?? "Signed in through a gateway"}
-                </span>
-                <div className="settings-inline-actions">
-                  <button
-                    type="button"
-                    className="button button--secondary"
-                    disabled={starting || signingOut || !canSignInToGateway || !installation?.gatewayUrl}
-                    onClick={() => { void startGatewaySignIn(); }}
-                  >
-                    {starting ? "Starting…" : "Sign in again"}
-                  </button>
-                  <button
-                    type="button"
-                    className="button button--ghost"
-                    disabled={starting || signingOut}
-                    onClick={() => {
-                      setSigningOut(true);
-                      setGatewayError(undefined);
-                      void signOut(false)
-                        .catch((caught: unknown) => setGatewayError(claudeGatewayErrorMessage(caught)))
-                        .finally(() => setSigningOut(false));
-                    }}
-                  >
-                    {signingOut ? "Signing out…" : "Sign out"}
-                  </button>
-                </div>
-              </div>
-            }
-            error={gatewayError}
-          />
-        ) : null}
-        {executable && !external && mode === "gateway" && !gatewaySignedIn ? (
-          <SettingsField
-            label="Gateway URL"
-            sub="Your LLM gateway's address, such as a BiFrost server."
-            help={canSignInToGateway
-              ? <>Claude Code opens the gateway’s sign-in page in your browser and keeps the token. This also sets <code>forceLoginGatewayUrl</code> in Claude Code’s <code>settings.json</code>, so <code>claude</code> in a terminal signs in through this gateway too.</>
-              : "Gateway sign-in needs Claude Code 2.1.330 or newer. Update Claude Code, then test again."}
-            control={
-              <div className="settings-fields">
-                <input
-                  aria-label="Gateway URL"
-                  className="settings-input"
-                  type="url"
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="https://gateway.example.com"
-                  value={gatewayUrl}
-                  onChange={(event) => setUrlDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && gatewayUrl.trim() && !starting) void startGatewaySignIn();
-                  }}
-                />
-                <div className="settings-inline-actions">
-                  <button
-                    type="button"
-                    className="button button--primary"
-                    disabled={!canSignInToGateway || !gatewayUrl.trim() || starting}
-                    onClick={() => { void startGatewaySignIn(); }}
-                  >
-                    {starting ? "Starting…" : "Sign in to gateway"}
-                  </button>
-                </div>
-              </div>
-            }
-            error={gatewayError}
-          />
-        ) : null}
-        {/* Setup owns the sign-in while Claude is signed out. Once signed
-            in, switching accounts lives here, beside the command. */}
-        {executable && !external && mode === "account" && signedIn ? (
-          <SettingsField
-            label="Claude sign-in"
-            // Without a gateway choice above, this is the row Setup's Change
-            // brings into view.
-            fieldId={canSignInToGateway || gatewayConfigured ? undefined : CLAUDE_SIGN_IN_FIELD_ID}
-            sub="To use another Claude account, sign in again or run the command in your terminal."
-            control={
-              <div className="settings-fields">
-                {props.onSignIn ? (
-                  <div className="settings-inline-actions">
-                    <button
-                      type="button"
-                      className="button button--secondary"
-                      disabled={props.signingIn}
-                      onClick={props.onSignIn}
-                    >
-                      {props.signingIn ? "Waiting for Claude sign-in…" : "Sign in again"}
-                    </button>
-                  </div>
-                ) : null}
-                <SettingsCopyValue
-                  value={apiKey ? `${loginCommand} --claudeai` : loginCommand}
-                  desktopApi={props.desktopApi}
-                  label="Claude sign-in command"
-                />
-              </div>
-            }
-          />
-        ) : null}
-        {apiKey ? (
+        {method === "api-key" ? (
           <SettingsField
             label="Billing"
             control={<span>Billed to your API key.</span>}
           />
         ) : null}
-        {gatewaySignedIn && mode === "gateway" ? (
+        {method === "gateway" ? (
           <SettingsField
             label="Billing"
             control={<span>Billed by your gateway. Claude plan limits do not apply.</span>}
           />
         ) : null}
-        {executable && mode === "account" && !external ? (
+        {method !== "gateway" && method !== "external" ? (
           <SettingsField
             label="Unattended CLI jobs"
             sub={<>For standalone jobs, run <code>claude setup-token</code> and set <code>CLAUDE_CODE_OAUTH_TOKEN</code> in the job’s environment. PwrAgent filters inherited credential variables.</>}
@@ -268,47 +94,14 @@ export function ClaudeSettings(props: {
           />
         ) : null}
       </div>
-      {signIn && props.desktopApi ? (
-        <ClaudeGatewaySignInDialog
-          key={signIn.progress.id}
-          desktopApi={props.desktopApi}
-          initial={signIn.progress}
-          gatewayUrl={signIn.url}
-          onDone={() => {
-            setSignIn(undefined);
-            setChosenMode(undefined);
-            setUrlDraft(undefined);
-            refresh();
-          }}
-          onRetry={() => { void startGatewaySignIn(); }}
-          onClose={() => {
-            setSignIn(undefined);
-            // The URL is in Claude Code's settings now; show what it reports.
-            refresh();
-          }}
-        />
-      ) : null}
-      {stopping ? (
-        <ClaudeGatewayStopDialog
-          gatewayUrl={installation?.gatewayUrl}
-          signedIn={gatewaySignedIn}
-          busy={stopping.busy}
-          error={stopping.error}
-          onCancel={() => setStopping(undefined)}
-          onConfirm={() => {
-            setStopping({ busy: true });
-            void signOut(true).then(
-              () => {
-                setStopping(undefined);
-                // The refreshed summary names no gateway, so the switch follows it again.
-                setChosenMode(undefined);
-                setUrlDraft(undefined);
-              },
-              (caught: unknown) => setStopping({ busy: false, error: claudeGatewayErrorMessage(caught) }),
-            );
-          }}
-        />
-      ) : null}
     </SettingsSection>
   );
+}
+
+/** "Opus 5.5, Sonnet 5.5, Haiku 5.5 and 9 older models" — the picker's own split. */
+export function claudeModelSummary(models: readonly { id: string; label?: string; other?: boolean }[]): string {
+  const main = models.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
+  const older = models.filter((model) => model.other).length;
+  const names = main.length > 0 ? main.join(", ") : `${models.length} models`;
+  return older > 0 ? `${names} and ${older} older ${older === 1 ? "model" : "models"}` : names;
 }

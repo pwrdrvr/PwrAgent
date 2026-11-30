@@ -284,14 +284,8 @@ import { useJobMonitorWakeNotices } from "./features/notifications/useJobMonitor
 import { useAgentNotificationsSurface } from "./features/agent-notifications/useAgentNotificationsSurface";
 import { useClaudeSignIn } from "./features/notifications/useClaudeSignIn";
 import { useNoAgentLanding } from "./features/onboarding/useNoAgentLanding";
+import { usePostOnboardingLaunchpad } from "./features/onboarding/usePostOnboardingLaunchpad";
 import { buildModelVerificationNotice } from "./features/notifications/model-verification-notice";
-import {
-  buildNoStartupBackendNotice,
-  landWithoutBackend,
-  noStartupBackendDetail,
-  NO_STARTUP_BACKEND_NOTICE_ID,
-  type StartupLandingState,
-} from "./features/notifications/provider-startup-notice";
 import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueueToast";
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
 import {
@@ -566,6 +560,7 @@ function DesktopAppShell(props: {
     editedFilesDock,
     actionRunsDock,
     launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
     threadJump,
     closeThreadJump,
     toggleSidebar,
@@ -630,7 +625,6 @@ function DesktopAppShell(props: {
     "auto" | "replay" | null
   >(null);
   const [autoOpenSeen, setAutoOpenSeen] = useState(false);
-  const startupLandingStateRef = useRef<StartupLandingState>("pending");
   // Boot info is fetched once on mount and is stable across the
   // renderer's lifetime (the main process recorded it before this
   // window opened — see `recordBootDecision` in app-state.ts). The
@@ -2172,7 +2166,25 @@ function DesktopAppShell(props: {
   );
   const showThread = navigation.showThread;
   const selectDirectoryLaunchpad = navigation.selectDirectoryLaunchpad;
-  const openWorkspaceLaunchpad = navigation.openWorkspaceLaunchpad;
+  const postOnboardingLaunchpad = usePostOnboardingLaunchpad({
+    desktopApi,
+    navigation,
+    backendSummaries,
+    startupBackend,
+    onboardingCompleted: settings.snapshot?.onboarding?.completed.value,
+    onboardingOpen,
+    mainView,
+    remoteReadsSuspended,
+    launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
+    settingsFailed: Boolean(settings.error),
+    onShowThreadView: () => setMainView("thread"),
+    setNoAgentLanding,
+    showAppNotice,
+    dismissAppNotice,
+    openSettingsSection,
+    onRunSetup: () => setOnboardingOpen("replay"),
+  });
   const queueMessageLinkRequest = useCallback((request: {
     backend: AppServerBackendKind;
     instanceId?: FederationInstanceId;
@@ -3067,117 +3079,6 @@ function DesktopAppShell(props: {
     autoOpenSeen,
     onboardingOpen,
     settings.snapshot?.onboarding?.completed.value,
-  ]);
-  useEffect(() => {
-    if (
-      settings.snapshot?.onboarding?.completed.value !== true
-      || onboardingOpen !== null
-      || Boolean(readRendererFederationTarget())
-      || desktopApi?.replayFixtureActive === true
-      || !navigation.loaded
-      || !backendSummaries.loaded
-      || !desktopApi?.listBackends
-      || startupLandingStateRef.current === "complete"
-    ) {
-      return;
-    }
-
-    // Backend discovery changes scope after restoring a remote selection.
-    // While its owner is unresolved or disconnected, the previous local
-    // result is not evidence that setup is required. Keep the decision
-    // pending so reconnect can provide authoritative remote capabilities.
-    if (navigation.selectedThreadKey && remoteReadsSuspended) {
-      return;
-    }
-
-    if (!startupBackend) {
-      // A discovery failure is not proof that the profile has no configured
-      // provider. Let a later refresh make the startup decision instead of
-      // sending the operator through setup because of a transient outage.
-      if (backendSummaries.error) {
-        return;
-      }
-      // Nor is a discovery that has not answered yet. The Codex summary is
-      // derived from a durable last-known-good that is legitimately empty for
-      // the whole window between process start and the first published startup
-      // discovery — several seconds when a managed runtime has to be verified.
-      // `navigation/providerThreads/refreshed` re-runs this effect with the
-      // real answer once that discovery lands.
-      if (
-        backendSummaries.backends.some((backend) => backend.discoveryPending)
-      ) {
-        return;
-      }
-      // The empty main pane is the agent setup from here until a provider
-      // answers. It carries the reason, which matters when an agent is set up
-      // but failed to start.
-      setNoAgentLanding({ detail: noStartupBackendDetail(backendSummaries.backends) });
-      const landing = landWithoutBackend(
-        startupLandingStateRef.current,
-        Boolean(navigation.selectedThreadKey),
-      );
-      startupLandingStateRef.current = landing.state;
-      // With nothing selected, the pane says everything this notice would.
-      // A selected thread covers the pane, so the notice points at it.
-      if (landing.showNotice) {
-        showAppNotice(
-          buildNoStartupBackendNotice({
-            backends: backendSummaries.backends,
-            // Every exit from the notice returns the landing decision to
-            // "pending". Without that, closing the toast — or opening setup
-            // and cancelling it — left a provider-less window with nothing on
-            // screen and no way to get the notice back, which the modal wizard
-            // this replaced could not do. A notice-supplied `onDismiss`
-            // replaces the stack's own removal, so it has to dismiss too.
-            onDismiss: () => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-            },
-            onOpenProviderSettings: (registryId) => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-              openSettingsSection("models", registryId);
-            },
-            onRunSetup: () => {
-              startupLandingStateRef.current = "pending";
-              dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-              setOnboardingOpen("replay");
-            },
-          }),
-        );
-      }
-      return;
-    }
-
-    // A provider that showed up late clears the notice it caused.
-    dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
-    setNoAgentLanding(null);
-    startupLandingStateRef.current = "complete";
-    // Landing is for a window that is still sitting on the startup view. The
-    // notice sends operators into Settings to fix exactly this, so a provider
-    // appearing while they are mid-edit there must not navigate away from the
-    // pane that repaired it.
-    if (navigation.selectedThreadKey || mainView !== "thread") {
-      return;
-    }
-    void openWorkspaceLaunchpad(startupBackend.kind);
-  }, [
-    backendSummaries.backends,
-    backendSummaries.error,
-    backendSummaries.loaded,
-    desktopApi,
-    dismissAppNotice,
-    mainView,
-    navigation.loaded,
-    navigation.selectedThreadKey,
-    setNoAgentLanding,
-    onboardingOpen,
-    openSettingsSection,
-    openWorkspaceLaunchpad,
-    remoteReadsSuspended,
-    settings.snapshot?.onboarding?.completed.value,
-    showAppNotice,
-    startupBackend,
   ]);
   const loadThreadDetail = threadViewReady && mainView === "thread";
   const session = useThreadSessionState({
@@ -4478,12 +4379,7 @@ function DesktopAppShell(props: {
         onEditedFilesDockChange: setEditedFilesDockPersisted,
         actionRunsDock,
         onActionRunsDockChange: setActionRunsDockPersisted,
-        // A settings read that failed never delivers the stored choice; show the
-        // cards where they live by default rather than nowhere.
-        launchpadConnectionsDock:
-          launchpadConnectionsDock === "pending" && settings.error
-            ? "launchpad"
-            : launchpadConnectionsDock,
+        ...postOnboardingLaunchpad.threadViewProps,
         onLaunchpadConnectionsDockChange: setLaunchpadConnectionsDockPersisted,
         sidebarHidden,
         onToggleSidebar: toggleSidebar,
@@ -5275,6 +5171,7 @@ function DesktopAppShell(props: {
                   } else if (onboardingOpen === "replay") {
                     await settings.refresh();
                   }
+                  await navigation.refresh();
                   window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
                   setOnboardingOpen(null);
                 }}
@@ -5716,6 +5613,8 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
   // operator moved to the rail never flash on the launchpad at launch.
   const [launchpadConnectionsDock, setLaunchpadConnectionsDock] =
     useState<LaunchpadConnectionsDock | "pending">("pending");
+  const [launchpadConnectionsDockExplicit, setLaunchpadConnectionsDockExplicit] =
+    useState(false);
   const writeConfig = settings.writeConfig;
   // Thread-jump palette (⌘K anywhere, ⌘F while the sidebar is focused). Owns
   // its own open state and the sidebar peek a jump's landing scroll needs.
@@ -5805,6 +5704,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
   const setLaunchpadConnectionsDockPersisted = useCallback(
     (dock: LaunchpadConnectionsDock) => {
       layoutPrefsChosenRef.current.add("launchpadConnectionsDock");
+      setLaunchpadConnectionsDockExplicit(true);
       setLaunchpadConnectionsDock(dock);
       void writeConfig({ ui: { launchpadConnectionsDock: dock } });
     },
@@ -5865,6 +5765,9 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     }
     if (!chosen.has("launchpadConnectionsDock")) {
       const connectionsDockPref = uiPrefs.launchpadConnectionsDock?.value;
+      setLaunchpadConnectionsDockExplicit(
+        uiPrefs.launchpadConnectionsDock?.source === "config",
+      );
       setLaunchpadConnectionsDock(
         isLaunchpadConnectionsDock(connectionsDockPref) ? connectionsDockPref : "launchpad",
       );
@@ -5955,6 +5858,7 @@ function useShellLayout(settings: DesktopSettingsState, actions: {
     editedFilesDock,
     actionRunsDock,
     launchpadConnectionsDock,
+    launchpadConnectionsDockExplicit,
     threadJump,
     closeThreadJump,
     toggleSidebar,

@@ -30,3 +30,19 @@ describe("isSlackAppDeepLink", () => {
     ).toBe(false);
   });
 });
+
+describe("isSafeExternalOpenUrl", () => {
+  it("opens plain http only on loopback hosts, including the IPv6 literal", () => {
+    for (const url of [
+      "http://localhost:5173/status",
+      "http://app.localhost/",
+      "http://127.0.0.1:8080/",
+      "http://[::1]:5173/status",
+    ]) {
+      expect(isSafeExternalOpenUrl(url), url).toBe(true);
+    }
+    for (const url of ["http://example.com/", "http://[::2]/", "http://10.0.0.1/"]) {
+      expect(isSafeExternalOpenUrl(url), url).toBe(false);
+    }
+  });
+});

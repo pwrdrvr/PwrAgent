@@ -1,7 +1,7 @@
 import { filePreviewKind, isFilePreviewPath } from "@pwragent/shared/file-preview";
 import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
-import { isThreadUrl, PWRAGENT_URL_SCHEME } from "@pwragent/shared/contracts/thread-link";
+import { isThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   extractInlineMarkdownDestination,
   isWindowsFilesystemPath,
@@ -105,7 +105,7 @@ import { MermaidDiagram } from "./MermaidDiagram";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
 import { FileViewerHeader, splitFilePath } from "./FileViewerHeader";
 import { HtmlFilePreview } from "./HtmlFilePreview";
-import { isLoopbackHost } from "../../lib/loopback-host";
+import { inlineCodeLinkUrl, isSafeMarkdownUrl } from "./markdown-url-policy";
 import {
   TranscriptFileRegistrationContext,
   useTranscriptFileReference,
@@ -319,7 +319,15 @@ function TranscriptCode(props: {
   const insideLink = useContext(MarkdownLinkContext);
   const isBlockCode = insideCodeBlock || (props.className?.includes("language-") ?? false);
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
-  useTranscriptFileReference(inlineText, !isBlockCode && !insideLink && !props.skill);
+  const threadLinkSource = useContext(MarkdownRenderContext)?.threadLinkSource;
+  const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
+  // A thread URL opens only when it names a thread this surface can show.
+  // Otherwise the span stays copyable code rather than an inert link.
+  const linkUrl = candidateUrl && isThreadUrl(candidateUrl)
+    && !(threadLinks && resolveThreadHref(candidateUrl, threadLinks, threadLinkSource))
+    ? undefined
+    : candidateUrl;
+  useTranscriptFileReference(inlineText, !isBlockCode && !insideLink && !props.skill && !candidateUrl);
 
   // Only inline code on a navigation-capable surface can become a chip; skip
   // the text extraction entirely on block code and on the Activity/Changelog/
@@ -345,6 +353,18 @@ function TranscriptCode(props: {
 
   if (insideLink) {
     return <code className="transcript-message__code" dir="ltr">{props.children}</code>;
+  }
+
+  if (linkUrl) {
+    // A code span holding one explicit URL renders exactly as the markdown
+    // link [`url`](url) would: same chips for pull requests and threads,
+    // same scheme filter, and the native menu's Copy Link replaces
+    // copy-on-click.
+    return (
+      <MarkdownExternalAnchor href={linkUrl}>
+        <code className="transcript-message__code" dir="ltr">{props.children}</code>
+      </MarkdownExternalAnchor>
+    );
   }
 
   if (props.skill?.path) {
@@ -1821,32 +1841,6 @@ const normalizeMarkdownUrl: UrlTransform = (url) => {
 
   return isSafeMarkdownUrl(trimmed) ? trimmed : "";
 };
-
-function isSafeMarkdownUrl(url: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-
-  if (
-    parsed.protocol === "https:" ||
-    parsed.protocol === "mailto:" ||
-    parsed.protocol === "file:"
-  ) {
-    return true;
-  }
-
-  // PwrAgent's own scheme is resolved in-app and never handed to the OS — it
-  // is deliberately absent from the main process' `shell.openExternal`
-  // allowlist. Navigation-only by contract; see `contracts/thread-link.ts`.
-  if (parsed.protocol === PWRAGENT_URL_SCHEME) {
-    return true;
-  }
-
-  return parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-}
 
 function isImplicitBareAutolink(params: {
   href: string;

@@ -1150,7 +1150,9 @@ describe("Get started projects", () => {
   });
 
   it("registers the checked projects directly when first run is in a real profile", async () => {
-    const registerDirectoryFromDisk = vi.fn(async () => ({ ok: true }));
+    const registerDirectoryFromDisk = vi.fn(
+      async (_input: { path: string; registeredAt?: number }) => ({ ok: true }),
+    );
     const desktopApi = api({
       discoverRecentProjects: discovery(2),
       registerDirectoryFromDisk,
@@ -1163,9 +1165,11 @@ describe("Get started projects", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(onComplete).toHaveBeenCalledOnce());
     expect(registerDirectoryFromDisk.mock.calls).toEqual([
-      [{ path: "/home/sam/code/demo-1" }],
-      [{ path: "/home/sam/code/demo-2" }],
+      [{ path: "/home/sam/code/demo-1", registeredAt: expect.any(Number) }],
+      [{ path: "/home/sam/code/demo-2", registeredAt: expect.any(Number) }],
     ]);
+    const [firstCall, secondCall] = registerDirectoryFromDisk.mock.calls;
+    expect(firstCall?.[0].registeredAt).toBeGreaterThan(secondCall?.[0].registeredAt ?? 0);
     expect(desktopApi.createPwrAgentProfile).not.toHaveBeenCalled();
   });
 

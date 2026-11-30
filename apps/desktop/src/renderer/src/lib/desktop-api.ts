@@ -342,7 +342,6 @@ import type {
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
   ListCodexHooksResponse,
-  SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -855,6 +854,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-state";
+import type { SubmitServerRequestDispatchRequest } from "../../../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../../../shared/star-map-intake";
 import type { RuntimeIdentity } from "../../../shared/runtime-identity";
 import type { WindowPointerSnapshot } from "../../../shared/window-pointer";
@@ -1693,7 +1693,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: SaveCodexEnvironmentDocumentRequest,
   ) => Promise<SaveCodexEnvironmentDocumentResponse>;
   submitServerRequest?: (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ) => Promise<SubmitServerRequestResponse>;
   trustCodexProject?: (
     request: TrustCodexProjectRequest,

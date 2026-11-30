@@ -162,7 +162,7 @@ type TranscriptListProps = {
     | "readMarkdownFile"
     | "onAgentEvent"
     | "readThread"
-  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -183,6 +183,8 @@ type TranscriptListProps = {
   pendingPlanEntry?: AppServerThreadPlanEntry;
   pendingRequest?: AppServerPendingRequestNotification;
   pendingRequestBusy?: boolean;
+  /** Why the pending questionnaire cannot carry screenshots, if it cannot. */
+  pendingUserInputImagesUnavailableReason?: string;
   pendingMcpInteraction?: PendingMcpInteractionState;
   pendingUserInput?: PendingQuestionnaireState;
   pendingStatusText?: string;
@@ -239,6 +241,10 @@ type TranscriptListProps = {
     projectGrant?: boolean,
   ) => Promise<void>;
   onPendingUserInputChange?: (state: PendingQuestionnaireState) => void;
+  onPendingUserInputUpdate?: (
+    requestId: string,
+    updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+  ) => void;
   onSubmitPendingUserInput?: (state: PendingQuestionnaireState) => Promise<void>;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
@@ -1761,11 +1767,17 @@ export function TranscriptList(props: TranscriptListProps) {
           ) : null}
           {props.pendingUserInput ? (
             <PendingQuestionnaire
+              // A new request gets a fresh card: screenshot errors and
+              // preparing images belong to the request they came from.
+              key={props.pendingUserInput.requestId}
               busy={props.pendingRequestBusy}
+              imagesUnavailableReason={props.pendingUserInputImagesUnavailableReason}
+              normalizeImageForUpload={props.desktopApi?.normalizeImageForUpload}
               state={props.pendingUserInput}
               onChange={(state) => {
                 props.onPendingUserInputChange?.(state);
               }}
+              onUpdate={props.onPendingUserInputUpdate}
               onSubmit={async (state) => {
                 await props.onSubmitPendingUserInput?.(state);
               }}

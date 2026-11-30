@@ -746,6 +746,8 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchDeferred,
+  QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
@@ -781,6 +783,10 @@ import {
   ownThreadInputAttachments,
   stageTurnInputAttachmentsForRetention,
 } from "./turn-input-attachment-files";
+import {
+  appendQuestionnaireAnswerImages,
+  MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+} from "./questionnaire-answer-images";
 import {
   PdfAttachmentStore,
   type PendingPdfAttachment,
@@ -1324,6 +1330,8 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  /** Requests an answer is being applied to; a second answer is refused. */
+  private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
     string,
     PendingRequestApprovalContext
@@ -4375,6 +4383,10 @@ export class DesktopBackendRegistry {
     await this.acpBackend.refreshManagedAntigravityCatalog(command);
   }
 
+  confirmAntigravitySignIn(): void {
+    this.acpBackend.confirmAntigravitySignIn();
+  }
+
   async invalidateProviderRuntimeSelections(params: {
     acp: boolean;
     acpRegistryIds?: readonly string[];
@@ -7320,6 +7332,7 @@ export class DesktopBackendRegistry {
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
@@ -7429,6 +7442,7 @@ export class DesktopBackendRegistry {
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -7481,6 +7495,7 @@ export class DesktopBackendRegistry {
               completedAt: Date.now(),
               error: {
                 message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof ThreadTurnQueueDispatchDeferred ? { quotaHeldUntil: error.until } : {}),
               },
             },
           },
@@ -12136,11 +12151,12 @@ export class DesktopBackendRegistry {
 
   /** The queued messages a quiet restart carries, in the order they wait. */
   private restartQueuedSnapshot(): StoredRestartContinuation[] {
-    // The scheduler recovers lock holds unless the operator separately
-    // paused the entry. The checkpoint owns that explicit pause.
+    // The scheduler owns held actions and can rebuild them on Retry. An
+    // explicitly paused row belongs to this checkpoint instead.
     return this.threadTurnQueue.getAllQueuedEntries()
       .filter((entry) => !isGoalActivationEntry(entry.id) && !entry.restartContinuation && !entry.projectHold
-        && !(!entry.paused && entry.holdReason && isThreadLockRefusal(entry.holdReason)
+        && !(!entry.paused && entry.holdReason
+          && (isThreadLockRefusal(entry.holdReason) || entry.holdReason === QUOTA_HOLD_REASON)
           && scheduledActionIdFromTurnQueueEntry(entry.id)))
       .map((entry, position) => {
         const verification = this.durableRestartContinuations.get(entry.id)?.upgradeVerification;
@@ -15824,6 +15840,9 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
+    canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    isQuotaHeld: (request) => isAcpBackendId(request.backend)
+      && this.acpBackend.quotaHeldUntil(request.backend) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
     queue: async (params, messageOrigin, origin) => {
@@ -18143,8 +18162,28 @@ export class DesktopBackendRegistry {
     if (!pending) {
       throw new Error(`No pending server request found for ${params.requestId}`);
     }
+    // Claim the request before the first await. Keeping an answer's
+    // screenshots copies files, and a second answer from another surface
+    // would otherwise also find it pending and be accepted too.
+    if (this.answeringServerRequests.has(key)) {
+      throw new Error(`Server request ${params.requestId} is already being answered`);
+    }
+    this.answeringServerRequests.add(key);
+    try {
+      return await this.submitClaimedServerRequest(params, key, pending);
+    } finally {
+      this.answeringServerRequests.delete(key);
+    }
+  }
+
+  private async submitClaimedServerRequest(
+    params: SubmitServerRequestRequest,
+    key: string,
+    pending: PendingServerRequest,
+  ): Promise<SubmitServerRequestResponse> {
     const answeredLatestRequest =
       this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
+    const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
       pending.notification.method === "item/tool/requestUserInput"
@@ -18152,7 +18191,7 @@ export class DesktopBackendRegistry {
             backend: params.backend,
             notification:
               pending.notification as AppServerToolRequestUserInputNotification,
-            response: params.response,
+            response,
           })
         : false;
     this.pendingServerRequests.delete(key);
@@ -18162,7 +18201,7 @@ export class DesktopBackendRegistry {
     const remainingRequest = answeredLatestRequest
       ? this.getPendingRequestForThread(params)
       : undefined;
-    pending.resolve(params.response);
+    pending.resolve(response);
     await this.emit({
       backend: params.backend,
       notification: {
@@ -18199,6 +18238,52 @@ export class DesktopBackendRegistry {
       turnId: params.turnId,
       requestId: params.requestId,
     };
+  }
+
+  /**
+   * Keep an answer's screenshots as thread-owned files and name them in the
+   * answer text, before the pending request is consumed: a screenshot that
+   * cannot be kept fails the submission and leaves the card answerable.
+   */
+  private async withQuestionnaireAnswerImages(
+    params: SubmitServerRequestRequest,
+    notification: AppServerPendingRequestNotification,
+  ): Promise<SubmitServerRequestRequest["response"]> {
+    if (!params.answerImages?.length) {
+      return params.response;
+    }
+    if (notification.method !== "item/tool/requestUserInput") {
+      throw new Error("Screenshots can only be attached to a question's answer.");
+    }
+    if (params.answerImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+      throw new Error(
+        `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+      );
+    }
+    // Refuse a screenshot on a question with no Other answer before any file
+    // is copied: a refused submission must leave no thread asset behind.
+    appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      params.answerImages.map((entry) => ({ questionId: entry.questionId, path: entry.image.path })),
+    );
+    const owned = await ownThreadInputAttachments(
+      params.answerImages.map((entry) => entry.image),
+      params,
+      this.localFilePrivateStorageRoots,
+    );
+    const images = params.answerImages.map((entry, index) => {
+      const image = owned[index];
+      if (image?.type !== "localImage") {
+        throw new Error("Screenshots must be image files.");
+      }
+      return { questionId: entry.questionId, path: image.path };
+    });
+    return appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      images,
+    );
   }
 
   /** Compact navigation signal only; never expose pending prompts or response options. */
@@ -25890,8 +25975,9 @@ export class DesktopBackendRegistry {
       threadId: notification.params.threadId,
       turnId: lifecycleTurnId,
       status: event.notification.method,
-      ...(event.notification.method === "turn/failed"
+      ...(notification.method === "turn/failed"
         ? {
+            timedQuotaHold: isAcpBackendId(event.backend) && notification.params.turn.error.quotaHeldUntil !== undefined,
             errorMessage:
               errorMessageFromTerminalNotification(event.notification)
               ?? "The previous turn failed.",

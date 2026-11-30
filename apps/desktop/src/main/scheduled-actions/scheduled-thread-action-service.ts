@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { QUOTA_HOLD_REASON } from "@pwragent/owner-core/thread-turn-queue";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AgentFollowUpProtection,
@@ -764,12 +765,14 @@ export class ScheduledThreadActionService {
         queueEntryId,
       };
       if (action.manualReleaseRequired) {
+        const quotaHeld = action.errorMessage === QUOTA_HOLD_REASON;
         // Once admitted, the queue owns the input and its changing hold
         // causes. Retry validates that acceptance instead of admitting it again.
         if (!action.queueEntryId) await this.options.registry.submitHeldTurn({
           ...turn,
           holdReason:
-            "This steering message was held after its target turn ended. Retry it when the provider is ready.",
+            quotaHeld ? QUOTA_HOLD_REASON
+              : "This steering message was held after its target turn ended. Retry it when the provider is ready.",
         }, ...sourceArgs);
         const queued = this.options.store.markQueued(
           action.id,
@@ -792,7 +795,7 @@ export class ScheduledThreadActionService {
             await this.publish(started);
           }
         } else if (released.disposition !== "not_held") {
-          const reason = released.errorMessage
+          const reason = released.errorMessage ?? (quotaHeld ? QUOTA_HOLD_REASON : undefined)
             ?? (released.disposition === "busy"
               ? "Wait for the active turn to finish before retrying this message."
               : released.disposition === "not_head"

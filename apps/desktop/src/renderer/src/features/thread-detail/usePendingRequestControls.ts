@@ -13,6 +13,8 @@ import {
   type PendingMcpInteractionState,
 } from "./mcp-elicitation";
 import { buildQuestionnaireResponse, type PendingQuestionnaireState } from "./questionnaire";
+import { imageDataUrlToBytes } from "../../lib/image-normalization";
+import type { QuestionnaireAnswerImageUpload } from "../../../../shared/questionnaire-answer-images";
 
 type RequestResponse = Parameters<NonNullable<DesktopApi["submitServerRequest"]>>[0]["response"];
 
@@ -66,6 +68,7 @@ export function usePendingRequestControls({
     turnId: string | null | undefined,
     buildResponse: () => RequestResponse,
     nextStatus?: string,
+    buildImageUploads?: () => Promise<QuestionnaireAnswerImageUpload[]>,
   ): Promise<void> {
     const request = { threadKey, id: requestId };
     if (!desktopApi?.submitServerRequest || !thread) {
@@ -76,6 +79,9 @@ export function usePendingRequestControls({
     setPendingRequestBusy(true);
     setError(undefined);
     try {
+      // Await only a real builder: an approval keeps calling the bridge in
+      // the same tick, so a fast rejection still lands on its own request.
+      const answerImageUploads = buildImageUploads ? await buildImageUploads() : undefined;
       await desktopApi.submitServerRequest({
         backend: thread.source,
         federationTarget: thread.federation?.ref.target ?? readRendererFederationTarget(),
@@ -83,6 +89,7 @@ export function usePendingRequestControls({
         turnId: typeof turnId === "string" ? turnId : undefined,
         requestId,
         response: buildResponse(),
+        ...(answerImageUploads?.length ? { answerImageUploads } : {}),
       });
       clearPendingRequest(requestId, nextStatus);
     } catch (error) {
@@ -140,9 +147,38 @@ export function usePendingRequestControls({
       onPendingUserInputChange: (state: PendingQuestionnaireState) => {
         updatePendingUserInput?.(state.requestId, () => state);
       },
+      onPendingUserInputUpdate: (
+        requestId: string,
+        updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+      ) => {
+        updatePendingUserInput?.(requestId, updater);
+      },
       onSubmitPendingUserInput: async (state: PendingQuestionnaireState) => {
-        await submitRequest(state.requestId, state.turnId, () => buildQuestionnaireResponse(state), "Thinking");
+        await submitRequest(
+          state.requestId,
+          state.turnId,
+          () => buildQuestionnaireResponse(state),
+          "Thinking",
+          async () => await questionnaireImageUploads(state),
+        );
       },
     },
   };
+}
+
+/** Bytes for main to stage; only main names the files an agent receives. */
+async function questionnaireImageUploads(
+  state: PendingQuestionnaireState,
+): Promise<QuestionnaireAnswerImageUpload[]> {
+  const questionIds = new Set(state.questions.map((question) => question.id));
+  return await Promise.all(
+    (state.images ?? [])
+      .filter((image) => questionIds.has(image.questionId))
+      .map(async (image) => ({
+        questionId: image.questionId,
+        bytes: await imageDataUrlToBytes(image.dataUrl, image.mimeType),
+        mimeType: image.mimeType,
+        name: image.name,
+      })),
+  );
 }

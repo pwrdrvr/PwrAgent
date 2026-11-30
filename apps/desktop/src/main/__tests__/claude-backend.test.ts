@@ -1496,6 +1496,59 @@ describe("Claude SDK backend", () => {
     expect(JSON.parse(await readFile(settingsFile, "utf8"))).toMatchObject({ forceLoginMethod: "gateway" });
   });
 
+  it("reads the gateway's model catalog as soon as a gateway sign-in finishes", async () => {
+    const f = await fixture();
+    const settingsFile = path.join(f.root, "claude-settings.json");
+    const children: Array<{ stdout: PassThrough }> = [];
+    const spawnGatewaySignIn = (() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        exitCode: null, signalCode: null, kill: () => true,
+      });
+      children.push(child);
+      return child;
+    }) as never;
+    const accountModels = [{ id: "opus", label: "Opus" }];
+    const gatewayModels = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { id: "claude-opus-4-7", label: "Opus 4.7", other: true }];
+    const discoverModels = vi.fn().mockResolvedValueOnce(accountModels).mockResolvedValue(gatewayModels);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, spawnGatewaySignIn, claudeSettingsPath: () => settingsFile, openExternal: async () => {},
+    });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in", authMethod: "claude-account",
+    } as never);
+    await backend.discover();
+    expect(backend.summary().launchpadOptions?.models).toEqual(accountModels);
+
+    const started = await backend.claudeGateway({ action: "start", url: "https://gateway.example.com" });
+    f.backendOptions.inspectInstallation.mockResolvedValue({
+      executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in",
+      authMethod: "gateway", gatewayUrl: "https://gateway.example.com",
+    } as never);
+    children.at(-1)!.stdout.write(`${JSON.stringify({ version: 1, state: "done" })}\n`);
+    await vi.waitFor(async () => expect((await backend.claudeGateway({ action: "wait", id: started.progress!.id, after: 0 })).progress?.step)
+      .toEqual({ state: "done" }));
+    // No turn and no manual refresh: the picker holds the gateway's models.
+    await vi.waitFor(() => expect(backend.summary().launchpadOptions?.models).toEqual(gatewayModels));
+    expect(discoverModels).toHaveBeenLastCalledWith(expect.objectContaining({
+      context: { authMethod: "gateway", gatewayUrl: "https://gateway.example.com" },
+      env: expect.objectContaining({ CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" }),
+    }));
+  });
+
+  it("launches Claude Code with the standard context window once the operator chooses it", async () => {
+    const f = await fixture();
+    let contextWindow: "1m" | "standard" | undefined;
+    const discoverModels = vi.fn().mockResolvedValue([{ id: "opus", label: "Opus" }]);
+    const backend = f.openBackend({ ...f.backendOptions, discoverModels, readContextWindow: () => contextWindow });
+    await backend.discover();
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    contextWindow = "standard";
+    await backend.contextWindowChanged();
+    expect(discoverModels).toHaveBeenCalledTimes(2);
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+  });
+
   it("clears remembered limits when Claude is signed out", async () => {
     const f = await fixture();
     await f.store.saveRateLimits([{ name: "Weekly limit", limitId: "seven_day", usedPercent: 40 }]);
@@ -1730,8 +1783,8 @@ describe("Claude SDK backend", () => {
     await backend.discover();
     expect(discoverModels).toHaveBeenCalledWith({ executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal), env: {
       PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0",
-    } });
+      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+    }, context: { authMethod: "unknown" } });
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
     expect(f.events).toEqual([{ backend: "claude", notification: {
       method: "backend/providerStatus/updated", params: { backend: "claude" },
@@ -3302,6 +3355,106 @@ describe("Claude SDK backend", () => {
     });
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "stages a host-managed CLAUDE_ENV_FILE for hydrated turns and cleans it up when the session closes",
+    async () => {
+      let observedEnvFilePath: string | undefined;
+      let observedEnvFileContents: string | undefined;
+      const f = await fixture(async function* (options) {
+        observedEnvFilePath = options.env?.CLAUDE_ENV_FILE;
+        if (observedEnvFilePath) {
+          observedEnvFileContents = await readFile(observedEnvFilePath, "utf8");
+        }
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: { PATH: "/fixture/node/bin:/usr/bin", NVM_DIR: "/fixture/nvm" },
+      });
+      await f.waitForTurn();
+      expect(observedEnvFilePath).toBeTruthy();
+      expect(observedEnvFileContents).toContain("unfunction");
+      expect(observedEnvFileContents).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFileContents).toContain("export NVM_DIR='/fixture/nvm'");
+
+      await f.backend.close();
+      await expect(readFile(observedEnvFilePath!, "utf8")).rejects.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "filters blocked keys from both Claude SDK env and CLAUDE_ENV_FILE, and omits CLAUDE_ENV_FILE when only blocked keys exist",
+    async () => {
+      const observedEnvs: Array<Record<string, string | undefined>> = [];
+      const observedEnvFiles: Array<string | undefined> = [];
+      const f = await fixture(async function* (options) {
+        observedEnvs.push({ ...options.env });
+        observedEnvFiles.push(
+          options.env?.CLAUDE_ENV_FILE
+            ? await readFile(options.env.CLAUDE_ENV_FILE, "utf8")
+            : undefined,
+        );
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const first = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: first.threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: {
+          PATH: "/fixture/node/bin:/usr/bin",
+          NVM_DIR: "/fixture/nvm",
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          npm_lifecycle_event: "dev",
+          DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+          ANTHROPIC_API_KEY: "api-secret",
+          ANTHROPIC_AUTH_TOKEN: "auth-secret",
+          ELECTRON_RENDERER_URL: "http://localhost:5175",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[0]?.PATH).toBe("/fixture/node/bin:/usr/bin");
+      expect(observedEnvs[0]?.NVM_DIR).toBe("/fixture/nvm");
+      expect(observedEnvFiles[0]).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFiles[0]).toContain("export NVM_DIR='/fixture/nvm'");
+      for (const blocked of [
+        "NODE_ENV",
+        "NODE_OPTIONS",
+        "npm_lifecycle_event",
+        "DYLD_INSERT_LIBRARIES",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ELECTRON_RENDERER_URL",
+      ]) {
+        expect(observedEnvs[0]?.[blocked]).toBeUndefined();
+        expect(observedEnvFiles[0]).not.toContain(`export ${blocked}=`);
+      }
+
+      const second = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: second.threadId,
+        input: [{ type: "text", text: "Blocked only" }],
+        shellEnvironment: {
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[1]?.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(observedEnvFiles[1]).toBeUndefined();
+      expect(observedEnvs[1]?.NODE_OPTIONS).toBeUndefined();
+    },
+  );
 
   it("runs a Plan turn in Claude's plan mode and shows its proposal as a plan card", async () => {
     const f = await fixture(async function* (options) {

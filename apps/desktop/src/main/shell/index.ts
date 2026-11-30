@@ -248,7 +248,6 @@ import {
   type ProfileBootDecision,
   type ProfileFocusRequestWatcher,
 } from "../profile";
-import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { importOnboardingProjectSeed } from "../onboarding/onboarding-project-seed";
 import {
   isSecretStorageDisabledByEnv,
@@ -1431,11 +1430,20 @@ export function bootstrapApp(): void {
       // Projects checked on Get started, handed over by the bootstrap
       // profile. Registered once, like adding each folder by hand. Every
       // step, even resolving the profile folder, runs inside the promise:
-      // this optional import must never stop the first window.
-      void Promise.resolve().then(async () => await importOnboardingProjectSeed(
-        resolveActiveProfileDir(),
-        async (folder) => await getDesktopAppServerService().registerDirectoryFromDisk({ path: folder }),
-      )).then((result) => {
+      // this optional import must never stop the first window. Local
+      // navigation queries await this promise so startup lands directly in
+      // the newest checked project instead of racing the background import.
+      const onboardingProjectSeedPromise = Promise.resolve().then(async () =>
+        await ownerServices.service.withDirectoryRegistrationBatch(async (register) =>
+          await importOnboardingProjectSeed(
+            resolveActiveProfileDir(),
+            async (folder, options) => await register({
+              path: folder,
+              ...(options?.registeredAt !== undefined ? { registeredAt: options.registeredAt } : {}),
+            }),
+          ),
+        ),
+      ).then((result) => {
         if (!result) return;
         mainLog.info("Registered Get started projects", {
           registered: result.registered.length,
@@ -1449,6 +1457,7 @@ export function bootstrapApp(): void {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+      ownerServices.service.setOnboardingProjectSeedPromise(onboardingProjectSeedPromise);
     }
     registerNativeVoiceIpcHandlers();
     registerAudioTranscriptionIpc(nativeVoiceBusy);

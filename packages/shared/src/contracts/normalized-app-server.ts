@@ -2702,6 +2702,8 @@ export type AppServerNotification =
           durationMs?: number | null;
           error: {
             message: string;
+            /** This refusal installed a timed account hold for queued work. */
+            quotaHeldUntil?: number;
             /**
              * A way forward the client can offer.
              * `claudeSessionGone` resumes the thread in a new session.
