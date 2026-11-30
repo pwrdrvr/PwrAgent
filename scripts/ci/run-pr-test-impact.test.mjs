@@ -1,115 +1,67 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import fc from "fast-check";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { BaseSequencer } from "vitest/node";
-import LinuxUnitSequencer from "./linux-unit-sequencer.mjs";
-import { unitLaneCount } from "./pr-test-impact.mjs";
-import { runUnitImpact } from "./run-pr-test-impact.mjs";
 
-const root = "/fixture/repository";
+const scripts = fileURLToPath(new URL(".", import.meta.url));
+const scratch = fileURLToPath(new URL("../../.local/", import.meta.url));
 
-function makeFakeVitestFactory(allSpecs, sequencer, recordedRuns) {
-  return async (_mode, options) => {
-    const shard = options.shard
-      ? (() => {
-        const [index, count] = options.shard.split("/").map(Number);
-        return { index, count };
-      })()
-      : undefined;
-    return {
-      config: {
-        root,
-        shard,
-        sequence: { sequencer },
-      },
-      async globTestSpecifications() {
-        return allSpecs;
-      },
-      async standalone() {},
-      async runTestSpecifications(specs) {
-        recordedRuns.push(specs.map((spec) => `${spec.project.name}:${path.posix.relative(root, spec.moduleId)}`));
-        return { testModules: [], unhandledErrors: [] };
-      },
-      async close() {},
-    };
-  };
-}
+it("runs every selected Linux spec exactly once across two narrowed lanes", () => {
+  mkdirSync(scratch, { recursive: true });
+  const directory = mkdtempSync(path.join(scratch, "unit-shards-"));
+  try {
+    const importPath = (from, file) =>
+      JSON.stringify(path.relative(from, path.join(scripts, file)).split(path.sep).join("/"));
+    writeFileSync(path.join(directory, "vitest.linux-ci.mts"), `
+      import LinuxUnitSequencer from ${importPath(directory, "linux-unit-sequencer.mjs")};
+      export default { test: {
+        name: "desktop-main",
+        include: ["case-*.test.mjs"],
+        globals: true,
+        isolate: false,
+        maxWorkers: 1,
+        sequence: { sequencer: LinuxUnitSequencer },
+      } };
+    `);
+    const reporterDirectory = path.join(directory, "scripts", "ci");
+    mkdirSync(reporterDirectory, { recursive: true });
+    writeFileSync(path.join(reporterDirectory, "vitest-ci-reporter.mjs"),
+      `export { default } from ${importPath(reporterDirectory, "vitest-ci-reporter.mjs")};`);
 
-// Rule: when a narrowed unit plan fans out across multiple lanes, `runUnitImpact`
-// must shard the collected specifications with the configured sequencer BEFORE
-// passing them to `ctx.runTestSpecifications(...)` (which runs every spec it
-// receives without sharding). Across lanes 1..N, every selected file must run
-// in exactly one lane — zero duplicates and zero omissions.
-it("partitions narrowed multi-lane selections into disjoint shards matching the configured sequencer", async () => {
-  await fc.assert(fc.asyncProperty(
-    fc.constantFrom(
-      { group: "linux", sequencer: LinuxUnitSequencer, countRange: { min: 151, max: 350 } },
-      { group: "windows-main", sequencer: BaseSequencer, countRange: { min: 26, max: 90 } },
-    ),
-    fc.integer({ min: 0, max: 10_000 }),
-    async ({ group, sequencer, countRange }, seedOffset) => {
-      const fileCount = countRange.min + (seedOffset % (countRange.max - countRange.min + 1));
-      const lanes = unitLaneCount(fileCount, group);
-      expect(lanes).toBeGreaterThan(1);
+    // 151 files cross the Linux lane threshold. Equal fallback costs assign
+    // the sorted desktop-main files to alternating lanes.
+    const selected = Array.from({ length: 151 }, (_, index) => ({
+      project: "desktop-main",
+      file: `case-${String(index + 1).padStart(3, "0")}.test.mjs`,
+    }));
+    for (const file of ["case-000.test.mjs", ...selected.map((spec) => spec.file)]) {
+      writeFileSync(path.join(directory, file), 'test("passes", () => {});\n');
+    }
+    const planDirectory = path.join(directory, ".local", "ci", "pr-test-impact");
+    mkdirSync(planDirectory, { recursive: true });
+    writeFileSync(path.join(planDirectory, "plan.json"), JSON.stringify({ plan: { unit: { mode: "selected", selected } } }));
 
-      const selected = Array.from({ length: fileCount }, (_, index) => ({
-        project: group === "windows-main" ? "desktop-main" : (index % 3 === 0 ? "desktop-renderer" : "desktop-main"),
-        file: `apps/desktop/src/__tests__/case-${index}.test.ts`,
-      }));
-      const allSpecs = selected.map(({ project, file }) => ({
-        project: { name: project },
-        moduleId: `${root}/${file}`,
-      }));
-      const plan = {
-        unit: {
-          mode: "selected",
-          total: fileCount + 100,
-          selected,
-          ...(group === "windows-main" ? { windowsMainSelected: selected } : {}),
-        },
-      };
+    const lanes = [1, 2].map((lane) => {
+      const report = path.join(directory, `lane-${lane}.json`);
+      const result = spawnSync(process.execPath, [path.join(scripts, "run-pr-test-impact.mjs"), "unit", "linux", String(lane)], {
+        cwd: directory,
+        encoding: "utf8",
+        env: { ...process.env, GITHUB_STEP_SUMMARY: "", PWRAGENT_CI_TEST_REPORT: report },
+      });
+      expect(result.status, result.stderr || result.stdout).toBe(0);
+      const { complete, suites } = JSON.parse(readFileSync(report, "utf8"));
+      expect(complete).toBe(true);
+      return suites.map(({ project, file }) => ({ project, file: path.basename(file) }));
+    });
 
-      const runs = [];
-      for (let lane = 1; lane <= lanes; lane++) {
-        await runUnitImpact({
-          plan,
-          group,
-          lane: String(lane),
-          cwd: root,
-          createVitestImpl: makeFakeVitestFactory(allSpecs, sequencer, runs),
-          summary: () => {},
-        });
-      }
-
-      const expectedKeys = selected.map(({ project, file }) => `${project}:${file}`).sort();
-      const observedKeys = runs.flat().sort();
-      expect(observedKeys).toEqual(expectedKeys);
-      for (const laneRun of runs) {
-        expect(laneRun.length).toBeGreaterThan(0);
-        expect(laneRun.length).toBeLessThan(fileCount);
-      }
-    },
-  ), { numRuns: 10 });
-});
-
-it("runs all selected specs without sharding when the narrowed plan fits in a single lane", async () => {
-  const selected = Array.from({ length: 5 }, (_, index) => ({
-    project: "desktop-main",
-    file: `apps/desktop/src/__tests__/single-${index}.test.ts`,
-  }));
-  const allSpecs = selected.map(({ project, file }) => ({
-    project: { name: project },
-    moduleId: `${root}/${file}`,
-  }));
-  const plan = { unit: { mode: "selected", total: 100, selected } };
-  const runs = [];
-  await runUnitImpact({
-    plan,
-    group: "linux",
-    lane: "1",
-    cwd: root,
-    createVitestImpl: makeFakeVitestFactory(allSpecs, LinuxUnitSequencer, runs),
-    summary: () => {},
-  });
-  expect(runs).toEqual([selected.map(({ project, file }) => `${project}:${file}`)]);
+    expect(lanes.map((specs) => specs.length)).toEqual([76, 75]);
+    expect(lanes.flat().sort((a, b) => a.file.localeCompare(b.file))).toEqual(selected);
+    for (const [index, specs] of lanes.entries()) {
+      const expected = selected.filter((_, offset) => offset % 2 === index);
+      expect(specs.sort((a, b) => a.file.localeCompare(b.file))).toEqual(expected);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

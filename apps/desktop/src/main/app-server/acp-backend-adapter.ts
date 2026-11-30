@@ -206,6 +206,19 @@ type AcpClientSlot =
   | typeof GROK_AUTO_ACCESS_SLOT
   | typeof GROK_FULL_ACCESS_SLOT;
 
+/** A transcript read at least this slow logs where its time went. */
+const SLOW_ACP_REPLAY_READ_MS = 250;
+
+type AcpReplayReadTiming = {
+  startedAt: number;
+  /** Waiting behind another operation on this Antigravity or Grok session. */
+  lockWaitMs?: number;
+  /** Selecting, starting, or claiming the process that owns the session. */
+  clientMs?: number;
+  /** Waiting for a load another caller had already started. */
+  loadWaitMs?: number;
+};
+
 function usesMultiSlotAccess(backend: AcpBackendId): boolean {
   return backend === "acp:antigravity" || backend === "acp:grok";
 }
@@ -342,6 +355,7 @@ export type AcpRuntimeClient = Pick<
       | "supportsTurnSteering"
       | "usesManagedMcpGateway"
       | "rewindSession"
+      | "waitForSessionLoad"
     >
   >;
 
@@ -2520,21 +2534,50 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     sessionId: string,
   ): Promise<AppServerThreadReplay> {
+    const timing: AcpReplayReadTiming = { startedAt: performance.now() };
+    try {
+      return await this.readReplayTimed(backend, sessionId, timing);
+    } finally {
+      // The adjacent acp_session_replay_source line names where the replay
+      // came from; a provider load also logs acp_session_load_timing.
+      const elapsedMs = Math.round(performance.now() - timing.startedAt);
+      if (elapsedMs >= SLOW_ACP_REPLAY_READ_MS) {
+        acpBackendAdapterLog.info("acp_session_read_slow", {
+          backend,
+          sessionId,
+          elapsedMs,
+          ...(timing.lockWaitMs !== undefined ? { lockWaitMs: timing.lockWaitMs } : {}),
+          ...(timing.clientMs !== undefined ? { clientMs: timing.clientMs } : {}),
+          ...(timing.loadWaitMs !== undefined ? { loadWaitMs: timing.loadWaitMs } : {}),
+        });
+      }
+    }
+  }
+
+  private async readReplayTimed(
+    backend: AcpBackendId,
+    sessionId: string,
+    timing: AcpReplayReadTiming,
+  ): Promise<AppServerThreadReplay> {
     this.replayKit ??= await loadAcpReplayKit();
     if (usesMultiSlotAccess(backend)) {
+      const lockRequestedAt = performance.now();
       return await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
+        timing.lockWaitMs = Math.round(performance.now() - lockRequestedAt);
         const session = this.getSession(backend, sessionId);
-        if (!session || session.archivedAt) return await this.readReplayFromClient(backend, sessionId);
+        if (!session || session.archivedAt) return await this.readReplayFromClient(backend, sessionId, undefined, false, timing);
         try {
           const owner = this.findSessionOwner(backend, sessionId);
+          const clientStartedAt = performance.now();
           const client = await this.getMultiSlotClientForSessionLocked(session);
-          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client);
+          timing.clientMs = Math.round(performance.now() - clientStartedAt);
+          return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing);
         } catch (error) {
           return this.loadFailureReplayOrRolloutFallback({ backend, error, session });
         }
       });
     }
-    return await this.readReplayFromClient(backend, sessionId);
+    return await this.readReplayFromClient(backend, sessionId, undefined, false, timing);
   }
 
   private async readReplayFromClient(
@@ -2542,12 +2585,24 @@ export class AcpBackendAdapter {
     sessionId: string,
     selectedClient?: AcpRuntimeClient,
     cold = false,
+    timing?: AcpReplayReadTiming,
   ): Promise<AppServerThreadReplay> {
     const session = this.getSession(backend, sessionId);
+    const clientStartedAt = performance.now();
     const cachedClient = selectedClient ?? await (
       this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend)
     )
       ?.promise.catch(() => undefined);
+    if (timing && !selectedClient) {
+      timing.clientMs = Math.round(performance.now() - clientStartedAt);
+    }
+    // A prompt or refresh may be loading this session. Its transcript is
+    // partial until that load settles.
+    const loadWaitStartedAt = performance.now();
+    await cachedClient?.waitForSessionLoad?.(sessionId);
+    if (timing && cachedClient?.waitForSessionLoad) {
+      timing.loadWaitMs = Math.round(performance.now() - loadWaitStartedAt);
+    }
     if (session?.archivedAt) {
       const replay = cachedClient?.readReplay(sessionId);
       return replay?.entries.length ? this.mergeReplayWithSyntheticHistory(session, replay)
@@ -2626,7 +2681,11 @@ export class AcpBackendAdapter {
     ) {
       return this.readRolloutReplay(session, "rollout-session-load-unsupported");
     }
+    const spawnStartedAt = performance.now();
     const client = await this.getClient(backend, session.executionMode);
+    if (timing) {
+      timing.clientMs = (timing.clientMs ?? 0) + Math.round(performance.now() - spawnStartedAt);
+    }
     try {
       const replay = await client.loadSession(session);
       void client.refreshSession(session).catch((error) => {

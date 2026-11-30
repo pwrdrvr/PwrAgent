@@ -50,17 +50,22 @@ Documentation-only pull requests still skip the test jobs.
   six balanced lanes (`52:54:59:39:57:72`) without waiting on `Test plan`.
   Test-only PRs and `main` pushes use `Linux Desktop E2E (planned lane N)` so
   they can narrow to one lane or skip when no spec is affected.
-- `Test (lane N of 4)` runs the selected Vitest files on Linux. A lane holds
-  about 150 selected files, so a typical plan runs one lane and a wide one
-  runs four. When the plan selects no unit test, no lane starts and the
+- `Test (lane N of 6)` runs the selected Vitest files on Linux. A lane holds
+  about 150 selected files, so a typical plan runs 1–3 lanes and a wide or full
+  plan runs six balanced lanes. `apps/desktop/renderer-layout/` files are owned
+  by the required `Renderer layout (Chromium)` job and do not force a full
+  Vitest fallback. When the plan selects no unit test, no lane starts and the
   required `Test` check accepts the skip. The lane uses the same reporter,
   completion check and retry step as a full lane.
 - `Windows desktop-main` runs the affected Windows-sensitive unit tests in at
-  most four lanes (and falls back to all `desktop-main` shards when a plan is
-  unavailable). `Windows renderer + packages` runs only under `full_platforms`.
+  most four Windows-duration-balanced lanes (`vitest.windows-ci.mts`) and falls
+  back to all `desktop-main` shards when a plan is unavailable. `Windows renderer +
+  packages` runs only under `full_platforms`.
 - `macOS unit tests` runs Darwin-native unit tests on `macos_native` PRs and
-  `main` pushes affecting Darwin-native code, and runs the full 4-lane matrix
-  under `full_platforms`.
+  `main` pushes affecting Darwin-native code (and on non-Darwin `main` pushes
+  runs directly edited Darwin-native tests plus Vitest-impacted tests whose
+  Darwin-only assertions skip on Linux), and runs the full 4-lane matrix under
+  `full_platforms`.
 - A narrowed Desktop E2E list runs in one lane on Linux, macOS, and Windows.
   Each platform's Playwright run evaluates its own skips. The verifier requires
   every listed file to be collected, including when all its tests intentionally

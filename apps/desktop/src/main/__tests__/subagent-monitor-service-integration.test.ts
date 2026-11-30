@@ -427,6 +427,8 @@ describe("DesktopBackendRegistry", () => {
       text: expect.stringContaining("against base branch 'main'"),
     });
 
+    // A review never asks the operator for more access: the child's command
+    // approval is declined without reaching the parent thread.
     const approvalResponse = codexClient.emitRequest({
       method: "item/commandExecution/requestApproval",
       params: {
@@ -437,29 +439,10 @@ describe("DesktopBackendRegistry", () => {
         command: "git diff main...HEAD",
       },
     } as AppServerPendingRequestNotification);
-    await waitForCondition(() => events.some((event) =>
+    await expect(approvalResponse).resolves.toEqual({ decision: "decline" });
+    expect(events.some((event) =>
       event.notification.method === "item/commandExecution/requestApproval"
-    ));
-    expect(events.find((event) =>
-      event.notification.method === "item/commandExecution/requestApproval"
-    )).toMatchObject({
-      backend: "codex",
-      notification: {
-        params: {
-          threadId: "thread-parent",
-          turnId: "turn-1",
-          requestId: "review-approval",
-        },
-      },
-    });
-    await registry.submitServerRequest({
-      backend: "codex",
-      threadId: "thread-parent",
-      turnId: "turn-1",
-      requestId: "review-approval",
-      response: { decision: "accept" },
-    });
-    await expect(approvalResponse).resolves.toEqual({ decision: "accept" });
+    )).toBe(false);
 
     await codexClient.emit({
       method: "thread/tokenUsage/updated",

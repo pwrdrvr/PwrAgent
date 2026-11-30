@@ -1189,7 +1189,9 @@ export class ManagedReviewService {
           input: [{
             type: "text",
             text: buildManagedReviewPrompt(params.target, {
-              candidateLedger, pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              candidateLedger,
+              pinnedPatchFile: params.agentAntigravityAccess?.pinnedPatchFile,
+              antigravitySandbox: params.backend === "acp:antigravity",
             }),
           }],
           model: params.modelSettings.model,

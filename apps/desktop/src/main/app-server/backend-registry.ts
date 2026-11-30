@@ -3,6 +3,10 @@ import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurable
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import {
+  buildSandboxedGitConfigTodo,
+  readSandboxedGitConfigFailure,
+} from "../acp/antigravity-sandbox-git-config";
 import { snapshotCodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import { isResourceCheckoutCleanupCall, type CheckoutToolHandler, type CheckoutToolMode } from "../agent-tools/pwragent-resource-checkout-agent-tools";
@@ -28,6 +32,7 @@ import type { ForgeToolBridge } from "./forge-tool-bridge";
 import type { ThreadInspectionTools } from "./thread-inspection-tools";
 import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
+import { managedReviewEscalationDecline } from "./managed-review-approvals";
 import { resolveLocalReviewWorktreeRoot } from "./review-workspace-guard";
 import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
@@ -1098,6 +1103,8 @@ function logBackendLifecycleNotification(
 }
 
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
+/** A thread read at least this slow is logged, so a slow open can be traced. */
+const SLOW_THREAD_READ_MS = 500;
 let threadListCacheSequence = 0;
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
@@ -2131,6 +2138,8 @@ export class DesktopBackendRegistry {
   private readonly ownerAdmission?: ThreadOwnerAdmission;
   private readonly turnEventObservers: TurnEventObservers;
   private readonly pendingAutomaticCommandConfirmations = new Map<string, Set<Promise<void>>>();
+  /** `backend:threadId:path` keys already raised as cards this app run. */
+  private readonly sandboxedGitConfigCards = new Set<string>();
   constructor(
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
@@ -8561,9 +8570,22 @@ export class DesktopBackendRegistry {
       this.threadArchiveCoordinator.cancelAutomaticArchive(request.backend ?? "codex", request.threadId);
     }
     const read = () => listingDiagnostics.trace("workflow", { query: !request.display || request.display.resource === "transcript" ? "transcript" : "thread-detail" }, () => this.readThreadDisplay(request));
-    return await (request.countsAsActivity === false
+    const startedAt = performance.now();
+    const response = await (request.countsAsActivity === false
       ? withCodexRequestActivity({ countsAsActivity: false }, read)
       : read());
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (durationMs >= SLOW_THREAD_READ_MS) {
+      backendRegistryLog.info("slow thread read", {
+        backend: request.backend ?? "codex",
+        threadId: request.threadId,
+        durationMs,
+        resource: request.display?.resource ?? "data",
+        ...(request.before !== undefined ? { olderPage: true } : {}),
+        entries: response.replay.entries.length,
+      });
+    }
+    return response;
   }
 
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
@@ -22603,6 +22625,19 @@ export class DesktopBackendRegistry {
       reviewThreadId: request.params.threadId,
       turnId: request.params.turnId ?? undefined,
     });
+    const reviewDecline = managedReview && managedReviewEscalationDecline(request);
+    if (managedReview && reviewDecline) {
+      backendRegistryLog.info("managed review escalation declined", {
+        method: request.method,
+        parentBackend: managedReview.parentBackend,
+        parentThreadId: managedReview.parentThreadId,
+        requestId: request.params.requestId,
+        reviewBackend: managedReview.backend,
+        reviewThreadId: managedReview.reviewThreadId,
+        turnId: managedReview.turnId,
+      });
+      return reviewDecline;
+    }
     const routedRequest = managedReview
       ? {
           ...request,
@@ -25108,6 +25143,49 @@ export class DesktopBackendRegistry {
     return tracked;
   }
 
+  /**
+   * Raises one to-do card per thread and unreadable file for each app run
+   * when Antigravity's sandbox stops Git on a global config include. A review
+   * child's card goes to the thread under review, which the operator sees.
+   */
+  private noteSandboxedGitConfigFailure(
+    threadId: string,
+    item: Record<string, unknown> | undefined,
+  ): void {
+    if (item?.type !== "commandExecution") return;
+    const path = readSandboxedGitConfigFailure(
+      readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
+    );
+    const handler = this.threadTodoHandler;
+    if (!path || !handler) return;
+    // A hidden review child runs one review. Match it by thread alone, so a
+    // turn id that differs from the review record's cannot strand the card on
+    // a thread the operator never sees.
+    const review = this.managedReviewService.findManagedReviewForChildRequest({
+      backend: "acp:antigravity",
+      reviewThreadId: threadId,
+    });
+    const target: { backend: AppServerBackendKind; threadId: string } = review
+      ? { backend: review.parentBackend, threadId: review.parentThreadId }
+      : { backend: "acp:antigravity", threadId };
+    const raisedKey = `${target.backend}:${target.threadId}:${path}`;
+    if (this.sandboxedGitConfigCards.has(raisedKey)) return;
+    this.sandboxedGitConfigCards.add(raisedKey);
+    backendRegistryLog.warn("Antigravity sandbox blocked a Git config include", {
+      path,
+      targetBackend: target.backend,
+      targetThreadId: target.threadId,
+      threadId,
+    });
+    void handler.add(target, buildSandboxedGitConfigTodo(path)).catch((error) => {
+      this.sandboxedGitConfigCards.delete(raisedKey);
+      backendRegistryLog.warn("Could not raise the Antigravity sandbox Git config card", {
+        error: error instanceof Error ? error.message : String(error),
+        targetThreadId: target.threadId,
+      });
+    });
+  }
+
   private async drainAutomaticCommandConfirmations(
     backend: AppServerBackendKind,
     threadId: string,
@@ -25160,6 +25238,14 @@ export class DesktopBackendRegistry {
         });
         await this.trackAutomaticCommandConfirmation("acp:antigravity", notification.params.threadId, confirmation);
       }
+    }
+    if (!event.federationTarget
+      && event.backend === "acp:antigravity"
+      && notification.method === "item/completed") {
+      this.noteSandboxedGitConfigFailure(
+        notification.params.threadId,
+        readRecord(notification.params.item),
+      );
     }
     const isTerminal = notification.method === "turn/completed"
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";

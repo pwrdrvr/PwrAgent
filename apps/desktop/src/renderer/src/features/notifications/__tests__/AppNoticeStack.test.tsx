@@ -55,7 +55,7 @@ describe("AppNoticeStack", () => {
     expect(screen.getByText(capture.title)).toBeInTheDocument();
 
     rerender(<AppNoticeStack durableNotices={[capture, postCap]} onDismissDurable={onDismissDurable} />);
-    expect(screen.getByText("Main process high CPU detected after capture limit")).toBeInTheDocument();
+    expect(screen.getByText("Main CPU high after capture limit")).toBeInTheDocument();
     expect(screen.getByText("Detected")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Previous notice" }));
