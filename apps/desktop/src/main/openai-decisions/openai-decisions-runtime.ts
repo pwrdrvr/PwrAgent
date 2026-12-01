@@ -106,19 +106,24 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
       hasDeletedName: (name, caller) => lazyStore().hasDeletedName(name, caller),
     },
     readApiKey: async () => await params.settings.resolveOpenAIDecisionsApiKey(),
+    readApiKeyWithSource: async () => {
+      if (params.settings.resolveOpenAIDecisionsApiKeyWithSource) {
+        const resolved = await params.settings.resolveOpenAIDecisionsApiKeyWithSource();
+        return {
+          ...(resolved.value ? { value: resolved.value } : {}),
+          ...(resolved.source === "vault" && resolved.apiKeyId ? { apiKeyId: resolved.apiKeyId } : {}),
+        };
+      }
+      const value = await params.settings.resolveOpenAIDecisionsApiKey();
+      return value ? { value } : {};
+    },
     readAccountSettings: () => {
       const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings();
       return { ...(organizationId ? { organizationId } : {}), ...(projectId ? { projectId } : {}) };
     },
-    onCredentialRejected: ({ provider, status, detail }) => {
-      if (!params.settings.recordApiKeyAuthError) return;
-      const keyId = provider === "openai"
-        ? params.settings.resolveOpenAIDecisionsSettings().apiKeyId
-        : provider === "jev"
-          ? params.settings.resolveDecisionModelSettings().jev?.apiKeyId
-          : params.settings.resolveDecisionModelSettings().local?.apiKeyId;
-      if (!keyId) return;
-      params.settings.recordApiKeyAuthError(keyId, {
+    onCredentialRejected: ({ apiKeyId, status, detail }) => {
+      if (!apiKeyId || !params.settings.recordApiKeyAuthError) return;
+      params.settings.recordApiKeyAuthError(apiKeyId, {
         message: detail || `Provider rejected this API key${status ? ` (HTTP ${status})` : ""}.`,
         ...(status ? { statusCode: status } : {}),
       });

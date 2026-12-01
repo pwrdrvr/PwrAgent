@@ -401,9 +401,9 @@ export function RotateApiKeyDialog(props: {
 
   const [rawValue, setRawValue] = useState("");
   const [reveal, setReveal] = useState(false);
-  const [expiresAt, setExpiresAt] = useState(entry.expiresAt ?? "");
+  const [expiresAt, setExpiresAt] = useState("");
   const [expiresAtSource, setExpiresAtSource] = useState<ApiKeyExpiresAtSource | undefined>(
-    entry.expiresAtSource,
+    undefined,
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
@@ -514,6 +514,9 @@ export function RotateApiKeyDialog(props: {
                     if (jwtExpiry) {
                       setExpiresAt(jwtExpiry);
                       setExpiresAtSource("detected");
+                    } else if (expiresAtSource === "detected") {
+                      setExpiresAt("");
+                      setExpiresAtSource(undefined);
                     }
                   }}
                 />

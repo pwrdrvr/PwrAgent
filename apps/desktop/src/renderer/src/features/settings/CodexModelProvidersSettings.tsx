@@ -234,10 +234,11 @@ export function CodexModelProvidersSettings(props: {
     const generation = testGeneration.current;
     setTest({ running: true, baseUrl: testedUrl });
     try {
+      const clearedNamedKey = !draft.apiKeyId && Boolean(editing?.apiKeyId);
       const result = await props.desktopApi.testCodexModelProvider({
         provider,
         ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
-        ...(draft.removeKey ? { useStoredApiKey: false } : {}),
+        ...(draft.removeKey || clearedNamedKey ? { useStoredApiKey: false } : {}),
       });
       if (generation !== testGeneration.current) return;
       setTest({ running: false, result, baseUrl: testedUrl });
@@ -317,7 +318,7 @@ export function CodexModelProvidersSettings(props: {
           testGeneration.current += 1;
           setTest(undefined);
         }
-        setDraft((current) => current ? applyPatch(current, patch, editing) : current);
+        setDraft((current) => current ? applyPatch(current, patch) : current);
       }}
       onSave={() => void save()}
       onCancel={close}
@@ -610,6 +611,7 @@ function ProviderEditor(props: {
           <>
             <ApiKeyPicker
               inline
+              deferBind
               label="API key"
               feature="codex_model_provider"
               snapshot={pickerSnapshot}
@@ -1196,14 +1198,13 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
 function applyPatch(
   draft: ProviderDraft,
   patch: Partial<ProviderDraft>,
-  editing?: DesktopCodexModelProvider,
 ): ProviderDraft {
   const next = { ...draft, ...patch };
   if (
     patch.baseUrl !== undefined
     && patch.baseUrl !== draft.baseUrl
     && next.apiKeyId
-    && didEndpointOriginChange(editing?.baseUrl ?? draft.baseUrl, patch.baseUrl)
+    && didEndpointOriginChange(draft.baseUrl, patch.baseUrl)
   ) {
     next.apiKeyId = undefined;
     next.originUnboundNotice =

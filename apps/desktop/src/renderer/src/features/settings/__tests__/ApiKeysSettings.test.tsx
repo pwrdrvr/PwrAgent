@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeApiKeySha256Prefix,
@@ -264,5 +264,79 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
 
     chooseSelectOption(trigger, "Work OpenAI · sk-proj-…4a9f");
     await waitFor(() => expect(onSelectKeyId).toHaveBeenCalledWith("ak_openai000001"));
+  });
+
+  it("ApiKeyPicker guards onCreated eligibility and RotateApiKeyDialog starts with blank expiration", async () => {
+    const onSelectKeyId = vi.fn();
+    const ineligibleKey: DesktopApiKeySnapshotEntry = {
+      ...SAMPLE_OPENAI_KEY,
+      id: "ak_openai000099",
+      name: "Audio Only New",
+      allowedFeatures: ["audio_transcription"],
+    };
+    const createApiKey = vi.fn(async () => ({
+      key: ineligibleKey,
+      snapshot: makeSnapshot({ keys: [SAMPLE_OPENAI_KEY, ineligibleKey] }),
+    }));
+    const rotateApiKey = vi.fn(async () => ({
+      key: { ...SAMPLE_OPENAI_KEY, expiresAt: undefined, expiresAtSource: undefined },
+      snapshot: makeSnapshot({ keys: [SAMPLE_OPENAI_KEY] }),
+    }));
+
+    render(
+      <ApiKeyPicker
+        deferBind
+        label="API key"
+        feature="openai_decisions"
+        snapshot={makeSnapshot({ keys: [SAMPLE_OPENAI_KEY] })}
+        desktopApi={{ createApiKey } as unknown as DesktopApi}
+        selectedKeyId={undefined}
+        onSelectKeyId={onSelectKeyId}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "+ Add key" }));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("API key"), {
+      target: { value: "sk-proj-newkeyvalue00001234" },
+    });
+    // Uncheck OpenAI Decisions before saving -> key is ineligible for openai_decisions
+    fireEvent.click(within(dialog).getByLabelText(/OpenAI Decisions/));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save key" }));
+    await waitFor(() => expect(createApiKey).toHaveBeenCalled());
+    // deferBind omits openai_decisions from bindFeatures, and onCreated refuses to select ineligible key
+    const createReq = (createApiKey.mock.calls as unknown as [{ bindFeatures?: Array<{ feature: string }> }][])[0]?.[0];
+    expect(createReq?.bindFeatures?.some((b) => b.feature === "openai_decisions")).toBeFalsy();
+    expect(onSelectKeyId).not.toHaveBeenCalled();
+
+    cleanup();
+
+    const expiredDetectedKey: DesktopApiKeySnapshotEntry = {
+      ...SAMPLE_OPENAI_KEY,
+      expiresAt: "2025-01-01",
+      expiresAtSource: "detected",
+    };
+    render(
+      <ApiKeysScreen
+        snapshot={makeSnapshot({ keys: [expiredDetectedKey] })}
+        desktopApi={{ rotateApiKey } as unknown as DesktopApi}
+        saving={false}
+        onApplySnapshot={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Rotate" }));
+    const rotateDialog = screen.getByRole("dialog");
+    const expiryInput = within(rotateDialog).getByLabelText("New expiration date") as HTMLInputElement;
+    expect(expiryInput.value).toBe("");
+    fireEvent.change(within(rotateDialog).getByLabelText("New API key"), {
+      target: { value: "sk-proj-rotatedfreshkey9999" },
+    });
+    fireEvent.click(within(rotateDialog).getByRole("button", { name: "Rotate key" }));
+    await waitFor(() =>
+      expect(rotateApiKey).toHaveBeenCalledWith({
+        id: expiredDetectedKey.id,
+        value: "sk-proj-rotatedfreshkey9999",
+        expiresAt: null,
+      }),
+    );
   });
 });

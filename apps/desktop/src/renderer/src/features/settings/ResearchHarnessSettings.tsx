@@ -350,7 +350,7 @@ export function ResearchHarnessSettings(props: {
                   disabled={disabled}
                   onChange={(event) => {
                     const nextEndpoint = event.target.value;
-                    if (values.apiKeyId && saved?.endpoint && didEndpointOriginChange(saved.endpoint, nextEndpoint)) {
+                    if (values.apiKeyId && values.endpoint && didEndpointOriginChange(values.endpoint, nextEndpoint)) {
                       draft.set("apiKeyId", "");
                     }
                     draft.set("endpoint", nextEndpoint);
@@ -374,6 +374,7 @@ export function ResearchHarnessSettings(props: {
               }
             />
             <ApiKeyPicker
+              deferBind
               label="Model API key"
               sub="Optional named key for PwrAgent’s model calls. Never passed to the bridge process."
               feature="research_harness_model"

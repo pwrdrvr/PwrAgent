@@ -179,6 +179,8 @@ export type OpenAIDecisionsServiceOptions = {
   store: OpenAIDecisionRegistryStorage;
   /** Reads `openaiDecisionsApiKey`. Called only after local validation passes. */
   readApiKey: () => Promise<string | undefined>;
+  /** Optional credential read returning the vault key id only when a named vault key was used. */
+  readApiKeyWithSource?: () => Promise<{ value?: string; apiKeyId?: string }>;
   /**
    * The saved Jev or local decision model: endpoint, model and key. Read per
    * request, after validation. Undefined when that provider cannot run.
@@ -196,7 +198,12 @@ export type OpenAIDecisionsServiceOptions = {
   isProviderEnabled?: (provider: RegisteredDecisionProvider) => boolean;
   readAccountSettings: () => { organizationId?: string; projectId?: string };
   /** Called when a provider rejects the credential with HTTP 401/403. */
-  onCredentialRejected?: (event: { provider: RegisteredDecisionProvider; status?: number; detail?: string }) => void;
+  onCredentialRejected?: (event: {
+    provider: RegisteredDecisionProvider;
+    apiKeyId?: string;
+    status?: number;
+    detail?: string;
+  }) => void;
   profileId: () => string;
   /** Writes a batch of summed usage lines in one transaction. */
   recordUsageLines: (lines: ThreadUsageLineRecord[]) => Promise<void>;
@@ -1666,14 +1673,17 @@ export class OpenAIDecisionsService {
         return await this.postSystemOne(record, provider, target, input, signal, authority);
       };
     }
-    const apiKey = (await this.options.readApiKey())?.trim();
+    const resolvedCredential = this.options.readApiKeyWithSource
+      ? await this.options.readApiKeyWithSource()
+      : { value: await this.options.readApiKey() };
+    const apiKey = resolvedCredential.value?.trim();
     if (!apiKey) {
       throw new OpenAIDecisionsError(
         "credential_missing",
         "No OpenAI Decisions API key is saved. Add one in Settings → AI Providers → OpenAI Decisions.",
       );
     }
-    return async (input) => await this.post(caller, record, input, apiKey, signal, authority);
+    return async (input) => await this.post(caller, record, input, apiKey, signal, authority, resolvedCredential.apiKeyId);
   }
 
   /**
@@ -1913,6 +1923,7 @@ export class OpenAIDecisionsService {
     apiKey: string,
     signal: AbortSignal | undefined,
     authority?: FactoryDecisionAuthority,
+    apiKeyId?: string,
   ): Promise<DecisionItemResult> {
     const account = this.options.readAccountSettings();
     const body = buildOpenAIDecisionsRequestBody({
@@ -1969,6 +1980,7 @@ export class OpenAIDecisionsService {
       if (result.code === "credential_rejected") {
         this.options.onCredentialRejected?.({
           provider: "openai",
+          ...(apiKeyId ? { apiKeyId } : {}),
           ...(result.status ? { status: result.status } : {}),
           ...(result.detail ? { detail: result.detail } : {}),
         });
@@ -2030,6 +2042,7 @@ export class OpenAIDecisionsService {
       if (result.code === "credential_rejected") {
         this.options.onCredentialRejected?.({
           provider,
+          ...(target.apiKeyId ? { apiKeyId: target.apiKeyId } : {}),
           ...(result.status ? { status: result.status } : {}),
           ...(result.detail ? { detail: result.detail } : {}),
         });

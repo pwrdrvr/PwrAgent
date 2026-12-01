@@ -18,6 +18,8 @@ export interface SettingsSecretStorage {
   describe(): DesktopSettingsSecretStorageState;
   getSecretAccessError?(name: DesktopSettingsSecretName): string | undefined;
   hasSecret(name: DesktopSettingsSecretName): Promise<boolean>;
+  /** Non-decrypting synchronous presence check; never invokes safeStorage.decryptString. */
+  hasSecretSync?(name: DesktopSettingsSecretName): boolean;
   getSecretSync?(name: DesktopSettingsSecretName): string | undefined;
   getSecret(name: DesktopSettingsSecretName): Promise<string | undefined>;
   setSecret(name: DesktopSettingsSecretName, value: string): Promise<void>;

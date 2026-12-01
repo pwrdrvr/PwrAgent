@@ -13,6 +13,8 @@ import {
 import type { TestApiKeyResponse } from "@pwragent/shared/contracts/settings";
 
 const VERIFY_TIMEOUT_MS = 10_000;
+const ERROR_BODY_PARSE_LIMIT = 65_536;
+const ERROR_DETAIL_MAX_LENGTH = 400;
 
 export type ApiKeyVerifyOptions = {
   provider: ApiKeyProvider;
@@ -26,25 +28,47 @@ export type ApiKeyVerifyOptions = {
 
 type FetchLike = typeof globalThis.fetch;
 
-async function readErrorBody(response: Response): Promise<string | undefined> {
+function scrubSecret(text: string | undefined, secret: string): string | undefined {
+  if (!text) return text;
+  const trimmedSecret = secret.trim();
+  if (trimmedSecret.length < 4) return text;
+  let scrubbed = text.split(trimmedSecret).join("[redacted]");
+  const encoded = encodeURIComponent(trimmedSecret);
+  if (encoded !== trimmedSecret && encoded.length >= 4) {
+    scrubbed = scrubbed.split(encoded).join("[redacted]");
+  }
+  return scrubbed;
+}
+
+function finalizeErrorDetail(text: string | undefined, secret: string): string | undefined {
+  const scrubbed = scrubSecret(text, secret)?.trim();
+  if (!scrubbed) return undefined;
+  return scrubbed.slice(0, ERROR_DETAIL_MAX_LENGTH);
+}
+
+async function readErrorBody(response: Response, secret: string): Promise<string | undefined> {
   try {
-    const text = (await response.text()).slice(0, 400).trim();
-    if (!text) return undefined;
+    const raw = (await response.text()).slice(0, ERROR_BODY_PARSE_LIMIT).trim();
+    if (!raw) return undefined;
     try {
-      const parsed: unknown = JSON.parse(text);
+      const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
         const record = parsed as Record<string, unknown>;
         const nested = record.error;
         if (nested && typeof nested === "object" && typeof (nested as Record<string, unknown>).message === "string") {
-          return (nested as Record<string, unknown>).message as string;
+          return finalizeErrorDetail((nested as Record<string, unknown>).message as string, secret);
         }
-        if (typeof record.message === "string") return record.message;
-        if (typeof record.error === "string") return record.error;
+        if (typeof record.message === "string") {
+          return finalizeErrorDetail(record.message, secret);
+        }
+        if (typeof record.error === "string") {
+          return finalizeErrorDetail(record.error, secret);
+        }
       }
     } catch {
       // Plain text error body
     }
-    return text;
+    return finalizeErrorDetail(raw, secret);
   } catch {
     return undefined;
   }
@@ -95,7 +119,7 @@ export async function verifyApiKey(
           { Authorization: `Bearer ${key}`, Accept: "application/json" },
         );
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -112,7 +136,7 @@ export async function verifyApiKey(
           ? normalizeApiKeyExpiresAt(data.expires_at)
           : undefined;
         const accountLabel = typeof data?.label === "string" && data.label.trim()
-          ? data.label.trim()
+          ? scrubSecret(data.label.trim(), key)
           : undefined;
         const detectedExpiresAt = rawExpires ?? jwtExpiresAt;
         return {
@@ -139,7 +163,7 @@ export async function verifyApiKey(
         }
         const response = await fetchWithTimeout(fetchImpl, "https://api.openai.com/v1/models", headers);
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -163,7 +187,7 @@ export async function verifyApiKey(
           Accept: "application/json",
         });
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -186,7 +210,7 @@ export async function verifyApiKey(
           Accept: "application/json",
         });
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -213,7 +237,7 @@ export async function verifyApiKey(
           },
         );
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -240,7 +264,7 @@ export async function verifyApiKey(
           },
         );
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -269,7 +293,7 @@ export async function verifyApiKey(
           },
         );
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -310,7 +334,7 @@ export async function verifyApiKey(
           Accept: "application/json",
         });
         if (!response.ok) {
-          const detail = await readErrorBody(response);
+          const detail = await readErrorBody(response, key);
           return {
             ok: false,
             statusCode: response.status,
@@ -328,7 +352,8 @@ export async function verifyApiKey(
       }
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = scrubSecret(rawMessage, key) ?? "Network error";
     return {
       ok: false,
       summary: `Could not reach ${API_KEY_PROVIDER_META[options.provider].label}: ${message}`,

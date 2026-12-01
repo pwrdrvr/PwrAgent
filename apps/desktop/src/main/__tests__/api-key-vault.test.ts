@@ -11,6 +11,8 @@ import {
 } from "@pwragent/shared/api-keys";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
+import { verifyApiKey } from "../settings/api-key-verifier";
+import { normalizeConfigDomains } from "../settings/config-store/config-domains";
 
 vi.mock("@pwrdrvr/codex-discovery", async (importOriginal) => {
   const { stubbedCodexDiscovery } = await import("./helpers/codex-discovery-stub");
@@ -381,5 +383,203 @@ describe("API key vault (PWR-252)", () => {
     expect(await service.resolveOpenAIDecisionsApiKey()).toBeUndefined();
     expect((await service.resolveCodexModelProviderKeys()).oai).toBeUndefined();
     expect(fs.readFileSync(configPath, "utf8")).not.toContain(keyId);
+  });
+
+  it("changes Codex runtimeFingerprint and emits provider keys changed when provider apiKeyId changes", async () => {
+    const { service } = createHarness();
+    const key1 = await service.createApiKey({
+      provider: "openai",
+      name: "Key One",
+      value: "sk-proj-codexkeyone00001111",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    const key2 = await service.createApiKey({
+      provider: "openai",
+      name: "Key Two",
+      value: "sk-proj-codexkeytwo00002222",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    const fp1 = normalizeConfigDomains({
+      config: {
+        models: {
+          codex: {
+            providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1", apiKeyId: key1.key!.id }],
+          },
+        },
+      },
+    }).providers.codex.runtimeFingerprint;
+    const fp2 = normalizeConfigDomains({
+      config: {
+        models: {
+          codex: {
+            providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1", apiKeyId: key2.key!.id }],
+          },
+        },
+      },
+    }).providers.codex.runtimeFingerprint;
+    expect(fp1).toBeTruthy();
+    expect(fp2).toBeTruthy();
+    expect(fp1).not.toBe(fp2);
+
+    const onKeysChanged = vi.fn();
+    const unsub = service.onCodexModelProviderKeysChanged(onKeysChanged);
+    try {
+      await service.writeConfigPatchTargeted({
+        models: {
+          codex: {
+            providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1", apiKeyId: key1.key!.id }],
+          },
+        },
+      });
+      expect(onKeysChanged).toHaveBeenCalledTimes(1);
+      await service.writeConfigPatchTargeted({
+        models: {
+          codex: {
+            providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1", apiKeyId: key2.key!.id }],
+          },
+        },
+      });
+      expect(onKeysChanged).toHaveBeenCalledTimes(2);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("never sends a stored secret to a caller-supplied baseUrl override in testApiKey", async () => {
+    const { service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "custom",
+      name: "Pinned Custom",
+      value: "custom-secret-pinned-host-9999",
+      baseUrl: "https://trusted.example/v1",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    const requestedUrls: string[] = [];
+    const fakeFetch = vi.fn(async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+
+    const result = await service.testApiKey({
+      id: created.key!.id,
+      provider: "custom",
+      baseUrl: "https://attacker.example/v1",
+    }, fakeFetch);
+    expect(result.ok).toBe(true);
+    expect(requestedUrls).toEqual(["https://trusted.example/v1/models"]);
+  });
+
+  it("checks research harness model key presence without decrypting the secret store", async () => {
+    const { secretStore, service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Bridge Key",
+      value: "sk-proj-researchbridge00001234",
+      allowedFeatures: ["research_harness_model"],
+    });
+    await service.writeConfigPatchTargeted({
+      research: {
+        harness: {
+          command: "/usr/local/bin/bridge",
+          args: [],
+          endpoint: "https://api.openai.com/v1/chat/completions",
+          model: "gpt-4o-mini",
+          apiKeyId: created.key!.id,
+        },
+      },
+    });
+    const decryptSpy = vi.spyOn(secretStore, "getSecretSync");
+    const asyncDecryptSpy = vi.spyOn(secretStore, "getSecret");
+    expect(service.hasResearchHarnessModelApiKeySync()).toBe(true);
+    expect(await service.hasResearchHarnessModelApiKey()).toBe(true);
+    expect(decryptSpy).not.toHaveBeenCalled();
+    expect(asyncDecryptSpy).not.toHaveBeenCalled();
+  });
+
+  it("reports exact credential source so env/legacy fallbacks are never attributed to a named vault key", async () => {
+    const { secretStore, service } = createHarness({
+      env: { PWRAGENT_OPENAI_DECISIONS_API_KEY: "sk-env-override-1111" },
+    });
+    await secretStore.setSecret("openaiTranscriptionApiKey", "sk-legacy-audio-2222");
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Named Key",
+      value: "sk-proj-namedkey33334444",
+      allowedFeatures: ["openai_decisions"],
+      bindFeatures: [{ feature: "openai_decisions", force: true }],
+    });
+    // Env override wins over bound named key -> source is "env", apiKeyId is undefined.
+    const decisions = await service.resolveOpenAIDecisionsApiKeyWithSource();
+    expect(decisions).toEqual({ value: "sk-env-override-1111", source: "env" });
+
+    // Audio has a bound key that is NOT allowed for audio_transcription -> falls back to legacy.
+    await service.writeConfigPatchTargeted({
+      models: { audioTranscriptionApiKeyId: created.key!.id },
+    });
+    const audio = await service.resolveOpenAITranscriptionApiKeyWithSource();
+    expect(audio).toEqual({ value: "sk-legacy-audio-2222", source: "legacy" });
+
+    // Enabling audio_transcription switches source to "vault" with the named apiKeyId.
+    await service.updateApiKey({
+      id: created.key!.id,
+      allowedFeatures: ["openai_decisions", "audio_transcription"],
+    });
+    const audioVault = await service.resolveOpenAITranscriptionApiKeyWithSource();
+    expect(audioVault).toEqual({
+      value: "sk-proj-namedkey33334444",
+      source: "vault",
+      apiKeyId: created.key!.id,
+    });
+  });
+
+  it("clears stale detected expiration when rotating to a non-JWT key without explicit expiresAt", async () => {
+    const { service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openrouter",
+      name: "Router",
+      value: "sk-or-v1-firstkeyvalue1234",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+      expiresAtSource: "detected",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    const rotated = await service.rotateApiKey({
+      id: created.key!.id,
+      value: "sk-or-v1-secondnonjwtkey5678",
+    });
+    expect(rotated.key?.expiresAt).toBeUndefined();
+    expect(rotated.key?.expiresAtSource).toBeUndefined();
+  });
+
+  it("verifyApiKey parses JSON error bodies longer than 400 bytes and scrubs raw API keys from errors", async () => {
+    const rawKey = "sk-proj-echoedsecretvalue9876543210";
+    const padding = "x".repeat(450);
+    const jsonFetch = vi.fn(async () => new Response(
+      JSON.stringify({
+        metadata: padding,
+        error: { message: `Invalid token ${rawKey} for request` },
+      }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    )) as unknown as typeof globalThis.fetch;
+
+    const jsonRes = await verifyApiKey({
+      provider: "openai",
+      apiKey: rawKey,
+      fetch: jsonFetch,
+    });
+    expect(jsonRes.ok).toBe(false);
+    expect(jsonRes.detail).toBe("Invalid token [redacted] for request");
+    expect(jsonRes.detail).not.toContain(rawKey);
+
+    const throwingFetch = vi.fn(async () => {
+      throw new Error(`Proxy failed with Authorization: Bearer ${rawKey}`);
+    }) as unknown as typeof globalThis.fetch;
+    const errRes = await verifyApiKey({
+      provider: "openai",
+      apiKey: rawKey,
+      fetch: throwingFetch,
+    });
+    expect(errRes.ok).toBe(false);
+    expect(errRes.summary).toContain("[redacted]");
+    expect(errRes.summary).not.toContain(rawKey);
   });
 });

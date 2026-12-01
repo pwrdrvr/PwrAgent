@@ -64,6 +64,8 @@ export type ApiKeyPickerProps = {
   preferredProvider?: ApiKeyProvider;
   /** Render picker controls directly without a surrounding `SettingsField`. */
   inline?: boolean;
+  /** Defer binding in `config.toml` until a parent draft form saves (selecting the new key in draft only). */
+  deferBind?: boolean;
   /** Optional warning shown under the picker (e.g. origin-change unbind notice). */
   notice?: string;
 };
@@ -409,14 +411,21 @@ export function ApiKeyPicker(props: ApiKeyPickerProps) {
           initialProvider={defaultProvider}
           allowedProviders={allowedProviders}
           initialBaseUrl={props.endpointUrl}
-          bindTarget={{
-            feature: props.feature,
-            ...(props.targetId ? { targetId: props.targetId } : {}),
-            label: props.targetLabel ?? featureMeta.label,
-          }}
+          {...(props.deferBind
+            ? { suppressAutoBindFeature: props.feature }
+            : {
+                bindTarget: {
+                  feature: props.feature,
+                  ...(props.targetId ? { targetId: props.targetId } : {}),
+                  label: props.targetLabel ?? featureMeta.label,
+                },
+              })}
           onCreated={(createdKey, nextSnapshot) => {
             props.onApplySnapshot?.(nextSnapshot);
-            if (createdKey) {
+            if (
+              createdKey
+              && evaluateApiKeyEligibility(createdKey, props.feature, props.endpointUrl).eligible
+            ) {
               void props.onSelectKeyId(createdKey.id);
             }
           }}

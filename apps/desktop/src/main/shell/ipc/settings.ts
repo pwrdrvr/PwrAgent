@@ -2274,8 +2274,8 @@ export function registerSettingsIpcHandlers(
         : undefined;
       const apiKey = request.apiKey?.trim()
         || fromNamedKey
-        || (request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
-          ? (await activeService.resolveCodexModelProviderKeys())[provider.id]
+        || (!namedKeyId && request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
+          ? (await activeService.resolveLegacyCodexModelProviderKeys())[provider.id]
           : undefined);
       return await new CodexModelProviderCatalog({
         resolveProviders: () => [provider],

@@ -111,6 +111,7 @@ vi.mock("../research/research-runtime", () => ({
   getResearchService: () => fixture.localResearch,
   getResearchHarnessService: () => fixture.localHarness,
   researchHarnessPlatformKeyStored: vi.fn(async () => false),
+  researchHarnessModelKeyStored: vi.fn(async () => false),
   researchHarnessStatus: (...args: unknown[]) => fixture.localHarnessStatus(...args),
   listResearchMathosSwarms: (...args: unknown[]) => fixture.localListMathosSwarms(...args),
   listResearchMathosTeams: (...args: unknown[]) => fixture.localListMathosTeams(...args),

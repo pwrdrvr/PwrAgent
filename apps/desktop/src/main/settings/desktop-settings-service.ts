@@ -3002,6 +3002,9 @@ export class DesktopSettingsService {
       this.abortManagedCodexUpdate();
     }
     const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
+    if (patch.models?.codex?.providers !== undefined) {
+      this.emitCodexModelProviderKeysChanged();
+    }
     if (
       patch.models?.codex?.path !== undefined
       || managedCodexPatched
@@ -3319,7 +3322,18 @@ export class DesktopSettingsService {
     if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
     const record = this.findEligibleBoundKeyRecord("research_harness_model", config.apiKeyId, config.endpoint);
     if (!record) return false;
-    return Boolean(this.options.secretStore.getSecretSync?.(apiKeySecretName(record.id)));
+    return Boolean(this.options.secretStore.hasSecretSync?.(apiKeySecretName(record.id)));
+  }
+
+  /** Whether a Research bridge model key is configured (env or stored vault slot). Never decrypts. */
+  async hasResearchHarnessModelApiKey(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): Promise<boolean> {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return false;
+    if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
+    return await this.hasBoundApiKey("research_harness_model", config.apiKeyId, config.endpoint);
   }
 
   async resolvePwrGitMcpCredential(): Promise<string | undefined> {
@@ -4328,28 +4342,48 @@ export class DesktopSettingsService {
   }
 
   /**
-   * Ordered OpenAI Decisions key resolution:
+   * Ordered OpenAI Decisions key resolution with source attribution:
    * (1) env override -> (2) bound `openai_decisions.api_key_id` validated against
    * `[[api_keys.keys]]` & `allowed_features` -> (3) legacy `openaiDecisionsApiKey`.
    */
-  async resolveOpenAIDecisionsApiKey(): Promise<string | undefined> {
+  async resolveOpenAIDecisionsApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "env" | "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
     const fromEnv = readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV);
-    if (fromEnv) return fromEnv;
+    if (fromEnv) return { value: fromEnv, source: "env" };
     const keyId = this.readModelsConfig().openaiDecisions?.apiKeyId;
     const bound = await this.resolveBoundApiKey("openai_decisions", keyId);
-    if (bound) return bound;
-    return await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
+  async resolveOpenAIDecisionsApiKey(): Promise<string | undefined> {
+    return (await this.resolveOpenAIDecisionsApiKeyWithSource()).value;
   }
 
   /**
-   * Ordered Audio Transcription key resolution:
+   * Ordered Audio Transcription key resolution with source attribution:
    * (1) bound `models.audio_transcription_api_key_id` -> (2) legacy `openaiTranscriptionApiKey`.
    */
-  async resolveOpenAITranscriptionApiKey(): Promise<string | undefined> {
+  async resolveOpenAITranscriptionApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
     const keyId = this.readModelsConfig().audioTranscriptionApiKeyId;
     const bound = await this.resolveBoundApiKey("audio_transcription", keyId);
-    if (bound) return bound;
-    return await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
+  async resolveOpenAITranscriptionApiKey(): Promise<string | undefined> {
+    return (await this.resolveOpenAITranscriptionApiKeyWithSource()).value;
   }
 
   /** Whether an OpenAI Decisions key is set, from env, named vault, or legacy slot. Never decrypts. */
@@ -4374,7 +4408,11 @@ export class DesktopSettingsService {
       .catch(() => false);
   }
 
-  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
+  async resolveDecisionApiKeyWithSource(provider: DecisionProviderId): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
     const decision = this.readModelsConfig().decisionModels;
     const feature: ApiKeyFeatureId = provider === "local" ? "decision_local" : "decision_jev";
     const keyId = provider === "local" ? decision?.local?.apiKeyId : decision?.jev?.apiKeyId;
@@ -4382,10 +4420,16 @@ export class DesktopSettingsService {
       ? decision?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT
       : undefined;
     const bound = await this.resolveBoundApiKey(feature, keyId, endpoint);
-    if (bound) return bound;
-    return await this.options.secretStore.getSecret(
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret(
       provider === "local" ? "decisionLocalApiKey" : "typesafeJevApiKey",
     );
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
+  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
+    return (await this.resolveDecisionApiKeyWithSource(provider)).value;
   }
 
   resolveCodexConfigOverrides(): string[] {
@@ -4401,6 +4445,10 @@ export class DesktopSettingsService {
   }
 
   /** Legacy Codex provider keys stored in the single JSON map slot. */
+  async resolveLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
+    return await this.readLegacyCodexModelProviderKeys();
+  }
+
   private async readLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
     try {
       const keys = parseCodexModelProviderKeys(
@@ -6359,6 +6407,9 @@ export class DesktopSettingsService {
       if (jwtExpiry) {
         nextExpiresAt = jwtExpiry;
         nextExpiresAtSource = "detected";
+      } else if (current.expiresAtSource === "detected") {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
       }
     }
 
@@ -6508,7 +6559,8 @@ export class DesktopSettingsService {
     request: TestApiKeyRequest,
     fetchImpl?: typeof globalThis.fetch,
   ): Promise<TestApiKeyResponse> {
-    let rawValue = request.value?.trim();
+    const explicitValue = request.value?.trim();
+    let rawValue = explicitValue;
     let provider = request.provider;
     let organizationId = request.organizationId;
     let projectId = request.projectId;
@@ -6521,11 +6573,17 @@ export class DesktopSettingsService {
         return { ok: false, summary: "API key not found." };
       }
       provider = savedRecord.provider;
-      organizationId ??= savedRecord.organizationId;
-      projectId ??= savedRecord.projectId;
-      baseUrl ??= savedRecord.baseUrl;
-      if (!rawValue) {
+      if (!explicitValue) {
+        // When decrypting a stored secret, ignore caller-supplied URL/account overrides so the secret
+        // can never be sent to an arbitrary host or project/org header.
+        organizationId = savedRecord.organizationId;
+        projectId = savedRecord.projectId;
+        baseUrl = savedRecord.baseUrl;
         rawValue = (await this.options.secretStore.getSecret(apiKeySecretName(savedRecord.id)))?.trim();
+      } else {
+        organizationId ??= savedRecord.organizationId;
+        projectId ??= savedRecord.projectId;
+        baseUrl ??= savedRecord.baseUrl;
       }
     }
     if (!rawValue) {

@@ -81,6 +81,8 @@ export function AddApiKeyDialog(props: {
   allowedProviders?: readonly ApiKeyProvider[];
   /** Optional target feature (and Codex provider id) that should immediately select this key on save. */
   bindTarget?: AddApiKeyBindTarget;
+  /** Feature whose config binding is deferred to a parent draft form (do not auto-bind on create). */
+  suppressAutoBindFeature?: ApiKeyFeatureId;
   /** Pre-fill base URL origin pin when opened from a custom endpoint screen. */
   initialBaseUrl?: string;
   onCreated: (
@@ -298,6 +300,7 @@ export function AddApiKeyDialog(props: {
     }
     for (const feature of allowedFeatures) {
       if (props.bindTarget && feature === props.bindTarget.feature) continue;
+      if (props.suppressAutoBindFeature && feature === props.suppressAutoBindFeature) continue;
       if (API_KEY_FEATURE_META[feature].singleton && isFeatureCurrentlyUnbound(props.snapshot, feature)) {
         bindFeatures.push({ feature, force: false });
       }
@@ -608,16 +611,19 @@ export function AddApiKeyDialog(props: {
                   const meta = API_KEY_FEATURE_META[feature];
                   const checked = allowedFeatures.includes(feature);
                   const isDirectTarget = props.bindTarget?.feature === feature;
+                  const isDeferredTarget = props.suppressAutoBindFeature === feature;
                   const unbound = meta.singleton && isFeatureCurrentlyUnbound(props.snapshot, feature);
                   const hint = !checked
                     ? meta.description
                     : isDirectTarget
                       ? `Will select for ${props.bindTarget?.label ?? meta.label}`
-                      : unbound
-                        ? "Will auto-select (currently unset)"
-                        : meta.singleton
-                          ? "Available to pick (keeps current key)"
-                          : "Available to pick for matching providers";
+                      : isDeferredTarget
+                        ? "Will select in this form (applied on Save)"
+                        : unbound
+                          ? "Will auto-select (currently unset)"
+                          : meta.singleton
+                            ? "Available to pick (keeps current key)"
+                            : "Available to pick for matching providers";
                   return (
                     <li key={feature} className="api-key-features__item">
                       <input

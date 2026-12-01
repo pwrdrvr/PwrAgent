@@ -311,9 +311,59 @@ describe("CodexModelProvidersSettings", () => {
     expect(screen.getByRole("combobox", { name: "API key" })).toHaveTextContent("Alpha Key · sk-a…1234");
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.other-host.example/v1" } });
     expect(screen.getByText(/Endpoint origin changed/)).toBeInTheDocument();
+    // Selecting a new key for the new origin and then editing the path on that same origin keeps the new key.
+    await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "Alpha Key · sk-a…1234");
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.other-host.example/v2" } });
+    expect(screen.getByRole("combobox", { name: "API key" })).toHaveTextContent("Alpha Key · sk-a…1234");
+    expect(screen.queryByText(/Endpoint origin changed/)).not.toBeInTheDocument();
+
+    // Switching back to None and testing connection sends useStoredApiKey: false.
+    await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "None");
     fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(onSave.mock.calls[0]?.[0]?.[0]?.apiKeyId).toBeUndefined();
+  });
+
+  it("passes useStoredApiKey: false when testing after clearing a saved named key to None", async () => {
+    const snap = {
+      secretStorage: { available: true, backend: "safeStorage", encrypted: true },
+      apiKeys: {
+        keys: [{
+          id: "ak_codex000001",
+          provider: "custom",
+          name: "Alpha Key",
+          fingerprint: "sk-a…1234",
+          valueSha256Prefix: "01234567",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          secretStored: true,
+          boundFeatures: [],
+        }],
+        legacySlots: {
+          audioTranscription: false,
+          openaiDecisions: false,
+          decisionJev: false,
+          decisionLocal: false,
+          researchMathos: false,
+          codexModelProviderIds: [],
+        },
+      },
+      models: { codex: { providers: [] } },
+    } as unknown as DesktopSettingsSnapshot;
+    const { testCodexModelProvider } = renderSettings(
+      [{ ...refuseless, hasApiKey: true, apiKeyId: "ak_codex000001" }],
+      undefined,
+      undefined,
+      snap,
+    );
+    fireEvent.click(within(screen.getByRole("group", { name: "Codex model providers" })).getByRole("button", { name: "Edit" }));
+    await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "None");
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalled());
+    const call = (testCodexModelProvider.mock.calls as unknown as [{ apiKeyId?: string; useStoredApiKey?: boolean }][])[0]?.[0];
+    expect(call?.apiKeyId).toBeUndefined();
+    expect(call?.useStoredApiKey).toBe(false);
   });
 
   it("edits a provider without changing its id and keeps its stored key", async () => {

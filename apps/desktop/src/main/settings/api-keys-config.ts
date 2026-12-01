@@ -71,7 +71,6 @@ export function apiKeyConfigTableEdits(keys: readonly ApiKeyRecord[]): TomlEdit[
     op: "setTableArray",
     path: ["api_keys", "keys"],
     value: rows,
-    identityKey: "id",
   }];
 }
 

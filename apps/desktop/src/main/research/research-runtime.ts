@@ -40,7 +40,7 @@ let harness: ResearchHarnessService | undefined;
  * MathOS Platform key only as stored or not. No value leaves this process.
  */
 export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv = process.env,
-  platformKeyStored?: boolean): ResearchHarnessStatus {
+  platformKeyStored?: boolean, modelKeyStored?: boolean): ResearchHarnessStatus {
   let research: ReturnType<typeof readResearchConfig>;
   try { research = readResearchConfig(getDesktopConfigStore()); }
   catch (error) { return { configured: false, configError: error instanceof Error ? error.message : "This profile's config.toml cannot be used", ...(workspace ? { workspace } : {}) }; }
@@ -71,10 +71,14 @@ export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv
     status.credentialSet = Boolean(env[config.apiKeyEnv]);
   }
   if (!status.credentialSet && config.apiKeyId) {
-    try {
-      status.credentialSet = getDesktopSettingsService().hasResearchHarnessModelApiKeySync(config, env);
-    } catch {
-      status.credentialSet = false;
+    if (modelKeyStored !== undefined) {
+      status.credentialSet = modelKeyStored;
+    } else {
+      try {
+        status.credentialSet = getDesktopSettingsService().hasResearchHarnessModelApiKeySync(config, env);
+      } catch {
+        status.credentialSet = false;
+      }
     }
   }
   return status;
@@ -83,6 +87,12 @@ export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv
 /** Whether a Platform key is stored, without decrypting it. Undefined when the store cannot be read. */
 export async function researchHarnessPlatformKeyStored(): Promise<boolean | undefined> {
   try { return await getDesktopSettingsService().hasMathosPlatformApiKey(); }
+  catch { return undefined; }
+}
+
+/** Whether a Research bridge model key is stored, without decrypting it. Undefined when the store cannot be read. */
+export async function researchHarnessModelKeyStored(): Promise<boolean | undefined> {
+  try { return await getDesktopSettingsService().hasResearchHarnessModelApiKey(); }
   catch { return undefined; }
 }
 
