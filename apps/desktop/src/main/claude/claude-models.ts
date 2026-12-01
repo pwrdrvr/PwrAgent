@@ -3,12 +3,13 @@ import { mkdtempSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { query, McpServerStatus, ModelInfo, Options, Query, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
+import type { query, McpServerStatus, ModelInfo, Options, Query, SDKAssistantMessage, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudeSkillEvidence } from "./claude-skills";
 import { hasClaudeUserModelPicker } from "./claude-gateway";
 import { loadClaudeAgentSdk } from "./claude-sdk";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { getMainLogger } from "../log";
+import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 
 const claudeModelLog = getMainLogger("pwragent:claude-models");
 
@@ -113,6 +114,16 @@ export type ClaudeDiscoveryContext = {
 
 type ClaudeGatewayPresentation = "grouped" | "sdk-order";
 
+type GatewayModelCheck = { id: string; result: string; detail?: string; name?: string; resolved?: string; returnedIds?: string[] };
+type GatewayModelTrace = {
+  reason: string;
+  sdkProvider?: string;
+  initial?: ModelInfo[];
+  refreshed?: ModelInfo[];
+  refreshError?: string;
+  checks: GatewayModelCheck[];
+};
+
 /** Read initialization metadata without submitting a prompt or persisting a session. */
 export async function discoverClaudeModels(params: {
   executable: string;
@@ -150,6 +161,8 @@ export async function discoverClaudeModels(params: {
   const debugFile = path.join(debugDirectory, "claude-debug.log");
   let bootstrap: { outcome: ClaudeBootstrapOutcome; log: string } = { outcome: "none", log: "" };
   let gatewayPresentation: ClaudeGatewayPresentation | undefined = gateway ? "sdk-order" : undefined;
+  const trace: GatewayModelTrace = { reason: "initialization incomplete", checks: [] };
+  let picker: BackendModelOption[] = [];
   try {
     const models = await readClaudeMetadata({
       ...params,
@@ -159,8 +172,16 @@ export async function discoverClaudeModels(params: {
       debugFile,
       read: async (session) => {
         const initial = await session.supportedModels();
+        trace.initial = initial;
+        if (gateway && typeof session.accountInfo === "function") {
+          // Reads the cached SDK handshake. Keep only the active API provider.
+          trace.sdkProvider = (await session.accountInfo().catch(() => undefined))?.apiProvider;
+        }
         // A session that cannot initialize again has no newer list to give.
-        if (typeof session.reinitialize !== "function") return initial;
+        if (typeof session.reinitialize !== "function") {
+          trace.reason = "SDK reinitialize unavailable";
+          return initial;
+        }
         // supportedModels() answers from the list Claude Code stored last
         // time. Its start-up fetch (the gateway's /v1/models) lands a moment
         // later; when it stores a new list, ask again.
@@ -168,24 +189,30 @@ export async function discoverClaudeModels(params: {
           limitMs: 6_500, quietMs: 2_500, pollMs: 150,
         }, params.signal);
         if (params.signal?.aborted) return initial;
-        const fresh = bootstrap.outcome === "changed" ? (await session.reinitialize()).models : initial;
-        const catalog = fresh.length > 0 ? fresh : initial;
-        if (gateway && gatewayDiscoveryOn && GATEWAY_CUSTOM_OPTION_COUNT.test(bootstrap.log)
-          && typeof session.applyFlagSettings === "function"
-          && !(await hasClaudeUserModelPicker(env)) && !params.signal?.aborted
-          && (await acceptsClaudeGatewayPickerOverride(session, catalog))) {
-          gatewayPresentation = "grouped";
+        if (bootstrap.outcome === "changed" || (gateway && gatewayDiscoveryOn && bootstrap.outcome === "unchanged")) {
+          try {
+            trace.refreshed = (await session.reinitialize()).models;
+          } catch (error) {
+            if (bootstrap.outcome !== "unchanged") throw error;
+            trace.refreshError = gatewayDiagnosticError(error);
+          }
         }
-        return catalog;
+        const catalog = trace.refreshed?.length ? trace.refreshed : initial;
+        if (!gateway) return catalog;
+        trace.reason = await gatewayLineupReason(session, catalog, env, gatewayDiscoveryOn, bootstrap.log);
+        if (trace.reason !== "automatic" || params.signal?.aborted) return catalog;
+        gatewayPresentation = "grouped";
+        return await checkMissingGatewayModels(session, catalog, trace, params.signal);
       },
       timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
-      timeoutMs: 25_000,
+      timeoutMs: gateway && gatewayDiscoveryOn ? 60_000 : 25_000,
     });
     if (models.length === 0) throw new Error("Claude returned no available models.");
-    return claudeModelOptions(models, {
+    picker = claudeModelOptions(models, {
       source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome,
       gatewayPresentation,
     });
+    return picker;
   } catch (error) {
     if (params.signal?.aborted) {
       claudeModelLog.info("Claude model discovery cancelled", { bootstrap: bootstrap.outcome });
@@ -200,6 +227,9 @@ export async function discoverClaudeModels(params: {
     const log = bootstrap.log || await readText(debugFile);
     const lines = claudeBootstrapLogLines(log);
     const customOptionCount = GATEWAY_CUSTOM_OPTION_COUNT.exec(log)?.[1];
+    if (gateway && !params.signal?.aborted && !picker.some(isPrimaryOpus55OrNewer)) {
+      logMissingGatewayOpus(trace, picker, context?.gatewayUrl, log, bootstrap.outcome);
+    }
     claudeModelLog.info("Claude Code start-up model fetch", {
       outcome: bootstrap.outcome,
       // Claude Code counts these options after filtering the gateway response.
@@ -213,23 +243,142 @@ export async function discoverClaudeModels(params: {
   }
 }
 
-async function acceptsClaudeGatewayPickerOverride(session: Query, catalog: ModelInfo[]): Promise<boolean> {
+function isPrimaryOpus55OrNewer(option: BackendModelOption): boolean {
+  if (option.other) return false;
+  const parsed = familyVersion(option.label ?? option.id);
+  return parsed?.family === "opus" && (parsed.version[0] > 5 || (parsed.version[0] === 5 && parsed.version[1] >= 5));
+}
+
+function logMissingGatewayOpus(trace: GatewayModelTrace, picker: BackendModelOption[], gatewayUrl: string | undefined,
+  log: string, bootstrap: ClaudeBootstrapOutcome): void {
+  const base = gatewayUrl?.replace(/\/+$/, "") ?? "<gateway>";
+  // setModel can also refuse a model locally. Only the bootstrap reports its
+  // actual HTTP fetch. The model switch's HTTP path is from the CLI protocol.
+  claudeModelLog.info("Claude gateway primary Opus diagnostic", {
+    sdkProvider: trace.sdkProvider ?? "unknown", presentationReason: trace.reason, bootstrap, refreshError: trace.refreshError,
+    gatewayUrlSource: gatewayUrl ? "Claude Code user settings" : "unknown",
+    reportedModelsEndpoint: /\[Bootstrap\] Gateway \/v1\/models/.test(log)
+      ? `GET ${base}/v1/models?limit=1000` : "no fetch reported by CLI",
+    ...(trace.checks.length ? { expectedValidationEndpoint: `POST ${base}/v1/messages` } : {}),
+    primary: picker.filter((row) => !row.other).map((row) => row.label),
+    pickerCount: picker.length, otherCount: picker.filter((row) => row.other).length,
+  });
+  const stages = [
+    ["supportedModels", trace.initial?.map((row) => ({ id: row.value, name: row.displayName, resolved: row.resolvedModel }))],
+    ["reinitialize", trace.refreshed?.map((row) => ({ id: row.value, name: row.displayName, resolved: row.resolvedModel }))],
+    ["picker", picker.map((row) => ({ id: row.id, name: row.label, placement: row.other ? "other" : "primary" }))],
+  ] as const;
+  for (const [stage, rows] of stages) {
+    if (!rows) continue;
+    for (let offset = 0; offset < rows.length; offset += 16) {
+      claudeModelLog.info("Claude gateway diagnostic rows", { stage, offset, total: rows.length, rows: rows.slice(offset, offset + 16) });
+    }
+  }
+  if (trace.checks.length) claudeModelLog.info("Claude gateway model switch results", { checks: trace.checks });
+}
+
+async function gatewayLineupReason(
+  session: Query, catalog: ModelInfo[], env: NodeJS.ProcessEnv, discoveryOn: boolean, bootstrapLog: string,
+): Promise<string> {
+  if (!discoveryOn) return "gateway discovery disabled";
+  if (!GATEWAY_CUSTOM_OPTION_COUNT.test(bootstrapLog)) return "no successful gateway model list reported";
+  if (typeof session.applyFlagSettings !== "function") return "SDK picker override unavailable";
+  if (await hasClaudeUserModelPicker(env)) return "user-configured picker";
   const row = catalog.find(({ value }) => value !== "default");
-  if (!row) return false;
+  if (!row) return "only the default row was reported";
   const label = row.displayName === "PwrAgent gateway lineup check"
     ? "PwrAgent gateway picker check"
     : "PwrAgent gateway lineup check";
   try {
     // Managed lineups outrank transient flags. Relabel one existing row to
-    // check that precedence, then publish only the original catalog.
+    // check that precedence. This row is never published.
     await session.applyFlagSettings({
       modelPicker: { replaceBuiltInOptions: true, options: [{ model: row.value, label }] },
     });
     const { models } = await session.reinitialize();
-    return models.some((model) => model.value === row.value && model.displayName === label);
-  } catch {
-    return false;
+    return models.some((model) => model.value === row.value && model.displayName === label)
+      ? "automatic" : "SDK kept its configured lineup";
+  } catch (error) {
+    return `SDK picker override failed: ${gatewayDiagnosticError(error)}`;
   }
+}
+
+function gatewayDiagnosticError(error: unknown): string {
+  return redactSecretStringValue(error instanceof Error ? error.message : String(error)).slice(0, 200);
+}
+
+// The interactive bootstrap drops recognized non-Fable IDs. The Messages
+// SDK names the public releases in its Model union. A new undated release in
+// these families makes this table fail typecheck until discovery covers it.
+type GatewayFamily = "opus" | "sonnet" | "haiku";
+type GatewayRelease = Extract<SDKAssistantMessage["message"]["model"],
+  `claude-${GatewayFamily}-${number}` | `claude-${GatewayFamily}-${number}-${number}`>;
+const GATEWAY_RELEASES = {
+  "claude-opus-5-5": true, "claude-haiku-5-5": true, "claude-sonnet-5-5": true,
+  "claude-opus-5": true, "claude-opus-4-8": true, "claude-opus-4-7": true,
+  "claude-opus-4-6": true, "claude-sonnet-5": true, "claude-sonnet-4-6": true,
+  "claude-haiku-4-5": true, "claude-sonnet-4-5": true, "claude-opus-4-5": true,
+} satisfies Record<GatewayRelease, true>;
+
+/** Let the signed-in CLI validate each missing wire ID before using its selected row. */
+async function checkMissingGatewayModels(session: Query, catalog: ModelInfo[], trace: GatewayModelTrace, signal?: AbortSignal): Promise<ModelInfo[]> {
+  if (typeof session.setModel !== "function") {
+    trace.reason = "SDK setModel unavailable";
+    return catalog;
+  }
+  const represented = new Set(catalog.filter((model) => model.value !== "default")
+    .flatMap((model) => [model.value, model.resolvedModel ?? model.value])
+    .map((id) => id.replace(ONE_MILLION, "").replace(/-\d{8}$/, "")));
+  const missing = Object.keys(GATEWAY_RELEASES).filter((id) => !represented.has(id));
+  const verified: ModelInfo[] = [];
+  let stopped = false;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const check = async () => {
+    for (const id of missing) {
+      if (stopped || signal?.aborted) return;
+      const check: GatewayModelCheck = { id, result: "awaiting setModel" };
+      trace.checks.push(check);
+      try {
+        // Adding the candidate to modelPicker here would let the CLI accept
+        // it locally. A plain model switch validates it through the gateway.
+        await session.setModel(id);
+        if (stopped || signal?.aborted) return;
+        check.result = "awaiting reinitialize";
+        const { models } = await session.reinitialize();
+        if (stopped || signal?.aborted) return;
+        const selected = models.find((row) => row.value === id);
+        if (selected) {
+          verified.push(selected);
+          check.result = "confirmed";
+          check.name = selected.displayName;
+          check.resolved = selected.resolvedModel;
+        } else {
+          check.result = "selected ID missing from reinitialize";
+          check.returnedIds = models.map((row) => row.value);
+        }
+      } catch (error) {
+        if (stopped || signal?.aborted) return;
+        check.result = check.result === "awaiting setModel" ? "setModel rejected" : "reinitialize failed";
+        check.detail = gatewayDiagnosticError(error);
+      }
+    }
+  };
+  try {
+    // Leave room in the overall metadata deadline for bootstrap and shutdown.
+    // A slow gateway still yields the SDK catalog and completed model checks.
+    await Promise.race([check(), new Promise<void>((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve(); }, 45_000);
+    })]);
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+  }
+  claudeModelLog.info("Claude gateway model validation finished", {
+    sdkModelCount: catalog.length, missingCandidateCount: missing.length, attemptedCount: trace.checks.length,
+    confirmedModelIds: verified.map((row) => row.value), timedOut,
+  });
+  return [...catalog, ...verified];
 }
 
 /**
@@ -378,8 +527,8 @@ export async function readClaudeMetadata<T>(params: {
   }
 }
 
-function familyVersion(model: ModelInfo): { family: string; version: number[] } | undefined {
-  const match = /^(?:Claude\s+)?(.+?)\s+(\d+(?:\.\d+)*)(?:\s|$)/i.exec(model.displayName);
+function familyVersion(label: string): { family: string; version: number[] } | undefined {
+  const match = /^(?:Claude\s+)?(.+?)\s+(\d+(?:\.\d+)*)(?:\s|$)/i.exec(label);
   return match ? { family: match[1].toLowerCase(), version: match[2].split(".").map(Number) } : undefined;
 }
 
@@ -453,7 +602,7 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   const models = preserveSdkOrder ? candidates : mergeClaudeContextVariants(candidates);
   const newest = new Map<string, { model: ModelInfo; version: number[] }>();
   for (const model of models) {
-    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model.displayName);
     if (!parsed) continue;
     const current = newest.get(parsed.family);
     const difference = current
@@ -466,12 +615,12 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   const gatewayPrimary: Array<BackendModelOption | undefined> = [];
   const options: BackendModelOption[] = [];
   for (const model of models) {
-    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model.displayName);
     const gatewayFamilyIndex = gateway && parsed ? GATEWAY_PRIMARY_FAMILIES.indexOf(parsed.family) : -1;
     const other = (parsed && newest.get(parsed.family)?.model !== model)
       || (gateway && model.value !== "default" && gatewayFamilyIndex === -1);
     const option: BackendModelOption = {
-      id: model.value, label: model.displayName,
+      id: model.value, label: gatewayFamilyIndex >= 0 ? model.displayName.replace(/^Claude\s+/i, "") : model.displayName,
       current: model.value === "default" || Boolean(defaultModel?.resolvedModel && model.resolvedModel === defaultModel.resolvedModel),
       ...(other ? { other: true } : {}),
       supportsReasoning: model.supportsEffort === true,

@@ -75,26 +75,43 @@ never calls the gateway itself.
   `debugFile` (a private temporary folder, removed afterwards), waits for
   the `[Bootstrap]` line that settles the fetch (`Cache updated`,
   `Cache unchanged`, `… failed`, `Skipped …`), and calls `reinitialize()`
-  when the stored list changed. A CLI that logs no bootstrap line within
+  when the stored list changed, or when an interactive gateway confirmed
+  its cache was unchanged. A CLI that logs no bootstrap line within
   2.5 s is not waited on.
-- The interactive gateway bootstrap omits recognized non-Fable IDs from its
-  discovered options. PwrAgent ranks the models in Claude Code's catalog.
-  Claude Code can include missing models through a gateway-managed
-  `modelPicker` lineup with the gateway's exact IDs.
+- The interactive gateway bootstrap omits recognized non-Fable IDs. For an
+  automatic lineup, PwrAgent checks the missing public Opus, Sonnet and Haiku
+  releases named by the bundled Messages SDK. In the discovery session,
+  `setModel(id)` asks Claude Code to select an exact wire ID. Claude Code
+  2.1.330 validates the switch with a gateway Messages request capped at one
+  output token. After an accepted switch, `reinitialize().models` supplies
+  the selected row and its effort levels. Older releases use the same check.
+  A failed switch adds no row. A 45-second budget retains completed checks.
+  The gateway may bill these checks. Startup, sign-in, a context-window change
+  and an explicit model refresh run discovery. Ordinary turns reuse the catalog.
 - The automatic gateway picker leads with the newest reported Opus, Fable,
   Sonnet and Haiku versions. Older versions and other routes stay selectable
   under Other Models. Curated lineups keep Claude Code's labels, placement
   and order. To detect a higher-priority managed lineup, the promptless
-  discovery session temporarily relabels an existing row. The app always
-  publishes the catalog from before that check.
+  discovery session temporarily relabels one existing row. The app preserves
+  the original labels and only checks missing releases for an automatic lineup.
 - The main log records Claude Code's `[Bootstrap]` and `[gatewayDiscovery]`
   lines. For an interactive gateway sign-in, `gatewayCustomOptionCount` is
   Claude Code's count after filtering. The SDK does not expose the size of
-  the raw gateway response. The catalog log shows the SDK and picker row
+  the raw gateway response. The validation log lists the initial SDK count,
+  missing candidates, attempted checks and confirmed IDs. The catalog log
+  shows the resulting catalog and picker row
   counts, resolved model ids, and how many duplicate default or context rows
   PwrAgent folded. `gatewayPresentation` records whether the picker grouped
   the catalog or kept SDK order. `otherModelCount` includes rows still
-  available under Other Models. Display names are omitted.
+  available under Other Models.
+- If a gateway has no primary Opus 5.5 or later, find **Claude gateway
+  primary Opus diagnostic** at Info in Help → Logs. It records the active
+  SDK provider, the reason for the lineup, the bootstrap model-list endpoint
+  when the CLI reported a fetch, and the expected endpoint for model switches.
+  The following lines give IDs, display names and alias resolutions from
+  `supportedModels` and the fresh initialization, final picker placement,
+  and each attempted switch's result or CLI error. A switch can be rejected
+  locally before the CLI makes an HTTP request.
 - Claude Code lists the 1M variant of Opus 4.6 and Sonnet 4.6 as a second
   row (`X[1m]`). The picker shows one row named after `X` that runs `X[1m]`,
   Claude Code's own default. Other current models run their 1M window

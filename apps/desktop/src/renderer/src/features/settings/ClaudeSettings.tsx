@@ -46,7 +46,7 @@ export function ClaudeSettings(props: {
           <SettingsField
             label="Models"
             sub={method === "gateway"
-              ? "What your gateway offers, as Claude Code reports it. Check again in Setup to read the list now."
+              ? "What your gateway offers. Claude Code checks missing models with requests capped at one output token. Choose Check again in Setup to refresh."
               : "What Claude Code offers this sign-in. Check again in Setup to read the list now."}
             control={<span>{claudeModelSummary(models)}</span>}
           />

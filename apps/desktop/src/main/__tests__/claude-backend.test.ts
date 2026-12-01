@@ -1795,6 +1795,30 @@ describe("Claude SDK backend", () => {
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
   });
 
+  it("sends the selected gateway ID and reuses its verified catalog across turns", async () => {
+    const f = await fixture();
+    const id = "claude-opus-5-5";
+    const discoverModels = vi.fn().mockResolvedValue([{ id, label: "Opus 5.5" }]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    await backend.discover();
+    const selected = backend.summary().launchpadOptions!.models![0].id;
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, model: selected, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+      expect(f.queries.at(-1)?.model).toBe(id);
+      expect(discoverModels).toHaveBeenCalledTimes(1);
+      await backend.discover();
+      expect(discoverModels).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it.each(["installation", "models"])("drains pending %s discovery before close", async (phase) => {
     const f = await fixture();
     const entered = Promise.withResolvers<void>();

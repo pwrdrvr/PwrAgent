@@ -2216,6 +2216,9 @@ export class ClaudeBackend {
 
   private async refreshGlobalModels(): Promise<void> {
     if (this.closing) return;
+    // Gateway discovery can validate missing models with one-token requests.
+    // Startup, sign-in and Check again refresh it; ordinary turns reuse it.
+    if (this.installation.authMethod === "gateway" && this.models?.length) return;
     if (Date.now() < this.nextModelRefreshAt) return;
     // A new turn can recover missing/stale metadata, but never spawns more
     // than one global probe per minute or waits for it to consume the stream.

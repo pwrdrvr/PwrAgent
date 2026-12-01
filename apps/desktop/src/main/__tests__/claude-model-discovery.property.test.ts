@@ -84,8 +84,87 @@ describe("Claude model discovery under a gateway sign-in", () => {
   ];
   const wait = { limitMs: 2_000, quietMs: 500, pollMs: 10 };
 
-  // The gateway lineup can promote only choices already present in the
-  // SDK catalog. Explicit SDK picker rows can describe unsupported routes.
+  // The gateway decides which wire IDs run. The interactive CLI removes known
+  // IDs from its initial picker but reports the selected row after setModel.
+  it.each([true, false])("shows the newest runnable version of each family when bootstrap drops known IDs (Opus 5.5 served: %s)", async (servesNewest) => {
+    catalogLog.info.mockClear();
+    const initial = [
+      model("default", "Default", { resolvedModel: "claude-opus-4-7" }),
+      builtIn[0],
+      model("claude-fable-5-1", "Claude Fable 5.1"),
+      model("claude-fable-5-2", "Claude Fable 5.2"),
+      model("claude-sonnet-5-5", "Sonnet 5.5"),
+      model("haiku", "Haiku", { resolvedModel: "claude-haiku-4-5-20251001" }),
+    ];
+    const available = new Set(["claude-opus-4-8", "claude-opus-5", "claude-haiku-5-5"]);
+    if (servesNewest) available.add("claude-opus-5-5");
+    let current: string | undefined;
+    let override: Parameters<Query["applyFlagSettings"]>[0]["modelPicker"];
+    const setModel = vi.fn(async (id: string) => {
+      // Adding candidates to modelPicker first can bypass server validation.
+      expect(override?.options.some((option) => option.model === id)).toBe(false);
+      if (!available.has(id)) throw new Error("Model not found");
+      current = id;
+    });
+    const options = await discoverClaudeModels({
+      executable: "/fixture/claude",
+      env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+      query: ({ options }) => ({
+        accountInfo: async () => ({ apiProvider: "gateway" }),
+        supportedModels: async () => {
+          await writeFile(options!.debugFile!, GATEWAY_LOG);
+          return initial;
+        },
+        applyFlagSettings: async (settings: Parameters<Query["applyFlagSettings"]>[0]) => { override = settings.modelPicker; },
+        reinitialize: async () => ({
+          models: override ? [
+            ...override.options.map(({ model: id, label }) => model(id, label ?? id)),
+            ...(current ? [model(current, current, { supportsEffort: true, supportedEffortLevels: ["high"] })] : []),
+          ] : initial,
+        }),
+        setModel, close: vi.fn(),
+      } as unknown as Query),
+      bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway", gatewayUrl: "https://gateway.example.test/api" },
+    });
+    expect(options.filter((row) => !row.other).map((row) => row.label)).toEqual([
+      servesNewest ? "Opus 5.5" : "Opus 5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5",
+    ]);
+    expect(options[0]).toMatchObject({ id: servesNewest ? "claude-opus-5-5" : "claude-opus-5", reasoningEfforts: ["default", "high"] });
+    expect(options.filter((row) => row.other).map((row) => row.label).sort()).toEqual([
+      "Opus 4.7", "Opus 4.8", ...(servesNewest ? ["Opus 5"] : []), "Fable 5.1", "Haiku 4.5",
+    ].sort());
+    expect(setModel.mock.calls.flat()).not.toContain("claude-sonnet-5-5");
+    if (!servesNewest) {
+      expect(catalogLog.info).toHaveBeenCalledWith("Claude gateway primary Opus diagnostic", expect.objectContaining({
+        sdkProvider: "gateway", presentationReason: "automatic",
+        reportedModelsEndpoint: "GET https://gateway.example.test/api/v1/models?limit=1000",
+        expectedValidationEndpoint: "POST https://gateway.example.test/api/v1/messages",
+        primary: ["Opus 5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"],
+      }));
+      expect(catalogLog.info).toHaveBeenCalledWith("Claude gateway model switch results", expect.objectContaining({
+        checks: expect.arrayContaining([expect.objectContaining({ id: "claude-opus-5-5", result: "setModel rejected", detail: "Model not found" })]),
+      }));
+      expect(catalogLog.info).toHaveBeenCalledWith("Claude gateway diagnostic rows", expect.objectContaining({
+        stage: "supportedModels", rows: expect.arrayContaining([{ id: "opus", name: "Opus", resolved: "claude-opus-4-7" }]),
+      }));
+    } else {
+      expect(catalogLog.info).not.toHaveBeenCalledWith("Claude gateway primary Opus diagnostic", expect.anything());
+    }
+  });
+
+  it.each([
+    ["gateway", "Opus 5.4", true], ["gateway", "Opus 5.5", false],
+    ["gateway", "Claude Opus 5.10", false], ["gateway", "Opus 6", false], ["claude-account", "Opus 4.7", false],
+  ] as const)("logs missing primary Opus for %s with %s: %s", async (authMethod, label, expected) => {
+    catalogLog.info.mockClear();
+    await discoverClaudeModels({
+      executable: "/fixture/claude", env: {}, context: { authMethod },
+      query: () => ({ supportedModels: async () => [model("opus", label)], close: vi.fn() } as unknown as Query),
+    });
+    expect(catalogLog.info.mock.calls.some(([message]) => message === "Claude gateway primary Opus diagnostic")).toBe(expected);
+  });
+
+  // A CLI without model validation can contribute only its original catalog.
   it.each([false, true])("ranks only models reported before flag settings, latest Opus present: %s", async (offersLatest) => {
     const initial = [
       ...builtIn,
@@ -164,6 +243,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
         }));
       }
       const applyFlagSettings = vi.fn(async () => {});
+      const setModel = vi.fn();
       const options = await discoverClaudeModels({
         executable: "/fixture/claude",
         env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: root },
@@ -172,7 +252,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
             await writeFile(options!.debugFile!, GATEWAY_LOG);
             return curated;
           },
-          reinitialize: async () => ({ models: curated }), applyFlagSettings, close: vi.fn(),
+          reinitialize: async () => ({ models: curated }), applyFlagSettings, setModel, close: vi.fn(),
         }) as unknown as Query),
         bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway" },
       });
@@ -180,6 +260,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
         id: value, label: displayName, other: undefined,
       })));
       if (source === "user") expect(applyFlagSettings).not.toHaveBeenCalled();
+      expect(setModel).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }
