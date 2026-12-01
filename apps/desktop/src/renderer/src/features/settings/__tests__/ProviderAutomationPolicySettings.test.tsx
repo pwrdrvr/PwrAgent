@@ -12,11 +12,11 @@ import {
 } from "../ProviderAutomationPolicySettings";
 
 describe("AgentDispatchDefaultsSettings", () => {
-  it("saves global default choices and explains the active scope clearly", async () => {
+  it("toggles global handoff-to-To-do routing without disabling PR or review auto-fix", async () => {
     const onSaveGlobalDefault = vi.fn(
       async (_mode: ProviderAutomationGlobalDefaultMode) => true,
     );
-    render(
+    const { rerender } = render(
       <AgentDispatchDefaultsSettings
         globalDefault={{ value: "allow", source: "default" }}
         policies={{}}
@@ -27,19 +27,65 @@ describe("AgentDispatchDefaultsSettings", () => {
 
     expect(screen.getByText("Agent dispatch")).toBeInTheDocument();
     expect(screen.getByText("Automatic")).toBeInTheDocument();
+    expect(
+      screen.getByText(/PR auto-fix, review auto-fix, task monitors, managed reviews, and scheduled automations still run/i),
+    ).toBeInTheDocument();
 
-    const trigger = screen.getByRole("combobox", {
-      name: "Global agent dispatch default",
+    const toggle = screen.getByRole("switch", {
+      name: /Route agent handoffs to To-do cards/i,
     });
+    expect(toggle).not.toBeChecked();
+
     await act(async () => {
-      fireEvent.click(trigger);
+      fireEvent.click(toggle);
     });
+    expect(onSaveGlobalDefault).toHaveBeenCalledWith(
+      "require_human_for_agent_dispatch",
+    );
+
+    rerender(
+      <AgentDispatchDefaultsSettings
+        globalDefault={{
+          value: "require_human_for_agent_dispatch",
+          source: "config",
+        }}
+        policies={{}}
+        statuses={{}}
+        onSaveGlobalDefault={onSaveGlobalDefault}
+      />,
+    );
+    expect(screen.getByText("To-do cards")).toBeInTheDocument();
     await act(async () => {
       fireEvent.click(
-        screen.getByRole("option", { name: /To-do cards for handoffs/i }),
+        screen.getByRole("switch", {
+          name: /Route agent handoffs to To-do cards/i,
+        }),
       );
     });
+    expect(onSaveGlobalDefault).toHaveBeenLastCalledWith("allow");
+  });
 
+  it("offers one-click recovery when hand-edited config.toml globally blocks background automation", async () => {
+    const onSaveGlobalDefault = vi.fn(
+      async (_mode: ProviderAutomationGlobalDefaultMode) => true,
+    );
+    render(
+      <AgentDispatchDefaultsSettings
+        globalDefault={{ value: "require_human_dispatch", source: "config" }}
+        policies={{}}
+        statuses={{}}
+        onSaveGlobalDefault={onSaveGlobalDefault}
+      />,
+    );
+
+    expect(screen.getByText("All background runs blocked")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Keep To-do cards, allow background auto-fix",
+        }),
+      );
+    });
     expect(onSaveGlobalDefault).toHaveBeenCalledWith(
       "require_human_for_agent_dispatch",
     );
@@ -102,7 +148,7 @@ describe("AgentDispatchDefaultsSettings", () => {
 });
 
 describe("ProviderAutomationPolicySettings", () => {
-  it("renders provider policy restriction distinctly from operator workflow preferences and saves updated modes", async () => {
+  it("renders provider policy restriction distinctly and separates Block background automation from Agent handoffs", async () => {
     const onSave = vi.fn(async (_policies: ProviderAutomationPolicyTable) => true);
     const status: DesktopProviderAutomationStatus = {
       provider: "acp:antigravity",
@@ -141,17 +187,13 @@ describe("ProviderAutomationPolicySettings", () => {
       "Extension for acp:antigravity (antigravity-consumer-plan)",
     );
 
-    const trigger = screen.getByRole("combobox", {
-      name: "Antigravity agent dispatch policy",
+    // Turning on the distinct Block background automation switch writes require_human_dispatch.
+    const blockSwitch = screen.getByRole("switch", {
+      name: /Block background automation/i,
     });
+    expect(blockSwitch).not.toBeChecked();
     await act(async () => {
-      fireEvent.click(trigger);
-    });
-    const requireOption = screen.getByRole("option", {
-      name: /Require click for all runs/i,
-    });
-    await act(async () => {
-      fireEvent.click(requireOption);
+      fireEvent.click(blockSwitch);
     });
 
     expect(onSave).toHaveBeenCalledWith({
@@ -162,7 +204,7 @@ describe("ProviderAutomationPolicySettings", () => {
     });
   });
 
-  it("shows inherited global To-do card workflow and lets a provider override to automatic or handoff-only", async () => {
+  it("shows inherited global To-do card workflow and lets a provider override to automatic without touching background automation", async () => {
     const onSave = vi.fn(async (_policies: ProviderAutomationPolicyTable) => true);
     render(
       <ProviderAutomationPolicySettings
@@ -187,11 +229,11 @@ describe("ProviderAutomationPolicySettings", () => {
       screen.getByText("Global default · To-do cards"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Task monitors, managed reviews, Research workers/i),
+      screen.getByText(/PR auto-fix, review auto-fix, task monitors, managed reviews, and scheduled automations still run/i),
     ).toBeInTheDocument();
 
     const trigger = screen.getByRole("combobox", {
-      name: "Gemini agent dispatch policy",
+      name: "Gemini agent handoffs policy",
     });
     expect(trigger).toHaveTextContent("Follow default (To-do cards)");
 
@@ -209,7 +251,7 @@ describe("ProviderAutomationPolicySettings", () => {
     });
   });
 
-  it("prunes pure default inherit_policy entries without attestation when reset", async () => {
+  it("prunes pure default inherit_policy entries without attestation when turning Block background automation off", async () => {
     const onSave = vi.fn(async (_policies: ProviderAutomationPolicyTable) => true);
     render(
       <ProviderAutomationPolicySettings
@@ -225,17 +267,12 @@ describe("ProviderAutomationPolicySettings", () => {
       />,
     );
 
-    const trigger = screen.getByRole("combobox", {
-      name: "Codex agent dispatch policy",
+    const blockSwitch = screen.getByRole("switch", {
+      name: /Block background automation/i,
     });
+    expect(blockSwitch).toBeChecked();
     await act(async () => {
-      fireEvent.click(trigger);
-    });
-    const inheritOption = screen.getByRole("option", {
-      name: /Follow default \(Run automatically\)/i,
-    });
-    await act(async () => {
-      fireEvent.click(inheritOption);
+      fireEvent.click(blockSwitch);
     });
 
     expect(onSave).toHaveBeenCalledWith({
@@ -266,14 +303,14 @@ describe("ProviderAutomationPolicySettings", () => {
     );
 
     const trigger = screen.getByRole("combobox", {
-      name: "Antigravity agent dispatch policy",
+      name: "Antigravity agent handoffs policy",
     });
     await act(async () => {
       fireEvent.click(trigger);
     });
     await act(async () => {
       fireEvent.click(
-        screen.getByRole("option", { name: /To-do cards for handoffs/i }),
+        screen.getByRole("option", { name: /Route to To-do cards/i }),
       );
     });
     expect(onSave).toHaveBeenLastCalledWith({
@@ -299,7 +336,7 @@ describe("ProviderAutomationPolicySettings", () => {
     );
     await act(async () => {
       fireEvent.click(
-        screen.getByRole("combobox", { name: "Antigravity agent dispatch policy" }),
+        screen.getByRole("combobox", { name: "Antigravity agent handoffs policy" }),
       );
     });
     await act(async () => {

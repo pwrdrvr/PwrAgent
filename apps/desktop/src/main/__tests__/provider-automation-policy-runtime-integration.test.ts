@@ -24,11 +24,17 @@ import { createDesktopBackendRegistry, registryModules } from "../app-server/bac
 import { createRegistryAutoCompactionMonitor } from "../app-server/thread-auto-compaction-monitor";
 import { FACTORY_ADMISSION_CALLER_SCOPE } from "../factory/factory-admission-runtime";
 import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
+import { createAntigravityAutomationPolicyRule } from "../acp/antigravity-automation-policy";
 import {
   clearProviderAutomationConditionalRulesForTests,
   registerProviderAutomationConditionalRule,
 } from "../settings/provider-automation-policy-rules";
-import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+  setProviderAutomationGlobalDefaultResolver,
+  setProviderAutomationPoliciesResolver,
+} from "../settings/provider-automation-policy-service";
 import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { ReviewAutoFixDispatcher } from "../thread-reviews/review-auto-fix";
@@ -40,6 +46,8 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 afterEach(() => {
   clearProviderAutomationConditionalRulesForTests();
+  setProviderAutomationGlobalDefaultResolver(undefined);
+  setProviderAutomationPoliciesResolver(undefined);
 });
 
 const OWNER_ID = "inst-owner-1";
@@ -800,6 +808,83 @@ describe("PWR-270 runtime integration & review-finding regressions", () => {
     } finally {
       unregister();
       await registry.close();
+    }
+  });
+
+  it("keeps ReviewAutoFixDispatcher and PR auto-fix firing on Antigravity under global handoff-to-To-do routing", async () => {
+    const unregister = registerProviderAutomationConditionalRule(
+      "acp:antigravity",
+      createAntigravityAutomationPolicyRule(),
+    );
+    setProviderAutomationGlobalDefaultResolver(() => "require_human_for_agent_dispatch");
+    setProviderAutomationPoliciesResolver(() => ({}));
+
+    const submitTurn = vi.fn(async () => {});
+    const submitTurnIfIdle = vi.fn(async () => ({ status: "started" as const }));
+    const recordRun = vi.fn();
+    const dispatcher = new ReviewAutoFixDispatcher({
+      getReview: () => ({
+        id: "rev-agy-1",
+        backend: "acp:antigravity",
+        threadId: "neon-thread-1",
+        origin: "automatic",
+        sourceKey: "review:rev-agy-1",
+        status: "open",
+        title: "PR review",
+        items: [
+          {
+            id: "item-1",
+            title: "Fix failing PR check",
+            body: "Details",
+            status: "open",
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+        ],
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+      isThreadArchived: () => false,
+      submitTurn,
+      submitTurnIfIdle,
+      recordRun,
+    });
+    try {
+      // PR auto-dispatch policy check passes under global handoff-to-To-do routing.
+      expect(
+        evaluateDesktopProviderAutomationPolicy({
+          provider: "acp:antigravity",
+          callerOrigin: "pr_auto_dispatch",
+        }).decision,
+      ).toBe("allow");
+
+      // ReviewAutoFixDispatcher dispatches the fix turn instead of cancelling it.
+      await dispatcher.dispatch("rev-agy-1", {
+        thread: { backend: "acp:antigravity", threadId: "neon-thread-1" },
+      });
+      expect(submitTurn).toHaveBeenCalledTimes(1);
+      expect(recordRun).not.toHaveBeenCalledWith(
+        expect.anything(),
+        "rev-agy-1",
+        expect.objectContaining({ status: "cancelled" }),
+      );
+
+      // Explicitly enabling Block background automation on Antigravity blocks PR auto-fix.
+      setProviderAutomationPoliciesResolver(() => ({
+        "acp:antigravity": {
+          provider: "acp:antigravity",
+          mode: "require_human_dispatch",
+        },
+      }));
+      expect(
+        evaluateDesktopProviderAutomationPolicy({
+          provider: "acp:antigravity",
+          callerOrigin: "pr_auto_dispatch",
+        }).decision,
+      ).toBe("require_human_dispatch");
+    } finally {
+      dispatcher.dispose();
+      unregister();
     }
   });
 });
