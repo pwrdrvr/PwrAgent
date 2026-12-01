@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { AppServerPendingThreadStart } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
+import type { NavigationWindowQueriesState } from "../../../lib/navigation-window-queries";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import {
   applyPendingThreadStartReport,
@@ -284,5 +285,118 @@ describe("pending thread starts in the list", () => {
     expect(pendingThreadStartOpenTarget(starts, selectionKey)).toEqual({ backend: "codex", threadId: "parent" });
     starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "landed", createdThreadId: "thread-0" }, new Set());
     expect(pendingThreadStartOpenTarget(starts, selectionKey)).toEqual({ backend: "codex", threadId: "thread-0" });
+  });
+
+  it("retires an ended sub-thread start when its parent tray is collapsed with no children query", () => {
+    const parent: NavigationThreadSummary = {
+      id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: true,
+    };
+    const child: NavigationThreadSummary = {
+      id: "thread-0", source: "codex", title: "Child", titleSource: "explicit",
+      parentThreadId: "parent", parentThreadBackend: "codex",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const exactRequest: NavigationQueryRequest = {
+      protocol: 2, consumer: "main-sidebar",
+      query: { kind: "exact", identities: [{ backend: "codex", threadId: "thread-0" }], includeAncestry: true },
+    };
+    const exactPage = navigationQueryFixture(exactRequest, { directories: [], threads: [parent, child] });
+    const keys = new Set(["codex:thread-0"]);
+    const parentKeysByThreadKey = new Map([["codex:thread-0", "codex:parent"]]);
+    const settled = settledStartingThreadKeys(keys, {
+      browseMode: "directories",
+      resources: new Map([["selected-context", {
+        id: "selected-context", loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(exactRequest), page: exactPage, stale: false, rebaselineRequired: false },
+      }]]),
+      acceptedPages: new Map([["selected-context", exactPage]]),
+      loadedRows: new Map([["codex:parent", parent], ["codex:thread-0", child]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey,
+    });
+    expect(settled).toEqual(keys);
+  });
+
+  it("keeps an ended sub-thread start when its parent is expanded and no children page has admitted it", () => {
+    const parent: NavigationThreadSummary = {
+      id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: false,
+    };
+    const keys = new Set(["codex:thread-0"]);
+    const settled = settledStartingThreadKeys(keys, {
+      browseMode: "directories",
+      resources: new Map(),
+      acceptedPages: new Map(),
+      loadedRows: new Map([["codex:parent", parent]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+    });
+    expect(settled).toEqual(new Set());
+  });
+
+  it("retires an ended start under a collapsed ancestor across lenses without reverting after exact deselection", () => {
+    fc.assert(fc.property(
+      fc.constantFrom("directories" as const, "inbox" as const, "recents" as const, "attention" as const),
+      fc.boolean(),
+      fc.boolean(),
+      fc.boolean(),
+      (browseMode, parentCollapsed, grandparentCollapsed, hasChildrenResource) => {
+        const grandparent: NavigationThreadSummary = {
+          id: "grandparent", source: "codex", title: "Grandparent", titleSource: "explicit",
+          linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: grandparentCollapsed,
+        };
+        const parent: NavigationThreadSummary = {
+          id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
+          parentThreadId: "grandparent", parentThreadBackend: "codex",
+          linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: parentCollapsed,
+        };
+        const child: NavigationThreadSummary = {
+          id: "thread-0", source: "codex", title: "Child", titleSource: "explicit",
+          parentThreadId: "parent", parentThreadBackend: "codex",
+          linkedDirectories: [], inbox: { inInbox: false },
+        };
+        const resources = new Map<string, NavigationWindowQueriesState["resources"] extends ReadonlyMap<string, infer V> ? V : never>();
+        if (hasChildrenResource) {
+          const collapsedParents = [
+            ...(parentCollapsed ? [{ backend: "codex" as const, threadId: "parent" }] : []),
+            ...(grandparentCollapsed ? [{ backend: "codex" as const, threadId: "grandparent" }] : []),
+          ];
+          for (const childrenParent of collapsedParents) {
+            const childrenRequest: NavigationQueryRequest = {
+              protocol: 2, consumer: "main-sidebar",
+              query: {
+                kind: "children",
+                parent: childrenParent,
+                ...(browseMode === "directories" ? { directoryKey: "directory:/repo/project" } : {}),
+              },
+            };
+            resources.set(`children:${childrenParent.threadId}`, {
+              id: `children:${childrenParent.threadId}`, loading: true, restoredFromCache: false,
+              state: { ...createNavigationPageState(childrenRequest), stale: true, rebaselineRequired: false },
+            });
+          }
+        }
+        let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set());
+        starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "ended", createdThreadId: "thread-0" }, new Set());
+        const keys = new Set(["codex:thread-0"]);
+        const settled = settledStartingThreadKeys(keys, {
+          browseMode,
+          resources,
+          acceptedPages: new Map(),
+          loadedRows: new Map([["codex:grandparent", grandparent], ["codex:parent", parent], ["codex:thread-0", child]]),
+          archivedThreadKeys: new Set(),
+          parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+        });
+        const anyCollapsed = parentCollapsed || grandparentCollapsed;
+        const shouldSettle = anyCollapsed && !hasChildrenResource;
+        expect(settled).toEqual(shouldSettle ? keys : new Set());
+        if (shouldSettle) {
+          starts = retirePendingThreadStart(starts, start(0).startId);
+          // Deselecting the child (so it leaves renderedThreadKeys) must never bring back a Starting row.
+          expect(selectUnlandedStartingThreads(pendingThreadStartRows(starts, undefined), new Set())).toEqual([]);
+        }
+      },
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
   });
 });

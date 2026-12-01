@@ -59,6 +59,7 @@ import {
   isPendingThreadStartSelectionKey,
   pendingThreadStartSelectionKey,
   pendingThreadStartOpenTarget,
+  pendingThreadStartParentKey,
   pendingThreadStartRows,
   retirePendingThreadStart,
   settledStartingThreadKeys,
@@ -4715,14 +4716,24 @@ export function useThreadNavigation(
 
   useLayoutEffect(() => {
     const ownerKeys = new Map<string, string>();
+    const parentKeysByThreadKey = new Map<string, string>();
     for (const { start, ended, createdThreadId } of pendingThreadStarts) {
-      if (ended && createdThreadId) ownerKeys.set(start.startId, buildThreadIdentityKey(start.backend, createdThreadId));
+      if (ended && createdThreadId) {
+        const threadKey = buildThreadIdentityKey(start.backend, createdThreadId);
+        ownerKeys.set(start.startId, threadKey);
+        const parentKey = pendingThreadStartParentKey(start, localFederationInstanceId);
+        if (parentKey) parentKeysByThreadKey.set(threadKey, parentKey);
+      }
+    }
+    for (const row of landingLaunchpadRows) {
+      if (row.threadKey && row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
     }
     if (!ownerKeys.size && !landingLaunchpadRows.length) return;
     const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
     const admitted = settledStartingThreadKeys(keys, {
       browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
       resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
+      parentKeysByThreadKey,
     });
     if (admitted.size === 0) return;
     const retired = retiredPendingThreadStartIdsRef.current;
@@ -4733,7 +4744,7 @@ export function useThreadNavigation(
     if (landingLaunchpadRows.length) {
       setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
     }
-  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
 
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);

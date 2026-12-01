@@ -9832,6 +9832,46 @@ export class DesktopBackendRegistry {
     return hasPin;
   }
 
+  /**
+   * Open every collapsed local ancestor tray along a newly created sub-thread's
+   * parent chain so the child is never trapped behind a folded chevron.
+   */
+  private async uncollapseCreatedThreadParentChain(
+    parent: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<void> {
+    const seen = new Set<string>();
+    let current: { backend: AppServerBackendKind; threadId: string } | undefined = parent;
+    while (current) {
+      const key = buildThreadIdentityKey(current.backend, current.threadId);
+      if (seen.has(key)) break;
+      seen.add(key);
+      const overlay = await this.overlayStore.getThreadOverlayState(current);
+      if (overlay?.subthreadsCollapsed === true) {
+        await this.overlayStore.setSubthreadsCollapsed?.({
+          backend: current.backend,
+          parentThreadId: current.threadId,
+          collapsed: false,
+        });
+        await this.emit({
+          backend: current.backend,
+          notification: {
+            method: "thread/subthreadsCollapsed/updated",
+            params: {
+              parentThreadId: current.threadId,
+              collapsed: false,
+            },
+          },
+        });
+      }
+      const nextParentId = overlay?.parentThreadId?.trim();
+      if (!overlay || !nextParentId || overlay.parentThreadInstanceId) break;
+      current = {
+        backend: overlay.parentThreadBackend ?? current.backend,
+        threadId: nextParentId,
+      };
+    }
+  }
+
   private async finalizeCreatedThreadVisibility(params: {
     backend: AppServerBackendKind;
     directoryKey?: string;
@@ -9843,6 +9883,13 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
+      const parentThreadId = params.parentThreadId?.trim();
+      if (parentThreadId && !params.parentThreadInstanceId) {
+        await this.uncollapseCreatedThreadParentChain({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+        });
+      }
       const checkoutGroups = this.overlayStore.readProjectCheckoutGroups?.();
       const { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
       if (!directoryKey) return {};
@@ -9858,7 +9905,6 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      const parentThreadId = params.parentThreadId?.trim();
       if (parentThreadId) {
         if (params.parentThreadInstanceId) return {};
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };

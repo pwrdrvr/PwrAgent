@@ -102,8 +102,66 @@ export function completedStartInAttention(thread: NavigationThreadSummary, scope
   return scope ? navigationThreadInAttentionScope(thread, scope) : running || thread.inbox.inInbox;
 }
 
+/** A thread's parent row key, if it is a sub-thread on this machine or a peer. */
+export function pendingThreadStartParentKey(
+  start: Pick<AppServerPendingThreadStart, "backend" | "parentThreadBackend" | "parentThreadId" | "parentThreadInstanceId">,
+  localInstanceId: string | undefined,
+): string | undefined {
+  if (!start.parentThreadId) return undefined;
+  return threadKeyOnThisMachine(
+    start.parentThreadBackend ?? start.backend,
+    start.parentThreadId,
+    start.parentThreadInstanceId,
+    localInstanceId,
+  );
+}
+
+function parentKeyOfLoadedThread(thread: NavigationThreadSummary): string | undefined {
+  if (!thread.parentThreadId) return undefined;
+  const backend = thread.parentThreadBackend ?? thread.source;
+  if (thread.parentThreadInstanceId) {
+    return federatedThreadIdentityKey({
+      backend,
+      target: { scope: "remote", instanceId: thread.parentThreadInstanceId },
+      threadId: thread.parentThreadId,
+    });
+  }
+  const owner = thread.federation?.ref.target;
+  if (owner?.scope === "remote") {
+    return federatedThreadIdentityKey({ backend, target: owner, threadId: thread.parentThreadId });
+  }
+  return buildThreadIdentityKey(backend, thread.parentThreadId);
+}
+
+function hasCollapsedAncestorWithoutChildrenQuery(
+  threadKey: string,
+  params: {
+    browseMode: NavigationBrowseMode;
+    loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
+    parentKeysByThreadKey: ReadonlyMap<string, string> | undefined;
+    openChildrenParentKeys: ReadonlySet<string>;
+  },
+): boolean {
+  if (!params.loadedRows?.size) return false;
+  const row = params.loadedRows.get(threadKey);
+  let parentKey = params.parentKeysByThreadKey?.get(threadKey)
+    ?? (row ? parentKeyOfLoadedThread(row) : undefined);
+  const seen = new Set<string>([threadKey]);
+  while (parentKey && !seen.has(parentKey)) {
+    seen.add(parentKey);
+    const parentRow = params.loadedRows.get(parentKey);
+    if (!parentRow) return false;
+    if (parentRow.subthreadsCollapsed === true && !params.openChildrenParentKeys.has(parentKey)) {
+      return true;
+    }
+    parentKey = parentKeyOfLoadedThread(parentRow);
+  }
+  return false;
+}
+
 /** A reply, exact lookup or empty refresh cannot replace a starting row.
- * Only an admitted collection page carrying the row (or an archive) can. */
+ * Only an admitted collection page carrying the row, an archive, or a collapsed
+ * ancestor tray with no open children query can. */
 export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   browseMode: NavigationBrowseMode;
   attentionScope?: NavigationAttentionScope;
@@ -111,11 +169,33 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   acceptedPages: ReadonlyMap<string, unknown>;
   loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
   archivedThreadKeys: ReadonlySet<string>;
+  parentKeysByThreadKey?: ReadonlyMap<string, string>;
 }): Set<string> {
   const settled = new Set<string>();
   const candidates = new Set<string>();
+  let openChildrenParentKeys: Set<string> | undefined;
+  const getOpenChildrenParentKeys = (): ReadonlySet<string> => {
+    if (openChildrenParentKeys) return openChildrenParentKeys;
+    openChildrenParentKeys = new Set<string>();
+    for (const { state } of params.resources.values()) {
+      const query = state.request.query;
+      if (query.kind !== "children") continue;
+      if (Boolean(query.directoryKey) !== (params.browseMode === "directories")) continue;
+      openChildrenParentKeys.add(navigationThreadSelectionKey(query.parent));
+    }
+    return openChildrenParentKeys;
+  };
   for (const key of keys) {
     if (params.archivedThreadKeys.has(key)) {
+      settled.add(key);
+      continue;
+    }
+    if (hasCollapsedAncestorWithoutChildrenQuery(key, {
+      browseMode: params.browseMode,
+      loadedRows: params.loadedRows,
+      parentKeysByThreadKey: params.parentKeysByThreadKey,
+      openChildrenParentKeys: getOpenChildrenParentKeys(),
+    })) {
       settled.add(key);
       continue;
     }
