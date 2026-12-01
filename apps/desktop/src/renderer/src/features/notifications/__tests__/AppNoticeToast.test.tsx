@@ -334,10 +334,50 @@ describe("AppNoticeToast", () => {
     expect(onSuppressSkillQuestionsWarning).not.toHaveBeenCalled();
   });
 
-  it("keeps a checked Skill Questions warning open past the auto-dismiss timer", () => {
+  it.each([true, false])("resumes a Codex warning countdown after hover (suppress: %s)", async (checked) => {
     vi.useFakeTimers();
     const onDismiss = vi.fn();
-    const onSuppressSkillQuestionsWarning = vi.fn(async () => true);
+    const onSuppressCodexWarning = vi.fn(async () => true);
+    const { container } = render(
+      <AppNoticeToast
+        notice={{ ...notice, warningSuppressionId: "warning-id" }}
+        onDismiss={onDismiss}
+        onSuppressCodexWarning={onSuppressCodexWarning}
+      />,
+    );
+
+    const toast = screen.getByRole("status");
+    const checkbox = screen.getByRole("checkbox", { name: "Don't show again" });
+    const timer = container.querySelector(".app-notice-toast__timer");
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    fireEvent.mouseEnter(toast);
+    fireEvent.click(checkbox);
+    if (!checked) fireEvent.click(checkbox);
+    expect(timer).toHaveAttribute("data-paused", "true");
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    fireEvent.mouseLeave(toast);
+    expect(timer).not.toHaveAttribute("data-paused");
+    act(() => {
+      vi.advanceTimersByTime(8_998);
+    });
+    expect(onSuppressCodexWarning).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(onSuppressCodexWarning.mock.calls).toEqual(checked ? [["warning-id"]] : []);
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a checked Skill Questions warning open for a manual retry when saving at expiry fails", async () => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    const save = Promise.withResolvers<boolean>();
+    const onSuppressSkillQuestionsWarning = vi.fn(async () => true).mockReturnValueOnce(save.promise);
     render(
       <AppNoticeToast
         notice={{ ...notice, skillQuestionsWarning: true }}
@@ -348,30 +388,55 @@ describe("AppNoticeToast", () => {
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
     act(() => {
-      vi.advanceTimersByTime(60_000);
+      vi.advanceTimersByTime(9_000);
     });
+    const close = screen.getByRole("button", { name: "Dismiss notice" });
+    expect(close).toBeDisabled();
     expect(onDismiss).not.toHaveBeenCalled();
-    expect(onSuppressSkillQuestionsWarning).not.toHaveBeenCalled();
-  });
-
-  it("keeps a checked Skill Questions warning open when saving fails", async () => {
-    const onDismiss = vi.fn();
-    const onSuppressSkillQuestionsWarning = vi.fn(async () => false);
-    render(
-      <AppNoticeToast
-        notice={{ ...notice, skillQuestionsWarning: true }}
-        onDismiss={onDismiss}
-        onSuppressSkillQuestionsWarning={onSuppressSkillQuestionsWarning}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+      save.resolve(false);
     });
     expect(screen.getByRole("status")).toHaveTextContent("Could not save this preference.");
     expect(screen.getByRole("checkbox", { name: "Don't show again" })).toBeChecked();
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(onSuppressSkillQuestionsWarning).toHaveBeenCalledOnce();
     expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(close);
+    });
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
+  it("lets a replacement notice expire when the previous warning's save fails", async () => {
+    vi.useFakeTimers();
+    const save = Promise.withResolvers<boolean>();
+    const onSuppressCodexWarning = vi.fn(() => save.promise);
+    const onDismissWarning = vi.fn();
+    const onDismissReplacement = vi.fn();
+    const { rerender } = render(
+      <AppNoticeToast
+        notice={{ ...notice, warningSuppressionId: "warning-id" }}
+        onDismiss={onDismissWarning}
+        onSuppressCodexWarning={onSuppressCodexWarning}
+      />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(onSuppressCodexWarning).toHaveBeenCalledOnce();
+
+    rerender(<AppNoticeToast notice={{ ...notice, id: "replacement" }} onDismiss={onDismissReplacement} />);
+    await act(async () => {
+      save.resolve(false);
+    });
+    act(() => {
+      vi.advanceTimersByTime(9_000);
+    });
+    expect(onDismissWarning).not.toHaveBeenCalled();
+    expect(onDismissReplacement).toHaveBeenCalledOnce();
   });
 
   it("copies an explicit handoff value without rendering it", () => {
@@ -615,20 +680,6 @@ describe("AppNoticeToast", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("holds the bar while a checked Don't show again holds the toast", () => {
-    vi.useFakeTimers();
-    const { container } = render(
-      <AppNoticeToast
-        notice={{ ...notice, skillQuestionsWarning: true }}
-        onDismiss={vi.fn()}
-        onSuppressSkillQuestionsWarning={vi.fn(async () => true)}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
-    expect(container.querySelector(".app-notice-toast__timer")).toHaveAttribute("data-paused", "true");
-  });
-
   it("gives a replacement notice in the same slot a full countdown and a new bar", () => {
     vi.useFakeTimers();
     const onDismiss = vi.fn();
@@ -648,6 +699,36 @@ describe("AppNoticeToast", () => {
       vi.advanceTimersByTime(1);
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["focus", "hover"])("keeps a checked warning paused while %s remains", async (remaining) => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    const onSuppressCodexWarning = vi.fn(async () => true);
+    render(<AppNoticeToast
+      notice={{ ...notice, warningSuppressionId: "warning-id" }}
+      onDismiss={onDismiss}
+      onSuppressCodexWarning={onSuppressCodexWarning}
+    />);
+    const toast = screen.getByRole("status");
+    const checkbox = screen.getByRole("checkbox", { name: "Don't show again" });
+    act(() => checkbox.focus());
+    fireEvent.mouseEnter(toast);
+    fireEvent.click(checkbox);
+
+    const leaveHover = () => fireEvent.mouseLeave(toast);
+    const leaveFocus = () => act(() => checkbox.blur());
+    if (remaining === "focus") leaveHover();
+    else leaveFocus();
+    await act(async () => vi.advanceTimersByTimeAsync(9_000));
+    expect(onSuppressCodexWarning).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    if (remaining === "focus") leaveFocus();
+    else leaveHover();
+    await act(async () => vi.advanceTimersByTimeAsync(9_000));
+    expect(onSuppressCodexWarning).toHaveBeenCalledWith("warning-id");
+    expect(onDismiss).toHaveBeenCalledOnce();
   });
 
   it("starts a hover-paused countdown when repair progress flips to success", () => {

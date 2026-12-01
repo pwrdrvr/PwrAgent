@@ -26,6 +26,7 @@ export type AppNoticeAction =
   | { type: "update-durable"; notice: AppNoticeToastNotice }
   | { type: "backend-error"; signal: BackendErrorSignal }
   | { type: "dismiss"; id: string }
+  | { type: "dismiss-notice"; notice: AppNoticeToastNotice }
   | { type: "dismiss-ids"; ids: readonly string[] }
   | { type: "dismiss-prefix"; prefix: string };
 
@@ -87,6 +88,11 @@ export function appNoticeReducer(
     keep = (notice) => !ids.has(notice.id);
   } else if (action.type === "dismiss") {
     keep = (notice) => notice.id !== action.id;
+  } else if (action.type === "dismiss-notice") {
+    // An asynchronous dismissal is only valid for the warning that initiated it.
+    keep = (notice) => notice.id !== action.notice.id
+      || notice.warningSuppressionId !== action.notice.warningSuppressionId
+      || notice.skillQuestionsWarning !== action.notice.skillQuestionsWarning;
   } else {
     keep = (notice) => !notice.id.startsWith(action.prefix);
   }

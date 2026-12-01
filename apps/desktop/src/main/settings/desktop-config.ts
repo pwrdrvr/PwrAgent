@@ -1307,10 +1307,16 @@ export function desktopSettingsPatchToEdits(
       patch.experimental.codexSkillQuestionsWarningDismissed,
     );
   }
-  if (patch.experimental?.codexConfigWarningsDismissed !== undefined) {
+  const warningDismissals = patch.experimental?.codexConfigWarningsDismissed;
+  const addedWarningDismissal = patch.experimental?.addCodexConfigWarningDismissal;
+  if (warningDismissals !== undefined || addedWarningDismissal !== undefined) {
+    const key = "codex_config_warnings_dismissed";
+    const dismissals = warningDismissals ?? readStringArray(currentTables.experimental?.[key]) ?? [];
+    const next = new Set(dismissals);
+    if (addedWarningDismissal !== undefined) next.add(addedWarningDismissal);
     set(
-      ["experimental", "codex_config_warnings_dismissed"],
-      [...new Set(patch.experimental.codexConfigWarningsDismissed)],
+      ["experimental", key],
+      [...next],
     );
   }
   if (patch.experimental?.managedReview !== undefined) {

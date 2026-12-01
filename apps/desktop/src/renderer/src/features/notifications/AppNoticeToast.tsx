@@ -169,18 +169,20 @@ export function AppNoticeToast(props: {
   onSuppressSkillQuestionsWarning?: () => Promise<boolean>;
   onSuppressCodexWarning?: (id: string) => Promise<boolean>;
 }) {
-  const [paused, setPaused] = useState(false);
-  // The checkbox records a choice; closing the toast applies it.
+  const [hovered, setHovered] = useState(false);
+  const [keyboardFocused, setKeyboardFocused] = useState(false);
+  const pointerInitiated = useRef(false);
+  // Closing or expiring the toast applies the current checkbox choice.
   const [suppressOnDismiss, setSuppressOnDismiss] = useState(false);
   const [suppressionSaving, setSuppressionSaving] = useState(false);
   const [suppressionError, setSuppressionError] = useState(false);
+  const pendingSuppression = useRef<Promise<boolean> | undefined>(undefined);
   const timeoutRef = useRef<number | undefined>(undefined);
   // What the bar has left to drain. A pause stops the timer and freezes the
   // bar's animation, so a resume must continue from here, not from the start.
   const autoDismissMs = props.notice?.autoDismissMs ?? AUTO_DISMISS_MS;
   const remainingRef = useRef(autoDismissMs);
-  const onDismissRef = useRef(props.onDismiss);
-  const onExpireRef = useRef(props.notice?.onExpire);
+  const expireNoticeRef = useRef(props.onDismiss);
   const cardRef = useRef<HTMLElement | null>(null);
   const noticeRef = props.noticeRef;
   const setCardRef = useCallback((element: HTMLElement | null) => {
@@ -192,15 +194,49 @@ export function AppNoticeToast(props: {
   const noticePresent = props.notice !== undefined;
   const autoDismiss = props.notice?.autoDismiss !== false;
   // Every reason the timer is stopped also holds the bar where it is.
-  const countdownHeld = paused || suppressOnDismiss || suppressionSaving;
+  const countdownHeld = hovered || keyboardFocused || suppressionSaving || suppressionError;
+  const warningSuppressionId = props.notice?.warningSuppressionId;
+  const skillQuestionsWarning = props.notice?.skillQuestionsWarning;
+  // Stream warnings can replace each other in the same thread/turn slot.
+  const countdownKey = JSON.stringify([noticeId, warningSuppressionId, skillQuestionsWarning, autoDismissMs]);
+  const onSuppressCodexWarning = props.onSuppressCodexWarning;
+  const suppressWarning = skillQuestionsWarning
+    ? props.onSuppressSkillQuestionsWarning
+    : warningSuppressionId && onSuppressCodexWarning
+      ? () => onSuppressCodexWarning(warningSuppressionId)
+      : undefined;
+  const closeNotice = (dismiss: () => void): void => {
+    if (pendingSuppression.current) return;
+    if (!suppressOnDismiss || !suppressWarning) {
+      dismiss();
+      return;
+    }
+    setSuppressionSaving(true);
+    setSuppressionError(false);
+    const save = suppressWarning();
+    pendingSuppression.current = save;
+    const finish = (saved: boolean): void => {
+      if (pendingSuppression.current === save) {
+        pendingSuppression.current = undefined;
+        setSuppressionSaving(false);
+        setSuppressionError(!saved);
+      }
+      if (saved) dismiss();
+    };
+    void save.then(finish, () => finish(false));
+  };
+
+  // Read the latest checkbox choice and callbacks without restarting the countdown.
+  useEffect(() => {
+    expireNoticeRef.current = () => closeNotice(props.notice?.onExpire ?? props.onDismiss);
+  });
 
   useEffect(() => {
-    onDismissRef.current = props.onDismiss;
-  }, [props.onDismiss]);
-
-  useEffect(() => {
-    onExpireRef.current = props.notice?.onExpire;
-  }, [props.notice?.onExpire]);
+    // A new card can appear under a stationary pointer.
+    const card = cardRef.current;
+    setHovered(card?.matches(":hover") ?? false);
+    setKeyboardFocused(card?.querySelector(":focus-visible") != null);
+  }, [noticePresent]);
 
   useEffect(() => {
     if (timeoutRef.current) {
@@ -208,19 +244,16 @@ export function AppNoticeToast(props: {
       timeoutRef.current = undefined;
     }
     remainingRef.current = autoDismissMs;
-    // The card can stay mounted as one notice replaces another, with the
-    // pointer or focus still on it; the new countdown holds until they leave.
     const card = cardRef.current;
-    setPaused(card !== null
-      && (card.matches(":hover") || card.contains(card.ownerDocument.activeElement)));
+    // A replacement can remove the focused control without a blur event.
+    if (!card?.contains(card.ownerDocument.activeElement)) setKeyboardFocused(false);
+    pendingSuppression.current = undefined;
     setSuppressOnDismiss(false);
     setSuppressionSaving(false);
     setSuppressionError(false);
-  }, [autoDismissMs, props.notice?.id]);
+  }, [autoDismissMs, countdownKey]);
 
   useEffect(() => {
-    // A checked "Don't show again" waits for the operator to close the toast;
-    // the timer must neither drop that choice nor apply it unasked.
     if (!noticePresent || !autoDismiss) {
       // The bar unmounts, so a later countdown starts over with a fresh bar.
       remainingRef.current = autoDismissMs;
@@ -233,7 +266,8 @@ export function AppNoticeToast(props: {
     const startedAt = Date.now();
     timeoutRef.current = window.setTimeout(() => {
       timeoutRef.current = undefined;
-      (onExpireRef.current ?? onDismissRef.current)();
+      remainingRef.current = 0;
+      expireNoticeRef.current();
     }, remainingRef.current);
 
     return () => {
@@ -246,7 +280,7 @@ export function AppNoticeToast(props: {
         remainingRef.current - (Date.now() - startedAt),
       );
     };
-  }, [autoDismiss, autoDismissMs, countdownHeld, noticeId, noticePresent]);
+  }, [autoDismiss, autoDismissMs, countdownHeld, countdownKey, noticePresent]);
 
   if (!props.notice) {
     return null;
@@ -290,32 +324,6 @@ export function AppNoticeToast(props: {
   const minimized = props.notice.minimize?.minimized === true;
   const dismissAllText = navigation?.dismissAll?.actionLabel ?? "Dismiss all";
   const dismissNotice = props.notice.onDismiss ?? props.onDismiss;
-  const { warningSuppressionId } = props.notice;
-  const onSuppressCodexWarning = props.onSuppressCodexWarning;
-  const suppressWarning = props.notice.skillQuestionsWarning
-    ? props.onSuppressSkillQuestionsWarning
-    : warningSuppressionId && onSuppressCodexWarning
-      ? () => onSuppressCodexWarning(warningSuppressionId)
-      : undefined;
-  const closeNotice = (): void => {
-    if (!suppressOnDismiss || !suppressWarning) {
-      dismissNotice();
-      return;
-    }
-    setSuppressionSaving(true);
-    setSuppressionError(false);
-    void suppressWarning().then(
-      (saved) => {
-        setSuppressionSaving(false);
-        if (saved) dismissNotice();
-        else setSuppressionError(true);
-      },
-      () => {
-        setSuppressionSaving(false);
-        setSuppressionError(true);
-      },
-    );
-  };
 
   return (
     <aside
@@ -331,12 +339,23 @@ export function AppNoticeToast(props: {
       data-tone={props.notice.tone ?? "neutral"}
       role="status"
       aria-live="polite"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      // Clicking the checkbox can leave it focused after the pointer exits.
+      // Only keyboard focus holds the countdown independently of hover.
+      onPointerDownCapture={() => {
+        pointerInitiated.current = true;
+        setKeyboardFocused(false);
+      }}
+      onFocus={(event) => setKeyboardFocused(!pointerInitiated.current || event.target.matches(":focus-visible"))}
+      onKeyDownCapture={() => {
+        pointerInitiated.current = false;
+        setKeyboardFocused(true);
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          setPaused(false);
+          pointerInitiated.current = false;
+          setKeyboardFocused(false);
           props.onFocusLeave?.();
         }
       }}
@@ -380,7 +399,7 @@ export function AppNoticeToast(props: {
             aria-label={props.notice.dismissLabel ?? "Dismiss notice"}
             title={props.notice.dismissLabel ?? "Dismiss notice"}
             disabled={suppressionSaving}
-            onClick={closeNotice}
+            onClick={() => closeNotice(dismissNotice)}
           >
             <CloseIcon size={13} aria-hidden="true" />
           </button>
@@ -535,7 +554,7 @@ export function AppNoticeToast(props: {
       {autoDismiss ? (
         <span
           // A new notice in this slot, or a new countdown length, drains a new bar.
-          key={`${noticeId}:${autoDismissMs}`}
+          key={countdownKey}
           className="app-notice-toast__timer"
           aria-hidden="true"
           data-paused={countdownHeld ? "true" : undefined}
