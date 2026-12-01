@@ -12,6 +12,15 @@ import {
   parseAcpInitializeResponse,
 } from "./acp-protocol-schemas.js";
 
+export function replyReportsAcpModelMenu(value: unknown, runtime: BackendAcpRuntimeCapabilities): boolean {
+  const record = asRecord(value);
+  if (runtime.configOptions?.some(option => option.category === "model")) {
+    // With a modern selector the legacy models list contains effort aliases.
+    return readConfigOptions(record?.configOptions ?? record?.config_options).some(option => option.category === "model");
+  }
+  return readModels(record?.models) !== undefined;
+}
+
 export function normalizeAcpRuntimeCapabilities(params: {
   value: unknown;
   now: number;

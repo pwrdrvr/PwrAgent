@@ -1,3 +1,4 @@
+import { getOwnerHostServices } from "../owner-host";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -25,6 +26,7 @@ import {
   type AcpBackendAdapterOptions,
   type AcpSessionMetadata,
 } from "../app-server/acp-backend-adapter";
+import { normalizeAntigravityUsageStatus } from "../acp/acp-provider-status";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
@@ -1119,6 +1121,41 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it.each([
+    ["93.7.1-rc.2+fixture", "93.7.1-rc.2+fixture"],
+    ["", "0.0.0"],
+  ])("reports the owner version %j on ACP negotiation and fallback", async (hostVersion, version) => {
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(Boolean(hostVersion));
+    const host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(hostVersion);
+    const transport = new class extends FakeAcpAgentTransport {
+      override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        const result = await super.request(method, params);
+        if (method === "initialize" && params?.protocolVersion === 2) throw new Error("Unsupported protocol version 2");
+        return result;
+      }
+    }();
+    const adapter = createTestAcpBackendAdapter({
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [], createAcpTransport: () => transport,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      launchDescriptor: { backendId: "acp:gemini", registryId: "gemini", distributionKind: "local", command: "fixture", args: [], env: {} },
+    });
+    try {
+      await adapter.getClient("acp:gemini");
+      const info = { name: "pwragent", title: "PwrAgent", version };
+      expect(transport.requests.filter(({ method }) => method === "initialize").map(({ params }) => params)).toMatchObject([
+        { protocolVersion: 2, clientInfo: info, info },
+        { protocolVersion: 1, clientInfo: info },
+      ]);
+    } finally {
+      host.mockRestore();
+      await adapter.close();
+    }
+  });
+
   it("recovers managed fallback for old records with automatic selection provenance", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("override", "path", "fallback", undefined),
@@ -1769,6 +1806,7 @@ describe("AcpBackendAdapter", () => {
     expect(probe).toHaveBeenCalledWith(
       expect.objectContaining({ backendId, version: "2.0.0" }),
       expect.any(Function),
+      expect.any(AbortSignal),
     );
     await vi.waitFor(() => {
       expect(emit).toHaveBeenCalledWith({
@@ -4231,6 +4269,195 @@ describe("AcpBackendAdapter", () => {
     ).toHaveLength(1);
 
     await adapter.close();
+  });
+
+  it.each([
+    { legacy: false, thirdPartyUsed: 100 },
+    { legacy: true, thirdPartyUsed: 0 },
+    { legacy: true, thirdPartyUsed: 100 },
+  ])("recovers only matching durable holds on an explicit quota read ($legacy, $thirdPartyUsed)", async ({ legacy, thirdPartyUsed }) => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    const backend = agent.backendId;
+    const until = Date.now() + 604_800_000;
+    const deadlines = legacy ? [{ backend, until }] : [
+      { backend, until, pool: "gemini" }, { backend, until, pool: "claude-gpt" },
+    ];
+    let raw = JSON.stringify({ deadlines });
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn() },
+      quotaHoldStorage: { read: () => raw, update: (fn) => { raw = fn(raw) ?? raw; } },
+      readAntigravityUsage: async () => ({ rateLimits: [
+        { name: "Weekly Gemini limit", limitId: "gemini-weekly", usedPercent: 20 },
+        { name: "Weekly Claude/GPT limit", limitId: "3p-weekly", usedPercent: thirdPartyUsed },
+      ] }),
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      expect((await adapter.describeInstalledBackends())[0]?.quotaHeldUntil).toBe(until);
+      await adapter.describeInstalledBackends(true);
+      expect(JSON.parse(raw).deadlines).toEqual(thirdPartyUsed < 100 ? [] : [{ backend, until, pool: "claude-gpt" }]);
+      expect(() => adapter.assertQuotaAvailable(backend, undefined, "gemini-4-neon")).not.toThrow();
+      expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBe(thirdPartyUsed < 100 ? undefined : until);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("keeps an unreadable reported weekly window from clearing its pool", async () => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    const backend = agent.backendId;
+    const until = Date.now() + 60_000;
+    let raw = JSON.stringify({ deadlines: ["gemini", "claude-gpt"].map(pool => ({ backend, until, pool })) });
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: vi.fn() },
+      quotaHoldStorage: { read: () => raw, update: fn => { raw = fn(raw) ?? raw; } },
+      readAntigravityUsage: async () => normalizeAntigravityUsageStatus({
+        status: "SUCCESS", command: { name: "usage", data: { groups: [
+          { name: "Gemini Models", buckets: [
+            { id: "gemini-5h", window: "5h", remaining_fraction: 1 },
+            { id: "gemini-weekly", window: "weekly" },
+          ] },
+          { name: "Claude and GPT models", buckets: [{ id: "3p-5h", window: "5h", remaining_fraction: 1 }] },
+        ] } },
+      }),
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      await adapter.describeInstalledBackends(true);
+      expect(adapter.quotaHeldUntil(backend, undefined, "gemini-4-neon")).toBe(until);
+      expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBeUndefined();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it.each(["new model", "unknown model", "sparse reply", "sparse probe", "shutdown"])("bounds Antigravity catalog discovery on a fresh runtime (%s)", async (trigger) => {
+    const agent = buildAntigravityQuotaAgent("/fake/agy");
+    agent.lastDiscoveredAt = Date.now();
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-agy-catalog-"));
+    const db = StateDb.open(path.join(root, "state.db"));
+    const store = new AcpAgentStore(db);
+    store.upsertInstalledAgent(agent);
+    const current = "gemini-4-neon";
+    const added = "gemini-4-hydrogen";
+    const retired = "gemini-4-argon";
+    const later: string[] = [];
+    const unknownModel = trigger === "unknown model" || trigger === "sparse reply";
+    const ids = unknownModel ? [current] : [current, added, retired];
+    const sessionReply = { sessionId: "catalog", configOptions: [{
+      id: "model", name: "Model", category: "model", type: "select", currentValue: current,
+      options: ids.map(value => ({ value, name: value })),
+    }] };
+    const transport = new FakeAcpAgentTransport({ "session/new": sessionReply });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method === "session/set_config_option") {
+        if (params?.value === current) return { configOptions: [{
+          ...sessionReply.configOptions[0], options: [current, added, ...later].map(value => ({ value, name: value })),
+        }] };
+        throw new Error("Unknown model: gemini-3.8-flash");
+      }
+      return await request(method, params, timeout);
+    });
+    const finish = Promise.withResolvers<void>();
+    const probe = vi.fn(async (record: AcpInstalledAgentRecord, _canProbe: () => boolean, signal: AbortSignal) => {
+      await finish.promise;
+      signal.throwIfAborted();
+      if (trigger === "sparse probe") return { ...record, runtimeCapabilities: {
+        schemaVersion: 1 as const, status: "discovered" as const, protocolVersion: 2,
+      } };
+      return { ...record, runtimeCapabilities: {
+        ...record.runtimeCapabilities!, models: { currentModelId: current, availableModels: [
+          { id: current }, ...(trigger === "new model" && !later.length ? [{ id: retired }] : []), { id: added, supportsReasoning: true, reasoningEfforts: ["low", "high"] },
+          ...later.map(id => ({ id, supportsReasoning: true, reasoningEfforts: ["high"] })),
+        ] }, configOptions: undefined,
+      } };
+    });
+    const sessions = new Map<string, AcpSessionMetadata>();
+    const adapter = createTestAcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: store,
+      acpSessionStore: {
+        getSession: (_backend, id) => sessions.get(id), listSessions: () => [...sessions.values()],
+        upsertSession: row => { sessions.set(row.sessionId, row); },
+      },
+      createAcpTransport: () => transport, probeAcpRuntimeCapabilities: probe,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const client = await adapter.getClient(agent.backendId);
+      const session = await client.startSession({ executionMode: "default" });
+      expect(probe).toHaveBeenCalledTimes(unknownModel ? 0 : 1);
+      const attempts = trigger === "unknown model" ? 1 : 3;
+      for (let retry = 0; retry < attempts; retry++) {
+        await expect(client.setRuntimeOption?.({
+          sessionId: session.sessionId, source: "model", optionId: "model", value: "gemini-3.8-flash",
+        })).rejects.toThrow("Unknown model");
+      }
+      expect(probe).toHaveBeenCalledTimes(1);
+      if (trigger === "shutdown") {
+        const closing = adapter.close();
+        expect(probe.mock.calls[0]?.[2].aborted).toBe(true);
+        finish.resolve();
+        await closing;
+        expect(store.getInstalledAgent(agent.backendId)?.lastDiscoveredAt).toBe(agent.lastDiscoveredAt);
+        return;
+      }
+      if (trigger === "sparse reply") {
+        await client.loadSession({ ...session, sessionId: "sparse-load" });
+        expect(transport.requests.some(({ method }) => method === "session/load")).toBe(true);
+      } else if (trigger !== "unknown model") {
+        await client.setRuntimeOption?.({ sessionId: session.sessionId, source: "model", optionId: "model", value: current });
+      }
+      const { writes } = await measureSqliteWrites(async () => {
+        finish.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      });
+      expectSqliteWriteBudget({
+        scenario: "antigravity-catalog-reprobe",
+        note: "One catalog publication after overlapping drift signals. Session setup excluded.",
+        writes,
+      });
+      const models = adapter.getLaunchpadOptions(agent.backendId)?.models;
+      expect(models?.map(model => model.id)).toEqual([current, added]);
+      if (trigger === "sparse probe") {
+        expect(store.getInstalledAgent(agent.backendId)?.runtimeCapabilities?.protocolVersion).toBe(2);
+        return;
+      }
+      expect(models?.find(model => model.id === added)?.reasoningEfforts)
+        .toEqual(["low", "high"]);
+      await expect(client.setRuntimeOption?.({
+        sessionId: session.sessionId, source: "model", optionId: "model", value: "gemini-3.8-flash",
+      })).rejects.toThrow("Unknown model");
+      expect(probe).toHaveBeenCalledOnce();
+      if (unknownModel) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(probe).toHaveBeenCalledTimes(2);
+      }
+      if (trigger === "new model") {
+        later.push("gemini-4-carbon");
+        await client.setRuntimeOption?.({ sessionId: session.sessionId, source: "model", optionId: "model", value: current });
+        await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+        expect(probe).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(probe).toHaveBeenCalledTimes(2);
+        expect(adapter.getLaunchpadOptions(agent.backendId)?.models?.find(model => model.id === later[0])?.reasoningEfforts)
+          .toEqual(["high"]);
+      }
+    } finally {
+      finish.resolve();
+      await adapter.close();
+      vi.useRealTimers();
+      db.close();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("publishes Antigravity quota on explicit refresh before any ACP session starts", async () => {

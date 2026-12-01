@@ -1,3 +1,4 @@
+import { readAcpClientInfo } from "./acp-client-info.js";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   BackendAcpRuntimeCapabilities,
@@ -55,6 +56,7 @@ export async function discoverAcpRuntimeCapabilities(
     transport,
     now: options.now,
     clientCapabilities: {
+      clientInfo: readAcpClientInfo(),
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
       elicitationUrl: false,

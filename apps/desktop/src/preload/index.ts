@@ -299,6 +299,7 @@ import type {
   RewindThreadResponse,
   UndoThreadRewindRequest,
   UndoThreadRewindResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   LatestCodexConfigWarningResponse,
@@ -388,6 +389,10 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -1010,6 +1015,7 @@ import {
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
@@ -1293,6 +1299,8 @@ import {
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
+  MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
   MESSAGING_APPROVE_PAIRING_CHANNEL,
   MESSAGING_CLEAR_DEFAULT_AGENT_CHANNEL,
   MESSAGING_GENERATE_PAIRING_TOKEN_CHANNEL,
@@ -1452,6 +1460,7 @@ import {
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
@@ -1711,6 +1720,14 @@ const desktopApi = Object.freeze({
     request: TestGithubMcpConnectionRequest,
   ): Promise<TestGithubMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_GITHUB_TEST_CHANNEL, request),
+  scanAgentMcpConfigs: async (
+    request: ScanAgentMcpConfigsRequest = {},
+  ): Promise<ScanAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL, request),
+  copyAgentMcpConfig: async (
+    request: CopyAgentMcpConfigRequest,
+  ): Promise<CopyAgentMcpConfigResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL, request),
   setMcpConnectionEnabled: async (
     request: SetMcpConnectionEnabledRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -2444,6 +2461,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(TOKEN_MISER_READ_USAGE_CHANNEL),
   discoverGithubEnterpriseAccounts: async (): Promise<GithubEnterpriseDiscovery> =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
+  discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
+    await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>
@@ -3008,6 +3027,8 @@ const desktopApi = Object.freeze({
     request: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> =>
     await ipcRenderer.invoke(CODEX_MCP_SERVERS_RELOAD_CHANNEL, request),
+  signInThreadMcpServer: async (request: SignInThreadMcpServerRequest): Promise<void> =>
+    await ipcRenderer.invoke(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, request),
   startCodexMcpServerLogin: async (
     request: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> =>

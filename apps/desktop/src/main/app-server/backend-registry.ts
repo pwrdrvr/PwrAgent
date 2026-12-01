@@ -388,6 +388,7 @@ import {
   type ReloadCodexMcpServersRequest,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type MaterializeDirectoryLaunchpadRequest,
@@ -7402,7 +7403,7 @@ export class DesktopBackendRegistry {
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
-    this.acpBackend.assertQuotaAvailable(params.backend);
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
@@ -7519,7 +7520,7 @@ export class DesktopBackendRegistry {
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
-    this.acpBackend.assertQuotaAvailable(params.backend);
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -10431,7 +10432,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve([]));
     const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
-      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
+      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
     const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
@@ -10492,7 +10493,7 @@ export class DesktopBackendRegistry {
       // A gateway session keeps the selection without opening native grants.
       ? async () => {
           mcpConnectionRegistrations = await resources.registerConnections(
-            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend),
+            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true),
           );
           return toAcpMcpRegistration(mcpConnectionRegistrations);
         }
@@ -15758,6 +15759,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.reloadCodexMcpServers(params);
   }
 
+  signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    return this.threadMcpConnections.signInThreadMcpServer(params);
+  }
+
   startCodexMcpServerLogin(
     params: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> {
@@ -16090,7 +16095,7 @@ export class DesktopBackendRegistry {
     isRestartGateClosed: () => this.isRestartGateClosed(),
     canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
     isQuotaHeld: (request) => isAcpBackendId(request.backend)
-      && this.acpBackend.quotaHeldUntil(request.backend) !== undefined,
+      && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
     queue: async (params, messageOrigin, origin) => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  automaticProviderMonitorModel,
   HELPER_MODEL_DEFINITIONS,
   HELPER_MODEL_IDS,
   helperChoiceBackend,
@@ -199,4 +200,13 @@ describe("helper model catalog", () => {
       expect(definition.backends[0]).toBe(definition.id === "token_miser_capture_claude" ? "claude" : "codex");
     }
   });
+});
+
+it("selects Gemini Hydrogen on either side of the parent in the live monitor catalog", () => {
+  const other = ["gemini-4-neon", "other-hydrogen", "gemini-pro-orchestrator", "claude-opus-5-5"];
+  expect(automaticProviderMonitorModel(catalog(...other))).toBeUndefined();
+  for (let index = 0; index <= other.length; index++) {
+    expect(automaticProviderMonitorModel(catalog(...other.toSpliced(index, 0, "gemini-4-hydrogen"))))
+      .toBe("gemini-4-hydrogen");
+  }
 });
