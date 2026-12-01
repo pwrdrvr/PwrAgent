@@ -606,18 +606,21 @@ describe("desktop sidebar background stack Git reuse", () => {
     const fixture = await createRealGitSidebarFixture(1);
     const reconciled = Promise.withResolvers<void>();
     const enriched = Promise.withResolvers<void>();
-    let onEnrichment: () => void = enriched.resolve;
-    let replacement: Promise<PromiseSettledResult<NavigationQueryIndex>[]> | undefined;
+    const replacement = Promise.withResolvers<"owner" | "blanket notice">();
     fixture.registry.publishLocalEvent = async ({ notification }) => {
       if (notification.method === "navigation/invalidated"
         && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
-      if (notification.method === "navigation/sidebarEnrichment/updated") onEnrichment();
+      if (notification.method === "navigation/sidebarEnrichment/updated") {
+        if (notification.params.sidebarEnrichmentRows) enriched.resolve();
+        else replacement.resolve("blanket notice");
+      }
     };
     const read = StackReader.prototype.read;
     const passes: ReturnType<StackReader["read"]>[] = [];
     vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
       const result = read.apply(this, args);
       passes.push(result);
+      if (passes.length === 2) replacement.resolve("owner");
       return result;
     });
     const readSidebar = () => loadSidebarNavigationQueryIndex({
@@ -637,7 +640,6 @@ describe("desktop sidebar background stack Git reuse", () => {
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_001);
       vi.spyOn(performance, "now").mockReturnValue(performance.now() + 30_001);
 
-      onEnrichment = () => { replacement ??= Promise.allSettled([readSidebar(), readSidebar()]); };
       // Both pages returned from the same lease before deferred Git admission.
       await Promise.all([readSidebar(), readSidebar()]);
       if (invalidation === "owner event") {
@@ -650,16 +652,12 @@ describe("desktop sidebar background stack Git reuse", () => {
       expect(fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toEqual([]);
       expect(passes).toHaveLength(1);
 
-      // Waiting pages discover the replacement through the retry notification.
-      await dispatch();
-      expect((await replacement)?.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
-      await dispatch();
+      // The owner's admitted demand starts the replacement by itself.
+      expect(await replacement.promise).toBe("owner");
       expect(passes).toHaveLength(2);
       expect((await passes[1]!).stacks).toHaveLength(1);
       expect(fixture.launches.some(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toBe(true);
     } finally {
-      onEnrichment = () => {};
-      await replacement;
       await dispatch();
       await Promise.allSettled(passes);
       await dispatch();
@@ -680,6 +678,7 @@ describe("desktop sidebar background stack Git reuse", () => {
     const validating = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const enrichmentNotified = Promise.withResolvers<void>();
+    const successor = Promise.withResolvers<"owner" | "blanket notice">();
     let onEnrichment: () => void = enriched.resolve;
     let replacement: Promise<NavigationQueryIndex> | undefined;
     const passes: ReturnType<StackReader["read"]>[] = [];
@@ -687,6 +686,7 @@ describe("desktop sidebar background stack Git reuse", () => {
     vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
       const result = read.apply(this, args);
       passes.push(result);
+      if (passes.length === 3) successor.resolve("owner");
       return result;
     });
     const canonicalize = fixture.registry.canonicalizeNavigationPullRequests;
@@ -705,7 +705,10 @@ describe("desktop sidebar background stack Git reuse", () => {
     fixture.registry.publishLocalEvent = async ({ notification }) => {
       if (notification.method === "navigation/invalidated"
         && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
-      if (notification.method === "navigation/sidebarEnrichment/updated") onEnrichment();
+      if (notification.method === "navigation/sidebarEnrichment/updated") {
+        if (notification.params.sidebarEnrichmentRows) onEnrichment();
+        else successor.resolve("blanket notice");
+      }
     };
     const dispatch = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -778,9 +781,7 @@ describe("desktop sidebar background stack Git reuse", () => {
       // The old pass can no longer publish. It must stop before starting
       // final checkout verification, with the current reader still served.
       expect(checkoutStarts()).toBe(started);
-      await enrichmentNotified.promise;
-      await replacement;
-      await dispatch();
+      expect(await successor.promise).toBe("owner");
       expect(passes).toHaveLength(3);
       expect((await passes[2]!).stacks).toHaveLength(1);
       expect(checkoutStarts()).toBeGreaterThan(started);
