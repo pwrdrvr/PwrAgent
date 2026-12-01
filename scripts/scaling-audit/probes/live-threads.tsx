@@ -96,8 +96,10 @@ function threadWorkload(index: number, history: number) {
 }
 
 it.each(scenarios)("streams $n concurrent turns over $history prior entries ($delivery)", async ({ n, history, delivery }) => {
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
-  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  vi.useFakeTimers({
+    now: new Date("2026-01-01T12:00:00Z"),
+    toFake: ["Date", "setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"],
+  });
   const lanes = Array.from({ length: n }, (_, i) => threadWorkload(i, history));
   const byId = new Map(lanes.map((lane) => [lane.thread.id, lane]));
   let ownerReads = 0;
@@ -172,12 +174,6 @@ it.each(scenarios)("streams $n concurrent turns over $history prior entries ($de
       if (!toggle) throw new Error("Missing focused tool disclosure");
       if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
     }
-    if (tick < steps && tick % eventsPerRound === 3) {
-      const round = Math.floor(tick / eventsPerRound);
-      const [id, output] = lanes[0].tools[round];
-      expect(details().find((detail) => detail.id === id)?.command?.output).toBe(output);
-      expect(window.container.textContent).toContain(output.trimEnd());
-    }
     if (tick < steps && tick % eventsPerRound === 7) {
       expect(selected.pendingAssistantMessage?.text).toBe(lanes[0].replies[Math.floor(tick / eventsPerRound)]);
     }
@@ -188,9 +184,16 @@ it.each(scenarios)("streams $n concurrent turns over $history prior entries ($de
     globalThis.liveThreadWork = work;
     deliveryState.backgroundOnly = false;
     try {
-      act(() => { vi.advanceTimersByTime(16); });
+      act(() => { vi.advanceTimersToNextFrame(); });
     } finally {
       globalThis.liveThreadWork = undefined;
+    }
+    // Command deltas publish on the frame. Check the live output before item/completed.
+    if (tick < steps && tick % eventsPerRound === 3) {
+      const round = Math.floor(tick / eventsPerRound);
+      const [id, output] = lanes[0].tools[round];
+      expect(details().find((detail) => detail.id === id)?.command?.output).toBe(output);
+      expect(window.container.textContent).toContain(output.trimEnd());
     }
   }
   expect(events).toBe(n * rounds * eventsPerRound);
