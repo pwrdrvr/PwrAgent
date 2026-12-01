@@ -13,6 +13,7 @@ import { resolveGitLabReposForDirectory } from "./git-remote";
 import { ForgeReadError } from "./forge-tool-contract";
 import { FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
 import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import type { GitLabTerminalPayload } from "./pr-terminal-details";
 import { gitlabMergeTrainStatus } from "./pr-merge-queue";
 import { readsHandsOffLabels } from "./hands-off-label-repositories";
@@ -316,7 +317,7 @@ export type GitLabPrFetcherOptions = {
   run?: (command: string, args: string[]) => Promise<string>;
   resolveRepos?: typeof resolveGitLabReposForDirectory;
   isEnabled?: () => boolean;
-  tryTakeRequestToken?: () => boolean;
+  tryTakeRequestToken?: (host?: string) => boolean;
   getObservationTimestamp?: () => number;
   /** Attachment uploads only; every other request goes through glab. */
   fetch?: typeof fetch;
@@ -340,8 +341,8 @@ export class GitLabPrFetcher {
   private discovery?: { at: number; pending: Promise<DesktopGlabDiscoverySnapshot> };
   private readonly statuses = new Map<string, { at: number; pending: Promise<GlabStatus> }>();
   private readonly requests = new Map<string, Promise<{ value: unknown; startedAt: number }>>();
-  private readonly readSlots = new ForgeRequestSlots(API_CONCURRENCY);
-  private readonly writeSlots = new ForgeRequestSlots(API_CONCURRENCY);
+  private readonly readSlotsByHost = new Map<string, ForgeRequestSlots>();
+  private readonly writeSlotsByHost = new Map<string, ForgeRequestSlots>();
   private deferredObservations = new Map<string, GitLabObservation>();
   private readonly retryAt = new Map<string, number>();
   private readonly graphqlUnavailableUntil = new Map<string, number>();
@@ -394,15 +395,15 @@ export class GitLabPrFetcher {
   async writeApi<T>(host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     if (!/^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?$/i.test(host) || host === "github.com") throw new Error("Invalid GitLab hostname.");
-    this.assertEnabled();
+    this.assertEnabled(host);
     this.assertCooldownElapsed(host);
     const command = (await this.discover()).selectedCommand;
     if (!command) throw new Error("GitLab CLI is unavailable. Install glab or select its path in Settings → Git.");
-    return await this.writeSlots.run(signal, () => this.runWrite<T>(command, host, endpoint, method, body, signal));
+    return await this.slotsFor(this.writeSlotsByHost, host).run(signal, () => this.runWrite<T>(command, host, endpoint, method, body, signal));
   }
 
   private async runWrite<T>(command: string, host: string, endpoint: string, method: GitLabWriteMethod, body: unknown, signal?: AbortSignal): Promise<T> {
-    this.assertEnabled();
+    this.assertEnabled(host);
     this.assertCooldownElapsed(host);
     let dir: string | undefined;
     try {
@@ -410,9 +411,9 @@ export class GitLabPrFetcher {
       const file = path.join(dir, "body.json");
       await fs.writeFile(file, JSON.stringify(body ?? {}), { encoding: "utf8", mode: 0o600 });
       signal?.throwIfAborted();
-      this.assertEnabled();
+      this.assertEnabled(host);
       this.assertCooldownElapsed(host);
-      if (this.options.tryTakeRequestToken?.() === false) throw new GitLabBudgetDeferred();
+      if (this.options.tryTakeRequestToken?.(host) === false) throw new GitLabBudgetDeferred();
       const args = ["api", "--hostname", host, "--method", method, "--include", "--header", "Content-Type: application/json", "--input", file, endpoint];
       let stdout = "";
       let answered = true;
@@ -504,7 +505,7 @@ export class GitLabPrFetcher {
       throw new Error("Invalid GitLab hostname.");
     }
     // Sign-in probes are still available in Settings with integration off.
-    if (reportFailure) this.assertEnabled();
+    if (reportFailure) this.assertEnabled(host);
     const command = poll?.command ?? (await this.discover()).selectedCommand;
     if (!command) throw new Error("GitLab CLI is unavailable. Install glab or select its path in Settings → Git.");
     signal?.throwIfAborted();
@@ -514,11 +515,11 @@ export class GitLabPrFetcher {
     let pending = this.requests.get(key);
     if (!pending) {
       this.assertCooldownElapsed(host);
-      pending = this.readSlots.run(signal, async () => {
+      pending = this.slotsFor(this.readSlotsByHost, host).run(signal, async () => {
         // A request ahead of this one may have set Retry-After.
-        if (reportFailure) this.assertEnabled();
+        if (reportFailure) this.assertEnabled(host);
         this.assertCooldownElapsed(host);
-        if (poll ? !poll.takeToken() : reportFailure && this.options.tryTakeRequestToken?.() === false) {
+        if (poll ? !poll.takeToken() : reportFailure && this.options.tryTakeRequestToken?.(host) === false) {
           throw new GitLabBudgetDeferred();
         }
         const startedAt = this.options.getObservationTimestamp?.() ?? Date.now();
@@ -532,9 +533,22 @@ export class GitLabPrFetcher {
     return value as T;
   }
 
-  private assertEnabled(): void {
+  private slotsFor(map: Map<string, ForgeRequestSlots>, host: string): ForgeRequestSlots {
+    const key = host.toLowerCase();
+    let slots = map.get(key);
+    if (!slots) {
+      slots = new ForgeRequestSlots(API_CONCURRENCY);
+      map.set(key, slots);
+    }
+    return slots;
+  }
+
+  private assertEnabled(host?: string): void {
     if (this.options.isEnabled?.() === false) {
       throw new ForgeReadError("provider_disabled", "GitLab is disabled in Settings → Git.");
+    }
+    if (host && !getForgeHostRegistry().isHostEnabled("gitlab", host)) {
+      throw new ForgeReadError("provider_disabled", `GitLab host ${host} is disabled in Settings → Git.`);
     }
   }
 

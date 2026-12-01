@@ -1,4 +1,10 @@
 import { FORGE_PRODUCTS, type ForgeKind, type ForgeCli } from "@pwragent/shared/forge-product";
+import {
+  resolveForgeHostRows,
+  toggleForgeHostSelection,
+  type ForgeHostDiscoverySnapshot,
+  type ForgeHostSelectionMode,
+} from "@pwragent/shared/forge-hosts";
 import { FORGE_SETTINGS } from "./forge-settings";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
@@ -389,6 +395,7 @@ export function GhToolSection(props: {
   snapshot: DesktopSettingsSnapshot;
   /** GitLab only: persist the host the connection check probes. */
   onSaveHost?: (host: string) => Promise<void>;
+  onSaveHostSelection?: (selection: { hostSelection: ForgeHostSelectionMode; allowedHosts: string[] }) => Promise<void>;
   onSaveEnabled: (enabled: boolean) => Promise<void>;
   onSaveGhPath: (path: string) => Promise<void>;
   /** Publishes this section's status so the settings nav can show the same
@@ -421,8 +428,10 @@ export function GhToolSection(props: {
     onStatusChangeRef.current = props.onStatusChange;
   });
   const getStatus = desktopApi?.[settings.statusMethod];
+  const discoverHosts = desktopApi?.discoverForgeHosts;
   const pickCommand = desktopApi?.[settings.pickMethod];
   const [status, setStatus] = useState<GhStatus | undefined>(undefined);
+  const [hostDiscovery, setHostDiscovery] = useState<ForgeHostDiscoverySnapshot | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const gh = application
@@ -431,6 +440,14 @@ export function GhToolSection(props: {
       path: { value: "", source: "default" as const },
       discovery: { candidates: [] },
     };
+  const hostSelectionMode: ForgeHostSelectionMode =
+    application && "hostSelection" in application && application.hostSelection
+      ? application.hostSelection.value
+      : "all";
+  const allowedHosts: string[] =
+    application && "allowedHosts" in application && application.allowedHosts
+      ? application.allowedHosts.value
+      : [];
   const envForced = gh.path.source === "env";
   const enabled = gh.enabled.value;
   const discovery = status?.discovery ?? gh.discovery;
@@ -445,6 +462,7 @@ export function GhToolSection(props: {
     async (recheck: boolean) => {
       if (!enabled) {
         setStatus(undefined);
+        setHostDiscovery(undefined);
         onStatusChangeRef.current?.(undefined);
         return;
       }
@@ -456,8 +474,14 @@ export function GhToolSection(props: {
       setStatus(undefined);
       onStatusChangeRef.current?.(undefined);
       try {
-        const next = await getStatus({ recheck, ...(configurableHost ? { host } : {}) });
+        const [next, hosts] = await Promise.all([
+          getStatus({ recheck, ...(configurableHost ? { host } : {}) }),
+          discoverHosts
+            ? discoverHosts({ provider, recheck }).catch(() => undefined)
+            : Promise.resolve(undefined),
+        ]);
         setStatus(next);
+        if (hosts) setHostDiscovery(hosts);
         onStatusChangeRef.current?.(next);
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught));
@@ -465,12 +489,22 @@ export function GhToolSection(props: {
         setLoading(false);
       }
     },
-    [enabled, getStatus, host, configurableHost],
+    [enabled, getStatus, discoverHosts, provider, host, configurableHost],
   );
 
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  const extraKnownHosts = provider === "gitlab" && hostSetting?.value.trim()
+    ? [hostSetting.value.trim()]
+    : [];
+  const hostRows = resolveForgeHostRows({
+    kind: provider,
+    config: { mode: hostSelectionMode, allowedHosts },
+    discovered: hostDiscovery?.hosts ?? [],
+    extraKnownHosts,
+  });
 
   const pill = describeGhStatusPill(status, enabled);
   const signatures = useCodeSignatures(
@@ -565,6 +599,69 @@ export function GhToolSection(props: {
                   void props.onSaveHost?.(next);
                 }}
               />
+            }
+          />
+        ) : null}
+        {enabled && hostRows.length > 0 ? (
+          <SettingsField
+            label="Discovered hosts"
+            sub={
+              hostSelectionMode === "all"
+                ? `All hosts signed in to ${cli} are checked automatically. Turn a host off to choose hosts individually.`
+                : `Only selected hosts are checked. New hosts signed in to ${cli} stay off until you turn them on.`
+            }
+            control={
+              <div
+                role="list"
+                aria-label={`${label} hosts`}
+                className="settings-fields settings-enterprise-host-list"
+              >
+                {hostRows.map((row) => (
+                  <div role="listitem" key={row.host}>
+                    <SettingsField
+                      label={row.host}
+                      sub={
+                        <>
+                          <span className={`settings-pill settings-pill--${row.discovered ? "ok" : "neutral"}`}>
+                            {row.discovered ? "Signed in" : "Saved"}
+                          </span>
+                          {row.activeLogin ? <span> as <strong>{row.activeLogin}</strong></span> : null}
+                          {row.scopes?.length ? <span> · Scopes: {row.scopes.join(", ")}</span> : null}
+                          {row.environmentToken ? <span> · Token from {row.environmentToken}</span> : null}
+                        </>
+                      }
+                      control={
+                        <label className={`settings-switch settings-enterprise-host-switch${row.enabled ? " is-on" : ""}${props.saving || !props.onSaveHostSelection ? " is-locked" : ""}`}>
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            checked={row.enabled}
+                            aria-label={`Check ${request} status on ${row.host}`}
+                            aria-disabled={props.saving || !props.onSaveHostSelection || undefined}
+                            onChange={(event) => {
+                              if (props.saving || !props.onSaveHostSelection) return;
+                              const next = toggleForgeHostSelection({
+                                kind: provider,
+                                config: { mode: hostSelectionMode, allowedHosts },
+                                discovered: hostDiscovery?.hosts ?? [],
+                                host: row.host,
+                                enabled: event.currentTarget.checked,
+                                extraKnownHosts,
+                              });
+                              void props.onSaveHostSelection({
+                                hostSelection: next.mode,
+                                allowedHosts: next.allowedHosts,
+                              });
+                            }}
+                          />
+                          <span aria-hidden="true" className="settings-switch__track"><span className="settings-switch__thumb" /></span>
+                          <span aria-hidden="true">{row.enabled ? "On" : "Off"}</span>
+                        </label>
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
             }
           />
         ) : null}

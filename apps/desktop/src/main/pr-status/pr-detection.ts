@@ -8,6 +8,7 @@ import {
 import type { GithubPrFetcher } from "./github-pr-fetcher";
 import { runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "./pr-metadata-process";
 import { prMatchesSourceRepository } from "./pr-source-repository";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { hasForgeRepositoryName } from "./forge-repository-names";
 import { observeProvenRemoteHeads, readGitRemoteHead, readProvenRemoteHeads, sharesRemoteHeadAbbreviations } from "./pr-remote-heads";
 import { observeScheduledPrPrefetchMetadata, type ScheduledPrPrefetchMetadataScope } from "./pr-prefetch-metadata";
@@ -439,11 +440,16 @@ export async function filterStoredDiscoveredPullRequests(
 }
 
 function isGitHubSource(pr: PrSummary): boolean {
-  return (pr.sourceRepository?.provider ?? pr.provider ?? "github.com").toLowerCase() === "github.com";
+  const host = (pr.sourceRepository?.provider ?? pr.provider ?? "github.com").toLowerCase();
+  return host === "github.com" || getForgeHostRegistry().resolveHostKind(host) === "github";
 }
 
 function unnamedGitHubRepositories(repos: GitHubRepoRef[]): GitHubRepoRef[] {
-  return repos.filter((repo) => repo.host === "github.com" && !hasForgeRepositoryName(repo));
+  const registry = getForgeHostRegistry();
+  return repos.filter((repo) =>
+    (repo.host === "github.com" || registry.resolveHostKind(repo.host) === "github")
+    && !hasForgeRepositoryName(repo),
+  );
 }
 
 async function sampleSharedStoredDiscoveryContext(cwd: string, remoteCandidates: string[], demand?: PrMetadataDemand) {

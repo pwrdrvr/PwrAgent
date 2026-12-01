@@ -1452,6 +1452,7 @@ import {
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
@@ -2444,6 +2445,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(TOKEN_MISER_READ_USAGE_CHANNEL),
   discoverGithubEnterpriseAccounts: async (): Promise<GithubEnterpriseDiscovery> =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
+  discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
+    await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>

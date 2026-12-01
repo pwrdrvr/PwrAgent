@@ -17,6 +17,10 @@ import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
 import {
+  normalizeForgeHostList,
+  type ForgeHostSelectionMode,
+} from "@pwragent/shared/forge-hosts";
+import {
   FORGE_AGENT_TOOL_GROUPS,
   FORGE_AGENT_TOOL_RULE_GROUPS,
   isForgeAgentToolAccess,
@@ -516,11 +520,15 @@ export type DesktopSettingsConfig = {
     gh?: {
       enabled?: boolean;
       path?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     glab?: {
       enabled?: boolean;
       path?: string;
       host?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     git?: {
       path?: string;
@@ -2543,11 +2551,23 @@ export function desktopSettingsPatchToEdits(
   if (patch.applications?.glab?.host !== undefined) {
     set(["applications", "glab", "host"], patch.applications.glab.host);
   }
+  if (patch.applications?.glab?.hostSelection !== undefined) {
+    set(["applications", "glab", "host_selection"], patch.applications.glab.hostSelection);
+  }
+  if (patch.applications?.glab?.allowedHosts !== undefined) {
+    set(["applications", "glab", "allowed_hosts"], normalizeForgeHostList(patch.applications.glab.allowedHosts));
+  }
   if (patch.applications?.gh?.enabled !== undefined) {
     set(["applications", "gh", "enabled"], patch.applications.gh.enabled);
   }
   if (patch.applications?.gh?.path !== undefined) {
     set(["applications", "gh", "path"], patch.applications.gh.path);
+  }
+  if (patch.applications?.gh?.hostSelection !== undefined) {
+    set(["applications", "gh", "host_selection"], patch.applications.gh.hostSelection);
+  }
+  if (patch.applications?.gh?.allowedHosts !== undefined) {
+    set(["applications", "gh", "allowed_hosts"], normalizeForgeHostList(patch.applications.gh.allowedHosts));
   }
   if (patch.applications?.git?.path !== undefined) {
     set(["applications", "git", "path"], patch.applications.git.path);
@@ -3312,11 +3332,15 @@ function normalizeDesktopConfig(
       gh: {
         enabled: readBoolean(gh?.enabled),
         path: readString(gh?.path),
+        hostSelection: gh?.host_selection === "all" || gh?.host_selection === "selected" ? gh.host_selection : undefined,
+        allowedHosts: readStringArray(gh?.allowed_hosts) ? normalizeForgeHostList(readStringArray(gh?.allowed_hosts)) : undefined,
       },
       glab: {
         enabled: readBoolean(glab?.enabled),
         path: readString(glab?.path),
         host: readString(glab?.host),
+        hostSelection: glab?.host_selection === "all" || glab?.host_selection === "selected" ? glab.host_selection : undefined,
+        allowedHosts: readStringArray(glab?.allowed_hosts) ? normalizeForgeHostList(readStringArray(glab?.allowed_hosts)) : undefined,
       },
       git: {
         path: readString(gitApplication?.path),

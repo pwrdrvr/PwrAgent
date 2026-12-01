@@ -27,6 +27,11 @@ import type {
 } from "../codex-model-providers";
 import type { ThreadTodoMergeMethod } from "./thread-todos";
 import type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+} from "../forge-hosts";
+import type {
   ForgeAgentToolAccess,
   ForgeAgentToolGroup,
   ForgeAgentToolRule,
@@ -1345,6 +1350,12 @@ export type DesktopApplicationDiscoveryCandidate = {
   canOpenWorkspace: boolean;
 };
 
+export type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+};
+
 export type DesktopApplicationsSnapshot = {
   editors: DesktopApplicationDiscoveryCandidate[];
   terminals: DesktopApplicationDiscoveryCandidate[];
@@ -1356,6 +1367,8 @@ export type DesktopApplicationsSnapshot = {
      *  resting "off" rather than a failure for a forge it cannot use. */
     enabled: DesktopSettingsValue<boolean>;
     path: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGhDiscoverySnapshot;
   };
   glab?: {
@@ -1365,6 +1378,8 @@ export type DesktopApplicationsSnapshot = {
     /** Host the Settings connection check probes. Merge request reads
      *  themselves always follow the host in the thread's own remote. */
     host: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGlabDiscoverySnapshot;
   };
   git: {
@@ -2338,11 +2353,15 @@ export type DesktopSettingsConfigPatch = {
     gh?: {
       enabled?: boolean;
       path?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     glab?: {
       enabled?: boolean;
       path?: string;
       host?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     git?: {
       path?: string;
