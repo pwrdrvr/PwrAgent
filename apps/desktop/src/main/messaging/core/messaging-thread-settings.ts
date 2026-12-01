@@ -23,7 +23,11 @@ import type {
   MessagingSurfaceIntent, MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import { formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
-import { formatUnavailableModelRecoveryPrompt } from "@pwragent/shared/unavailable-model";
+import {
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
+import { isAcceptedDeliveryOutcome } from "./messaging-reply-receipts";
 import type { MessagingAccessControl } from "./messaging-access-control";
 import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
 import {
@@ -55,7 +59,9 @@ import type { MessagingNavigationContext, MessagingThreadContext } from "./messa
 
 interface MessagingThreadSettingsContext {
   readonly backend: Pick<MessagingBackendBridge, "setThreadModelSettings" | "setThreadExecutionMode" | "setAcpSessionRuntimeOption">;
-  readonly store: Pick<MessagingStoreLike, "getBinding" | "getBrowseSession" | "upsertBrowseSession" | "upsertPendingIntent" | "upsertBinding">;
+  readonly store:
+    Pick<MessagingStoreLike, "getBinding" | "getBrowseSession" | "upsertBrowseSession" | "upsertPendingIntent" | "upsertBinding">
+    & Partial<Pick<MessagingStoreLike, "deletePendingIntent">>;
   readonly accessControl: Pick<MessagingAccessControl, "deliverFullAccessPolicyError" | "ensureFullAccessEscalationAllowed" | "requirePermission" | "resolveFullAccessControls" | "resolveFullAccessWarning">;
   readonly bindingService: Pick<MessagingBindingService, "clearActiveBindingSubmodeIntent" | "deliverAndStoreStatusSubmode" | "renderBindingStatus" | "resolveToolUpdateDefaultMode" | "updateBindingPreferences">;
   readonly inboundTurns: Pick<MessagingInboundTurns, "responseModeForConversation">;
@@ -154,6 +160,7 @@ export class MessagingThreadSettings {
       return;
     }
 
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
     const intent = buildUnavailableModelRecoveryPickerIntent({
       id: this.context.newIntentId("unavailable-model-picker"),
       capabilityProfile: this.context.capabilityProfile,
@@ -166,7 +173,14 @@ export class MessagingThreadSettings {
       unavailableModel,
     });
     const pendingIntent = await this.context.storePendingIntent(intent, binding, event);
-    const result = await this.context.deliver(intent, binding, event);
+    const result = await this.context.deliver(intent, binding, event).catch(async (error: unknown) => {
+      await this.context.store.deletePendingIntent?.(pendingIntent.id);
+      throw error;
+    });
+    if (!isAcceptedDeliveryOutcome(result.outcome)) {
+      await this.context.store.deletePendingIntent?.(pendingIntent.id);
+      return;
+    }
     if (result.surface) {
       await this.context.store.upsertPendingIntent({
         ...pendingIntent,
@@ -198,24 +212,32 @@ export class MessagingThreadSettings {
       return;
     }
 
-    let updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, { model });
-    const settingsResponse = await this.context.backend.setThreadModelSettings?.({
-      backend: binding.backend,
-      federationTarget: federationTargetForBinding(binding),
-      threadId: binding.threadId,
-      model,
-      fastMode: updatedBinding.preferences?.fastMode,
-      serviceTier: updatedBinding.preferences?.serviceTier,
-    });
-    const reasoningEffort = settingsResponse?.reasoningEffort;
-    if (
-      settingsResponse
-      && reasoningEffort !== updatedBinding.preferences?.reasoningEffort
-    ) {
-      updatedBinding = await this.context.bindingService.updateBindingPreferences(updatedBinding, {
-        reasoningEffort,
+    let settingsResponse: Awaited<ReturnType<NonNullable<MessagingBackendBridge["setThreadModelSettings"]>>> | undefined;
+    try {
+      settingsResponse = await this.context.backend.setThreadModelSettings?.({
+        backend: binding.backend,
+        federationTarget: federationTargetForBinding(binding),
+        threadId: binding.threadId,
+        model,
+        fastMode: binding.preferences?.fastMode,
+        serviceTier: binding.preferences?.serviceTier,
       });
+    } catch (error) {
+      const unavailable = parseUnavailableModelError(
+        error instanceof Error ? error.message : String(error),
+      );
+      if (unavailable) {
+        await this.presentUnavailableModelPicker(binding, event, unavailable.model, {
+          targetSurface: event.sourceSurface,
+        });
+        return;
+      }
+      throw error;
     }
+    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, {
+      model,
+      ...(settingsResponse ? { reasoningEffort: settingsResponse.reasoningEffort } : {}),
+    });
     await this.context.bindingService.clearActiveBindingSubmodeIntent(event, updatedBinding);
     const label = modelOption ? formatModelOptionLabel(modelOption) : model;
     await this.context.deliver(

@@ -5549,15 +5549,9 @@ export class AcpBackendAdapter {
             this.requestAntigravityCatalogProbe(updated, "session");
           }
         }
-        await this.emit({
-          backend: agent.backendId,
-          notification: {
-            method: "backend/acpRuntimeCapabilities/updated",
-            params: {
-              backend: agent.backendId,
-            },
-          },
-        });
+        // Persist session runtime state before awaiting emit so callers of
+        // ensureSession/resumeSession see settled store state and a late
+        // continuation cannot clobber post-load updates or rollbacks.
         if (sessionId && runtimeState && this.acpSessionStore?.upsertSession) {
           const metadata = this.getSession(agent.backendId, sessionId);
           if (metadata) {
@@ -5580,6 +5574,15 @@ export class AcpBackendAdapter {
             });
           }
         }
+        await this.emit({
+          backend: agent.backendId,
+          notification: {
+            method: "backend/acpRuntimeCapabilities/updated",
+            params: {
+              backend: agent.backendId,
+            },
+          },
+        });
       },
       onSessionRuntimeStateChange: async ({
         fromSessionLoad,

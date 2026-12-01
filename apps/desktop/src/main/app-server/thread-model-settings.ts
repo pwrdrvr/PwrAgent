@@ -4,6 +4,7 @@ import {
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { providerPickerValue } from "@pwragent/shared/provider-picker";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type ApplyThreadModelMigrationRequest,
@@ -44,7 +45,9 @@ export class ThreadModelSettings {
   constructor(
     private readonly overlayStore: Pick<RegistryContext["stores"]["threads"], "getThreadOverlayState" | "setThreadModelSettings">,
     private readonly codexClient: Pick<BackendClient, "modelProviderForThread" | "readThreadModelSettings" | "reportedModelProviderForThread">,
-    private readonly acpBackend: Pick<AcpBackendAdapter, "acquireClientForSession" | "getInstalledAgent" | "getSession">,
+    private readonly acpBackend:
+      Pick<AcpBackendAdapter, "acquireClientForSession" | "getInstalledAgent" | "getSession">
+      & Partial<Pick<AcpBackendAdapter, "getLaunchpadOptions" | "upsertSession">>,
     private readonly configuration: ThreadModelSettingsConfiguration,
     private readonly emit: RegistryContext["emit"],
     private readonly host: RegistryHost<ThreadModelSettingsHost>,
@@ -181,14 +184,54 @@ export class ThreadModelSettings {
               params.threadId,
             );
             const { client } = lease;
+            const priorAcpRuntime = session.acpRuntime;
+            const restorePriorAcpRuntime = (): void => {
+              const latest = this.acpBackend.getSession(acpBackend, params.threadId);
+              if (latest && priorAcpRuntime) {
+                this.acpBackend.upsertSession?.({
+                  ...latest,
+                  acpRuntime: priorAcpRuntime,
+                });
+              }
+            };
             await client.ensureSession?.(session);
-            await client.setRuntimeOption?.({
-              sessionId: params.threadId,
-              source: "model",
-              optionId: "model",
-              value: runtimeModel,
-              reasoningEffort: modelSettings.reasoningEffort,
-            });
+            const liveModelsAfterEnsure =
+              this.acpBackend.getLaunchpadOptions?.(acpBackend)?.models ?? [];
+            if (
+              liveModelsAfterEnsure.length > 0
+              && !liveModelsAfterEnsure.some((model) => model.id === runtimeModel)
+            ) {
+              restorePriorAcpRuntime();
+              throw new Error(formatUnavailableModelMessage({
+                backend: acpBackend,
+                model: runtimeModel,
+                availableModels: liveModelsAfterEnsure.map((model) => model.id),
+              }));
+            }
+            try {
+              await client.setRuntimeOption?.({
+                sessionId: params.threadId,
+                source: "model",
+                optionId: "model",
+                value: runtimeModel,
+                reasoningEffort: modelSettings.reasoningEffort,
+              });
+            } catch (error) {
+              const liveModelsAfterError =
+                this.acpBackend.getLaunchpadOptions?.(acpBackend)?.models ?? [];
+              if (
+                liveModelsAfterError.length > 0
+                && !liveModelsAfterError.some((model) => model.id === runtimeModel)
+              ) {
+                restorePriorAcpRuntime();
+                throw new Error(formatUnavailableModelMessage({
+                  backend: acpBackend,
+                  model: runtimeModel,
+                  availableModels: liveModelsAfterError.map((model) => model.id),
+                }), { cause: error });
+              }
+              throw error;
+            }
           }
           await persistModelSettings();
         },

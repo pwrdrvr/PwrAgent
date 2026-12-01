@@ -11,6 +11,31 @@ export type ParsedUnavailableModelError = {
   backend?: string;
 };
 
+const MAX_AVAILABLE_MODELS_PREVIEW = 20;
+const MAX_AVAILABLE_MODELS_PREVIEW_CHARS = 512;
+const MAX_PARSE_PREFIX_CHARS = 4_096;
+
+function formatAvailableModelsPreview(availableModels: readonly string[] | undefined): string {
+  if (!availableModels || availableModels.length === 0) {
+    return "none discovered; refresh the provider catalog and retry";
+  }
+  const shown: string[] = [];
+  let charCount = 0;
+  for (const model of availableModels) {
+    if (shown.length >= MAX_AVAILABLE_MODELS_PREVIEW) {
+      break;
+    }
+    const separatorChars = shown.length > 0 ? 2 : 0;
+    if (shown.length > 0 && charCount + separatorChars + model.length > MAX_AVAILABLE_MODELS_PREVIEW_CHARS) {
+      break;
+    }
+    shown.push(model);
+    charCount += separatorChars + model.length;
+  }
+  const omitted = availableModels.length - shown.length;
+  return omitted > 0 ? `${shown.join(", ")}, ... (+${omitted} more)` : shown.join(", ");
+}
+
 /**
  * Canonical error message thrown when an explicit model is absent from a
  * provider's catalog. Keep this shape stable so IPC, Federation, Desktop, and
@@ -21,8 +46,8 @@ export function formatUnavailableModelMessage(params: {
   model: string;
   availableModels?: readonly string[];
 }): string {
-  const available = (params.availableModels ?? []).join(", ");
-  return `model="${params.model}" is not available for backend="${params.backend}". Available models: ${available || "none discovered; refresh the provider catalog and retry"}.`;
+  const available = formatAvailableModelsPreview(params.availableModels);
+  return `model="${params.model}" is not available for backend="${params.backend}". Available models: ${available}.`;
 }
 
 /**
@@ -36,10 +61,13 @@ export function parseUnavailableModelError(
     return undefined;
   }
   const trimmed = message.trim();
-  if (!trimmed || trimmed.length > 4_096) {
+  if (!trimmed) {
     return undefined;
   }
-  const admissionMatch = /model="([^"]{1,256})" is not available for backend="([^"]{1,128})"/u.exec(trimmed);
+  const sample = trimmed.length > MAX_PARSE_PREFIX_CHARS
+    ? trimmed.slice(0, MAX_PARSE_PREFIX_CHARS)
+    : trimmed;
+  const admissionMatch = /model="([^"]{1,256})" is not available for backend="([^"]{1,128})"/u.exec(sample);
   if (admissionMatch) {
     const model = admissionMatch[1]?.trim();
     const backend = admissionMatch[2]?.trim();
@@ -47,7 +75,7 @@ export function parseUnavailableModelError(
       return { model, ...(backend ? { backend } : {}) };
     }
   }
-  const reviewMatch = /Selected review model is not available for ([^:]{1,128}): (.{1,256}?)(?:\.\s+(?:Available models:|Model discovery)|$)/u.exec(trimmed);
+  const reviewMatch = /Selected review model is not available for ([^:]{1,128}): (.{1,256}?)(?:\.\s+(?:Available models:|Model discovery)|$)/u.exec(sample);
   if (reviewMatch) {
     const backend = reviewMatch[1]?.trim();
     const model = reviewMatch[2]?.trim();

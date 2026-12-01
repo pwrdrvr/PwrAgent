@@ -7385,7 +7385,32 @@ export class DesktopBackendRegistry {
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
     }));
     lease.bindSession(session.sessionId);
+    const extractRequestedAcpModel = (): string | undefined => {
+      const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+      const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
+      return effectiveAcpRuntime?.currentModelId
+        ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
+        ?? effectiveAcpRuntime?.configValues?.model;
+    };
+    const cleanupFailedStartSession = async (): Promise<void> => {
+      await (client.deleteSession?.(session.sessionId) ?? client.closeSessionForArchive?.(session.sessionId))
+        ?.catch(() => undefined);
+      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+    };
     try {
+      const requestedModel = extractRequestedAcpModel();
+      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+      if (
+        requestedModel
+        && liveModels.length > 0
+        && !liveModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: liveModels.map((model) => model.id),
+        }));
+      }
       if (
         this.usesSlashControlledAcpExecutionModes(params.backend) &&
         params.executionMode !== "default"
@@ -7404,25 +7429,23 @@ export class DesktopBackendRegistry {
         params.reasoningEffort,
       );
     } catch (error) {
-      const requestedModel =
-        effectiveAcpRuntime?.currentModelId
-        ?? effectiveAcpRuntime?.configValues?.model;
-      const liveModels =
-        this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities?.models?.availableModels
-        ?? [];
-      await (client.deleteSession?.(session.sessionId) ?? client.closeSessionForArchive?.(session.sessionId))
-        ?.catch(() => undefined);
-      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+      await cleanupFailedStartSession();
+      const requestedModel = extractRequestedAcpModel();
+      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
       if (
         requestedModel
         && liveModels.length > 0
         && !liveModels.some((model) => model.id === requestedModel)
       ) {
-        throw new Error(formatUnavailableModelMessage({
+        const message = formatUnavailableModelMessage({
           backend: params.backend,
           model: requestedModel,
           availableModels: liveModels.map((model) => model.id),
-        }), { cause: error });
+        });
+        if (error instanceof Error && error.message === message) {
+          throw error;
+        }
+        throw new Error(message, { cause: error });
       }
       throw error;
     }
@@ -7571,6 +7594,7 @@ export class DesktopBackendRegistry {
         this.acpBackend.upsertSession(confirmed);
       }
     }
+    const priorAcpRuntime = sessionForTurn.acpRuntime;
     if (sessionForTurn.requiresAgentSessionRebind) {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
@@ -7591,18 +7615,6 @@ export class DesktopBackendRegistry {
     }
     const runtimeCapabilities =
       this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
-    const liveModels = runtimeCapabilities?.models?.availableModels ?? [];
-    if (
-      params.model
-      && liveModels.length > 0
-      && !liveModels.some((model) => model.id === params.model)
-    ) {
-      throw new Error(formatUnavailableModelMessage({
-        backend: params.backend,
-        model: params.model,
-        availableModels: liveModels.map((model) => model.id),
-      }));
-    }
     const modelConfigOption =
       findAcpModelConfigOption(runtimeCapabilities);
     const thoughtLevelConfigOption =
@@ -7611,7 +7623,29 @@ export class DesktopBackendRegistry {
       (modelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[modelConfigOption.id]
         : undefined) ??
-      sessionForTurn.acpRuntime?.currentModelId;
+      sessionForTurn.acpRuntime?.currentModelId ??
+      sessionForTurn.acpRuntime?.configValues?.model;
+    const liveModels =
+      this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+    const targetModel = params.model ?? currentModel;
+    if (
+      targetModel
+      && liveModels.length > 0
+      && !liveModels.some((model) => model.id === targetModel)
+    ) {
+      const latestSession = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId);
+      if (latestSession && priorAcpRuntime) {
+        this.acpBackend.upsertSession({
+          ...latestSession,
+          acpRuntime: priorAcpRuntime,
+        });
+      }
+      throw new Error(formatUnavailableModelMessage({
+        backend: params.backend,
+        model: targetModel,
+        availableModels: liveModels.map((model) => model.id),
+      }));
+    }
     const currentReasoningEffort =
       (thoughtLevelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[
@@ -13978,27 +14012,36 @@ export class DesktopBackendRegistry {
       const legacyReviewContextEntryIds = acpCompactTurn
         ? []
         : overlay?.pendingManagedReviewContextEntryIds ?? [];
+      const existingSession = this.acpBackend.getSession(params.backend, params.threadId);
+      const acpCapabilities =
+        this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+      const acpModelConfigOption = findAcpModelConfigOption(acpCapabilities);
+      const sessionModel =
+        (acpModelConfigOption
+          ? existingSession?.acpRuntime?.configValues?.[acpModelConfigOption.id]
+          : undefined)
+        ?? existingSession?.acpRuntime?.currentModelId
+        ?? existingSession?.acpRuntime?.configValues?.model;
       const requestedModel = migrationApplied
         ? overlay?.model
-        : params.model ?? overlay?.model;
-      if (requestedModel !== undefined) {
-        const launchpadOptions = await this.getBackendLaunchpadOptions(
-          params.backend,
-          "thread-start-defaults",
-        );
-        const availableModels = launchpadOptions?.models ?? [];
-        if (
-          availableModels.length > 0
-          && !availableModels.some((model) => model.id === requestedModel)
-        ) {
-          throw new Error(formatUnavailableModelMessage({
-            backend: params.backend,
-            model: requestedModel,
-            availableModels: availableModels.map((model) => model.id),
-          }));
-        }
+        : params.model ?? overlay?.model ?? sessionModel;
+      const launchpadOptions = await this.getBackendLaunchpadOptions(
+        params.backend,
+        "thread-start-defaults",
+      );
+      const availableModels = launchpadOptions?.models ?? [];
+      if (
+        requestedModel !== undefined
+        && availableModels.length > 0
+        && !availableModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: availableModels.map((model) => model.id),
+        }));
       }
-      const modelSettings = await this.resolveModelSettings(params.backend, {
+      const modelSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
