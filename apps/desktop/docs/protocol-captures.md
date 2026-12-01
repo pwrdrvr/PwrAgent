@@ -64,6 +64,21 @@ Two things to know before running it:
   are rewritten, but an agent can echo anything it read into a transcript.
   Read a capture before committing it as a fixture.
 
+### Client-owned terminal references across a cold load
+
+Oh My Pi 19.4.0 ran a Bash tool through a disposable ACP client and a
+deterministic loopback model endpoint. With `clientCapabilities.terminal`
+enabled, the live tool update referenced the ID returned by `terminal/create`.
+The agent used `terminal/wait_for_exit`, `terminal/output`, and
+`terminal/release`. A fresh agent process loaded the session and replayed the
+same tool-call ID with inline stdout. The replay omitted the terminal reference
+and per-update timestamps. The raw capture is in the ignored
+`apps/desktop/.local/protocol-captures/client-terminal-replay/`.
+
+The cold-open regression model also exercises timestamped replays where the
+provider returns a terminal reference without stdout. PwrAgent supplies the
+bounded client snapshot to the original command row when the row lacks output.
+
 ### ACP Job Monitor catalog refresh
 
 The November 22, 2026 macOS 27.2.1 probes connected real ACP binaries to
@@ -189,19 +204,117 @@ prompt on any session sent two `notifications/roots/list_changed` to every
 retained client, including those of closed sessions. After one 404 reply
 agy dropped that client and sent it nothing more.
 
-Plain mode does not isolate workspace context. In the CI model request
-benchmark (`model-request-size.test.ts`, workspace isolation case), three
-sessions with different `cwd`s ran in one plain process. Each first request
-carried the other workspaces' `AGENTS.md` rule markers and skill markers. With
-`--process-per-session` each worker sees only its own workspace (#4689).
-PwrAgent therefore keeps `--process-per-session`. It shares the front process
-instead: sessions with the same access mode and setup variables use one front,
-and each session keeps its own worker. A front with setup variables stops once
-no session is open there and no session routed there has work, including
-after an idle close.
-
 The probe and raw captures are under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-plain-process/`.
+
+### Antigravity workspace isolation and process count
+
+[#4214](https://github.com/pwrdrvr/PwrAgent/pull/4214) introduced
+`--process-per-session` for client-configured HTTP MCP, the requirement
+described in [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp#flags).
+[#4689](https://github.com/pwrdrvr/PwrAgent/pull/4689) moved the front's launch
+cwd to a private temp directory after a dev-app thread picked up the checkout's
+rules and skills. It explicitly selected the existing worker mode in the new
+workspace-isolation benchmark. The PR has no inline review threads.
+[#4871](https://github.com/pwrdrvr/PwrAgent/pull/4871) exposed sibling workspace
+markers when that benchmark ran in plain mode.
+
+A direct Antigravity 1.5.19 macOS capture used a disposable home, a relative
+`--app_data_dir`, and the native ACP Gemini-key authentication method with a
+fixture key. `--cloud_code_endpoint` and `GOOGLE_GEMINI_BASE_URL` pointed to a
+loopback endpoint that recorded request bodies and returned a synthetic OK.
+No request used the operator's Google account. A and B were fresh sibling
+temp directories outside any Git worktree. Each had its own `AGENTS.md` and
+a skill with a distinct description in both `.agents` and `.claude`. The
+inside-repository control launched from a third disposable Git repository
+with its own markers. Marker checks used the primary conversation request
+and excluded native title generation.
+
+| Front setup | A before opening B | A and B after opening B | A after closing B |
+| --- | --- | --- | --- |
+| Plain, neutral launch cwd | A | A+B in both | A+B |
+| Plain, launch cwd in disposable Git repository | A+launch | A+B+launch in both | A+B+launch |
+| Plain, `--add-dir` naming that repository | A+added | A+B+added in both | A+B+added |
+| Plain, `--include-default-customizations=false` | A | A+B in both | A+B |
+| Plain, alternate `--cli_dir_name` or `--gemini-dir` | A | A+B in both | A+B |
+| Plain, `includeDefaultCustomizations: false` in both the request and `_meta` | A | A+B in both | A+B |
+| `--process-per-session`, neutral launch cwd | A | A only in A, B only in B | A |
+
+Plain mode carried A's markers into B even when A closed before B opened.
+Two sessions with the same primary cwd also shared B's markers when only one
+session included B in `additionalDirectories`. A destination load followed
+by a fresh destination session in the same process included both roots.
+These results are consistent with a process-wide set of roots that survives
+`session/close`. They reproduce without PwrAgent or a Git repository around
+either session workspace.
+
+For three open sessions (two in A, one in B) with one access mode and one
+environment, the same loopback setup measured the following. Running-front
+numbers cover nine `session/load` calls after close. Cold numbers cover three
+process launches through completion of the first `session/load`.
+
+| Layout | Live agy processes | Load on running front | Cold start + load | Workspace markers |
+| --- | ---: | ---: | ---: | --- |
+| Shared worker-mode front | 5 (front plus four `--worker` children in this run) | 90–102 ms | 229–235 ms | Isolated |
+| Shared plain process | 1 | 1 ms | 87–91 ms | Mixed |
+| One plain process per workspace | 2 | 1 ms | 86–87 ms | Isolated for fixed, single-root sessions |
+
+Separate plain processes used the same disposable home and app data. A
+workspace-scoped pool would also need to account for attached roots and
+route workspace handoffs to the destination scope. It still collides on MCP names
+within a workspace. Two sessions with the same cwd and MCP server name
+`pwragent`, the same URL, and different fixture Authorization headers called
+only their own servers. The second session's model declaration and permission
+request used `mcp_pwragent_<8 hex digits>_sentinel_tool`. Worker mode reported
+`mcp_pwragent_sentinel_tool` for both. PwrAgent uses the reported names to
+identify its dispatch tools for approval and per-tool grants.
+
+The follow-up tested 1.5.16, 1.5.19, and 1.5.20. Both the sibling-root leak
+and the same-name MCP rename reproduced. With a distinct explicit name per
+HTTP registration, each same-workspace session called only its own server.
+In a Full Access control a scripted call to the peer's undeclared tool never
+reached its server.
+
+Plain `session/load` can advertise an old registration alongside its
+replacement. Returning 404 from the retired endpoint removed the old
+declaration on the first subsequent prompt. Across 4, 8 and 12 rotations,
+agy made three requests to retired endpoints on the rotation prompt and two
+on a later settled prompt. The active peer made zero, and a fresh front
+loading the same app data made two. Worker mode made zero throughout.
+The repeatable work is linear in live registrations and bounded in this
+retired-registration sweep. Each `session/load` sends a single registration.
+
+On the same macOS loopback fixture with 1.5.20, the worker front loaded
+three sessions with five live agy processes. Its nine warm loads took
+88–93 ms, and three cold starts through load took 238–253 ms. The scoped
+layout used two agy processes, took 1 ms per warm load, and took 88–123 ms
+per cold start through load. The unscoped process took 1 ms warm and
+86–89 ms cold and mixed both workspaces' markers.
+
+PwrAgent uses plain processes for the verified 1.5.19 and 1.5.20 builds
+when the managed HTTP gateway is available, keyed by primary directory,
+access mode and setup environment. A leased process only accepts its one
+workspace. Sessions with additional roots, a pending workspace handoff, an
+unconfirmed primary directory, or an unverified runtime use workers.
+Before removing the worker flag, the transport checks `--version` on the
+resolved executable and checks its file identity at spawn. A version
+mismatch keeps worker mode and uses the process's own MCP advertisement.
+Archive restore uses a worker before the session rejoins its workspace.
+The dialect selects HTTP MCP even when plain agy omits the capability.
+PwrAgent binds an explicit alias to each live HTTP registration. The
+permission handler resolves the reported name against that session's
+registration before granting approval. The loopback MCP endpoint returns
+404 for a retired registration.
+
+The 1.5.16 benchmark still checks the production worker fallback. The
+1.5.20 wire check uses the same fixtures and checks three workspace fronts
+for four threads, including same-workspace reuse. It covers reload,
+compaction, HTTP tool dispatch, secondary-root fallback, workspace handoff,
+and archive restore. The process-pool model also varies setup variables
+and access, checks the process budget after each action, and exercises
+idle release. Raw frames, model bodies, the probe, and timing samples are
+under the ignored
+`apps/desktop/.local/protocol-captures/antigravity-workspace-isolation/`.
 
 ### Antigravity primary workspace on reload
 

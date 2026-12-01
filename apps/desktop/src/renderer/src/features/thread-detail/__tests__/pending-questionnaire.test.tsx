@@ -287,6 +287,48 @@ describe("PendingQuestionnaire", () => {
     expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
   });
 
+  it.each(["first", "last"] as const)("requires screenshot removal before selecting an exclusive option on the %s question", async (position) => {
+    let state = buildState();
+    state.currentIndex = position === "first" ? 0 : 1;
+    if (position === "last") {
+      state.answers[0] = { kind: "option", optionKey: "B", value: "Large refactor" };
+    }
+    state.questions[state.currentIndex] = {
+      ...state.questions[state.currentIndex]!, allowFreeform: true, otherAnswerExclusive: true,
+    };
+    const onSubmit = vi.fn();
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={onSubmit} />
+    );
+    const { rerender } = render(view());
+    const choose = () => screen.getByRole("button", { name: position === "first" ? /Small patch/ : /Unit only/ });
+    const screenshots = ["screen.gif", "detail.gif"].map((name) =>
+      new File([new Uint8Array([71, 73, 70, 56, 57, 97])], name, { type: "image/gif" }),
+    );
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: screenshots, items: [], types: ["Files"], getData: () => "" },
+    });
+    expect(choose()).toBeDisabled();
+    await waitFor(() => expect(state.images).toHaveLength(2));
+    rerender(view());
+
+    expect(choose()).toBeDisabled();
+    expect(choose()).toHaveAccessibleDescription("Remove the screenshots to choose an option.");
+    fireEvent.click(choose());
+    expect(state.currentIndex).toBe(position === "first" ? 0 : 1);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove screen.gif" }));
+    rerender(view());
+    expect(choose()).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove detail.gif" }));
+    rerender(view());
+    expect(choose()).toBeEnabled();
+    fireEvent.click(choose());
+    if (position === "first") expect(state.currentIndex).toBe(1);
+    else expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
   it("says why a screenshot cannot be attached instead of dropping it", () => {
     const onChange = vi.fn();
     render(

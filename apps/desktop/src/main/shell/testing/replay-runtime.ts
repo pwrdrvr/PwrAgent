@@ -203,21 +203,21 @@ export function createReplayClientsFromEnv():
     }
   | undefined {
   const fixturePath = process.env[REPLAY_FIXTURE_PATH_ENV]?.trim();
-  if (!fixturePath) {
-    return undefined;
-  }
-
-  const fixture = loadReplayFixture(fixturePath);
-  const clients = createReplayClients(fixture);
-
-  // The isolated fixture owns listing history even when CPU profiling is off.
-  if (process.env.PWRAGENT_E2E === "1" && app?.isPackaged === false) {
+  // The activation benchmark uses a live provider with the same content-free
+  // diagnostics as a replay. Both are read only through Electron's test driver.
+  const recordTimings = process.env.PWRAGENT_E2E_MAIN_PROCESS_TIMING === "1"
+    || (fixturePath && process.env.PWRAGENT_E2E === "1");
+  if (recordTimings && app?.isPackaged === false) {
     listingDiagnostics.setEnabled(true, "replay");
     globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__ = () => ({
       listings: listingDiagnostics.snapshot(),
       git: gitSubprocessDiagnostics.snapshot(),
     });
   }
+  if (!fixturePath) return undefined;
+
+  const fixture = loadReplayFixture(fixturePath);
+  const clients = createReplayClients(fixture);
 
   // Note: the driver API still accepts `executionMode` on every method
   // for E2E backward-compat with existing replay specs. After the

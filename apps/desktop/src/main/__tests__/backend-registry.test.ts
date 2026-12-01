@@ -14221,6 +14221,79 @@ command = "pnpm dev"
     }
   });
 
+  it.each([
+    { scenario: "an exclusive choice has a screenshot", values: ["Red"], imageQuestion: "color", error: /Submit the screenshots as an Other answer/ },
+    { scenario: "a mixed answer has no screenshots", values: ["Red", "More detail"], imageQuestion: undefined, error: /Choose an option or submit an Other answer/ },
+    { scenario: "a mixed answer has a screenshot on a different question", values: ["Red", "More detail"], imageQuestion: "note", error: /Choose an option or submit an Other answer/ },
+  ])("keeps an ACP form pending when $scenario", async ({ values, imageQuestion, error }) => {
+    const backend = "acp:kimi";
+    const threadId = "acp-exclusive-other";
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      "session/new": { sessionId: threadId },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([createKimiAgentRecord(backend)]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-answer-images-"));
+    const sourcePath = path.join(root, "sample.png");
+    try {
+      await writeFile(sourcePath, Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+      ));
+      await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const identity = { backend, threadId } as const;
+      const providerReply = transport.emitRequest("elicitation/create", {
+        sessionId: threadId,
+        mode: "form",
+        message: "Which color?",
+        _meta: { "cognition.ai/allowOther": true },
+        requestedSchema: {
+          type: "object",
+          required: ["note"],
+          properties: {
+            color: { type: "string", oneOf: [{ const: "red", title: "Red" }] },
+            note: { type: "string", title: "Any notes?" },
+          },
+        },
+      }, 42);
+      void providerReply.catch(() => undefined);
+      await waitForCondition(() => registry.getPendingRequestForThread(identity) !== undefined);
+      const submission = { ...identity, requestId: "42" };
+      const image = { type: "localImage" as const, name: "sample.png", path: sourcePath };
+      await expect(registry.submitServerRequest({
+        ...submission,
+        response: { answers: { color: { answers: values } } },
+        ...(imageQuestion ? { answerImages: [{ questionId: imageQuestion, image }] } : {}),
+      })).rejects.toThrow(error);
+      expect(registry.getPendingRequestForThread(identity)?.params.requestId).toBe("42");
+
+      await registry.submitServerRequest({
+        ...submission,
+        response: { answers: { color: { answers: ["Red"], kind: "text" }, note: { answers: ["Ready"] } } },
+        answerImages: [{ questionId: "color", image }],
+      });
+      const reply = await providerReply as { action: string; content: { color: string; note: string } };
+      expect(reply.action).toBe("accept");
+      expect(reply.content.note).toBe("Ready");
+      const [typed, heading, ownedPath] = reply.content.color.split("\n");
+      expect(typed).toBe("Red");
+      expect(heading).toBe("Attached screenshot (open the file to view it):");
+      expect(ownedPath).toContain(path.join("state", "thread-assets"));
+      await expect(readFile(ownedPath!)).resolves.toEqual(await readFile(sourcePath));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+    } finally {
+      await registry.close();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
   it("answers a questionnaire once when two answers with screenshots arrive together", async () => {
     // Two surfaces (a second window, a messaging reply) can answer the same
     // card. Keeping the screenshots awaits file copies, so both used to pass

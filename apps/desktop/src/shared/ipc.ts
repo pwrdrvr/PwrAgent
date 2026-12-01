@@ -485,6 +485,7 @@ export const NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL =
   "navigation:acknowledge-thread-environment-failure";
 export const NAVIGATION_SET_THREAD_PIN_CHANNEL =
   "navigation:set-thread-pin";
+export const NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL = "navigation:undo-thread-placement";
 export const NAVIGATION_SET_THREAD_SETTLED_CHANNEL =
   "navigation:set-thread-settled";
 export const NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL =
@@ -895,6 +896,7 @@ export const WINDOW_OPEN_NEW_THREAD_CHANNEL = "window:open-new-thread";
  * Automations. The renderer's `App` shell switches `mainView` to the named
  * screen. Like Settings, both are in-renderer screens, so main can only ask.
  */
+export const WINDOW_UNDO_THREAD_ACTION_CHANNEL = "window:undo-thread-action";
 export const WINDOW_OPEN_MAIN_VIEW_CHANNEL = "window:open-main-view";
 /** The screens `WINDOW_OPEN_MAIN_VIEW_CHANNEL` can open. */
 export type WindowOpenMainViewRequest = "automations" | "search";
@@ -1090,6 +1092,8 @@ export const PROFILES_REORDER_CHANNEL = "profiles:reorder";
 export const PROFILES_SET_MENU_VISIBILITY_CHANNEL = "profiles:set-menu-visibility";
 export const PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL =
   "profiles:graduate-bootstrap-config";
+export const PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL =
+  "profiles:activate-graduated-bootstrap";
 export const APP_GET_BOOT_INFO_CHANNEL = "app:get-boot-info";
 export const APP_QUIT_CHANNEL = "app:quit";
 export const QUIT_BLOCKERS_READ_CHANNEL = "quit-blockers:read";

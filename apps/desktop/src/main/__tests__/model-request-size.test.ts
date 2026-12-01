@@ -11,6 +11,8 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
+import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-runtime-retention";
 import type { BackendRegistryMcpConnectionService } from "../app-server/backend-registry-types";
@@ -1265,12 +1267,16 @@ async function captureModelRequests(
     if (provider === antigravity) {
       acpAgentStore.upsertInstalledAgent({
         backendId: antigravity, registryId: "antigravity", name: "Antigravity",
+        ...(workspaceIsolation && process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION
+          ? { version: process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION } : {}),
         distributionKind: "local", distributionSource: "agy", installStatus: "installed", authStatus: "not-required",
         verificationStatus: "not-applicable", allowlistRuleId: "local-antigravity-cli", installedAt: 1, updatedAt: 1,
         launchDescriptor: {
           backendId: antigravity, registryId: "antigravity", distributionKind: "local",
-          command: antigravityExecutable, args: ["acp", "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin,
-            ...(workspaceIsolation ? ["--process-per-session"] : [])],
+          command: antigravityExecutable, args: [
+            ...(workspaceIsolation ? ANTIGRAVITY_ACP_STRATEGY.spawn.args : ["acp"]),
+            "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin,
+          ],
           cwd: workspaceIsolation?.ownerCwd ?? cwd, env: {},
         },
       });
@@ -1294,7 +1300,10 @@ async function captureModelRequests(
       resolveCommand: async () => ({ command: codexCommand, source: "config" }),
     });
     const includeFixtureResource = capabilities === true && provider === antigravity;
-    const mcp = largeMcpCatalog || includeFixtureResource ? await createLargeMcpCatalog(home, includeFixtureResource) : undefined;
+    const scopedAntigravity = provider === antigravity && workspaceIsolation && process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION;
+    const mcp = largeMcpCatalog || includeFixtureResource || scopedAntigravity
+      ? await createLargeMcpCatalog(home, includeFixtureResource)
+      : undefined;
     if (scenario === kimi || legacyCodexCatalog) {
       const configPath = path.join(home, "pwragent.toml");
       await writeFile(configPath, [
@@ -1332,17 +1341,23 @@ async function captureModelRequests(
       mcpConnectionService: mcp?.service ?? null,
       discoverLocalAcpAgents: async () => [],
       acpAgentStore, acpSessionStore: new AcpSessionStore(db),
+      ...(scopedAntigravity ? { acpRolloutStore: new AcpRolloutStore(path.join(home, "acp-rollouts")) } : {}),
       createAcpTransport: (agent) => {
         if (!agent.launchDescriptor) throw new Error("Missing benchmark ACP launch descriptor.");
         const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor, baseEnv: env });
         if (capabilities || workspaceIsolation) {
           acpTransports.push(transport);
           const request = transport.request.bind(transport);
-          vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
+          vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
             if (method === "session/close" || method === "session/load" || method === "session/resume") {
               acpSessionLifecycle.push(method);
             }
-            return request(method, params, timeoutMs);
+            const result = await request(method, params, timeoutMs);
+            if (provider === antigravity && workspaceIsolation
+              && process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION && method === "initialize") {
+              await request("authenticate", { methodId: "gemini-api-key" });
+            }
+            return result;
           });
         }
         return transport;
@@ -1378,6 +1393,7 @@ async function captureModelRequests(
         ({ name, ...(await startThread(workspace, provider === "codex" && !workspace ? null : `fixture-persona-${name}`)) })));
       let offset = 0;
       const captures: Capture[] = [];
+      const frontCount = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION ? 3 : 1;
       const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
       for (const [index, phase] of phases.entries()) {
         if (phase === "post-compact") {
@@ -1396,15 +1412,63 @@ async function captureModelRequests(
         captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
         if (phase === "first" && provider === antigravity) {
           await registry.whenThreadTitleGenerationSettledForTests();
-          expect(acpTransports).toHaveLength(1);
-          await acpTransports[0]!.close();
+          expect(acpTransports).toHaveLength(frontCount);
+          await Promise.all(acpTransports.map((transport) => transport.close()));
         }
       }
       if (provider === antigravity) {
         expect(
           acpSessionLifecycle.some((method) => method === "session/resume" || method === "session/load"),
         ).toBe(true);
-        expect(acpTransports).toHaveLength(2);
+        expect(acpTransports).toHaveLength(frontCount * 2);
+      }
+      if (scopedAntigravity) {
+        const orchard = sessions.find(({ name }) => name === "orchard")!;
+        const peer = sessions.find(({ name }) => name === "peer")!;
+        const backend = registry.constructionPorts().acpBackend;
+        const turn = async (threadId: string, text: string) => {
+          const completed = terminal.get(threadId)?.length ?? 0;
+          const first = endpoint.requests.length;
+          await registry!.startTurn({ backend: antigravity, threadId, input: [{ type: "text", text }] });
+          await vi.waitFor(() => expect(terminal.get(threadId)?.[completed]).toBe("turn/completed"), { timeout: 15_000 });
+          return endpoint.requests.slice(first);
+        };
+        const toolPrompt = "Check the scoped PwrAgent tools.";
+        endpoint.setReply((body) => {
+          const last = body.contents?.at(-1);
+          if (!JSON.stringify(last)?.includes(toolPrompt)) return undefined;
+          const tool = modelToolDefinitions(body).match(/"name":"(mcp_pwragent-s-[0-9a-f]+_tool_search)"/u)?.[1];
+          expect(tool).toBeDefined();
+          return { gemini: { functionCall: { name: tool!, args: {
+            query: "read_tool_guide", limit: 1, toolSummary: "Find tool guide",
+          } } } };
+        });
+        const discovery = await turn(orchard.threadId, toolPrompt);
+        endpoint.assertScript();
+        expect(discovery.some(({ body }) => body.contents?.at(-1)?.parts?.some(({ functionResponse }) =>
+          functionResponse?.response.output?.includes("read_tool_guide")))).toBe(true);
+        await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, [workspaceIsolation.workspaces.garden!]);
+        const peerPrompt = "Reply OK from the original single-root workspace.";
+        await turn(orchard.threadId, "Reply OK from the thread with an extra root.");
+        const peerRequest = firstProjectRequest(await turn(peer.threadId, peerPrompt), peerPrompt);
+        expect(JSON.stringify(peerRequest).includes("garden-instruction-marker")).toBe(false);
+        await backend.syncSessionAdditionalDirectories(antigravity, orchard.threadId, []);
+        const source = backend.getSession(antigravity, orchard.threadId)!;
+        backend.upsertSession({ ...source, cwd: workspaceIsolation.workspaces.garden!, requiresAgentSessionRebind: true });
+        const movedPrompt = "Reply OK from the destination workspace.";
+        const moved = firstProjectRequest(await turn(orchard.threadId, movedPrompt), movedPrompt);
+        expect(JSON.stringify(moved).includes("garden-instruction-marker")).toBe(true);
+        expect(backend.getSession(antigravity, orchard.threadId)?.antigravityPrimaryCwd).toBe(workspaceIsolation.workspaces.garden);
+
+        const archived = backend.getSession(antigravity, peer.threadId)!;
+        backend.upsertSession({ ...archived, archivedAt: Date.now() });
+        await backend.prepareWorktreeArchive(antigravity, peer.threadId);
+        await backend.restoreWorktreeSession(antigravity, peer.threadId);
+        const { archivedAt: _archivedAt, ...restored } = backend.getSession(antigravity, peer.threadId)!;
+        backend.upsertSession(restored);
+        const restoredPrompt = "Reply OK after restoring the original workspace.";
+        const restoredRequest = firstProjectRequest(await turn(peer.threadId, restoredPrompt), restoredPrompt);
+        expect(JSON.stringify(restoredRequest).includes("garden-instruction-marker")).toBe(false);
       }
       return captures;
     }
@@ -1908,16 +1972,22 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         if (provider === geminiCli) {
           for (const name of names) await symlink("AGENTS.md", path.join(fixture, name, "GEMINI.md"));
         }
+        const workspaces = {
+          orchard: path.join(fixture, "orchard"),
+          garden: path.join(fixture, "garden"),
+          scratch: undefined,
+          ...(provider === antigravity ? { peer: path.join(fixture, "orchard") } : {}),
+        };
         const captures = await captureModelRequests(provider, codexExecutable, antigravityExecutable, {
           extraAcpExecutable,
           workspaceIsolation: {
             ownerCwd: path.join(fixture, "owner"),
-            workspaces: { orchard: path.join(fixture, "orchard"), garden: path.join(fixture, "garden"), scratch: undefined },
+            workspaces,
           },
         });
         for (const [index, capture] of captures.entries()) {
           const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
-          for (const workspace of ["orchard", "garden", "scratch"] as const) {
+          for (const [workspace, cwd] of Object.entries(workspaces)) {
             const phase = phases[index]!;
             const first = firstProjectRequest(capture.requests, workspacePrompt(workspace, phase));
             const wire = JSON.stringify(first);
@@ -1926,13 +1996,20 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
             const system = contentText(first.instructions ?? first.system ?? first.systemInstruction);
             rows.push(`| ${provider} | ${workspace} (${phase}) | ${capture.requests.find(({ body }) => body === first)!.bytes} | ${Buffer.byteLength(system)} | ${toolDefinitionBytes(first)} | ${rule("owner")} | ${skill("owner")} |`);
             for (const name of names) {
-              expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(name === workspace);
-              expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(name === workspace);
+              const ownsWorkspace = cwd === path.join(fixture, name);
+              expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(ownsWorkspace);
+              expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
-            const personas = ["orchard", "garden", "scratch"] as const;
+            if (provider === antigravity) {
+              const dispatcher = process.env.PWRAGENT_MODEL_BENCH_AGY_VERSION
+                ? /"name":"mcp_pwragent-s-[0-9a-f]+_call_pwragent_tool"/u
+                : /"name":"mcp_pwragent_call_pwragent_tool"/u;
+              const definitions = modelToolDefinitions(first);
+              expect.soft(dispatcher.test(definitions), `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
+            }
             const configuredCodex = (provider === "codex" || provider === kimi) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
-            for (const name of personas) {
+            for (const name of Object.keys(workspaces)) {
               expect.soft(wire.includes(`fixture-persona-${name}`), `${provider} ${workspace} ${phase} persona: ${name}`)
                 .toBe(!configuredCodex && name === workspace);
             }

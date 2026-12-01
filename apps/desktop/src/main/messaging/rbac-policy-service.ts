@@ -460,9 +460,13 @@ export function getRbacPolicyService(): RbacPolicyService {
   return sharedService;
 }
 
+export function disposeRbacPolicyService(): void {
+  sharedService = null;
+}
+
 /** Test-only: drop the singleton so a fresh profile/home can be exercised. */
 export function resetRbacPolicyServiceForTests(): void {
-  sharedService = null;
+  disposeRbacPolicyService();
 }
 
 /** Re-exported under the desktop-local name; one definition lives in shared. */

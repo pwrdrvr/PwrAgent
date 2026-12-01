@@ -1,3 +1,4 @@
+import type { ThreadPlacementActionOptions, ThreadPlacementUndoEntry, ThreadPlacementUndoKind } from "../../lib/useThreadActionUndo";
 import {
   getSubthreadProjectIdentity,
   getThreadNamedBranch,
@@ -709,14 +710,15 @@ type SidebarProps = {
   onSetThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
-    options?: { keepError?: boolean },
+    options?: ThreadPlacementActionOptions,
   ) => Promise<SetThreadSettledResponse | undefined>;
   /** Snooze or unsnooze a thread on its owner. Without it no row offers Snooze. */
   onSetThreadSnooze?: (
     thread: NavigationThreadSummary,
     snoozedUntil: number | null,
-    options?: { keepError?: boolean },
+    options?: ThreadPlacementActionOptions,
   ) => Promise<SetThreadSnoozeResponse | undefined>;
+  onThreadPlacementUndo?: (kind: ThreadPlacementUndoKind, entries: ThreadPlacementUndoEntry[]) => void;
   /** Single renderer snooze wake clock timestamp. */
   snoozeClockNow?: number;
   /** Settle Unpinned… on a project's owner: candidates, then the confirmed list. */
@@ -4805,10 +4807,14 @@ function SidebarContent(props: SidebarProps) {
           const snoozeThreads = (threads: NavigationThreadSummary[], until: number | null): void => {
             setContextMenu(undefined);
             let sent = 0;
+            const undo: ThreadPlacementUndoEntry[] = [];
             void revealHoverStableSnapshot(async () => {
               for (const thread of threads) {
-                await props.onSetThreadSnooze?.(thread, until, sent++ ? { keepError: true } : undefined);
+                const keepError = sent++ > 0;
+                await props.onSetThreadSnooze?.(thread, until,
+                  props.onThreadPlacementUndo ? { keepError, undo } : keepError ? { keepError } : undefined);
               }
+              props.onThreadPlacementUndo?.(until === null ? "wake" : "snooze", undo);
             });
           };
           const openCustomSnoozeDialog = (threads: NavigationThreadSummary[]): void => {
@@ -4829,8 +4835,11 @@ function SidebarContent(props: SidebarProps) {
             // Only the first request clears the last settle notice, so an
             // earlier thread's refusal stays shown while the rest settle.
             let sent = 0;
+            const undo: ThreadPlacementUndoEntry[] = [];
             const settleOne = async (thread: NavigationThreadSummary): Promise<void> => {
-              const response = await props.onSetThreadSettled?.(thread, settled, sent++ ? { keepError: true } : undefined);
+              const keepError = sent++ > 0;
+              const response = await props.onSetThreadSettled?.(thread, settled,
+                props.onThreadPlacementUndo ? { keepError, undo } : keepError ? { keepError } : undefined);
               // Refused, the tray stays out, so the selected threads it held
               // back settle on their own.
               if (settled && (!response || response.refusal)) {
@@ -4839,6 +4848,7 @@ function SidebarContent(props: SidebarProps) {
             };
             void revealHoverStableSnapshot(async () => {
               for (const thread of threads) await settleOne(thread);
+              props.onThreadPlacementUndo?.(settled ? "settle" : "unsettle", undo);
             });
           };
           return (
@@ -6032,6 +6042,7 @@ function SidebarContent(props: SidebarProps) {
           targets={snoozeCustomTargets}
           returnFocus={contextMenuOpenerRef}
           onSetThreadSnooze={props.onSetThreadSnooze}
+          onThreadPlacementUndo={props.onThreadPlacementUndo}
           revealChange={revealHoverStableSnapshot}
           onClose={() => setSnoozeCustomTargets(undefined)}
         />

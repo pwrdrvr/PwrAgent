@@ -185,8 +185,10 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
   owner.registry = fixture.registry;
   const { registry, workspace } = fixture;
   const { settleLocalDirectoryUnpinned } = await import("../app-server/thread-settle-service");
+  const { undoLocalThreadPlacement } = await import("../app-server/thread-placement-undo");
   const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
   const counts: number[] = [];
+  const undoCounts: number[] = [];
   for (const size of [2, 4, 8]) {
     let threadId = "";
     for (let count = 0; count < size; count += 1) ({ threadId } = await registry.startThread({ backend: "codex", cwd: workspace }));
@@ -203,9 +205,22 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
     expect(settled.settled).toBe(size);
     counts.push(events.filter((method) => method === "thread/settled/updated" || method === "navigation/thread/seen"
       || method === "navigation/directory/seen").length);
+    events.length = 0;
+    expect(settled.undoToken).toBeDefined();
+    const stopUndo = registry.onEvent((event) => { events.push(event.notification.method); });
+    const undone = await undoLocalThreadPlacement([settled.undoToken!]);
+    expect(undone.restored).toHaveLength(size);
+    expect(undone.skipped).toBe(0);
+    // A lost response may make the same viewer retry. Replay the receipt
+    // outcome without sending another navigation update.
+    expect(await undoLocalThreadPlacement([settled.undoToken!])).toEqual(undone);
+    stopUndo();
+    undoCounts.push(events.filter((method) => method === "thread/settled/updated").length);
+    await settleLocalDirectoryUnpinned({ directoryKey: directoryKey!, threads: preview.candidates });
   }
   // Constant in the number of threads settled.
   expect(counts).toEqual([2, 2, 2]);
+  expect(undoCounts).toEqual([1, 1, 1]);
 });
 
 it("unsubscribes a settled Codex thread only while the owner has no pending approval", async () => {
@@ -380,4 +395,26 @@ it("preserves Claude's follow-up when Settle lands after a background task compl
     startFollowUp.resolve();
     finishStream.resolve();
   }
+});
+
+it("restores a still-live snooze while its thread runs an automation turn", async () => {
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-wake-undo", runtimeInstanceId: "wake-undo-desktop" });
+  close = fixture.close;
+  owner.registry = fixture.registry;
+  const { registry, workspace, overlayStore } = fixture;
+  const { setLocalThreadSnooze } = await import("../app-server/thread-snooze-service");
+  const { undoLocalThreadPlacement } = await import("../app-server/thread-placement-undo");
+  const { threadId } = await registry.startThread({ backend: "codex", cwd: workspace });
+  const ref = { backend: "codex" as const, threadId };
+  const snoozedUntil = Date.now() + 60_000;
+  await setLocalThreadSnooze({ ...ref, snoozedUntil });
+  const wake = await setLocalThreadSnooze({ ...ref, snoozedUntil: null });
+  ScriptedCodexTransport.notify(threadId, "turn/started", {
+    threadId, turn: { id: `automation-${threadId}`, status: "inProgress", items: [], error: null },
+  });
+  await until(() => registry.threadSettleBusy(ref) === "running");
+  expect(wake.undoToken).toBeDefined();
+  expect(await undoLocalThreadPlacement([wake.undoToken!])).toEqual({ restored: [ref], skipped: 0 });
+  expect((await overlayStore.getThreadOverlayState(ref))?.snoozedUntil).toBe(snoozedUntil);
 });

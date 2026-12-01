@@ -94,6 +94,8 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
   });
   let returnMaterialized: (() => void) | undefined;
   const emit = (event: AgentEvent) => { for (const listener of listeners) listener(event); };
+  const readConfig = vi.fn<NonNullable<DesktopApi["getNavigationLaunchpadConfig"]>>(async ({ directoryKey }) =>
+    ({ protocol: 2, revision: "config", directoryKey, defaults, launchpad: draft }));
   const api: DesktopApi = { getNavigationQueryPage: read, releaseNavigationQuery: async () => undefined,
     onAgentEvent: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     getNavigationSelectedDetail: async ({ ref }) => ({ protocol: 2, ref, revision: "detail", readiness: "ready",
@@ -103,7 +105,7 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
         directoryPath: "/project-0", workMode: "local", prompt: "Fixture task", createdAt: 1, updatedAt: 1 };
       return { launchpad: draft, defaults };
     },
-    getNavigationLaunchpadConfig: async ({ directoryKey }) => ({ protocol: 2, revision: "config", directoryKey, defaults, launchpad: draft }),
+    getNavigationLaunchpadConfig: readConfig,
     manageLaunchpadCreation: async () => ({}),
     materializeDirectoryLaunchpad: async () => {
       threads = [...threads, { ...threads[0]!, id: "created", title: "Created", pinnedRank: "1", createdAt: 200 }];
@@ -193,10 +195,13 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     budget("pr-discovery");
     await act(async () => { navigation.selectDirectoryLaunchpad(directories[0]!.key); });
     await drain();
+    expect(navigation.selectedLaunchpadConfigurationReady).toBe(true);
+    readConfig.mockClear();
     let submitted = false;
     await act(async () => { void navigation.materializeDirectoryLaunchpad(directories[0]!.key, [{ type: "text", text: "Fixture task" }])
       .then(() => { submitted = true; }); });
     await drain(() => Boolean(returnMaterialized));
+    expect(readConfig.mock.calls.filter(([request]) => request.directoryKey === directories[0]!.key)).toHaveLength(0);
     // The genuine membership wave has settled before the RPC reply, as in
     // capture 0002. The reply must not repeat every expanded collection.
     reset();

@@ -3481,6 +3481,8 @@ export type SetRemoteThreadLocalPinRequest = {
   ref: FederatedThreadRef;
   /** Rank within the viewer's pinned section. Null/undefined removes it. */
   pinnedRank?: string | null;
+  /** Compare the viewer's current rank before applying a delayed action. */
+  expectedPinnedRank?: string | null;
   /** Owner appends a new pin after its complete order; false removes it. */
   pinned?: boolean;
 };
@@ -3488,6 +3490,8 @@ export type SetRemoteThreadLocalPinRequest = {
 export type SetRemoteThreadLocalPinResponse = {
   ref: FederatedThreadRef;
   pinnedRank?: string;
+  /** Whether the compare-and-set changed the pin, when an expected rank was supplied. */
+  applied?: boolean;
 };
 
 export type AddRemoteThreadPinRequest = {
@@ -3496,6 +3500,8 @@ export type AddRemoteThreadPinRequest = {
    *  can render before the next peer fetch. */
   summary?: NavigationThreadSummary;
   instanceLabel?: string;
+  /** Restore this archived viewer mount only when the row is still absent. */
+  restoreArchivedMount?: RemoteThreadPin;
 };
 
 export type AddRemoteThreadPinResponse = {
@@ -4262,6 +4268,8 @@ export type ThreadOverlayState = {
   threadSpendAlertPending?: ThreadSpendAlert;
   /** User-curated position in the pinned section. Undefined means unpinned. */
   pinnedRank?: string;
+  /** Owner-local revision of the last pin, settle, or snooze change. */
+  placementRevision?: string;
   /** Settled by the operator; cleared by Unsettle, a pin, archive, or any turn start. */
   settledAt?: number;
   /**

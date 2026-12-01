@@ -64,7 +64,7 @@ async function runModelBenchmark() {
   }
   let status = 0;
   const results = [];
-  for (const [label, command, args] of [
+  for (const [label, command, args, stepEnv = env] of [
     [
       "Model request Vitest budgets",
       "pnpm",
@@ -79,10 +79,25 @@ async function runModelBenchmark() {
         "--maxWorkers=2",
       ],
     ],
+    [
+      "Antigravity workspace pool wire checks",
+      "pnpm",
+      [
+        "test",
+        "apps/desktop/src/main/__tests__/model-request-size.test.ts",
+        "-t", "keeps owner and sibling instructions and skills outside each model request",
+        "--maxWorkers=1",
+      ],
+      {
+        PWRAGENT_MODEL_BENCH_CODEX: env.PWRAGENT_MODEL_BENCH_CODEX,
+        PWRAGENT_MODEL_BENCH_AGY: `${modelRuntimeDir}/agy-plain`,
+        PWRAGENT_MODEL_BENCH_AGY_VERSION: "1.5.20",
+      },
+    ],
     ["Native ACP benchmark (Qwen)", "node", ["scripts/ci/native-acp-model-request-benchmark.mjs", `${modelRuntimeDir}/node_modules/.bin/qwen`]],
     ["Native ACP benchmark (Grok)", "node", ["scripts/ci/native-acp-model-request-benchmark.mjs", `${modelRuntimeDir}/node_modules/.bin/grok`, "grok"]],
   ]) {
-    const result = await runCommand(label, command, args, env);
+    const result = await runCommand(label, command, args, stepEnv);
     results.push(result);
     if (result.status !== 0) status = result.status;
   }

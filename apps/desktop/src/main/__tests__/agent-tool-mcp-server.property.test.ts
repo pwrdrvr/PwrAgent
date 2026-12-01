@@ -8,6 +8,41 @@ import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-inp
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { createResearchAgentHandler } from "../research/research-runtime";
 
+it("retires a bound Antigravity HTTP registration without revoking ordinary, replacement, or peer clients", async () => {
+  const server = new AgentToolMcpServer({
+    resolveCatalogs: () => [],
+    resolveCallContext: (context) => context.threadId
+      ? { backend: context.backend, threadId: context.threadId, turnId: "turn" } : undefined,
+  });
+  const backend = "acp:antigravity";
+  const post = async ({ server: config }: Awaited<ReturnType<AgentToolMcpServer["registerClient"]>>) => {
+    const response = await fetch(config.url, {
+      method: "POST",
+      headers: {
+        ...Object.fromEntries(config.headers.map(({ name, value }) => [name, value])),
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    await response.text();
+    return response.status;
+  };
+  try {
+    const first = await server.registerClient({ backend, sessionRegistration: true });
+    first.bindThread("one");
+    const ordinary = await server.registerClient({ backend, threadId: "one" });
+    const [replacement, peer] = await Promise.all(["one", "two"].map((threadId) =>
+      server.registerClient({ backend, threadId, sessionRegistration: true })));
+    const clients = [first, ordinary, replacement!, peer!];
+    expect(await Promise.all(clients.map(post))).toEqual([200, 200, 200, 200]);
+    first.releaseSessionRegistration?.();
+    expect(await Promise.all(clients.map(post))).toEqual([404, 200, 200, 200]);
+  } finally {
+    await server.close();
+  }
+});
+
 it("dispatches a scoped Codex call only for the thread identified by its registration", async () => {
   const parent = { backend: "codex", threadId: "parent", turnId: "active-turn" } as const;
   const source = vi.fn(() => "desktop" as const);

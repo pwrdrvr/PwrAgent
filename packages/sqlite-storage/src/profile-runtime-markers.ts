@@ -10,6 +10,12 @@ const PROFILE_RUNTIME_IDENTITY_PREFIX = "runtime-v2-";
 export type ProfileRuntimeHeartbeat = {
   markerPath: string;
   /**
+   * Record that this instance's main window has shown / painted its renderer
+   * and persist the marker immediately so any waiting launcher can hand off
+   * without a blind sleep.
+   */
+  markRendererReady: () => void;
+  /**
    * Stop rewriting the marker but leave it on disk. Each refresh is a
    * synchronous main-thread write; once shutdown has released the runtime,
    * a slow disk turns one into a stalled quit.
@@ -24,6 +30,8 @@ export type ProfileRuntimeMarker = {
   profileName: string;
   startedAt: number;
   heartbeatAt: number;
+  /** Set once the instance's main window has shown / loaded its renderer. */
+  rendererReadyAt?: number;
 };
 
 export type ProfileRuntimeIdentity = Pick<
@@ -101,6 +109,12 @@ export function startProfileRuntimeHeartbeat(
 
   return {
     markerPath,
+    markRendererReady: () => {
+      if (marker.rendererReadyAt === undefined) {
+        marker.rendererReadyAt = now();
+      }
+      writeMarker();
+    },
     stopRefreshing: () => clearInterval(interval),
     stop: () => {
       if (interval) clearInterval(interval);
@@ -200,6 +214,7 @@ function readProfileRuntimeMarker(markerPath: string): ProfileRuntimeMarker | un
       && typeof parsed.profileName === "string"
       && typeof parsed.startedAt === "number"
       && typeof parsed.heartbeatAt === "number"
+      && (parsed.rendererReadyAt === undefined || typeof parsed.rendererReadyAt === "number")
     ) {
       return parsed as ProfileRuntimeMarker;
     }

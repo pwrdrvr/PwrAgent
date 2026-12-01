@@ -163,7 +163,8 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
 
   try {
     for (const [step, operation] of operations.entries()) {
-      const client = await adapter.getClientForSession(backendId, sessionId);
+      using lease = await adapter.acquireClientForSession(backendId, sessionId);
+      const { client } = lease;
       if (operation.kind === "idleClose") {
         const released = await client.closeIdleSessions!({ idleMs: 0 });
         if (released.includes(sessionId)) open = false;

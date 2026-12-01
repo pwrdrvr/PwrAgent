@@ -14,6 +14,7 @@ import {
   deleteProfile,
   ensureBootstrapProfileDir,
   ensureNamedProfileExists,
+  findLiveProfileRuntimeMarkers,
   isProfileRuntimeIdentityLive,
   readProfileArg,
   readProfilesRegistry,
@@ -25,6 +26,7 @@ import {
   resolveDefaultProfileName,
   resolveDockProfileSnapshotPath,
   resolveProfileBootDecision,
+  setActiveProfileNameForBootstrapGraduation,
   setDefaultProfileName,
   startProfileFocusRequestWatcher,
   startProfileRuntimeHeartbeat,
@@ -716,6 +718,44 @@ describe("PwrAgent profiles", () => {
       } finally {
         watcher.stop();
       }
+    } finally {
+      heartbeat.stop();
+    }
+  });
+
+  it("updates the cached active profile name during in-process bootstrap graduation", () => {
+    const { env, root } = createRoot();
+    ensureNamedProfileExists("work", { env });
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "");
+
+    expect(resolveActiveProfileName()).toBe("default");
+    expect(setActiveProfileNameForBootstrapGraduation("Work")).toBe("work");
+    expect(resolveActiveProfileName()).toBe("work");
+    expect(process.env[PWRAGENT_PROFILE_ENV]).toBe("work");
+  });
+
+  it("stamps rendererReadyAt on the profile runtime marker when markRendererReady is called", () => {
+    const { env } = createRoot();
+    ensureNamedProfileExists("ready-check", { env });
+    let now = 1_000_000;
+    const heartbeat = startProfileRuntimeHeartbeat("ready-check", {
+      env,
+      intervalMs: 60_000,
+      now: () => now,
+      processId: process.pid,
+    });
+    try {
+      const before = findLiveProfileRuntimeMarkers("ready-check", { env, now });
+      expect(before).toHaveLength(1);
+      expect(before[0]?.rendererReadyAt).toBeUndefined();
+
+      now += 250;
+      heartbeat.markRendererReady();
+
+      const after = findLiveProfileRuntimeMarkers("ready-check", { env, now });
+      expect(after).toHaveLength(1);
+      expect(after[0]?.rendererReadyAt).toBe(1_000_250);
     } finally {
       heartbeat.stop();
     }

@@ -54,10 +54,9 @@ export function registerBootInfoIpcHandlers(options?: {
 
   // Wait for another PwrAgent process to be alive on a given profile.
   // The spawned Electron writes a runtime-instance heartbeat marker
-  // shortly after `initializeAppState` runs — usually within ~500ms
-  // of `spawn()` returning. This IPC polls every 200ms and resolves
-  // as soon as the marker shows up. The wizard's graduation path
-  // uses this to delay its own quit until the new window is up.
+  // shortly after `initializeAppState` runs and stamps `rendererReadyAt`
+  // once its main window becomes visible. Polling for `rendererReadyAt`
+  // (when requested) removes the need for any blind post-heartbeat sleep.
   ipcMain.removeHandler(APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL);
   ipcMain.handle(
     APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
@@ -72,20 +71,52 @@ export function registerBootInfoIpcHandlers(options?: {
         );
       }
       const timeoutMs = request.timeoutMs ?? 10_000;
-      const pollIntervalMs = 200;
+      const waitForRendererReady = request.waitForRendererReady === true;
+      const legacyAliveGraceMs = 2_000;
+      const pollIntervalMs = 50;
       const startedAt = Date.now();
+      let firstAliveAt: number | undefined;
       while (Date.now() - startedAt < timeoutMs) {
-        if (findLiveProfileRuntimeMarkers(profile).length > 0) {
-          return {
-            profile,
-            alive: true,
-            waitedMs: Date.now() - startedAt,
-          };
+        const markers = findLiveProfileRuntimeMarkers(profile);
+        if (markers.length > 0) {
+          const rendererReady = markers.some(
+            (marker) => marker.rendererReadyAt !== undefined,
+          );
+          if (!waitForRendererReady || rendererReady) {
+            return {
+              profile,
+              alive: true,
+              rendererReady,
+              waitedMs: Date.now() - startedAt,
+            };
+          }
+          firstAliveAt ??= Date.now();
+          if (Date.now() - firstAliveAt >= legacyAliveGraceMs) {
+            return {
+              profile,
+              alive: true,
+              rendererReady: false,
+              waitedMs: Date.now() - startedAt,
+            };
+          }
         }
         await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
       }
+      if (firstAliveAt !== undefined) {
+        return {
+          profile,
+          alive: true,
+          rendererReady: false,
+          waitedMs: Date.now() - startedAt,
+        };
+      }
       bootInfoLog.warn("waitForProfileAlive timeout", { profile, timeoutMs });
-      return { profile, alive: false, waitedMs: Date.now() - startedAt };
+      return {
+        profile,
+        alive: false,
+        rendererReady: false,
+        waitedMs: Date.now() - startedAt,
+      };
     },
   );
 }

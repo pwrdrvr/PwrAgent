@@ -1,8 +1,10 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
+import { statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { promisify } from "node:util";
 import {
   normalizeAcpLaunchDescriptor,
   type AcpLaunchDescriptor,
@@ -30,6 +32,8 @@ import {
 } from "../process-tree.js";
 import {
   MANAGED_ANTIGRAVITY_ENV,
+  holdAntigravityExecutable,
+  resolveAntigravityCommandPath,
   spawnWithAntigravityRuntimeHold,
 } from "./antigravity-runtime-retention.js";
 import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge.js";
@@ -38,6 +42,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
 const PROCESS_CLOSE_TIMEOUT_MS = 5_000;
 const PROCESS_FORCE_CLOSE_TIMEOUT_MS = 5_000;
 const STDERR_PREVIEW_LIMIT = 4_000;
+const execFileAsync = promisify(execFile);
 
 const acpTransportLog = getMainLogger("pwragent:acp-transport");
 
@@ -70,6 +75,7 @@ export type AcpStdioJsonRpcTransportOptions = {
   requestTimeoutMs?: number;
   observer?: JsonRpcObserver;
   spawn?: AcpStdioSpawn;
+  readAntigravityVersion?: (command: string, cwd: string, env: NodeJS.ProcessEnv) => Promise<string>;
   platform?: NodeJS.Platform;
   /** Test seam for the packaged or development bundled-tools directory. */
   bundledToolsDirectory?: string;
@@ -220,6 +226,10 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       child,
       isCurrent: () => !this.closed && this.current === connection && connection.line.ownedChild === child,
     };
+  }
+
+  get antigravityPlain(): boolean {
+    return this.current?.line.antigravityPlain ?? false;
   }
 
   disableReconnect(): void {
@@ -427,6 +437,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
 }
 
 class AcpLineStdioTransport implements JsonRpcTransport {
+  antigravityPlain = false;
   private childProcess: AcpStdioChildProcess | null = null;
   private launchDirectory?: Promise<string>;
   private messageHandler: (message: string) => void = () => undefined;
@@ -513,6 +524,9 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       }
       this.assertOpen();
     }
+    if (descriptor.antigravityPlainVersion && await this.launchVerifiedPlainAntigravity(descriptor, antigravityEnv, cwd)) {
+      return;
+    }
     if (process.platform !== "win32") {
       await spawnWithAntigravityRuntimeHold(
         descriptor.command,
@@ -532,6 +546,52 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       ? descriptor.command
       : path.resolve(descriptor.cwd ?? process.cwd(), descriptor.command);
     this.spawnChild(descriptor, command, antigravityEnv, cwd);
+  }
+
+  private async launchVerifiedPlainAntigravity(
+    descriptor: AcpLaunchDescriptor, env: NodeJS.ProcessEnv, cwd: string,
+  ): Promise<boolean> {
+    const { command, managedAntigravityFallback, antigravityPlainVersion } = descriptor;
+    const lookup = { env, cwd: descriptor.cwd };
+    const hold = await holdAntigravityExecutable(command, lookup, managedAntigravityFallback);
+    try {
+      // The POSIX hold resolves the installed binary or its managed replacement.
+      const executable = process.platform === "win32"
+        ? await resolveAntigravityCommandPath(hold.command, lookup) : hold.command;
+      if (!executable || !path.isAbsolute(executable)) return false;
+      let original;
+      try {
+        original = statSync(executable);
+      } catch {
+        return false;
+      }
+      const readVersion = this.options.readAntigravityVersion ?? (async (file, directory, launchEnv) =>
+        (await execFileAsync(file, ["--version"], {
+          cwd: directory, env: launchEnv, timeout: 2000, maxBuffer: 4096, windowsHide: true,
+        })).stdout);
+      const version = await readVersion(executable, cwd, { ...env, ...MANAGED_ANTIGRAVITY_ENV }).catch(() => undefined);
+      if (version?.trim() !== antigravityPlainVersion) return false;
+      await spawnWithAntigravityRuntimeHold(
+        executable, lookup, (resolved, managed) => {
+          // Check the file again at spawn so a concurrent replacement keeps
+          // worker mode, even when the replacement uses the same path.
+          const current = resolved === executable ? statSync(resolved, { throwIfNoEntry: false }) : undefined;
+          this.antigravityPlain = current !== undefined
+            && current.dev === original.dev && current.ino === original.ino
+            && current.size === original.size && current.ctimeMs === original.ctimeMs;
+          const launch = this.antigravityPlain ? {
+            ...descriptor,
+            args: descriptor.args.filter((arg) => arg !== "--process-per-session"
+              && !arg.startsWith("--process-per-session=")),
+          } : descriptor;
+          return this.spawnChild(launch, resolved, managed || this.antigravityPlain
+            ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd);
+        }, () => this.assertOpen(), managedAntigravityFallback,
+      );
+      return true;
+    } finally {
+      hold.release();
+    }
   }
 
   private spawnChild(

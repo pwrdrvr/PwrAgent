@@ -7,7 +7,8 @@ import {
   getDesktopBackendRegistry,
   getExistingDesktopBackendRegistry,
 } from "./backend-registry";
-import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
+import { getDesktopOverlayStore, type ThreadPlacementChange } from "../storage/desktop-overlay-store";
+import { capturePlacementUndo } from "./thread-placement-undo";
 
 type ThreadRef = { backend: AppServerBackendKind; threadId: string };
 
@@ -39,12 +40,13 @@ export async function setLocalThreadSnooze(
       };
     }
   }
-  let changed: Array<ThreadRef & { snoozedUntil?: number; snoozedAt?: number; unsettled: boolean }> = [];
+  let changed: Array<ThreadRef & { snoozedUntil?: number; snoozedAt?: number; unsettled: boolean; undo?: ThreadPlacementChange }> = [];
   const write = async (): Promise<void> => {
     changed = getDesktopOverlayStore().setThreadsSnoozed({
       threads: [ref],
       snoozedUntil,
       at: now,
+      captureUndo: true,
     });
   };
   const existing = getExistingDesktopBackendRegistry();
@@ -53,12 +55,14 @@ export async function setLocalThreadSnooze(
   } else {
     await write();
   }
+  const undoToken = capturePlacementUndo(changed);
   await announceSnoozeChanges(changed);
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
   return {
     ...ref,
     ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
     ...(overlay?.snoozedAt !== undefined ? { snoozedAt: overlay.snoozedAt } : {}),
+    ...(undoToken ? { undoToken } : {}),
   };
 }
 

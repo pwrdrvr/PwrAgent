@@ -380,6 +380,23 @@ describe("DesktopBackendRegistry", () => {
       await registry.close();
     });
 
+    it("preserves a replacement saved as the released draft write completes", async () => {
+      const { overlayStore, registry } = createRegistry(async () => {
+        throw new Error("workspace unavailable");
+      });
+      onTestFinished(() => registry.close());
+      await overlayStore.upsertDirectoryLaunchpad(submitted);
+      const reset = overlayStore.resetDirectoryLaunchpad.bind(overlayStore);
+      vi.spyOn(overlayStore, "resetDirectoryLaunchpad").mockImplementationOnce(async (request) => {
+        await reset(request);
+        await overlayStore.upsertDirectoryLaunchpad({ ...submitted, prompt: "Next task", updatedAt: 3000 });
+      });
+      await expect(registry.materializeDirectoryLaunchpad({
+        directoryKey, launchpad: submitted, releaseLaunchpadOnSubmit: true,
+      })).rejects.toThrow("workspace unavailable");
+      expect(await readPrompt(overlayStore)).toBe("Next task");
+    });
+
     it("does not put the draft back over one started meanwhile", async () => {
       const { overlayStore, registry } = createRegistry(async (store) => {
         await store.upsertDirectoryLaunchpad({ ...submitted, prompt: "Next task", updatedAt: 3000 });

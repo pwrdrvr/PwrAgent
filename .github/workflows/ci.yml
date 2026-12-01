@@ -374,7 +374,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ steps.model-runtime-path.outputs.directory }}
-          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16
+          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16-1.5.20
 
       - name: Restore dependency-cruiser content cache
         if: steps.lint-toolchain.outcome == 'success'
@@ -407,6 +407,13 @@ jobs:
           tar -xOzf "$runtime/antigravity.tar.gz" antigravity > "$runtime/agy"
           chmod +x "$runtime/agy"
           rm -f "$runtime/antigravity.tar.gz"
+          curl --fail --silent --show-error --retry 2 \
+            --output "$runtime/antigravity-plain.tar.gz" \
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
+          echo "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c  $runtime/antigravity-plain.tar.gz" | sha512sum --check
+          tar -xOzf "$runtime/antigravity-plain.tar.gz" antigravity > "$runtime/agy-plain"
+          chmod +x "$runtime/agy-plain"
+          rm -f "$runtime/antigravity-plain.tar.gz"
 
       - name: Run lint, bytecode, boundary, typecheck, and model request budgets in parallel
         id: lint-parallel

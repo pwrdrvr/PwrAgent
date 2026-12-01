@@ -75,6 +75,79 @@ function createBundledToolsDirectory(): string {
 }
 
 describe("AcpStdioJsonRpcTransport", () => {
+  it.each([
+    { version: "1.5.20", replaced: false, plain: true },
+    { version: "1.5.21", replaced: false, plain: false },
+    { version: "1.5.20", replaced: true, plain: false },
+  ])("checks the resolved Antigravity $version before launch (replaced: $replaced)", async ({ version, replaced, plain }) => {
+    const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-version-"));
+    const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");
+    writeFileSync(executable, "", { mode: 0o700 });
+    const readAntigravityVersion = vi.fn(async () => {
+      if (replaced) writeFileSync(executable, "replacement");
+      return version;
+    });
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: "." + path.sep + path.basename(executable), cwd: owner,
+        args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+      }),
+      readAntigravityVersion,
+      spawn,
+    });
+    try {
+      await transport.connect();
+      const [resolved, args] = spawn.mock.calls[0]!;
+      expect(readAntigravityVersion).toHaveBeenCalledExactlyOnceWith(realpathSync(executable), expect.any(String), expect.any(Object));
+      expect(realpathSync(resolved)).toBe(realpathSync(executable));
+      expect(args).toEqual(plain ? ["acp"] : ["acp", "--process-per-session"]);
+      expect(transport.antigravityPlain).toBe(plain);
+    } finally {
+      await transport.close();
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("launches the active worker when the verified Antigravity binary disappears", async () => {
+    const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-disappears-"));
+    vi.stubEnv("PWRAGENT_HOME", owner);
+    const managed = path.join(owner, "agents", "antigravity");
+    const old = path.join(managed, "versions", `1.5.20-${"a".repeat(128)}`, "agy");
+    const active = path.join(managed, "versions", `1.5.21-${"b".repeat(128)}`, "agy");
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: old, cwd: owner, managedAntigravityFallback: true,
+        args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+      }),
+      readAntigravityVersion: async (executable) => {
+        expect(executable).toBe(realpathSync(old));
+        rmSync(old);
+        return "1.5.20";
+      },
+      spawn,
+    });
+    try {
+      for (const executable of [old, active]) {
+        mkdirSync(path.dirname(executable), { recursive: true });
+        writeFileSync(executable, "", { mode: 0o700 });
+      }
+      symlinkSync(path.relative(managed, active), path.join(managed, "active"));
+      await transport.connect();
+      expect(spawn).toHaveBeenCalledExactlyOnceWith(
+        realpathSync(active), ["acp", "--process-per-session"], expect.any(Object),
+      );
+      expect(transport.antigravityPlain).toBe(false);
+    } finally {
+      await transport.close();
+      vi.unstubAllEnvs();
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
   it("reads a 429 retry delay before JSON-RPC truncates the display error", async () => {
     const child = new MockAcpChildProcess();
     const transport = new AcpStdioJsonRpcTransport({

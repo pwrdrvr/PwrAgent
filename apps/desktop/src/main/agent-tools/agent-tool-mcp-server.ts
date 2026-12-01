@@ -96,6 +96,7 @@ type CallToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 const LOOPBACK_HOST = "127.0.0.1";
 const MCP_PATH = "/mcp";
+const SCOPED_MCP_PATH = "/mcp/session";
 const MCP_SESSION_HEADER = "Mcp-Session-Id";
 const JOB_MONITOR_CATALOG_SCOPE = "jobMonitorCatalog";
 // These tools key mutation admission or receipts by the internal call ID.
@@ -135,6 +136,7 @@ export type AgentToolMcpClientContext = {
   /** The monitor gets lifecycle calls even when it starts over restricted stdio. */
   taskMonitor?: true;
   observeJobMonitorCatalog?: boolean;
+  sessionRegistration?: boolean;
   tokenMiserEnabled?: boolean;
 };
 
@@ -164,6 +166,7 @@ export type OwnedAgentToolMcpRegistration = AgentToolRegistration & {
 type AgentToolRegistration = {
   bindThread: (threadId: string) => void;
   revokeUnbound?: () => void;
+  releaseSessionRegistration?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
   /** The live tool description. Use catalog scope for a deferred invocation's target. */
   readTool?: (name: string, scope?: "listed" | "catalog") => Promise<AgentMcpTool | undefined>;
@@ -279,7 +282,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const listing: JobMonitorCatalogListing | undefined = context.observeJobMonitorCatalog
       ? { scope: randomUUID() } : undefined;
     if (listing) this.jobMonitorListings.set(token, listing);
-    const url = new URL(`http://${LOOPBACK_HOST}:${this.port}${MCP_PATH}`);
+    const url = new URL(`http://${LOOPBACK_HOST}:${this.port}${context.sessionRegistration ? SCOPED_MCP_PATH : MCP_PATH}`);
     if (listing) url.searchParams.set(JOB_MONITOR_CATALOG_SCOPE, listing.scope);
     agentToolMcpLog.info("registered MCP client", {
       backend: context.backend,
@@ -297,7 +300,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           },
         ],
       },
-      ...this.registration(token, listing),
+      ...this.registration(token, context, listing),
     };
   }
 
@@ -307,9 +310,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     this.codexStdioTokens.add(token);
     try {
       const server = await this.codexIpc.configuration(token);
-      return { server, ...this.registration(token, undefined, "stdio") };
+      return { server, ...this.registration(token, context, undefined, "stdio") };
     } catch (error) {
-      this.registration(token).revokeUnbound?.();
+      this.registration(token, context).revokeUnbound?.();
       throw error;
     }
   }
@@ -346,7 +349,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       await this.codexIpc.bindRuntime(token, owned);
       return {
         server: { name: PWRAGENT_TOOL_NAMESPACE, type: "stdio", ...server },
-        ...this.registration(token, listing, null),
+        ...this.registration(token, context, listing, null),
         revoke,
       };
     } catch {
@@ -355,7 +358,12 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     }
   }
 
-  private registration(token: string, listing?: JobMonitorCatalogListing, transport: "http" | "stdio" | null = "http"): AgentToolRegistration {
+  private registration(
+    token: string,
+    context: AgentToolMcpClientContext,
+    listing?: JobMonitorCatalogListing,
+    transport: "http" | "stdio" | null = "http",
+  ): AgentToolRegistration {
     return {
       ...(listing ? {
         readListedJobMonitorCreation: () => this.jobMonitorListings.get(token) === listing ? listing.enabled : undefined,
@@ -384,6 +392,12 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         this.codexIpc.revoke(token);
         this.jobMonitorListings.delete(token);
       },
+      ...(context.sessionRegistration ? {
+        releaseSessionRegistration: () => {
+          this.contextsByToken.delete(token);
+          this.jobMonitorListings.delete(token);
+        },
+      } : {}),
       bindThread: (threadId) => {
         const normalizedThreadId = threadId.trim();
         const current = this.contextsByToken.get(token);
@@ -400,7 +414,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           previousThreadId: current.threadId ?? null,
           threadId: normalizedThreadId,
         });
-        if (transport) {
+        if (transport && !context.sessionRegistration) {
           const key = boundThreadKey(bound, normalizedThreadId, transport);
           if (!this.tokensByBoundThread.has(key)) this.tokensByBoundThread.set(key, token);
         }
@@ -450,7 +464,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       ...(context.tokenMiserEnabled ? { tokenMiserEnabled: true } : {}),
       ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
     };
-    if (normalizedThreadId) {
+    if (normalizedThreadId && !context.sessionRegistration) {
       const key = boundThreadKey(context, normalizedThreadId, transport);
       const existing = this.tokensByBoundThread.get(key);
       if (existing) {
@@ -460,7 +474,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     }
     const token = randomBytes(32).toString("base64url");
     this.contextsByToken.set(token, normalizedContext);
-    if (normalizedThreadId) {
+    if (normalizedThreadId && !context.sessionRegistration) {
       this.tokensByBoundThread.set(
         boundThreadKey(context, normalizedThreadId, transport),
         token,
@@ -1090,7 +1104,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       request.url ?? "/",
       `http://${LOOPBACK_HOST}:${this.port}`,
     );
-    if (requestUrl.pathname !== MCP_PATH) {
+    const sessionRegistration = requestUrl.pathname === SCOPED_MCP_PATH;
+    if (requestUrl.pathname !== MCP_PATH && !sessionRegistration) {
       writeJsonResponse(response, 404, {
         error: "Not found.",
       });
@@ -1113,6 +1128,11 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const clientContext = token
       && !this.codexStdioTokens.has(token) ? this.contextsByToken.get(token) : undefined;
     if (!token || !clientContext) {
+      if (sessionRegistration) {
+        // Antigravity stops advertising a retired HTTP client after a 404.
+        writeJsonResponse(response, 404, { error: "Not found." });
+        return;
+      }
       response.setHeader("WWW-Authenticate", 'Bearer realm="pwragent-mcp"');
       writeJsonResponse(response, 401, {
         error: "Unauthorized.",

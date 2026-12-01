@@ -4,7 +4,9 @@ import {
   addQuestionnaireImages,
   answerQuestionnaireOption,
   answerQuestionnaireText,
+  buildQuestionnaireResponse,
   canSubmitQuestionnaire,
+  createQuestionnaireState,
   goToNextQuestion,
   goToPreviousQuestion,
   MAX_QUESTIONNAIRE_IMAGES,
@@ -49,6 +51,32 @@ const step = fc.oneof(
 );
 
 describe("questionnaire screenshots (model)", () => {
+  it("switches a revisited exclusive choice to Other when a screenshot is pasted", () => {
+    const initial = createQuestionnaireState({
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread-1", requestId: "input-1",
+        questions: [
+          {
+            id: "color", header: "", question: "Which color?", isOther: true, isSecret: false,
+            options: [{ label: "Red", description: "" }], otherAnswerExclusive: true,
+          },
+          { id: "note", header: "", question: "Any notes?", isOther: true, isSecret: false, options: null },
+        ],
+      },
+    })!;
+    const picked = answerQuestionnaireOption(initial, "A");
+    const revisited = goToPreviousQuestion(goToNextQuestion(picked));
+    const withImage = addQuestionnaireImages(revisited, "color", [
+      { id: "img-1", name: "s.png", mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" },
+    ]);
+    expect(buildQuestionnaireResponse(withImage).answers.color?.answers).toEqual([]);
+    expect(goToNextQuestion(withImage).currentIndex).toBe(1);
+    const literalOther = answerQuestionnaireText(withImage, "Red");
+    expect(buildQuestionnaireResponse(literalOther).answers.color).toEqual({ answers: ["Red"], kind: "text" });
+    expect(buildQuestionnaireResponse(picked).answers.color).toEqual({ answers: ["Red"] });
+  });
+
   it("keeps every screenshot on an Other answer, within the limit, and lets one answer its question", () => {
     fc.assert(
       fc.property(fc.array(step, { minLength: 4, maxLength: 24 }), (steps) => {

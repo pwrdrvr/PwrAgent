@@ -338,8 +338,12 @@ export function getProjectForgeAutomationIndex(): ProjectForgeAutomationIndex {
   return sharedIndex;
 }
 
-/** Tests replace the shared index so settings never leak between cases. */
-export function resetProjectForgeAutomationIndexForTests(): void {
+export function disposeProjectForgeAutomationIndex(): void {
   sharedIndex = undefined;
   setHandsOffLabelRepositories([]);
+}
+
+/** Tests replace the shared index so settings never leak between cases. */
+export function resetProjectForgeAutomationIndexForTests(): void {
+  disposeProjectForgeAutomationIndex();
 }

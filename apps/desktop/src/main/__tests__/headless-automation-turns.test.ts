@@ -36,6 +36,7 @@ function fixture() {
     getClient: () => client,
     resolveThreadEnvironmentCwd: async () => undefined,
     withArchiveWorkspaceWrite: async (_paths, work) => await work(),
+    threadStarts: { admit: async (_identity, start) => await start() },
   }));
   return {
     owner, startThread, startTurn, order, revoke,

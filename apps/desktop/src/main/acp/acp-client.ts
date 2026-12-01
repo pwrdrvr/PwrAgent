@@ -140,6 +140,7 @@ import {
 import type { JsonRpcId } from "@pwrdrvr/agent-transport";
 import {
   inspectAcpMcpPermission,
+  readReportedMcpToolName,
   resolveAntigravityMcpToolTarget,
   type AcpMcpPermissionInspection,
 } from "./acp-mcp-permission.js";
@@ -162,6 +163,7 @@ const SLOW_LOCAL_HISTORY_MS = 100;
 
 export type AcpJsonRpcTransport = {
   readonly disconnected?: boolean;
+  readonly antigravityPlain?: boolean;
   disableReconnect?(): void;
   onDisconnect?(listener: () => void): () => void;
   request(
@@ -262,7 +264,7 @@ export type AcpMcpServerRegistration = {
   managedConnectionsViaGateway?: true;
   managedReviewLedgerAvailable?: true;
   bindThread?: (threadId: string) => Promise<void> | void;
-  release?: () => void;
+  releaseSessionRegistration?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
   readCapabilityOrientation?: () => Promise<string | undefined>;
   /**
@@ -285,7 +287,8 @@ export function mergeMcpServerRegistrations(
   );
   const approvers = present.flatMap((registration) =>
     registration.hostApprovesToolCall ? [registration.hostApprovesToolCall] : []);
-  const releases = present.flatMap((registration) => registration.release ? [registration.release] : []);
+  const releases = present.flatMap((registration) =>
+    registration.releaseSessionRegistration ? [registration.releaseSessionRegistration] : []);
   return {
     servers: present.flatMap((registration) => registration.servers),
     ...(present.some((registration) => registration.managedConnectionsViaGateway)
@@ -296,7 +299,9 @@ export function mergeMcpServerRegistrations(
       : {}),
     readListedJobMonitorCreation: present.find((entry) => entry.readListedJobMonitorCreation)?.readListedJobMonitorCreation,
     readCapabilityOrientation: present.find((entry) => entry.readCapabilityOrientation)?.readCapabilityOrientation,
-    ...(releases.length ? { release: () => { for (const release of releases) release(); } } : {}),
+    ...(releases.length ? {
+      releaseSessionRegistration: () => { for (const release of releases) release(); },
+    } : {}),
     ...(approvers.length ? {
       hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {
         for (const approves of approvers) {
@@ -320,6 +325,27 @@ export function mergeMcpServerRegistrations(
 // starts with `_`, so it cannot collide with a custom ID, which must start
 // with a letter.
 const ACP_MCP_SERVER_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
+const ANTIGRAVITY_MCP_ALIAS_PREFIX = "pwragent-s-";
+
+function canonicalAntigravityMcpCall(call: Record<string, unknown>, alias?: string): Record<string, unknown> {
+  if (!alias) return call;
+  const prefix = `mcp_${alias}_`;
+  const canonical = `mcp_${PWRAGENT_TOOL_NAMESPACE}_`;
+  const replace = (value: unknown, prefixWithVerb: string, canonicalWithVerb: string) =>
+    typeof value === "string" && value.startsWith(prefixWithVerb)
+      ? canonicalWithVerb + value.slice(prefixWithVerb.length)
+      : value;
+  const name = replace(call.name, prefix, canonical);
+  const toolName = replace(call.toolName, prefix, canonical);
+  const title = replace(call.title, `Run ${prefix}`, `Run ${canonical}`);
+  if (name === call.name && toolName === call.toolName && title === call.title) return call;
+  return {
+    ...call,
+    ...(name !== undefined ? { name } : {}),
+    ...(toolName !== undefined ? { toolName } : {}),
+    ...(title !== undefined ? { title } : {}),
+  };
+}
 
 export function acpSafeMcpServerName(name: string): string {
   if (ACP_MCP_SERVER_NAME_PATTERN.test(name)) return name;
@@ -368,9 +394,10 @@ type AcpSessionMcpServers = {
   /** Names a live registration can vouch for. Absent while awaiting reload. */
   registeredNames?: ReadonlySet<string>;
   hostApprovesToolCall?: AcpMcpServerRegistration["hostApprovesToolCall"];
-  release?: AcpMcpServerRegistration["release"];
   managedConnectionsViaGateway?: true;
   readCapabilityOrientation?: AcpMcpServerRegistration["readCapabilityOrientation"];
+  alias?: string;
+  release?: () => void;
 };
 
 export type AcpPromptContentBlock =
@@ -400,6 +427,11 @@ type AcpRolloutStoreLike = {
     backendId: AcpBackendId;
     sessionId: string;
   }): AcpRolloutRecord[];
+  /** Reads without blocking the event loop; `readUpdates` stands in when absent. */
+  readUpdatesAsync?(params: {
+    backendId: AcpBackendId;
+    sessionId: string;
+  }): Promise<AcpRolloutRecord[]>;
 };
 
 type AcpPromptSteerHandoff = {
@@ -466,6 +498,15 @@ type AcpHydratedSessionHistory = {
   isComplete: boolean;
   hasReplay?: boolean;
   antigravityReplayPrompts?: AcpReplayPromptIdentity[];
+  terminalSnapshots?: Map<string, Record<string, unknown>>;
+};
+
+type AcpEmbeddedTerminalBinding = {
+  toolCallId: string;
+  terminalIds: Set<string>;
+  title?: string;
+  kind?: string;
+  lastPersistedFingerprint?: string;
 };
 
 type AcpSessionUpdateEvent = {
@@ -493,6 +534,7 @@ export type AcpAgentClientOptions = {
   backendId: AcpBackendId;
   agentDisplayName?: string;
   antigravityFullAccess?: boolean;
+  antigravityWorkspaceCwd?: string;
   /** Process-level execution mode enforced by launch flags (e.g. Grok multi-slot). */
   processExecutionMode?: ThreadExecutionMode;
   assertSessionOwner?: (sessionId: string) => void;
@@ -626,18 +668,24 @@ export class AcpAgentClient {
    * can still be open here if mode confirmation and cleanup both failed.
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
+  /** Continue capped sweeps past sessions already inspected in this round. */
+  private idleSessionScan?: MapIterator<string>;
   /**
    * The session/load or resume each session is waiting on, including an
    * idle-closed session's reopen with transcript replay. Overlapping callers
    * wait for it instead of replaying the transcript a second time.
    */
   private readonly sessionLoadsInFlight = new Map<string, Promise<unknown>>();
+  /** Counts closes and deletes per session, so a waiter can tell one happened. */
+  private readonly sessionCloseGenerations = new Map<string, number>();
   /**
    * Helper sessions that session/load cannot rebuild as they were created:
    * session/new carried an agent profile in `_meta`, or no MCP servers, and
    * session/load would bring back neither. They are never idle-closed.
    */
   private readonly sessionsWithoutFaithfulReload = new Set<string>();
+  /** Throwaway command probes whose explicit close needs another attempt. */
+  private readonly pendingCommandDiscoveryCloses = new Set<string>();
   private readonly pendingManagedReviewSessions = new Set<string>();
   /** The `agentToolCatalogKey` each session's MCP servers started under, by app session id. */
   private readonly sessionAgentToolCatalogKeys = new Map<string, string>();
@@ -655,29 +703,9 @@ export class AcpAgentClient {
   private readonly dialect: AcpDialect;
   private readonly clientTerminals: AcpClientTerminalHost;
   /** Maps `${sessionId}\0${terminalId}` to the bound tool call referencing it via ToolCallContent::Terminal. */
-  private readonly embeddedTerminalToolCalls = new Map<
-    string,
-    {
-      sessionId: string;
-      toolCallId: string;
-      terminalIds: string[];
-      title?: string;
-      kind?: string;
-      lastPersistedFingerprint?: string;
-    }
-  >();
+  private readonly embeddedTerminalToolCalls = new Map<string, AcpEmbeddedTerminalBinding>();
   /** Maps `${sessionId}\0${toolCallId}` to the shared embedded-terminal binding for incremental updates. */
-  private readonly embeddedToolCallBindings = new Map<
-    string,
-    {
-      sessionId: string;
-      toolCallId: string;
-      terminalIds: string[];
-      title?: string;
-      kind?: string;
-      lastPersistedFingerprint?: string;
-    }
-  >();
+  private readonly embeddedToolCallBindings = new Map<string, AcpEmbeddedTerminalBinding>();
   private readonly mcpBridge?: AcpMcpBridge;
   private readonly sessionFsHandlers = new Map<string, AcpClientRequestHandler>();
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
@@ -722,7 +750,11 @@ export class AcpAgentClient {
       ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
     });
     this.clientTerminals.setOnTerminalChange((event) => {
-      this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
+      if (event.kind === "evict") {
+        this.forgetEmbeddedTerminal(event.sessionId, event.terminalId);
+      } else {
+        this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
+      }
     });
     this.mcpBridge = options.mcpBridge;
     this.normalizerOptions = acpSessionReplayNormalizerOptions(options.backendId);
@@ -1238,7 +1270,23 @@ export class AcpAgentClient {
     }
   }
 
-  private async closeOwnedSession(sessionId: string, retainMcpGrants = false): Promise<boolean> {
+  async closeCommandDiscoverySession(sessionId: string): Promise<void> {
+    this.options.assertSessionOwner?.(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
+    try {
+      if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
+        this.normalizers.delete(sessionId);
+        this.sessionCloseGenerations.delete(sessionId);
+      }
+    } catch (error) {
+      if (this.options.antigravityWorkspaceCwd && !this.disposed && this.ownsSession(sessionId)) {
+        this.pendingCommandDiscoveryCloses.add(sessionId);
+      }
+      throw error;
+    }
+  }
+
+  private async closeOwnedSession(sessionId: string, retainMcpGrants = false, timeoutMs?: number): Promise<boolean> {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
     if (!protocolSessionId) return true;
     if (!this.supportsSessionClose()) return false;
@@ -1247,7 +1295,7 @@ export class AcpAgentClient {
       await idleClosed?.closed;
       // An idle close already released it, unless a request reloaded it.
       if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
-        await this.options.transport.request("session/close", { sessionId: protocolSessionId });
+        await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
       }
       await this.cleanupSessionClientHosts(sessionId);
       this.loadedSessionCwds.delete(protocolSessionId);
@@ -1314,19 +1362,42 @@ export class AcpAgentClient {
     const isIdle = (sessionId: string): boolean =>
       this.sessionIsIdle(sessionId, params.idleMs)
       && params.isSessionBusy?.(sessionId) !== true;
-    const sessions = params.sessionId === undefined
-      ? [...this.loadedSessionCwds.keys()].map((protocolSessionId) => this.appSessionIdFor(protocolSessionId))
-      : [params.sessionId];
-    const candidates = sessions
-      .filter(isIdle)
-      .slice(0, params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT);
-    if (candidates.length === 0) return [];
+    const limit = params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT;
+    const candidates: string[] = [];
+    let commandProbe: string | undefined;
+    if (params.sessionId !== undefined) {
+      if (limit > 0 && isIdle(params.sessionId)) candidates.push(params.sessionId);
+    } else if (limit > 0) {
+      const scan = this.idleSessionScan ??= this.loadedSessionCwds.keys();
+      while (candidates.length < limit) {
+        const next = scan.next();
+        if (next.done) {
+          this.idleSessionScan = undefined;
+          break;
+        }
+        const sessionId = this.appSessionIdFor(next.value);
+        if (isIdle(sessionId)) candidates.push(sessionId);
+      }
+      // Retry one failed probe per sweep. It never needs to be reloaded and
+      // does not consume a slot in the ordinary idle-session close budget.
+      commandProbe = this.pendingCommandDiscoveryCloses.values().next().value;
+    }
+    if (candidates.length === 0 && commandProbe === undefined) return [];
     const closed = await this.withOperation(async () => {
       const released: string[] = [];
       for (const sessionId of candidates) {
         // A request may have touched it while an earlier close ran.
         if (!isIdle(sessionId)) continue;
         if (await this.closeIdleSession(sessionId)) released.push(sessionId);
+      }
+      if (commandProbe !== undefined) {
+        await this.closeCommandDiscoverySession(commandProbe).catch((error: unknown) => {
+          acpClientLog.warn("ACP command discovery session close failed during idle sweep", {
+            backendId: this.options.backendId,
+            sessionId: commandProbe,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       }
       return released;
     });
@@ -1505,11 +1576,13 @@ export class AcpAgentClient {
   }
 
   private forgetSessionActivity(sessionId: string, retainMcpGrants: boolean): void {
+    this.sessionCloseGenerations.set(sessionId, (this.sessionCloseGenerations.get(sessionId) ?? 0) + 1);
     this.sessionLastActivityAt.delete(sessionId);
     this.sessionContextFill.delete(sessionId);
     this.idleClosedSessions.delete(sessionId);
     this.pendingPermissionRequests.delete(sessionId);
     this.sessionsWithoutFaithfulReload.delete(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
     this.retireManagedReviewSession(sessionId);
     this.managedReviewLedgerSessions.delete(sessionId);
     this.managedReviewLedgerToolCalls.delete(sessionId);
@@ -1572,6 +1645,7 @@ export class AcpAgentClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    for (const servers of this.sessionMcpServers.values()) servers.release?.();
     this.wakeIdleOperationWaiter();
     this.options.rolloutStore?.flushAll?.();
     this.unsubscribe?.();
@@ -1591,7 +1665,9 @@ export class AcpAgentClient {
     this.sessionContextFill.clear();
     this.pendingPermissionRequests.clear();
     this.idleClosedSessions.clear();
+    this.idleSessionScan = undefined;
     this.sessionsWithoutFaithfulReload.clear();
+    this.pendingCommandDiscoveryCloses.clear();
     this.pendingManagedReviewSessions.clear();
     this.managedReviewLedgerSessions.clear();
     this.managedReviewLedgerToolCalls.clear();
@@ -1609,7 +1685,6 @@ export class AcpAgentClient {
     this.grokBackgroundSessions.clear();
     this.antigravityBackgroundCommands.clear();
     this.sessionAgentToolCatalogKeys.clear();
-    for (const registration of this.sessionMcpServers.values()) registration.release?.();
     this.sessionMcpServers.clear();
     this.sessionMcpToolGrants.clear();
     this.sessionNotificationQueues.clear();
@@ -2058,6 +2133,7 @@ export class AcpAgentClient {
     const rolloutStore = this.options.rolloutStore;
     if (handoff && !rolloutStore) throw new Error("The ACP rollout store is unavailable for workspace handoff.");
     const cwd = params.cwd ?? process.cwd();
+    this.assertAntigravityWorkspace(cwd, params.additionalDirectories);
     // Read before the servers are built, so a change meanwhile reads as stale.
     const agentToolCatalogKey = this.options.agentToolCatalogKey?.();
     const jobMonitorCreationEnabled = this.jobMonitorCatalogRefreshSupported
@@ -2078,7 +2154,7 @@ export class AcpAgentClient {
           defaultMcpRegistration,
           typeof additional === "function" ? await additional() : additional,
         );
-    const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+    const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     const orientation = this.supportsAntigravitySystemPromptAppend
       ? await mcpRegistration.readCapabilityOrientation?.()
       : undefined;
@@ -2091,7 +2167,7 @@ export class AcpAgentClient {
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
-      mcpRegistration.release?.();
+      mcpRegistration.releaseSessionRegistration?.();
       // A failed publication must never replace the provider's error.
       await this.options.onSessionStartError?.(error).catch(() => undefined);
       throw error;
@@ -2105,7 +2181,7 @@ export class AcpAgentClient {
           ? record.session_id
           : undefined;
     if (!sessionId) {
-      mcpRegistration.release?.();
+      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("ACP session/new did not return a session id");
     }
     const appSessionId = params.sessionId ?? sessionId;
@@ -2132,7 +2208,7 @@ export class AcpAgentClient {
           },
         });
       } catch (error) {
-        mcpRegistration.release?.();
+        mcpRegistration.releaseSessionRegistration?.();
         await this.options.transport.request("session/close", { sessionId }, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)
           .catch((closeError: unknown) => acpClientLog.warn("Could not close an unbound Antigravity session", {
             sessionId, error: closeError instanceof Error ? closeError.message : String(closeError),
@@ -2294,7 +2370,13 @@ export class AcpAgentClient {
     this.rememberSessionIds(storedMetadata);
     // A forced reload keeps the session marked loaded while its replay fills
     // a fresh normalizer, so the fast path below must not read it mid-load.
+    const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
     await this.waitForSessionLoad(metadata.sessionId);
+    // Closed or deleted while this waited: show what is held, without
+    // loading the session again.
+    if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+      return this.replayForSessionMetadata(storedMetadata);
+    }
     // Showing an idle-closed session needs no reload; the next request
     // reloads it.
     if (
@@ -2323,7 +2405,7 @@ export class AcpAgentClient {
           : {}),
       });
     } else {
-      this.hydrateSessionFromHistory(storedMetadata);
+      await this.hydrateSessionFromHistory(storedMetadata);
     }
     return this.replayForSessionMetadata(
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
@@ -2452,6 +2534,21 @@ export class AcpAgentClient {
         : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
+    const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
+    // A suppressed reload of an idle-closed session joins its reopen below,
+    // which also notices a delete made meanwhile.
+    if (
+      inFlight
+      && (options.suppressTranscriptReplay === false || !this.idleClosedSessions.has(metadata.sessionId))
+    ) {
+      // A second session/load would replay the transcript into the same
+      // normalizer again. Wait for the first, then decide against its result.
+      const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
+      await inFlight.catch(() => undefined);
+      // Closed or deleted while this waited: loading it again would revive it.
+      if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) return undefined;
+      return await this.ensureSessionOperation(metadata, options, control);
+    }
     if (this.idleClosedSessions.has(metadata.sessionId)) {
       this.options.store.upsertSession(metadata);
       if (options.suppressTranscriptReplay === false) {
@@ -2460,6 +2557,14 @@ export class AcpAgentClient {
         await this.trackSessionLoad(
           metadata.sessionId,
           this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+            if (!this.idleClosedSessions.has(metadata.sessionId)) {
+              // Another reopen finished while local history was read, and the
+              // overlay has set its normalizer aside. Replay into this one, as
+              // a reopen does after waiting on a suppressed one. (A close or
+              // delete meanwhile already ended the overlay.)
+              await this.loadSessionFromAgent(hydratedMetadata, options);
+              return;
+            }
             await this.reopenIdleClosedSession(metadata.sessionId, {
               ...options,
               metadata: hydratedMetadata,
@@ -2473,13 +2578,6 @@ export class AcpAgentClient {
         });
       }
       return;
-    }
-    const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
-    if (inFlight) {
-      // A second session/load would replay the transcript into the same
-      // normalizer again. Wait for the first, then decide against its result.
-      await inFlight.catch(() => undefined);
-      return await this.ensureSessionOperation(metadata, options, control);
     }
     const canReloadOrResume = this.canReloadOrResumeSession();
     if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
@@ -2524,17 +2622,25 @@ export class AcpAgentClient {
       hydratedMetadata: AcpSessionMetadata,
       replay: { transcriptReplayRequired: boolean },
     ) => Promise<T>,
-  ): Promise<T> {
+  ): Promise<T | undefined> {
     const historyStartedAt = performance.now();
-    const localHistory = this.hydrateSessionFromHistory(metadata);
+    const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
+    const localHistory = await this.hydrateSessionFromHistory(metadata);
     const historyMs = Math.round(performance.now() - historyStartedAt);
     if (historyMs >= SLOW_LOCAL_HISTORY_MS) {
-      // A synchronous rollout read on the main process, before the load is sent.
+      // The rollout read and replay, before the load is sent. The read yields
+      // to the event loop, so this is elapsed time, not time the process was
+      // blocked.
       acpClientLog.info("acp_session_local_history_slow", {
         backendId: this.options.backendId,
         sessionId: metadata.sessionId,
         elapsedMs: historyMs,
       });
+    }
+    // Closed or deleted while local history was read: keep showing it, but
+    // do not load the session into the agent again.
+    if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+      return undefined;
     }
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =
@@ -2597,6 +2703,12 @@ export class AcpAgentClient {
       || (!localHistory.isComplete && sessionLoadReplay !== undefined);
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
+    }
+    if (providerReplayedUsableHistory && localHistory.terminalSnapshots) {
+      const normalizer = this.normalizerFor(metadata.sessionId);
+      for (const [toolCallId, snapshot] of localHistory.terminalSnapshots) {
+        normalizer.overlayClientTerminalSnapshot(toolCallId, snapshot);
+      }
     }
     return loadResult;
   }
@@ -3374,7 +3486,7 @@ export class AcpAgentClient {
   private applySessionUpdate(params: Record<string, unknown>): void {
     const protocolSessionId =
       typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const update = withAcpSessionUpdateEnvelopeMetadata(
+    let update = withAcpSessionUpdateEnvelopeMetadata(
       asRecord(params.update),
       asRecord(params._meta),
     );
@@ -3382,6 +3494,9 @@ export class AcpAgentClient {
       return;
     }
     const optionUpdateKind = readUpdateKind(update);
+    if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
+      update = canonicalAntigravityMcpCall(update, this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias);
+    }
     if (
       optionUpdateKind === "config_option_update"
       || optionUpdateKind === "model_changed"
@@ -3562,14 +3677,19 @@ export class AcpAgentClient {
         touchActivity: !fromSessionLoad,
       });
     }
-    const resolvedUpdate =
-      updateKind === "tool_call" || updateKind === "tool_call_update" || updateKind === "terminal"
+    // Historical terminal references belong to provider replay and the rollout
+    // overlay. They must never change another turn's live terminal bindings.
+    const { update: resolvedUpdate, lateTerminalId } =
+      !fromSessionLoad && (updateKind === "tool_call" || updateKind === "tool_call_update" || updateKind === "terminal")
         ? this.bindAndEnrichEmbeddedTerminals(sessionId, update)
-        : update;
+        : { update };
     // PwrAgent already saved the original prompt before sending it. The
     // provider echo can contain the index and belongs only in the live filter.
     if (!fromSessionLoad && !(activeTurn?.sentAgentMemory && updateKind === "user_message_chunk")) {
       this.appendHistoryUpdate(sessionId, receivedAt, resolvedUpdate);
+    }
+    if (lateTerminalId) {
+      this.publishEmbeddedTerminalUpdate(sessionId, lateTerminalId, "bind");
     }
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = activeTurn
@@ -3753,13 +3873,22 @@ export class AcpAgentClient {
       return permissionQuestion.formatPermissionOutcome(answers);
     }
 
-    const toolCall = asRecord(params.toolCall) ?? {};
     const servers = appSessionId ? this.sessionMcpServers.get(appSessionId) : undefined;
+    const reportedToolCall = asRecord(params.toolCall) ?? {};
+    const reportedName = readReportedMcpToolName(reportedToolCall);
+    const registeredAlias = servers?.alias && reportedName?.startsWith(`mcp_${servers.alias}_`) ? servers.alias : undefined;
+    const toolCall = canonicalAntigravityMcpCall(reportedToolCall, registeredAlias);
+    if (this.options.antigravityWorkspaceCwd && !registeredAlias
+      && reportedName?.startsWith(`mcp_${ANTIGRAVITY_MCP_ALIAS_PREFIX}`)) {
+      return cancelledPermissionOutcome();
+    }
     const mcpInspection = inspectAcpMcpPermission({
       backendId: this.options.backendId,
       requesterName: this.approvalRequesterName,
       toolCall,
-      servers,
+      // A native MCP config can also contain a server named pwragent. Only
+      // the registration this session supplied may use the host's approvals.
+      servers: servers?.alias && !registeredAlias ? undefined : servers,
     });
     let permissionOptions = readPermissionOptions(params.options, this.dialect);
     if (mcpInspection?.isWrapper) {
@@ -4083,104 +4212,65 @@ export class AcpAgentClient {
   private bindAndEnrichEmbeddedTerminals(
     sessionId: string,
     update: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const terminalIds = extractAcpToolCallTerminalIds(update);
-    if (terminalIds.length === 0) {
-      return update;
-    }
+  ): { update: Record<string, unknown>; lateTerminalId?: string } {
+    const terminalIds = extractAcpToolCallTerminalIds(update)
+      .filter((terminalId) => this.clientTerminals.hasRetainedTerminal(sessionId, terminalId));
+    if (terminalIds.length === 0) return { update };
+
     const toolCallId = readAcpToolCallId(update);
-    const title = typeof update.title === "string" && update.title.trim()
-      ? update.title.trim()
-      : undefined;
-    const kind = typeof update.kind === "string" && update.kind.trim()
-      ? update.kind.trim()
-      : undefined;
-    let sharedBinding:
-      | {
-          sessionId: string;
-          toolCallId: string;
-          terminalIds: string[];
-          title?: string;
-          kind?: string;
-          lastPersistedFingerprint?: string;
-        }
-      | undefined;
+    const newlyBound = new Set<string>();
+    let boundTerminalIds = terminalIds;
     if (toolCallId) {
-      // Share one mutable binding object across all terminalIds belonging to
-      // the same tool call so multi-terminal tool calls keep every sibling
-      // terminal's output intact across incremental tool_call_update events
-      // and later live/exit/release updates.
       const toolCallKey = `${sessionId}\0${toolCallId}`;
-      sharedBinding = this.embeddedToolCallBindings.get(toolCallKey);
-      if (!sharedBinding) {
-        for (const terminalId of terminalIds) {
-          const candidate = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
-          if (candidate && candidate.toolCallId === toolCallId) {
-            sharedBinding = candidate;
-            break;
-          }
-        }
-      }
-      if (!sharedBinding) {
-        sharedBinding = {
-          sessionId,
-          toolCallId,
-          terminalIds: [],
-          title,
-          kind,
-        };
-      } else {
-        if (title) sharedBinding.title = title;
-        if (kind) sharedBinding.kind = kind;
-      }
+      const binding: AcpEmbeddedTerminalBinding = this.embeddedToolCallBindings.get(toolCallKey)
+        ?? { toolCallId, terminalIds: new Set<string>() };
+      if (typeof update.title === "string" && update.title.trim()) binding.title = update.title.trim();
+      if (typeof update.kind === "string" && update.kind.trim()) binding.kind = update.kind.trim();
       for (const terminalId of terminalIds) {
-        if (!sharedBinding.terminalIds.includes(terminalId)) {
-          sharedBinding.terminalIds.push(terminalId);
-        }
+        if (binding.terminalIds.has(terminalId)) continue;
+        this.forgetEmbeddedTerminal(sessionId, terminalId);
+        this.embeddedTerminalToolCalls.set(`${sessionId}\0${terminalId}`, binding);
+        binding.terminalIds.add(terminalId);
+        newlyBound.add(terminalId);
       }
-      this.embeddedToolCallBindings.delete(toolCallKey);
-      this.embeddedToolCallBindings.set(toolCallKey, sharedBinding);
-      while (this.embeddedToolCallBindings.size > 128) {
-        const oldestToolCallKey = this.embeddedToolCallBindings.keys().next().value;
-        if (typeof oldestToolCallKey !== "string") break;
-        const evicted = this.embeddedToolCallBindings.get(oldestToolCallKey);
-        this.embeddedToolCallBindings.delete(oldestToolCallKey);
-        if (evicted) {
-          for (const evictedTerminalId of evicted.terminalIds) {
-            const termKey = `${evicted.sessionId}\0${evictedTerminalId}`;
-            if (this.embeddedTerminalToolCalls.get(termKey) === evicted) {
-              this.embeddedTerminalToolCalls.delete(termKey);
-            }
-          }
-        }
-      }
-      for (const terminalId of sharedBinding.terminalIds) {
-        const key = `${sessionId}\0${terminalId}`;
-        this.embeddedTerminalToolCalls.delete(key);
-        this.embeddedTerminalToolCalls.set(key, sharedBinding);
-        while (this.embeddedTerminalToolCalls.size > 128) {
-          const oldest = this.embeddedTerminalToolCalls.keys().next().value;
-          if (typeof oldest !== "string") break;
-          this.embeddedTerminalToolCalls.delete(oldest);
-        }
-      }
+      // The terminal host removes IDs as it evicts released terminals, so
+      // sibling lookups are bounded by the retained terminals.
+      this.embeddedToolCallBindings.set(toolCallKey, binding);
+      boundTerminalIds = [...binding.terminalIds];
     }
-    return enrichAcpToolUpdateWithTerminalSnapshots(
+
+    let lateTerminalId: string | undefined;
+    const enriched = enrichAcpToolUpdateWithTerminalSnapshots(
       update,
-      (terminalId) =>
-        this.clientTerminals.readRetainedTerminal(
+      (terminalId) => {
+        const snapshot = this.clientTerminals.readRetainedTerminal(
           sessionId,
           terminalId,
           MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
-        ),
-      sharedBinding?.terminalIds,
+        );
+        if (snapshot?.exitStatus && newlyBound.has(terminalId)) lateTerminalId ??= terminalId;
+        return snapshot;
+      },
+      boundTerminalIds,
     );
+    return { update: enriched, lateTerminalId };
+  }
+
+  private forgetEmbeddedTerminal(sessionId: string, terminalId: string): void {
+    const key = `${sessionId}\0${terminalId}`;
+    const binding = this.embeddedTerminalToolCalls.get(key);
+    if (!binding) return;
+    this.embeddedTerminalToolCalls.delete(key);
+    binding.terminalIds.delete(terminalId);
+    if (binding.terminalIds.size === 0) {
+      this.embeddedToolCallBindings.delete(`${sessionId}\0${binding.toolCallId}`);
+    }
   }
 
   private publishEmbeddedTerminalUpdate(
     sessionId: string,
     terminalId: string,
-    changeKind: "output" | "exit" | "release",
+    changeKind: "output" | "exit" | "release" | "bind",
   ): void {
     const binding = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
     if (!binding) {
@@ -4200,7 +4290,7 @@ export class AcpAgentClient {
       toolCallId: binding.toolCallId,
       ...(binding.title ? { title: binding.title } : {}),
       kind: binding.kind ?? "execute",
-      content: binding.terminalIds.map((id) => ({ type: "terminal", terminalId: id })),
+      content: Array.from(binding.terminalIds, (id) => ({ type: "terminal", terminalId: id })),
     };
     const enriched = enrichAcpToolUpdateWithTerminalSnapshots(
       baseUpdate,
@@ -4214,9 +4304,9 @@ export class AcpAgentClient {
             ),
     );
     // Stream live output updates only to the in-memory normalizer & UI. Persist
-    // to rollout history only at terminal exit/release boundaries (deduplicated
-    // so an immediate exit+release does not double-write the same snapshot).
-    if (changeKind === "exit" || changeKind === "release") {
+    // to rollout history when a terminal settles or is first referenced after
+    // settling. An unchanged release must also leave newer live updates alone.
+    if (changeKind !== "output") {
       const fingerprint = JSON.stringify([
         enriched.command ?? null,
         enriched.cwd ?? null,
@@ -4224,11 +4314,26 @@ export class AcpAgentClient {
         enriched.status ?? null,
         enriched.output ?? null,
       ]);
-      if (binding.lastPersistedFingerprint !== fingerprint) {
-        binding.lastPersistedFingerprint = fingerprint;
-        this.appendHistoryUpdate(sessionId, receivedAt, enriched);
+      if (binding.lastPersistedFingerprint === fingerprint) {
+        return;
       }
+      // A verified replay can replace provider history. The terminal
+      // belongs to this client, so keep its snapshot independently.
+      this.options.rolloutStore?.appendUpdate({
+        backendId: this.options.backendId,
+        sessionId,
+        receivedAt,
+        // If the reference arrived after exit, the provider update just
+        // established the tool status. Persist only the terminal fields.
+        update: this.managedReviewRolloutUpdate(
+          sessionId,
+          changeKind === "bind" ? { ...enriched, status: undefined } : enriched,
+        ),
+        clientTerminalSnapshot: true,
+      });
+      binding.lastPersistedFingerprint = fingerprint;
     }
+    if (changeKind === "bind") return;
     const replay = this.normalizerFor(sessionId).apply({
       sessionId,
       update: enriched,
@@ -4654,9 +4759,9 @@ export class AcpAgentClient {
     };
   }
 
-  private hydrateSessionFromHistory(
+  private async hydrateSessionFromHistory(
     metadata: AcpSessionMetadata,
-  ): AcpHydratedSessionHistory {
+  ): Promise<AcpHydratedSessionHistory> {
     if (!this.options.rolloutStore) {
       return { isComplete: false };
     }
@@ -4666,10 +4771,19 @@ export class AcpAgentClient {
     let hasTranscriptHistory = false;
     let hasMetadataOnlyPromptRecords = false;
     const replayPrompts: AcpReplayPromptIdentity[] = [];
-    const { current: records } = this.workspaceHistory(metadata);
+    let terminalSnapshots: Map<string, Record<string, unknown>> | undefined;
+    const { current: records } = await this.workspaceHistoryAsync(metadata);
     for (const record of records) {
       if (isPwrAgentSyntheticAcpUpdate(record.update)) {
         continue;
+      }
+      if (record.clientTerminalSnapshot === true) {
+        const toolCallId = readAcpToolCallId(record.update);
+        if (!toolCallId) continue;
+        (terminalSnapshots ??= new Map()).set(toolCallId, record.update);
+        // In a local fallback, preserve the snapshot's position among tool
+        // updates. A snapshot alone cannot stand in for provider history.
+        if (!normalizer.hasToolActivity(toolCallId)) continue;
       }
       const kind = readUpdateKind(record.update);
       if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
@@ -4699,6 +4813,7 @@ export class AcpAgentClient {
         && replay.threadStatus === "idle",
       hasReplay,
       antigravityReplayPrompts: needsPromptReplayOverlay ? replayPrompts : undefined,
+      terminalSnapshots,
     };
   }
 
@@ -4707,6 +4822,18 @@ export class AcpAgentClient {
       backendId: this.options.backendId,
       sessionId: metadata.sessionId,
     }) ?? [], metadata.antigravityWorkspaceRebound ? protocolSessionIdForMetadata(metadata) : undefined);
+  }
+
+  private async workspaceHistoryAsync(metadata: AcpSessionMetadata) {
+    const store = this.options.rolloutStore;
+    const params = { backendId: this.options.backendId, sessionId: metadata.sessionId };
+    const records = store?.readUpdatesAsync
+      ? await store.readUpdatesAsync(params)
+      : store?.readUpdates(params) ?? [];
+    return acpWorkspaceHistory(
+      records,
+      metadata.antigravityWorkspaceRebound ? protocolSessionIdForMetadata(metadata) : undefined,
+    );
   }
 
   private markSessionHasConversationHistory(
@@ -4756,12 +4883,28 @@ export class AcpAgentClient {
     result: unknown;
     privateMode?: boolean;
   }): BackendAcpRuntimeCapabilities | undefined {
-    const runtimeCapabilities = normalizeAcpRuntimeCapabilities({
+    let initialize = this.runtimeCapabilities;
+    if (this.options.antigravityWorkspaceCwd && this.options.transport.antigravityPlain !== true
+      && params.source === "initialize" && initialize?.agentCapabilities) {
+      // The worker fallback must discover HTTP again from this executable.
+      initialize = { ...initialize, agentCapabilities: { ...initialize.agentCapabilities, mcp: undefined } };
+    }
+    let runtimeCapabilities = normalizeAcpRuntimeCapabilities({
       value: params.result,
       now: this.now(),
       source: params.source,
-      initialize: this.runtimeCapabilities,
+      initialize,
     });
+    if (runtimeCapabilities && this.options.antigravityWorkspaceCwd
+      && this.options.transport.antigravityPlain === true && this.dialect.plainHttpMcp) {
+      runtimeCapabilities = {
+        ...runtimeCapabilities,
+        agentCapabilities: {
+          ...runtimeCapabilities.agentCapabilities,
+          mcp: { ...runtimeCapabilities.agentCapabilities?.mcp, http: true },
+        },
+      };
+    }
     if (runtimeCapabilities) {
       const previous = this.runtimeCapabilities;
       // Keep the menu for model and option writes, but never carry a private
@@ -4886,6 +5029,11 @@ export class AcpAgentClient {
     }
     const loadStartedAt = performance.now();
     const cwd = metadata.cwd ?? process.cwd();
+    const additionalDirectories =
+      options.additionalDirectories
+      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
+      ?? metadata.additionalDirectories;
+    this.assertAntigravityWorkspace(cwd, additionalDirectories);
     const protocolSessionId = protocolSessionIdForMetadata(metadata);
     const agentToolCatalogKey = this.options.agentToolCatalogKey?.();
     const jobMonitorCreationEnabled = this.jobMonitorCatalogRefreshSupported
@@ -4909,11 +5057,7 @@ export class AcpAgentClient {
       suppressTranscriptReplay: options.suppressTranscriptReplay === true,
       restoringAntigravityMode: Boolean(mode),
     };
-    const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
-    const additionalDirectories =
-      options.additionalDirectories
-      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
-      ?? metadata.additionalDirectories;
+    const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     if (additionalDirectories?.length) {
       this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
     } else {
@@ -4982,10 +5126,8 @@ export class AcpAgentClient {
         modeConfirmMs = performance.now() - requestStartedAt - requestMs;
       }
       loaded = true;
-    } catch (error) {
-      mcpRegistration.release?.();
-      throw error;
     } finally {
+      if (!loaded) mcpRegistration.releaseSessionRegistration?.();
       this.loadingSessions.delete(protocolSessionId);
       if (requestSent) {
         acpClientLog.info("acp_session_load_timing", {
@@ -5119,12 +5261,32 @@ export class AcpAgentClient {
     }
   }
 
+  private assertAntigravityWorkspace(cwd: string, additionalDirectories: readonly string[] | undefined): void {
+    const scope = this.options.antigravityWorkspaceCwd;
+    if (scope && (path.resolve(cwd) !== scope || additionalDirectories?.length)) {
+      throw new Error("The Antigravity process cannot open a session outside its workspace.");
+    }
+  }
+
+  private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
+    const servers = toAcpMcpServerWireConfigs(registration.servers);
+    if (this.options.transport.antigravityPlain !== true || !registration.releaseSessionRegistration) return servers;
+    return servers.map((server) => {
+      if (server.name !== PWRAGENT_TOOL_NAMESPACE || !("type" in server) || server.type !== "http") return server;
+      const identity = createHash("sha256").update(JSON.stringify(server)).digest("hex").slice(0, 16);
+      return { ...server, name: ANTIGRAVITY_MCP_ALIAS_PREFIX + identity };
+    });
+  }
+
   private rememberSessionMcpServers(
     sessionId: string,
     registration: AcpMcpServerRegistration,
     wireConfigs: ReadonlyArray<{ name: string }>,
   ): void {
-    const agentNames = wireConfigs.map((server) => server.name);
+    const alias = registration.releaseSessionRegistration
+      ? wireConfigs.find((server) => server.name.startsWith(ANTIGRAVITY_MCP_ALIAS_PREFIX))?.name
+      : undefined;
+    const agentNames = wireConfigs.map((server) => server.name === alias ? PWRAGENT_TOOL_NAMESPACE : server.name);
     const sent = new Set(agentNames);
     // A grant names a tool as the agent flattened it. When the servers behind
     // those names change, the same name can reach a different server.
@@ -5135,6 +5297,8 @@ export class AcpAgentClient {
     }
     this.sessionMcpServers.set(sessionId, {
       agentNames,
+      alias,
+      release: registration.releaseSessionRegistration,
       ...(registration.managedConnectionsViaGateway ? { managedConnectionsViaGateway: true } : {}),
       readCapabilityOrientation: registration.readCapabilityOrientation,
       registeredNames: new Set(registration.servers
@@ -5143,7 +5307,6 @@ export class AcpAgentClient {
       ...(registration.hostApprovesToolCall
         ? { hostApprovesToolCall: registration.hostApprovesToolCall }
         : {}),
-      ...(registration.release ? { release: registration.release } : {}),
     });
   }
 

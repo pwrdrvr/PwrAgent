@@ -1765,7 +1765,9 @@ function wrapShellCommand(
     ...(processMarker ? [`: ${processMarker}`] : []),
     command,
     ...(captureEnvPath
-      ? [`{ /usr/bin/env || /bin/env || env; } > ${quoteShellArg(captureEnvPath)} || true`]
+      // A setup export must not make the snapshot process try to load a library.
+      // The subshell keeps these changes scoped to capture.
+      ? [`(unset DYLD_INSERT_LIBRARIES LD_PRELOAD; /usr/bin/env || /bin/env || env) > ${quoteShellArg(captureEnvPath)} || true`]
       : []),
   ].join("\n");
 }
