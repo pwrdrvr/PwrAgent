@@ -22,10 +22,14 @@ it("protects the actual launch boundary across callers and leaves process slots 
     return startGit(...args);
   });
   const controller = new AbortController();
-  const options = { purpose: "stack-checkout", stackCheckoutSource: "sidebar", signal: controller.signal } as const;
+  const options = {
+    purpose: "stack-checkout", stackCheckoutSource: "sidebar", sidebarObservation: { id: 1, backend: "all" }, signal: controller.signal,
+  } as const;
   const run = () => runPrMetadataGit(process.cwd(), ["--version"], options, { signal: controller.signal });
   await run();
-  await runGitCommand(process.cwd(), ["--version"], options);
+  await runGitCommand(process.cwd(), ["--version"], {
+    ...options, sidebarObservation: { id: 2, backend: "codex" }, stackCheckoutOperation: "verification",
+  });
 
   const blocked = Promise.allSettled(Array.from({ length: 10 }, run));
   try {
@@ -33,7 +37,8 @@ it("protects the actual launch boundary across callers and leaves process slots 
     await runPrMetadataGit(process.cwd(), ["--version"], { ...options, stackCheckoutSource: "selected-detail" });
     expect.soft(start.mock.calls.map(([, , , source]) => source)).toEqual(["sidebar", "sidebar", "selected-detail"]);
     expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      source: "sidebar", startedByOperation: { discovery: 2 }, waitingFor: "discovery",
+      source: "sidebar", startedByOperation: { discovery: 1, verification: 1 }, waitingFor: "discovery",
+      observations: 2, observation: 1, backend: "all",
     }));
   } finally {
     controller.abort();
@@ -85,6 +90,23 @@ it("charges delayed spawns at launch and returns an unused reservation on failur
   await vi.advanceTimersByTimeAsync(1);
   await third;
   expect(starts[2]! - starts[0]!).toBe(20);
+});
+
+it("rate-limits warnings across recovery and renewed pressure", async () => {
+  vi.useFakeTimers();
+  const warn = vi.fn();
+  const budget = new SidebarCheckoutLaunchBudget(1, 10, Date.now, warn);
+  const wave = async () => {
+    const starts = [1, 2, 3].map(() => budget.run("discovery", undefined, async started => started()));
+    await vi.advanceTimersByTimeAsync(30);
+    await Promise.all(starts);
+  };
+  await wave();
+  await wave();
+  expect(warn).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(30_000);
+  await wave();
+  expect(warn).toHaveBeenCalledTimes(2);
 });
 
 it("agrees with a FIFO model of rolling starts, aborts, and recovery", async () => {
