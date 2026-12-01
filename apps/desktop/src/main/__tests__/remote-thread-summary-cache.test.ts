@@ -2002,6 +2002,28 @@ it("scopes subagent metadata and worktree invalidations to mounted rows", async 
   } finally { cache.dispose(); }
 });
 
+it("shares a warm pin snapshot across sidebar enrichment outside the mounted group", async () => {
+  const root = stampedThread({ instanceId: "peer", threadId: "root", title: "Root" });
+  const fetchPinnedSnapshot = vi.fn(async () => snapshotOf([root]));
+  const cache = new RemoteThreadSummaryCache({ peers: () => [peer("peer")], fetchSnapshot: vi.fn(), fetchPinnedSnapshot,
+    fetchArchivedThreads: noArchivedThreads, peerStatus: () => ({ status: "connected" }), hasNavigationSubscription: () => true });
+  const notify = (threadId: string) => cache.invalidate("peer", { backend: "codex", notification: {
+    method: "navigation/invalidated", params: { sourceMethod: "navigation/sidebarEnrichment/updated",
+      sidebarEnrichmentRows: [{ backend: "codex", threadId }] },
+  } });
+  try {
+    await cache.resolvePinnedThreads([pin({ instanceId: "peer", threadId: "root" })]);
+    await settle();
+    fetchPinnedSnapshot.mockClear();
+    notify("outside");
+    await settle();
+    expect(fetchPinnedSnapshot).not.toHaveBeenCalled();
+    notify("root");
+    await settle();
+    expect(fetchPinnedSnapshot).toHaveBeenCalledOnce();
+  } finally { cache.dispose(); }
+});
+
 it("re-reads pins when the Forge Automation of a held row's project changes", async () => {
   const root = { ...stampedThread({ instanceId: "peer", threadId: "root", title: "Root" }),
     homeProject: { directoryKey: "directory:/peer/repo" } };

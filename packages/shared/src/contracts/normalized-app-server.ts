@@ -3089,13 +3089,14 @@ export type AppServerNotification =
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
         threadId?: string;
+        sidebarEnrichmentRows?: readonly NavigationIdentity[];
         automationId?: string;
         runId?: string;
       };
     }
   | {
       method: "navigation/sidebarEnrichment/updated";
-      params: Record<string, never>;
+      params: { sidebarEnrichmentRows?: readonly NavigationIdentity[] };
     }
   | {
       method: "navigation/providerThreads/refreshed";
