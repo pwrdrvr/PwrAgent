@@ -276,8 +276,9 @@ type SidebarPrProjection = {
   expiresAt: number;
 };
 type SidebarPrValidation = SidebarPrProjection & {
-  /** Callers served while checkout validation runs. Null means scope is unknown or over budget. */
-  pendingRows?: Set<string> | null;
+  pending?: boolean;
+  /** Rows with a page based on this verdict, including readers of earlier cached results. */
+  dependentRows: Set<string> | null;
 };
 type SidebarPrCache = {
   validations: Map<string, SidebarPrValidation>;
@@ -385,16 +386,22 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   let validation = cache.validations.get(key);
   if (!validation) {
     if (cache.validations.size >= MAX_SIDEBAR_PR_VALIDATIONS) {
-      const oldest = [...cache.validations].find(([, entry]) => entry.pendingRows === undefined);
+      const oldest = [...cache.validations].find(([, entry]) => !entry.pending);
       if (!oldest) return [];
       indexSidebarPrProjection(cache, oldest[1], new Set());
       cache.validations.delete(oldest[0]);
     }
-    validation = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0 };
+    validation = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0, dependentRows: new Set() };
     cache.validations.set(key, validation);
     indexSidebarPrProjection(cache, validation, new Set(prs.map(buildPullRequestStatusKey)));
   }
   const entry = validation;
+  if (entry.dependentRows) {
+    // Keep dependents across verdict expiry. A page that reused the old
+    // verdict may stay mounted without joining the next background read.
+    entry.dependentRows = ref && !ref.ownerInstanceId && ref.threadId.length <= 128
+      ? addSidebarEnrichmentKeys(entry.dependentRows, [buildThreadIdentityKey(ref.backend, ref.threadId)]) : null;
+  }
   const { epoch } = entry;
   if (entry.expiresAt > Date.now() && entry.verifiedEpoch === epoch && isDeepStrictEqual(entry.input, prs)) {
     return entry.rows;
@@ -421,11 +428,8 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
     return rows;
   }
 
-  const rowKey = ref && !ref.ownerInstanceId ? buildThreadIdentityKey(ref.backend, ref.threadId) : undefined;
-  if (entry.pendingRows && rowKey) entry.pendingRows = addSidebarEnrichmentKeys(entry.pendingRows, [rowKey]);
-  else if (entry.pendingRows && !rowKey) entry.pendingRows = null;
-  if (stillCached && entry.pendingRows === undefined && entry.epoch === epoch) {
-    entry.pendingRows = rowKey ? new Set([rowKey]) : null;
+  if (stillCached && !entry.pending && entry.epoch === epoch) {
+    entry.pending = true;
     setImmediate(() => {
       const demand = { priority: () => PR_METADATA_PRIORITY.background, signal: AbortSignal.timeout(30_000) };
       void (async () => {
@@ -435,7 +439,7 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
         const proof = sidebarCheckoutProof(cache, binding);
         const verified = proof ? rows.filter((pr) => proof.admitted.has(checkoutBinding(pr)))
           : await registry.canonicalizeNavigationPullRequests(rows, demand);
-        if (entry.epoch !== epoch) { publishSidebarEnrichment(registry, entry.pendingRows ?? undefined); return; }
+        if (entry.epoch !== epoch) { publishSidebarEnrichment(registry, entry.dependentRows ?? undefined); return; }
         entry.expiresAt = proof?.expiresAt ?? Date.now() + SIDEBAR_PR_VALIDATION_REUSE_MS;
         if (!proof) {
           if (!cache.checkouts.has(binding) && cache.checkouts.size >= MAX_SIDEBAR_PR_VALIDATIONS) {
@@ -444,13 +448,13 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
           cache.checkouts.set(binding, { admitted: new Set(verified.map(checkoutBinding)), expiresAt: entry.expiresAt });
         }
         if (!isDeepStrictEqual(entry.rows.map(checkoutBinding), verified.map(checkoutBinding))) {
-          publishSidebarEnrichment(registry, entry.pendingRows ?? undefined);
+          publishSidebarEnrichment(registry, entry.dependentRows ?? undefined);
         }
         entry.input = prs;
         entry.rows = verified;
         entry.verifiedEpoch = epoch;
       })().catch((error: unknown) => navigationQueryLog.warn("sidebar PR validation failed", { error: String(error) }))
-        .finally(() => { entry.pendingRows = undefined; });
+        .finally(() => { entry.pending = false; });
     });
   }
   if (!canonical) return entry.rows;
