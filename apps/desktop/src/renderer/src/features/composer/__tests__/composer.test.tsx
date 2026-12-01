@@ -2019,8 +2019,9 @@ describe("Composer", () => {
     });
     expect(agentThread).toHaveAttribute("aria-checked", "false");
     expect(agentThread).not.toHaveTextContent(AGENT_THREAD_CAPABILITIES);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    // A focus tooltip shows on the next frame, after any scroll the focus set off.
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       AGENT_THREAD_CAPABILITIES,
     );
 
@@ -2092,13 +2093,8 @@ describe("Composer", () => {
       expect(screen.getByRole("menu")).toHaveStyle({
         transform: "translateX(208px)",
       });
-      await act(async () => {
-        fireEvent.focus(screen.getByRole("menuitemcheckbox", {
-          name: /Agent thread/,
-        }));
-        await Promise.resolve();
-      });
-      const tooltip = screen.getByRole("tooltip");
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
+      const tooltip = await screen.findByRole("tooltip");
       expect(tooltip).toHaveStyle({ left: "408px" });
       // The bounds narrow the stylesheet's own cap through a custom property;
       // an inline max-width would replace that cap with the whole row's width.
@@ -2155,12 +2151,9 @@ describe("Composer", () => {
       );
 
       fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
-      await act(async () => {
-        fireEvent.focus(screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }));
-        await Promise.resolve();
-      });
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
 
-      const tooltip = screen.getByRole("tooltip");
+      const tooltip = await screen.findByRole("tooltip");
       const left = Number.parseFloat(tooltip.style.left);
       const top = Number.parseFloat(tooltip.style.top);
       // Beside the menu (there is room on the right), level with the row.
@@ -2169,6 +2162,73 @@ describe("Composer", () => {
       expect(overlapsMenu).toBe(false);
       expect(left).toBe(menuBox.right + TOOLTIP_GAP);
       expect(top).toBe(304);
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("keeps a focused row's tooltip when focus scrolls the menu to reach it", async () => {
+    // A menu taller than its cap scrolls. Keyboard focus reaching a row outside
+    // the scrolled view scrolls it into view after the focus event, and the
+    // browser dispatches that scroll before the next animation frame. A tooltip
+    // shown from the focus event read the scroll as its anchor leaving and hid.
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    let scrolled = false;
+    const rowTop = () => (scrolled ? 304 : 244);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return box(300, 600, 300, 460);
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, rowTop(), rowTop() + 24);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
+      });
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      const menu = screen.getByRole("menu");
+      act(() => {
+        screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus();
+        // The scroll into view lands before the next frame.
+        scrolled = true;
+        menu.dispatchEvent(new Event("scroll"));
+      });
+
+      const tooltip = await screen.findByRole("tooltip");
+      // Level with the row where the scroll left it.
+      expect(Number.parseFloat(tooltip.style.top)).toBe(304);
     } finally {
       cleanup();
       bounds.mockRestore();
@@ -2321,8 +2381,8 @@ describe("Composer", () => {
     });
     expect(agentThread).toBeEnabled();
     expect(agentThread).not.toHaveTextContent(CODEX_AGENT_THREAD_CHANGE_NOTE);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       CODEX_AGENT_THREAD_CHANGE_NOTE,
     );
 

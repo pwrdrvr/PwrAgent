@@ -2363,6 +2363,28 @@ function ComposerThreadOptionsMenu(props: {
     getAnchorRect: getMenuTooltipAnchorRect,
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row that keyboard focus reaches below or above the menu's scrolled
+  // view is scrolled into it after the focus event, and a tooltip shown from
+  // that event read the scroll as its anchor leaving and hid. Showing on the
+  // next frame lets that scroll land first: scroll events are dispatched
+  // before animation frame callbacks, and the row is measured where it ended.
+  const focusTooltipFrame = useRef<number | null>(null);
+  const cancelFocusTooltip = useCallback(() => {
+    if (focusTooltipFrame.current !== null) {
+      window.cancelAnimationFrame(focusTooltipFrame.current);
+      focusTooltipFrame.current = null;
+    }
+  }, []);
+  useEffect(() => cancelFocusTooltip, [cancelFocusTooltip]);
+  const showMenuTooltipOnFocus = useCallback((target: HTMLElement, content: ReactNode) => {
+    cancelFocusTooltip();
+    focusTooltipFrame.current = window.requestAnimationFrame(() => {
+      focusTooltipFrame.current = null;
+      if (target.isConnected && target.contains(document.activeElement)) {
+        showMenuTooltip(target, content);
+      }
+    });
+  }, [cancelFocusTooltip, showMenuTooltip]);
   const agentThreadChangeDisabled =
     props.disabled || props.settingsSaving ||
     !props.onAgentThreadChange;
@@ -2488,7 +2510,7 @@ function ComposerThreadOptionsMenu(props: {
                 pointerOpenedMenu.current = false;
                 return;
               }
-              showMenuTooltip(event.currentTarget, agentThreadTooltip);
+              showMenuTooltipOnFocus(event.currentTarget, agentThreadTooltip);
             }}
             onMouseEnter={(event) => {
               showMenuTooltipAfterDelay(event.currentTarget, agentThreadTooltip);
@@ -2535,7 +2557,7 @@ function ComposerThreadOptionsMenu(props: {
                 role="menuitemcheckbox"
                 type="button"
                 onClick={() => { hideMenuTooltip(); void changeJobMonitorCreation(); }}
-                onFocus={(event) => showMenuTooltip(event.currentTarget, jobMonitorTooltip)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, jobMonitorTooltip)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, jobMonitorTooltip)}
                 onMouseLeave={hideMenuTooltip}
@@ -2581,7 +2603,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-dropdown__option composer-thread-options__option"
                 role="menuitemcheckbox"
                 type="button"
-                onFocus={(event) => showMenuTooltip(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
                 onMouseLeave={hideMenuTooltip}
@@ -2618,7 +2640,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-thread-options__item"
                 onBlur={hideMenuTooltip}
                 onFocus={(event) => {
-                  showMenuTooltip(event.currentTarget, tokenMiserTooltip);
+                  showMenuTooltipOnFocus(event.currentTarget, tokenMiserTooltip);
                 }}
                 onMouseEnter={(event) => {
                   showMenuTooltipAfterDelay(
@@ -2691,7 +2713,7 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpAccess?.();
               }}
-              onFocus={(event) => showMenuTooltip(event.currentTarget, MCP_ACCESS_TOOLTIP)}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MCP_ACCESS_TOOLTIP)}
               onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, MCP_ACCESS_TOOLTIP);
@@ -2721,7 +2743,7 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpInventory?.();
               }}
-              onFocus={(event) => showMenuTooltip(event.currentTarget, mcpInventoryTooltip)}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, mcpInventoryTooltip)}
               onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, mcpInventoryTooltip);
