@@ -48,6 +48,42 @@ A success watch can still be needed when Auto-fix is active. Follow the status
 tool's description for `autoFixActive` monitoring ownership and repair-event
 semantics, and follow the returned `prAutomation.guidance` for this PR.
 
+## Supervising a local investigation
+
+When a child may produce a PR, and the parent should inspect what the child
+found, register one wait on the parent after the handoff. Use `mode: "any"`
+with two conditions naming the same local child. An explicit report can arrive
+before review, merge, or even creation of a PR. The PR can also merge or close
+while the child still owes measurements. Either event wakes the parent once.
+
+```json
+{
+  "action": "create",
+  "mode": "any",
+  "conditions": [
+    { "backend": "codex", "threadId": "<child-id>", "when": "marked_done" },
+    { "backend": "codex", "threadId": "<child-id>", "when": "pr_terminal" }
+  ],
+  "continuation": "Read the child's report and the observed PR outcome. Verify the requested measurements and report any outstanding work."
+}
+```
+
+In the handoff, ask the child to publish its explicit completion report before
+listing its dependents and marking their waits done. After registration,
+if the returned wait is still waiting, read the child's
+latest report once. A fast child may have finished before it could see a
+dependent. If it explicitly reported completion of the assigned work, call
+`mark_done` on the returned parent dependency with a summary of that report.
+An idle turn, partial findings, or a blocked measurement leaves the wait
+open for a later signal. If the wait already fired, its continuation owns
+the reassessment.
+
+If several primary-workspace PRs are eligible, specify the relevant `prUrl`
+on `pr_terminal`. With no URL, the first unambiguous PR is followed through
+head changes. Use `marked_done` alone for an explicit sign-off, and
+`pr_merged` for work that needs the merged change. Keep a required merge hold
+on its own strict prerequisite.
+
 ## Waiting until work is done
 
 For "mark us waiting on", "do not merge until", or "when that thread is done,
@@ -113,9 +149,9 @@ For example, after resolving the owning thread IDs, register one wait:
 Use actual returned backend/thread IDs and PR URLs. A prerequisite may use a
 different backend from the waiting thread. Turn and PR milestones must
 belong to this instance/profile; a peer's thread can only be `marked_done`.
-A merged PR
-can already satisfy a condition. Closure without merge reports failure and
-keeps the continuation's dependent work blocked. For CI prerequisites, use
+An already merged PR
+satisfies `pr_merged`. For this condition, closure without merge reports
+failure and keeps the dependent work blocked. For CI prerequisites, use
 `when: "ci_passed"`; `onFailure: "wait"` tolerates CI repairs.
 
 Registration uses PwrAgent's existing PR status updates. It starts no monitor

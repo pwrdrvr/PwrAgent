@@ -16,7 +16,7 @@ const BACKENDS = ["codex", "claude", "acp:antigravity"] as const satisfies reado
 const validConditionArb: fc.Arbitrary<InitialThreadDependencyCondition> = fc.oneof(
   // Thread condition omitting backend & threadId (defaults to parent/raising thread)
   fc.record({
-    when: fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "merge_build", "marked_done" as const),
+    when: fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "merge_build", "marked_done" as const),
     prUrl: fc.option(fc.constant("https://github.com/pwrdrvr/PwrGit/pull/688"), { nil: undefined }),
     headSha: fc.option(fc.constant("0c748a9d18e2e698aacae7bd836d7060636e81d5"), { nil: undefined }),
     turnId: fc.option(fc.constant("turn-parent-1"), { nil: undefined }),
@@ -25,7 +25,7 @@ const validConditionArb: fc.Arbitrary<InitialThreadDependencyCondition> = fc.one
     const out: InitialThreadDependencyCondition = { when: c.when };
     if (c.title) out.title = c.title;
     if (c.when === "turn_completed" && c.turnId) out.turnId = c.turnId;
-    if (c.when === "pr_attached" || c.when === "ci_passed" || c.when === "pr_merged") {
+    if (c.when === "pr_attached" || c.when === "ci_passed" || c.when === "pr_merged" || c.when === "pr_terminal") {
       if (c.prUrl) out.prUrl = c.prUrl;
       if (c.headSha) out.headSha = c.headSha;
     }
@@ -36,7 +36,7 @@ const validConditionArb: fc.Arbitrary<InitialThreadDependencyCondition> = fc.one
   fc.record({
     backend: fc.constantFrom(...BACKENDS),
     threadId: fc.string({ minLength: 1, maxLength: 24 }).filter((s) => s.trim().length > 0),
-    when: fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "merge_build", "marked_done" as const),
+    when: fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "merge_build", "marked_done" as const),
   }),
   // Remote marked_done condition
   fc.record({
@@ -133,7 +133,7 @@ describe("initial Continue After contract properties", () => {
       fc.property(
         fc.constantFrom(...BACKENDS),
         fc.string({ minLength: 1, maxLength: 24 }).filter((s) => s.trim().length > 0),
-        fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "merge_build", "marked_done" as const),
+        fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "merge_build", "marked_done" as const),
         (sourceBackend, sourceThreadId, when) => {
           // Omitting both -> resolves to source thread
           const omitted = parseInitialThreadContinueAfter({

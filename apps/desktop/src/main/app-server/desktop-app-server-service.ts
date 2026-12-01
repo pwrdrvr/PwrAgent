@@ -98,6 +98,7 @@ import {
   type ThreadPendingWakesResponse,
 } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { findRemoteHomeDirectoryIndex } from "@pwragent/shared/federation-project-match";
+import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
@@ -105,7 +106,7 @@ import {
   type ThreadPendingWakeReaders,
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
-import { evaluateCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
+import { evaluateCondition, isPrDependencyCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
 import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-todos/ci-deployment-review";
@@ -6045,6 +6046,7 @@ class DesktopAppServerService {
     const cacheChanged: PrSummary[] = [];
     const stackBaseChanged: PrSummary[] = [];
     const transitions: PrStatusTransition[] = [];
+    let terminal: Map<string, DependencyThreadSnapshot["prs"][number]> | undefined;
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
     const endedChanged = new Set<string>();
@@ -6060,6 +6062,14 @@ class DesktopAppServerService {
       const pr = stabilizeGithubPrMergeState(current?.pr, normalized);
       if (!current || !prSummariesEqual([current.pr], [pr])) {
         changed.push(pr);
+        // Capture accepted terminal edges before a later observation can reopen the PR.
+        if (this.threadDependencyCoordinator && prFetchedAt > 0) {
+          const lifecycle = resolveLifecycleState(pr);
+          if (lifecycle !== "open" && (!current || resolveLifecycleState(current.pr) !== lifecycle)) {
+            terminal ??= new Map();
+            terminal.set(this.prRepositoryAliases.canonicalizeUrl(pr.url), { pr, fetchedAt: prFetchedAt });
+          }
+        }
         cacheChanged.push(pr);
         // A meaningful field flip (CI, merge, conflict, draft, title) becomes a
         // typed transition. `current?.pr` undefined (first sight / cache load)
@@ -6090,6 +6100,10 @@ class DesktopAppServerService {
       });
       this.applyPrStatusToAttachments(pr);
       accepted.push(pr);
+    }
+    if (terminal) {
+      void this.threadDependencyCoordinator?.handleTerminalPrObservations(terminal)
+        .catch((error: unknown) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     const transcriptPrs = options.transcriptOnlyPrs ? [...accepted, ...options.transcriptOnlyPrs] : accepted;
     this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
@@ -11289,10 +11303,4 @@ export function resetAppServerServiceForTests(): void {
 export async function startAppServerOwnerNavigation(): Promise<void> {
   await appServerService.startOwnerNavigation();
   await appServerService.reconcileThreadDependencies();
-}
-
-/** A prerequisite that waits on a PR, so it needs background PR polling. */
-function isPrDependencyCondition(condition: Pick<ThreadDependencyCondition, "when">): boolean {
-  return condition.when === "pr_attached" || condition.when === "ci_passed"
-    || condition.when === "pr_merged" || condition.when === "merge_build";
 }

@@ -321,6 +321,15 @@ describe("Continue After dialog", () => {
     expect(screen.queryByText(/^foundation$/)).not.toBeInTheDocument();
   });
 
+  it("shows the stored terminal PR outcome in history", async () => {
+    const condition = { backend: "codex", threadId: "child", when: "pr_terminal" } as const;
+    const delivered: ThreadDependency = { ...dependency, status: "delivered", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "PR closed without merging", observedAt: 1 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [delivered] }))));
+    fireEvent.click(await screen.findByRole("button", { name: "History (1)" }));
+    expect(screen.getByText("PR closed without merging")).toBeInTheDocument();
+  });
+
   it("keeps finished registrations under a collapsed history", async () => {
     const delivered: ThreadDependency = { ...dependency, id: "old", status: "delivered", outcome: "failure" };
     const api = { manageThreadDependencies: vi.fn(async () => ({ dependencies: [delivered] })) } as unknown as DesktopApi;
@@ -382,6 +391,24 @@ describe("Continue After dialog", () => {
       action: "create", backend: "codex", threadId: "waiting",
       conditions: [{ backend: "codex", threadId: "", when: "marked_done", subject: "Windows validation of the shutdown fix" }],
       mode: "all", onFailure: "wait", continuation: "Merge the fix", holdMerge: true,
+    }));
+  });
+
+  it("registers one reassessment for a child report or its PR ending", async () => {
+    const manage = vi.fn(async (_request: ManageThreadDependenciesRequest) => ({ dependencies: [] }));
+    renderDialog(searchingApi(manage, [target]));
+    await pick("Foundation");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Continue when Foundation" }), "Its PR merges or closes");
+    fireEvent.click(screen.getByRole("button", { name: "Also wake when marked done" }));
+    fireEvent.change(instructions(), { target: { value: "Review the child report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({
+      action: "create", backend: "codex", threadId: "waiting", mode: "any", onFailure: "wait",
+      conditions: [
+        { backend: "codex", threadId: "foundation", when: "pr_terminal", title: "Foundation" },
+        { backend: "codex", threadId: "foundation", when: "marked_done", title: "Foundation" },
+      ],
+      continuation: "Review the child report",
     }));
   });
 

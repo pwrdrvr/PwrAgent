@@ -12452,6 +12452,70 @@ describe("app server ipc", () => {
     });
   });
 
+  it("reassesses a child investigation once from its local PR status stream", async () => {
+    const appState = await import("../state/app-state");
+    const { buildThreadIdentityKey } = await import("@pwragent/shared/contracts/navigation");
+    await withRenamedRepositoryStore("supervise-child-pr-", async ({ store, db }) => {
+      const { appServerService, service, submitTurnIfIdle, restore } = await renamedRepositoryService();
+      const stateDb = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+      const mode = vi.spyOn(appState, "getAppStateMode").mockReturnValue("active-profile");
+      const automation = vi.spyOn(appServerService as unknown as { handlePrAutoDispatchSnapshots(): Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const child = { backend: "codex", threadId: "investigation" } as const;
+      const parent = { backend: "codex", threadId: "supervisor" } as const;
+      const url = "https://github.com/pwrdrvr/PwrAgent/pull/4913";
+      const open = githubPr({ org: "pwrdrvr", repo: "PwrAgent", number: 4913, url, state: "pending" });
+      const publishAttachment = async (pr: PrSummary) => {
+        await store.setThreadPullRequests({ ...child, prs: [pr], fetchedAt: Date.now() });
+        service.setThreadPrAttachment(buildThreadIdentityKey(child.backend, child.threadId), {
+          backend: child.backend, primaryRepoKey: "github.com/pwrdrvr/pwragent", prs: [pr],
+          workspace: { gitOriginUrl: "https://github.com/pwrdrvr/PwrAgent.git", linkedDirectories: [] },
+        });
+      };
+      try {
+        const { dependencies: [wait] } = await appServerService.manageThreadDependencies({
+          ...parent, action: "create", mode: "any",
+          conditions: [{ ...child, when: "marked_done" }, { ...child, when: "pr_terminal" }],
+          continuation: "Check the outstanding native measurements.",
+        });
+        expect(wait?.status).toBe("waiting");
+        await publishAttachment(open);
+        appServerService.handleAgentEventForDependencies({ backend: child.backend,
+          notification: { method: "thread/pullRequests/updated", params: { threadId: child.threadId, prs: [open] } } });
+        const list = () => appServerService.manageThreadDependencies({ ...parent, action: "list" });
+        expect((await list()).dependencies[0]?.evidence[1]?.prUrl).toBe(url);
+        const closed = { ...open, state: "closed", lifecycleState: "closed" } as const;
+        fetchPullRequestByUrl.mockClear();
+        readThread.mockClear();
+        // The poll accepts the close, then a reopen before queued evaluation.
+        // The durable attachment supplies membership and stays open throughout.
+        const poll = (pr: PrSummary) => appServerService["applyPolledPrStatuses"]([pr], appServerService["nextPrObservationTimestamp"]());
+        const initial = appServerService["nextPrObservationTimestamp"]();
+        await appServerService["applyPolledPrStatuses"]([open], initial);
+        await appServerService["applyPolledPrStatuses"]([closed], initial - 1);
+        expect((await list()).dependencies[0]?.status).toBe("waiting");
+        const closing = poll(closed);
+        const reopening = poll(open);
+        await Promise.all([closing, reopening]);
+        expect((await store.getThreadOverlayState(child))?.prs?.[0]?.state).toBe(open.state);
+        const delivered = (await list()).dependencies[0];
+        expect(delivered?.status).toBe("delivered");
+        expect(delivered?.evidence).toMatchObject([
+          expect.objectContaining({ state: "waiting" }),
+          expect.objectContaining({ state: "satisfied", reason: "PR closed without merging", prUrl: url }),
+        ]);
+        expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+        expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
+        expect(readThread).not.toHaveBeenCalled();
+      } finally {
+        automation.mockRestore();
+        stateDb.mockRestore();
+        mode.mockRestore();
+        restore();
+      }
+    });
+  });
+
   async function checkOutstandingPrStatus(input: {
     laterObservation: "in-app-merge" | "identical-poll";
     headCheck: "pending" | "failing";
