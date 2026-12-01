@@ -3,7 +3,7 @@ version: 2
 updates:
   # pnpm workspace. Dependabot uses the npm ecosystem value for pnpm.
   - package-ecosystem: "npm"
-    directories: ["/", "/apps/desktop", "/packages/federation"]
+    directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
