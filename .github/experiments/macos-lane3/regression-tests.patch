@@ -1,0 +1,120 @@
+diff --git a/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts b/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
+index 209f9780a..304251835 100644
+--- a/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
++++ b/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
+@@ -25,7 +25,8 @@ describePosix("real setup script capture regression", () => {
+       const runtime = await applyLocalCodexEnvironmentSelection({
+         cwd: root,
+         env: {
+-          ...process.env,
++          HOME: root,
++          PATH: "/usr/bin:/bin",
+           SHELL: "/bin/sh",
+           NODE_ENV: "development",
+           NODE_ENV_ELECTRON_VITE: "development",
+@@ -49,8 +50,9 @@ describePosix("real setup script capture regression", () => {
+               "export __MISE_DIFF=eAFrWVjGtDg",
+               "export NODE_OPTIONS=--require=/tmp/evil.js",
+               "export NODE_EXTRA_CA_CERTS=/tmp/evil.pem",
+-              "export DYLD_INSERT_LIBRARIES=/tmp/evil.dylib",
+-              "export LD_PRELOAD=/tmp/evil.so",
++              "export DYLD_INSERT_LIBRARIES=./missing.dylib",
++              "export LD_PRELOAD=./missing.so",
++              "export LD_AUDIT=./missing-audit.so",
+               "export BASH_ENV=/tmp/evil.sh",
+               "export CLAUDE_CONFIG_DIR=/tmp/evil-claude",
+               "export CODEX_HOME=/tmp/evil-codex",
+@@ -62,7 +64,7 @@ describePosix("real setup script capture regression", () => {
+         },
+       });
+ 
+-      expect(runtime?.shellEnvironment).toMatchObject({
++      expect(runtime?.shellEnvironment, runtime?.setupOutput).toMatchObject({
+         NVM_DIR: "/fixture/nvm",
+         FNM_MULTISHELL_PATH: "/fixture/fnm",
+         __MISE_DIFF: "eAFrWVjGtDg",
+@@ -82,6 +84,7 @@ describePosix("real setup script capture regression", () => {
+         "NODE_EXTRA_CA_CERTS",
+         "DYLD_INSERT_LIBRARIES",
+         "LD_PRELOAD",
++        "LD_AUDIT",
+         "BASH_ENV",
+         "CLAUDE_CONFIG_DIR",
+         "CODEX_HOME",
+diff --git a/scripts/release/check-signing-input.test.mjs b/scripts/release/check-signing-input.test.mjs
+index 36bd9b9dd..73f70dfcc 100644
+--- a/scripts/release/check-signing-input.test.mjs
++++ b/scripts/release/check-signing-input.test.mjs
+@@ -13,7 +13,7 @@ import {
+   writeFileSync,
+ } from "node:fs";
+ import { tmpdir } from "node:os";
+-import { dirname, join, resolve } from "node:path";
++import { delimiter, dirname, join, resolve } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { expect, it } from "vitest";
+ 
+@@ -22,11 +22,11 @@ const checkerModule = new URL("./check-signing-input.mjs", import.meta.url);
+ const materializerModule = new URL("./materialize-signing-input.mjs", import.meta.url);
+ const archiveVerifierModule = new URL("./verify-signing-input-archive.mjs", import.meta.url);
+ 
+-function check(code) {
++function check(code, env = process.env) {
+   return spawnSync(process.execPath, [
+     "--experimental-vm-modules", "--input-type=module", "-e",
+     `import { checkPlatformRuntimeClosure, checkSigningInput, checkPlatformSigningInput, signingInputPaths } from ${JSON.stringify(checkerModule.href)};\n${code}`,
+-  ], { encoding: "utf8" });
++  ], { encoding: "utf8", env });
+ }
+ 
+ function copyWindowsSigningInputSources(input, paths) {
+@@ -252,7 +252,7 @@ function writeMacosPnpmFixture(input, paths, platform) {
+   );
+   writeFileSync(
+     join(pnpm, ablEntry, "node_modules/app-builder-lib/index.js"),
+-    "module.exports = {};\n",
++    'module.exports = require("js-yaml");\n',
+   );
+   mkdirSync(join(pnpm, yamlEntry, "node_modules/js-yaml"), { recursive: true });
+   writeFileSync(
+@@ -298,6 +298,7 @@ function writeMacosPnpmFixture(input, paths, platform) {
+     `../../../node_modules/.pnpm/${electronEntry}/node_modules/electron`,
+     join(input, "apps/desktop/node_modules/electron"),
+   );
++  return [asarEntry, yamlEntry].map((entry) => join(pnpm, entry, "node_modules"));
+ }
+ 
+ it.skipIf(process.platform === "win32").each(["macos-x64", "macos-arm64"])(
+@@ -311,7 +312,8 @@ it.skipIf(process.platform === "win32").each(["macos-x64", "macos-arm64"])(
+     try {
+       const input = join(temp, "input");
+       const materialized = join(temp, "materialized");
+-      writeMacosPnpmFixture(input, paths, platform);
++      const ambientPaths = writeMacosPnpmFixture(input, paths, platform);
++      const ambientEnv = { ...process.env, NODE_PATH: ambientPaths.join(delimiter) };
+ 
+       const copied = spawnSync(process.execPath, [
+         "--experimental-vm-modules", "--input-type=module", "-e",
+@@ -349,11 +351,20 @@ await verifySigningInputArchive(${target}, ${JSON.stringify(archive)}, signingIn
+ 
+       const stagedAsar = join(materialized, "apps/desktop/node_modules/@electron/asar");
+       rmSync(stagedAsar);
+-      const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`);
+-      expect(missing.status).toBe(1);
++      const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
++      expect(missing.status, missing.stderr).toBe(1);
+       expect(missing.stderr).toContain("cannot load @electron/asar");
++      expect(missing.stderr).toContain("@electron/asar resolves outside the signing input");
+       symlinkSync("../../../../node_modules/.pnpm/@electron+asar@4.3.2/node_modules/@electron/asar", stagedAsar);
+ 
++      const stagedYaml = join(materialized, "node_modules/.pnpm/app-builder-lib@26.18.0/node_modules/js-yaml");
++      rmSync(stagedYaml);
++      const missingTransitive = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
++      expect(missingTransitive.status, missingTransitive.stderr).toBe(1);
++      expect(missingTransitive.stderr).toContain("cannot load electron-builder");
++      expect(missingTransitive.stderr).toContain("js-yaml resolves outside the signing input");
++      symlinkSync("../../js-yaml@4.3.2/node_modules/js-yaml", stagedYaml);
++
+       // If non-toolchain bloat leaks into node_modules/.pnpm, the closure check must reject it
+       mkdirSync(join(materialized, "node_modules/.pnpm/electron@44.11.3"), { recursive: true });
+       const leaked = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`);

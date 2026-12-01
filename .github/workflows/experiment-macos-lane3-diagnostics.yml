@@ -1,60 +1,52 @@
-name: Diagnose macOS unit lane 3
+name: Verify macOS lane 3 regression fixes
 on:
   push:
     branches: [experiment/macos-lane3-diagnostics]
 permissions:
   contents: read
 jobs:
-  diagnostics:
+  regression:
     runs-on: macos-26
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Use the second run's baseline
+      - name: Apply regression tests to the second run's baseline
         run: |
-          cp .github/experiments/macos-lane3/diagnostics.patch "$RUNNER_TEMP"
-          git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851 || {
-            git fetch --no-tags origin 9af8fec13f675a46c9d82aa13d032e368c625851
-            git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851
-          }
-          git apply "$RUNNER_TEMP/diagnostics.patch"
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          file = Path("apps/desktop/src/main/app-server/codex-environment-runtime.ts")
-          source = file.read_text().replace("  const capture = params.captureShellEnvironment", '  console.error("probe selected shell", shell);\n  const capture = params.captureShellEnvironment')
-          source = source.replace('  const parsed: Record<string, string> = {};\n  for (const line of raw.split', '  console.error("probe capture bytes", raw.length);\n  const parsed: Record<string, string> = {};\n  for (const line of raw.split')
-          source = source.replace('    environmentRuntimeLog.warn("codex-environment-capture-read-failed", {','    console.error("probe read failed", error.code);\n    environmentRuntimeLog.warn("codex-environment-capture-read-failed", {')
-          source = source.replace('    environmentRuntimeLog.warn("codex-environment-capture-target-failed", {','    console.error("probe target failed", error.code);\n    environmentRuntimeLog.warn("codex-environment-capture-target-failed", {')
-          file.write_text(source)
-          file = Path("apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts")
-          file.write_text(file.read_text().replace('      expect({\n        status:', '      console.error("probe setup output", runtime?.setupOutput);\n      expect({\n        status:', 1))
-          PYTHON
+          cp .github/experiments/macos-lane3/regression-*.patch "$RUNNER_TEMP/"
+          git fetch --no-tags origin 9af8fec13f675a46c9d82aa13d032e368c625851
+          git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851
+          git apply "$RUNNER_TEMP/regression-tests.patch"
       - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
         with:
           node-version: "24.22.3"
           cache-electron: "true"
-      - name: Probe login shell setup
+      - name: Verify the original behavior fails the tests
         shell: bash
         run: |
-          for file in "$HOME/.profile" "$HOME/.nvm/nvm.sh" "$HOME/.bash_profile" "$HOME/.bashrc"; do
-            if [[ -s "$file" ]]; then printf 'startup file exists: %s\n' "${file#"$HOME/"}"; fi
-          done
-          /bin/sh -lc 'printf "login marker reached, flags=%s\n" "$-"'
-          /bin/sh -lc 'set -e; [ -n "${NVM_DIR:-}" ] && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; [ -z "${NVM_DIR:-}" ] && [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"; printf "setup marker reached\n"'
           csrutil status || true
-          for key in DYLD_INSERT_LIBRARIES LD_PRELOAD; do
-            code=0
-            /bin/sh -lc 'export "$1=$2"; /usr/bin/env > /dev/null' probe "$key" "$RUNNER_TEMP/nonexistent-probe-library" || code=$?
-            printf '%s env exit=%s\n' "$key" "$code"
-          done
-          /bin/sh -lc 'export DYLD_INSERT_LIBRARIES="$1" LD_PRELOAD="$1"; { /usr/bin/env || /bin/env || env; } > "$2" || true; printf "capture wrapper exit=%s\n" "$?"' probe "$RUNNER_TEMP/nonexistent-probe-library" "$RUNNER_TEMP/capture-probe.out"
-          wc -c < "$RUNNER_TEMP/capture-probe.out"
-          rm "$RUNNER_TEMP/capture-probe.out"
-      - name: Run both affected files
-        if: always()
+          code=0
+          node node_modules/vitest/vitest.mjs run --config vitest.macos-ci.mts --project desktop-main \
+            apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts \
+            scripts/release/check-signing-input.test.mjs --reporter=json \
+            --outputFile="$RUNNER_TEMP/red.json" || code=$?
+          test "$code" = 1
+          node --input-type=module - "$RUNNER_TEMP/red.json" <<'JS'
+          import { readFileSync } from "node:fs";
+          const results = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const failed = results.testResults.flatMap((file) =>
+            file.assertionResults.filter((test) => test.status === "failed").map((test) => test.fullName));
+          console.log(JSON.stringify(failed, null, 2));
+          if (failed.length !== 3 || !failed.some((name) => name.includes("strips parent pnpm-dev pollution")) ||
+              !["macos-x64", "macos-arm64"].every((arch) => failed.some((name) => name.includes(`prunes the ${arch} signing input`)))) {
+            throw new Error("Unexpected pre-fix failures");
+          }
+          JS
+      - name: Verify both fixes on the same runner
         run: |
+          git apply "$RUNNER_TEMP/regression-fix.patch"
           pnpm exec vitest run --config vitest.macos-ci.mts --project desktop-main \
             apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts \
+            apps/desktop/src/main/__tests__/shell-environment-hydration.property.test.ts \
             scripts/release/check-signing-input.test.mjs
