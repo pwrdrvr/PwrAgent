@@ -98,7 +98,9 @@ export function AppNoticeStack(props: {
       {props.transientNotices?.map(({ notice, onDismiss }) =>
         notice ? (
           <AppNoticeToast
-            key={notice.id}
+            // A slot's card keeps its DOM, and so its focus, as the slot
+            // moves from one notice to the next.
+            key={notice.transientSlot ?? notice.id}
             desktopApi={props.desktopApi}
             notice={notice}
             onDismiss={onDismiss}

@@ -5,6 +5,12 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 import type { DesktopApi } from "./desktop-api";
 import { isAccelLetter, isEditableTarget, isPlatformPrimaryAccel } from "./keyboard-accel";
 import type { ResolvedThreadLink } from "./thread-links";
+import {
+  EMPTY_UNDO_TOAST_QUEUE,
+  reduceUndoToastQueue,
+  UNDO_TOAST_REVEAL_MS,
+  type UndoToastQueueAction,
+} from "./thread-undo-toast-queue";
 
 export type ThreadPlacementUndoKind = "settle" | "unsettle" | "snooze" | "wake";
 export type ThreadPlacementUndoEntry = {
@@ -32,6 +38,9 @@ export type ThreadUndoAction = {
 
 type Entry = ThreadUndoAction & { id: string };
 
+/** Every undoable action shares this one card. */
+const UNDO_TOAST_SLOT = "thread-action-undo";
+
 export function useThreadActionUndo(
   api: DesktopApi | undefined,
   show: (notice: AppNoticeToastNotice) => void,
@@ -40,10 +49,54 @@ export function useThreadActionUndo(
   const history = useRef<Entry[]>([]);
   const running = useRef(false);
   const nextId = useRef(0);
+  const toast = useRef(EMPTY_UNDO_TOAST_QUEUE);
+  const undoRef = useRef<(entry: Entry) => Promise<boolean>>(async () => false);
+  // Applies one change to the shared card's queue and shows its result: the
+  // shown action in the slot, or nothing once the queue is empty.
+  const updateToast = useCallback((change: UndoToastQueueAction): void => {
+    const previous = toast.current;
+    const next = reduceUndoToastQueue(previous, change);
+    if (next === previous) return;
+    toast.current = next;
+    const index = next.shownId === undefined ? -1 : next.ids.indexOf(next.shownId);
+    const entry = history.current.find((item) => item.id === next.shownId);
+    if (!entry) {
+      if (previous.shownId !== undefined) dismiss(previous.shownId);
+      return;
+    }
+    const total = next.ids.length;
+    show({
+      id: entry.id,
+      transientSlot: UNDO_TOAST_SLOT,
+      title: entry.title,
+      message: entry.message ?? "",
+      ...(next.revealed ? { autoDismissMs: UNDO_TOAST_REVEAL_MS } : {}),
+      // Closing the card or letting it run out passes it to the next action;
+      // the action itself stays undoable with Cmd+Z.
+      onDismiss: () => updateToast({ type: "remove", id: entry.id }),
+      onExpire: () => updateToast({ type: "remove", id: entry.id }),
+      actions: [{ label: "Undo", onClick: () => { void undoRef.current(entry); } }],
+      ...(total > 1 ? {
+        navigation: {
+          label: "Undoable thread actions",
+          current: index + 1,
+          total,
+          dismissAll: {
+            label: "undo notices",
+            onDismiss: () => updateToast({ type: "clear" }),
+          },
+          onPrevious: index > 0 ? () => updateToast({ type: "select", index: index - 1 }) : undefined,
+          onNext: index < total - 1 ? () => updateToast({ type: "select", index: index + 1 }) : undefined,
+        },
+      } : {}),
+    });
+  }, [dismiss, show]);
   const undo = useCallback(async (entry?: Entry): Promise<boolean> => {
     const action = entry ?? history.current.at(-1);
     if (!action || running.current || !history.current.includes(action)) return false;
     running.current = true;
+    updateToast({ type: "remove", id: action.id });
+    // Also closes a "Retry Undo" notice left by an earlier attempt.
     dismiss(action.id);
     let result: UndoResult | void;
     try {
@@ -66,7 +119,10 @@ export function useThreadActionUndo(
       } : {}),
     });
     return true;
-  }, [dismiss, show]);
+  }, [dismiss, show, updateToast]);
+  useEffect(() => {
+    undoRef.current = undo;
+  }, [undo]);
 
   useEffect(() => api?.onUndoThreadActionRequested?.(() => {
     if (history.current.length) void undo();
@@ -89,14 +145,12 @@ export function useThreadActionUndo(
     const entry = { ...action, id: `thread-action:${++nextId.current}` };
     if (history.current.length >= 50) {
       const expired = history.current.shift();
-      if (expired) dismiss(expired.id);
+      if (expired) {
+        updateToast({ type: "remove", id: expired.id });
+        dismiss(expired.id);
+      }
     }
     history.current.push(entry);
-    show({
-      id: entry.id,
-      title: entry.title,
-      message: entry.message ?? "",
-      actions: [{ label: "Undo", onClick: () => { void undo(entry); } }],
-    });
-  }, [dismiss, show, undo]);
+    updateToast({ type: "push", id: entry.id });
+  }, [dismiss, updateToast]);
 }
