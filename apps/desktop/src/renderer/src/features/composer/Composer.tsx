@@ -80,9 +80,9 @@ import type { NavigationDirectoryView as NavigationDirectorySummary } from "../.
 import {
   beginLaunchpadComposition,
   getLaunchpadComposerDestination,
-  notifyLaunchpadAttachmentHandoff,
+  notifyLaunchpadDraftHandoff,
   resolveLaunchpadComposerScope,
-  subscribeLaunchpadAttachmentHandoffs,
+  subscribeLaunchpadDraftHandoffs,
 } from "./launchpad-composer-handoff";
 import {
   buildLaunchpadComposerScopeKey,
@@ -254,7 +254,7 @@ import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
@@ -5207,6 +5207,23 @@ function useComposerController(props: ComposerProps) {
     saveComposerDraftSnapshot(scopeKey, snapshot);
     return true;
   };
+  const restoreFailedLaunchpadDraft = (error: unknown, source: string, snapshot: ComposerDraftSnapshot): void => {
+    if (error instanceof LaunchpadFirstTurnError) {
+      // The submitting editor may have unmounted. Recover into the created
+      // thread and let its current editor pick up a newly restored draft.
+      const target = error.composerScopeKey;
+      if (hasComposerDraftContent(draftStore.get(target))) {
+        draftStore.pushDraft(target, snapshot);
+      } else {
+        draftStore.set(target, snapshot);
+        notifyLaunchpadDraftHandoff(draftStore, target);
+      }
+    } else if (draftStore.hasDraftContent(source)) {
+      draftStore.pushDraft(source, snapshot);
+    } else {
+      restoreSubmittedComposerDraftInScope(source, snapshot);
+    }
+  };
   const clearRecoveredComposerDraft = (): void => {
     recoveryCycleRef.current = undefined;
     recoveringDraftRef.current = true;
@@ -6641,11 +6658,13 @@ function useComposerController(props: ComposerProps) {
     reviewConfig?.target,
   ]);
 
-  useEffect(() => subscribeLaunchpadAttachmentHandoffs(draftStore, (scopeKey) => {
+  useLayoutEffect(() => subscribeLaunchpadDraftHandoffs(draftStore, (scopeKey) => {
     if (activeComposerScopeKeyRef.current !== scopeKey) return;
     const saved = draftStore.get(scopeKey);
     if (!saved) return;
     latestDraftSnapshotRef.current = { scopeKey, snapshot: saved };
+    setRewoundPromptScope(saved.rewoundPrompt ? scopeKey : undefined);
+    rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
     setDraft(saved.draft);
     setEditorDocument(saved.editorDocument);
     setSkillTokens(saved.skillTokens);
@@ -7649,15 +7668,11 @@ function useComposerController(props: ComposerProps) {
         );
         setReviewConfig(undefined);
       } catch (error) {
-        if (!draftStore.get(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         restoreQueuedTurnIfClaimed(options?.queued, options?.queueClaimed);
         releaseQueuedTurnScopeLockIfClaimed(options?.queued, options?.queueClaimed);
-        if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+        if (!(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -9413,12 +9428,8 @@ function useComposerController(props: ComposerProps) {
         setPlanModeEnabled(false);
       }
     } catch (error) {
-      if (!draftStore.get(submittedScopeKey)) {
-        restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-      } else {
-        draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-      }
-      if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+      restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
+      if (!(error instanceof LaunchpadFirstTurnError)) {
         setSendError(error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -10504,18 +10515,11 @@ function useComposerController(props: ComposerProps) {
           setPlanModeEnabled(false);
         }
       } catch (error) {
-        // Never overwrite a follow-up typed while creation was in flight.
-        // The composer may be showing the starting thread's own scope when
-        // this fails; the restore still belongs to the directory's draft.
-        if (!draftStore.hasDraftContent(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         if (!launchpadMaterializingRef.current
           && !(error instanceof LaunchpadStartupCancelledError)
-          && !(error instanceof LaunchpadSkillProfilePersistenceError)) {
+          && !(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -11331,7 +11335,7 @@ function useComposerController(props: ComposerProps) {
         };
         saveComposerDraftSnapshot(targetScopeKey, nextSnapshot);
         persistLaunchpadDraftSnapshot(targetScopeKey, nextSnapshot);
-        notifyLaunchpadAttachmentHandoff(draftStore, targetScopeKey);
+        notifyLaunchpadDraftHandoff(draftStore, targetScopeKey);
         return;
       }
 

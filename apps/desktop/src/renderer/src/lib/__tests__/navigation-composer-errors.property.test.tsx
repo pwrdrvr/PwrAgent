@@ -242,8 +242,9 @@ describe("navigation and skills composer-rail errors", () => {
         workMode: "local",
         turnStartFailure: { message: "Turn start failed after switching away", phase: "turn" },
       });
-      await latePostMatPromise;
+      await expect(latePostMatPromise).rejects.toThrow("Turn start failed after switching away");
     });
+    expect(result.current.selectedThread?.id).toBe(THREAD_B.id);
     expect(result.current.launchpadError).toBeUndefined();
 
     // Late async execution-mode & model-settings rejections started on Thread A must not leak onto Thread B.

@@ -26,7 +26,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const desktopRoot = path.resolve(__dirname, "..");
 const require = createRequire(path.join(desktopRoot, "package.json"));
-const { chromium } = require("@playwright/test");
+const { chromium, _electron: electron } = require("@playwright/test");
 const pwragentElectronBinary = require("electron");
 
 const DEFAULT_T3_BINARY =
@@ -37,6 +37,7 @@ function parseArgs(argv) {
     app: "all",
     scenario: "all",
     t3App: DEFAULT_T3_BINARY,
+    t3Model: "gpt-6.1-terra",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -46,12 +47,14 @@ function parseArgs(argv) {
       options.scenario = argv[++i];
     } else if (arg === "--t3-app" && argv[i + 1]) {
       options.t3App = argv[++i];
+    } else if (arg === "--t3-model" && argv[i + 1]) {
+      options.t3Model = argv[++i];
     } else if (arg === "--help" || arg === "-h") {
       console.log(
         "Usage: benchmark-clean-install-activation.mjs "
           + "[--app all|pwragent|t3code] "
           + "[--scenario all|no-provider|ready-provider] "
-          + "[--t3-app <path>]",
+          + "[--t3-app <path>] [--t3-model <model>]",
       );
       process.exit(0);
     } else {
@@ -172,17 +175,65 @@ function countWorktrees(repoDir) {
   return raw.split("\n").filter((line) => line.startsWith("worktree ")).length;
 }
 
+// Both apps use a real Enter keydown and the first animation frame with the
+// submitted prompt visible in the conversation, outside the editable composer.
+async function measurePromptFrame(page, selector, prompt) {
+  await page.evaluate(({ selector, prompt }) => {
+    window.benchmarkPromptFrame = new Promise((resolve) => {
+      document.addEventListener("keydown", function onKey(event) {
+        if (event.key !== "Enter") return;
+        document.removeEventListener("keydown", onKey, true);
+        const start = performance.now();
+        const observe = () => {
+          const visible = [...document.querySelectorAll(selector)].some((node) =>
+            node.checkVisibility() && node.innerText.includes(prompt));
+          if (visible) resolve(Math.round(performance.now() - start));
+          else if (performance.now() - start > 20_000) resolve(null);
+          else requestAnimationFrame(observe);
+        };
+        requestAnimationFrame(observe);
+      }, true);
+    });
+  }, { selector, prompt });
+  await page.keyboard.press("Enter");
+  const duration = await page.evaluate(() => window.benchmarkPromptFrame);
+  if (duration === null) throw new Error("Submitted prompt never appeared in the conversation");
+  return duration;
+}
+
+async function readSendPhases(app) {
+  return await app.evaluate(() => {
+    const events = globalThis.__PWRAGENT_E2E_MAIN_PROCESS_TIMING__?.().listings.events ?? [];
+    const start = events.findLast((e) => e.stage === "workflow" && e.phase === "start" && e.query === "first-send");
+    if (!start) throw new Error("Missing first-send diagnostics");
+    const phases = {};
+    const ends = new Map(events.filter((e) => e.phase === "end").map((e) => [e.id, e]));
+    const finish = ends.get(start.id);
+    if (!finish || finish.outcome !== "ok") throw new Error("First send did not complete successfully");
+    const ids = new Set([start.id]);
+    for (const event of events.filter((e) => e.stage === "workflow" && e.phase === "start" && e.at <= finish.at)) {
+      if (event.id !== start.id && !ids.has(event.parentId)) continue;
+      ids.add(event.id);
+      const end = ends.get(event.id);
+      if (end && end.at <= finish.at) {
+        phases[event.query] = { offsetMs: event.at - start.at, durationMs: end.durationMs };
+      }
+    }
+    return phases;
+  });
+}
+
 async function waitForTranscriptToken(page, token, timeoutMs = 90_000) {
   let approvalClicks = 0;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const state = await page.evaluate((expected) => {
-      const text = document.body?.innerText ?? "";
+      const replies = document.querySelectorAll('.transcript-message--assistant, [data-message-role="assistant"]');
       const approveBtn = [...document.querySelectorAll("button")].find((btn) =>
         /^(Approve|Approve once|Allow|Accept|Run)$/i.test((btn.textContent ?? "").trim()),
       );
       return {
-        matched: text.includes(expected),
+        matched: [...replies].some((reply) => reply.checkVisibility() && reply.innerText.includes(expected)),
         approveText: approveBtn ? (approveBtn.textContent ?? "").trim() : null,
       };
     }, token);
@@ -374,15 +425,17 @@ async function runPwrAgentReadyProvider() {
   delete env.PWRAGENT_PROFILE;
   delete env.PWRAGENT_INSTANCE_ROOT;
 
-  let handle;
+  let app;
   try {
-    handle = await launchOverCdp(
-      pwragentElectronBinary,
-      [desktopRoot, `--user-data-dir=${userDataDir}`, "--use-mock-keychain"],
-      { cwd: desktopRoot, env },
-      9351,
-    );
-    const { page, t0, child } = handle;
+    const t0 = performance.now();
+    app = await electron.launch({
+      executablePath: pwragentElectronBinary,
+      args: [desktopRoot, `--user-data-dir=${userDataDir}`, "--use-mock-keychain"],
+      cwd: desktopRoot,
+      env: { ...env, PWRAGENT_E2E_MAIN_PROCESS_TIMING: "1" },
+    });
+    const page = await app.firstWindow();
+    const child = app.process();
     const dialog = page.getByRole("dialog", { name: "Get started" });
     await dialog.waitFor({ state: "visible", timeout: 20_000 });
     const launchToWelcomeMs = Math.round(performance.now() - t0);
@@ -425,42 +478,38 @@ async function runPwrAgentReadyProvider() {
 
     const t1Box = page.getByRole("textbox", { name: "New thread" });
     await t1Box.waitFor({ state: "visible", timeout: 10_000 });
+    const workspaceMode = page.getByRole("group", { name: "Workspace mode" });
+    if (await workspaceMode.getAttribute("data-value") !== "local") throw new Error("Expected a local first thread");
     await t1Box.fill(
       'Read README.md in the current directory and reply with ONLY the exact token after "Token: " (no other words).',
     );
     const t1SendStart = performance.now();
-    await page.getByRole("button", { name: /Start thread|Send/i }).first().click();
-    await page.getByRole("textbox", { name: "Reply" }).waitFor({ state: "visible", timeout: 20_000 });
-    const t1UiAcceptMs = Math.round(performance.now() - t1SendStart);
+    const t1PromptFrameMs = await measurePromptFrame(page, ".launchpad-submitted-message, .transcript-message--user", "Read README.md in the current directory");
+    await page.getByRole("textbox", { name: "Reply" }).waitFor({ state: "visible", timeout: 30_000 });
+    const t1ReplyVisibleMs = Math.round(performance.now() - t1SendStart);
     const t1Turn = await waitForTranscriptToken(page, "BENCH-ALPHA-742");
     const t1EndToEndMs = Math.round(performance.now() - t1SendStart);
+    const t1Phases = await readSendPhases(app);
 
     // Thread 2 in an isolated Git worktree
     await launchpadBtn.click({ force: true });
     const t2Box = page.getByRole("textbox", { name: "New thread" });
     await t2Box.waitFor({ state: "visible", timeout: 15_000 });
-    const whereBtn = page.getByRole("button", { name: /^Where:/i }).first();
-    await whereBtn.waitFor({ state: "visible", timeout: 10_000 });
-    const whereLabel = (await whereBtn.getAttribute("aria-label")) ?? "";
-    if (!/worktree/i.test(whereLabel)) {
-      await whereBtn.click();
-      const wsMode = page.locator('[aria-label^="Workspace mode"]').first();
-      await wsMode.waitFor({ state: "visible", timeout: 5_000 });
-      await wsMode.click();
-      await page.getByRole("option", { name: /Worktree/i }).or(page.getByText(/Worktree/i)).first().click();
-      await page.keyboard.press("Escape");
-    }
+    await workspaceMode.getByRole("button", { name: "New worktree" }).click();
+    await page.waitForFunction(() => document.querySelector('[role="group"][aria-label="Workspace mode"]')?.dataset.value === "worktree");
     await t2Box.fill(
       "Read src/math.ts in the current directory and reply with ONLY the exported function name (no other words).",
     );
     const t2SendStart = performance.now();
-    await page.getByRole("button", { name: /Start thread|Send/i }).first().click();
+    const t2PromptFrameMs = await measurePromptFrame(page, ".launchpad-submitted-message, .transcript-message--user", "Read src/math.ts in the current directory");
     await page.getByRole("textbox", { name: "Reply" }).waitFor({ state: "visible", timeout: 30_000 });
-    const t2UiAcceptMs = Math.round(performance.now() - t2SendStart);
+    const t2ReplyVisibleMs = Math.round(performance.now() - t2SendStart);
     const t2Turn = await waitForTranscriptToken(page, "sumPair");
     const t2EndToEndMs = Math.round(performance.now() - t2SendStart);
+    const t2Phases = await readSendPhases(app);
 
     const worktreeCount = countWorktrees(repoDir);
+    if (worktreeCount !== 2) throw new Error(`Expected two worktrees, found ${worktreeCount}`);
 
     const tr1 = performance.now();
     await page.locator('button.thread-row__open[aria-label*="README"]').first().click();
@@ -491,16 +540,19 @@ async function runPwrAgentReadyProvider() {
         graduationMs,
         workspaceReadyMs,
         addRepoMs,
-        t1UiAcceptMs,
-        t2UiAcceptMs,
+        t1PromptFrameMs,
+        t2PromptFrameMs,
+        t1ReplyVisibleMs,
+        t2ReplyVisibleMs,
         reopenT1Ms,
         reopenT2Ms,
       },
+      materializationPhases: { t1Phases, t2Phases },
       liveProviderTurnTimingsMs: {
         t1EndToEndMs,
-        t1ProviderOnlyMs: t1EndToEndMs - t1UiAcceptMs,
+        t1AfterReplyVisibleMs: t1EndToEndMs - t1ReplyVisibleMs,
         t2EndToEndMs,
-        t2ProviderOnlyMs: t2EndToEndMs - t2UiAcceptMs,
+        t2AfterReplyVisibleMs: t2EndToEndMs - t2ReplyVisibleMs,
       },
       graduationVerification: {
         samePid: markers[0]?.processId === child.pid,
@@ -513,12 +565,33 @@ async function runPwrAgentReadyProvider() {
       worktreeCount,
     };
   } finally {
-    await stopChild(handle?.browser, handle?.child);
+    await app?.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
 
-async function runT3CodeReadyProvider(t3Binary) {
+async function selectT3Model(page, model) {
+  const picker = page.locator("[data-chat-provider-model-picker]");
+  const selection = () => picker.getAttribute("aria-label");
+  const normalize = (name) => name?.toLowerCase().replaceAll(/[^a-z0-9]/g, "");
+  const matches = (label) => normalize(label?.split(",")[0]) === normalize(model);
+  if (!matches(await selection())) {
+    await picker.click();
+    const menu = page.locator("[data-model-picker-content]");
+    await menu.getByPlaceholder(/Search models/i).fill(model);
+    const options = menu.getByRole("option");
+    const names = await options.allTextContents();
+    const index = names.findIndex((name) => matches(name));
+    if (index < 0) throw new Error(`T3 Code does not offer ${model}. Matches: ${names.join(", ")}`);
+    await options.nth(index).click();
+    if (await menu.isVisible()) await page.keyboard.press("Escape");
+  }
+  const label = await selection();
+  if (!matches(label)) throw new Error(`Expected T3 Code model ${model}, composer reports ${label}`);
+  return label;
+}
+
+async function runT3CodeReadyProvider(t3Binary, model) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bench-t3code-ready-"));
   const repoDir = createContrivedRepo(tmpRoot);
   const t3Home = path.join(tmpRoot, "t3home");
@@ -534,6 +607,8 @@ async function runT3CodeReadyProvider(t3Binary) {
     PATH: `${binDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
     CLAUDE_CONFIG_DIR: emptyClaudeDir,
     GEMINI_CLI_HOME: emptyGeminiDir,
+    HOME: tmpRoot,
+    CODEX_HOME: process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"),
     T3CODE_HOME: t3Home,
     T3CODE_PORT: "39352",
     T3CODE_TELEMETRY_ENABLED: "0",
@@ -603,25 +678,19 @@ async function runT3CodeReadyProvider(t3Binary) {
     await composer.waitFor({ state: "visible", timeout: 15_000 });
     const addRepoMs = Math.round(performance.now() - tAddRepo);
 
+    const t1Model = await selectT3Model(page, model);
     await composer.click();
     await page.keyboard.type(
       'Read README.md in the current directory and reply with ONLY the exact token after "Token: " (no other words).',
     );
     const t1SendStart = performance.now();
-    await page.keyboard.press("Enter");
-    await page.waitForFunction(
-      () => (document.body?.innerText ?? "").includes("Read README.md in the current directory"),
-      undefined,
-      { timeout: 15_000 },
-    );
-    const t1UiAcceptMs = Math.round(performance.now() - t1SendStart);
+    const t1PromptFrameMs = await measurePromptFrame(page, "[data-user-message-body]", "Read README.md in the current directory");
     const t1Turn = await waitForTranscriptToken(page, "BENCH-ALPHA-742");
     const t1EndToEndMs = Math.round(performance.now() - t1SendStart);
     const t1Url = page.url();
 
-    await page.getByRole("button", { name: /New thread/i }).first().click();
-    await new Promise((r) => setTimeout(r, 500));
-    const workspaceBtn = page.locator('button[aria-label="Workspace"]').first();
+    await page.getByRole("button", { name: "New thread in bench-repo", exact: true }).click();
+    const workspaceBtn = page.locator('[data-composer-shortcut="composer.workspace"]');
     await workspaceBtn.waitFor({ state: "visible", timeout: 5_000 });
     await workspaceBtn.click();
     await page
@@ -632,23 +701,19 @@ async function runT3CodeReadyProvider(t3Binary) {
       .click();
 
     const composer2 = page.locator('[contenteditable="true"], textarea').first();
+    const t2Model = await selectT3Model(page, model);
     await composer2.click();
     await page.keyboard.type(
       "Read src/math.ts in the current directory and reply with ONLY the exported function name (no other words).",
     );
     const t2SendStart = performance.now();
-    await page.keyboard.press("Enter");
-    await page.waitForFunction(
-      () => (document.body?.innerText ?? "").includes("Read src/math.ts in the current directory"),
-      undefined,
-      { timeout: 25_000 },
-    );
-    const t2UiAcceptMs = Math.round(performance.now() - t2SendStart);
+    const t2PromptFrameMs = await measurePromptFrame(page, "[data-user-message-body]", "Read src/math.ts in the current directory");
     const t2Turn = await waitForTranscriptToken(page, "sumPair");
     const t2EndToEndMs = Math.round(performance.now() - t2SendStart);
     const t2Url = page.url();
 
     const worktreeCount = countWorktrees(repoDir);
+    if (worktreeCount !== 2) throw new Error(`Expected two worktrees, found ${worktreeCount}`);
 
     const tr1 = performance.now();
     await page.evaluate((u) => {
@@ -676,17 +741,16 @@ async function runT3CodeReadyProvider(t3Binary) {
         providerReadyMs,
         toWorkspaceMs,
         addRepoMs,
-        t1UiAcceptMs,
-        t2UiAcceptMs,
+        t1PromptFrameMs,
+        t2PromptFrameMs,
         reopenT1Ms,
         reopenT2Ms,
       },
       liveProviderTurnTimingsMs: {
         t1EndToEndMs,
-        t1ProviderOnlyMs: t1EndToEndMs - t1UiAcceptMs,
         t2EndToEndMs,
-        t2ProviderOnlyMs: t2EndToEndMs - t2UiAcceptMs,
       },
+      modelSelection: { t1Model, t2Model },
       extraDeselectClicks,
       t1ApprovalClicks: t1Turn.approvalClicks,
       t2ApprovalClicks: t2Turn.approvalClicks,
@@ -716,7 +780,7 @@ async function main() {
   }
   if (runReadyProvider) {
     if (runPwr) results.push(await runPwrAgentReadyProvider());
-    if (runT3) results.push(await runT3CodeReadyProvider(options.t3App));
+    if (runT3) results.push(await runT3CodeReadyProvider(options.t3App, options.t3Model));
   }
   console.log(JSON.stringify({ recordedAt: new Date().toISOString(), results }, null, 2));
 }

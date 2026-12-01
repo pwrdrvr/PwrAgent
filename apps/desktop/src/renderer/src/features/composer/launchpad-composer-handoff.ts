@@ -13,7 +13,7 @@ import {
 
 type ComposerDestination = { scopeKey: string };
 const handoffTargets = new WeakMap<ComposerDraftStore, Map<string, ComposerDestination>>();
-const attachmentListeners = new WeakMap<ComposerDraftStore, Set<(scopeKey: string) => void>>();
+const draftHandoffListeners = new WeakMap<ComposerDraftStore, Set<(scopeKey: string) => void>>();
 const composerHandoffListeners = new WeakMap<ComposerDraftStore, Set<(source: string, target: string) => void>>();
 
 /** Capture transient editor state before navigation replaces the launchpad. */
@@ -30,21 +30,21 @@ export function subscribeLaunchpadComposerHandoffs(
   return () => { listeners.delete(listener); };
 }
 
-export function subscribeLaunchpadAttachmentHandoffs(
+export function subscribeLaunchpadDraftHandoffs(
   store: ComposerDraftStore,
   listener: (scopeKey: string) => void,
 ): () => void {
-  let listeners = attachmentListeners.get(store);
+  let listeners = draftHandoffListeners.get(store);
   if (!listeners) {
     listeners = new Set();
-    attachmentListeners.set(store, listeners);
+    draftHandoffListeners.set(store, listeners);
   }
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
-export function notifyLaunchpadAttachmentHandoff(store: ComposerDraftStore, scopeKey: string): void {
-  for (const listener of attachmentListeners.get(store) ?? []) listener(scopeKey);
+export function notifyLaunchpadDraftHandoff(store: ComposerDraftStore, scopeKey: string): void {
+  for (const listener of draftHandoffListeners.get(store) ?? []) listener(scopeKey);
 }
 
 type ScheduledFirstActionEvidence = Pick<

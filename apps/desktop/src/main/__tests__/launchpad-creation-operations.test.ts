@@ -16,24 +16,45 @@ describe("launchpad creation operations", () => {
     await expect(operations.run(request, "other", work)).resolves.toEqual(result);
   });
 
-  it("deduplicates creation and recovers its final response after a reconnect", async () => {
+  it.each([
+    { name: "accepted", response: { ...result, turnId: "accepted-turn" } },
+    { name: "refused", response: { ...result, turnStartFailure: { phase: "turn" as const, message: "provider refused" } } },
+  ])("retains the created thread and its $name first turn for duplicates and reconnects", async ({ response }) => {
     const operations = new LaunchpadCreationOperations();
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
-    const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
-      await gate;
+    const dispatch = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    const work = vi.fn((operation: LaunchpadCreationOperation) => {
       operation.commit();
-      return result;
+      return dispatch.promise;
     });
     const first = operations.run(request, "viewer", work);
-    const second = operations.run(request, "viewer", work);
-    expect(first).toBe(second);
-    finish();
-    await first;
-    const snapshot = operations.manage({ operationId: request.operationId, action: "read" }, "viewer");
-    expect(snapshot.operation).toMatchObject({ phase: "completed", result, submittedAt: 1_000 });
+    const duplicate = operations.run(request, "viewer", work);
+    expect(first).toBe(duplicate);
+    const read = () => operations.manage({ operationId: request.operationId, action: "read" }, "viewer").operation;
+    expect(read()).toMatchObject({ phase: "dispatching", cancellable: false });
+    expect(read()?.result).toBeUndefined();
+    dispatch.resolve(response);
+    await expect(Promise.all([first, duplicate])).resolves.toEqual([response, response]);
+    expect(read()).toMatchObject({ phase: "completed", submittedAt: 1_000 });
+    expect(read()?.result).toEqual(response);
     expect(work).toHaveBeenCalledOnce();
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }, "viewer").cancellationAccepted).toBe(false);
+  });
+
+  it("shares a creation error without publishing a created thread", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const creation = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    const work = vi.fn(() => creation.promise);
+    const first = operations.run(request, undefined, work);
+    const duplicate = operations.run(request, undefined, work);
+    const error = new Error("thread creation failed");
+    creation.reject(error);
+    await expect(Promise.allSettled([first, duplicate])).resolves.toEqual([
+      { status: "rejected", reason: error }, { status: "rejected", reason: error },
+    ]);
+    const snapshot = operations.manage({ operationId: request.operationId, action: "read" }).operation;
+    expect(snapshot?.phase).toBe("failed");
+    expect(snapshot?.result).toBeUndefined();
+    expect(work).toHaveBeenCalledOnce();
   });
 
   it("cancels before the dispatch gate but refuses cancellation after it", async () => {
@@ -41,16 +62,19 @@ describe("launchpad creation operations", () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const turn = vi.fn();
-    const running = operations.run(request, undefined, async (operation) => {
+    const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
       await gate;
       operation.commit();
       turn();
       return result;
     });
+    const running = operations.run(request, undefined, work);
+    expect(operations.run(request, undefined, work)).toBe(running);
     const rejected = expect(running).rejects.toBeInstanceOf(LaunchpadCreationCancelledError);
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }).cancellationAccepted).toBe(true);
     release();
     await rejected;
     expect(turn).not.toHaveBeenCalled();
+    expect(operations.manage({ operationId: request.operationId, action: "read" }).operation?.phase).toBe("cancelled");
   });
 });

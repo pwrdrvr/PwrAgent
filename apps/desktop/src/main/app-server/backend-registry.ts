@@ -10003,9 +10003,10 @@ export class DesktopBackendRegistry {
     if (created.backend === "codex") {
       // The provider may announce the identity before the owner's workspace,
       // parent and pin are committed. The prepared row is now discoverable.
-      await this.threadDirectoryService.emitCodexDirectoryRelationshipsUpdated({
-        reason: "thread-created", threadIds: [created.threadId],
-      }).catch((error: unknown) => backendRegistryLog.warn("created thread navigation publication failed", { threadId: created.threadId, error: String(error) }));
+      await listingDiagnostics.trace("workflow", { query: "directory-publication" }, () =>
+        this.threadDirectoryService.emitCodexDirectoryRelationshipsUpdated({
+          reason: "thread-created", threadIds: [created.threadId],
+        })).catch((error: unknown) => backendRegistryLog.warn("created thread navigation publication failed", { threadId: created.threadId, error: String(error) }));
     }
     return created;
   }
@@ -10164,7 +10165,9 @@ export class DesktopBackendRegistry {
       : undefined;
     const tokenMiserEnabled = backend === "codex"
       && this.resolveTokenMiserEnabledForOverride(tokenMiserOverride);
-    const runtimePreparation = resources.track(tokenMiserEnabled ? this.prepareTokenMiserRuntime() : Promise.resolve());
+    const runtimePreparation = resources.track(tokenMiserEnabled
+      ? listingDiagnostics.trace("workflow", { query: "runtime-preparation" }, () => this.prepareTokenMiserRuntime())
+      : Promise.resolve());
     const agentToolCatalogs = useAgentToolsMcp ? [] : resolveAgentToolCatalogs({
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
@@ -10340,9 +10343,8 @@ export class DesktopBackendRegistry {
           metadata.executionMode = started.executionMode;
           return started;
         },
-        codex: async () => await (
-            client ?? this.getClient(backend, effectiveExecutionMode)
-          ).startThread({
+        codex: () => listingDiagnostics.trace("workflow", { query: "provider-thread-start" }, () =>
+          (client ?? this.getClient(backend, effectiveExecutionMode)).startThread({
             ...request,
             ...modelSettings,
             cwd,
@@ -10365,7 +10367,7 @@ export class DesktopBackendRegistry {
                 }
               : {}),
             dynamicTools,
-          }),
+          })),
       },
       withWorkspaceWrite: async (submit) => await this.withArchiveWorkspaceWrite(
         [cwd ?? "", ...(resolvedLinkedDirectories ?? []).map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],

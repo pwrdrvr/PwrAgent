@@ -27,7 +27,7 @@ export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
-import { materializeObservableLaunchpad, LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
+import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
   SCRATCH_WORKSPACE_LABEL,
@@ -43,7 +43,7 @@ import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navi
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { isLensCollectionId, projectDisclosedNavigationParents } from "./navigation-window-demand";
-import type { ComposerDraftStore } from "../features/composer/useComposerDraftStore";
+import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
   buildLaunchpadComposerScopeKey,
@@ -9049,10 +9049,15 @@ export function useThreadNavigation(
       const directory = federatedSelection?.directory
         ?? directories.find((candidate) => candidate.key === directoryKey);
       let launchpad = federatedSelection?.launchpad ?? directory?.launchpad;
-      let initialConfiguration: Awaited<ReturnType<NonNullable<DesktopApi["getNavigationLaunchpadConfig"]>>> | undefined;
+      const target = federatedSelection?.target ?? launchpad?.federationTarget ?? rendererFederationTarget;
+      let initialConfiguration = launchpadConfiguration.ready
+        && launchpadConfiguration.value?.directoryKey === directoryKey
+        && federationTargetsEqual(rendererFederationTarget, target)
+        ? launchpadConfiguration.value
+        : undefined;
       if (!launchpad && directory?.launchpadPresent && desktopApi.getNavigationLaunchpadConfig) {
         try {
-          initialConfiguration = await desktopApi.getNavigationLaunchpadConfig({ protocol: 2, directoryKey,
+          initialConfiguration ??= await desktopApi.getNavigationLaunchpadConfig({ protocol: 2, directoryKey,
             federationTarget: federatedSelection?.target ?? rendererFederationTarget });
           if (initialConfiguration.protocol !== 2 || initialConfiguration.unchanged
             || initialConfiguration.directoryKey !== directoryKey || !initialConfiguration.defaults) {
@@ -9405,7 +9410,7 @@ export function useThreadNavigation(
           selectedItemKeyRef.current = nextThreadKey;
           displaySelectionKeyRef.current = nextThreadKey;
           setSelectedItemKey(nextThreadKey);
-          setPendingSeenThreadKey(nextThreadKey);
+          if (response.turnId && !response.turnStartFailure) setPendingSeenThreadKey(nextThreadKey);
         }
         let localDraftResetFailure: string | undefined;
         let remotePinFailure: string | undefined;
@@ -9546,9 +9551,11 @@ export function useThreadNavigation(
             setLaunchpadError(error instanceof Error ? error.message : String(error), nextThreadKey);
           }
         }
-        if (skillProfileFailure) {
-          // The thread exists, but the composer still owns its unsent draft.
-          throw new LaunchpadSkillProfilePersistenceError(skillProfileFailure.message);
+        const firstTurnFailure = skillProfileFailure ?? response.turnStartFailure;
+        if (firstTurnFailure) {
+          // Keep the created thread selected and return the unsent draft to its composer.
+          throw new LaunchpadFirstTurnError(firstTurnFailure.message,
+            buildThreadComposerScopeKey(response.backend, response.threadId, federationTarget));
         }
       } finally {
         const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
@@ -9576,7 +9583,7 @@ export function useThreadNavigation(
         }
       }
     },
-    [draftStore, rendererFederationTarget,
+    [draftStore, rendererFederationTarget, launchpadConfiguration.ready, launchpadConfiguration.value,
       refreshNavigation,
       activeFederatedLaunchpad,
       localFederationInstanceId,

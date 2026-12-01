@@ -15,17 +15,65 @@ node apps/desktop/scripts/benchmark-clean-install-activation.mjs --app all --sce
 Flags:
 - `--app all|pwragent|t3code` (default: `all`)
 - `--scenario all|no-provider|ready-provider` (default: `all`)
+- `--t3-model <model>` (default `gpt-6.1-terra`). The ready-provider run checks the T3 composer selection before each timed send.
 - `--t3-app "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"`
 
 Isolation & privacy guarantees:
 - **Zero product telemetry**: PwrAgent emits no usage analytics or crash telemetry. T3 Code is launched with `T3CODE_TELEMETRY_ENABLED=0`, `DO_NOT_TRACK=1`, `T3CODE_OTEL_SDK_DISABLED=true`, and `OTEL_SDK_DISABLED=true` (verified in T3 Code startup logs: `T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported`).
 - **No Keychain writes or prompts**: Both Electron apps receive `--use-mock-keychain` and isolated `--user-data-dir` directories. PwrAgent also sets `PWRAGENT_DEV_DISABLE_SECRET_STORAGE=1`, `PWRAGENT_DISABLE_MESSAGING=1`, and `PWRAGENT_E2E_DISABLE_UPDATER=1`.
-- **Clean app state**: PwrAgent uses a fresh temp `PWRAGENT_HOME`; T3 Code uses a fresh temp `T3CODE_HOME` and dedicated local port. Operator profiles and workspaces are never touched.
+- **Clean app state**: PwrAgent uses a fresh temp `PWRAGENT_HOME`; T3 Code uses a fresh temp `T3CODE_HOME`, temporary home for its CLI shim, and dedicated local port. Operator profiles and workspaces are never touched.
 - **No-provider path**: Launches with an isolated empty temp `HOME` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin` so neither app has an authorized provider.
 - **One authorized provider path**: Uses the host `codex` CLI via the app's own protocol/CLI path (never reading, extracting, or spoofing harness credentials), narrows `PATH` to `codex` + `/usr/bin:/bin:/usr/sbin:/sbin`, and points `CLAUDE_CONFIG_DIR` / `GEMINI_CLI_HOME` at empty temp dirs so exactly one provider (`codex`) is ready.
 - **Contrived local Git repository**: Each run creates a fresh temp Git repo (`bench-repo`, branch `main`, single initial commit) containing:
   - `README.md` (`Token: BENCH-ALPHA-742`)
   - `src/math.ts` (`export function sumPair(a: number, b: number): number { return a + b; }`)
+
+---
+
+## First two sends after #4836 and #4855 (2026-11-30)
+
+The original comparison timed PwrAgent until its active Reply composer appeared and T3 Code until the submitted prompt appeared. On rebased PwrAgent the pending prompt already appears while the owner prepares the thread. The harness now times both apps from the renderer's Enter keydown to the first animation frame that observes the prompt in a visible message in the main pane. The editor and sidebar cannot satisfy this observation. The separate PwrAgent Reply metric includes Playwright input dispatch and the wait for the active composer.
+
+### UI timings on the host Mac
+
+Each cell gives Thread 1 (local checkout) / Thread 2 (isolated worktree) in milliseconds. Each column is one fresh install with two real Codex turns. Both apps finished with two Git worktrees.
+
+| Observation | PwrAgent at `a6e9c1cc3` | PwrAgent with this change | T3 Code 0.1.13 baseline (Astra medium) | T3 Code 0.1.13 repeat (Terra low) |
+| --- | ---: | ---: | ---: | ---: |
+| Enter → visible prompt frame | 18 / 9 | 18 / 11 | 31 / 30 | 32 / 32 |
+| Submit → Reply composer visible | 845 / 305 | 888 / 308 | — | — |
+
+PwrAgent beat T3 Code on prompt visibility before the change. The repeat run used an explicit Electron executable for PwrAgent to bypass Playwright's startup loader. T3 Code reported GPT-6.1 Terra (Low · Standard) for both threads before Enter. In the ready-provider scenario, launch to Welcome / provider ready measured 1,410 / 2,688 ms for PwrAgent and 1,630 / 2,298 ms for T3 Code. Single clean-install runs support the observed ordering and do not establish a percentile or a consistent improvement in backend acceptance.
+
+### PwrAgent owner phase durations
+
+The trace starts when the owner handles the materialization request. Nested spans overlap their parent. A zero is a span below the millisecond resolution.
+
+| Owner phase, ms (local / worktree) | Rebased | With change |
+| --- | ---: | ---: |
+| First send | 711 / 218 | 591 / 247 |
+| Release launchpad draft | 1 / 0 | 0 / 0 |
+| Prepare workspace | 0 / 72 | 0 / 80 |
+| Environment setup | 0 / 0 | 1 / 0 |
+| Start thread | 651 / 100 | 543 / 119 |
+| ↳ Codex client startThread | 627 / 85 | 517 / 98 |
+| Publish directory relationships | 0 / 0 | 0 / 0 |
+| Submit first turn through backend acceptance | 58 / 33 | 45 / 32 |
+| ↳ Provider turn start | 41 / 30 | 28 / 30 |
+
+The rebased first-send span started just after draft release. The candidate includes release. Startup and in-process graduation already request provider prewarming, including Codex initialization and model discovery, and schedule Token Miser preparation when enabled. The clean default runs recorded no on-send Token Miser preparation span. The largest measured wait was the first Codex client thread start. The new code reuses hydrated launchpad configuration, skips duplicate validation on a plain checkout and removes a draft read. Workspace creation, owner recording and first-turn acknowledgement still complete before the active Reply transition.
+
+### Live provider turn timings
+
+Times are submit → expected answer in milliseconds. Model execution, tools and network contribute. The historical baseline detector allowed matching text elsewhere in the window. The candidate records the time when it observes the expected text in an assistant message, then reads the main-process phase diagnostics.
+
+| Host Codex run | Thread 1 | Thread 2 |
+| --- | ---: | ---: |
+| PwrAgent at `a6e9c1cc3` | 5,412 | 4,626 |
+| PwrAgent with this change | 4,197 | 4,362 |
+| T3 Code baseline, GPT-6.2-Astra medium | 7,108 | 8,360 |
+| T3 Code repeat, GPT-6.2-Astra medium | 9,621 | 9,611 |
+| T3 Code, GPT-6.1 Terra (Low · Standard) | 4,830 | 6,352 |
 
 ---
 
