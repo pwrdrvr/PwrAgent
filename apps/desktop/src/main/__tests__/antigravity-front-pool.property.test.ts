@@ -32,7 +32,7 @@ type Workspace = "orchard" | "garden";
 type Group = `${Access}/${Environment}` | `${Access}/${Environment}/${Workspace}`;
 type ThreadModel = { access: Access; cwd: string; additional?: boolean; selected: Environment; applied: Environment };
 type Model = { threads: ThreadModel[] };
-type Front = { group: Group; closed: boolean; loaded: Set<string> };
+type Front = { group: Group; closed: boolean; disconnected?: boolean; loaded: Set<string> };
 type Action =
   | { type: "start"; access: Access; workspace?: Workspace }
   | { type: "environment"; thread: number; environment: Environment }
@@ -46,6 +46,9 @@ type Action =
   | { type: "sweep-budget"; settledThread?: number }
   | { type: "runtime-option"; thread: number; sweepFirst: boolean; move?: boolean; overlap?: boolean }
   | { type: "expect-front"; group: Group; live: boolean }
+  | { type: "stop-worker"; thread: number }
+  | { type: "probe"; advertised: boolean }
+  | { type: "disconnect"; thread: number }
   | { type: "idle" };
 
 const MAX_THREADS = 3;
@@ -112,6 +115,8 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
   });
   const overlayStore = createOverlayStoreMock();
   const fronts: Front[] = [];
+  let heldTurn: { entered: PromiseWithResolvers<void>; settled: PromiseWithResolvers<void>; cancelled: boolean } | undefined;
+  let advertiseProbeCommands: (() => void) | undefined;
   let refuseSessionClose = false;
   let holdProcessClose: (() => Promise<void>) | undefined;
   let onFrontStarted: (() => void) | undefined;
@@ -134,16 +139,26 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
       const access: Access = agent.launchDescriptor?.args.includes("--dangerously-skip-permissions")
         ? "full-access" : "default";
       const environment = (agent.launchDescriptor?.env[ENV_VAR] ?? "none") as Environment;
-      if (!plain) {
-        expect(agent.launchDescriptor?.args, `worker mode for ${access} front with environment ${environment}`)
-          .toContain("--process-per-session");
-      }
-      const scopedFront = !agent.launchDescriptor?.args.includes("--process-per-session");
+      expect(agent.launchDescriptor?.args, `worker fallback for ${access} front with environment ${environment}`)
+        .toContain("--process-per-session");
+      const scopedFront = Boolean(agent.launchDescriptor?.antigravityPlainVersion);
       let workspace: Workspace | undefined;
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
       fronts.push(front);
       onFrontStarted?.();
       return new class extends FakeAcpAgentTransport {
+        readonly antigravityPlain = scopedFront;
+        get disconnected(): boolean { return Boolean(front.disconnected); }
+
+        override async notify(method: string, params?: Record<string, unknown>): Promise<void> {
+          if (method === "session/cancel" && heldTurn) {
+            expect(front.loaded.has(String(params?.sessionId))).toBe(true);
+            heldTurn.cancelled = true;
+            heldTurn.settled.resolve();
+          }
+          await super.notify(method, params);
+        }
+
         override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
           if (front.closed) throw new Error("ACP transport is closed");
           const sessionId = String(params?.sessionId ?? "");
@@ -161,6 +176,12 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
             case "session/new": {
               const created = `session-${++nextSession}`;
               front.loaded.add(created);
+              if (Array.isArray(params?.mcpServers) && params.mcpServers.length === 0) {
+                advertiseProbeCommands = () => this.emitSessionUpdate(created, {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [{ name: "compact", description: "Compact the conversation" }],
+                });
+              }
               return { sessionId: created, configOptions: runtimeOptions };
             }
             case "session/load":
@@ -185,6 +206,11 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
               return { configOptions: runtimeOptions };
             case "session/prompt":
               expect(front.loaded.has(sessionId)).toBe(true);
+              if (heldTurn) {
+                heldTurn.entered.resolve();
+                await heldTurn.settled.promise;
+                return { stopReason: "cancelled" };
+              }
               this.emitSessionUpdate(sessionId, {
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: "Done" },
@@ -419,6 +445,47 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           if (action.sweepFirst) expect(liveFronts()).toContain(front);
           break;
         }
+        case "stop-worker": {
+          const threadId = threadIds[action.thread]!;
+          await acpBackend.syncSessionAdditionalDirectories(backend, threadId, [workspaces.garden]);
+          const turn = { entered: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>(), cancelled: false };
+          heldTurn = turn;
+          try {
+            const { turnId } = await registry.startTurn({ backend, threadId, input: [{ type: "text", text: "Hold" }] });
+            await turn.entered.promise;
+            // Scope becomes eligible while the worker still owns the active turn.
+            await acpBackend.syncSessionAdditionalDirectories(backend, threadId, []);
+            await registry.interruptTurn({ backend, threadId, turnId });
+            expect(turn.cancelled).toBe(true);
+          } finally {
+            turn.settled.resolve();
+            heldTurn = undefined;
+          }
+          break;
+        }
+        case "probe": {
+          const probe = registry["runAcpAvailableCommandProbe"]({
+            backend, repositoryPath: workspaces.orchard,
+            deadlineAt: Date.now() + (action.advertised ? 1000 : 0),
+          });
+          if (action.advertised) {
+            await vi.waitFor(() => expect(registry["acpAvailableCommandWaiters"].size).toBe(1));
+            advertiseProbeCommands?.();
+          }
+          const commands = await probe;
+          expect(commands.map(({ name }) => name)).toEqual(action.advertised ? ["compact"] : []);
+          expect(liveFronts().flatMap((front) => [...front.loaded])).toEqual([]);
+          break;
+        }
+        case "disconnect": {
+          const threadId = threadIds[action.thread]!;
+          const front = liveFronts().find((entry) => entry.loaded.has(threadId))!;
+          front.disconnected = true;
+          await acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: () => true });
+          expect(front.closed).toBe(true);
+          expect(acpBackend["findSessionOwner"](backend, threadId)).toBeUndefined();
+          break;
+        }
         case "idle": {
           // The first sweep starts the clock for sessions it has not seen.
           for (let pass = 0; pass < 2; pass++) {
@@ -551,6 +618,20 @@ describe("Antigravity process pool", () => {
     { type: "runtime-option", thread: 0, sweepFirst: true, overlap: true },
     { type: "idle" },
   ]));
+
+  it("stops the active worker after its session becomes eligible for a workspace front", () => exercise([
+    { type: "start", access: "default" },
+    { type: "stop-worker", thread: 0 },
+  ], MAX_THREADS, true));
+
+  it.each([true, false])("closes a command probe when advertisement is %s", (advertised) => exercise([
+    { type: "probe", advertised },
+  ], MAX_THREADS, true));
+
+  it("reaps a disconnected workspace front during a sweep", () => exercise([
+    { type: "start", access: "default" },
+    { type: "disconnect", thread: 0 },
+  ], MAX_THREADS, true));
 
   it("reuses a plain front only for the same workspace, access and environment", async () => {
     await fc.assert(fc.asyncProperty(

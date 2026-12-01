@@ -6471,9 +6471,7 @@ export class DesktopBackendRegistry {
    * Bound a probe attempt so a wedged agent cannot hold `listSkills` open.
    *
    * The attempt is not cancelled — ACP has no way to abandon an in-flight
-   * `session/new`, and there is nothing to clean up: the session is hidden, so
-   * a late arrival costs nothing and still writes its commands through to the
-   * cache for the next request.
+   * `session/new`. The attempt closes its hidden session if it opens late.
    */
   private async withAcpAvailableCommandProbeDeadline(
     params: { backend: AcpBackendId; repositoryPath: string },
@@ -6526,28 +6524,37 @@ export class DesktopBackendRegistry {
         title: "Command discovery",
       }));
       lease.bindSession(session.sessionId);
-      const commands = await this.awaitAcpAvailableCommands({
-        backend: params.backend,
-        deadlineAt: params.deadlineAt,
-        threadId: session.sessionId,
-      });
-      if (commands.length > 0) {
-        // Only a positive observation is durable. The write-through for the
-        // same notification normally already did this, but recording it here
-        // keeps the probe self-contained rather than dependent on that
-        // ordering. An empty result is never persisted — a probe that came up
-        // empty because the agent was slow is indistinguishable from one whose
-        // agent has no commands, and guessing wrong costs the operator a
-        // permanently empty menu. The in-memory cooldown below is what keeps
-        // an empty result from re-spawning the agent on the next keystroke.
-        this.acpAvailableCommandsStore?.upsert({
-          backendId: params.backend,
-          repositoryPath: params.repositoryPath,
-          commands,
-          ...(params.backend === "acp:antigravity" ? { workspaceCwd: path.resolve(params.repositoryPath) } : {}),
-          observedAt: Date.now(),
+      try {
+        const commands = await this.awaitAcpAvailableCommands({
+          backend: params.backend,
+          deadlineAt: params.deadlineAt,
+          threadId: session.sessionId,
         });
-        return commands;
+        if (commands.length > 0) {
+          // Only a positive observation is durable. The write-through for the
+          // same notification normally already did this, but recording it here
+          // keeps the probe self-contained rather than dependent on that
+          // ordering. An empty result is never persisted — a probe that came up
+          // empty because the agent was slow is indistinguishable from one whose
+          // agent has no commands, and guessing wrong costs the operator a
+          // permanently empty menu. The in-memory cooldown below is what keeps
+          // an empty result from re-spawning the agent on the next keystroke.
+          this.acpAvailableCommandsStore?.upsert({
+            backendId: params.backend,
+            repositoryPath: params.repositoryPath,
+            commands,
+            ...(params.backend === "acp:antigravity" ? { workspaceCwd: path.resolve(params.repositoryPath) } : {}),
+            observedAt: Date.now(),
+          });
+          return commands;
+        }
+      } finally {
+        await client.closeCommandDiscoverySession?.(session.sessionId).catch((error: unknown) => {
+          backendRegistryLog.warn("ACP available-command probe could not close its session", {
+            backend: params.backend,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       }
     } catch (error) {
       backendRegistryLog.warn("ACP available-command probe failed", {
@@ -14860,11 +14867,9 @@ export class DesktopBackendRegistry {
     if (!isAcpBackendId(params.backend)) {
       throw new Error(`Backend ${params.backend} is not an ACP backend.`);
     }
-    using lease = await this.acpBackend.acquireClientForSession(
-      params.backend,
-      params.threadId,
-    );
-    const { client } = lease;
+    using lease = params.backend === "acp:antigravity"
+      ? undefined
+      : await this.acpBackend.acquireClientForSession(params.backend, params.threadId);
     if (validateActiveTurn) {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
@@ -14884,8 +14889,12 @@ export class DesktopBackendRegistry {
     // Invoke cancel without an intervening await after the final active-turn
     // check. The shared ACP prompt lock prevents the next queued prompt from
     // starting until this cancellation request has been delivered.
-    const cancellation = client.cancelSession(params.threadId);
-    await cancellation;
+    const cancellation = lease
+      ? lease.client.cancelSession(params.threadId)
+      : this.acpBackend.cancelRunningSession(params.backend, params.threadId);
+    if (await cancellation === false) {
+      throw new Error("The process running this Antigravity turn has disconnected.");
+    }
     await this.emit({
       backend: params.backend,
       notification: {

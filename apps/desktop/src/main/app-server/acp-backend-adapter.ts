@@ -336,6 +336,7 @@ export type AcpRuntimeClient = Pick<
       | "antigravityWorkspaceMatches"
       | "closeIdleSessions"
       | "closeSessionForArchive"
+      | "closeCommandDiscoverySession"
       | "closeSessionForTransfer"
       | "deleteSession"
       | "forkSession"
@@ -3298,6 +3299,10 @@ export class AcpBackendAdapter {
         await this.disposeAcpClient(entry).catch((error: unknown) => this.logEnvironmentReleaseFailure(backend, error));
         continue;
       }
+      if (entry.client.disconnected && entry.workspaceCwd && !entry.disposePromise) {
+        await this.disposeAcpClient(entry).catch((error: unknown) => this.logEnvironmentReleaseFailure(backend, error));
+        continue;
+      }
       if (entry.client.disconnected || entry.disposePromise || !entry.client.closeIdleSessions) continue;
       try {
         await entry.client.closeIdleSessions({
@@ -3332,10 +3337,11 @@ export class AcpBackendAdapter {
     }
     const owner =
       this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
-    if (!owner || owner.client.disconnected) {
+    if (!owner || owner.client.disconnected || owner.disposalStarted) {
       return false;
     }
-    await owner.client.cancelSession(sessionId);
+    using lease = this.leaseClient(owner.client, owner, sessionId);
+    await lease.client.cancelSession(sessionId);
     return true;
   }
 
@@ -4602,8 +4608,7 @@ export class AcpBackendAdapter {
     const antigravity = agent.backendId === "acp:antigravity";
     const launchDescriptor = workspaceCwd ? {
       ...agent.launchDescriptor,
-      args: agent.launchDescriptor.args.filter((arg) => arg !== "--process-per-session"
-        && !arg.startsWith("--process-per-session=")),
+      antigravityPlainVersion: agent.version,
     } : agent.launchDescriptor;
     const grok = agent.backendId === "acp:grok";
     const fullAccess = antigravity && agent.launchDescriptor.args.includes(ANTIGRAVITY_FULL_ACCESS_FLAG);

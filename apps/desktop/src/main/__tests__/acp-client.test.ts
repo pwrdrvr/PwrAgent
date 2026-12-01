@@ -2372,7 +2372,7 @@ describe("AcpAgentClient", () => {
   });
 
   it("resolves Antigravity MCP approvals only through the session's HTTP registration", async () => {
-    const transport = new FakeAcpAgentTransport();
+    const transport = Object.assign(new FakeAcpAgentTransport(), { antigravityPlain: true });
     const cwd = path.resolve("/repo");
     const onRequest = vi.fn(() => ({ decision: "decline" }));
     const approves = vi.fn(async () => true);

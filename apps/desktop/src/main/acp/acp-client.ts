@@ -163,6 +163,7 @@ const SLOW_LOCAL_HISTORY_MS = 100;
 
 export type AcpJsonRpcTransport = {
   readonly disconnected?: boolean;
+  readonly antigravityPlain?: boolean;
   disableReconnect?(): void;
   onDisconnect?(listener: () => void): () => void;
   request(
@@ -1272,7 +1273,14 @@ export class AcpAgentClient {
     }
   }
 
-  private async closeOwnedSession(sessionId: string, retainMcpGrants = false): Promise<boolean> {
+  async closeCommandDiscoverySession(sessionId: string): Promise<void> {
+    this.options.assertSessionOwner?.(sessionId);
+    if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
+      this.normalizers.delete(sessionId);
+    }
+  }
+
+  private async closeOwnedSession(sessionId: string, retainMcpGrants = false, timeoutMs?: number): Promise<boolean> {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
     if (!protocolSessionId) return true;
     if (!this.supportsSessionClose()) return false;
@@ -1281,7 +1289,7 @@ export class AcpAgentClient {
       await idleClosed?.closed;
       // An idle close already released it, unless a request reloaded it.
       if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
-        await this.options.transport.request("session/close", { sessionId: protocolSessionId });
+        await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
       }
       await this.cleanupSessionClientHosts(sessionId);
       this.loadedSessionCwds.delete(protocolSessionId);
@@ -4845,13 +4853,20 @@ export class AcpAgentClient {
     result: unknown;
     privateMode?: boolean;
   }): BackendAcpRuntimeCapabilities | undefined {
+    let initialize = this.runtimeCapabilities;
+    if (this.options.antigravityWorkspaceCwd && this.options.transport.antigravityPlain !== true
+      && params.source === "initialize" && initialize?.agentCapabilities) {
+      // The worker fallback must discover HTTP again from this executable.
+      initialize = { ...initialize, agentCapabilities: { ...initialize.agentCapabilities, mcp: undefined } };
+    }
     let runtimeCapabilities = normalizeAcpRuntimeCapabilities({
       value: params.result,
       now: this.now(),
       source: params.source,
-      initialize: this.runtimeCapabilities,
+      initialize,
     });
-    if (runtimeCapabilities && this.options.antigravityWorkspaceCwd && this.dialect.plainHttpMcp) {
+    if (runtimeCapabilities && this.options.antigravityWorkspaceCwd
+      && this.options.transport.antigravityPlain === true && this.dialect.plainHttpMcp) {
       runtimeCapabilities = {
         ...runtimeCapabilities,
         agentCapabilities: {
@@ -5225,7 +5240,7 @@ export class AcpAgentClient {
 
   private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
     const servers = toAcpMcpServerWireConfigs(registration.servers);
-    if (!this.options.antigravityWorkspaceCwd || !registration.releaseSessionRegistration) return servers;
+    if (this.options.transport.antigravityPlain !== true || !registration.releaseSessionRegistration) return servers;
     return servers.map((server) => {
       if (server.name !== PWRAGENT_TOOL_NAMESPACE || !("type" in server) || server.type !== "http") return server;
       const identity = createHash("sha256").update(JSON.stringify(server)).digest("hex").slice(0, 16);

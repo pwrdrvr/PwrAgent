@@ -281,6 +281,9 @@ when the managed HTTP gateway is available, keyed by primary directory,
 access mode and setup environment. A leased process only accepts its one
 workspace. Sessions with additional roots, a pending workspace handoff, an
 unconfirmed primary directory, or an unverified runtime use workers.
+Before removing the worker flag, the transport checks `--version` on the
+resolved executable and checks its file identity at spawn. A version
+mismatch keeps worker mode and uses the process's own MCP advertisement.
 Archive restore uses a worker before the session rejoins its workspace.
 The dialect selects HTTP MCP even when plain agy omits the capability.
 PwrAgent binds an explicit alias to each live HTTP registration. The
