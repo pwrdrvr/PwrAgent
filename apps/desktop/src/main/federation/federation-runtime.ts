@@ -1031,7 +1031,7 @@ export function federationEventClassForMethod(
   // Backend capability refreshes carry only `{ backend }` and let remote
   // viewers refresh composer/sidebar backend catalogs without invalidating
   // thread collections.
-  if (method === "backend/acpRuntimeCapabilities/updated" || method === "backend/providerStatus/updated") {
+  if (method === "backend/acpRuntimeCapabilities/updated") {
     return "navigation";
   }
   if (method === NAVIGATION_DIRECTORY_SET_CHANGED_METHOD) {
@@ -7771,6 +7771,13 @@ export class DesktopFederationRuntime {
     if (!this.router
       || event.notification.method === "thread/start/pending"
       || event.notification.method.startsWith("thread/goal/")) return;
+    if (event.backend === "acp:antigravity" && event.notification.method === "backend/providerStatus/updated") {
+      // Sparse gateways classify by wire method before relaying a sequenced frame.
+      // Even gateways that predate ACP catalog events forward this navigation marker.
+      event = { ...event, notification: {
+        method: "navigation/invalidated", params: { sourceMethod: event.notification.method },
+      } };
+    }
     const invalidation = navigationInvalidationForLocalEvent(event);
     if (invalidation) this.forwardLocalBackendEvent(invalidation);
     const ownerInstanceId = this.ensureLocalInstanceId();
@@ -7958,6 +7965,15 @@ export class DesktopFederationRuntime {
       if (watch) watch.route = sourcePeerId;
       // To-do views switch to the feed; windows have no use for it.
       this.notifyRemoteBackendEventListeners(event);
+      return true;
+    }
+    if (event.backend === "acp:antigravity" && event.notification.method === "navigation/invalidated"
+      && event.notification.params.sourceMethod === "backend/providerStatus/updated") {
+      // Only the viewer interprets this marker. Refresh its backend catalog without
+      // evicting the owner's thread lists.
+      this.publishReceivedBackendEvent({ ...event, notification: {
+        method: "backend/acpRuntimeCapabilities/updated", params: { backend: event.backend },
+      } });
       return true;
     }
     listingDiagnostics.recordLaunchDelivery("receive", event, sourceInstanceId, sourcePeerId, envelope.id);
