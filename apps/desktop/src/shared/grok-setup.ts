@@ -38,7 +38,7 @@ export type GrokSetupRequest =
 export type GrokExternalUpdatePlan = {
   canRunUpdate: boolean;
   /** The package manager that owns this install, when it is not Grok's own. */
-  manager?: "homebrew" | "mise" | "nix";
+  manager?: "homebrew" | "mise" | "nix" | "scoop";
   /** What the operator would type to update; shown and copied. */
   upgradeCommand?: string;
 };

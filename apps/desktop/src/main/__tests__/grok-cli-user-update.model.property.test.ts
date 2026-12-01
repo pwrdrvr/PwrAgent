@@ -18,6 +18,7 @@ type Layout =
   | { kind: "script-direct"; home: string; version: string }
   | { kind: "npm-keg"; prefix: string }
   | { kind: "cask"; prefix: string; cask: string; version: string }
+  | { kind: "formula"; prefix: string; version: string }
   | { kind: "mise-install"; data: string; version: string }
   | { kind: "mise-shim"; data: string; miseBinary: string }
   | { kind: "nix-profile"; home: string; hash: string };
@@ -62,6 +63,13 @@ function install(layout: Layout): Install {
         directories: [],
         owner: "homebrew",
       };
+    case "formula":
+      return {
+        command: `${layout.prefix}/bin/grok`,
+        realCommand: `${layout.prefix}/Cellar/grok/${layout.version}/bin/grok`,
+        directories: [],
+        owner: "homebrew",
+      };
     case "mise-install":
       return {
         command: `${layout.data}/mise/installs/grok/${layout.version}/bin/grok`,
@@ -96,6 +104,7 @@ const layout: fc.Arbitrary<Layout> = fc.oneof(
   fc.record({ kind: fc.constant("script-direct" as const), home: dir, version }),
   fc.record({ kind: fc.constant("npm-keg" as const), prefix: dir }),
   fc.record({ kind: fc.constant("cask" as const), prefix: dir, cask: segment, version }),
+  fc.record({ kind: fc.constant("formula" as const), prefix: dir, version }),
   fc.record({ kind: fc.constant("mise-install" as const), data: dir, version }),
   fc.record({
     kind: fc.constant("mise-shim" as const),

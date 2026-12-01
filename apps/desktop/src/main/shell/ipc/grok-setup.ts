@@ -76,19 +76,24 @@ export function registerGrokSetupIpc(options: {
     }
   }
 
-  async function planExternal(): Promise<
+  /**
+   * Only a run needs the operator's terminal environment (Windows takes its
+   * `ComSpec` from it); a read plans against this process's, so a notice
+   * refresh never resolves a login shell.
+   */
+  async function planExternal(forRun: boolean): Promise<
     { target: ExternalGrokTarget; env: NodeJS.ProcessEnv; plan: GrokCliUpdateInvocationPlan } | undefined
   > {
     const external = options.externalUpdate;
     const target = external?.readTarget();
     if (!external || !target) return undefined;
-    const env = await external.resolveEnv();
+    const env = forRun ? await external.resolveEnv() : process.env;
     const plan = await (external.plan ?? planGrokCliUpdateOnDisk)(target.command, env);
     return { target, env, plan };
   }
 
   async function readExternalUpdate(): Promise<GrokSetupResult> {
-    const planned = await planExternal();
+    const planned = await planExternal(false);
     if (!planned) return accepted;
     const { canRunUpdate, manager, upgradeCommand } = planned.plan;
     return {
@@ -107,7 +112,7 @@ export function registerGrokSetupIpc(options: {
     if (installing || updatingExternal) return failed("A Grok update is already running.");
     updatingExternal = true;
     try {
-      const planned = await planExternal();
+      const planned = await planExternal(true);
       if (!planned) return failed("No xAI Grok CLI is active to update.");
       const result = await (external.run ?? runGrokCliUserUpdate)(planned);
       if (!result.ok) return failed(result.message);

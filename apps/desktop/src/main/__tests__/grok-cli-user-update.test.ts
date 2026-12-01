@@ -91,6 +91,43 @@ describe("planGrokCliUpdate", () => {
     }));
   });
 
+  it.each([
+    {
+      name: "a Homebrew formula keg",
+      command: "/opt/homebrew/bin/grok",
+      realCommand: "/opt/homebrew/Cellar/grok/1.0.89/bin/grok",
+      expected: { canRunUpdate: false, manager: "homebrew", upgradeCommand: "brew upgrade grok" },
+    },
+    {
+      name: "a mise backend install, which has no plain tool name",
+      command: "/home/op/.local/share/mise/installs/npm-xai-official-grok/1.0.89/bin/grok",
+      realCommand: "/home/op/.local/share/mise/installs/npm-xai-official-grok/1.0.89/bin/grok",
+      expected: { canRunUpdate: false, manager: "mise", upgradeCommand: "mise upgrade" },
+    },
+    {
+      name: "a bare command name, which PATH would resolve",
+      command: "grok",
+      realCommand: "grok",
+      expected: { canRunUpdate: false },
+    },
+  ])("leaves $name alone", async ({ command, realCommand, expected }) => {
+    await expect(plan({ command, realCommand })).resolves.toEqual(expected);
+  });
+
+  // A Scoop shim is a launcher executable, so its real path is the shim.
+  it.each([
+    "C:\\Users\\op\\scoop\\apps\\grok\\current\\grok.exe",
+    "C:\\Users\\op\\scoop\\shims\\grok.exe",
+  ])("leaves a Scoop app to Scoop when its real path is %s", async (realCommand) => {
+    await expect(planGrokCliUpdate({
+      command: "C:\\Users\\op\\scoop\\shims\\grok.exe",
+      realCommand,
+      platform: "win32",
+      env: {},
+      pathExists: async () => false,
+    })).resolves.toEqual({ canRunUpdate: false, manager: "scoop", upgradeCommand: "scoop update grok" });
+  });
+
   it("keeps grok update for an npm global inside a Homebrew formula keg", async () => {
     const result = await plan({
       command: "/opt/homebrew/bin/grok",
@@ -185,6 +222,24 @@ describe("runGrokCliUserUpdate", () => {
         }
       },
     ));
+  });
+
+  it("ignores a status recorded for another command when judging the run", async () => {
+    const result = await runGrokCliUserUpdate({
+      target: {
+        command: target.command,
+        record: record({
+          version: "1.0.89",
+          updateCommand: "/usr/local/bin/grok",
+          update: status("1.0.80", "1.0.96"),
+        }),
+      },
+      plan: runnable,
+      env: {},
+      run: async () => ({ exitCode: 0, signal: null, outputTail: "", timedOut: false }),
+      check: async () => status("1.0.89", "1.0.96"),
+    });
+    expect(result).toEqual({ ok: false, message: "grok update finished, but Grok is still 1.0.89." });
   });
 
   it("never runs anything for a plan PwrAgent cannot run", async () => {

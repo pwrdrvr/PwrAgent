@@ -56,6 +56,9 @@ export async function planGrokCliUpdate(params: {
   pathExists: (candidate: string) => Promise<boolean>;
 }): Promise<GrokCliUpdateInvocationPlan> {
   const paths = params.platform === "win32" ? path.win32 : path.posix;
+  // A bare name would run whichever Grok PATH finds first, past every
+  // ownership check below.
+  if (!paths.isAbsolute(params.command)) return { canRunUpdate: false };
   const normalized = [params.command, params.realCommand]
     .map((candidate) => candidate.replaceAll("\\", "/"));
   if (normalized.some((candidate) => candidate.includes("/nix/store/"))) {
@@ -64,11 +67,31 @@ export async function planGrokCliUpdate(params: {
   // A mise shim is a link to the mise binary, which picks the tool; only the
   // launched path shows it.
   if (normalized.some((candidate) => /\/mise\/(?:installs|shims)\//u.test(candidate))) {
-    return { canRunUpdate: false, manager: "mise", upgradeCommand: "mise upgrade grok" };
+    // A backend install (`npm:@xai-official/grok`) lives under a mangled
+    // directory that is not the tool's name; only a plain one can be named.
+    const tool = normalized
+      .map((candidate) => /\/mise\/installs\/([a-z0-9_.]+)\//u.exec(candidate)?.[1])
+      .find((candidate) => candidate !== undefined);
+    return { canRunUpdate: false, manager: "mise", upgradeCommand: tool ? `mise upgrade ${tool}` : "mise upgrade" };
   }
-  const cask = /\/Caskroom\/([^/]+)\//u.exec(normalized[1] ?? "")?.[1];
+  const real = normalized[1] ?? "";
+  const cask = /\/Caskroom\/([^/]+)\//u.exec(real)?.[1];
   if (cask) {
     return { canRunUpdate: false, manager: "homebrew", upgradeCommand: `brew upgrade --cask ${cask}` };
+  }
+  // A formula keg owns its files, except an npm global inside the `node`
+  // keg, which npm (and so `grok update`) still owns.
+  const formula = /\/Cellar\/([^/]+)\//u.exec(real)?.[1];
+  if (formula && !real.includes("/node_modules/")) {
+    return { canRunUpdate: false, manager: "homebrew", upgradeCommand: `brew upgrade ${formula}` };
+  }
+  // Scoop launches through a shim executable (not a link) that names its app.
+  const scoopApp = /\/scoop\/apps\/([^/]+)\//iu.exec(real)?.[1]
+    ?? (/\/scoop\/shims\//iu.test(normalized[0] ?? "")
+      ? paths.basename(params.command).replace(/\.(?:exe|cmd|ps1)$/iu, "")
+      : undefined);
+  if (scoopApp) {
+    return { canRunUpdate: false, manager: "scoop", upgradeCommand: `scoop update ${scoopApp}` };
   }
 
   // `grok update` installs under `$GROK_HOME`. A script install's
@@ -149,7 +172,10 @@ export async function runGrokCliUserUpdate(params: {
   }
   // The version the offer was made against: the check's own reading when
   // there is one, since discovery may not have recorded a version.
-  const before = target.record.update?.currentVersion ?? target.record.version;
+  // A status recorded for another command describes another binary.
+  const before = (target.record.updateCommand === target.command
+    ? target.record.update?.currentVersion
+    : undefined) ?? target.record.version;
   const check = params.check ?? checkGrokCliUpdate;
   const update = await check(target.command, {
     installedVersion: target.record.version,
