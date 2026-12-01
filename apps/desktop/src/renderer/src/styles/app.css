@@ -33097,6 +33097,35 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   line-height: 1.45;
 }
 
+/* The full startup timing: the submitted and owner-start times, then the
+   ticking elapsed clock on a line of its own, so its changing width never
+   moves where the times wrap. A time segment wraps whole while it fits, and a
+   time never splits from its AM/PM. */
+.startup-timing {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+
+.startup-timing__times {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 0.3em;
+  max-width: 100%;
+}
+
+.startup-timing__segment {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.startup-timing time,
+.startup-timing__elapsed {
+  white-space: nowrap;
+}
+
 /* A thread start's steps: marker, label, then its time in a fixed column so
    durations line up. Centered under the pending heading, read left to right. */
 .thread-startup-steps {
@@ -33140,6 +33169,9 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .thread-startup-steps__time {
+  /* Wide enough for every formatted duration ("59m 59s"), so a ticking step
+     never widens the centered list and slides it sideways. */
+  min-width: 7ch;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;

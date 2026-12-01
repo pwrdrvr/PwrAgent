@@ -1119,6 +1119,8 @@ function logBackendLifecycleNotification(
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 /** A thread read at least this slow is logged, so a slow open can be traced. */
 const SLOW_THREAD_READ_MS = 500;
+/** A starting row's setup output refreshes at most this often. */
+const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
@@ -9984,16 +9986,24 @@ export class DesktopBackendRegistry {
     let setupFailure: CodexEnvironmentStartupFailure | undefined;
     let stages: ThreadStartupStage[] = [];
     let delivery = Promise.resolve();
+    let ended = false;
+    // Each report carries the start's whole (bounded) setup output, so output
+    // is reported at most once per interval rather than once per chunk.
+    let outputFlush: ReturnType<typeof setTimeout> | undefined;
+    const snapshotOf = (phase: AppServerPendingThreadStartPhase): AppServerPendingThreadStartReport => ({
+      start, phase,
+      ...(createdThreadId ? { createdThreadId } : {}),
+      ...(stages.length ? { stages } : {}),
+      ...(setupProgress ? { setupProgress } : {}),
+      ...(setupFailure ? { setupFailure } : {}),
+    });
     const report = (phase: AppServerPendingThreadStartPhase): Promise<void> => {
+      if (outputFlush) clearTimeout(outputFlush);
+      outputFlush = undefined;
+      if (phase === "ended") ended = true;
       // A start that ends unlanded failed or was cancelled in its running step.
       if (phase === "ended") stages = settleThreadStartupStages(stages, Date.now(), createdThreadId ? undefined : "failed");
-      const snapshot: AppServerPendingThreadStartReport = {
-        start, phase,
-        ...(createdThreadId ? { createdThreadId } : {}),
-        ...(stages.length ? { stages } : {}),
-        ...(setupProgress ? { setupProgress } : {}),
-        ...(setupFailure ? { setupFailure } : {}),
-      };
+      const snapshot = snapshotOf(phase);
       if (phase === "ended") this.inFlightThreadStarts.delete(start.startId);
       else this.inFlightThreadStarts.set(start.startId, snapshot);
       // Queue delivery per start so output cannot overtake its lifecycle reports.
@@ -10010,6 +10020,7 @@ export class DesktopBackendRegistry {
     return {
       report,
       setupProgress: ({ chunk, ...event }) => {
+        if (ended) return;
         setupProgress = {
           ...event,
           directoryKey: start.startId,
@@ -10017,10 +10028,20 @@ export class DesktopBackendRegistry {
           output: (event.output ?? `${setupProgress?.output ?? ""}${chunk ?? ""}`).slice(-32_000),
         };
         stages = applySetupProgressToStartupStages(stages, event);
-        void report("setup");
+        if (event.phase !== "stdout" && event.phase !== "stderr") {
+          void report("setup");
+        } else {
+          // A window opening now reads the latest output; only the
+          // notification waits.
+          this.inFlightThreadStarts.set(start.startId, snapshotOf("setup"));
+          outputFlush ??= setTimeout(() => {
+            outputFlush = undefined;
+            void report("setup");
+          }, PENDING_START_OUTPUT_REPORT_INTERVAL_MS);
+        }
       },
       stage: (id, change = "begin") => {
-        if (createdThreadId) return;
+        if (createdThreadId || ended) return;
         const next = changeThreadStartupStage(stages, id, change, Date.now());
         if (JSON.stringify(next) === JSON.stringify(stages)) return;
         stages = next;

@@ -590,3 +590,91 @@ it("does not publish an independently listed Codex fork before the owner can pai
     await registry.close();
   }
 });
+
+/**
+ * Every pending report carries the start's whole setup output (up to 32 KB),
+ * so reporting once per chunk sent O(chunks × output) bytes: 200 chunks of
+ * 1 KB were 208 reports and 6.1 MB. Output is now reported at most once per
+ * interval; lifecycle reports still go out at once, each with the latest output.
+ */
+describe("pending start setup output", () => {
+  const chunk = (index: number) => `${String(index).padStart(4, "0")}${"x".repeat(1020)}`;
+
+  async function burstFixture(options: { provider: "ok" | "refused"; chunks: number; setupThrows?: boolean }) {
+    const release = Promise.withResolvers<void>();
+    const client = new MockBackendClient({ threads: [] });
+    vi.spyOn(client, "startThread").mockImplementation(async () => {
+      if (options.provider === "refused") throw new Error("thread/start refused");
+      return { threadId: "thread-burst" };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: { prepareLaunchpadWorkspace: async () => ({
+        cwd: "/worktrees/burst", workMode: "worktree" as const, repositoryPath: "/repo/burst", rollback: async () => {},
+      }) } as never,
+    });
+    const directory = (registry as unknown as { threadDirectoryService: ThreadDirectoryService }).threadDirectoryService;
+    const event = { environmentId: "environment", environmentName: "Repo Environment", command: "echo setup", startedAt: 1 };
+    vi.spyOn(directory, "buildForkedCodexEnvironmentRuntime").mockImplementation(async (params) => {
+      params.onSetupProgress?.({ ...event, at: 1, phase: "started" });
+      for (let index = 0; index < options.chunks; index++) {
+        params.onSetupProgress?.({ ...event, at: 2, phase: "stdout", chunk: chunk(index) });
+      }
+      await release.promise;
+      // An abort or crash ends the start straight after its last output.
+      if (options.setupThrows) throw new Error("setup interrupted");
+      params.onSetupProgress?.({ ...event, at: 3, phase: "completed", durationMs: 2 });
+      return { ...sourceRuntime, cwd: params.cwd, setupStatus: "completed" };
+    });
+    const reports: PendingReport[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/start/pending") reports.push(notification.params as PendingReport);
+    });
+    const started = registry.startThread({
+      backend: "codex", cwd: "/repo/burst", workMode: "worktree", codexEnvironmentRuntime: sourceRuntime,
+      pendingStart: { startId: "card-burst", title: "Burst", directoryKey: "directory:/repo/burst" },
+    }).then(() => "ok", () => "refused");
+    return { registry, reports, release, started };
+  }
+
+  it("reports a burst of setup output once per interval, with all of it", async () => {
+    vi.useFakeTimers();
+    const { registry, reports, release, started } = await burstFixture({ provider: "ok", chunks: 200 });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const outputReports = () => reports.filter(({ setupProgress }) => setupProgress?.phase === "stdout").length;
+      expect(outputReports()).toBe(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(outputReports()).toBe(1);
+      const expected = Array.from({ length: 200 }, (_, index) => chunk(index)).join("").slice(-32_000);
+      expect(reports.at(-1)?.setupProgress?.output).toBe(expected);
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await started).toBe("ok");
+      expect(reports.map(({ phase }) => phase).at(-1)).toBe("ended");
+      expect(reports.length).toBeLessThanOrEqual(10);
+    } finally {
+      release.resolve();
+      vi.useRealTimers();
+      await registry.close();
+    }
+  });
+
+  it("drops an output flush still waiting when the start ends", async () => {
+    vi.useFakeTimers();
+    const { registry, reports, release, started } = await burstFixture({ provider: "ok", chunks: 3, setupThrows: true });
+    try {
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await started).toBe("refused");
+      const endedAt = reports.findIndex(({ phase }) => phase === "ended");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(endedAt).toBe(reports.length - 1);
+      expect(registry.listPendingThreadStarts?.()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await registry.close();
+    }
+  });
+});
