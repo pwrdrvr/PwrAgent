@@ -186,16 +186,38 @@ export async function runGrokCliUserUpdate(params: {
       message: `grok update finished, but Grok's version check failed: ${update.error ?? "unknown error"}`,
     };
   }
-  // `grok update` installs the channel's newest release and never goes back,
-  // so a version that moved is a version that updated. Compared as strings:
-  // alpha-channel versions carry a prerelease tag.
-  if (update.status === "available" && (before === undefined || update.currentVersion === before)) {
+  // Still behind counts only when the version went up: a lower one means a
+  // different Grok answered, not that this one updated.
+  if (
+    update.status === "available"
+    && (before === undefined || !isNewerGrokVersion(update.currentVersion, before))
+  ) {
     return {
       ok: false,
       message: `grok update finished, but Grok is still ${update.currentVersion}.`,
     };
   }
   return { ok: true, version: update.currentVersion, update };
+}
+
+/**
+ * Whether `after` is a later Grok release than `before`. Alpha-channel
+ * versions carry a prerelease tag (`1.0.97-alpha.2`), which the numeric
+ * `compareGrokVersions` cannot parse; a release outranks its own prereleases.
+ * A version this cannot read counts as newer only when it differs.
+ */
+export function isNewerGrokVersion(after: string, before: string): boolean {
+  const parse = (version: string) => /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/u.exec(version.trim());
+  const a = parse(after);
+  const b = parse(before);
+  if (!a || !b) return after !== before;
+  for (const index of [1, 2, 3]) {
+    const difference = Number(a[index]) - Number(b[index]);
+    if (difference !== 0) return difference > 0;
+  }
+  const [aPre, bPre] = [a[4], b[4]];
+  if (aPre === undefined || bPre === undefined) return aPre === undefined && bPre !== undefined;
+  return aPre.localeCompare(bPre, "en", { numeric: true }) > 0;
 }
 
 function lastOutputLine(output: string): string | undefined {

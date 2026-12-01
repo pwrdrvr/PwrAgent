@@ -172,6 +172,8 @@ describe("planGrokCliUpdate install ownership model", () => {
 type RunScenario = {
   recordVersion?: string;
   offeredFrom?: string;
+  /** The stored status was written for another command (an earlier Grok). */
+  offerForOtherCommand?: boolean;
   exitCode: number | null;
   timedOut: boolean;
   check:
@@ -181,11 +183,16 @@ type RunScenario = {
 };
 
 // Grok's alpha channel publishes prerelease versions such as 0.1.151-alpha.2.
-const runVersion = fc.constantFrom("1.0.89", "1.0.93", "1.0.96", "1.0.97-alpha.2");
+const RUN_VERSIONS = ["1.0.89", "1.0.93", "1.0.96", "1.0.97-alpha.2", "1.0.97"] as const;
+const runVersion = fc.constantFrom(...RUN_VERSIONS);
+// Release order, written out so the oracle does not share the code's parser.
+const releaseRank = (version: string) => RUN_VERSIONS.indexOf(version as (typeof RUN_VERSIONS)[number]);
 // The toast hides an offer whose version differs from the recorded one, so a
 // recorded version, when there is one, is the version the offer was made for.
+// A status left over from another command carries no such promise.
 const runScenario: fc.Arbitrary<RunScenario> = fc.record({
   offeredFrom: fc.option(runVersion, { nil: undefined }),
+  offerForOtherCommand: fc.boolean(),
   recorded: fc.boolean(),
   otherRecord: fc.option(runVersion, { nil: undefined }),
   exitCode: fc.constantFrom(0, 0, 1, null),
@@ -199,9 +206,11 @@ const runScenario: fc.Arbitrary<RunScenario> = fc.record({
       latestVersion: fc.constant("1.0.97"),
     }),
   ),
-}, { requiredKeys: ["recorded", "exitCode", "timedOut", "check"] }).map(
+}, { requiredKeys: ["offerForOtherCommand", "recorded", "exitCode", "timedOut", "check"] }).map(
   ({ recorded, otherRecord, ...rest }): RunScenario => {
-    const recordVersion = rest.offeredFrom ? (recorded ? rest.offeredFrom : undefined) : otherRecord;
+    const recordVersion = rest.offeredFrom && !rest.offerForOtherCommand
+      ? (recorded ? rest.offeredFrom : undefined)
+      : otherRecord;
     return { ...rest, ...(recordVersion ? { recordVersion } : {}) };
   },
 );
@@ -220,6 +229,7 @@ async function checkRun(scenario: RunScenario) {
             currentVersion: scenario.offeredFrom,
             latestVersion: "1.0.97",
           },
+          updateCommand: scenario.offerForOtherCommand ? "/usr/local/bin/grok" : "/home/op/.grok/bin/grok",
         }
       : {}),
   } as Partial<AcpInstalledAgentRecord> as AcpInstalledAgentRecord;
@@ -240,14 +250,15 @@ async function checkRun(scenario: RunScenario) {
       ? { status: "failed", checkedAt: 2, currentVersion: "unknown", error: "boom" }
       : { checkedAt: 2, ...scenario.check }) as AcpAgentUpdateStatus,
   });
-  const before = scenario.offeredFrom ?? scenario.recordVersion;
+  // Another command's status describes another binary; only this command's
+  // offer, or the recorded version, says where the run started.
+  const before = (scenario.offerForOtherCommand ? undefined : scenario.offeredFrom) ?? scenario.recordVersion;
   const installerOk = scenario.exitCode === 0 && !scenario.timedOut;
-  // `grok update` installs the channel's newest release and never goes back,
-  // so a version that moved is a version that updated.
+  // Grok's check says it is current, or it now reports a later release.
   const confirmed = scenario.check.status === "up-to-date"
     || (scenario.check.status === "available"
       && before !== undefined
-      && scenario.check.currentVersion !== before);
+      && releaseRank(scenario.check.currentVersion) > releaseRank(before));
   expect({ scenario, ok: result.ok }).toEqual({ scenario, ok: installerOk && confirmed });
 }
 
@@ -266,6 +277,25 @@ describe("runGrokCliUserUpdate outcome oracle", () => {
     exitCode: 0,
     timedOut: false,
     check: { status: "available", currentVersion: "1.0.97-alpha.2", latestVersion: "1.0.97" },
+  }));
+
+  // Caught in CI (seed 737348215): the offer was made against 1.0.96 and the
+  // check then reported 1.0.89. The oracle called that an update; it is a
+  // different, older Grok answering, and must not read "updated to 1.0.89".
+  it("does not call a lower version an update", () => checkRun({
+    offeredFrom: "1.0.96",
+    offerForOtherCommand: false,
+    exitCode: 0,
+    timedOut: false,
+    check: { status: "available", currentVersion: "1.0.89", latestVersion: "1.0.97" },
+  }));
+
+  it("counts a release as newer than its own prerelease", () => checkRun({
+    offeredFrom: "1.0.97-alpha.2",
+    offerForOtherCommand: false,
+    exitCode: 0,
+    timedOut: false,
+    check: { status: "available", currentVersion: "1.0.97", latestVersion: "1.0.98" },
   }));
 
   it("succeeds only for a clean exit that Grok's own check confirms", async () => {
