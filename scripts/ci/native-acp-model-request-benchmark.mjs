@@ -1,3 +1,4 @@
+import { readAcpClientInfo } from "../../apps/desktop/src/main/acp/acp-client-info.ts";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { appendFile, mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
@@ -165,7 +166,7 @@ try {
     const timer = setTimeout(() => reject(Error("Timed out on " + method)), 8000);
     try { return await promise; } finally { clearTimeout(timer); }
   };
-  const initialization = await rpc("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "PwrAgent", version: "fixture" } });
+  const initialization = await rpc("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: readAcpClientInfo() });
   assert.equal(initialization.agentCapabilities.loadSession, true);
   const [session, sibling] = await Promise.all([
     rpc("session/new", { cwd, mcpServers: [{ name: "fixtures", command: process.execPath,

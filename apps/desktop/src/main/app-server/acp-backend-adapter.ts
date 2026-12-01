@@ -1,3 +1,4 @@
+import { readAcpClientInfo } from "../acp/acp-client-info";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
 import { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory, projectAcpSessionThread } from "@pwragent/owner-core/acp-thread-projection";
@@ -4728,6 +4729,7 @@ export class AcpBackendAdapter {
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
     const client = new AcpAgentClient({
       backendId: agent.backendId,
+      clientCapabilities: { clientInfo: readAcpClientInfo() },
       terminalBaseEnv: buildAcpChildProcessEnv(
         stripParentPwrAgentDevAndElectronEnv(process.env),
         agent.launchDescriptor.env,
