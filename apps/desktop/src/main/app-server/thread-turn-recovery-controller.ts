@@ -113,7 +113,11 @@ export class ThreadTurnRecoveryController {
 
   start(): void {
     if (this.unsubscribe || this.disposed) return;
-    this.unsubscribe = this.host.onEvent((event) => this.observe(event));
+    this.unsubscribe = this.host.onEvent((event) => this.observeTurnRecoveryEvent(event));
+  }
+
+  private observeTurnRecoveryEvent(event: AgentEvent): void {
+    this.observe(event);
   }
 
   dispose(): void {
