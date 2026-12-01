@@ -216,6 +216,73 @@ it("pins a child only when the owner can establish it renders outside its parent
   ), { numRuns: 8 });
 });
 
+async function checkCreationWithHiddenRoot(mode: "child-of-settled" | "wake-before-acceptance") {
+  const temp = createTempStateDb("pwragent-hidden-root-creation-");
+  const db = StateDb.open(temp.dbPath);
+  const store = new SqliteOverlayStore(db);
+  const cwd = expectedDir(path.join(os.tmpdir(), "pwragent-hidden-root-creation"));
+  const directoryKey = `directory:${cwd}`;
+  const backend = "codex";
+  const hidden = { backend, threadId: "hidden-root" } as const;
+  const created = { threadId: "new-thread" };
+  const now = Date.now();
+  const threads: AppServerThreadSummary[] = ["existing-pin", hidden.threadId].map((id) => ({
+    id, source: backend, title: id, titleSource: "explicit",
+    linkedDirectories: [{ id: directoryKey, kind: "local", label: "Project", path: cwd }],
+  }));
+  const client = new MockBackendClient({ threads });
+  const submitted = createDeferred<void>();
+  const accepted = createDeferred<typeof created>();
+  vi.spyOn(client, "startThread").mockImplementation(() => {
+    submitted.resolve();
+    return accepted.promise;
+  });
+  const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: store });
+  try {
+    await store.setThreadPin({ backend, threadId: "existing-pin", pinnedRank: "1024" });
+    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: false });
+    if (mode === "child-of-settled") {
+      store.setThreadsSettled({ threads: [hidden], settled: true, at: now });
+    } else {
+      store.setThreadsSnoozed({ threads: [hidden], snoozedUntil: now + 60_000, at: now });
+    }
+    registry.rememberNavigationVisibilityIndex(store.readNavigationQueryIndex({ backend: "all", threads }));
+
+    const creation = registry.startThread({ backend, cwd,
+      ...(mode === "child-of-settled" ? { parentThreadId: hidden.threadId } : {}),
+    });
+    await Promise.race([submitted.promise, creation]);
+    if (mode === "wake-before-acceptance") {
+      // The placement is durable before acceptance while the last sidebar
+      // observation still describes the root as Snoozed.
+      store.setThreadsSnoozed({ threads: [hidden], at: now + 1 });
+    }
+    accepted.resolve(created);
+
+    const result = await creation;
+    const parent = await store.getThreadOverlayState(hidden);
+    const child = await store.getThreadOverlayState({ backend, threadId: result.threadId });
+    expect({ returnedPin: result.pinnedRank, newThreadPin: child?.pinnedRank, parentPin: parent?.pinnedRank,
+      settledAt: parent?.settledAt, snoozedUntil: parent?.snoozedUntil, parentThreadId: child?.parentThreadId })
+      .toEqual({ returnedPin: undefined, newThreadPin: undefined, parentPin: undefined, snoozedUntil: undefined,
+        settledAt: mode === "child-of-settled" ? now : undefined,
+        parentThreadId: mode === "child-of-settled" ? hidden.threadId : undefined });
+  } finally {
+    accepted.resolve(created);
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+}
+
+it("keeps a settled root settled when a child joins its tray under an implicit fold", async () => {
+  await checkCreationWithHiddenRoot("child-of-settled");
+});
+
+it("checks a root that wakes during creation before the sidebar refreshes", async () => {
+  await checkCreationWithHiddenRoot("wake-before-acceptance");
+});
+
 it("budgets a cold start into a project with a saved collapsed fold", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const temp = createTempStateDb("pwragent-cold-creation-visibility-");
