@@ -817,9 +817,10 @@ export class ClaudeBackend {
   private discovery?: { installation: Promise<void>; models?: Promise<void> };
   private modelDiscovery?: { epoch: number; promise: Promise<void> };
   /**
-   * Bumped when the sign-in or the context window setting changes. A model
-   * discovery serves only the epoch it started in: a later request does not
-   * reuse it, and its answer is not published once the epoch has moved on.
+   * Bumped when the sign-in changes. A model discovery serves only the sign-in
+   * epoch it started in: a later request does not reuse it, and its answer is
+   * not published once the epoch has moved on. Default context window changes
+   * re-project the verified catalog locally instead of bumping the epoch.
    */
   private launchEpoch = 0;
   private readonly discoveryOperations = new Set<Promise<unknown>>();
@@ -827,7 +828,7 @@ export class ClaudeBackend {
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
   private pickerModelIds?: ReadonlySet<string>;
-  private sdkCatalogModelIds?: ReadonlySet<string>;
+  private sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
   private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
   // entry's account is `claudeAccountKey`; its plan is the subscription
@@ -1160,7 +1161,7 @@ export class ClaudeBackend {
     this.launchEpoch += 1;
     this.models = undefined;
     this.pickerModelIds = undefined;
-    this.sdkCatalogModelIds = undefined;
+    this.sdkCatalogResolutions = undefined;
     this.nextModelRefreshAt = 0;
     try {
       await this.discover();
@@ -1202,7 +1203,7 @@ export class ClaudeBackend {
   private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
     const model = params.model ?? session.thread.model;
     const resolution = resolveClaudeWireModel(model, {
-      sdkCatalogIds: this.sdkCatalogModelIds,
+      sdkCatalogResolutions: this.sdkCatalogResolutions,
       pickerModelIds: this.pickerModelIds,
       defaultContextWindow: this.options.readContextWindow?.() ?? "1m",
     });
@@ -2246,7 +2247,9 @@ export class ClaudeBackend {
             defaultContextWindow,
             onRawCatalog: (rawCatalog) => {
               if (this.closing || this.launchEpoch !== epoch) return;
-              this.sdkCatalogModelIds = new Set(rawCatalog.map((entry) => entry.value));
+              this.sdkCatalogResolutions = new Map(
+                rawCatalog.map((entry) => [entry.value.toLowerCase(), entry.resolvedModel] as const),
+              );
             },
             ...(this.installation.authMethod === "gateway" && this.verifiedModelEpoch !== epoch ? {
               onInitialGatewayModels: (initial: BackendModelOption[]) => {

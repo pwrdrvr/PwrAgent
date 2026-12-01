@@ -8,6 +8,7 @@ import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { ClaudeBackend } from "../claude/claude-backend";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import {
+  applyClaudeDefaultContextWindow,
   claudeModelOptions,
   expandClaudeContextVariants,
   resolveClaudeWireModel,
@@ -311,6 +312,36 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       wireModel: "claude-opus-5-5",
       contextWindow: "1m",
     });
+    // Non-native 1M models (Sonnet 4.6, Opus 4.6) must keep `[1m]` on the wire
+    // even when gateway validation only recorded the base ID in the SDK catalog.
+    const gatewayValidated = new Map<string, string | undefined>([
+      ["claude-sonnet-4-6", undefined],
+      ["claude-opus-4-6", undefined],
+      ["claude-opus-5-5", undefined],
+      ["opus", "claude-opus-4-7"],
+    ]);
+    expect(resolveClaudeWireModel("claude-sonnet-4-6[1m]", { sdkCatalogResolutions: gatewayValidated })).toEqual({
+      wireModel: "claude-sonnet-4-6[1m]",
+      contextWindow: "1m",
+    });
+    expect(resolveClaudeWireModel("claude-opus-4-6[1m]", { sdkCatalogResolutions: gatewayValidated })).toEqual({
+      wireModel: "claude-opus-4-6[1m]",
+      contextWindow: "1m",
+    });
+    expect(resolveClaudeWireModel("claude-opus-5-5[1m]", { sdkCatalogResolutions: gatewayValidated })).toEqual({
+      wireModel: "claude-opus-5-5",
+      contextWindow: "1m",
+    });
+    expect(resolveClaudeWireModel("opus[1m]", { sdkCatalogResolutions: gatewayValidated })).toEqual({
+      wireModel: "opus",
+      contextWindow: "1m",
+    });
+    expect(resolveClaudeWireModel("opus[1m]", {
+      sdkCatalogResolutions: new Map([["opus", "claude-opus-4-6"]]),
+    })).toEqual({
+      wireModel: "opus[1m]",
+      contextWindow: "1m",
+    });
     // Bare alias "opus" must resolve to standard (200k) even before discovery finishes.
     expect(resolveClaudeWireModel("opus", { defaultContextWindow: "1m" })).toEqual({
       wireModel: "opus",
@@ -318,6 +349,24 @@ describe("Claude 1M context MBT and scaling invariants", () => {
     });
     expect(supportsClaude1mContext(model("custom-1m", "Opus 5.5 (1M context)"))).toBe(false);
     expect(expandClaudeContextVariants([model("custom-1m", "Opus 5.5 (1M context)")]).length).toBe(1);
+  });
+
+  it("keeps a current default row when SDK standard and [1m] rows differ by [1m] in resolvedModel", () => {
+    for (const defaultResolved of ["claude-sonnet-4-6", "claude-sonnet-4-6[1m]"]) {
+      const catalog = [
+        model("default", "Default", { resolvedModel: defaultResolved }),
+        model("sonnet", "Sonnet 4.6", { resolvedModel: "claude-sonnet-4-6" }),
+        model("sonnet[1m]", "Sonnet 4.6 (1M context)", { resolvedModel: "claude-sonnet-4-6[1m]" }),
+      ];
+      const oneMillionDefault = claudeModelOptions(catalog, { source: "discovery", defaultContextWindow: "1m" });
+      expect(oneMillionDefault.filter((o) => o.current).map((o) => o.id)).toEqual(["sonnet[1m]"]);
+      const standardDefault = claudeModelOptions(catalog, { source: "discovery", defaultContextWindow: "standard" });
+      expect(standardDefault.filter((o) => o.current).map((o) => o.id)).toEqual(["sonnet"]);
+      expect(applyClaudeDefaultContextWindow(oneMillionDefault, "standard").filter((o) => o.current).map((o) => o.id))
+        .toEqual(["sonnet"]);
+      expect(applyClaudeDefaultContextWindow(standardDefault, "1m").filter((o) => o.current).map((o) => o.id))
+        .toEqual(["sonnet[1m]"]);
+    }
   });
 
   it("scales with O(1) discovery probes across repeated default-window toggles (n, 4n, 16n) and linear catalog expansion", async () => {

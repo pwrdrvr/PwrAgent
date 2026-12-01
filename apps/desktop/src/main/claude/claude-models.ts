@@ -660,6 +660,8 @@ export function resolveClaudeWireModel(
   modelId: string | undefined,
   options: {
     sdkCatalogIds?: ReadonlySet<string>;
+    /** Lowercase SDK `value` → `resolvedModel`, so aliases like `opus` check their target release. */
+    sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
     pickerModelIds?: ReadonlySet<string>;
     defaultContextWindow?: ClaudeContextWindowPreference;
   } = {},
@@ -669,6 +671,7 @@ export function resolveClaudeWireModel(
     return { wireModel: modelId, contextWindow: defaultWindow };
   }
   const hasSdkId = (candidate: string): boolean => {
+    if (options.sdkCatalogResolutions?.has(candidate.toLowerCase())) return true;
     if (!options.sdkCatalogIds) return false;
     if (options.sdkCatalogIds.has(candidate)) return true;
     const lower = candidate.toLowerCase();
@@ -681,9 +684,11 @@ export function resolveClaudeWireModel(
     const baseId = modelId.replace(ONE_MILLION, "");
     const normalized1m = `${baseId}[1m]`;
     const sdkHas1m = hasSdkId(normalized1m);
-    const useBase = options.sdkCatalogIds
-      ? !sdkHas1m && (hasSdkId(baseId) || isNativeClaude1mModel(baseId))
-      : isNativeClaude1mModel(baseId);
+    const resolvedBase = options.sdkCatalogResolutions?.get(baseId.toLowerCase());
+    // Strip `[1m]` only for native-1M releases (Opus 4.7+, Fable 5+, Sonnet 5+).
+    // Opt-in 1M models (Opus 4.6, Sonnet 4.6) require `[1m]` on the wire even
+    // when gateway validation only recorded their base ID.
+    const useBase = !sdkHas1m && isNativeClaude1mModel(baseId, resolvedBase);
     return { wireModel: useBase ? baseId : normalized1m, contextWindow: "1m" };
   }
   const lower = modelId.toLowerCase();
@@ -812,8 +817,10 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   const preserveSdkOrder = diagnostics?.gatewayPresentation === "sdk-order";
   const defaultWindow = diagnostics?.defaultContextWindow ?? "1m";
   const defaultModel = catalog.find((model) => model.value === "default");
-  const duplicateDefault = !preserveSdkOrder && Boolean(defaultModel?.resolvedModel
-    && catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel));
+  const defaultResolvedBase = defaultModel?.resolvedModel?.replace(ONE_MILLION, "").toLowerCase();
+  const duplicateDefault = !preserveSdkOrder && Boolean(defaultResolvedBase
+    && catalog.some((other) => other !== defaultModel
+      && other.resolvedModel?.replace(ONE_MILLION, "").toLowerCase() === defaultResolvedBase));
   const candidates = preserveSdkOrder
     ? catalog
     : catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
@@ -843,8 +850,13 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
     const newestVersion = parsed ? newest.get(parsed.family) : undefined;
     const other = (parsed && newestVersion !== undefined && !sameVersion(parsed.version, newestVersion))
       || (gateway && model.value !== "default" && gatewayFamilyIndex === -1);
+    const modelResolvedBase = model.resolvedModel?.replace(ONE_MILLION, "").toLowerCase();
     const matchesDefault = model.value === "default"
-      || Boolean(defaultModel?.resolvedModel && model.resolvedModel === defaultModel.resolvedModel);
+      || Boolean(defaultResolvedBase && (
+        has1mSibling || is1mVariant
+          ? modelResolvedBase === defaultResolvedBase
+          : model.resolvedModel === defaultModel?.resolvedModel
+      ));
     const current = matchesDefault && (
       has1mSibling ? defaultWindow === "standard"
         : is1mVariant ? defaultWindow === "1m"

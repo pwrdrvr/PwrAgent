@@ -89,12 +89,13 @@ never calls the gateway itself.
   SDK when available. The picker retains the exact ID that worked. Validation
   gets up to 45 seconds within the overall discovery deadline and returns
   the SDK catalog plus all releases confirmed by then.
-  The gateway may bill these checks. Startup, sign-in, a context-window change
-  and an explicit model refresh run discovery. Startup publishes the thread
-  inventory independently of gateway validation. The initial SDK lineup is
-  available while checks run, then the picker receives the verified choices.
-  Ordinary turns reuse a catalog verified for the current sign-in and context
-  window and can retry a failed settings refresh.
+  The gateway may bill these checks. Startup, sign-in and an explicit model
+  refresh run discovery. Changing Default context window re-projects the
+  already-verified catalog locally without re-probing. Startup publishes the
+  thread inventory independently of gateway validation. The initial SDK lineup
+  is available while checks run, then the picker receives the verified choices.
+  Ordinary turns reuse a catalog verified for the current sign-in and can retry
+  a failed settings refresh.
 - The automatic gateway picker leads with the newest reported Opus, Fable,
   Sonnet and Haiku versions. Older versions and other routes stay selectable
   under Other Models. Curated lineups keep Claude Code's labels, placement
@@ -133,9 +134,10 @@ never calls the gateway itself.
   and `default` / unspecified models inherit the Default context window
   setting. Switching a live thread between 200k and 1M relaunches the session
   with `--resume` so the new environment takes effect.
-- A model discovery serves the sign-in and window it started under. A
-  sign-in or Context window change starts a new one and never reuses or
-  publishes an older answer
+- A model discovery serves the sign-in it started under. A sign-in change
+  starts a new discovery epoch and never reuses or publishes an older answer.
+  Changing Default context window re-projects the already-verified catalog
+  locally via `applyClaudeDefaultContextWindow` without re-probing
   ([model test](../src/main/__tests__/claude-model-catalog-ordering.property.test.ts)).
 
 ## Session reads

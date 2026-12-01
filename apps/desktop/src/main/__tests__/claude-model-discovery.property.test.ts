@@ -458,7 +458,7 @@ describe("paired 200k and 1M context variants", () => {
 
         const oneMillionResolved = resolveClaudeWireModel(`${id}[1m]`, { sdkCatalogIds, pickerModelIds, defaultContextWindow });
         expect(oneMillionResolved.contextWindow).toBe("1m");
-        expect(oneMillionResolved.wireModel).toBe(sdkAdvertised1m ? `${id}[1m]` : id);
+        expect(oneMillionResolved.wireModel).toBe(!sdkAdvertised1m && isNativeClaude1mModel(id) ? id : `${id}[1m]`);
 
         const defaultResolved = resolveClaudeWireModel("default", { sdkCatalogIds, pickerModelIds, defaultContextWindow });
         expect(defaultResolved).toEqual({ wireModel: "default", contextWindow: defaultContextWindow });
