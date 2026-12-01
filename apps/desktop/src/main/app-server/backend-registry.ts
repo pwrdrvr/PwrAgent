@@ -4682,7 +4682,7 @@ export class DesktopBackendRegistry {
       // The To-do result can use an existing same-ID archive observation.
       // A new archive scan cannot contribute to the current active read.
       cacheOnlyArchivedMetadata: params.callerReason === "thread-todo-owners" && !params.archived
-        && !params.skipArchivedMetadataRefresh,
+        && !params.skipArchivedMetadataRefresh && (params.backend === undefined || params.backend === "codex"),
     };
     // A new inventory replaces the previous observation of the same query.
     // Point callers share provider rows, and keep retained hits separate from them.
@@ -4753,6 +4753,7 @@ export class DesktopBackendRegistry {
     const pendingState: ThreadListCacheState = {
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
+      cacheOnlyArchivedMetadata: normalizedParams.cacheOnlyArchivedMetadata,
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -5609,7 +5610,9 @@ export class DesktopBackendRegistry {
       const sibling = canShareProviderRead
         ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
         : undefined;
-      const providerRead = sibling?.providerRead ?? {
+      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.cacheOnlyArchivedMetadata
+        ? sibling?.providerRead : undefined;
+      const providerRead = reusableRead ?? {
         observationSequence: displayMetadataObservationSequence,
         result: this.readProviderThreadList(params.backend, params, diagnostics, displayMetadataObservationSequence),
       };
@@ -5891,7 +5894,8 @@ export class DesktopBackendRegistry {
     if (this.closed) return [];
     if (!this.savedStartupThreadMetadataHydrated) this.confirmRetainedNativeOwners(savedCodex);
     // A completed live listing can contribute threads created by this owner
-    // during startup. Pending starts cover local creation before that listing.
+    // during startup, including a completed To-do read. Pending starts cover
+    // local creation before that listing.
     const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
     const cached = this.threadListCache.get(key);
     const liveCodex = cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
@@ -20221,7 +20225,6 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
-    cacheOnlyArchivedMetadata?: boolean;
     requireComplete?: boolean;
   }): string {
     const includesCodex = params.backend === undefined || params.backend === "codex";
@@ -20244,7 +20247,6 @@ export class DesktopBackendRegistry {
       limit: params.limit,
       maxPages: params.maxPages,
       skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh === true,
-      cacheOnlyArchivedMetadata: includesCodex && params.cacheOnlyArchivedMetadata === true,
       // A failed authoritative read must not evict the sidebar's saved rows.
       requireComplete: params.requireComplete === true,
     });
@@ -20267,25 +20269,20 @@ export class DesktopBackendRegistry {
     cacheKey: string,
     now: number,
   ): ThreadListCacheHit | undefined {
+    // Both callers publish to the same cache slot so newer membership can
+    // replace older rows. Only display callers need refresh coverage.
+    const canReuse = (key: string) => params.cacheOnlyArchivedMetadata
+      || !this.threadListCache.get(key)?.cacheOnlyArchivedMetadata;
     if (params.forceRefresh === true) {
-      return this.readPendingThreadListCache(cacheKey, "exact");
+      return canReuse(cacheKey) ? this.readPendingThreadListCache(cacheKey, "exact") : undefined;
     }
 
-    const exact = this.readFreshThreadListCache(cacheKey, now, "exact");
+    const exact = canReuse(cacheKey) ? this.readFreshThreadListCache(cacheKey, now, "exact") : undefined;
     if (exact) {
       return exact;
     }
 
     const includesCodex = params.backend === undefined || params.backend === "codex";
-    const displayParams = params.cacheOnlyArchivedMetadata && includesCodex
-      ? { ...params, cacheOnlyArchivedMetadata: false }
-      : params;
-    if (displayParams !== params) {
-      // Display callers own the refresh. To-dos can reuse their observation,
-      // while a To-do-only entry cannot satisfy that refresh obligation.
-      const display = this.readFreshThreadListCache(this.buildThreadListCacheKey(displayParams), now, "navigation-shared");
-      if (display) return display;
-    }
     if (
       !includesCodex ||
       params.archived === true ||
@@ -20299,9 +20296,10 @@ export class DesktopBackendRegistry {
     // consumers. A navigation inventory can reuse a finished observation
     // without joining a pending checkout scan started by another caller.
     const enrichedKey = this.buildThreadListCacheKey({
-      ...displayParams,
+      ...params,
       enrichDirectories: true,
     });
+    if (!canReuse(enrichedKey)) return undefined;
     const enriched = this.readFreshThreadListCache(enrichedKey, now, "navigation-shared");
     return enriched?.pending && params.skipPendingDirectoryEnrichment ? undefined : enriched;
   }

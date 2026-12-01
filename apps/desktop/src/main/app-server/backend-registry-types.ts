@@ -1143,6 +1143,8 @@ export type McpGatewayConversationConsent = {
 export type ThreadListCacheState = {
   archived: boolean;
   backend?: AppServerBackendKind;
+  /** Display readers may replace an observation that did not request a refresh. */
+  cacheOnlyArchivedMetadata?: boolean;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;

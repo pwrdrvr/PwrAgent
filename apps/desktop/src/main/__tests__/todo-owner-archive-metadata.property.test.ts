@@ -15,7 +15,9 @@ import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { disposeThreadTodoService, getThreadTodoFeed, getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 
-async function makeOwnerFixture(messagingStore: ReturnType<typeof createMessagingArchiveCleanupStoreMock> | null = null) {
+async function makeOwnerFixture({ messagingStore = null, providerThreadSnapshotStore }: Pick<
+  NonNullable<Parameters<typeof createDesktopBackendRegistry>[0]>, "messagingStore" | "providerThreadSnapshotStore"
+> = {}) {
   const temp = createTempStateDb("todo-owner-archive-metadata-");
   const db = StateDb.open(temp.dbPath);
   const state = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
@@ -23,7 +25,7 @@ async function makeOwnerFixture(messagingStore: ReturnType<typeof createMessagin
   setDesktopOverlayStoreForTests(overlay);
   const client = new CodexAppServerClient({ directoryResolver: async () => [] });
   const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
-    codexClient: client, messagingStore, overlayStore: overlay,
+    codexClient: client, messagingStore, providerThreadSnapshotStore, overlayStore: overlay,
     resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex", version: "0.160.0" }),
   }));
   onTestFinished(async () => {
@@ -131,6 +133,27 @@ it("allows navigation to request archive metadata after a To-do-only observation
   expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(3);
 });
 
+it.each([false, true])("keeps the navigation archive refresh when a To-do read is pending (forceRefresh=%s)", async (forceRefresh) => {
+  const { registry, transport } = await makeOwnerFixture();
+  let activePages = 0;
+  transport.listReply = ({ archived, sourceKinds }) => {
+    if (!archived && !sourceKinds?.includes("subAgentThreadSpawn")) activePages++;
+    return undefined;
+  };
+  transport.holdNextListing(false);
+  const feed = todoOperations.snapshotFeed();
+  await transport.whenListing(false);
+  const navigation = registry.listThreads({ callerReason: "navigation-snapshot", forceRefresh, enrichDirectories: false });
+  await flushAsync();
+  transport.releaseListings(false);
+  await Promise.all([navigation, feed]);
+  await flushAsync();
+  // An ordinary reader can share pending provider pages. An explicit refresh
+  // fences active inventory and must start a new provider observation.
+  expect(activePages).toBe(forceRefresh ? 2 : 1);
+  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(3);
+});
+
 it("reuses a settled navigation observation when the feed first opens", async () => {
   const { registry, transport } = await makeOwnerFixture();
   await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false });
@@ -141,9 +164,35 @@ it("reuses a settled navigation observation when the feed first opens", async ()
   expect(transport.listings).toHaveLength(requests);
 });
 
+it("uses a newer navigation observation when an owner disappears without a lifecycle event", async () => {
+  const { registry, transport } = await makeOwnerFixture();
+  transport.rows = { active: [{ id: "active", cwd: "/fixture/project" }], archived: [] };
+  expect((await todoOperations.listTodos({ status: "open" })).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  transport.rows.active = [];
+  expect(await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false, forceRefresh: true })).toEqual([]);
+  expect((await todoOperations.listTodos({ status: "open" })).todos).toEqual([]);
+  expect((await todoOperations.snapshotFeed()).todos).toEqual([]);
+});
+
+it("paints startup navigation from a completed To-do inventory ahead of an older disk snapshot", async () => {
+  const { registry, transport } = await makeOwnerFixture({ providerThreadSnapshotStore: {
+    list: () => [{ backend: "codex", observedAt: 1, threads: [{
+      id: "from-disk", source: "codex", title: "Saved thread", titleSource: "explicit", linkedDirectories: [],
+    }] }],
+    replace: vi.fn(),
+  } });
+  registry.markStartupProviderRefreshPending();
+  transport.rows = { active: [{ id: "active", cwd: "/fixture/project" }], archived: [] };
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  const requests = transport.listings.length;
+  const startup = await registry.readStartupNavigationThreads("codex");
+  expect(startup?.map(({ id }) => id)).toEqual(["active"]);
+  expect(transport.listings).toHaveLength(requests);
+});
+
 it("lets concurrent archive display and messaging cleanup share canonical pages while safety reads keep their own cursor", async () => {
   const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "archived-50" }] });
-  const { client, registry, transport } = await makeOwnerFixture(store);
+  const { client, registry, transport } = await makeOwnerFixture({ messagingStore: store });
   transport.rows = {
     active: [{ id: "active", cwd: "/fixture/project" }],
     archived: Array.from({ length: 51 }, (_, index) => ({ id: `archived-${index}`, cwd: "/fixture/project" })),
