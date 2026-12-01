@@ -241,6 +241,41 @@ describe("PWR-270 model-based bug hunt & scaling audit", () => {
     });
   });
 
+  // Pinned regression: legacy acpAgents.antigravity patches without
+  // models.providerAutomationPolicies must preserve an existing
+  // require_human_for_agent_dispatch row instead of reverting it to inherit_policy.
+  it("preserves require_human_for_agent_dispatch when patching legacy acpAgents.antigravity fields", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-4911-legacy-patch-"));
+    const configPath = path.join(tempDir, "config.toml");
+    try {
+      applyDesktopSettingsPatch(configPath, {
+        models: {
+          providerAutomationPolicies: {
+            "acp:antigravity": {
+              provider: "acp:antigravity",
+              mode: "require_human_for_agent_dispatch",
+            },
+          },
+        },
+      });
+      applyDesktopSettingsPatch(configPath, {
+        acpAgents: {
+          antigravity: {
+            automationRestrictionDisabled: false,
+            apiBillingAttestation: null,
+          },
+        },
+      });
+      const parsed = parseDesktopSettingsToml(fs.readFileSync(configPath, "utf8"), configPath);
+      expect(parsed.models?.providerAutomationPolicies?.["acp:antigravity"]).toEqual({
+        provider: "acp:antigravity",
+        mode: "require_human_for_agent_dispatch",
+      });
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("matches the normalized policy oracle across arbitrary TOML edit sequences", () => {
     fc.assert(
       fc.property(

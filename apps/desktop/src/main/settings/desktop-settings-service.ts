@@ -197,6 +197,7 @@ import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
   CONFIG_DOMAIN_KEYS,
+  resolveProviderAutomationGlobalDefault,
   resolveSpendAlertPolicy,
   resolveToolOutputAlertPolicy,
   type ConfigDomainMap,
@@ -4107,9 +4108,7 @@ export class DesktopSettingsService {
 
   /** Saved `[models] provider_automation_default`, normalized to a valid mode. */
   resolveProviderAutomationGlobalDefault(): ProviderAutomationGlobalDefaultMode {
-    return normalizeProviderAutomationGlobalDefault(
-      this.readModelsConfig().providerAutomationDefault,
-    );
+    return resolveProviderAutomationGlobalDefault(this.readModelsConfig());
   }
 
   /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */

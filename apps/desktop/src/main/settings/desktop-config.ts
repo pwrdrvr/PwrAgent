@@ -4570,10 +4570,13 @@ function appendAcpAgentsPatchEdits(
       mode: "allow",
       ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
-  } else if (existingAntigravity?.mode === "require_human_dispatch") {
+  } else if (
+    existingAntigravity?.mode === "require_human_dispatch"
+    || existingAntigravity?.mode === "require_human_for_agent_dispatch"
+  ) {
     nextPolicies["acp:antigravity"] = {
       provider: "acp:antigravity",
-      mode: "require_human_dispatch",
+      mode: existingAntigravity.mode,
     };
   } else {
     delete nextPolicies["acp:antigravity"];

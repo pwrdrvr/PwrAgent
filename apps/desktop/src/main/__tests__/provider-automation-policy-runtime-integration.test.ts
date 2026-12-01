@@ -887,4 +887,69 @@ describe("PWR-270 runtime integration & review-finding regressions", () => {
       unregister();
     }
   });
+
+  // Pinned regression: routing agent handoffs to To-do cards must not hard-forbid
+  // schedule_follow_up on a thread's own turn (matches fire-time "automation" check).
+  it("allows createAgentFollowUp and firing under require_human_for_agent_dispatch, while blocking under require_human_dispatch", async () => {
+    const db = openInMemoryStateDb();
+    const store = new ScheduledThreadActionStore(db);
+    const codexClient = new MockBackendClient({
+      threads: [
+        {
+          id: "thread-followup",
+          source: "codex",
+          title: "Follow-up Thread",
+          titleSource: "explicit",
+          linkedDirectories: [],
+        },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      threadTitleGenerationService: null,
+    });
+    const scheduler = new ScheduledThreadActionService({
+      registry,
+      store,
+      now: () => NOW,
+      setTimer: vi.fn(() => ({}) as ReturnType<typeof setTimeout>),
+      clearTimer: vi.fn(),
+      setLeaseTimer: vi.fn(() => ({}) as ReturnType<typeof setInterval>),
+      clearLeaseTimer: vi.fn(),
+    });
+
+    try {
+      setProviderAutomationGlobalDefaultResolver(() => "require_human_for_agent_dispatch");
+      setProviderAutomationPoliciesResolver(() => ({}));
+
+      const created = await scheduler.createAgentFollowUp({
+        backend: "codex",
+        threadId: "thread-followup",
+        prompt: "Check CI status in 5 minutes.",
+        scheduledFor: NOW + 5 * 60_000,
+      });
+      expect(created.status).toBe("scheduled");
+
+      await scheduler.sendNow({ id: created.id });
+      expect(codexClient.startTurnCalls).toHaveLength(1);
+
+      // Strict background lockdown still forbids scheduling a new follow-up.
+      setProviderAutomationPoliciesResolver(() => ({
+        codex: { provider: "codex", mode: "require_human_dispatch" },
+      }));
+      await expect(
+        scheduler.createAgentFollowUp({
+          backend: "codex",
+          threadId: "thread-followup",
+          prompt: "Blocked under full lockdown.",
+          scheduledFor: NOW + 10 * 60_000,
+        }),
+      ).rejects.toMatchObject({ code: "forbidden" });
+    } finally {
+      scheduler.dispose();
+      await registry.close();
+      db.close();
+    }
+  });
 });
