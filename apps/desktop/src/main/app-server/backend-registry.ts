@@ -4709,8 +4709,12 @@ export class DesktopBackendRegistry {
     const cached = this.findReusableThreadListCache(normalizedParams, cacheKey, now);
     const cachedState = cached && this.threadListCache.get(cached.cacheKey);
     const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
+    // Incomplete bulk To-do results enter the complete-inventory retry. The
+    // retry has its own cache and can reuse the newer successful observation.
+    const needsCurrentCodex = nativeOnly || (normalizedParams.cacheOnlyArchivedMetadata
+      && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
     if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
-      && (!nativeOnly || (cachedState.observationSequence ?? 0) >= latestCodex)) {
+      && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
       listingDiagnostics.link("registry", cached.pending ? "coalesced" : "cache-hit", cached.value, {
         caller: normalizedParams.callerReason,
         provider: normalizedParams.backend === "codex" ? "codex" : normalizedParams.backend ? "acp" : "all",
@@ -4731,7 +4735,17 @@ export class DesktopBackendRegistry {
         source: cached.source,
         threadCount: cached.threadCount,
       });
-      return select(await cached.value, cachedState);
+      const threads = await cached.value;
+      if (cachedState.cacheOnlyArchivedMetadata && !normalizedParams.cacheOnlyArchivedMetadata
+        && !this.closed && this.threadListCache.get(cached.cacheKey) === cachedState
+        && !this.isIncompleteThreadList(threads)) {
+        const scheduled = this.codexClient.scheduleArchivedThreadMetadataRefresh?.(normalizedParams.filter, {
+          callerReason: normalizedParams.callerReason ?? "thread-list",
+          ownerId: this.threadListCacheOwnerId,
+        });
+        if (scheduled) cachedState.cacheOnlyArchivedMetadata = false;
+      }
+      return select(threads, cachedState);
     }
 
     const startedAt = Date.now();
@@ -20269,15 +20283,13 @@ export class DesktopBackendRegistry {
     cacheKey: string,
     now: number,
   ): ThreadListCacheHit | undefined {
-    // Both callers publish to the same cache slot so newer membership can
-    // replace older rows. Only display callers need refresh coverage.
-    const canReuse = (key: string) => params.cacheOnlyArchivedMetadata
-      || !this.threadListCache.get(key)?.cacheOnlyArchivedMetadata;
     if (params.forceRefresh === true) {
-      return canReuse(cacheKey) ? this.readPendingThreadListCache(cacheKey, "exact") : undefined;
+      // An explicit refresh must fence a pending cache-only observation.
+      if (!params.cacheOnlyArchivedMetadata && this.threadListCache.get(cacheKey)?.cacheOnlyArchivedMetadata) return undefined;
+      return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
-    const exact = canReuse(cacheKey) ? this.readFreshThreadListCache(cacheKey, now, "exact") : undefined;
+    const exact = this.readFreshThreadListCache(cacheKey, now, "exact");
     if (exact) {
       return exact;
     }
@@ -20299,7 +20311,6 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories: true,
     });
-    if (!canReuse(enrichedKey)) return undefined;
     const enriched = this.readFreshThreadListCache(enrichedKey, now, "navigation-shared");
     return enriched?.pending && params.skipPendingDirectoryEnrichment ? undefined : enriched;
   }

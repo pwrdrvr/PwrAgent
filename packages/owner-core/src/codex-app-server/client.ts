@@ -11018,25 +11018,29 @@ export class CodexAppServerClient {
     }
   }
 
-  private scheduleArchivedThreadMetadataRefresh(
+  /** Request display metadata for an active observation the caller already has. */
+  scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
-  ): void {
+  ): boolean {
+    if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
     const cacheKey = buildThreadMetadataCacheKey(filter);
     if (
       this.archivedThreadMetadataScheduledByFilter.has(cacheKey) ||
       this.archivedThreadMetadataInFlightByFilter.get(cacheKey)?.generation === this.archivedThreadListingGeneration ||
       this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)
     ) {
-      return;
+      return true;
     }
 
     // Reserve the filter before yielding to the timer. Otherwise several
     // active listings can queue callbacks that start sequential full archive
     // walks after the first callback's page sequence has already settled.
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
+    const serverGeneration = this.serverGeneration;
     setTimeout(() => {
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
+      if (serverGeneration !== this.serverGeneration || !this.initialized || this.pendingCloses > 0 || this.retired) return;
       if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
       void withCodexRequestActivity({ countsAsActivity: false }, () =>
         this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
@@ -11046,6 +11050,7 @@ export class CodexAppServerClient {
         });
       });
     }, 0);
+    return true;
   }
 
   private async refreshArchivedThreadMetadata(

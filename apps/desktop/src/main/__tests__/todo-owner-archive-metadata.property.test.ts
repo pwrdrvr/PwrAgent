@@ -123,13 +123,17 @@ it("applies cached same-ID archive titles and eligibility until restore invalida
   expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
 });
 
-it("allows navigation to request archive metadata after a To-do-only observation", async () => {
-  const { registry, transport } = await makeOwnerFixture();
+it.each([false, true])("reuses active rows when navigation requests archive metadata (cached=%s)", async (cached) => {
+  const { client, registry, transport } = await makeOwnerFixture();
+  if (cached) await client.listThreads({ archived: true, enrichDirectories: false });
   await todoOperations.snapshotFeed();
   await flushAsync();
-  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
-  await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false });
+  const activePages = transport.listings.filter(({ archived }) => !archived).length;
+  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(cached ? 3 : 0);
+  expect((await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false })).map(({ id }) => id))
+    .toContain("active");
   await flushAsync();
+  expect(transport.listings.filter(({ archived }) => !archived)).toHaveLength(activePages);
   expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(3);
 });
 
@@ -164,14 +168,16 @@ it("reuses a settled navigation observation when the feed first opens", async ()
   expect(transport.listings).toHaveLength(requests);
 });
 
-it("uses a newer navigation observation when an owner disappears without a lifecycle event", async () => {
+it.each([undefined, "codex"] as const)("uses a newer navigation observation when an owner disappears without a lifecycle event (backend=%s)", async (backend) => {
   const { registry, transport } = await makeOwnerFixture();
   transport.rows = { active: [{ id: "active", cwd: "/fixture/project" }], archived: [] };
   expect((await todoOperations.listTodos({ status: "open" })).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
   transport.rows.active = [];
-  expect(await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false, forceRefresh: true })).toEqual([]);
+  expect(await registry.listThreads({ backend, callerReason: "navigation-snapshot", enrichDirectories: false, forceRefresh: true })).toEqual([]);
+  const activePages = transport.listings.filter(({ archived }) => !archived).length;
   expect((await todoOperations.listTodos({ status: "open" })).todos).toEqual([]);
   expect((await todoOperations.snapshotFeed()).todos).toEqual([]);
+  expect(transport.listings.filter(({ archived }) => !archived)).toHaveLength(activePages);
 });
 
 it("paints startup navigation from a completed To-do inventory ahead of an older disk snapshot", async () => {
