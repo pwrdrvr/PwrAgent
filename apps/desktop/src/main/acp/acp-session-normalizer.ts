@@ -1427,9 +1427,7 @@ export class AcpSessionReplayNormalizer {
     // client terminal during the live turn. Keep those fields when present.
     this.entries[index] = {
       ...entry,
-      status: entry.status === "in_progress" || entry.status === undefined
-        ? readToolActivityStatus(snapshot) ?? entry.status
-        : entry.status,
+      status: entry.status ?? readToolActivityStatus(snapshot),
       details: [{
         ...detail,
         command: {

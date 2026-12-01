@@ -8,12 +8,14 @@ import { expect, it } from "vitest";
 import { AcpAgentClient, type AcpAgentClientOptions } from "../acp/acp-client";
 import { AcpClientTerminalHost } from "../acp/acp-client-terminals";
 import { AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const backendId = "acp:terminal-replay";
 const sessionId = "terminal-replay";
+const identity = { backendId, sessionId } as const;
 const timestamp = 1_800_000_000_000;
 const workspace = process.cwd();
 
@@ -21,6 +23,7 @@ type Scenario = {
   chunks: number;
   exitCode: number;
   inlineOnReplay: boolean;
+  continuesAfterExit: boolean;
 };
 
 type SessionStore = AcpAgentClientOptions["store"];
@@ -32,6 +35,16 @@ function memorySessionStore(): SessionStore {
     getSession: () => session,
     listSessions: () => session ? [session] : [],
     upsertSession: (value) => { session = value; },
+  };
+}
+
+function memoryRolloutStore(): RolloutStore {
+  const records: AcpRolloutRecord[] = [];
+  return {
+    appendUpdate: ({ backendId: _backendId, sessionId: _sessionId, ...record }) => {
+      records.push({ type: "update", ...record });
+    },
+    readUpdates: () => [...records],
   };
 }
 
@@ -121,7 +134,8 @@ async function replayTerminalTurns(
       const toolCallId = `call-${index}`;
       const marker = `client-stdout-${index}`;
       const prompt = `Run probe ${index}`;
-      const status = scenario.exitCode === 0 ? "completed" : "failed";
+      const status = scenario.continuesAfterExit ? "in_progress"
+        : scenario.exitCode === 0 ? "completed" : "failed";
       const toolCall = { sessionUpdate: "tool_call", toolCallId, kind: "execute", title: "Run probe", status: "in_progress" };
       const completion = { sessionUpdate: "tool_call_update", toolCallId, status };
       const reply = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Provider reply ${index}` } };
@@ -205,7 +219,7 @@ it("restores the bounded terminal tail after timestamped replay and keeps SQLite
   const rolloutDir = mkdtempSync(path.join(os.tmpdir(), "acp-terminal-replay-"));
   try {
     await replayTerminalTurns(
-      [{ chunks: 1, exitCode: 0, inlineOnReplay: false }],
+      [{ chunks: 1, exitCode: 0, inlineOnReplay: false, continuesAfterExit: false }],
       new AcpSessionStore(db),
       new AcpRolloutStore(rolloutDir),
       new AcpRolloutStore(rolloutDir),
@@ -252,21 +266,86 @@ it("replays the terminal exit after an earlier output update in the local fallba
   }
 });
 
+it("keeps a terminal-only rollout from qualifying as fallback history", () => {
+  const rolloutDir = mkdtempSync(path.join(os.tmpdir(), "acp-terminal-only-"));
+  const rollout = new AcpRolloutStore(rolloutDir);
+  const tool = { toolCallId: "call-0", command: "probe", kind: "execute" };
+  const snapshot = {
+    ...identity, receivedAt: timestamp,
+    update: { ...tool, sessionUpdate: "tool_call_update", output: "terminal output", status: "completed" },
+    clientTerminalSnapshot: true,
+  } as const;
+  try {
+    rollout.appendUpdate(snapshot);
+    // The adapter requires a genuine fallback entry to suppress a load error.
+    expect(rollout.readReplay(identity).entries).toEqual([]);
+    rollout.appendUpdate({
+      ...identity, receivedAt: timestamp + 1,
+      update: { ...tool, sessionUpdate: "tool_call", status: "in_progress" },
+    });
+    rollout.appendUpdate({ ...snapshot, receivedAt: timestamp + 2 });
+    expect(commandRows(rollout.readReplay(identity))).toEqual([
+      { id: "call-0", output: "terminal output", status: "completed", exitCode: undefined },
+    ]);
+  } finally {
+    rmSync(rolloutDir, { recursive: true, force: true });
+  }
+});
+
+it("retains a repeated in-progress update after the terminal snapshot changes tool status", () => {
+  const rolloutDir = mkdtempSync(path.join(os.tmpdir(), "acp-terminal-fingerprint-"));
+  const rollout = new AcpRolloutStore(rolloutDir);
+  const live = new AcpSessionReplayNormalizer();
+  const progress = {
+    sessionUpdate: "tool_call_update", toolCallId: "call-0", kind: "execute",
+    command: "probe", status: "in_progress",
+  };
+  const otherTool = { ...progress, toolCallId: "call-1" };
+  const updates = [
+    { update: { ...progress, sessionUpdate: "tool_call" } },
+    { update: progress },
+    { update: otherTool },
+    {
+      update: { ...progress, output: "terminal output", status: "completed", exitCode: 0 },
+      clientTerminalSnapshot: true as const,
+    },
+    { update: progress },
+    { update: otherTool },
+  ];
+  try {
+    for (const [index, update] of updates.entries()) {
+      const record = { ...identity, receivedAt: timestamp + index, ...update };
+      live.apply(record);
+      rollout.appendUpdate(record);
+    }
+    expect(commandRows(live.replay())).toEqual([
+      { id: "call-0", output: "terminal output", status: "in_progress", exitCode: 0 },
+      { id: "call-1", output: undefined, status: "in_progress", exitCode: undefined },
+    ]);
+    expect(commandRows(rollout.readReplay(identity))).toEqual(commandRows(live.replay()));
+    // The snapshot only invalidates deduplication for its own tool.
+    expect(rollout.readUpdates(identity).filter(({ update }) => update.toolCallId === "call-1")).toHaveLength(1);
+  } finally {
+    rmSync(rolloutDir, { recursive: true, force: true });
+  }
+});
+
+it("keeps the provider tool in progress when its child terminal has exited", async () => {
+  await replayTerminalTurns(
+    [{ chunks: 1, exitCode: 0, inlineOnReplay: true, continuesAfterExit: true }],
+    memorySessionStore(),
+    memoryRolloutStore(),
+  );
+});
+
 it("overlays each tool's client snapshot only where replay lacks output", async () => {
   await fc.assert(fc.asyncProperty(
     fc.array(fc.record({
       chunks: fc.integer({ min: 1, max: 4 }),
       exitCode: fc.constantFrom(0, 7),
       inlineOnReplay: fc.boolean(),
+      continuesAfterExit: fc.boolean(),
     }), { minLength: 1, maxLength: 4 }),
-    async (scenarios) => {
-      const records: AcpRolloutRecord[] = [];
-      await replayTerminalTurns(scenarios, memorySessionStore(), {
-        appendUpdate: ({ backendId: _backendId, sessionId: _sessionId, ...record }) => {
-          records.push({ type: "update", ...record });
-        },
-        readUpdates: () => [...records],
-      });
-    },
+    (scenarios) => replayTerminalTurns(scenarios, memorySessionStore(), memoryRolloutStore()),
   ), { numRuns: 5 });
 });

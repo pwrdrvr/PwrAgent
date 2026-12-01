@@ -21,6 +21,7 @@ import {
   isGrokTransientUpdateKind,
   readAcpContentText,
   readAcpStreamStartMs,
+  readAcpToolCallId,
   readAcpTopicTitle,
 } from "./acp-session-normalizer.js";
 
@@ -102,13 +103,19 @@ export class AcpRolloutStore {
       return;
     }
     this.flushSession(params.backendId, params.sessionId);
+    const duplicateKey = updateDuplicateKey(params);
     if (params.clientTerminalSnapshot) {
       // The terminal binding deduplicates by output and exit state.
       this.writeRecord(params);
+      // The snapshot can change tool status between identical provider updates.
+      if (duplicateKey) {
+        this.lastFingerprintsBySession
+          .get(rolloutSessionKey(params.backendId, params.sessionId))
+          ?.delete(duplicateKey);
+      }
       return;
     }
 
-    const duplicateKey = updateDuplicateKey(params);
     const fingerprint = updateFingerprint(params.update);
     if (duplicateKey && fingerprint) {
       const sessionKey = rolloutSessionKey(params.backendId, params.sessionId);
@@ -204,6 +211,12 @@ export class AcpRolloutStore {
     const { current, previous } = acpWorkspaceHistory(records, params.workspaceAgentSessionId);
     for (const record of current) {
       if (previous && isPwrAgentSyntheticAcpUpdate(record.update)) continue;
+      // A client snapshot supplements a tool row in this rollout segment.
+      // Alone it cannot stand in for missing provider history.
+      if (record.clientTerminalSnapshot === true) {
+        const toolCallId = readAcpToolCallId(record.update);
+        if (!toolCallId || !normalizer.hasToolActivity(toolCallId)) continue;
+      }
       normalizer.apply({
         sessionId: params.sessionId,
         receivedAt: record.receivedAt,
