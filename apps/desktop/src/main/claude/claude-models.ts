@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { query, McpServerStatus, ModelInfo, Options, Query, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudeSkillEvidence } from "./claude-skills";
+import { hasClaudeUserModelPicker } from "./claude-gateway";
 import { loadClaudeAgentSdk } from "./claude-sdk";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { getMainLogger } from "../log";
@@ -46,6 +47,7 @@ export function claudeHarnessOptions(
 export type ClaudeBootstrapOutcome = "changed" | "unchanged" | "failed" | "skipped" | "pending" | "none";
 
 const BOOTSTRAP_LINE = /\[(?:Bootstrap|gatewayDiscovery)\]/;
+const GATEWAY_CUSTOM_OPTION_COUNT = /\[Bootstrap\] Gateway \/v1\/models → (\d+) custom options\s*$/m;
 
 /**
  * Classify Claude Code's debug log. The strings are Claude Code 2.1.330's;
@@ -103,11 +105,13 @@ async function waitForClaudeBootstrap(
   }
 }
 
-/** What PwrAgent knows about the sign-in a discovery runs under, for its log. */
+/** What PwrAgent knows about the sign-in a discovery runs under. */
 export type ClaudeDiscoveryContext = {
   authMethod?: string;
   gatewayUrl?: string;
 };
+
+type ClaudeGatewayPresentation = "grouped" | "sdk-order";
 
 /** Read initialization metadata without submitting a prompt or persisting a session. */
 export async function discoverClaudeModels(params: {
@@ -124,6 +128,7 @@ export async function discoverClaudeModels(params: {
   const gatewayDiscovery = env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY;
   // Claude Code reads the variable as a flag: only 1, true, yes and on turn it on.
   const gatewayDiscoveryOn = ["1", "true", "yes", "on"].includes(gatewayDiscovery?.trim().toLowerCase() ?? "");
+  const gateway = context?.authMethod === "gateway";
   claudeModelLog.info("Claude model discovery started", {
     cliVersion: params.cliVersion,
     authMethod: context?.authMethod ?? "unknown",
@@ -144,6 +149,7 @@ export async function discoverClaudeModels(params: {
   const debugDirectory = mkdtempSync(path.join(os.tmpdir(), "pwragent-claude-models-"));
   const debugFile = path.join(debugDirectory, "claude-debug.log");
   let bootstrap: { outcome: ClaudeBootstrapOutcome; log: string } = { outcome: "none", log: "" };
+  let gatewayPresentation: ClaudeGatewayPresentation | undefined = gateway ? "sdk-order" : undefined;
   try {
     const models = await readClaudeMetadata({
       ...params,
@@ -161,15 +167,25 @@ export async function discoverClaudeModels(params: {
         bootstrap = await waitForClaudeBootstrap(debugFile, params.bootstrapWait ?? {
           limitMs: 6_500, quietMs: 2_500, pollMs: 150,
         }, params.signal);
-        if (bootstrap.outcome !== "changed" || params.signal?.aborted) return initial;
-        const fresh = await session.reinitialize();
-        return fresh.models.length > 0 ? fresh.models : initial;
+        if (params.signal?.aborted) return initial;
+        const fresh = bootstrap.outcome === "changed" ? (await session.reinitialize()).models : initial;
+        const catalog = fresh.length > 0 ? fresh : initial;
+        if (gateway && gatewayDiscoveryOn && GATEWAY_CUSTOM_OPTION_COUNT.test(bootstrap.log)
+          && typeof session.applyFlagSettings === "function"
+          && !(await hasClaudeUserModelPicker(env)) && !params.signal?.aborted
+          && (await acceptsClaudeGatewayPickerOverride(session, catalog))) {
+          gatewayPresentation = "grouped";
+        }
+        return catalog;
       },
       timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
       timeoutMs: 25_000,
     });
     if (models.length === 0) throw new Error("Claude returned no available models.");
-    return claudeModelOptions(models, { source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome });
+    return claudeModelOptions(models, {
+      source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome,
+      gatewayPresentation,
+    });
   } catch (error) {
     if (params.signal?.aborted) {
       claudeModelLog.info("Claude model discovery cancelled", { bootstrap: bootstrap.outcome });
@@ -183,11 +199,36 @@ export async function discoverClaudeModels(params: {
   } finally {
     const log = bootstrap.log || await readText(debugFile);
     const lines = claudeBootstrapLogLines(log);
+    const customOptionCount = GATEWAY_CUSTOM_OPTION_COUNT.exec(log)?.[1];
     claudeModelLog.info("Claude Code start-up model fetch", {
       outcome: bootstrap.outcome,
+      // Claude Code counts these options after filtering the gateway response.
+      ...(context?.authMethod === "gateway" || customOptionCount !== undefined
+        ? { rawGatewayModelCount: "unavailable" }
+        : {}),
+      ...(customOptionCount !== undefined ? { gatewayCustomOptionCount: Number(customOptionCount) } : {}),
       lines: lines.length > 0 ? lines : ["Claude Code logged no bootstrap lines."],
     });
     await rm(debugDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function acceptsClaudeGatewayPickerOverride(session: Query, catalog: ModelInfo[]): Promise<boolean> {
+  const row = catalog.find(({ value }) => value !== "default");
+  if (!row) return false;
+  const label = row.displayName === "PwrAgent gateway lineup check"
+    ? "PwrAgent gateway picker check"
+    : "PwrAgent gateway lineup check";
+  try {
+    // Managed lineups outrank transient flags. Relabel one existing row to
+    // check that precedence, then publish only the original catalog.
+    await session.applyFlagSettings({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: row.value, label }] },
+    });
+    const { models } = await session.reinitialize();
+    return models.some((model) => model.value === row.value && model.displayName === label);
+  } catch {
+    return false;
   }
 }
 
@@ -368,6 +409,7 @@ function withResolvedVersion(model: ModelInfo): ModelInfo {
 }
 
 const ONE_MILLION = /\[1m\]$/i;
+const GATEWAY_PRIMARY_FAMILIES = ["opus", "fable", "sonnet", "haiku"];
 
 /**
  * Claude Code lists a model and its `[1m]` variant as two rows ("Sonnet 4.6"
@@ -392,35 +434,26 @@ export function mergeClaudeContextVariants(catalog: ModelInfo[]): ModelInfo[] {
   return catalog.filter((model) => !dropped.has(model)).map((model) => replacement.get(model) ?? model);
 }
 
-/** Preserve the CLI's order and aliases; only older versions move to the submenu. */
+/** Keep curated lineups intact and group the newest versions in automatic catalogs. */
 export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   source: "discovery" | "session";
   cliVersion?: string;
   bootstrap?: ClaudeBootstrapOutcome;
+  gatewayPresentation?: ClaudeGatewayPresentation;
 }): BackendModelOption[] {
-  if (diagnostics) {
-    // Model ids say which catalog Claude Code served (its built-in list or a
-    // gateway's). Display names can be a gateway's own text, so they stay out.
-    claudeModelLog.info("Claude model catalog received", {
-      source: diagnostics.source,
-      cliVersion: diagnostics.cliVersion,
-      ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
-      modelCount: catalog.length,
-      modelIds: catalog.slice(0, 60).map((model) => model.value.slice(0, 120)),
-      versionedNameCount: catalog.filter((model) => familyVersion(model)).length,
-      resolvedGenericNameCount: catalog.filter((model) => withResolvedVersion(model) !== model).length,
-    });
-  }
+  const preserveSdkOrder = diagnostics?.gatewayPresentation === "sdk-order";
   const defaultModel = catalog.find((model) => model.value === "default");
+  const duplicateDefault = !preserveSdkOrder && Boolean(defaultModel?.resolvedModel
+    && catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel));
   // Names resolve first, so a merged row takes its standard row's name
   // without the variant's "(1M context)".
-  const models = mergeClaudeContextVariants(catalog.filter((model) => model !== defaultModel
-    || !defaultModel.resolvedModel
-    || !catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel))
-    .map(withResolvedVersion));
+  const candidates = preserveSdkOrder
+    ? catalog
+    : catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
+  const models = preserveSdkOrder ? candidates : mergeClaudeContextVariants(candidates);
   const newest = new Map<string, { model: ModelInfo; version: number[] }>();
   for (const model of models) {
-    const parsed = familyVersion(model);
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
     if (!parsed) continue;
     const current = newest.get(parsed.family);
     const difference = current
@@ -429,17 +462,47 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       : 1;
     if (difference > 0) newest.set(parsed.family, { model, version: parsed.version });
   }
-  return models.map((model) => {
-    const parsed = familyVersion(model);
-    return {
+  const gateway = diagnostics?.gatewayPresentation === "grouped";
+  const gatewayPrimary: Array<BackendModelOption | undefined> = [];
+  const options: BackendModelOption[] = [];
+  for (const model of models) {
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
+    const gatewayFamilyIndex = gateway && parsed ? GATEWAY_PRIMARY_FAMILIES.indexOf(parsed.family) : -1;
+    const other = (parsed && newest.get(parsed.family)?.model !== model)
+      || (gateway && model.value !== "default" && gatewayFamilyIndex === -1);
+    const option: BackendModelOption = {
       id: model.value, label: model.displayName,
       current: model.value === "default" || Boolean(defaultModel?.resolvedModel && model.resolvedModel === defaultModel.resolvedModel),
-      ...(parsed && newest.get(parsed.family)?.model !== model ? { other: true } : {}),
+      ...(other ? { other: true } : {}),
       supportsReasoning: model.supportsEffort === true,
       // An untouched picker must preserve the CLI's per-model effort setting.
       ...(model.supportsEffort ? { defaultReasoningEffort: "default" } : {}),
       reasoningEfforts: model.supportsEffort ? ["default", ...model.supportedEffortLevels ?? []] : [],
       supportsImage: true,
     };
-  });
+    if (!other && gatewayFamilyIndex >= 0) gatewayPrimary[gatewayFamilyIndex] = option;
+    else options.push(option);
+  }
+  const firstModelIndex = options[0]?.id === "default" ? 1 : 0;
+  options.splice(firstModelIndex, 0, ...gatewayPrimary.filter((option): option is BackendModelOption => option !== undefined));
+  if (diagnostics) {
+    // Use the SDK's identifiers and omit display names supplied by the gateway.
+    const loggedModels = catalog.slice(0, 60);
+    claudeModelLog.info("Claude model catalog received", {
+      source: diagnostics.source,
+      cliVersion: diagnostics.cliVersion,
+      ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
+      modelCount: catalog.length,
+      gatewayPresentation: diagnostics.gatewayPresentation,
+      pickerModelCount: options.length,
+      otherModelCount: options.filter((option) => option.other).length,
+      duplicateDefaultCount: catalog.length - candidates.length,
+      mergedContextVariantCount: candidates.length - options.length,
+      modelIds: loggedModels.map((model) => model.value.slice(0, 120)),
+      modelResolutions: loggedModels.flatMap(({ value, resolvedModel }) => resolvedModel && resolvedModel !== value
+        ? [`${value.slice(0, 120)}=${resolvedModel.slice(0, 120)}`]
+        : []),
+    });
+  }
+  return options;
 }

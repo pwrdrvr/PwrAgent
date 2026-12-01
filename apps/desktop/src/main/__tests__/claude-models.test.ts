@@ -58,9 +58,35 @@ describe("Claude model catalog", () => {
     expect(catalogLog.info.mock.calls).toEqual([["Claude model catalog received", {
       source: "session", cliVersion: "2.1.296", modelCount: 3,
       modelIds: ["opus", "sonnet", "private-deployment-id"],
-      versionedNameCount: 1, resolvedGenericNameCount: 1,
+      modelResolutions: ["opus=claude-opus-5-5"],
+      pickerModelCount: 3, otherModelCount: 0, duplicateDefaultCount: 0, mergedContextVariantCount: 0,
     }]]);
     expect(JSON.stringify(catalogLog.info.mock.calls)).not.toContain("Private organization model");
+  });
+
+  // Each input row must either remain selectable or be accounted for by a
+  // duplicate default or a merged context variant. Other Models stays selectable.
+  it.each([false, true])("accounts for all SDK rows with a 1M variant: %s", (withVariant) => {
+    catalogLog.info.mockClear();
+    const catalog = [
+      model("default", "Default", { resolvedModel: "claude-opus-5-5" }),
+      model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
+      model("claude-opus-5", "Opus 5"),
+      model("claude-sonnet-4-6", "Sonnet 4.6"),
+      ...(withVariant ? [model("claude-sonnet-4-6[1m]", "Sonnet 4.6 (1M context)")] : []),
+    ];
+    const options = claudeModelOptions(catalog, { source: "discovery" });
+    expect(catalogLog.info).toHaveBeenCalledWith("Claude model catalog received", expect.objectContaining({
+      modelCount: catalog.length,
+      modelResolutions: ["default=claude-opus-5-5", "opus=claude-opus-5-5"],
+      pickerModelCount: options.length,
+      otherModelCount: options.filter((option) => option.other).length,
+      duplicateDefaultCount: 1,
+      mergedContextVariantCount: withVariant ? 1 : 0,
+    }));
+    expect(options.map(({ id }) => id)).toEqual([
+      "opus", "claude-opus-5", withVariant ? "claude-sonnet-4-6[1m]" : "claude-sonnet-4-6",
+    ]);
   });
 
   it("uses versioned CLI names, keeps the latest family versions primary, and removes the duplicate default row", () => {
