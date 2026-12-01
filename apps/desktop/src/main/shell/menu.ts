@@ -55,6 +55,7 @@ export type ApplicationMenuActions = {
   openThreadSearch: () => void;
   openWebsite: () => void | Promise<void>;
   pasteWithoutFormatting: () => void | Promise<void>;
+  undoThreadAction?: () => void;
   quit: () => void | Promise<void>;
   replayOnboarding: () => void;
   /** Settings → About, on every platform. */
@@ -132,6 +133,11 @@ function buildEditMenu(options: ApplicationMenuOptions): MenuItemConstructorOpti
     submenu: [
       { role: "undo" },
       { role: "redo" },
+      ...(options.actions.undoThreadAction ? [{
+        label: "Undo Thread Action",
+        accelerator: "CmdOrCtrl+Alt+Z",
+        click: options.actions.undoThreadAction,
+      }] : []),
       { type: "separator" },
       { role: "cut" },
       { role: "copy" },

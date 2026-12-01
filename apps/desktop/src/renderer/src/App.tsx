@@ -1,3 +1,6 @@
+import { ARCHIVE_UNDO_SUPERSEDED_MESSAGE } from "@pwragent/shared/contracts/normalized-app-server";
+import { useThreadActionUndo } from "./lib/useThreadActionUndo";
+import { useThreadPlacementActions } from "./lib/useThreadPlacementActions";
 import { ownerTakesSettle } from "@pwragent/shared/contracts/thread-settle";
 import { TodoDispatchProvider } from "./features/thread-todos/TodoDispatchProvider";
 import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
@@ -3706,32 +3709,60 @@ function DesktopAppShell(props: {
     setTitleRenameKey(threadSummaryIdentityKey(thread));
   }, []);
   const restoreArchivedThreads = navigation.restoreArchivedThreads;
-  // Archive is one keystroke away now, so it can be taken back from the toast.
+  const pushThreadUndo = useThreadActionUndo(desktopApi, showAppNotice, dismissAppNotice);
+  const threadPlacementActions = useThreadPlacementActions(desktopApi, navigation, pushThreadUndo, showThreadFromLink);
   const offerArchiveUndo = useCallback((
     archived: ArchivedThreadRef[],
-    details: { title?: string; reopenKey?: string },
+    details: { title?: string; reopenKey?: string; onRestored?: () => void },
   ) => {
-    const restorable = archived.filter((thread) => !thread.remote);
-    if (restorable.length === 0) return;
-    const id = `thread-archived:${restorable.map((thread) => `${thread.backend}:${thread.threadId}`).join(",")}`;
-    showAppNotice({
-      id,
+    let remaining = archived.filter((thread) => !thread.remote || thread.federationTarget?.scope === "remote");
+    if (!desktopApi?.restoreThread || !remaining.length) return;
+    const single = remaining.length === 1 ? remaining[0] : undefined;
+    let reopenKey = details.reopenKey;
+    pushThreadUndo({
       title: archived.length === 1 ? "Thread archived" : `${archived.length} threads archived`,
-      // A peer's thread cannot be restored from here, so say what Undo covers.
-      message: restorable.length < archived.length
-        ? `Undo brings back the ${restorable.length} on this machine.`
-        : details.title ?? "Undo brings them all back.",
-      actions: [{
-        label: "Undo",
-        onClick: () => {
-          dismissAppNotice(id);
-          void restoreArchivedThreads(restorable, details.reopenKey).then((responses) => {
-            for (const notice of detachedRestoreNotices(responses, restorable.length === 1 ? details.title : undefined)) showAppNotice(notice);
-          });
-        },
-      }],
+      message: details.title,
+      run: async () => {
+        const failures: ArchivedThreadRef[] = [];
+        let firstError: string | undefined;
+        let skipped = 0;
+        const responses = await restoreArchivedThreads(remaining, reopenKey, {
+          onFailure: (thread, error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            if (message.includes(ARCHIVE_UNDO_SUPERSEDED_MESSAGE)) {
+              skipped += 1;
+              return;
+            }
+            failures.push(thread);
+            firstError ??= message;
+          },
+        });
+        if (responses.length) details.onRestored?.();
+        for (const notice of detachedRestoreNotices(responses, single ? details.title : undefined)) showAppNotice(notice);
+        remaining = failures;
+        if (reopenKey && !failures.some(({ backend, threadId, federationTarget }) =>
+          (federationTarget?.scope === "remote"
+            ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+            : buildThreadIdentityKey(backend, threadId)) === reopenKey)) reopenKey = undefined;
+        if (failures.length) return { retry: true, message: firstError };
+        if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: responses.length > 0 };
+        if (single) return { threadLink: {
+          backend: single.backend, threadId: single.threadId, title: details.title ?? "Open thread",
+          ...(single.viewerMount ? { inThreadList: true } : {}),
+          ...(single.federationTarget?.scope === "remote" ? { instanceId: single.federationTarget.instanceId } : {}),
+        } };
+      },
     });
-  }, [dismissAppNotice, restoreArchivedThreads, showAppNotice]);
+  }, [desktopApi?.restoreThread, pushThreadUndo, restoreArchivedThreads, showAppNotice]);
+  const archiveThreadWithUndo = useEventCallback(async (thread: NavigationThreadSummary) => {
+    const key = threadSummaryIdentityKey(thread);
+    const archived = await navigation.archiveThread(thread);
+    if (archived.length) offerArchiveUndo(archived, {
+      title: thread.title,
+      reopenKey: key === selectedItemKey ? key : undefined,
+    });
+    return archived;
+  });
   const setBrowseMode = navigation.setBrowseMode;
   const revealSelectedProjectInList = useCallback((directory: NavigationDirectorySummary) => {
     if (!selectedItemKey) return;
@@ -4058,8 +4089,12 @@ function DesktopAppShell(props: {
   const handleRestoreArchivedThread = useEventCallback(async () => {
     const thread = navigation.selectedThread;
     if (!thread) throw new Error("Select the thread again, then try once more.");
+    const target = thread.federation?.ref.target ?? readRendererFederationTarget();
     const responses = await navigation.restoreArchivedThreads(
-      [{ backend: thread.source, threadId: thread.id, remote: false }],
+      [{
+        backend: thread.source, threadId: thread.id,
+        remote: target?.scope === "remote", federationTarget: target,
+      }],
       threadSummaryIdentityKey(thread),
       { rethrow: true },
     );
@@ -4309,7 +4344,7 @@ function DesktopAppShell(props: {
         updatingExecutionMode: navigation.updatingThreadExecutionMode,
         worktreeArchiveError: navigation.worktreeArchiveError,
         onActiveTurnIdChange: session.setActiveTurnId,
-        onArchiveThread: navigation.archiveThread,
+        onArchiveThread: archiveThreadWithUndo,
         onArchiveWorktree: navigation.archiveWorktree,
         onEnsureSkillsLoaded: skills.ensureLoaded,
         onDismissFullAccessRiskWarning: handleDismissFullAccessRiskWarning,
@@ -4387,10 +4422,8 @@ function DesktopAppShell(props: {
         onSetThreadCheckoutHibernation: navigation.selectedThread && navigation.setThreadCheckoutHibernation
           ? handleSetThreadCheckoutHibernation : undefined,
         selectedThreadArchived: navigation.selectedThreadArchived,
-        // A peer's archived thread is restored on that peer, not from here.
-        onRestoreArchivedThread: navigation.selectedThread
-          && navigation.selectedThread.federation?.ref.target.scope !== "remote"
-          && !activeFederationTarget
+        onRestoreArchivedThread: desktopApi?.restoreThread && navigation.selectedThread
+          && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
           ? handleRestoreArchivedThread : undefined,
         onLoadOlder: session.loadOlder,
         onLiveTranscriptEntry: session.upsertLiveTranscriptEntry,
@@ -4854,10 +4887,11 @@ function DesktopAppShell(props: {
             }
             onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
             onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
-            onSetThreadSettled={desktopApi?.setThreadSettled ? navigation.setThreadSettled : undefined}
-            onSetThreadSnooze={desktopApi?.setThreadSnooze ? navigation.setThreadSnooze : undefined}
+            onSetThreadSettled={desktopApi?.setThreadSettled ? threadPlacementActions.settle : undefined}
+            onThreadPlacementUndo={threadPlacementActions.offer}
+            onSetThreadSnooze={desktopApi?.setThreadSnooze ? threadPlacementActions.snooze : undefined}
             snoozeClockNow={navigation.snoozeClockNow}
-            onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? navigation.settleDirectoryUnpinned : undefined}
+            onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? threadPlacementActions.settleProject : undefined}
             federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
               desktopApi?.setProjectForgeAutomation
@@ -5084,6 +5118,9 @@ function DesktopAppShell(props: {
                     void navigation.showThread(target);
                   }}
                   onShowNotice={showAppNotice}
+                  onThreadArchived={({ backend, threadId, archivedAt }, title, onRestored) => {
+                    offerArchiveUndo([{ backend, threadId, remote: false, archivedAt }], { title, onRestored });
+                  }}
                 />
               </Suspense>
             </div>

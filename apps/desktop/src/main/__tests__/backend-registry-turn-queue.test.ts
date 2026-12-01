@@ -452,6 +452,102 @@ describe("DesktopBackendRegistry", () => {
     expect(startTurn).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a direct start while a queued send waits at checkout admission", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "queued-checkout-race" };
+    const queuedInput = [{ type: "text" as const, text: "Send from the queue" }];
+    const starts = vi.spyOn(client, "startTurn");
+    const entered = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    vi.spyOn(registryModules(registry).threadWorkspaceService, "admitTurnCheckout").mockImplementationOnce(async () => {
+      entered.resolve();
+      await admit.promise;
+    });
+    const queued = registry.submitTurn({ ...identity, input: queuedInput });
+    try {
+      await entered.promise;
+      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Resume directly" }] }))
+        .rejects.toThrow("A queued turn is already dispatching for this thread.");
+      expect(starts).not.toHaveBeenCalled();
+      admit.resolve();
+      await expect(queued).resolves.toMatchObject({ status: "started" });
+      expect(starts).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input: queuedInput }));
+      expect(registry.getQueuedTurnsForThread(identity)).toEqual([]);
+    } finally {
+      admit.resolve();
+      await queued.catch(() => {});
+      await registry.close();
+    }
+  });
+
+  async function checkDirectStartFailureHold(reportIdle: boolean) {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "direct-start-failure" };
+    const starts = vi.spyOn(client, "startTurn");
+    const atCheckout = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    vi.spyOn(registryModules(registry).threadWorkspaceService, "admitTurnCheckout").mockImplementationOnce(async () => {
+      atCheckout.resolve();
+      await admit.promise;
+    });
+    const atBranchProbe = Promise.withResolvers<void>();
+    const finishBranchProbe = Promise.withResolvers<void>();
+    vi.spyOn(registry as unknown as { adoptThreadBranchChangeFromActiveTurn(): Promise<void> }, "adoptThreadBranchChangeFromActiveTurn")
+      .mockImplementationOnce(() => {
+        atBranchProbe.resolve();
+        return finishBranchProbe.promise;
+      });
+    const { emit, threadHasActiveTurn } = registry.constructionPorts();
+    const reason = "The direct turn failed";
+    const queueEntryId = "waiting-for-retry";
+    const direct = registry.startTurn({ ...identity, input: [{ type: "text", text: "Start directly" }] });
+    let terminal: Promise<void> | undefined;
+    try {
+      await Promise.race([atCheckout.promise, direct]);
+      await expect(registry.submitTurn({
+        ...identity, queueEntryId, input: [{ type: "text", text: "Send after the direct start" }],
+      })).resolves.toMatchObject({ status: "queued" });
+      admit.resolve();
+      const { turnId } = await direct;
+      terminal = emit({ backend: identity.backend, notification: {
+        method: "turn/failed",
+        params: { threadId: identity.threadId, turnId, turn: { id: turnId, status: "failed", error: { message: reason } } },
+      } });
+      // The terminal has retired provider activity. The branch probe holds
+      // it before the queue can apply the failure hold.
+      await Promise.race([atBranchProbe.promise, terminal]);
+      expect(threadHasActiveTurn(identity.threadId, identity.backend)).toBe(false);
+      if (reportIdle) await emit({ backend: identity.backend, notification: {
+        method: "thread/status/changed", params: { threadId: identity.threadId, status: { type: "idle" } },
+      } });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(starts).toHaveBeenCalledTimes(1);
+      expect(registry.getQueuedTurnsForThread(identity)).toMatchObject([{ queueEntryId }]);
+
+      finishBranchProbe.resolve();
+      await terminal;
+      expect(registry.getQueuedTurnsForThread(identity)).toMatchObject([{
+        queueEntryId, manualReleaseRequired: true, holdReason: reason,
+      }]);
+      expect(starts).toHaveBeenCalledTimes(1);
+      await expect(registry.releaseQueuedTurnWithDisposition(queueEntryId)).resolves.toMatchObject({ disposition: "started" });
+      expect(starts).toHaveBeenCalledTimes(2);
+    } finally {
+      admit.resolve();
+      finishBranchProbe.resolve();
+      await Promise.allSettled([direct, terminal]);
+      await registry.close();
+    }
+  }
+
+  // A drain already scheduled by direct-start completion must respect a
+  // failure whose terminal observers have retired activity but not settled the queue.
+  it("holds a direct start's queued follow-up across a pending failure terminal", () => checkDirectStartFailureHold(false));
+
+  it("holds a failed direct start's queued follow-up when the provider also reports idle", () => checkDirectStartFailureHold(true));
+
   it("keeps a provider-confirmed busy resume pending for immediate admission", async () => {
     const { CodexThreadBusyBeforeStartError } = await import("../codex-app-server/desktop-client");
     const codexClient = new MockBackendClient({});

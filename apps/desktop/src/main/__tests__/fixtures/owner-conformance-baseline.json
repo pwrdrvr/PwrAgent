@@ -154,6 +154,8 @@
     "backend.switchThreadBranch",
     "backend.terminateBackgroundTerminal",
     "backend.trustCodexProject",
+    "backend.undoArchiveThreadV1",
+    "backend.undoThreadPlacementV1",
     "backend.undoThreadRewind",
     "backend.updateScheduledExtendedReview",
     "backend.updateScheduledPullRequestReview",

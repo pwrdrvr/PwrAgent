@@ -2062,15 +2062,18 @@ describe("StarMapScreen", () => {
     expect(screen.getByText("Local")).toBeTruthy();
   });
 
-  it("archives a thread from the card kebab and refreshes its cloud", async () => {
+  it("archives a thread from the card kebab and offers Undo in the map", async () => {
     const archiveThread = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "t1",
+      archivedAt: 44,
+      cleanup: [],
     }));
+    const restoreThread = vi.fn(async () => ({ backend: "codex" as const, threadId: "t1", restoredAt: 45 }));
     const onRefreshLocalThreads = vi.fn(async () => undefined);
     render(
       <StarMapScreen
-        desktopApi={{ ...buildDesktopApi(), archiveThread } as unknown as DesktopApi}
+        desktopApi={{ ...buildDesktopApi(), archiveThread, restoreThread } as unknown as DesktopApi}
         localThreads={[unreadThread("t1")]}
         sessionKeys={{}}
         localInstanceLabel="Mac-Mini-M4"
@@ -2097,6 +2100,12 @@ describe("StarMapScreen", () => {
     });
     await waitFor(() => {
       expect(onRefreshLocalThreads).toHaveBeenCalled();
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await waitFor(() => {
+      expect(restoreThread).toHaveBeenCalledWith(expect.objectContaining({
+        backend: "codex", threadId: "t1", expectedArchivedAt: 44,
+      }));
     });
   });
 

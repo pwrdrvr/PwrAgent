@@ -553,3 +553,40 @@ describe("registry facades", () => {
     }
   });
 });
+
+it("checks the latest archive admission before stale Undo can cancel its cleanup", async () => {
+  let archivedAt = 10;
+  let releaseArchive!: () => void;
+  const archiveGate = new Promise<void>((resolve) => { releaseArchive = resolve; });
+  const coordinator = archiveCoordinatorStandIn({
+    overlayStore: { getThreadOverlayState: async () => ({ ...identity, archiveRetentionStartedAt: archivedAt }) },
+    registry: () => ({ pendingEnvironmentLaunchStore: { delete: vi.fn() } }),
+  });
+  const boundary = coordinator as unknown as {
+    archiveThreadWithoutLifecycleLock: (
+      request: typeof identity, admit: undefined, finish: (archived: true) => void,
+    ) => Promise<unknown>;
+    cancelAndWaitArchiveCleanups: (threadKey: string) => Promise<void>;
+    observeReleasedArchiveReference: () => Promise<void>;
+  };
+  let startedArchive!: () => void;
+  const started = new Promise<void>((resolve) => { startedArchive = resolve; });
+  vi.spyOn(boundary, "archiveThreadWithoutLifecycleLock").mockImplementation(async (request, _admit, finish) => {
+    startedArchive();
+    await archiveGate;
+    archivedAt = 30;
+    finish(true);
+    return { ...request, archivedAt, cleanup: [] };
+  });
+  vi.spyOn(boundary, "observeReleasedArchiveReference").mockResolvedValue();
+  const cancel = vi.spyOn(boundary, "cancelAndWaitArchiveCleanups").mockResolvedValue();
+
+  const newer = coordinator.archiveThread(identity);
+  await started;
+  const stale = coordinator.restoreThread({ ...identity, expectedArchivedAt: 10 }).catch((error: unknown) => error);
+  releaseArchive();
+  await newer;
+  expect(await stale).toEqual(new Error("This archive was already undone or the thread was archived again."));
+  // The archive retires its older cleanup once. Stale Undo must not touch it.
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(key);
+});

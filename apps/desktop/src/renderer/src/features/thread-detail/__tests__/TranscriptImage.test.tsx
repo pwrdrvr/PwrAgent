@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import { TranscriptImage } from "../TranscriptImage";
 import { TranscriptImageGrid } from "../TranscriptImageTile";
 import { TranscriptMessage } from "../TranscriptMessage";
@@ -53,7 +54,7 @@ it("defers an image URL with 240px rootMargin until it intersects and resets dem
   expect(disconnect).toHaveBeenCalled();
 });
 
-describe("Option A detached framing, extreme aspect cues, focus origin, and alpha hatch", () => {
+describe("detached framing, extreme aspect cues, focus origin, and alpha hatch", () => {
   it("renders user images in a detached right-aligned group above the user text bubble and omits bubble for image-only sends", () => {
     const first = "https://example.test/one.png";
     const second = "https://example.test/two.png";
@@ -81,7 +82,6 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     const textBubble = turnWrapper?.querySelector("article.transcript-message--user");
     expect(mediaGroup).toBeInTheDocument();
     expect(textBubble).toBeInTheDocument();
-    expect(textBubble).toHaveClass("transcript-message--user-attached-below");
     // Media sits directly above the text bubble in DOM order and not nested inside it.
     expect(textBubble?.contains(mediaGroup!)).toBe(false);
     expect(mediaGroup?.nextElementSibling).toBe(textBubble);
@@ -91,8 +91,9 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     expect(grid).toHaveAttribute("data-grid-align", "end");
     const buttons = mediaGroup!.querySelectorAll("button.transcript-message__image-button");
     expect(buttons).toHaveLength(2);
-    expect(buttons[0]).toHaveAttribute("data-seam-bottom", "true");
-    expect(buttons[1]).toHaveAttribute("data-seam-bottom", "true");
+    // A 2-image mosaic: one row, each tile spanning half of the six tracks.
+    expect(buttons[0]).toHaveStyle({ gridColumn: "span 3" });
+    expect(buttons[1]).toHaveStyle({ gridColumn: "span 3" });
 
     // Image-only user message renders no text bubble.
     rerender(
@@ -115,7 +116,7 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     expect(screen.getByAltText("Only capture")).toBeInTheDocument();
   });
 
-  it("renders extreme-aspect ultra-tall and ultra-wide single images with center-crop and continuation cues", () => {
+  it("renders extreme-aspect ultra-tall and ultra-wide single images cropped from their start with a continuation cue", () => {
     const tallSrc = "https://example.test/tall-strip.png";
     const wideSrc = "https://example.test/wide-strip.png";
     setCachedTranscriptImageMetadata(tallSrc, {
@@ -146,10 +147,10 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     const tallButton = screen.getByRole("button", { name: "Expand transcript image 1, 100×9000" });
     expect(tallButton).toHaveAttribute("data-aspect-class", "ultra-tall");
     expect(tallButton).toHaveAttribute("data-image-fit", "cover");
-    expect(tallButton).toHaveStyle({ width: "180px", height: "240px" });
+    expect(tallButton).toHaveAttribute("data-crop-anchor", "top");
+    expect(tallButton).toHaveStyle({ width: "100px", aspectRatio: "100 / 280" });
     expect(tallButton).not.toHaveAttribute("data-has-alpha");
-    expect(tallButton.querySelector('[data-cue-direction="up"]')).toBeInTheDocument();
-    expect(tallButton.querySelector('[data-cue-direction="down"]')).toBeInTheDocument();
+    expect(tallButton.querySelector('[data-fade-edge="bottom"]')).toBeInTheDocument();
     expect(tallButton).toHaveTextContent("100×9000");
 
     rerender(
@@ -169,10 +170,85 @@ describe("Option A detached framing, extreme aspect cues, focus origin, and alph
     const wideButton = screen.getByRole("button", { name: "Expand transcript image 1, 4000×120" });
     expect(wideButton).toHaveAttribute("data-aspect-class", "ultra-wide");
     expect(wideButton).toHaveAttribute("data-image-fit", "cover");
-    expect(wideButton).toHaveStyle({ width: "380px", height: "240px" });
-    expect(wideButton.querySelector('[data-cue-direction="left"]')).toBeInTheDocument();
-    expect(wideButton.querySelector('[data-cue-direction="right"]')).toBeInTheDocument();
+    expect(wideButton).toHaveAttribute("data-crop-anchor", "left");
+    expect(wideButton).toHaveStyle({ width: "520px", aspectRatio: "520 / 96" });
+    expect(wideButton.querySelector('[data-fade-edge="right"]')).toBeInTheDocument();
     expect(wideButton).toHaveTextContent("4000×120");
+  });
+
+  it("detaches every user-role message's images from its bubble, whatever the message's origin", () => {
+    // 1.6.0-prerelease.2 drew a handoff's iPhone capture inside its own
+    // full-width bordered article, stranded mid-box. Every origin, image
+    // count, and text/no-text combination must render the images as one
+    // edge-aligned gallery outside any bubble.
+    const origins: Array<[string, AppServerThreadMessageOrigin | undefined]> = [
+      ["plain", undefined],
+      ["handoff", {
+        kind: "agent",
+        sourceThread: { backend: "codex", threadId: "source-thread", title: "Polish the iOS list" },
+      }],
+      ["to-do", { kind: "agent", threadTodo: { id: "todo-1", title: "Fix clipping" } }],
+      ["messaging", {
+        kind: "messaging",
+        messaging: {
+          platform: "telegram",
+          surface: { kind: "dm", id: "dm-1" },
+          actor: { platformUserId: "operator", displayName: "Operator" },
+        },
+      }],
+      ["automation", { kind: "automation" }],
+    ];
+    for (const [originName, origin] of origins) {
+      for (const imageCount of [1, 2, 5]) {
+        for (const withText of [true, false]) {
+          const images = Array.from({ length: imageCount }, (_, index) => ({
+            type: "image" as const,
+            url: `https://example.test/${originName}-${imageCount}-${index}.png`,
+            alt: `Capture ${index + 1}`,
+          }));
+          const text = withText ? "Screenshot from the device attached." : "";
+          const { container, unmount } = render(
+            <TranscriptMessage
+              parentThreadId="thread-1"
+              skills={[]}
+              message={{
+                type: "message",
+                id: `${originName}-${imageCount}-${withText}`,
+                role: "user",
+                text,
+                ...(origin ? { origin } : {}),
+                parts: [...(withText ? [{ type: "text" as const, text }] : []), ...images],
+              }}
+            />,
+          );
+          const label = `${originName}, ${imageCount} image(s), text: ${withText}`;
+          const grids = container.querySelectorAll(".transcript-message__image-grid");
+          expect(grids, label).toHaveLength(1);
+          expect(grids[0], label).toHaveAttribute("data-grid-align", "end");
+          const buttons = [...container.querySelectorAll("button.transcript-message__image-button")];
+          expect(buttons, label).toHaveLength(imageCount);
+          for (const button of buttons) {
+            const holder = button.closest("article, .transcript-user-turn__media");
+            expect(
+              holder?.matches(".transcript-user-turn__media, .transcript-message--user-media-only"),
+              label,
+            ).toBe(true);
+          }
+          if (withText) {
+            const bubble = container.querySelector(".transcript-user-turn > article.transcript-message");
+            expect(bubble, label).toHaveClass(
+              origin ? "transcript-message--injected" : "transcript-message--user",
+            );
+            expect(bubble?.querySelector(".transcript-message__image-button"), label).toBeNull();
+          }
+          if (origin) {
+            // Provenance survives detachment, on the bubble or above the images.
+            expect(container.querySelector(".transcript-message__header"), label).not.toBeNull();
+          }
+          unmount();
+        }
+      }
+    }
   });
 
   it("gates alpha checkerboard strictly on hasAlpha in transcript tiles and ImageLightbox, and tracks pointer vs keyboard focus origin", () => {

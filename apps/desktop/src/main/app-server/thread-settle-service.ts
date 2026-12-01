@@ -16,6 +16,7 @@ import {
   getExistingDesktopBackendRegistry,
 } from "./backend-registry";
 import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
+import { capturePlacementUndo } from "./thread-placement-undo";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 
 type ThreadRef = { backend: AppServerBackendKind; threadId: string };
@@ -59,6 +60,7 @@ export async function setLocalThreadSettled(
       threads: [{ ...ref, ...(request.seenUpdatedAt !== undefined ? { seenUpdatedAt: request.seenUpdatedAt } : {}) }],
       settled: request.settled,
       at: Date.now(),
+      captureUndo: true,
     });
   };
   const existing = getExistingDesktopBackendRegistry();
@@ -66,10 +68,11 @@ export async function setLocalThreadSettled(
     ? await existing.withThreadLifecycleMutation(ref, write)
     : await write();
   if (refusal) return { ...ref, refusal };
+  const undoToken = capturePlacementUndo(changed);
   await announceSettleChanges(changed, request.seenUpdatedAt);
   if (request.settled) void registry.releaseSettledThreadSession(ref);
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
-  return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}) };
+  return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}), ...(undoToken ? { undoToken } : {}) };
 }
 
 /**
@@ -109,12 +112,14 @@ export async function settleLocalDirectoryUnpinned(
     threads: confirmed,
     settled: true,
     at: Date.now(),
+    captureUndo: true,
   });
+  const undoToken = capturePlacementUndo(changed);
   await announceDirectorySettle(request.directoryKey, changed);
   for (const thread of changed) {
     void registry.releaseSettledThreadSession(thread);
   }
-  return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length };
+  return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length, ...(undoToken ? { undoToken } : {}) };
 }
 
 /**

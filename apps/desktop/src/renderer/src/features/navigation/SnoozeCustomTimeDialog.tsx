@@ -1,3 +1,4 @@
+import type { ThreadPlacementActionOptions, ThreadPlacementUndoEntry, ThreadPlacementUndoKind } from "../../lib/useThreadActionUndo";
 import { useRef, useState, type FormEvent, type RefObject } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadSnoozePresets, type SetThreadSnoozeResponse } from "@pwragent/shared/contracts/thread-snooze";
@@ -11,8 +12,9 @@ export function SidebarSnoozeCustomDialog(props: {
   onSetThreadSnooze?: (
     thread: NavigationThreadSummary,
     snoozedUntil: number | null,
-    options?: { keepError?: boolean },
+    options?: ThreadPlacementActionOptions,
   ) => Promise<SetThreadSnoozeResponse | undefined>;
+  onThreadPlacementUndo?: (kind: ThreadPlacementUndoKind, entries: ThreadPlacementUndoEntry[]) => void;
   revealChange: <Result>(operation: () => Result) => Result;
   onClose: () => void;
 }) {
@@ -26,10 +28,14 @@ export function SidebarSnoozeCustomDialog(props: {
       returnFocus={props.returnFocus}
       onConfirm={async (until) => {
         let sent = 0;
+        const undo: ThreadPlacementUndoEntry[] = [];
         await revealChange(async () => {
           for (const thread of targets) {
-            await onSetThreadSnooze(thread, until, sent++ ? { keepError: true } : undefined);
+            const keepError = sent++ > 0;
+            await onSetThreadSnooze(thread, until,
+              props.onThreadPlacementUndo ? { keepError, undo } : keepError ? { keepError } : undefined);
           }
+          props.onThreadPlacementUndo?.("snooze", undo);
         });
       }}
       onClose={onClose}

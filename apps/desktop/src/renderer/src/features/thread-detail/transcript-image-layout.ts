@@ -1,20 +1,38 @@
 export const TRANSCRIPT_IMAGE_METADATA_CACHE_CAPACITY = 256;
 export const TRANSCRIPT_IMAGE_IO_ROOT_MARGIN = "240px 0px";
 
-export const SINGLE_IMAGE_FRAME_HEIGHT = 240;
-export const SINGLE_IMAGE_MIN_WIDTH = 160;
-export const SINGLE_IMAGE_MAX_WIDTH = 380;
+// A single image sits in a row of fixed height whose width follows the
+// image's own aspect ratio, so the frame always hugs the pixels: no letterbox
+// or pillarbox bars. Before the first decode the row reserves this height at
+// the default aspect; portrait, landscape up to the width cap, and ultra-tall
+// images decode into that same height, so they never move the transcript.
+export const SINGLE_IMAGE_FRAME_HEIGHT = 280;
+export const SINGLE_IMAGE_MAX_WIDTH = 520;
 export const SINGLE_IMAGE_DEFAULT_ASPECT_RATIO = 3 / 2;
 export const SINGLE_IMAGE_DEFAULT_WIDTH = Math.round(
   SINGLE_IMAGE_FRAME_HEIGHT * SINGLE_IMAGE_DEFAULT_ASPECT_RATIO,
 );
-export const SINGLE_IMAGE_ULTRA_TALL_WIDTH = 180;
-export const SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX = 0.45;
-export const SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN = 2.4;
+/** WCAG 2.5.8 pointer target floor for any image button. */
+export const IMAGE_MIN_TARGET_SIZE = 44;
+/** Below this fitted width a tall image is a strip: crop from its top. */
+export const SINGLE_IMAGE_ULTRA_TALL_MIN_FIT_WIDTH = 72;
+export const SINGLE_IMAGE_ULTRA_TALL_WIDTH = 160;
+export const SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX =
+  SINGLE_IMAGE_ULTRA_TALL_MIN_FIT_WIDTH / SINGLE_IMAGE_FRAME_HEIGHT;
+/** Below this fitted height a wide image is a strip: crop from its left. */
+export const SINGLE_IMAGE_ULTRA_WIDE_MIN_FIT_HEIGHT = 64;
+export const SINGLE_IMAGE_ULTRA_WIDE_MAX_HEIGHT = 96;
+export const SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN =
+  SINGLE_IMAGE_MAX_WIDTH / SINGLE_IMAGE_ULTRA_WIDE_MIN_FIT_HEIGHT;
 
-export const GRID_TWO_COL_TILE_SIZE = 128;
-export const GRID_THREE_COL_TILE_SIZE = 112;
-export const GRID_TILE_GAP = 6;
+// Two and four images share a 2-column mosaic; three and five or more share a
+// 3-column one. Rows have a fixed height, and a short last row stretches its
+// tiles across the full width so every gallery is a clean rectangle.
+export const GRID_TWO_COL_TILE_SIZE = 180;
+export const GRID_THREE_COL_TILE_SIZE = 128;
+export const GRID_TILE_GAP = 4;
+/** Column tracks in the mosaic grid: divisible by 1, 2 and 3 tiles a row. */
+export const GRID_TRACK_COUNT = 6;
 export const WORK_PHASE_STRIP_TILE_SIZE = 120;
 
 export const ALPHA_PROBE_MAX_DIMENSION = 64;
@@ -33,6 +51,7 @@ export type SingleImageAspectClass =
   | "unknown"
   | "small"
   | "normal"
+  | "wide"
   | "ultra-tall"
   | "ultra-wide";
 
@@ -40,7 +59,13 @@ export type SingleImageFrameLayout = {
   width: number;
   height: number;
   aspectClass: SingleImageAspectClass;
+  /**
+   * `cover` fills a frame that already has the image's aspect ratio (a crop of
+   * at most a rounding pixel) or, for strips, crops from `cropAnchor`.
+   */
   objectFit: "contain" | "cover";
+  cropAnchor: "center" | "top" | "left";
+  /** The image renders at its natural size, centered in a 44px-minimum target. */
   intrinsicCentered: boolean;
 };
 
@@ -51,6 +76,10 @@ export type TranscriptImageGridLayout = {
   columns: number;
   tileSize: number | undefined;
   rowCount: number;
+  /** Tiles in each row, top to bottom. */
+  rows: number[];
+  /** Grid tracks each tile spans, in image order, out of `GRID_TRACK_COUNT`. */
+  tileSpans: number[];
   reservedHeight: number;
   maxWidth: number;
 };
@@ -90,36 +119,42 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+function validDimensions(
+  naturalWidth: number | undefined,
+  naturalHeight: number | undefined,
+): naturalWidth is number {
+  return (
+    typeof naturalWidth === "number"
+    && typeof naturalHeight === "number"
+    && Number.isFinite(naturalWidth)
+    && Number.isFinite(naturalHeight)
+    && naturalWidth > 0
+    && naturalHeight > 0
+  );
+}
+
 export function classifySingleImageAspect(
   naturalWidth: number | undefined,
   naturalHeight: number | undefined,
 ): SingleImageAspectClass {
-  if (
-    typeof naturalWidth !== "number"
-    || typeof naturalHeight !== "number"
-    || !Number.isFinite(naturalWidth)
-    || !Number.isFinite(naturalHeight)
-    || naturalWidth <= 0
-    || naturalHeight <= 0
-  ) {
+  if (!validDimensions(naturalWidth, naturalHeight)) {
     return "unknown";
   }
-
-  if (
-    naturalWidth <= SINGLE_IMAGE_MAX_WIDTH
-    && naturalHeight <= SINGLE_IMAGE_FRAME_HEIGHT
-  ) {
-    return "small";
-  }
-
-  const ratio = naturalWidth / naturalHeight;
-  if (ratio < SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX) {
+  const height = naturalHeight as number;
+  const ratio = naturalWidth / height;
+  if (ratio < SINGLE_IMAGE_ULTRA_TALL_RATIO_MAX && height > SINGLE_IMAGE_FRAME_HEIGHT) {
     return "ultra-tall";
   }
-  if (ratio > SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN) {
+  if (ratio > SINGLE_IMAGE_ULTRA_WIDE_RATIO_MIN && naturalWidth > SINGLE_IMAGE_MAX_WIDTH) {
     return "ultra-wide";
   }
-  return "normal";
+  // Never upscale: an image that already fits shows at its own size.
+  if (naturalWidth <= SINGLE_IMAGE_MAX_WIDTH && height <= SINGLE_IMAGE_FRAME_HEIGHT) {
+    return "small";
+  }
+  return SINGLE_IMAGE_FRAME_HEIGHT * ratio <= SINGLE_IMAGE_MAX_WIDTH
+    ? "normal"
+    : "wide";
 }
 
 export function computeSingleImageFrameLayout(
@@ -129,59 +164,90 @@ export function computeSingleImageFrameLayout(
     metadata?.naturalWidth,
     metadata?.naturalHeight,
   );
+  const naturalWidth = metadata?.naturalWidth ?? 0;
+  const naturalHeight = metadata?.naturalHeight ?? 0;
+  const frame = (
+    width: number,
+    height: number,
+    overrides: Partial<SingleImageFrameLayout> = {},
+  ): SingleImageFrameLayout => ({
+    width,
+    height,
+    aspectClass,
+    objectFit: "cover",
+    cropAnchor: "center",
+    intrinsicCentered: false,
+    ...overrides,
+  });
 
   switch (aspectClass) {
     case "unknown":
-      return {
-        width: SINGLE_IMAGE_DEFAULT_WIDTH,
-        height: SINGLE_IMAGE_FRAME_HEIGHT,
-        aspectClass,
-        objectFit: "contain",
-        intrinsicCentered: false,
-      };
+      return frame(SINGLE_IMAGE_DEFAULT_WIDTH, SINGLE_IMAGE_FRAME_HEIGHT);
     case "small":
-      return {
-        width: clamp(
-          Math.round(metadata!.naturalWidth),
-          SINGLE_IMAGE_MIN_WIDTH,
-          SINGLE_IMAGE_MAX_WIDTH,
-        ),
-        height: SINGLE_IMAGE_FRAME_HEIGHT,
-        aspectClass,
-        objectFit: "contain",
-        intrinsicCentered: true,
-      };
+      return frame(
+        Math.max(IMAGE_MIN_TARGET_SIZE, Math.round(naturalWidth)),
+        Math.max(IMAGE_MIN_TARGET_SIZE, Math.round(naturalHeight)),
+        { objectFit: "contain", intrinsicCentered: true },
+      );
     case "ultra-tall":
-      return {
-        width: SINGLE_IMAGE_ULTRA_TALL_WIDTH,
-        height: SINGLE_IMAGE_FRAME_HEIGHT,
-        aspectClass,
-        objectFit: "cover",
-        intrinsicCentered: false,
-      };
-    case "ultra-wide":
-      return {
-        width: SINGLE_IMAGE_MAX_WIDTH,
-        height: SINGLE_IMAGE_FRAME_HEIGHT,
-        aspectClass,
-        objectFit: "cover",
-        intrinsicCentered: false,
-      };
-    case "normal": {
-      const ratio = metadata!.naturalWidth / metadata!.naturalHeight;
-      return {
-        width: clamp(
-          Math.round(SINGLE_IMAGE_FRAME_HEIGHT * ratio),
-          SINGLE_IMAGE_MIN_WIDTH,
-          SINGLE_IMAGE_MAX_WIDTH,
+      return frame(
+        clamp(
+          Math.round(naturalWidth),
+          IMAGE_MIN_TARGET_SIZE,
+          SINGLE_IMAGE_ULTRA_TALL_WIDTH,
         ),
-        height: SINGLE_IMAGE_FRAME_HEIGHT,
-        aspectClass,
-        objectFit: "contain",
-        intrinsicCentered: false,
-      };
-    }
+        SINGLE_IMAGE_FRAME_HEIGHT,
+        { cropAnchor: "top" },
+      );
+    case "ultra-wide":
+      return frame(
+        SINGLE_IMAGE_MAX_WIDTH,
+        clamp(
+          Math.round(naturalHeight),
+          IMAGE_MIN_TARGET_SIZE,
+          SINGLE_IMAGE_ULTRA_WIDE_MAX_HEIGHT,
+        ),
+        { cropAnchor: "left" },
+      );
+    case "normal":
+      return frame(
+        Math.max(
+          IMAGE_MIN_TARGET_SIZE,
+          Math.round(SINGLE_IMAGE_FRAME_HEIGHT * (naturalWidth / naturalHeight)),
+        ),
+        SINGLE_IMAGE_FRAME_HEIGHT,
+      );
+    case "wide":
+      return frame(
+        SINGLE_IMAGE_MAX_WIDTH,
+        Math.max(
+          IMAGE_MIN_TARGET_SIZE,
+          Math.round(SINGLE_IMAGE_MAX_WIDTH / (naturalWidth / naturalHeight)),
+        ),
+      );
   }
+}
+
+/**
+ * Tiles per row for a gallery of `count` images: rows of three, with a
+ * remainder of one folded into two rows of two so no tile sits alone.
+ */
+export function transcriptImageGridRows(count: number): number[] {
+  if (count === 2 || count === 4) {
+    return count === 2 ? [2] : [2, 2];
+  }
+  if (count === 3) {
+    return [3];
+  }
+  const remainder = count % 3;
+  const fullRows = remainder === 1 ? (count - 4) / 3 : Math.floor(count / 3);
+  const rows = Array.from({ length: fullRows }, () => 3);
+  if (remainder === 1) {
+    rows.push(2, 2);
+  } else if (remainder === 2) {
+    rows.push(2);
+  }
+  return rows;
 }
 
 export function computeTranscriptImageGridLayout(
@@ -193,6 +259,8 @@ export function computeTranscriptImageGridLayout(
       columns: 0,
       tileSize: undefined,
       rowCount: 0,
+      rows: [],
+      tileSpans: [],
       reservedHeight: 0,
       maxWidth: 0,
     };
@@ -205,33 +273,27 @@ export function computeTranscriptImageGridLayout(
       columns: 1,
       tileSize: undefined,
       rowCount: 1,
+      rows: [1],
+      tileSpans: [GRID_TRACK_COUNT],
       reservedHeight: SINGLE_IMAGE_FRAME_HEIGHT,
       maxWidth: SINGLE_IMAGE_MAX_WIDTH,
     };
   }
 
-  if (normalizedCount === 2 || normalizedCount === 4) {
-    const columns = 2;
-    const tileSize = GRID_TWO_COL_TILE_SIZE;
-    const rowCount = Math.ceil(normalizedCount / columns);
-    return {
-      mode: "grid-2",
-      columns,
-      tileSize,
-      rowCount,
-      reservedHeight: rowCount * tileSize + (rowCount - 1) * GRID_TILE_GAP,
-      maxWidth: columns * tileSize + (columns - 1) * GRID_TILE_GAP,
-    };
-  }
-
-  const columns = 3;
-  const tileSize = GRID_THREE_COL_TILE_SIZE;
-  const rowCount = Math.ceil(normalizedCount / columns);
+  const twoColumn = normalizedCount === 2 || normalizedCount === 4;
+  const columns = twoColumn ? 2 : 3;
+  const tileSize = twoColumn ? GRID_TWO_COL_TILE_SIZE : GRID_THREE_COL_TILE_SIZE;
+  const rows = transcriptImageGridRows(normalizedCount);
+  const rowCount = rows.length;
   return {
-    mode: "grid-3",
+    mode: twoColumn ? "grid-2" : "grid-3",
     columns,
     tileSize,
     rowCount,
+    rows,
+    tileSpans: rows.flatMap((tiles) =>
+      Array.from({ length: tiles }, () => GRID_TRACK_COUNT / tiles),
+    ),
     reservedHeight: rowCount * tileSize + (rowCount - 1) * GRID_TILE_GAP,
     maxWidth: columns * tileSize + (columns - 1) * GRID_TILE_GAP,
   };

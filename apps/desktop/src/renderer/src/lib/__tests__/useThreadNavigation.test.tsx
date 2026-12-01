@@ -2906,6 +2906,7 @@ describe("useThreadNavigation", () => {
       backend: "codex",
       threadId: "thread-remote",
       federationTarget,
+      captureViewerMount: true,
     });
     expect(removeRemoteThreadPin).toHaveBeenCalledWith({
       ref: {

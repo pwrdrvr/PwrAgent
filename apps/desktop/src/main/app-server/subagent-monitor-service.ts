@@ -1,3 +1,4 @@
+import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { LivePricingLines } from "./live-pricing-lines";
 import type { TurnEventDelivery, TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts } from "./registry-host-ports";
@@ -279,6 +280,8 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
   | "startAcpTurn" | "submitTurn" | "withArchiveWorkspaceWrite"
   | "withCodexThreadClient"
 > {
+  /** Admits monitor turns against a Git action holding their checkout. */
+  readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
   readonly mcpGatewayTools: McpGatewayToolService | undefined;
   readonly recentlyCompletedThreadUsageTurns: ReadonlyMap<string, RecentlyCompletedThreadUsageTurn>;
   readonly registrySessionId: string;
@@ -3983,14 +3986,15 @@ export class SubAgentMonitorService {
       const startingOrigin = this.host().beginStartingTurnOrigin({ backend: params.context.backend,
         threadId: thread.threadId, origin: buildTaskMonitorPromptOrigin(params.causalContext) });
       let turn: { threadId: string; turnId: string };
+      const backend = params.context.backend;
       try {
-        turn = await this.host().startAcpTurn({
-          backend: params.context.backend,
+        turn = await this.host().threadStarts.admit({ backend, threadId: thread.threadId }, async () => await this.host().startAcpTurn({
+          backend,
           threadId: thread.threadId,
           input: [{ type: "text", text: params.prompt }],
           model: params.runtimeModel,
           reasoningEffort,
-        });
+        }), cwd);
         this.host().bindStartingTurnOrigin(startingOrigin, turn);
         await this.host().persistStartingTurnOrigin(startingOrigin);
       } finally {
@@ -4039,7 +4043,7 @@ export class SubAgentMonitorService {
       turn = await this.startCodexTaskMonitorTurn({
         causalContext: params.causalContext,
         threadId: thread.threadId,
-        start: () => client.startTurn({
+        start: () => this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => await client.startTurn({
           threadId: thread.threadId,
           parentTurnId: params.context.turnId,
           ...(params.rootTurnId ? { rootTurnId: params.rootTurnId } : {}),
@@ -4056,7 +4060,7 @@ export class SubAgentMonitorService {
                   sourceOverlay.codexEnvironmentRuntime,
               }
             : {}),
-        }),
+        }), cwd),
         afterStart: (startedTurn) => {
           this.context.turnState.registerTurn(
             { backend: "codex", threadId: startedTurn.threadId, turnId: startedTurn.turnId },
@@ -4676,10 +4680,11 @@ export class SubAgentMonitorService {
         const startingOrigin = this.host().beginStartingTurnOrigin({ backend: record.backend,
           threadId: record.monitorThreadId, origin: buildTaskMonitorPromptOrigin(record.causalContext) });
         let turn: { threadId: string; turnId: string };
+        const { backend, monitorThreadId } = record;
         try {
-          turn = await this.host().startAcpTurn({
-            backend: record.backend,
-            threadId: record.monitorThreadId,
+          turn = await this.host().threadStarts.admit({ backend, threadId: monitorThreadId }, async () => await this.host().startAcpTurn({
+            backend,
+            threadId: monitorThreadId,
             input: [
               {
                 type: "text",
@@ -4695,7 +4700,7 @@ export class SubAgentMonitorService {
               record.preferredReasoningEffort === "provider-default"
                 ? undefined
                 : record.preferredReasoningEffort,
-          });
+          }), record.cwd);
           this.host().bindStartingTurnOrigin(startingOrigin, turn);
           record.monitorTurnId = turn.turnId;
           record.lastActivityAt = Date.now();
@@ -4722,7 +4727,7 @@ export class SubAgentMonitorService {
       await this.startCodexTaskMonitorTurn({
         causalContext: record.causalContext,
         threadId: monitorThreadId,
-        start: () => client.startTurn({
+        start: () => this.host().threadStarts.admit({ backend: "codex", threadId: monitorThreadId }, async () => await client.startTurn({
           threadId: monitorThreadId,
           parentTurnId: record.parentTurnId,
           ...(record.rootTurnId ? { rootTurnId: record.rootTurnId } : {}),
@@ -4745,7 +4750,7 @@ export class SubAgentMonitorService {
           ...(overlay?.codexEnvironmentRuntime
             ? { codexEnvironmentRuntime: overlay.codexEnvironmentRuntime }
             : {}),
-        }),
+        }), record.cwd),
         afterStart: (turn) => {
           record.monitorTurnId = turn.turnId;
           record.lastActivityAt = Date.now();

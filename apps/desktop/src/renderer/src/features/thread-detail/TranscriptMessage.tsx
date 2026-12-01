@@ -780,13 +780,18 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
   }
 
+  // Every user-role message, whatever its origin (a handoff, a messaging
+  // platform, another agent), shows its images as one gallery above its text,
+  // on the same edge as the bubble. Inside a combined delivery each member is
+  // a flat section of one bubble, so its images stay inline with its text.
   const detachUserMedia =
     props.message.role === "user"
-    && !props.message.origin
     && !props.insideCombinedDelivery
     && imageParts.length > 0;
 
   if (detachUserMedia) {
+    const injected = Boolean(props.message.origin);
+    const toneClass = messageToneClass(props.message);
     const nonImageSegments = messageSegments.filter(
       (segment) =>
         segment.type !== "images"
@@ -795,8 +800,16 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
 
     if (nonImageSegments.length === 0) {
       return (
-        <article className="transcript-message transcript-message--user-media-only">
-          {rewind || props.message.createdAt
+        <article
+          className={[
+            "transcript-message",
+            "transcript-message--user-media-only",
+            injected ? "transcript-message--user-media-only-injected" : undefined,
+          ]
+            .filter(Boolean)
+            .join(" ")}
+        >
+          {injected || rewind || props.message.createdAt
             ? renderMessageHeader({
                 continuation: false,
                 desktopApi: props.desktopApi,
@@ -818,13 +831,20 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     }
 
     return (
-      <div className="transcript-user-turn transcript-user-turn--has-media">
+      <div
+        className={[
+          "transcript-user-turn",
+          "transcript-user-turn--has-media",
+          injected ? "transcript-user-turn--injected" : undefined,
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
         <div className="transcript-user-turn__media">
           <TranscriptImageGrid
             align="end"
             desktopApi={props.desktopApi}
             images={imageParts}
-            seamBottom
             onOpenImage={props.onOpenImage}
           />
         </div>
@@ -832,8 +852,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
           <article
             className={[
               "transcript-message",
-              "transcript-message--user",
-              index === 0 ? "transcript-message--user-attached-below" : undefined,
+              toneClass,
               segment.type === "table" ? "transcript-message--table" : undefined,
               segment.type === "table" && segment.wide
                 ? "transcript-message--table-wide"
