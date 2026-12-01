@@ -266,10 +266,14 @@ export class PrAutoDispatchCoordinator {
         continue;
       }
 
-      // A dispatched fingerprint cannot schedule again, even on an operator
-      // refresh. Pending fingerprints still need the gate so a fresh poll can
-      // re-arm a timer parked by a hold, and watches see whether it covers CI.
-      if (await this.options.store.hasDispatchedPrAutoFixFingerprint(event)) {
+      // Cancelled fingerprints can re-arm on an operator refresh. Pending
+      // fingerprints still need the fresh stack gate to re-arm parked timers
+      // and report whether Auto-fix covers the failure for PR watches.
+      if (await this.options.store.hasDispatchedOrCancelledPrAutoFixFingerprint({
+        prKey: event.prKey,
+        fingerprint: event.fingerprint,
+        includeCancelled: !params.operatorInitiated,
+      })) {
         outcomes.push({ threadKey, status: "duplicate", fingerprint: event.fingerprint });
         continue;
       }

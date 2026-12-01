@@ -1,4 +1,4 @@
-import { measureSqliteWrites } from "../state/sqlite-write-metrics";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -82,6 +82,7 @@ afterEach(() => {
     removeTempStateDbDir(tempDir);
   }
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 function pr(overrides: Partial<PrSummary> = {}): PrSummary {
@@ -239,6 +240,10 @@ it("skips stack work when a completed fingerprint is redelivered after restart",
   const afterRestart = createHarness({ stackHold, targetStore: new SqliteOverlayStore(reopenedDb) });
   stackHold.mockClear().mockReturnValue("Held by a new stack operation");
   expect(await observe(afterRestart.coordinator)).toMatchObject([{ status: "duplicate" }]);
+  expect(await afterRestart.coordinator.handleStatusSnapshot({
+    pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
+    backgroundPollingEnabled: true, operatorInitiated: true,
+  })).toMatchObject([{ status: "duplicate" }]);
   expect(stackHold).not.toHaveBeenCalled();
   await runCountdown();
   expect(afterRestart.submitTurnIfIdle).not.toHaveBeenCalled();
@@ -801,31 +806,62 @@ describe("PrAutoDispatchCoordinator", () => {
     })).toBeDefined();
   });
 
-  it("lets the operator cancel and does not recreate the same fingerprint", async () => {
-    const harness = createHarness();
-    await observe(harness.coordinator);
-    const pending = await store.getThreadPrAutoDispatchPending({
-      backend: "codex",
-      threadId: "thread-1",
-    });
-
-    expect(await harness.coordinator.cancelPending({
-      backend: "codex",
-      threadId: "thread-1",
-      fingerprint: pending!.pending.fingerprint,
+  it("spends zero stack reads or SQLite writes on cancelled background redelivery after restart", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const dbPath = await useFileStateDb();
+    const beforeRestart = createHarness();
+    const [scheduled] = await observe(beforeRestart.coordinator);
+    expect(scheduled?.status).toBe("scheduled");
+    const identity = { backend: "codex", threadId: "thread-1" } as const;
+    expect(await beforeRestart.coordinator.cancelPending({
+      ...identity, fingerprint: scheduled!.fingerprint!,
     })).toBe(true);
-    expect((await observe(harness.coordinator))[0]?.status).toBe("duplicate");
-    await runCountdown();
-    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    beforeRestart.coordinator.close();
 
-    const reenabled = await harness.coordinator.handleStatusSnapshot({
-      pr: pr(),
-      threadKeys: ["codex:thread-1"],
-      observedAt: clock,
-      backgroundPollingEnabled: true,
-      operatorInitiated: true,
+    const reopenedDb = StateDb.open(dbPath);
+    extraDbs.push(reopenedDb);
+    const reopenedStore = new SqliteOverlayStore(reopenedDb);
+    const scheduleClaim = vi.spyOn(reopenedStore, "scheduleThreadPrAutoDispatch");
+    const beginClaim = vi.spyOn(reopenedStore, "beginThreadPrAutoDispatch");
+    const stackHold = vi.fn<() => string | undefined>().mockReturnValue(undefined);
+    const harness = createHarness({ stackHold, targetStore: reopenedStore });
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let poll = 0; poll < 10; poll++) {
+        expect(await observe(harness.coordinator)).toMatchObject([{ status: "duplicate" }]);
+      }
+      await runCountdown();
     });
-    expect(reenabled[0]?.status).toBe("scheduled");
+    expect(stackHold).not.toHaveBeenCalled();
+    expect(scheduleClaim).not.toHaveBeenCalled();
+    expect(beginClaim).not.toHaveBeenCalled();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+    expect(await reopenedStore.getThreadPrAutoDispatchPending(identity)).toBeUndefined();
+    expectSqliteWriteBudget({ scenario: "cancelled-pr-auto-fix-redelivery", writes,
+      note: "Ten background observations of a cancelled fingerprint after owner restart commit no writes. 0 MB/day." });
+
+    const operatorCheck = () => harness.coordinator.handleStatusSnapshot({
+      pr: pr(), threadKeys: ["codex:thread-1"], observedAt: clock,
+      backgroundPollingEnabled: true, operatorInitiated: true,
+    });
+    stackHold.mockReturnValue("Held by a new stack operation");
+    expect(await operatorCheck()).toMatchObject([{ status: "stack-held" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+    expect(scheduleClaim).not.toHaveBeenCalled();
+
+    stackHold.mockClear().mockReturnValue(undefined);
+    expect(await operatorCheck()).toMatchObject([{ status: "scheduled" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+    expect(scheduleClaim).toHaveBeenCalledTimes(1);
+
+    stackHold.mockClear();
+    expect(await observe(harness.coordinator)).toMatchObject([{ status: "pending" }]);
+    expect(stackHold).toHaveBeenCalledTimes(1);
+
+    stackHold.mockClear();
+    await runCountdown();
+    expect(stackHold).toHaveBeenCalledTimes(2);
+    expect(beginClaim).toHaveBeenCalledTimes(1);
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
   });
 
   it("treats toggling back on as an explicit retry with a fresh attempt budget", async () => {

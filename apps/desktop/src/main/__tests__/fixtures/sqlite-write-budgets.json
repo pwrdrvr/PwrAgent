@@ -1,5 +1,6 @@
 {
   "archive-undo-restore-viewer-mount": {"commits": 1, "note": "Restore one missing viewer mount in one commit, with zero writes if the viewer already mounted it again.", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},
+  "cancelled-pr-auto-fix-redelivery": {"commits": 0, "note": "Ten background observations of a cancelled fingerprint after owner restart commit no writes. 0 MB/day.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "antigravity-sandboxed-git-config-card": {"commits": 1, "note": "First sandboxed Git config failure for one thread and file: one to-do card (~24 KB WAL). At most once per thread and file per app run: ~0.25 MB/day at 10 affected threads/day; repeats write nothing.", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},
   "peer-placement-undo-pin": {"commits": 2, "note": "Clear a viewer-owned pin after peer Settle and put it back on Undo, one existing pin write per operator action.", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "thread-placement-undo-batch": {"commits": 1, "note": "Undo a 32-thread project Settle in one commit, with no writes on replay.", "observedWalBytes": 16480, "rowsChanged": 32, "statements": 32},
