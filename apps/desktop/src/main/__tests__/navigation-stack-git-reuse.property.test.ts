@@ -518,7 +518,7 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
-  it("stops checkout verification when a newer sidebar request supersedes an active pass", async () => {
+  it.each(["owner event", "owner overlay write"] as const)("stops checkout verification after an %s supersedes an active sidebar pass", async (invalidation) => {
     const fixture = await createRealGitSidebarFixture(1);
     const reconciled = Promise.withResolvers<void>();
     const enriched = Promise.withResolvers<void>();
@@ -575,7 +575,15 @@ describe("desktop sidebar background stack Git reuse", () => {
       const started = checkoutStarts();
       expect(started).toBeGreaterThan(0);
 
-      await fixture.overlayStore.markThreadSeen({ backend: "codex", threadId: "bound-parent", seenUpdatedAt: 2_000 });
+      const before = fixture.overlayStore.readOwnerNavigationSourceVersion();
+      if (invalidation === "owner event") {
+        fixture.setParentTitle("Renamed");
+        fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "Renamed" });
+        expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).toBe(before);
+      } else {
+        await fixture.overlayStore.markThreadSeen({ backend: "codex", threadId: "bound-parent", seenUpdatedAt: 2_000 });
+        expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).not.toBe(before);
+      }
       await readSidebar();
       onEnrichment = () => {
         replacement ??= readSidebar();
@@ -595,7 +603,7 @@ describe("desktop sidebar background stack Git reuse", () => {
     } finally {
       onEnrichment = () => {};
       release.resolve();
-      await replacement;
+      if (replacement) await Promise.allSettled([replacement]);
       await dispatch();
       await Promise.allSettled(passes);
       await dispatch();
