@@ -69,7 +69,7 @@ import { withAntigravityUsageCooldown } from "../acp/antigravity-usage-cooldown.
 import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
 import { CALL_PWRAGENT_TOOL, readPwrAgentCallTarget } from "../agent-tools/antigravity-mcp-catalog";
 import { PlanLimitStore } from "./plan-limit-store";
-import { AcpQuotaHolds, acpQuotaDelayMs, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
+import { AcpQuotaHolds, acpQuotaDelayMs, antigravityLimitPool, antigravityModelPool, recoveredAntigravityQuotaPools, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import {
   MAX_TURN_INPUT_ATTACHMENT_BYTES,
@@ -210,6 +210,8 @@ export { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory };
 
 const acpBackendAdapterLog = getMainLogger("pwragent:acp-backend-adapter");
 const ACP_PROVIDER_STATUS_CACHE_TTL_MS = 60_000;
+const ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS = 5 * 60_000;
+const ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS = 2 * 60_000;
 const ACP_CLOSE_TIMEOUT_MS = 5_000;
 const ANTIGRAVITY_FULL_ACCESS_FLAG = "--dangerously-skip-permissions";
 const ANTIGRAVITY_FULL_ACCESS_SLOT = "antigravity-full-access";
@@ -522,6 +524,7 @@ export type AcpPromptPayload = {
 export type AcpRuntimeCapabilityProbe = (
   agent: AcpInstalledAgentRecord,
   canProbe: () => boolean,
+  signal: AbortSignal,
 ) => Promise<AcpInstalledAgentRecord>;
 
 export type AcpBackendAdapterOptions = {
@@ -1668,7 +1671,13 @@ export class AcpBackendAdapter {
   private readonly grokUpdateChecker?: typeof checkGrokCliUpdate;
   private readonly grokUpdateRefreshes = new Map<AcpBackendId, Promise<void>>();
   private readonly runtimeCapabilityProbe?: AcpRuntimeCapabilityProbe;
-  private readonly pendingCapabilityProbes = new Map<AcpBackendId, AcpInstalledAgentRecord>();
+  private readonly pendingCapabilityProbes = new Map<AcpBackendId, { agent: AcpInstalledAgentRecord; catalogDrift: boolean }>();
+  private readonly capabilityProbeShutdown = new AbortController();
+  private nextAntigravityCatalogProbeAt = 0;
+  private probingAntigravity = false;
+  private lastAntigravityCatalogGap?: string;
+  private deferredCatalogProbe?: NodeJS.Timeout;
+  private antigravityCatalogRevision = 0;
   private backgroundCapabilityProbe?: Promise<void>;
   private closed = false;
   private closePromise?: Promise<void>;
@@ -1753,9 +1762,9 @@ export class AcpBackendAdapter {
       ? undefined
       : options.probeAcpRuntimeCapabilities
         ?? (isAppStateInitialized()
-          ? async (agent, canProbe) => {
+          ? async (agent, canProbe, signal) => {
               const cwd = await ensureAcpRuntimeDiscoveryWorkspace();
-              return canProbe() ? await refreshAcpRuntimeCapabilities(agent, cwd) : agent;
+              return canProbe() ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, { signal }) : agent;
             }
           : undefined);
     this.acpAgentStore =
@@ -2040,6 +2049,8 @@ export class AcpBackendAdapter {
       // Reads for the current selection run one at a time.
       const antigravity = backend === "acp:antigravity";
       const account = antigravity ? this.options.resolveAntigravityUsageAccountKey?.() : undefined;
+      const held = antigravity ? this.quotaHolds.snapshot(backend, account) : [];
+      const signIn = this.quotaHolds.signIn(backend);
       let since = this.planLimits.mark(backend);
       const providerStatus = await read();
       if (!providerStatus || this.closed || !isCurrent()) {
@@ -2062,6 +2073,14 @@ export class AcpBackendAdapter {
         limits: providerStatus.rateLimits ?? [], since, precise: true, dated: true,
         ...(antigravity ? { account, complete: true } : {}),
       });
+      if (held.length) {
+        const recovered = recoveredAntigravityQuotaPools(providerStatus.rateLimits ?? []);
+        const keepLegacyPool = recovered.size === 1
+          ? (recovered.has("gemini") ? "claude-gpt" : "gemini")
+          : undefined;
+        const cleared = held.filter(row => recovered.has(row.pool) || (row.pool === undefined && keepLegacyPool));
+        this.quotaHolds.clear(backend, account, cleared, signIn, keepLegacyPool);
+      }
       await this.emit({
         backend,
         notification: {
@@ -2966,7 +2985,7 @@ export class AcpBackendAdapter {
           : "Installed Grok Build does not support turn steering over ACP",
       );
     }
-    this.assertQuotaAvailable(params.backend);
+    this.assertQuotaAvailable(params.backend, params.sessionId);
     return await client.steerSession({
       sessionId: params.sessionId,
       text: params.text,
@@ -3976,7 +3995,7 @@ export class AcpBackendAdapter {
       throw new Error("ACP backend adapter is closed");
     }
     this.options.assertOwnerAdmission?.();
-    this.assertQuotaAvailable(backend);
+    this.assertQuotaAvailable(backend, undefined, request.model);
     const drained = Promise.withResolvers<{ error?: unknown }>();
     const run: AcpEphemeralRun = { drained: drained.promise };
     let observeQuota: AcpPromptQuotaObserver | undefined;
@@ -3996,10 +4015,10 @@ export class AcpBackendAdapter {
       if (this.closed) throw new Error("ACP backend adapter is closed");
       const result = await runAcpEphemeralPrompt(run.transport, {
         ...request,
-        allowPrompt: () => {
-          this.assertQuotaAvailable(backend);
+        allowPrompt: (model) => {
+          this.assertQuotaAvailable(backend, undefined, model);
           if (request.allowPrompt?.() === false) return false;
-          observeQuota = this.captureQuotaObserver(backend);
+          observeQuota = this.captureQuotaObserver(backend, undefined, model);
           return true;
         },
       });
@@ -4137,22 +4156,64 @@ export class AcpBackendAdapter {
     this.probeChangedRuntimesInBackground([agent]);
   }
 
+  private requestAntigravityCatalogProbe(agent: AcpInstalledAgentRecord, cause: "session" | "unknown-model"): void {
+    if (this.closed || !this.runtimeCapabilityProbe) return;
+    let gap: string | undefined;
+    if (cause === "session") {
+      const missing = agent.runtimeCapabilities?.models?.availableModels.filter(model =>
+        model.supportsReasoning !== false && model.reasoningEfforts === undefined);
+      if (!missing?.length) {
+        this.lastAntigravityCatalogGap = undefined;
+        return;
+      }
+      // Some selectors resist inspection. Repeated replies with the same
+      // unanswered IDs should not keep relaunching the CLI.
+      gap = JSON.stringify([agent.version, agent.configDependencyFingerprint, acpAgentLaunchIdentity(agent), missing.map(model => model.id).sort()]);
+      if (gap === this.lastAntigravityCatalogGap) return;
+    }
+    const delay = this.nextAntigravityCatalogProbeAt - Date.now();
+    if (this.probingAntigravity || delay > 0) {
+      // Recheck a newly observed gap after the running probe and cooldown.
+      // Read the latest catalog then, even if the session has since gone idle.
+      if (gap && !this.deferredCatalogProbe) {
+        this.deferredCatalogProbe = setTimeout(() => {
+          void this.recheckAntigravityCatalog().catch(error => {
+            acpBackendAdapterLog.warn("antigravity_catalog_recheck_failed", { error: String(error) });
+          });
+        }, Math.max(0, delay));
+        this.deferredCatalogProbe.unref();
+      }
+      return;
+    }
+    if (gap) this.lastAntigravityCatalogGap = gap;
+    this.probeChangedRuntimesInBackground([agent], true);
+  }
+
+  private async recheckAntigravityCatalog(): Promise<void> {
+    await this.backgroundCapabilityProbe;
+    this.deferredCatalogProbe = undefined;
+    if (this.closed) return;
+    const agent = this.acpAgentStore?.getInstalledAgent("acp:antigravity");
+    if (agent) this.requestAntigravityCatalogProbe(agent, "session");
+  }
+
   private probeChangedRuntimesInBackground(
     agents: AcpInstalledAgentRecord[],
+    catalogDrift = false,
   ): void {
     const probe = this.runtimeCapabilityProbe;
     if (!probe || this.closed) return;
     for (const agent of agents) {
-      this.pendingCapabilityProbes.set(agent.backendId, agent);
+      this.pendingCapabilityProbes.set(agent.backendId, { agent, catalogDrift });
     }
     if (this.backgroundCapabilityProbe || this.pendingCapabilityProbes.size === 0) return;
 
     // Each probe launches an agent process. A managed update can queue the
     // replacement while a startup probe is still running.
     this.backgroundCapabilityProbe = (async () => {
-      for (const [backend, agent] of this.pendingCapabilityProbes) {
+      for (const [backend, request] of this.pendingCapabilityProbes) {
         this.pendingCapabilityProbes.delete(backend);
-        await this.probeChangedRuntime(agent, probe);
+        await this.probeChangedRuntime(request.agent, probe, request.catalogDrift);
       }
     })().finally(() => {
       this.backgroundCapabilityProbe = undefined;
@@ -4163,9 +4224,10 @@ export class AcpBackendAdapter {
   private async probeChangedRuntime(
     agent: AcpInstalledAgentRecord,
     probe: AcpRuntimeCapabilityProbe,
+    catalogDrift: boolean,
   ): Promise<void> {
     // Settings or a newer runtime can replace the record while discovery runs.
-    const readUnprobedRuntime = () => {
+    const readCurrentRuntime = () => {
       const current = this.acpAgentStore?.getInstalledAgent(agent.backendId);
       return current
         && !this.closed
@@ -4174,20 +4236,37 @@ export class AcpBackendAdapter {
         && current.version === agent.version
         && current.configDependencyFingerprint === agent.configDependencyFingerprint
         && acpAgentLaunchIdentity(current) === acpAgentLaunchIdentity(agent)
-        && shouldProbeAcpCapabilitiesAfterRuntimeChange(current, true)
+        && (catalogDrift ? current.installStatus === "installed" && current.launchDescriptor
+          && !acpDiscoveryActionRequiredMessage(current.registryId, current.lastDiscoveryError)
+          : shouldProbeAcpCapabilitiesAfterRuntimeChange(current, true))
         ? current : undefined;
     };
     try {
-      const before = readUnprobedRuntime();
+      const before = readCurrentRuntime();
       if (!before) return;
-      const probed = await probe(before, () => readUnprobedRuntime() !== undefined);
-      const current = readUnprobedRuntime();
-      if (!current || probed === before) return;
+      const antigravity = agent.backendId === "acp:antigravity";
+      const revision = this.antigravityCatalogRevision;
+      if (antigravity) this.probingAntigravity = true;
+      if (catalogDrift) this.nextAntigravityCatalogProbeAt = Date.now() + ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS;
+      const signal = catalogDrift
+        ? AbortSignal.any([this.capabilityProbeShutdown.signal, AbortSignal.timeout(ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS)])
+        : this.capabilityProbeShutdown.signal;
+      const probed = await probe(before, () => !signal.aborted && readCurrentRuntime() !== undefined, signal);
+      if (catalogDrift && (signal.aborted || probed.lastDiscoveryError)) this.lastAntigravityCatalogGap = undefined;
+      if (signal.aborted) return;
+      const current = readCurrentRuntime();
+      if (!current || probed === before || current.lastDiscoveredAt !== before.lastDiscoveredAt
+        || current.lastDiscoveryError !== before.lastDiscoveryError) return;
       const useCurrentCapabilities = probed.runtimeCapabilities === before.runtimeCapabilities
         && !acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError);
+      let capabilities = useCurrentCapabilities ? current.runtimeCapabilities : probed.runtimeCapabilities;
+      if (antigravity && !useCurrentCapabilities && capabilities?.models && revision !== this.antigravityCatalogRevision) {
+        // A newer session menu owns membership and selection. Enrich only models it still offers.
+        capabilities = withAntigravityModelCatalog(current.runtimeCapabilities, capabilities);
+      }
       this.acpAgentStore?.upsertInstalledAgent({
         ...current,
-        runtimeCapabilities: useCurrentCapabilities ? current.runtimeCapabilities : probed.runtimeCapabilities,
+        runtimeCapabilities: capabilities,
         lastDiscoveredAt: probed.lastDiscoveredAt,
         lastDiscoveryError: probed.lastDiscoveryError,
         updatedAt: Math.max(current.updatedAt, probed.updatedAt),
@@ -4206,11 +4285,15 @@ export class AcpBackendAdapter {
         },
       });
     } catch (error) {
+      if (catalogDrift) this.lastAntigravityCatalogGap = undefined;
+      if (this.closed) return;
       acpBackendAdapterLog.warn("background_acp_capability_probe_failed", {
         backend: agent.backendId,
         version: agent.version,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      if (agent.backendId === "acp:antigravity") this.probingAntigravity = false;
     }
   }
 
@@ -4392,6 +4475,8 @@ export class AcpBackendAdapter {
     this.providerStatusRefreshAttempts.clear();
     this.providerStatusRefreshes.clear();
     this.grokUpdateRefreshes.clear();
+    clearTimeout(this.deferredCatalogProbe);
+    this.capabilityProbeShutdown.abort();
     this.pendingCapabilityProbes.clear();
     this.liveTurnUsage.clear();
     this.liveContextWindows.clear();
@@ -4419,6 +4504,7 @@ export class AcpBackendAdapter {
         acpBackendAdapterLog.info("acp_client_closed", { backend });
       }),
       ...subAgentFlushes,
+      ...(this.backgroundCapabilityProbe ? [this.backgroundCapabilityProbe] : []),
       ...[...this.ephemeralRuns].map(async (run) => {
         const [closed, drained] = await Promise.allSettled([
           this.closeEphemeralTransport(run), run.drained,
@@ -4646,8 +4732,17 @@ export class AcpBackendAdapter {
     });
   }
 
-  quotaHeldUntil(backend: AcpBackendId): number | undefined {
-    return this.quotaHolds.until(backend, this.options.resolveQuotaAccountKey?.(backend));
+  private quotaPool(backend: AcpBackendId, sessionId?: string, model?: string) {
+    if (backend !== "acp:antigravity") return undefined;
+    const selected = model ?? (sessionId && readAcpSelectedModel(this.getSession(backend, sessionId)?.acpRuntime));
+    return antigravityModelPool(selected);
+  }
+
+  quotaHeldUntil(backend: AcpBackendId, sessionId?: string, model?: string): number | undefined {
+    const account = this.options.resolveQuotaAccountKey?.(backend);
+    const until = this.quotaHolds.until(backend, account);
+    if (until === undefined || backend !== "acp:antigravity" || (!sessionId && !model)) return until;
+    return this.quotaHolds.until(backend, account, this.quotaPool(backend, sessionId, model));
   }
 
   confirmAntigravitySignIn(): void {
@@ -4659,7 +4754,9 @@ export class AcpBackendAdapter {
 
   refreshQuotaAccount(backend: AcpBackendId, previousAccount: string | undefined): void {
     const until = this.quotaHeldUntil(backend);
-    if (this.quotaHolds.until(backend, previousAccount) === until) return;
+    const account = this.options.resolveQuotaAccountKey?.(backend);
+    if (account === previousAccount) return;
+    if (this.quotaHolds.until(backend, previousAccount) === until && (backend !== "acp:antigravity" || until === undefined)) return;
     if (until !== undefined) this.options.onQuotaHoldEntered?.(backend);
     this.publishQuotaHoldStatus(backend);
   }
@@ -4673,12 +4770,13 @@ export class AcpBackendAdapter {
     });
   }
 
-  assertQuotaAvailable(backend: AcpBackendId): void {
-    const until = this.quotaHeldUntil(backend);
+  assertQuotaAvailable(backend: AcpBackendId, sessionId?: string, model?: string): void {
+    const until = this.quotaHeldUntil(backend, sessionId, model);
     if (until !== undefined) throw new ThreadTurnQueueDispatchDeferred(until);
   }
 
-  private captureQuotaObserver(backend: AcpBackendId): AcpPromptQuotaObserver {
+  private captureQuotaObserver(backend: AcpBackendId, sessionId?: string, model?: string): AcpPromptQuotaObserver {
+    const pool = this.quotaPool(backend, sessionId, model);
     const account = this.options.resolveQuotaAccountKey?.(backend);
     const signIn = this.quotaHolds.signIn(backend);
     return (signal) => {
@@ -4693,12 +4791,16 @@ export class AcpBackendAdapter {
         const now = Date.now();
         if (!reading || reading.account !== account || reading.observedAt === undefined
           || now - reading.observedAt > 15 * 60_000) return undefined;
-        const reset = reading.limits.find((limit) => limit.usedPercent === 100
-          && limit.resetAt !== undefined && Math.abs(limit.resetAt - (now + delay)) <= 5_000)?.resetAt;
+        const matching = reading.limits.filter((limit) => limit.usedPercent === 100
+          && (!pool || antigravityLimitPool(limit) === pool)
+          && limit.resetAt !== undefined && Math.abs(limit.resetAt - (now + delay)) <= 5_000);
+        const reset = matching[0]?.resetAt;
         if (reset === undefined) return undefined;
-        return this.quotaHolds.record(backend, account, Math.max(delay, reset - now), signIn);
+        const pools = new Set(matching.map(antigravityLimitPool));
+        const matchedPool = pool ?? (pools.size === 1 ? antigravityLimitPool(matching[0]!) : undefined);
+        return this.quotaHolds.record(backend, account, Math.max(delay, reset - now), signIn, matchedPool);
       }
-      return this.quotaHolds.record(backend, account, delay, signIn);
+      return this.quotaHolds.record(backend, account, delay, signIn, pool);
     };
   }
 
@@ -4783,8 +4885,16 @@ export class AcpBackendAdapter {
         });
       },
       supportsTurnSteering: effectiveAcpAgentCapabilities(agent).steerTurn,
-      assertQuotaAvailable: () => this.assertQuotaAvailable(agent.backendId),
-      observePromptQuota: () => this.captureQuotaObserver(agent.backendId),
+      assertQuotaAvailable: (sessionId) => this.assertQuotaAvailable(agent.backendId, sessionId),
+      onUnknownModel: () => {
+        if (this.closed) return;
+        const current = this.getInstalledAgent(agent.backendId);
+        if (current && current.version === agent.version && current.configDependencyFingerprint === agent.configDependencyFingerprint
+          && current.launchDescriptor?.command === agent.launchDescriptor?.command) {
+          this.requestAntigravityCatalogProbe(current, "unknown-model");
+        }
+      },
+      observePromptQuota: (sessionId) => this.captureQuotaObserver(agent.backendId, sessionId),
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
       transport:
@@ -5386,11 +5496,15 @@ export class AcpBackendAdapter {
         // still authoritative for that thread.
         if (agent.registryId !== "antigravity"
           || (current.version === agent.version
+            && current.configDependencyFingerprint === agent.configDependencyFingerprint
             && current.launchDescriptor?.command === agent.launchDescriptor?.command
             && this.isRuntimeSelectionCurrent(current))) {
-          this.acpAgentStore?.upsertInstalledAgent(
-            recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now),
-          );
+          const updated = recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now);
+          this.acpAgentStore?.upsertInstalledAgent(updated);
+          if (agent.registryId === "antigravity" && sessionId && runtimeCapabilities?.configOptions?.some(option => option.category === "model")) {
+            this.antigravityCatalogRevision++;
+            this.requestAntigravityCatalogProbe(updated, "session");
+          }
         }
         await this.emit({
           backend: agent.backendId,

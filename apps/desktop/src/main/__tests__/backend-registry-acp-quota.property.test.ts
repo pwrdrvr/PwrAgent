@@ -241,6 +241,109 @@ describe("ACP account quota holds", () => {
     }
   });
 
+  it.each([
+    ["gemini-4-neon", "claude-sonnet-5-5"],
+    ["claude-opus-5-5", "gemini-4-hydrogen"],
+  ])("a 429 for %s admits a turn on %s through the registry and ACP transport", async (limited, available) => {
+    const backend = "acp:antigravity";
+    const input: AppServerTurnInputItem[] = [{ type: "text", text: "Run the task" }];
+    const transport = new FakeAcpAgentTransport();
+    const request = transport.request.bind(transport);
+    const prompts: unknown[] = [];
+    let sessionCount = 0;
+    const selected = new Map<unknown, string>();
+    const menu = (model: string) => ({ configOptions: [{
+      id: "model", name: "Model", category: "model", type: "select", currentValue: model,
+      options: [limited, available].map(value => ({ value, name: value })),
+    }] });
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method === "session/new") {
+        const sessionId = `pool-${++sessionCount}`;
+        selected.set(sessionId, limited);
+        return { sessionId, ...menu(limited) };
+      }
+      if (method === "session/set_config_option" && params?.configId === "model") {
+        selected.set(params.sessionId, String(params.value));
+        return menu(String(params.value));
+      }
+      if (method === "session/load") return menu(selected.get(params?.sessionId)!);
+      if (method === "session/prompt") {
+        prompts.push(params?.sessionId);
+        if (params?.sessionId === "pool-1") throw new Error("json-rpc error (429): Rate limit exceeded.");
+        return { stopReason: "cancelled" };
+      }
+      return await request(method, params, timeout);
+    });
+    const sessions = createAcpSessionStoreMock([]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{ ...createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered",
+        models: { currentModelId: limited, availableModels: [limited, available].map(id => ({ id })) },
+      }), registryId: "antigravity" }]),
+      acpSessionStore: sessions, createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const failed = Promise.withResolvers<void>();
+    registry.onEvent(({ notification }) => { if (notification.method === "turn/failed") failed.resolve(); });
+    try {
+      const start = (model: string) => registry.startThread({ backend, model, cwd: "/repo", executionMode: "default" });
+      const first = await start(limited);
+      const second = await start(available);
+      await registry.submitTurn({ backend, threadId: first.threadId, input });
+      await failed.promise;
+      expect([first, second].map(thread => sessions.getSession(backend, thread.threadId)?.acpRuntime?.currentModelId)).toEqual([limited, available]);
+      expect(await registry.submitTurn({ backend, threadId: first.threadId, input })).toMatchObject({ status: "queued" });
+      expect(await registry.submitTurn({ backend, threadId: second.threadId, input })).toMatchObject({ status: "started" });
+      expect(prompts).toEqual(["pool-1", "pool-2"]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("atomically clears recovered pools and preserves a sibling extension across restart", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const temp = createTempStateDb("acp-quota-clear-");
+    const db = StateDb.open(temp.dbPath);
+    const storage = createAcpQuotaHoldStorage(db);
+    const changed = vi.fn();
+    const holds = new AcpQuotaHolds(changed, storage);
+    const sibling = new AcpQuotaHolds(() => {}, storage);
+    const reopened = new AcpQuotaHolds(() => {}, storage);
+    const backend = "acp:antigravity";
+    try {
+      holds.record(backend, undefined, 60_000, undefined, "gemini");
+      holds.record(backend, undefined, 120_000, undefined, "claude-gpt");
+      const beforeRead = holds.snapshot(backend, undefined);
+      const extended = sibling.record(backend, undefined, 180_000, undefined, "claude-gpt");
+      holds.clear(backend, undefined, beforeRead);
+      expect(holds.until(backend, undefined, "gemini")).toBeUndefined();
+      expect(holds.until(backend, undefined, "claude-gpt")).toBe(extended);
+      holds.record(backend, undefined, 60_000, undefined, "gemini");
+      const next = holds.snapshot(backend, undefined);
+      changed.mockClear();
+      const { writes } = await measureSqliteWrites(() => {
+        holds.clear(backend, undefined, next);
+        holds.clear(backend, undefined, next);
+      });
+      expectSqliteWriteBudget({
+        scenario: "antigravity-quota-reset",
+        note: "One commit clears two recovered pools. A repeated clear writes nothing.",
+        writes,
+      });
+      expect(changed).toHaveBeenCalledExactlyOnceWith({ backend, account: undefined, entered: false });
+      reopened.restore();
+      expect(reopened.until(backend, undefined)).toBeUndefined();
+    } finally {
+      holds.close();
+      sibling.close();
+      reopened.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function replayAcpQuotaHold(
     seconds: number,
     backend: "acp:antigravity" | "acp:gemini",

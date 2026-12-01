@@ -17,7 +17,7 @@ import { AcpQuotaRpcError } from "./acp-quota-holds.js";
  */
 export type AcpEphemeralPromptRequest = {
   signal?: AbortSignal;
-  allowPrompt?: () => boolean;
+  allowPrompt?: (model?: string) => boolean;
   /** A directory the operator does not work in; agents key history by cwd. */
   cwd: string;
   prompt: string;
@@ -207,7 +207,7 @@ export async function runAcpEphemeralPrompt(
     if (abandoned) {
       throw new AcpEphemeralPromptError("protocol", "The run ended before the prompt.");
     }
-    if (request.allowPrompt?.() === false) {
+    if (request.allowPrompt?.(model) === false) {
       throw new AcpEphemeralPromptError("stopped", "The helper provider was disabled.");
     }
     collecting = true;

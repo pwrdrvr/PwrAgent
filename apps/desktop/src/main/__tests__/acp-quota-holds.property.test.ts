@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { AcpQuotaHolds } from "../acp/acp-quota-holds";
+import { AcpQuotaHolds, recoveredAntigravityQuotaPools } from "../acp/acp-quota-holds";
 
 const scopes = [
   { backend: "acp:antigravity", account: undefined },
@@ -61,4 +61,41 @@ it("enters once per continuous cooldown on each ACP account", () => {
   fc.assert(fc.property(fc.array(operation, { minLength: 16, maxLength: 48, size: "max" }), replay), {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
+});
+
+it("opens each reported pool only when every reported window in that pool has capacity", () => {
+  const window = fc.constantFrom(0, 17, 99.9, 100, undefined);
+  fc.assert(fc.property(fc.array(window, { maxLength: 2 }), fc.array(window, { maxLength: 2 }), (gemini, claude) => {
+    const limits = (pool: string, windows: Array<number | undefined>) => windows.map((usedPercent, i) => ({
+      name: `${i === 0 ? "5h" : "Weekly"} ${pool} limit`, usedPercent,
+    }));
+    const recovered = recoveredAntigravityQuotaPools([...limits("Gemini", gemini), ...limits("Claude/GPT", claude)]);
+    const open = (windows: Array<number | undefined>) => windows.length > 0 && !windows.includes(100) && !windows.includes(undefined);
+    expect(recovered.has("gemini")).toBe(open(gemini));
+    expect(recovered.has("claude-gpt")).toBe(open(claude));
+    expect(recovered.has(undefined)).toBe(open(gemini) && open(claude));
+  }));
+});
+
+it("cancels the recovered pool's timer without publishing a second expiry", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const changed = vi.fn();
+  const holds = new AcpQuotaHolds(changed);
+  const backend = "acp:antigravity";
+  try {
+    holds.record(backend, undefined, 10, undefined, "gemini");
+    holds.record(backend, undefined, 20, undefined, "claude-gpt");
+    const observed = holds.snapshot(backend, undefined);
+    changed.mockClear();
+    holds.clear(backend, undefined, observed.filter(row => row.pool === "gemini"));
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(10);
+    expect(changed).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(10);
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(holds.until(backend, undefined)).toBeUndefined();
+  } finally {
+    holds.close();
+    vi.useRealTimers();
+  }
 });
