@@ -44,7 +44,7 @@ export class ThreadModelSettings {
   constructor(
     private readonly overlayStore: Pick<RegistryContext["stores"]["threads"], "getThreadOverlayState" | "setThreadModelSettings">,
     private readonly codexClient: Pick<BackendClient, "modelProviderForThread" | "readThreadModelSettings" | "reportedModelProviderForThread">,
-    private readonly acpBackend: Pick<AcpBackendAdapter, "getClientForSession" | "getInstalledAgent" | "getSession">,
+    private readonly acpBackend: Pick<AcpBackendAdapter, "acquireClientForSession" | "getInstalledAgent" | "getSession">,
     private readonly configuration: ThreadModelSettingsConfiguration,
     private readonly emit: RegistryContext["emit"],
     private readonly host: RegistryHost<ThreadModelSettingsHost>,
@@ -176,10 +176,11 @@ export class ThreadModelSettings {
             if (!session) {
               throw new Error(`ACP session not found: ${params.threadId}`);
             }
-            const client = await this.acpBackend.getClientForSession(
+            using lease = await this.acpBackend.acquireClientForSession(
               acpBackend,
               params.threadId,
             );
+            const { client } = lease;
             await client.ensureSession?.(session);
             await client.setRuntimeOption?.({
               sessionId: params.threadId,

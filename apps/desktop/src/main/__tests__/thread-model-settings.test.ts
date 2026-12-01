@@ -18,7 +18,7 @@ it("lets an earlier manual selection settle before marking an older migration as
   });
   const publishedEfforts: Array<string | undefined> = [];
   const owner = new ThreadModelSettings(store, {}, {
-    getClientForSession: async () => { throw new Error("No ACP session expected"); },
+    acquireClientForSession: async () => { throw new Error("No ACP session expected"); },
     getInstalledAgent: () => undefined,
     getSession: () => undefined,
   }, {

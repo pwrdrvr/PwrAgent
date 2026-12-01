@@ -43,6 +43,12 @@ const fixtureDir = path.join(
   "fixtures/acp-transcripts",
 );
 
+// These lookups assert which client the adapter selected.
+async function lookupSessionClient(adapter: AcpBackendAdapter, backend: AcpBackendId, sessionId: string) {
+  using lease = await adapter.acquireClientForSession(backend, sessionId);
+  return lease.client;
+}
+
 it("maintenance inventory includes stored backends after their agents are uninstalled", async () => {
   await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.constantFrom("acp:grok", "acp:kimi", "acp:gemini")), async (stored) => {
     const adapter = new AcpBackendAdapter({
@@ -449,7 +455,8 @@ describe("describeInstalledAcpBackend", () => {
       const original = await adapter.getClient(backendId);
       await original.startSession({ sessionId: "thread", cwd: "/fixture", executionMode: "default" });
       if (withEnvironment) await adapter.prepareSessionEnvironment(backendId, "thread", { TEST_ENV: "1" });
-      const owner = await adapter.getClientForSession(backendId, "thread");
+      using lease = await adapter.acquireClientForSession(backendId, "thread");
+      const owner = lease.client;
       const failed = children.at(-1)!;
       const previousCount = children.length;
       failed[pipe].emit("error", new Error("fixture EPIPE"));
@@ -457,8 +464,8 @@ describe("describeInstalledAcpBackend", () => {
       await expect(owner.cancelSession("thread")).rejects.toThrow("fixture EPIPE");
       expect(children).toHaveLength(previousCount);
       const clients = await Promise.all([
-        adapter.getClientForSession(backendId, "thread"),
-        adapter.getClientForSession(backendId, "thread"),
+        lookupSessionClient(adapter, backendId, "thread"),
+        lookupSessionClient(adapter, backendId, "thread"),
       ]);
       const [replacement] = clients;
       expect(replacement).not.toBe(owner);
@@ -1374,7 +1381,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: vi.fn(async () => ({ decision: "accept" })),
     });
     try {
-      await adapter.getClientForSession(backendId, session.sessionId);
+      await lookupSessionClient(adapter, backendId, session.sessionId);
       expect(transportsByArgs).toHaveLength(1);
       expect(grokExecutionModeFromArgs(transportsByArgs[0]!.args)).toBe("default");
       expect(describeInstalledAcpBackend(agent).capabilities.steerTurn).toBe(true);
@@ -5956,7 +5963,7 @@ describe("AcpBackendAdapter", () => {
     );
 
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(firstClient);
     expect(firstDispose).not.toHaveBeenCalled();
     await expect(adapter.getClient(backendId)).resolves.toBe(secondClient);
@@ -5964,7 +5971,7 @@ describe("AcpBackendAdapter", () => {
 
     await secondClient.startSession();
     await expect(
-      adapter.getClientForSession(backendId, "session-2"),
+      lookupSessionClient(adapter, backendId, "session-2"),
     ).resolves.toBe(secondClient);
 
     await adapter.close();
@@ -6042,7 +6049,7 @@ describe("AcpBackendAdapter", () => {
       "Refresh this provider in Settings before starting new work",
     );
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(firstClient);
     expect(firstClient.dispose).not.toHaveBeenCalled();
 
@@ -6186,21 +6193,21 @@ describe("AcpBackendAdapter", () => {
       await expect(adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" }))
         .rejects.toThrow("load failed");
       expect(failed.dispose).toHaveBeenCalledOnce();
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(original);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(original);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" });
       expect(createAcpClient.mock.calls[2][0].launchDescriptor.env).toEqual({
         ORIGINAL: "yes", PATH: "/fixture/node/bin",
       });
       expect(changed.ensureSession).toHaveBeenCalledWith(session);
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(changed);
-      await expect(adapter.getClientForSession(backendId, "other-session")).resolves.toBe(original);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(changed);
+      await expect(lookupSessionClient(adapter, backendId, "other-session")).resolves.toBe(original);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId, { PATH: "/fixture/node/bin" });
       expect(createAcpClient).toHaveBeenCalledTimes(3);
       await adapter.prepareSessionEnvironment(backendId, session.sessionId);
       expect(createAcpClient.mock.calls[3][0].launchDescriptor.env).toEqual({ ORIGINAL: "yes" });
       expect(changed.dispose).toHaveBeenCalledOnce();
       expect(original.dispose).not.toHaveBeenCalled();
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(cleared);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(cleared);
     } finally {
       await adapter.close();
     }
@@ -6339,10 +6346,10 @@ describe("AcpBackendAdapter", () => {
       };
       adapter.invalidateLocalAgentDiscovery();
       await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("settings-user-action"));
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       previous.hasActiveTurns.mockReturnValue(false);
       previous.hasActiveOperations.mockReturnValue(true);
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       expect(previous.dispose).not.toHaveBeenCalled();
       expect(clients).toHaveLength(previousCount);
       previous.hasActiveOperations.mockReturnValue(false);
@@ -6352,13 +6359,13 @@ describe("AcpBackendAdapter", () => {
         clients.push(failed);
         return failed;
       });
-      await expect(adapter.getClientForSession(backendId, session.sessionId)).resolves.toBe(previous);
+      await expect(lookupSessionClient(adapter, backendId, session.sessionId)).resolves.toBe(previous);
       expect(failed.dispose).toHaveBeenCalledOnce();
       expect(previous.dispose).not.toHaveBeenCalled();
       // Concurrent lookups and turn preparation must load exactly one replacement.
       const [first, second] = await Promise.all([
-        adapter.getClientForSession(backendId, session.sessionId),
-        adapter.getClientForSession(backendId, session.sessionId),
+        lookupSessionClient(adapter, backendId, session.sessionId),
+        lookupSessionClient(adapter, backendId, session.sessionId),
         adapter.prepareSessionEnvironment(backendId, session.sessionId, cleared ? undefined : { PATH: "/fixture/node/bin" }),
       ]);
       expect(clients).toHaveLength(previousCount + 2);
@@ -6450,7 +6457,7 @@ describe("AcpBackendAdapter", () => {
     );
 
     await expect(
-      adapter.getClientForSession(backendId, "session-1"),
+      lookupSessionClient(adapter, backendId, "session-1"),
     ).resolves.toBe(secondClient);
     expect(firstDispose).toHaveBeenCalledOnce();
 
