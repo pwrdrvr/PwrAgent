@@ -1129,6 +1129,8 @@ export type RegistryThreadListParams = {
   limit?: number;
   maxPages?: number;
   skipArchivedMetadataRefresh?: boolean;
+  /** Use archived metadata already in memory and leave refresh scheduling to display readers. */
+  cacheOnlyArchivedMetadata?: boolean;
 };
 
 export type StartupProviderThreadRefresh = Readonly<{

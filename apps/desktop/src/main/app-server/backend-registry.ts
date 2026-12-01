@@ -4782,9 +4782,9 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories:
         params.enrichDirectories ?? shouldEnrichThreadDirectories(params.callerReason),
-      // The To-do result can use an existing same-ID archive observation.
-      // A new archive scan cannot contribute to the current active read.
-      cacheOnlyArchivedMetadata: params.callerReason === "thread-todo-owners" && !params.archived
+      // To-do and workspace reads use any same-ID metadata already in memory.
+      // A newly scheduled walk cannot contribute to their current active read.
+      cacheOnlyArchivedMetadata: (params.cacheOnlyArchivedMetadata === true || params.callerReason === "thread-todo-owners") && !params.archived
         && !params.skipArchivedMetadataRefresh && (params.backend === undefined || params.backend === "codex"),
     };
     // A new inventory replaces the previous observation of the same query.
@@ -4814,7 +4814,7 @@ export class DesktopBackendRegistry {
     const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
     // Incomplete bulk To-do results enter the complete-inventory retry. The
     // retry has its own cache and can reuse the newer successful observation.
-    const needsCurrentCodex = nativeOnly || (normalizedParams.cacheOnlyArchivedMetadata
+    const needsCurrentCodex = nativeOnly || (params.callerReason === "thread-todo-owners" && normalizedParams.cacheOnlyArchivedMetadata
       && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
     if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
       && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
@@ -21852,6 +21852,10 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       archived: false,
       callerReason,
+      // The same-ID archive merge can supply workspace fields. Keep the
+      // existing projection and membership checks while leaving new display
+      // walks to callers that will use their results.
+      cacheOnlyArchivedMetadata: true,
     })
       .then((threads) => this.findThreadListRow(threads, params.threadId))
       .catch(() => undefined);

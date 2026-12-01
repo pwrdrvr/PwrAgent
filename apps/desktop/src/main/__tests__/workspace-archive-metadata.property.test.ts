@@ -1,0 +1,131 @@
+import { createOverlayStoreMock, flushAsync } from "./helpers/backend-registry-fixture";
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { CodexAppServerClient } from "../codex-app-server/desktop-client";
+import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
+
+function createOwner() {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  const handoff = vi.fn(async () => { throw new Error("fixture stopped at Git handoff"); });
+  const registry = createDesktopBackendRegistry({
+    codexClient: client,
+    messagingStore: null,
+    overlayStore: createOverlayStoreMock(),
+    gitWorkspaceHandoffService: { handoff } as never,
+    resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex", version: "0.160.0" }),
+  });
+  return { client, registry, handoff };
+}
+
+async function checkWorkspaceReads(activePages: number, archivePages: number, entries: ("cwd" | "primary")[]) {
+  const { client, registry } = createOwner();
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.rows = {
+      active: [
+        ...Array.from({ length: activePages * 50 - 1 }, (_, i) => ({ id: `active-${i}`, cwd: "/fixture/project" })),
+        { id: "target", cwd: "/fixture/target" },
+      ],
+      archived: Array.from({ length: archivePages * 50 }, (_, i) => ({ id: `archived-${i}`, cwd: "/fixture/archive" })),
+    };
+    const read = (entry: typeof entries[number]) => entry === "cwd"
+      ? registry.resolveThreadWorkspaceCwd("codex", "target")
+      : registry.resolveThreadPrimaryDirectory("codex", "target").then((directory) => directory?.path);
+    transport.holdNextListing(false);
+    const reads = entries.map(read);
+    await transport.whenListing(false);
+    transport.releaseListings(false);
+    expect(await Promise.all(reads)).toEqual(entries.map(() => "/fixture/target"));
+    await flushAsync();
+    // Every lookup can use the same active evidence. A display walk started
+    // by these lookups cannot contribute to the first usable workspace.
+    expect(transport.listings.filter(({ archived }) => !archived)).toHaveLength(activePages + 1);
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+    await Promise.all(entries.map(read));
+    expect(transport.listings).toHaveLength(activePages + 1);
+  } finally {
+    await registry.close();
+  }
+}
+
+it("does not walk a cold archive to resolve one thread's CWD", async () => {
+  await checkWorkspaceReads(1, 1, ["cwd"]);
+});
+
+it("shares active pages for overlapping workspace and primary directory lookups", async () => {
+  await checkWorkspaceReads(2, 2, ["cwd", "primary", "cwd"]);
+});
+
+it("keeps the exact workspace result and provider page budget across inventory sizes", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 4 }), fc.integer({ min: 1, max: 4 }),
+    fc.array(fc.constantFrom("cwd" as const, "primary" as const), { minLength: 1, maxLength: 4 }),
+    checkWorkspaceReads,
+  ), { numRuns: 5 });
+});
+
+it("preserves cached same-ID workspace fields when the archive title wins", async () => {
+  const { client, registry } = createOwner();
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    const active = { id: "target", cwd: "/fixture/active", preview: "Active preview", gitInfo: { branch: "current" } };
+    const archived = { id: "target", cwd: "/fixture/cached", name: "Archive title" };
+    const cold = { ...active, id: "cold-after-restore" };
+    let archivedRows = [archived, { ...archived, id: cold.id }];
+    let activeRows = [active];
+    transport.listReply = ({ archived, sourceKinds }) => ({ result: {
+      data: sourceKinds?.includes("subAgentThreadSpawn") ? [] : archived ? archivedRows : activeRows,
+      nextCursor: null,
+    } });
+    await client.listThreads({ archived: true, enrichDirectories: false });
+    expect(await registry.resolveThreadWorkspaceCwd("codex", "target")).toBe("/fixture/cached");
+    expect(await registry.resolveThreadPrimaryDirectory("codex", "target")).toMatchObject({ path: "/fixture/cached" });
+
+    archivedRows = [];
+    activeRows = [active, cold];
+    const restored = Promise.withResolvers<void>();
+    const unsubscribe = registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/unarchived") restored.resolve();
+    });
+    try {
+      transport.emitNotification({ method: "thread/unarchived", params: { threadId: cold.id } });
+      await restored.promise;
+      expect(await registry.resolveThreadWorkspaceCwd("codex", cold.id)).toBe("/fixture/active");
+      await flushAsync();
+      expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    await registry.close();
+  }
+});
+
+it.each([false, true])("uses the listed workspace for handoff without scheduling archive display (cached=%s)", async (cached) => {
+  const { client, handoff, registry } = createOwner();
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.listReply = ({ archived, sourceKinds }) => ({ result: {
+      data: sourceKinds?.includes("subAgentThreadSpawn") ? [] : archived
+        ? [{ id: "target", name: "Archive title", cwd: "/fixture/old", updatedAt: 2 }]
+        : [{ id: "target", name: "Active title", cwd: "/fixture/source", updatedAt: 1 }],
+      nextCursor: null,
+    } });
+    if (cached) await client.listThreads({ archived: true, enrichDirectories: false });
+    const source = cached ? "/fixture/old" : "/fixture/source";
+    await expect(registry.handoffThreadWorkspace({
+      backend: "codex", threadId: "target", direction: "local-to-worktree", baseRef: "main",
+    })).rejects.toThrow("fixture stopped at Git handoff");
+    expect(handoff).toHaveBeenCalledWith(expect.objectContaining({
+      sourcePath: source, repositoryPath: source,
+    }));
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(cached ? 1 : 0);
+  } finally {
+    await registry.close();
+  }
+});
