@@ -260,6 +260,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         invalidateArchiveCleanupReads: () => {},
       } as never,
       gitWorkspaceHandoffService: { handoff: async (request: HandoffStandIn) => await handoff(request) } as never,
+      scheduleRecoveryCheckoutScan: queueMicrotask,
       // The linked worktree's folder resolves a macrotask later, so a Git
       // action's busy-thread scan can yield to other starts part way through.
       resolveCheckoutIdentity: async (cwd: string) => {
@@ -635,6 +636,15 @@ describe("checkout-wide Git reservation", () => {
     await replay({ folders: { a: "/w/plain", b: "/w/plain/sub", c: "/w/linked" }, commands: [
       { kind: "git", thread: "b" }, { kind: "finishGit" }, { kind: "gitInit" },
       { kind: "send", thread: "b" }, { kind: "git", thread: "a" },
+    ] });
+  });
+
+  it("finds a thread's active turn in the main checkout after it moves there", async () => {
+    await replay({ folders: { a: "/w/linked", b: "/w/repo/sub", c: "/w/plain" }, expectedStarts: ["a", "a"], commands: [
+      { kind: "start", thread: "a" }, { kind: "git", thread: "c" }, { kind: "tick" }, { kind: "finishGit" },
+      { kind: "settle", thread: "a" },
+      { kind: "moveToMain", thread: "a", expected: "completed" }, { kind: "tick" }, { kind: "finishGit", expected: "archive worktree" },
+      { kind: "start", thread: "a" }, { kind: "git", thread: "b" }, { kind: "tick" },
     ] });
   });
 
