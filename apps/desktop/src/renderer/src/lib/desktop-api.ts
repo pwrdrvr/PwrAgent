@@ -362,6 +362,10 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -928,6 +932,14 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   testGithubMcpConnection?: (
     request: TestGithubMcpConnectionRequest,
   ) => Promise<TestGithubMcpConnectionResponse>;
+  /** Read-only scan of local agent CLI MCP configs; secret values stay in main. */
+  scanAgentMcpConfigs?: (
+    request?: ScanAgentMcpConfigsRequest,
+  ) => Promise<ScanAgentMcpConfigsResponse>;
+  /** Copy a discovered external CLI server into PwrAgent; secrets move directly into the vault. */
+  copyAgentMcpConfig?: (
+    request: CopyAgentMcpConfigRequest,
+  ) => Promise<CopyAgentMcpConfigResponse>;
   setMcpConnectionEnabled?: (
     request: SetMcpConnectionEnabledRequest,
   ) => Promise<MutateMcpConnectionResponse>;

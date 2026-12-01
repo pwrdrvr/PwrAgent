@@ -1,0 +1,349 @@
+import "@testing-library/jest-dom/vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "../../../test/phase-probes";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  McpConnectionStatus,
+  ScanAgentMcpConfigsResponse,
+} from "@pwragent/shared/contracts/mcp-connections";
+import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
+import type { DesktopApi } from "../../../lib/desktop-api";
+import { PluginsSettings } from "../PluginsSettings";
+import { pressEscape, tabEscapes } from "../../../test/tab-walk";
+
+beforeEach(() => {
+  vi.stubGlobal("__pwragentHomeDir", "/Users/operator");
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const CODEX_HOME = "/Users/operator/.codex/profiles/work";
+const DEFAULT_CODEX_HOME = "/Users/operator/.codex";
+
+function createSnapshot(): DesktopSettingsSnapshot {
+  return {
+    general: {
+      mcpGatewayEnabled: { value: true, source: "default" },
+    },
+    runtime: {
+      messaging: { disabled: false },
+      tokenMiser: {
+        managedCodex: {
+          state: "ready",
+          version: "pwragent-v0.149.0",
+        },
+      },
+    },
+    models: {
+      codex: {
+        profiles: {
+          profileRoot: `${DEFAULT_CODEX_HOME}/profiles`,
+          effectiveCodexHome: CODEX_HOME,
+          profiles: [
+            {
+              name: "work",
+              displayName: "work",
+              codexHome: CODEX_HOME,
+              source: "directory",
+              exists: true,
+              selected: true,
+              hasAuthFile: true,
+              hasConfigFile: true,
+            },
+          ],
+        },
+      },
+    },
+  } as unknown as DesktopSettingsSnapshot;
+}
+
+function createApi(overrides: Partial<DesktopApi> = {}): DesktopApi {
+  return {
+    listCodexMcpServers: vi.fn(async () => ({
+      codexHome: CODEX_HOME,
+      detail: "toolsAndAuthOnly" as const,
+      servers: [],
+    })),
+    listMcpConnections: vi.fn(async () => ({
+      connections: [],
+    })),
+    createMcpConnection: vi.fn(async (request) => ({
+      connection: {
+        id: request.displayName.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        displayName: request.displayName,
+        serverUrl: request.serverUrl ?? `stdio:${request.displayName}`,
+        authMode: request.stdio ? "none" : "oauth",
+        kind: request.stdio ? "stdio" : "remote",
+        enabled: true,
+        configured: Boolean(request.stdio),
+        state: request.stdio ? "ready" : "disconnected",
+        createdAt: 1,
+        updatedAt: 1,
+      } satisfies McpConnectionStatus,
+    })),
+    probeMcpConnection: vi.fn(async ({ serverUrl }) => ({
+      ok: true as const,
+      serverUrl,
+      authMode: "oauth" as const,
+      serverName: "Linear",
+    })),
+    scanAgentMcpConfigs: vi.fn(async () => ({
+      candidates: [],
+      sources: [],
+      warnings: [],
+    })),
+    copyAgentMcpConfig: vi.fn(async ({ displayName }) => ({
+      connection: {
+        id: "copied-server",
+        displayName: displayName ?? "Copied",
+        serverUrl: "stdio:copied-server",
+        authMode: "none" as const,
+        kind: "stdio" as const,
+        enabled: true,
+        configured: true,
+        state: "ready" as const,
+        createdAt: 1,
+        updatedAt: 1,
+      } satisfies McpConnectionStatus,
+    })),
+    ...overrides,
+  };
+}
+
+function pasteInto(element: HTMLElement, text: string) {
+  fireEvent.paste(element, {
+    clipboardData: {
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+    },
+  });
+}
+
+describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
+  it("parses claude mcp add on paste and separates secret env vars into password secret fields", async () => {
+    const api = createApi();
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={createSnapshot()}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+      />,
+    );
+
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
+    const store = screen.getByRole("dialog", { name: "Plugin store" });
+    fireEvent.click(within(store).getByRole("button", { name: "Add server" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Custom server" });
+    const pasteBox = within(dialog).getByLabelText("Quick paste");
+
+    pasteInto(
+      pasteBox,
+      "claude mcp add -e GITHUB_TOKEN=ghp_1234567890abcdef1234 -e LOG_LEVEL=info github -- npx -y @modelcontextprotocol/server-github",
+    );
+
+    expect(within(dialog).getByRole("status")).toHaveTextContent(
+      /Filled from claude mcp add.*1 secret field routed to encrypted vault/i,
+    );
+
+    // Automatically switched to Local command with Name, Command line, and split env vars
+    expect(within(dialog).getByDisplayValue("github")).toBeInTheDocument();
+    expect(
+      within(dialog).getByDisplayValue("npx -y @modelcontextprotocol/server-github"),
+    ).toBeInTheDocument();
+
+    const secretInput = within(dialog).getByLabelText("GITHUB_TOKEN value") as HTMLInputElement;
+    expect(secretInput.type).toBe("password");
+    expect(secretInput.value).toBe("ghp_1234567890abcdef1234");
+    expect(within(dialog).getByRole("button", { name: "Keep GITHUB_TOKEN secret" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const plainInput = within(dialog).getByLabelText("LOG_LEVEL value") as HTMLInputElement;
+    expect(plainInput.type).toBe("text");
+    expect(plainInput.value).toBe("info");
+    expect(within(dialog).getByRole("button", { name: "Keep LOG_LEVEL secret" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    expect(tabEscapes(dialog)).toEqual({ forward: [], backward: [] });
+  });
+
+  it("parses remote URL paste into Server URL form and supports multi-server JSONC batch add", async () => {
+    const api = createApi();
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={createSnapshot()}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add server" }));
+    const dialog = screen.getByRole("dialog", { name: "Custom server" });
+    const pasteBox = within(dialog).getByLabelText("Quick paste");
+
+    // 1. Remote URL paste
+    pasteInto(pasteBox, "https://mcp.linear.app/mcp");
+    expect(within(dialog).getByLabelText("Name")).toHaveValue("Linear");
+    expect(within(dialog).getByLabelText("MCP server URL")).toHaveValue("https://mcp.linear.app/mcp");
+
+    // 2. Multi-server JSONC paste with one placeholder server and two ready servers
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    pasteInto(
+      pasteBox,
+      `{
+        // Multi-server config
+        "mcpServers": {
+          "fetch": { "command": "uvx", "args": ["mcp-server-fetch"], },
+          "linear": { "url": "https://mcp.linear.app/mcp", },
+          "needs-key": { "command": "npx", "args": ["-y", "demo"], "env": { "API_KEY": "YOUR_API_KEY" } },
+        },
+      }`,
+    );
+
+    const multiRegion = within(dialog).getByRole("region", { name: "Parsed MCP servers" });
+    expect(within(multiRegion).getByText("fetch")).toBeInTheDocument();
+    expect(within(multiRegion).getByText("linear")).toBeInTheDocument();
+    expect(within(multiRegion).getByText("needs-key")).toBeInTheDocument();
+    expect(within(multiRegion).getByText("Placeholder value")).toBeInTheDocument();
+
+    // Placeholder server is unchecked by default; ready servers (2) are pre-selected
+    expect(within(multiRegion).getByRole("button", { name: "Add selected (2)" })).toBeInTheDocument();
+    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (2)" }));
+
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(2));
+    expect(api.createMcpConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "fetch",
+        stdio: expect.objectContaining({ command: "uvx", args: ["mcp-server-fetch"] }),
+      }),
+    );
+    expect(api.createMcpConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "linear",
+        serverUrl: "https://mcp.linear.app/mcp",
+      }),
+    );
+  });
+
+  it("opens Import from Agent CLIs, renders redacted previews grouped by CLI, and copies into PwrAgent", async () => {
+    const scanResponse: ScanAgentMcpConfigsResponse = {
+      candidates: [
+        {
+          importId: "imp-claude-github",
+          sourceId: "claude_code",
+          sourceLabel: "Claude Code",
+          scope: "user",
+          configPath: "/Users/operator/.claude.json",
+          serverName: "github",
+          suggestedName: "github",
+          kind: "stdio",
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-github"],
+          env: [
+            { name: "GITHUB_TOKEN", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+            { name: "LOG_LEVEL", secret: false, value: "info", hasValue: true, placeholder: false },
+          ],
+          secretCount: 1,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+        {
+          importId: "imp-codex-linear",
+          sourceId: "codex",
+          sourceLabel: "Codex",
+          scope: "user",
+          configPath: "/Users/operator/.codex/config.toml",
+          serverName: "linear",
+          suggestedName: "linear",
+          kind: "remote",
+          serverUrl: "https://mcp.linear.app/mcp",
+          transport: "http",
+          headers: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: false,
+          conflict: "duplicate",
+          existingConnectionId: "linear",
+          existingConnectionName: "Linear",
+          warnings: [],
+        },
+      ],
+      sources: [
+        {
+          sourceId: "claude_code",
+          sourceLabel: "Claude Code",
+          scope: "user",
+          configPath: "/Users/operator/.claude.json",
+          found: true,
+          serverCount: 1,
+        },
+        {
+          sourceId: "codex",
+          sourceLabel: "Codex",
+          scope: "user",
+          configPath: "/Users/operator/.codex/config.toml",
+          found: true,
+          serverCount: 1,
+        },
+      ],
+      warnings: [],
+    };
+
+    const api = createApi({
+      scanAgentMcpConfigs: vi.fn(async () => scanResponse),
+    });
+
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={createSnapshot()}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Import from Agent CLIs" }));
+    const dialog = screen.getByRole("dialog", { name: "Import from Agent CLIs" });
+
+    await waitFor(() => expect(api.scanAgentMcpConfigs).toHaveBeenCalledTimes(1));
+
+    const claudeGroup = within(dialog).getByRole("region", { name: "Claude Code" });
+    expect(within(claudeGroup).getByText("github")).toBeInTheDocument();
+    expect(within(claudeGroup).getByText("1 secret · vault")).toBeInTheDocument();
+    expect(within(claudeGroup).getByText("••••")).toBeInTheDocument();
+
+    const codexGroup = within(dialog).getByRole("region", { name: "Codex" });
+    expect(within(codexGroup).getByText("Already in PwrAgent")).toBeInTheDocument();
+    expect(within(codexGroup).getByRole("button", { name: "Show" })).toBeInTheDocument();
+
+    fireEvent.click(within(claudeGroup).getByRole("button", { name: "Copy into PwrAgent" }));
+    await waitFor(() =>
+      expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({
+        importId: "imp-claude-github",
+        displayName: "github",
+      }),
+    );
+
+    expect(tabEscapes(dialog)).toEqual({ forward: [], backward: [] });
+    pressEscape();
+    expect(screen.queryByRole("dialog", { name: "Import from Agent CLIs" })).not.toBeInTheDocument();
+  });
+});

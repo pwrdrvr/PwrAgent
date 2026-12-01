@@ -97,6 +97,9 @@ import {
   type ReadMcpIpcBearerTokenStateRequest,
   type ReadMcpIpcBearerTokenStateResponse,
   type ProbeMcpConnectionResponse,
+  type ScanAgentMcpConfigsRequest,
+  type ScanAgentMcpConfigsResponse,
+  type CopyAgentMcpConfigRequest,
   type UpdateMcpConnectionRequest,
   type McpConnectionRecord,
   type McpConnectionStatus,
@@ -185,6 +188,10 @@ import { PwrSnapMediaLinks, readPwrSnapImageContents, type PwrSnapMediaRead } fr
 import { RelaySessionPool } from "./mcp-relay-session-pool";
 import { createMcpIpcTransport, normalizeMcpIpcBearerToken } from "./mcp-ipc-http";
 import { probeMcpConnectionUrl } from "./mcp-connection-probe";
+import {
+  resolveAgentMcpCopyRequest,
+  scanAgentMcpConfigs as scanExternalAgentMcpConfigs,
+} from "./agent-mcp-import";
 import {
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS,
@@ -2110,6 +2117,35 @@ export class McpConnectionGatewayService {
       request.serverUrl,
       createMcpSafeFetch({ fetchFn: this.fetchFn }),
     );
+  }
+
+  /**
+   * Read-only scan of standard external agent CLI MCP config files on this
+   * machine. Secret values are redacted before returning over IPC.
+   */
+  async scanAgentMcpConfigs(
+    request: ScanAgentMcpConfigsRequest = {},
+  ): Promise<ScanAgentMcpConfigsResponse> {
+    return await scanExternalAgentMcpConfigs({
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+  }
+
+  /**
+   * Copy a discovered external CLI MCP server into PwrAgent. Secret values are
+   * read strictly inside the main process and written directly into PwrAgent's
+   * encrypted vaults without modifying any external config file.
+   */
+  async copyAgentMcpConfig(
+    request: CopyAgentMcpConfigRequest,
+  ): Promise<McpConnectionStatus> {
+    const createRequest = await resolveAgentMcpCopyRequest(request.importId, {
+      displayName: request.displayName,
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+    return await this.createConnection(createRequest);
   }
 
   /**

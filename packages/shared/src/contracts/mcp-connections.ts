@@ -1859,3 +1859,97 @@ export type DescribeThreadMcpConnectionsResponse = {
   /** Whether the backend can be asked what it actually loaded. */
   agentInventoryAvailable: boolean;
 };
+
+export type AgentMcpImportSourceId =
+  | "claude_code"
+  | "claude_desktop"
+  | "codex"
+  | "cursor"
+  | "gemini"
+  | "grok"
+  | "vscode";
+
+export type AgentMcpImportScope = "user" | "project";
+
+export type AgentMcpImportConflictKind = "none" | "duplicate" | "name_collision";
+
+/**
+ * Redacted preview of one env var or HTTP header discovered in an external
+ * agent CLI config. Secret values are never transmitted over IPC.
+ */
+export type AgentMcpImportFieldPreview = {
+  name: string;
+  secret: boolean;
+  /** Plain value; always omitted when `secret` is true. */
+  value?: string;
+  /** Fixed redaction indicator when `secret` is true; never contains secret bytes. */
+  maskedHint?: string;
+  hasValue: boolean;
+  placeholder: boolean;
+};
+
+export type AgentMcpImportHint =
+  | "github_builtin"
+  | "unsupported_url"
+  | "missing_secret_value";
+
+export type AgentMcpImportCandidate = {
+  /** Deterministic identifier for main-process copy lookup. */
+  importId: string;
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  /** Server key as declared in the external config file. */
+  serverName: string;
+  /** Suggested PwrAgent display name (disambiguated on name_collision). */
+  suggestedName: string;
+  kind: "remote" | "stdio";
+  serverUrl?: string;
+  transport?: "http" | "sse" | "ipc";
+  headers?: AgentMcpImportFieldPreview[];
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: AgentMcpImportFieldPreview[];
+  disabled?: boolean;
+  /** Count of secret fields that copy into PwrAgent's encrypted vault. */
+  secretCount: number;
+  hasPlaceholders: boolean;
+  canDirectImport: boolean;
+  importHint?: AgentMcpImportHint;
+  conflict: AgentMcpImportConflictKind;
+  existingConnectionId?: McpConnectionId;
+  existingConnectionName?: string;
+  warnings: string[];
+};
+
+export type AgentMcpImportSourceSummary = {
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  found: boolean;
+  serverCount: number;
+  warning?: string;
+};
+
+export type ScanAgentMcpConfigsRequest = {
+  projectDirectories?: string[];
+};
+
+export type ScanAgentMcpConfigsResponse = {
+  candidates: AgentMcpImportCandidate[];
+  sources: AgentMcpImportSourceSummary[];
+  warnings: string[];
+};
+
+export type CopyAgentMcpConfigRequest = {
+  importId: string;
+  displayName?: string;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigResponse = {
+  connection: McpConnectionStatus;
+};
