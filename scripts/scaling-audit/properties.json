@@ -65,7 +65,8 @@
   "navigation-directory-scope": {
     "source": "packages/owner-core/src/__tests__/navigation-directory-scope.property.test.ts",
     "seed": 31928525,
-    "assertions": 3
+    "assertions": 3,
+    "corpus": "models/navigation-directory-scope.ts"
   },
   "navigation-pr-attachments": {
     "source": "packages/owner-core/src/__tests__/navigation-pr-attachments.property.test.ts",
@@ -75,7 +76,8 @@
   "navigation-projection-reuse": {
     "source": "packages/owner-core/src/__tests__/navigation-projection-reuse.property.test.ts",
     "seed": 8688303,
-    "assertions": 1
+    "assertions": 1,
+    "corpus": "models/navigation-projection-reuse.ts"
   },
   "navigation-provider-identities": {
     "source": "packages/owner-core/src/__tests__/navigation-provider-identities.property.test.ts",
