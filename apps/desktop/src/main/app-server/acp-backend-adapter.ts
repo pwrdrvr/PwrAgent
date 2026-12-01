@@ -119,10 +119,18 @@ import {
 } from "../acp/acp-usage.js";
 import {
   AcpRolloutStore,
+  type AcpRolloutRecord,
   isPwrAgentSyntheticAcpUpdate,
   usesAntigravityProviderHistory,
 } from "../acp/acp-rollout-store";
-import { acpWorkspaceHistory, mergeAcpSyntheticHistory, prependAcpWorkspaceHistory } from "../acp/acp-workspace-history";
+import {
+  ACP_SYNTHETIC_ARCHIVE_POSITIONS,
+  acpWorkspaceHistory,
+  addAcpSyntheticArchivePositions,
+  archivedAcpSyntheticPositions,
+  mergeAcpSyntheticHistory,
+  prependAcpWorkspaceHistory,
+} from "../acp/acp-workspace-history";
 import type { AcpInstalledAgentRecord, AcpRegistrySnapshot } from "../acp/acp-registry-types";
 import {
   acpRuntimeSupportsHttpMcp,
@@ -2558,7 +2566,9 @@ export class AcpBackendAdapter {
       entry.promise = (async () => {
         await client.initialize();
         if (this.closed) throw new Error("ACP backend adapter is closed");
-        if (client.supportsArchivedSessionRestore?.() !== true) throw new Error("This ACP provider cannot reload the archived session.");
+        if (client.supportsArchivedSessionRestore?.({ attemptingRestore: true }) !== true) {
+          throw new Error("This ACP provider cannot reload the archived session.");
+        }
         if (backend === "acp:antigravity" || backend === "acp:grok") {
           await this.claimMultiSlotSession(backend, sessionId, entry);
         }
@@ -2566,10 +2576,7 @@ export class AcpBackendAdapter {
         if (backend === "acp:antigravity" && session.archivedAt) {
           const archived = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt });
           if (archived) {
-            const replay = this.mergeReplayWithSyntheticHistory(session, client.readReplay(sessionId));
-            if (!sameAcpVisibleHistory(archived, replay)) {
-              throw new Error("Antigravity did not reproduce the archived transcript.");
-            }
+            this.validateRestoredAntigravityReplay(session, archived, client.readReplay(sessionId));
           }
         }
         if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -2730,7 +2737,11 @@ export class AcpBackendAdapter {
     const session = this.getSession(backend, sessionId);
     if (session?.backendId === "acp:antigravity" && session.archivedAt) {
       const snapshot = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt });
-      if (snapshot) return snapshot;
+      if (snapshot) {
+        const records = await (this.acpRolloutStore?.readUpdatesAsync?.(session)
+          ?? this.acpRolloutStore?.readUpdates(session) ?? []);
+        return this.appendArchivedSyntheticHistory(snapshot, this.readSyntheticHistory(session, records).replay);
+      }
     }
     const clientStartedAt = performance.now();
     const cachedClient = selectedClient ?? await (
@@ -2754,13 +2765,14 @@ export class AcpBackendAdapter {
     }
     if (cachedClient) {
       const replay = cachedClient.readReplay(sessionId);
+      const advertisedLoad = acpRuntimeSupportsSessionLoad(this.getInstalledAgent(backend)?.runtimeCapabilities);
+      const canLoad = backend === "acp:antigravity"
+        ? cachedClient.supportsSessionLoad?.() ?? advertisedLoad : advertisedLoad;
       if (
         session &&
         (cold || acpSessionHasConversationHistory(session)) &&
         replay.entries.length === 0 &&
-        acpRuntimeSupportsSessionLoad(
-          this.getInstalledAgent(backend)?.runtimeCapabilities,
-        )
+        canLoad
       ) {
         try {
           const replay = await cachedClient.loadSession(session);
@@ -2787,9 +2799,7 @@ export class AcpBackendAdapter {
       if (
         session &&
         replay.entries.length === 0 &&
-        !acpRuntimeSupportsSessionLoad(
-          this.getInstalledAgent(backend)?.runtimeCapabilities,
-        )
+        !canLoad
       ) {
         return this.readRolloutReplay(session, "rollout-session-load-unsupported");
       }
@@ -3700,39 +3710,73 @@ export class AcpBackendAdapter {
     };
   }
 
+  private validateRestoredAntigravityReplay(
+    session: AcpSessionMetadata,
+    snapshot: AppServerThreadReplay,
+    replay: AppServerThreadReplay,
+  ): void {
+    const store = this.acpRolloutStore;
+    if (!store) return;
+    const records = store.readUpdates(session);
+    const { previous } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
+    const provider = prependAcpWorkspaceHistory(previous, replay);
+    const synthetic = this.readSyntheticHistory(session, records);
+    const positions = archivedAcpSyntheticPositions(snapshot, provider, synthetic.replay);
+    // Both sides receive the same local completions, including results that
+    // arrived after archiving. Only the snapshot can prove their prior order.
+    const archived = this.appendArchivedSyntheticHistory(snapshot, synthetic.replay);
+    const restored = mergeAcpSyntheticHistory(provider, synthetic.replay, positions);
+    if (!sameAcpVisibleHistory(archived, restored)) {
+      throw new Error("Antigravity did not reproduce the archived transcript.");
+    }
+    const changes = [...positions].filter(([id, key]) => synthetic.positions.get(id) !== key);
+    if (changes.length > 0) {
+      store.appendUpdate({
+        backendId: session.backendId, sessionId: session.sessionId, receivedAt: Date.now(),
+        update: { kind: ACP_SYNTHETIC_ARCHIVE_POSITIONS, positions: changes, _meta: { pwragentSynthetic: true } },
+      });
+    }
+  }
+
+  private appendArchivedSyntheticHistory(
+    snapshot: AppServerThreadReplay,
+    synthetic: AppServerThreadReplay,
+  ): AppServerThreadReplay {
+    const positions = archivedAcpSyntheticPositions(snapshot, snapshot, synthetic);
+    return mergeAcpSyntheticHistory(snapshot, synthetic, positions);
+  }
+
+  private readSyntheticHistory(
+    session: AcpSessionMetadata,
+    records: AcpRolloutRecord[],
+  ): { replay: AppServerThreadReplay; positions: Map<string, string | null> } {
+    const normalizer = new AcpSessionReplayNormalizer(
+      acpSessionReplayNormalizerOptions(session.backendId, session.cwd),
+    );
+    const positions = new Map<string, string | null>();
+    for (const { update, receivedAt } of records) {
+      if (!isPwrAgentSyntheticAcpUpdate(update)) continue;
+      if (update.kind === ACP_SYNTHETIC_ARCHIVE_POSITIONS) {
+        addAcpSyntheticArchivePositions(update, positions);
+      } else {
+        normalizer.apply({ sessionId: session.sessionId, receivedAt, update });
+      }
+    }
+    return { replay: normalizer.replay(), positions };
+  }
+
   private mergeReplayWithSyntheticHistory(
     session: AcpSessionMetadata,
     replay: AppServerThreadReplay,
   ): AppServerThreadReplay {
-    if (!this.acpRolloutStore) {
-      return inferAcpReplayTurns(replay);
-    }
-    const normalizer = new AcpSessionReplayNormalizer(
-      acpSessionReplayNormalizerOptions(session.backendId, session.cwd),
-    );
-    let syntheticUpdateCount = 0;
-    const records = this.acpRolloutStore.readUpdates({
-      backendId: session.backendId,
-      sessionId: session.sessionId,
-    });
+    const store = this.acpRolloutStore;
+    if (!store) return inferAcpReplayTurns(replay);
+    const records = store.readUpdates(session);
     const { previous } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
-    replay = prependAcpWorkspaceHistory(previous, replay);
-    for (const record of records) {
-      if (!isPwrAgentSyntheticAcpUpdate(record.update)) {
-        continue;
-      }
-      syntheticUpdateCount += 1;
-      normalizer.apply({
-        sessionId: session.sessionId,
-        receivedAt: record.receivedAt,
-        update: record.update,
-      });
-    }
-    return inferAcpReplayTurns(
-      syntheticUpdateCount > 0
-        ? mergeAcpSyntheticHistory(replay, normalizer.replay())
-        : replay,
-    );
+    const synthetic = this.readSyntheticHistory(session, records);
+    return inferAcpReplayTurns(mergeAcpSyntheticHistory(
+      prependAcpWorkspaceHistory(previous, replay), synthetic.replay, synthetic.positions,
+    ));
   }
 
   private providerReplayOrRolloutFallback(params: {

@@ -19,7 +19,11 @@ sqlite payload columns.
   including completed edit diffs, without per-message timestamps. Releases
   from 1.5.19 onward retain local prompt inputs and times, turn lifecycle, and
   client-owned terminal output. Cold opens combine those records with native
-  replay. Capability changes in newer releases require updating the overlay.
+  replay and attempt `session/load` even if the runtime reports it disabled.
+  A later release that stops replaying requires a compatibility fix.
+  Frozen archive snapshots include Job Monitor completions already displayed.
+  Later completions extend the snapshot. On restore, the local rollout records
+  their order relative to replayed rows as IDs, without duplicating their text.
   Earlier or unrecognized builds,
   hidden helpers and sessions without a faithful reload keep the fallback policy.
   Archiving provider-backed history takes an offline snapshot before releasing

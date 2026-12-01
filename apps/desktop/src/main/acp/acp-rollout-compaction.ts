@@ -50,7 +50,6 @@ export async function compactAntigravityRollouts(
       // name belongs to this migration. Other files, including archives, stay put.
       await fs.promises.rm(temporary, { force: true });
       if (!before?.isFile()) continue;
-      let changed = false;
       let malformed = false;
       async function* compactLines() {
         for await (const line of readAcpRolloutLines(file)) {
@@ -64,20 +63,29 @@ export async function compactAntigravityRollouts(
           if (record?.type === "update" && record.update && typeof record.update === "object") {
             const update = compactAcpRolloutUpdate(BACKEND, record.update);
             if (update !== record.update) {
-              changed = true;
-              yield `${JSON.stringify({ ...record, update })}\n`;
+              yield { text: `${JSON.stringify({ ...record, update })}\n`, changed: true };
               continue;
             }
           }
-          yield `${line}\n`;
+          yield { text: `${line}\n`, changed: false };
         }
       }
       try {
-        await pipeline(Readable.from(compactLines()), fs.createWriteStream(temporary, {
+        // Retrying a partially completed pass must need no scratch space
+        // for files already compacted. Stop the probe at the first change.
+        let changed = false;
+        for await (const record of compactLines()) {
+          if (record.changed) { changed = true; break; }
+        }
+        if (malformed) { skipped += 1; continue; }
+        if (!changed) continue;
+        async function* replacement() {
+          for await (const record of compactLines()) yield record.text;
+        }
+        await pipeline(Readable.from(replacement()), fs.createWriteStream(temporary, {
           flags: "wx", mode: Number(before.mode & 0o777n), flush: true,
         }));
         if (malformed) { skipped += 1; continue; }
-        if (!changed) continue;
         const size = (await fs.promises.stat(temporary, { bigint: true })).size;
         if (size >= before.size) continue;
         if (!commitIfExclusive(() => {

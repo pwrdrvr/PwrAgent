@@ -1,8 +1,8 @@
-import { appendFileSync } from "node:fs";
+import nodeFs, { appendFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { compactAntigravityRollouts } from "../acp/acp-rollout-compaction";
 import { readAcpFileEdit } from "../acp/acp-file-edit";
 
@@ -56,6 +56,27 @@ it.each(["quiet", "append", "other owner"])("atomically compacts the old diff an
     expect(await fs.readFile(corrupt, "utf8")).toBe(body + "{broken\n");
     expect(await compactAntigravityRollouts(root, admitted)).toEqual({ bytesBefore: 0, bytesAfter: 0, skipped: 1, complete: true });
   } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it("opens no scratch file for an unchanged rollout", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "acp-compaction-"));
+  const session = path.join(root, "acp_antigravity", "one");
+  await fs.mkdir(session, { recursive: true });
+  await fs.writeFile(path.join(session, "rollout.jsonl"), JSON.stringify({
+    type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Legacy reply" } },
+  }) + "\n");
+  const writes = vi.spyOn(nodeFs, "createWriteStream").mockImplementation(() => {
+    throw Object.assign(new Error("disk quota exhausted"), { code: "ENOSPC" });
+  });
+  try {
+    expect(await compactAntigravityRollouts(root, () => false)).toEqual({
+      bytesBefore: 0, bytesAfter: 0, skipped: 0, complete: true,
+    });
+    expect(writes).not.toHaveBeenCalled();
+  } finally {
+    writes.mockRestore();
     await fs.rm(root, { recursive: true, force: true });
   }
 });

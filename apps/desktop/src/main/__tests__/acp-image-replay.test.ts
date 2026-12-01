@@ -69,16 +69,31 @@ describe("ACP image storage and session/load replay integration", () => {
     expect(readPayload).not.toHaveBeenCalled();
   });
 
-  it.each(["parts", "outcome", "split", "omitted", "mixed rollout"] as const)("keeps durable prompt history when replay echoes %s", async (variant) => {
+  it.each(["parts", "outcome", "split", "three blocks", "omitted", "image only", "retry", "mixed rollout"] as const)("keeps durable prompt history when replay echoes %s", async (variant) => {
     const sessionId = "durable-prompt";
     const started = 1_795_600_000_000;
-    const parts = [{ type: "text" as const, text: "First\nSecond" }];
+    const blocks = variant === "three blocks" ? ["First", "Second", "Third"] : ["First", "Second"];
+    const parts = [{ type: "text" as const, text: blocks.join("\n") }];
     const records: AcpRolloutRecord[] = [];
     const save = (receivedAt: number, update: Record<string, unknown>) =>
       records.push({ type: "update", receivedAt, update });
     if (variant === "omitted") {
       save(started - 200, { kind: "pwragent_user_prompt", turnId: "rejected", prompt: "Rejected before replay" });
       save(started - 100, { kind: "pwragent_turn_failed", turnId: "rejected", error: "Rejected" });
+    }
+    if (variant === "image only") {
+      save(started - 200, {
+        kind: "pwragent_user_prompt", turnId: "image", prompt: "", pwragentAntigravityProviderHistory: true,
+        parts: [{ type: "image", url: "file:///saved.png", alt: "saved.png" }],
+      });
+      save(started - 100, { kind: "turn_finished", turnId: "image", stopReason: "cancelled" });
+    }
+    if (variant === "retry") {
+      for (const [turnId, at] of [["rejected", started - 400], ["retry", started - 200]] as const) {
+        save(at, { kind: "pwragent_user_prompt", turnId, prompt: "Retry me", pwragentAntigravityProviderHistory: true });
+        save(at + 100, turnId === "rejected"
+          ? { kind: "pwragent_turn_failed", turnId, error: "Rejected" } : { kind: "turn_finished", turnId });
+      }
     }
     const legacyTool = {
       sessionUpdate: "tool_call", toolCallId: "legacy", kind: "execute", title: "Legacy tool",
@@ -97,7 +112,16 @@ describe("ACP image storage and session/load replay integration", () => {
     const request = transport.request.bind(transport);
     transport.request = async (method, params, timeoutMs) => {
       if (method !== "session/load") return await request(method, params, timeoutMs);
-      for (const text of variant === "split" ? ["First", "Second"] : [parts[0]!.text]) {
+      if (variant === "image only" || variant === "retry") {
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: variant === "image only" ? "Attached image filename: saved.png" : "Retry me" },
+        });
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Earlier reply" },
+        });
+      }
+      for (const text of variant === "split" || variant === "three blocks" ? blocks : [parts[0]!.text]) {
         transport.emitSessionUpdate(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       }
       transport.emitSessionUpdate(sessionId, {
@@ -126,7 +150,7 @@ describe("ACP image storage and session/load replay integration", () => {
         expect(apply.mock.calls.filter(([{ update }]) => retainedUpdates.has(update))).toHaveLength(records.length);
       }
       const user = replay.messages.find(({ text }) => text === parts[0]!.text);
-      const reply = replay.entries.find((entry) => entry.type === "message" && entry.role === "assistant");
+      const reply = replay.entries.find((entry) => entry.type === "message" && entry.role === "assistant" && entry.text === "Reply");
       switch (variant) {
         case "mixed rollout":
           expect(replay.entries.filter(({ type }) => type === "activity")).toEqual([]);
@@ -138,9 +162,22 @@ describe("ACP image storage and session/load replay integration", () => {
             id: "recorded", status: "interrupted", startedAt: started, completedAt: started + 300, durationMs: 300,
           });
           break;
+        case "three blocks":
         case "split":
           expect(reply?.turn?.id).toBe("recorded");
           expect(user?.id).toBe("user:recorded");
+          break;
+        case "image only":
+          expect(replay.messages.filter(({ role, text }) => role === "user" && !text))
+            .toMatchObject([{ id: "user:image", createdAt: started - 200 }]);
+          expect(replay.entries.find((entry) => entry.type === "message" && entry.text === "Earlier reply")?.turn)
+            .toMatchObject({ id: "image", status: "interrupted" });
+          expect(reply?.turn?.id).toBe("recorded");
+          break;
+        case "retry":
+          expect(replay.entries.find(({ id }) => id === "user:rejected")?.turn?.status).toBe("failed");
+          expect(user?.createdAt).toBe(started);
+          expect(reply?.turn?.id).toBe("recorded");
           break;
         case "omitted":
           expect(replay.messages.map(({ text }) => text)).toEqual(["Rejected before replay", "First\nSecond", "Reply"]);
@@ -196,7 +233,6 @@ describe("ACP image storage and session/load replay integration", () => {
       expect(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(!sparse);
       expect(updates.some(({ update }) => update.sessionUpdate === "future_provider_file_snapshot")).toBe(!sparse);
       expect(updates.some(({ update }) => update.kind === "pwragent_user_prompt")).toBe(true);
-      if (!loadSession) return;
       await first.dispose();
       const cold = makeClient();
       try {
@@ -232,6 +268,12 @@ describe("ACP image storage and session/load replay integration", () => {
             const reopened = await openArchive();
             expect(page.messages.map(({ text }) => text)).toEqual(["Local prompt", "Provider reply"]);
             expect(reopened.entries).toBe(archived.entries);
+            restarted.persistSyntheticAssistantMessage({
+              backend: "acp:antigravity", sessionId: session.sessionId, messageId: "late-monitor",
+              source: "pwragent_task_monitor", receivedAt: archivedAt + 1, text: "Monitor finished",
+            });
+            const updated = await openArchive();
+            expect(updated.messages.map(({ text }) => text)).toEqual(["Local prompt", "Provider reply", "Monitor finished"]);
             expect(readFileSpy.mock.calls.filter(([file]) => path.basename(String(file)) === `archive-${archivedAt}.json`))
               .toHaveLength(1);
           } finally {

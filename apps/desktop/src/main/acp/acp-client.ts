@@ -948,7 +948,9 @@ export class AcpAgentClient {
   }
 
   supportsSessionLoad(): boolean {
-    return acpRuntimeSupportsSessionLoad(this.runtimeCapabilities);
+    // Antigravity 1.5.19+ owns its history. Try the wire method even if
+    // its capability advertisement disagrees with the known replay contract.
+    return this.antigravityReplayStorageSupported || acpRuntimeSupportsSessionLoad(this.runtimeCapabilities);
   }
 
   supportsSessionResume(): boolean {
@@ -976,8 +978,9 @@ export class AcpAgentClient {
       && acpRuntimeSupportsProviders(this.runtimeCapabilities);
   }
 
-  supportsArchivedSessionRestore(): boolean {
-    return this.archiveRestoreSupported;
+  supportsArchivedSessionRestore(options?: { attemptingRestore: true }): boolean {
+    return this.archiveRestoreSupported
+      || (options?.attemptingRestore === true && this.antigravityReplayStorageSupported);
   }
 
   /** Authenticate with the agent using an advertised auth method id. */

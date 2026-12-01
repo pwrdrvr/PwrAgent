@@ -3,7 +3,7 @@ import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { AcpAgentClient, type AcpJsonRpcTransport } from "../src/main/acp/acp-client.js";
 import { sameAcpVisibleHistory } from "../src/main/acp/acp-history-parity.js";
 import { AcpStdioJsonRpcTransport } from "../src/main/acp/acp-stdio-transport.js";
-import { mergeAcpSyntheticHistory } from "../src/main/acp/acp-workspace-history.js";
+import { addAcpSyntheticArchivePositions, mergeAcpSyntheticHistory } from "../src/main/acp/acp-workspace-history.js";
 import {
   type AcpRolloutRecord,
   isAcpClientTerminalSnapshot,
@@ -28,9 +28,11 @@ export async function verifyAntigravityRolloutReplay(
   const baseline = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions(session.backendId, session.cwd));
   const synthetic = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions(session.backendId, session.cwd));
   const retained: AcpRolloutRecord[] = [];
+  const positions = new Map<string, string | null>();
   let removed = false;
   for (const record of records) {
     const normalizer = isPwrAgentSyntheticAcpUpdate(record.update) ? synthetic : baseline;
+    if (normalizer === synthetic) addAcpSyntheticArchivePositions(record.update, positions);
     if (isAcpClientTerminalSnapshot(record)) {
       retained.push(record);
       const toolCallId = readAcpToolCallId(record.update);
@@ -71,8 +73,8 @@ export async function verifyAntigravityRolloutReplay(
     if (!client.didSessionLoadReplayHistory(session.sessionId)) return undefined;
     const syntheticReplay = synthetic.replay();
     return sameAcpVisibleHistory(
-      mergeAcpSyntheticHistory(original, syntheticReplay),
-      mergeAcpSyntheticHistory(actual, syntheticReplay),
+      mergeAcpSyntheticHistory(original, syntheticReplay, positions),
+      mergeAcpSyntheticHistory(actual, syntheticReplay, positions),
     ) ? retained : undefined;
   } finally {
     await client.dispose();
