@@ -65,4 +65,9 @@ describe("thread checkout identity", () => {
     const missing = path.join(root, "missing", "..", "gone");
     expect(await resolveThreadCheckoutIdentity(missing)).toBe(path.join(root, "gone"));
   });
+
+  it("preserves a missing worktree's own identity under an aliased parent checkout", async () => {
+    const suffix = path.join("missing", "worktree");
+    expect(await resolveThreadCheckoutIdentity(path.join(root, "link", suffix))).toBe(path.join(repo, suffix));
+  });
 });

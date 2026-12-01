@@ -201,6 +201,10 @@ const ADMITTED_TURN_PRUNE_MINIMUM = 64;
 // brief collection window once per batch, never once per active checkout.
 const RECOVERY_CHECKOUT_SCAN_WINDOW_MS = 5;
 type CheckoutIdentityResolver = (cwd: string) => Promise<string>;
+type CheckoutOccupantRequest = {
+  ignore?: string;
+  result: PromiseWithResolvers<string | undefined>;
+};
 
 /**
  * Registry-owned state and operations the workspace service reads. The
@@ -331,29 +335,30 @@ export class ThreadWorkspaceService {
 
   private readonly resolveCheckoutIdentity: CheckoutIdentityResolver;
   private readonly scheduleRecoveryCheckoutScan: (start: () => void) => void;
-  private pendingRecoveryCheckoutScan?: Promise<CheckoutIdentityResolver>;
+  private pendingRecoveryCheckoutScan?: Map<string, CheckoutOccupantRequest>;
 
   /**
    * Only reservations already holding their targets when this batch starts
-   * can share observations. Later reservations get fresh reads even while
-   * this batch is still scanning. Busy and waiter checks stay per reservation.
+   * can share a scan. Later reservations get fresh reads even while this
+   * batch is still scanning.
    */
-  private recoveryCheckoutScan(): Promise<CheckoutIdentityResolver> {
-    if (this.pendingRecoveryCheckoutScan) return this.pendingRecoveryCheckoutScan;
-    const ready = Promise.withResolvers<CheckoutIdentityResolver>();
-    this.pendingRecoveryCheckoutScan = ready.promise;
-    this.scheduleRecoveryCheckoutScan(() => {
-      this.pendingRecoveryCheckoutScan = undefined;
-      const reads = new Map<string, Promise<string>>();
-      ready.resolve((cwd) => {
-        const existing = reads.get(cwd);
-        if (existing) return existing;
-        const read = this.resolveCheckoutIdentity(cwd);
-        reads.set(cwd, read);
-        return read;
+  private checkoutOccupant(checkout: string, ignore: string | undefined, batch: boolean): Promise<string | undefined> {
+    const result = Promise.withResolvers<string | undefined>();
+    if (batch && this.pendingRecoveryCheckoutScan) {
+      this.pendingRecoveryCheckoutScan.set(checkout, { ignore, result });
+      return result.promise;
+    }
+    const requests = new Map([[checkout, { ignore, result }]]);
+    if (batch) {
+      this.pendingRecoveryCheckoutScan = requests;
+      this.scheduleRecoveryCheckoutScan(() => {
+        this.pendingRecoveryCheckoutScan = undefined;
+        void this.scanCheckoutOccupants(requests, new Map());
       });
-    });
-    return ready.promise;
+    } else {
+      void this.scanCheckoutOccupants(requests);
+    }
+    return result.promise;
   }
 
   /**
@@ -624,9 +629,8 @@ export class ThreadWorkspaceService {
       }
     };
     try {
-      const resolveCheckout = batchRecoveryScan ? await this.recoveryCheckoutScan() : this.resolveCheckoutIdentity;
       for (const checkout of held) {
-        const occupant = await this.checkoutOccupant(checkout, ignore, resolveCheckout);
+        const occupant = await this.checkoutOccupant(checkout, ignore, batchRecoveryScan);
         if (occupant) {
           release();
           return { refused: true, occupant };
@@ -711,35 +715,54 @@ export class ThreadWorkspaceService {
   }
 
   /**
-   * The key of a thread whose turn runs, starts or dispatches in `checkout`:
+   * Finds threads whose turns run, start or dispatch in the held checkouts:
    * threads admitted here, and threads with a turn this owner registered or
    * the provider reports, which covers turns that never passed admission.
    * A start waiting for this checkout's release is not running.
    */
-  private async checkoutOccupant(
-    checkout: string,
-    ignore: string | undefined,
-    resolveCheckout: CheckoutIdentityResolver,
-  ): Promise<string | undefined> {
-    const host = this.host();
-    const candidates = new Map(this.admittedTurnThreads);
-    for (const identity of this.context.turnState.threadsWithObservedTurns()) {
-      candidates.set(buildThreadIdentityKey(identity.backend, identity.threadId), identity);
-    }
-    for (const [threadKey, identity] of candidates) {
-      if (threadKey === ignore) continue;
-      if (!this.threadTurnBusy(identity)) {
-        this.admittedTurnThreads.delete(threadKey);
-        continue;
+  private async scanCheckoutOccupants(
+    requests: Map<string, CheckoutOccupantRequest>,
+    reads?: Map<string, Promise<string>>,
+  ): Promise<void> {
+    try {
+      const resolveCheckout = reads ? (cwd: string) => {
+        const existing = reads.get(cwd);
+        if (existing) return existing;
+        const read = this.resolveCheckoutIdentity(cwd);
+        reads.set(cwd, read);
+        return read;
+      } : this.resolveCheckoutIdentity;
+      const host = this.host();
+      const candidates = new Map(this.admittedTurnThreads);
+      for (const identity of this.context.turnState.threadsWithObservedTurns()) {
+        candidates.set(buildThreadIdentityKey(identity.backend, identity.threadId), identity);
       }
-      // Waiters are counted per start: a thread whose turn runs, or with
-      // another start past admission, still occupies its checkout.
-      const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
-      if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
-        && waiting >= host.threadStarts.pendingCount(identity)) continue;
-      if (await this.busyThreadCheckout(identity, resolveCheckout) === checkout) return threadKey;
+      let ignore = requests.size === 1 ? requests.values().next().value?.ignore : undefined;
+      for (const [threadKey, identity] of candidates) {
+        if (threadKey === ignore) continue;
+        if (!this.threadTurnBusy(identity)) {
+          this.admittedTurnThreads.delete(threadKey);
+          continue;
+        }
+        // Waiters are counted per start: a thread whose turn runs, or with
+        // another start past admission, still occupies its checkout.
+        const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
+        if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
+          && waiting >= host.threadStarts.pendingCount(identity)) continue;
+        const checkout = await this.busyThreadCheckout(identity, resolveCheckout);
+        if (checkout === undefined) continue;
+        const request = requests.get(checkout);
+        if (!request || request.ignore === threadKey) continue;
+        // A refusal can release its target while the remaining scans continue.
+        requests.delete(checkout);
+        request.result.resolve(threadKey);
+        if (requests.size === 0) return;
+        if (requests.size === 1) ignore = requests.values().next().value?.ignore;
+      }
+      for (const { result } of requests.values()) result.resolve(undefined);
+    } catch (error) {
+      for (const { result } of requests.values()) result.reject(error);
     }
-    return undefined;
   }
 
   private threadTurnBusy(identity: { backend: AppServerBackendKind; threadId: string }): boolean {

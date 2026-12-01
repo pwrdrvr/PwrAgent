@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -31,8 +31,9 @@ function ownerFixture({
 } = { scheduleRecoveryCheckoutScan: queueMicrotask }) {
   const directories = new Map<string, LinkedDirectorySummary>();
   const unlisted = new Set<string>();
+  const getThreadOverlayState = vi.fn(async (_request: { threadId: string }) => undefined);
   const context = registryContextStandIn({ overlayStore: {
-    getThreadOverlayState: async () => undefined,
+    getThreadOverlayState,
   } });
   const summary = ({ threadId }: { threadId: string }) => {
     const directory = directories.get(threadId);
@@ -99,6 +100,7 @@ function ownerFixture({
     service,
     resolveCheckoutIdentity,
     findThreadForWorkspaceHandoff,
+    getThreadOverlayState,
     close: () => queue.close(),
     addLocalThread(threadId: string, cwd: string, listed = true) {
       directories.set(threadId, { id: threadId, kind: "local", label: threadId, path: cwd });
@@ -132,10 +134,13 @@ async function countRecoveries(kind: Recovery, turns: number, recoveries: number
     for (let batch = 0; batch < 2; batch += 1) {
       owner.resolveCheckoutIdentity.mockClear();
       owner.findThreadForWorkspaceHandoff.mockClear();
+      owner.getThreadOverlayState.mockClear();
       await Promise.all(Array.from({ length: recoveries }, (_, i) => owner.recover(kind, `recovery-${batch}-${i}`)));
       batches.push({
         identityReads: owner.resolveCheckoutIdentity.mock.calls.length,
         fallbackReads: owner.findThreadForWorkspaceHandoff.mock.calls.length,
+        activeOverlayReads: owner.getThreadOverlayState.mock.calls
+          .filter(([request]) => request.threadId.startsWith("live-")).length,
       });
     }
     return batches;
@@ -146,11 +151,11 @@ async function countRecoveries(kind: Recovery, turns: number, recoveries: number
 
 // Independent recoveries arriving together need one identity read per live
 // checkout and one per recovery target, with fresh reads in the next batch.
-it.each(["move to main", "recreate"] as const)("bounds the checkout identity work for concurrent %s recoveries", async (kind) => {
+it.each(["move to main", "recreate"] as const)("scans active threads once for concurrent %s recoveries", async (kind) => {
   const counts = await countRecoveries(kind, 2, 2);
   expect(counts).toEqual([
-    { identityReads: 4, fallbackReads: 0 },
-    { identityReads: 4, fallbackReads: 0 },
+    { identityReads: 4, fallbackReads: 0, activeOverlayReads: 2 },
+    { identityReads: 4, fallbackReads: 0, activeOverlayReads: 2 },
   ]);
 });
 
@@ -195,17 +200,96 @@ it.each(["move to main", "recreate"] as const)("bounds concurrent %s identity re
     await recoveries;
     const activeReads = owner.resolveCheckoutIdentity.mock.calls.filter(([cwd]) => cwd.startsWith(active + path.sep));
     expect(activeReads).toHaveLength(live.length);
+    expect(owner.getThreadOverlayState.mock.calls.filter(([request]) => live.includes(request.threadId)))
+      .toHaveLength(live.length);
   } finally {
     owner.close();
     await rm(root, { recursive: true, force: true });
   }
 });
 
-it("counts unlisted-thread fallback calls separately from checkout identity reads", async () => {
+it("looks up each unlisted active thread once per recovery batch", async () => {
   expect(await countRecoveries("recreate", 2, 2, false)).toEqual([
-    { identityReads: 4, fallbackReads: 4 },
-    { identityReads: 4, fallbackReads: 4 },
+    { identityReads: 4, fallbackReads: 2, activeOverlayReads: 4 },
+    { identityReads: 4, fallbackReads: 2, activeOverlayReads: 4 },
   ]);
+});
+
+// One unlisted turn occupies the first target. Its refusal must neither
+// repeat the fallback lookup nor refuse the two independent targets.
+it("shares an unlisted busy thread lookup across a mixed-outcome batch", async () => {
+  const owner = ownerFixture();
+  try {
+    owner.addLocalThread("live-occupied", path.join("/", "worktree", "occupied"), false);
+    await owner.start("live-occupied");
+    const results = await Promise.allSettled(
+      ["occupied", "independent-a", "independent-b"].map((threadId) => owner.recover("recreate", threadId)),
+    );
+    expect(results).toMatchObject([
+      { status: "rejected", reason: { message: "Another thread is using this checkout. Wait for it to finish, then try again." } },
+      { status: "fulfilled", value: { status: "recreated" } },
+      { status: "fulfilled", value: { status: "recreated" } },
+    ]);
+    expect(owner.findThreadForWorkspaceHandoff).toHaveBeenCalledOnce();
+  } finally {
+    owner.close();
+  }
+});
+
+it("refuses the busy checkout while the rest of its batch still scans", async () => {
+  const busyCheckout = path.join("/", "worktree", "occupied");
+  const slowCheckout = path.join("/", "live", "slow");
+  const startedSlowRead = Promise.withResolvers<void>();
+  const finishSlowRead = Promise.withResolvers<void>();
+  const owner = ownerFixture({
+    scheduleRecoveryCheckoutScan: (start) => { setImmediate(start); },
+    resolve: async (cwd) => {
+      if (cwd === slowCheckout) {
+        startedSlowRead.resolve();
+        await finishSlowRead.promise;
+      }
+      return cwd;
+    },
+  });
+  try {
+    owner.addLocalThread("live-occupied", busyCheckout);
+    await owner.start("live-occupied");
+    owner.addLocalThread("live-slow", slowCheckout);
+    await owner.start("live-slow");
+    const refused = vi.fn();
+    const occupied = expect(owner.recover("move to main", "occupied")).rejects.toThrow(
+      "Another thread is using this checkout.",
+    ).then(refused);
+    const independent = owner.recover("recreate", "independent");
+    const finished = Promise.all([occupied, independent]);
+    void finished.catch(() => {});
+    await startedSlowRead.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(refused).toHaveBeenCalledOnce();
+    finishSlowRead.resolve();
+    const [, recovered] = await finished;
+    expect(recovered).toMatchObject({ status: "recreated" });
+  } finally {
+    finishSlowRead.resolve();
+    owner.close();
+  }
+});
+
+it.each(["move to main", "recreate"] as const)("refuses %s while a live turn names the missing worktree through a symlink", async (kind) => {
+  const root = await mkdtemp(path.join(tmpdir(), "pwragent-missing-worktree-alias-"));
+  const owner = ownerFixture({ root, resolve: resolveThreadCheckoutIdentity });
+  try {
+    const worktreeRoot = path.join(root, "worktree");
+    const alias = path.join(root, "alias");
+    await mkdir(worktreeRoot);
+    await symlink(worktreeRoot, alias, "junction");
+    owner.addLocalThread("live-occupied", path.join(alias, "lost"));
+    await owner.start("live-occupied");
+    await expect(owner.recover(kind, "lost")).rejects.toThrow("Another thread is using this checkout.");
+  } finally {
+    owner.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 it("observes newly initialized Git metadata while an older scan is still reading", async () => {
