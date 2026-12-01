@@ -40,38 +40,55 @@ describe.skipIf(process.platform !== "win32")("Windows maintenance allocation OS
   const execute = promisify(execFile);
   const signal = () => new AbortController().signal;
   const options = { helperPath: inject("nativeHelperFixtures").maintenanceAllocation!.relay };
+  const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+
+  async function queryAllocations(root: string, paths: string[]): Promise<number[]> {
+    const manifest = path.join(root, "oracle.json");
+    await writeFile(manifest, JSON.stringify(paths));
+    const oracle = fileURLToPath(new URL("./fixtures/windows-allocation-oracle.ps1", import.meta.url));
+    const { stdout } = await execute(path.join(system, "WindowsPowerShell/v1.0/powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oracle, "-Manifest", manifest],
+      { timeout: 30_000, maxBuffer: 8192, windowsHide: true });
+    const allocations = JSON.parse(stdout.trim()) as number[];
+    expect(allocations).toHaveLength(paths.length);
+    expect(allocations.every((bytes) => Number.isSafeInteger(bytes) && bytes >= 0)).toBe(true);
+    return allocations;
+  }
+
+  it("matches native allocation for an NTFS-compressed file", async () => {
+    // Hosted Windows runners put TEMP on ReFS. The user profile is on the NTFS system volume.
+    const root = await mkdtemp(path.join(process.env.LOCALAPPDATA ?? os.homedir(), "maintenance-compression-"));
+    try {
+      const file = path.join(root, "compressed");
+      const payload = Buffer.alloc(256 * 1024, 42);
+      await writeFile(file, payload);
+      const { stdout } = await execute(path.join(system, "compact.exe"), ["/C", file]);
+      const [allocatedBytes] = await queryAllocations(root, [file]);
+      expect(allocatedBytes, stdout).toBeLessThan(payload.length);
+      expect(await measureMaintenanceAllocation(file, signal(), options)).toEqual({ allocatedBytes });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
   // The OS owns the answer. Known unique files are queried independently;
   // the production walk must match them, across both APIs and overlapping roots.
-  it("matches native allocation for resident, ordinary, sparse and compressed files without following junctions", async () => {
+  it("matches native allocation for resident, ordinary and sparse files without following junctions", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "maintenance-allocation-"));
     try {
       const checkout = path.join(root, "checkout-雪");
       const nested = path.join(checkout, "nested");
       await mkdir(nested, { recursive: true });
-      const files = ["empty", "tiny", "ordinary", "sparse", "compressed"].map((name) => path.join(nested, name));
-      await Promise.all([0, 1, 8193, 0, 256 * 1024].map((size, index) => writeFile(files[index]!, Buffer.alloc(size, 42))));
-      const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+      const files = ["empty", "tiny", "ordinary", "sparse"].map((name) => path.join(nested, name));
+      await Promise.all([0, 1, 8193, 0].map((size, index) => writeFile(files[index]!, Buffer.alloc(size, 42))));
       await execute(path.join(system, "fsutil.exe"), ["sparse", "setflag", files[3]!]);
       const sparse = await open(files[3]!, "r+");
       try { await sparse.truncate(16 * 1024 * 1024); } finally { await sparse.close(); }
-      await execute(path.join(system, "compact.exe"), ["/C", "/I", "/Q", files[4]!]);
       await link(files[2]!, path.join(checkout, "hardlink"));
       const outside = path.join(root, "outside");
       await mkdir(outside);
       await writeFile(path.join(outside, "external"), Buffer.alloc(1024 * 1024));
 
-      const manifest = path.join(root, "oracle.json");
-      await writeFile(manifest, JSON.stringify([...files, checkout, nested]));
-      const oracle = fileURLToPath(new URL("./fixtures/windows-allocation-oracle.ps1", import.meta.url));
-      const { stdout } = await execute(path.join(system, "WindowsPowerShell/v1.0/powershell.exe"),
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oracle, "-Manifest", manifest],
-        { timeout: 30_000, maxBuffer: 8192, windowsHide: true });
-      const allocations = JSON.parse(stdout.trim()) as number[];
-      expect(allocations).toHaveLength(files.length + 2);
-      expect(allocations.every((bytes) => Number.isSafeInteger(bytes) && bytes >= 0)).toBe(true);
+      const allocations = await queryAllocations(root, [...files, checkout, nested]);
       expect(allocations[3]).toBeLessThan((await lstat(files[3]!)).size);
-      expect(allocations[4]).toBeLessThan((await lstat(files[4]!)).size);
       const total = allocations.reduce((sum, bytes) => sum + bytes, 0);
       expect(await measureMaintenanceAllocationPaths(files, signal(), options))
         .toEqual({ allocatedBytes: allocations.slice(0, files.length).reduce((sum, bytes) => sum + bytes, 0) });
