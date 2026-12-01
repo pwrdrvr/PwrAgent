@@ -135,10 +135,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     const antigravityBillingDetector = getAntigravityBillingDetector();
     unregisterAntigravityAutomationRule = registerProviderAutomationConditionalRule(
       "acp:antigravity",
-      createAntigravityAutomationPolicyRule({
-        getBillingStatus: () => antigravityBillingDetector.getStatus(),
-        getAttestation: () => service.resolveAntigravityApiBillingAttestation(),
-      }),
+      createAntigravityAutomationPolicyRule(),
     );
     const announceRuntimeChange = (): void => {
       for (const webContents of subscribersForChannel(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL)) {

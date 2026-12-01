@@ -6,6 +6,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ManagedRuntimeProgressReporter } from "../managed-runtime-progress";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { readAcpClientInfo } from "./acp-client-info.js";
 import { extract } from "tar";
 import { getMainLogger } from "../log.js";
 import {
@@ -330,6 +331,7 @@ async function verifyRuntime(
   try {
     const result = await transport.request("initialize", {
       protocolVersion: 1,
+      clientInfo: readAcpClientInfo(),
       clientCapabilities: {},
     }) as { protocolVersion?: unknown; agentInfo?: { name?: unknown; version?: unknown } } | null;
     if (result?.protocolVersion !== 1

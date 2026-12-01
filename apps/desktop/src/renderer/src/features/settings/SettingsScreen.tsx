@@ -1830,19 +1830,6 @@ function SettingsSectionBody(props: {
           models: { providerAutomationPolicies },
         });
       }}
-      onSaveAntigravityCompliance={async (update) => {
-        return await props.settings.writeConfig({
-          acpAgents: {
-            antigravity: {
-              automationRestrictionDisabled: update.automationRestrictionDisabled,
-              apiBillingAttestation: update.apiBillingAttestation,
-            },
-          },
-          ...(update.policies
-            ? { models: { providerAutomationPolicies: update.policies } }
-            : {}),
-        });
-      }}
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
         return await props.settings.writeConfig({ models: { usageAccountGroups } });
       }}

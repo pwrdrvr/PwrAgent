@@ -104,7 +104,6 @@ import type {
   DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
 import type {
-  AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
 } from "@pwragent/shared/antigravity-billing";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
@@ -4100,57 +4099,6 @@ export class DesktopSettingsService {
       this.readModelsConfig().providerAutomationPolicies
       ?? EMPTY_PROVIDER_AUTOMATION_POLICIES
     );
-  }
-
-  resolveAntigravityApiBillingAttestation(): AntigravityApiBillingAttestation | undefined {
-    return (
-      this.configStore.read("providers").antigravity.configured.apiBillingAttestation
-      ?? this.resolveProviderAutomationPolicies()["acp:antigravity"]?.attestation
-    );
-  }
-
-  /**
-   * Automatically re-enable Antigravity's automated-invocation restriction and
-   * clear any prior API-rate attestation after a fresh Google OAuth sign-in.
-   */
-  async reLockAntigravityAutomationRestriction(): Promise<boolean> {
-    // Reload from disk through configStore first so a recent cross-window write
-    // cannot slip past a file watcher that is still catching up.
-    this.configStore.reloadFromDisk("watch");
-    const current = this.readConfig().config;
-    const policies = normalizeProviderAutomationPolicies(
-      current.models?.providerAutomationPolicies,
-    );
-    const antigravityPolicy = policies["acp:antigravity"];
-    const wasDisabled =
-      current.acpAgents?.antigravity?.automationRestrictionDisabled === true
-      || antigravityPolicy?.mode === "allow"
-      || Boolean(current.acpAgents?.antigravity?.apiBillingAttestation)
-      || Boolean(antigravityPolicy?.attestation);
-    if (!wasDisabled) {
-      return false;
-    }
-    const nextPolicies: ProviderAutomationPolicyTable = { ...policies };
-    if (antigravityPolicy?.mode === "require_human_dispatch") {
-      nextPolicies["acp:antigravity"] = {
-        provider: "acp:antigravity",
-        mode: "require_human_dispatch",
-      };
-    } else {
-      delete nextPolicies["acp:antigravity"];
-    }
-    await this.writeConfigPatchTargeted({
-      acpAgents: {
-        antigravity: {
-          automationRestrictionDisabled: false,
-          apiBillingAttestation: null,
-        },
-      },
-      models: {
-        providerAutomationPolicies: nextPolicies,
-      },
-    });
-    return true;
   }
 
   private buildProviderAutomationStatuses(

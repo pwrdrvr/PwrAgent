@@ -91,22 +91,8 @@ function replayTomlPolicySequence(commands: readonly ConfigPolicyCommand[]): voi
       const next: Record<string, DesktopProviderAutomationPolicyEntry> =
         cmd.kind === "clear_all" ? {} : { ...expected };
       if (cmd.kind === "set") {
-        // PWR-271 enforces API-rate attestation for acp:antigravity `allow`
-        // mode and strips attestation when acp:antigravity leaves `allow`.
-        const requiresAntigravityAttestation =
-          cmd.provider === "acp:antigravity" && cmd.mode === "allow" && !cmd.attested;
-        if (requiresAntigravityAttestation) {
-          next[cmd.provider] = {
-            provider: cmd.provider,
-            mode: cmd.mode,
-          };
-          expect(() =>
-            applyDesktopSettingsPatch(configPath, {
-              models: { providerAutomationPolicies: next },
-            }),
-          ).toThrow(/Confirm API-rate billing/i);
-          continue;
-        }
+        // Preserve legacy Antigravity metadata cleanup, without requiring an
+        // API-billing attestation for supported harness invocation.
         const effectiveAttested =
           cmd.provider === "acp:antigravity" && cmd.mode !== "allow"
             ? false
@@ -164,6 +150,13 @@ describe("PWR-270 model-based bug hunt & scaling audit", () => {
         attested: false,
         policyVersion: 1,
       },
+    ]);
+  });
+
+  it("allows an unattested Antigravity override followed by clearing policies", () => {
+    replayTomlPolicySequence([
+      { kind: "set", provider: "acp:antigravity", mode: "allow", attested: false, policyVersion: 1 },
+      { kind: "clear_all" },
     ]);
   });
 

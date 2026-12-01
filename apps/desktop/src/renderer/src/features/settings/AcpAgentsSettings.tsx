@@ -1,5 +1,4 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { isValidAntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type {
   DesktopSettingsSnapshot,
@@ -21,7 +20,7 @@ import {
   ToggleField,
 } from "./SettingsLayout";
 import { SettingsCopyValue } from "./SettingsCopyValue";
-import { AntigravitySetup, type AntigravityComplianceUpdate } from "./AntigravitySetup";
+import { AntigravitySetup } from "./AntigravitySetup";
 import { GrokSetup } from "./GrokSetup";
 import {
   acpManualPathFieldId,
@@ -85,11 +84,7 @@ export function AcpAgentsSettings(props: {
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
   ) => Promise<boolean>;
-  /** Persist Antigravity's automated-invocation attestation and override state. */
-  onSaveAntigravityCompliance?: (
-    update: AntigravityComplianceUpdate,
-  ) => Promise<boolean>;
-  /** Optional provider-specific automation policy extension slot (used by PWR-271). */
+  /** Optional provider-specific automation policy extension slot. */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   /** The focused screen's other sections, shown between the Setup
    *  checklist and the agent's runtime details. Only with `only`. */
@@ -246,13 +241,7 @@ export function AcpAgentsSettings(props: {
             providerAutomationStatus={
               props.snapshot?.models?.providerAutomationStatus?.[entry.backendId]
             }
-            antigravitySnapshot={
-              entry.registryId === "antigravity"
-                ? props.snapshot?.acpAgents?.antigravity
-                : undefined
-            }
             onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
-            onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
             renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
             onSetupChanged={() => {
               void refresh(false);
@@ -385,12 +374,8 @@ function AcpAgentSection(props: {
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
   providerAutomationPolicies?: ProviderAutomationPolicyTable;
   providerAutomationStatus?: DesktopProviderAutomationStatus;
-  antigravitySnapshot?: DesktopSettingsSnapshot["acpAgents"]["antigravity"];
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
-  ) => Promise<boolean>;
-  onSaveAntigravityCompliance?: (
-    update: AntigravityComplianceUpdate,
   ) => Promise<boolean>;
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSetupChanged: () => void;
@@ -398,7 +383,6 @@ function AcpAgentSection(props: {
   const { entry, enabled } = props;
   const hasAntigravitySetup = entry.registryId === "antigravity" && Boolean(props.desktopApi?.antigravitySetup);
   const hasGrokSetup = entry.registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
-  const [antigravityGateOpen, setAntigravityGateOpen] = useState(false);
   const instances = entry.instances ?? [];
   const rejectedInstances = entry.rejectedInstances ?? [];
   const savedPath = props.cliPathSnapshot?.value ?? "";
@@ -520,27 +504,6 @@ function AcpAgentSection(props: {
             status={props.providerAutomationStatus}
             saving={props.saving}
             onSave={props.onSaveProviderAutomationPolicies}
-            onBeforeModeChange={
-              entry.backendId === "acp:antigravity"
-                ? (nextMode) => {
-                    if (nextMode !== "allow") return true;
-                    const attestation =
-                      props.antigravitySnapshot?.apiBillingAttestation
-                      ?? props.providerAutomationPolicies?.["acp:antigravity"]?.attestation
-                      ?? props.providerAutomationStatus?.attestation;
-                    // Persisting `mode: "allow"` in config.toml always requires
-                    // a valid API-rate attestation, even if the current session
-                    // detected API billing (because `inherit_policy` already
-                    // permits API billing for the current session without
-                    // persisting an unattested override across restarts).
-                    if (isValidAntigravityApiBillingAttestation(attestation)) {
-                      return true;
-                    }
-                    setAntigravityGateOpen(true);
-                    return false;
-                  }
-                : undefined
-            }
             renderProviderExtension={props.renderAutomationPolicyExtension}
           />
         ) : null}
@@ -648,19 +611,6 @@ function AcpAgentSection(props: {
                 desktopApi={props.desktopApi}
                 entry={entry}
                 onChanged={props.onSetupChanged}
-                automationRestrictionDisabled={
-                  props.antigravitySnapshot?.automationRestrictionDisabled
-                }
-                apiBillingAttestation={
-                  props.antigravitySnapshot?.apiBillingAttestation
-                }
-                billingStatus={props.antigravitySnapshot?.billingStatus}
-                providerAutomationPolicies={props.providerAutomationPolicies}
-                providerAutomationStatus={props.providerAutomationStatus}
-                saving={props.saving}
-                attestationGateOpen={antigravityGateOpen}
-                onAttestationGateOpenChange={setAntigravityGateOpen}
-                onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
               >
                 {detectedPathsField}
               </AntigravitySetup>

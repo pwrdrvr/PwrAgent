@@ -65,7 +65,6 @@ import {
   type AntigravityApiBillingAttestation,
 } from "@pwragent/shared/antigravity-billing";
 import { validateCodexConfigOverrides } from "./codex-config-overrides";
-import { requireAntigravityApiBillingAttestation } from "./antigravity-automation-safety";
 import { requireMessagingSafetyAcknowledgment } from "./messaging-safety";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
@@ -708,13 +707,6 @@ export function applyDesktopSettingsPatch(
     } else {
       requireMessagingSafetyAcknowledgment(acknowledgment?.acknowledgedAt);
     }
-  }
-  const touchesAntigravityAutomation =
-    patch.models?.providerAutomationPolicies !== undefined
-    || patch.acpAgents?.antigravity?.automationRestrictionDisabled !== undefined
-    || patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined;
-  if (touchesAntigravityAutomation) {
-    validateAntigravityAutomationPatch(patch, tables, readSavedTables);
   }
   if (next === source) {
     return { changed: false, text: source };
@@ -4401,53 +4393,6 @@ function isAntigravityCurrentlyAllowed(tables: TomlTables): boolean {
     return false;
   }
   return rawDisabled === true || rawPolicy?.mode === "allow";
-}
-
-function validateAntigravityAutomationPatch(
-  patch: DesktopSettingsConfigPatch,
-  currentTables: TomlTables,
-  readSavedTables: () => TomlTables,
-): void {
-  if (
-    patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined
-    && patch.acpAgents.antigravity.apiBillingAttestation !== null
-  ) {
-    requireAntigravityApiBillingAttestation(
-      patch.acpAgents.antigravity.apiBillingAttestation,
-    );
-  }
-  const savedTables = readSavedTables();
-  const savedDisabled = readBoolean(
-    savedTables["acp_agents.antigravity"]?.automation_restriction_disabled,
-  );
-  const savedPolicy = readProviderAutomationPolicies(
-    savedTables.models?.provider_automation_policies,
-  )?.["acp:antigravity"];
-  if (savedDisabled !== true && savedPolicy?.mode !== "allow") {
-    return;
-  }
-  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
-  if (!wasAllowed) {
-    // Transitioning from restricted to allowed/disabled requires the incoming
-    // patch itself to supply a valid attestation; never resurrect an orphaned
-    // or inactive on-disk attestation.
-    const patchPolicy = patch.models?.providerAutomationPolicies?.["acp:antigravity"];
-    const patchAttestation =
-      patch.acpAgents?.antigravity?.apiBillingAttestation
-      ?? (patchPolicy?.mode === "allow" ? patchPolicy.attestation : undefined);
-    requireAntigravityApiBillingAttestation(patchAttestation);
-    return;
-  }
-  const savedAttestation =
-    readAntigravityApiBillingAttestation(
-      savedTables["acp_agents.antigravity.api_billing_attestation"],
-    )
-    ?? (
-      savedPolicy?.mode === "allow"
-        ? normalizeAntigravityApiBillingAttestation(savedPolicy.attestation, 1)
-        : undefined
-    );
-  requireAntigravityApiBillingAttestation(savedAttestation);
 }
 
 function appendProviderAutomationPolicyEdits(

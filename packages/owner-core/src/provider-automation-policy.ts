@@ -27,8 +27,8 @@ export type ProviderAutomationConditionalRuleResult = {
   reason: string;
   /**
    * When true, a `"require_human_dispatch"` result overrides an unattested
-   * operator `mode: "allow"` (used by PWR-271 for Antigravity API-billing
-   * attestation enforcement). When false or omitted, explicit operator
+   * operator `mode: "allow"` for providers requiring an attestation.
+   * When false or omitted, explicit operator
    * `mode: "allow"` takes precedence over the conditional default rule.
    */
   enforcesAttestation?: boolean;
@@ -188,8 +188,7 @@ export function evaluateProviderAutomationPolicy(params: {
 
 /**
  * Stateful registry wrapping {@link evaluateProviderAutomationPolicy} with
- * registered per-provider conditional rule hooks (for example PWR-271's
- * Antigravity plan/auth detection + attestation hook).
+ * registered per-provider conditional rule hooks.
  */
 export class ProviderAutomationPolicyEvaluator {
   private readonly readPolicies: () => ProviderAutomationPolicyTable | undefined;

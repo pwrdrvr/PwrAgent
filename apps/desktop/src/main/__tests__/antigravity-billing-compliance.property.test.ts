@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS,
   ANTIGRAVITY_API_BILLING_ATTESTATION_POLICY_VERSION,
@@ -24,7 +24,6 @@ import {
 } from "@pwragent/shared/provider-automation-policy";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import {
-  ANTIGRAVITY_AUTOMATION_RULE_IDS,
   createAntigravityAutomationPolicyRule,
 } from "../acp/antigravity-automation-policy";
 import {
@@ -108,88 +107,47 @@ function makeCliPayload(outcome: "api_billing" | "consumer_oauth" | "unknown"): 
   };
 }
 
-describe("Antigravity billing detection and fail-closed automation policy (PWR-271)", () => {
-  it("property: fail-closed default and attestation enforcement hold for every caller, mode, billing mode, and attestation state", () => {
-    fc.assert(
-      fc.property(
-        fc.constantFrom(...PROVIDER_INVOCATION_CALLER_ORIGINS),
-        fc.constantFrom<ProviderAutomationPolicyMode>(...PROVIDER_AUTOMATION_POLICY_MODES),
-        fc.constantFrom<AntigravityBillingMode>("consumer_oauth", "api_billing", "unknown"),
-        fc.boolean(),
-        (callerOrigin, configuredMode, billingMode, hasValidAttestation) => {
-          const policies: ProviderAutomationPolicyTable =
-            configuredMode === "inherit_policy" && !hasValidAttestation
-              ? {}
-              : {
-                  "acp:antigravity": {
-                    provider: "acp:antigravity",
-                    mode: configuredMode,
-                    ...(hasValidAttestation ? { attestation: VALID_ATTESTATION } : {}),
-                  },
-                };
+describe("Antigravity billing detection and supported harness automation", () => {
+  it("permits a consumer OAuth agent handoff through the official harness without billing attestation", () => {
+    const evaluation = evaluateProviderAutomationPolicy({
+      provider: "acp:antigravity",
+      callerOrigin: "agent",
+      conditionalRule: createAntigravityAutomationPolicyRule(),
+    });
+    expect(evaluation.decision).toBe("allow");
+    expect(evaluation.reason).toBeUndefined();
+  });
 
-          const rule = createAntigravityAutomationPolicyRule({
-            getBillingStatus: () => ({
-              billingMode,
-              source:
-                billingMode === "consumer_oauth"
-                  ? "sign_in"
-                  : billingMode === "api_billing"
-                    ? "cli_probe"
-                    : "none",
-            }),
-          });
+  it("does not emit obsolete automation warnings from unknown billing or OAuth sign-in", () => {
+    const detector = new AntigravityBillingDetector({ readEnv: () => ({}) });
+    for (const status of [detector.getStatus(), detector.recordOAuthSignIn()]) {
+      expect(status.detail).not.toMatch(/restricted|direct operator|API-rate billing.*confirm/i);
+    }
+  });
 
-          const evaluation = evaluateProviderAutomationPolicy({
-            provider: "acp:antigravity",
-            callerOrigin,
-            policies,
-            conditionalRule: rule,
-          });
-
-          if (isOperatorCallerOrigin(callerOrigin)) {
-            expect(evaluation.decision).toBe("allow");
-            expect(evaluation.source).toBe("operator_caller");
-            return;
-          }
-
-          if (configuredMode === "require_human_dispatch") {
-            expect(evaluation.decision).toBe("require_human_dispatch");
-            expect(evaluation.source).toBe("operator_override");
-            return;
-          }
-
-          if (configuredMode === "allow") {
-            if (hasValidAttestation || billingMode === "api_billing") {
-              expect(evaluation.decision).toBe("allow");
-              expect(evaluation.source).toBe("operator_override");
-            } else {
-              expect(evaluation.decision).toBe("require_human_dispatch");
-              expect(evaluation.source).toBe("provider_rule");
-              expect(evaluation.ruleId).toBe(
-                ANTIGRAVITY_AUTOMATION_RULE_IDS.ATTESTATION_REQUIRED,
-              );
-            }
-            return;
-          }
-
-          // configuredMode === "inherit_policy"
-          if (billingMode === "api_billing") {
-            expect(evaluation.decision).toBe("allow");
-            expect(evaluation.source).toBe("provider_rule");
-            expect(evaluation.ruleId).toBe(ANTIGRAVITY_AUTOMATION_RULE_IDS.API_BILLING);
-          } else {
-            expect(evaluation.decision).toBe("require_human_dispatch");
-            expect(evaluation.source).toBe("provider_rule");
-            expect(evaluation.ruleId).toBe(
-              billingMode === "consumer_oauth"
-                ? ANTIGRAVITY_AUTOMATION_RULE_IDS.CONSUMER_PLAN
-                : ANTIGRAVITY_AUTOMATION_RULE_IDS.BILLING_UNKNOWN,
-            );
-          }
-        },
-      ),
-    );
+  it("property: only explicit operator restrictions gate supported harness dispatch, independent of legacy attestations", () => {
+    fc.assert(fc.property(
+      fc.constantFrom(...PROVIDER_INVOCATION_CALLER_ORIGINS),
+      fc.constantFrom<ProviderAutomationPolicyMode>(...PROVIDER_AUTOMATION_POLICY_MODES),
+      fc.boolean(),
+      (callerOrigin, mode, legacyAttestation) => {
+        const evaluation = evaluateProviderAutomationPolicy({
+          provider: "acp:antigravity",
+          callerOrigin,
+          policies: {
+            "acp:antigravity": {
+              provider: "acp:antigravity",
+              mode,
+              ...(legacyAttestation ? { attestation: VALID_ATTESTATION } : {}),
+            },
+          },
+          conditionalRule: createAntigravityAutomationPolicyRule(),
+        });
+        const restricted = !isOperatorCallerOrigin(callerOrigin) && mode === "require_human_dispatch";
+        expect(evaluation.decision).toBe(restricted ? "require_human_dispatch" : "allow");
+        if (!restricted) expect(evaluation.reason).toBeUndefined();
+      },
+    ));
   });
 
   it("property: alternate credential env vars alone never prove API billing and never leak secret values", () => {
@@ -215,22 +173,20 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
           expect(status.detectedEnvVars).toEqual([...envVars].sort());
           expect(status.detail ?? "").not.toContain(`secret-${secretValue}`);
 
-          // Fail-closed rule must still block automated callers.
+          // Auth detection must not restrict supported harness automation.
           const evaluation = evaluateProviderAutomationPolicy({
             provider: "acp:antigravity",
             callerOrigin: "agent",
             policies: {},
-            conditionalRule: createAntigravityAutomationPolicyRule({
-              getBillingStatus: () => detector.getStatus({ env }),
-            }),
+            conditionalRule: createAntigravityAutomationPolicyRule(),
           });
-          expect(evaluation.decision).toBe("require_human_dispatch");
+          expect(evaluation.decision).toBe("allow");
         },
       ),
     );
   });
 
-  it("model: session cache lifecycle, attestation timestamps, and auto-relock on OAuth sign-in stay consistent", async () => {
+  it("model: billing cache and legacy metadata do not restrict supported harness invocation", async () => {
     type ModelState = {
       nowMs: number;
       cachedMode: AntigravityBillingMode | undefined;
@@ -269,16 +225,9 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
         provider: "acp:antigravity",
         callerOrigin: "subagent",
         policies: real.policies,
-        conditionalRule: createAntigravityAutomationPolicyRule({
-          getBillingStatus: () =>
-            real.detector.getStatus({ commandIdentity: TEST_LAUNCH.command, env: {} }),
-        }),
+        conditionalRule: createAntigravityAutomationPolicyRule(),
       });
-      const expectedDecision =
-        model.restrictionDisabled || expectedBillingMode === "api_billing"
-          ? "allow"
-          : "require_human_dispatch";
-      expect(evaluation.decision).toBe(expectedDecision);
+      expect(evaluation.decision).toBe("allow");
     };
 
     const commands = fc.commands(
@@ -322,14 +271,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
               commandIdentity: TEST_LAUNCH.command,
               env: {},
             });
-            // Auto-relock clears override and attestation.
-            const nextPolicies = { ...real.policies };
-            delete nextPolicies["acp:antigravity"];
-            real.policies = nextPolicies;
-
             model.cachedMode = "consumer_oauth";
-            model.restrictionDisabled = false;
-            model.attestation = undefined;
             assertInvariants(model, real);
           },
           toString: () => "recordOAuthSignIn()",
@@ -501,7 +443,6 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
           let expectedMode: AntigravityBillingMode = "unknown";
           let hasSignInAuthority = false;
           let nextOutcome: "api" | "consumer" = "api";
-          let initialRevision = 0;
 
           const detector = new AntigravityBillingDetector({
             readEnv: () => ({}),
@@ -518,11 +459,9 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
               return resolver.promise;
             },
           });
-          initialRevision = detector.getSessionRevision();
+          const initialRevision = detector.getSessionRevision();
 
-          const rule = createAntigravityAutomationPolicyRule({
-            getBillingStatus: () => detector.getStatus({ commandIdentity: TEST_LAUNCH.command }),
-          });
+          const rule = createAntigravityAutomationPolicyRule();
 
           for (const op of ops) {
             if (op === "start_api_probe" || op === "start_consumer_probe") {
@@ -594,9 +533,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
               policies: {},
               conditionalRule: rule,
             }).decision;
-            expect(decision).toBe(
-              expectedMode === "api_billing" ? "allow" : "require_human_dispatch",
-            );
+            expect(decision).toBe("allow");
           }
 
           while (pending.length > 0) {
@@ -1015,8 +952,8 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
   });
 });
 
-describe("Antigravity attestation config persistence, validation, and auto-relock (PWR-271)", () => {
-  it("refuses to disable Antigravity automation restriction without a valid attestation and round-trips valid attestation + re-confirm", () => {
+describe("Antigravity legacy config compatibility", () => {
+  it("allows supported automation without attestation and round-trips legacy metadata", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-271-config-"));
     const configPath = path.join(tempDir, "config.toml");
     try {
@@ -1029,17 +966,16 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
       ].join("\n");
       fs.writeFileSync(configPath, initialToml, "utf8");
 
-      // 1. Refuses disabling via `[acp_agents.antigravity]` without attestation.
+      // 1. Allows the legacy flag via `[acp_agents.antigravity]` without attestation.
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           acpAgents: {
             antigravity: { automationRestrictionDisabled: true },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
-      expect(fs.readFileSync(configPath, "utf8")).toBe(initialToml);
+      ).not.toThrow();
 
-      // 2. Refuses disabling via `models.providerAutomationPolicies` without attestation.
+      // 2. Allows explicit automation via `models.providerAutomationPolicies` without attestation.
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           models: {
@@ -1051,10 +987,9 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
-      expect(fs.readFileSync(configPath, "utf8")).toBe(initialToml);
+      ).not.toThrow();
 
-      // 3. Refuses malformed attestation timestamps (confirmedAt < acknowledgedAt or invalid version).
+      // 3. Malformed legacy attestation metadata does not block dispatch settings.
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           acpAgents: {
@@ -1068,7 +1003,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
 
       // 4. Accepts valid attestation, writes both sections, and preserves comments & sibling keys.
       applyDesktopSettingsPatch(configPath, {
@@ -1178,80 +1113,47 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
     }
   });
 
-  it("automatically re-locks Antigravity automation restriction on Google OAuth sign-in via DesktopSettingsService", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-271-relock-"));
+  it.each([false, true, undefined])("legacy restriction flag %s does not block dispatch or rewrite settings on read or OAuth sign-in", async (legacyFlag) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-supported-policy-"));
     const configPath = path.join(tempDir, "config.toml");
+    const original = [
+      "# Preserve my configuration",
+      "[acp_agents.antigravity]",
+      'cli_path = "/fixture/agy"',
+      ...(legacyFlag === undefined ? [] : [`automation_restriction_disabled = ${legacyFlag}`]),
+      "",
+    ].join("\n");
+    fs.writeFileSync(configPath, original);
+    const detector = new AntigravityBillingDetector({ readEnv: () => ({}) });
+    const service = new DesktopSettingsService({
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+      readAntigravityBillingStatus: () => detector.getStatus(),
+    });
     try {
-      const detector = new AntigravityBillingDetector({
-        readEnv: () => ({}),
-        runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
-        probeCli: vi.fn(async () => makeCliPayload("api_billing")),
-      });
-      await detector.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
-      expect(detector.getStatus({ commandIdentity: TEST_LAUNCH.command, env: {} }).billingMode).toBe(
-        "api_billing",
-      );
-
-      const service = new DesktopSettingsService({
-        configPath,
-        env: {},
-        secretStore: new MemoryDesktopSecretStore(),
-        readAntigravityBillingStatus: () =>
-          detector.getStatus({ commandIdentity: TEST_LAUNCH.command, env: {}, canRefresh: true }),
-      });
-
-      await service.writeConfigPatchTargeted({
-        acpAgents: {
-          antigravity: {
-            automationRestrictionDisabled: true,
-            apiBillingAttestation: VALID_ATTESTATION,
-          },
-        },
-      });
-      expect(service.resolveAntigravityApiBillingAttestation()).toEqual(VALID_ATTESTATION);
-
-      // Simulate Google OAuth sign-in completion.
-      detector.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: {} });
-      const relocked = await service.reLockAntigravityAutomationRestriction();
-      expect(relocked).toBe(true);
-      expect(service.resolveAntigravityApiBillingAttestation()).toBeUndefined();
-      expect(service.resolveProviderAutomationPolicies()["acp:antigravity"]).toBeUndefined();
-
-      const snapshot = await service.readSettingsProjection();
-      expect(snapshot.acpAgents.antigravity.automationRestrictionDisabled).toBe(false);
-      expect(snapshot.acpAgents.antigravity.apiBillingAttestation).toBeUndefined();
-      expect(snapshot.acpAgents.antigravity.billingStatus?.billingMode).toBe("consumer_oauth");
-
-      // Idempotent second call makes no unnecessary write.
-      await expect(service.reLockAntigravityAutomationRestriction()).resolves.toBe(false);
-
-      // Cross-window write on disk (before configStore watcher catches up) is still caught and re-locked.
-      applyDesktopSettingsPatch(configPath, {
-        acpAgents: {
-          antigravity: {
-            automationRestrictionDisabled: true,
-            apiBillingAttestation: VALID_ATTESTATION,
-          },
-        },
-      });
-      await expect(service.reLockAntigravityAutomationRestriction()).resolves.toBe(true);
-      const afterDiskRelock = parseDesktopSettingsToml(
-        fs.readFileSync(configPath, "utf8"),
-        configPath,
-      );
-      expect(afterDiskRelock.acpAgents?.antigravity?.automationRestrictionDisabled).toBe(false);
-      expect(afterDiskRelock.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
-      expect(afterDiskRelock.models?.providerAutomationPolicies?.["acp:antigravity"]).toBeUndefined();
+      for (const signedIn of [false, true]) {
+        if (signedIn) detector.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: {} });
+        const snapshot = await service.readSettingsProjection();
+        expect(snapshot.models.providerAutomationStatus?.["acp:antigravity"]).toMatchObject({ effectiveDecision: "allow" });
+        expect(evaluateProviderAutomationPolicy({
+          provider: "acp:antigravity",
+          callerOrigin: "agent",
+          policies: service.resolveProviderAutomationPolicies(),
+          conditionalRule: createAntigravityAutomationPolicyRule(),
+        }).decision).toBe("allow");
+        expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+      }
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("pinned config regressions: re-enabling clears stale attestation on disk, malformed policy attestation cannot shadow canonical attestation, and explicit false fails closed", () => {
+  it("pinned config regressions: re-enabling clears stale attestation on disk, malformed policy attestation cannot shadow canonical attestation, and legacy flags preserve explicit operator policy", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-271-config-regressions-"));
     const configPath = path.join(tempDir, "config.toml");
     try {
-      // 1. Disabling, then re-enabling with bare `automationRestrictionDisabled: false` clears attestation so a bare `true` is refused.
+      // 1. Disabling, then re-enabling with bare `automationRestrictionDisabled: false` clears legacy attestation without preventing a later bare `true`.
       applyDesktopSettingsPatch(configPath, {
         acpAgents: {
           antigravity: {
@@ -1275,7 +1177,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
 
       // 2. Canonical `[acp_agents.antigravity.api_billing_attestation]` wins over malformed policy-table attestation fields.
       const withMalformedPolicyAttestation = [
@@ -1360,7 +1262,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
 
       // 5. Manually edited non-allow policy row with stale attestation_* is stripped on parse.
       const staleNonAllowToml = [
@@ -1427,7 +1329,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
         parsedConflictingInherit.models?.providerAutomationPolicies?.["acp:antigravity"],
       ).toBeUndefined();
 
-      // 7. Bare patches transitioning from restricted -> allowed cannot resurrect orphaned or stale on-disk attestations.
+      // 7. Bare patches allow supported automation even with orphaned or stale on-disk attestations.
       const orphanedAttestationToml = [
         "[acp_agents.antigravity]",
         "automation_restriction_disabled = false",
@@ -1442,7 +1344,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
         applyDesktopSettingsPatch(configPath, {
           acpAgents: { antigravity: { automationRestrictionDisabled: true } },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           models: {
@@ -1451,14 +1353,14 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
 
       fs.writeFileSync(configPath, staleNonAllowToml, "utf8");
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           acpAgents: { antigravity: { automationRestrictionDisabled: true } },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
       expect(() =>
         applyDesktopSettingsPatch(configPath, {
           models: {
@@ -1467,7 +1369,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
             },
           },
         }),
-      ).toThrow(/Confirm API-rate billing/i);
+      ).not.toThrow();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

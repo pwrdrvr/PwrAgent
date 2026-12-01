@@ -9,7 +9,7 @@ import type {
  * `[[models.provider_automation_policies]]`.
  *
  * - `"inherit_policy"`: defer to the provider's built-in / conditional default
- *   policy rule (such as Antigravity's plan/auth rule in PWR-271).
+ *   policy rule.
  * - `"require_human_dispatch"`: block automated/agent-initiated invocations and
  *   redirect supported agent handoffs/messages into To-Do cards requiring a
  *   direct operator click.

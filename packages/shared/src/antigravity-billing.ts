@@ -1,9 +1,8 @@
 import type { ProviderAutomationAttestation } from "./provider-automation-policy";
 
 /**
- * Current schema/copy version for Antigravity pay-as-you-go API-rate billing
- * attestation. Bumping this constant invalidates older attestations and
- * requires the operator to re-attest before automated invocations resume.
+ * Legacy API-billing attestation schema, retained for config compatibility.
+ * These records no longer determine supported Antigravity invocation policy.
  */
 export const ANTIGRAVITY_API_BILLING_ATTESTATION_POLICY_VERSION = 1;
 
@@ -45,26 +44,6 @@ export type AntigravityBillingDetectionStatus = {
   /** Whether an on-demand CLI/ACP billing-mode refresh is available from Settings. */
   canRefresh?: boolean;
 };
-
-export type AntigravityAttestationChecklistItem = {
-  readonly id: "api_rates" | "consumer_terms" | "re_enable_on_switch";
-  readonly label: string;
-};
-
-export const ANTIGRAVITY_ATTESTATION_CHECKLIST: readonly AntigravityAttestationChecklistItem[] = [
-  {
-    id: "api_rates",
-    label: "I am paying API rates (not using a Google consumer or OAuth subscription plan).",
-  },
-  {
-    id: "consumer_terms",
-    label: "I understand automated handoffs and sub-agents are restricted on consumer plans under Google's Antigravity Terms.",
-  },
-  {
-    id: "re_enable_on_switch",
-    label: "I will re-enable this restriction if I switch back to a consumer plan.",
-  },
-] as const;
 
 export function parseValidAttestationTimestamp(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;

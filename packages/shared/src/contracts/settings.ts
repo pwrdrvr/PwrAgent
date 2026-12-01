@@ -1873,13 +1873,13 @@ export type DesktopSettingsSnapshot = {
       cliPath: DesktopSettingsValue<string>;
       enabled: boolean;
       /**
-       * Whether the operator disabled Antigravity's automated-invocation
-       * restriction under an API-rate billing attestation (`[acp_agents.antigravity]`).
+       * Legacy billing-policy preference retained for config compatibility.
+       * It no longer restricts supported Antigravity harness invocations.
        */
       automationRestrictionDisabled?: boolean;
       /**
-       * Structured API-rate billing attestation persisted under
-       * `[acp_agents.antigravity.api_billing_attestation]`.
+       * Legacy API-rate billing attestation, retained for config compatibility.
+       * It is no longer required for supported Antigravity invocations.
        */
       apiBillingAttestation?: AntigravityApiBillingAttestation;
       /**

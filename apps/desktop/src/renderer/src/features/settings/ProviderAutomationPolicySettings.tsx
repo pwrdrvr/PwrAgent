@@ -137,7 +137,7 @@ function effectiveStatusBadge(
  * Renders either as a standalone `SettingsSection` (for built-in provider
  * screens like Codex and Claude) or as an inline `SettingsField` inside
  * `AcpAgentsSettings`. Provides a `renderProviderExtension` slot where
- * provider-specific conditional rules and attestation flows (PWR-271) attach.
+ * provider-specific conditional rules and attestation flows attach.
  */
 export function ProviderAutomationPolicySettings(props: {
   backendId: AppServerBackendKind;
@@ -148,8 +148,8 @@ export function ProviderAutomationPolicySettings(props: {
   onSave?: (policies: ProviderAutomationPolicyTable) => Promise<boolean>;
   /**
    * Optional interceptor before persisting a mode change. Return `false` to
-   * cancel the immediate save (for example, to open Antigravity's API-rate
-   * billing attestation gate when switching to `"allow"`).
+   * cancel the immediate save (for example, to open a provider-specific
+   * attestation gate).
    */
   onBeforeModeChange?: (nextMode: ProviderAutomationPolicyMode) => boolean;
   renderProviderExtension?: ProviderAutomationPolicyExtensionRenderer;
