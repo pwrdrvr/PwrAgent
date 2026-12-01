@@ -19,6 +19,21 @@ it("admits only established, onboarded, large profiles once a day", () => {
   expect(storageMaintenanceDue({ ...input, attemptedAt: input.now + 1 })).toBe(false);
 });
 
+it("claims the rollout migration independently and stops admitting it after completion", () => {
+  const state = StateDb.open(":memory:");
+  try {
+    const now = STORAGE_INTERVAL_MS * 2;
+    const requested = { database: true, antigravityRollouts: true };
+    writeStorageMaintenance(state.raw, { attemptedAt: now, historyEnabled: false });
+    expect(claimStorageMaintenance(state.raw, now, requested)).toEqual({ database: false, antigravityRollouts: true });
+    expect(claimStorageMaintenance(state.raw, now, requested)).toBeUndefined();
+    writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), ownerPid: undefined, antigravityRolloutsCompacted: true });
+    expect(claimStorageMaintenance(state.raw, now + STORAGE_INTERVAL_MS, requested)).toEqual({ database: true, antigravityRollouts: false });
+  } finally {
+    state.close();
+  }
+});
+
 it("requires positive archived evidence and seven days, resetting on restore", () => {
   const state = StateDb.open(":memory:");
   const identity = { backend: "codex", threadId: "fixture" };
@@ -188,7 +203,7 @@ it("budgets archive lifecycle, daily bookkeeping and row-sliced deletion separat
     });
     expectSqliteWriteBudget({ scenario: "storage-maintenance-archive-lifecycle", note: "Archive receipt, duplicate observation and restore; duplicate writes no pages", writes: lifecycle });
     const { writes: bookkeeping } = await measureSqliteWrites(() => {
-      expect(claimStorageMaintenance(state.raw, 100)).toBe(true);
+      expect(claimStorageMaintenance(state.raw, 100)).toBeDefined();
       writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), completedAt: 101 });
     });
     expectSqliteWriteBudget({ scenario: "storage-maintenance-daily-bookkeeping", note: "Daily admission and completion; no timer heartbeat", writes: bookkeeping });
@@ -297,10 +312,10 @@ it("caps logical bytes within a slice, not only record count", () => {
 it("does not steal a living maintenance owner even after the daily interval", () => {
   const state = StateDb.open(":memory:");
   try {
-    expect(claimStorageMaintenance(state.raw, 0)).toBe(true);
-    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBe(false);
+    expect(claimStorageMaintenance(state.raw, 0)).toBeDefined();
+    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBeUndefined();
     writeStorageMaintenance(state.raw, { attemptedAt: 0, ownerPid: -1 });
-    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBe(true);
+    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBeDefined();
   } finally { state.close(); }
 });
 
@@ -357,7 +372,7 @@ it("budgets the independent initial expiry sweep", async () => {
 it("daily claim and completion preserve an unset history override", () => {
   const state = StateDb.open(":memory:");
   try {
-    expect(claimStorageMaintenance(state.raw, 100)).toBe(true);
+    expect(claimStorageMaintenance(state.raw, 100)).toBeDefined();
     writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), completedAt: 101, ownerPid: undefined });
     const record = readStorageMaintenance(state.raw);
     expect(record.historyEnabled).toBeUndefined();

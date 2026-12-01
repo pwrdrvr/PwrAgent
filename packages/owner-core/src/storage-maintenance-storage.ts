@@ -8,7 +8,17 @@ export type StorageMaintenanceRecord = {
   attemptedAt?: number;
   completedAt?: number;
   ownerPid?: number;
+  antigravityRolloutsCompactionAttemptedAt?: number;
+  antigravityRolloutsCompacted?: boolean;
 };
+
+export type StartupStorageMaintenanceWork = { database: boolean; antigravityRollouts: boolean };
+
+export function antigravityRolloutsCompactionDue(record: StorageMaintenanceRecord, now: number): boolean {
+  return record.antigravityRolloutsCompacted !== true
+    && (record.antigravityRolloutsCompactionAttemptedAt === undefined
+      || now - record.antigravityRolloutsCompactionAttemptedAt >= STORAGE_INTERVAL_MS);
+}
 
 export type StorageThreadIdentity = { backend: string; threadId: string; archivedAt?: number };
 

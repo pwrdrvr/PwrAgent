@@ -2480,6 +2480,21 @@ export class ThreadArchiveCoordinator {
     session = this.context.providers.acp.getSession(params.backend, params.threadId);
     if (!session) throw new Error(`ACP thread not found: ${params.threadId}`);
     const archivedAt = Date.now();
+    if (params.backend === "acp:antigravity") {
+      const saved = await this.context.providers.acp.saveAntigravityArchiveReplay(session, archivedAt);
+      const latest = this.context.providers.acp.getSession(params.backend, params.threadId);
+      try {
+        assertAdmission?.();
+        if (!latest || (saved && (latest.status !== session.status || latest.updatedAt !== session.updatedAt
+          || latest.agentSessionId !== session.agentSessionId || latest.archivedAt !== session.archivedAt))) {
+          throw new Error("The Antigravity thread changed while preparing its archive. Retry archiving the thread.");
+        }
+      } catch (error) {
+        if (saved) await this.context.providers.acp.discardAntigravityArchiveReplay(session, archivedAt);
+        throw error;
+      }
+      session = latest;
+    }
     this.context.providers.acp.upsertSession({
       ...session,
       archivedAt,
@@ -2535,7 +2550,8 @@ export class ThreadArchiveCoordinator {
       // Keep the archive marker until both checkout validation and protocol load
       // succeed, and preserve runtime metadata reported during that load.
       const overlay = await this.context.stores.threads.getThreadOverlayState(params);
-      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")) {
+      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")
+        || (params.backend === "acp:antigravity" && await this.context.providers.acp.hasAntigravityArchiveReplay(session))) {
         try { await this.context.providers.acp.restoreWorktreeSession(params.backend, params.threadId); }
         catch (error) { throw new Error(`ACP session restoration failed; the thread remains archived: ${error instanceof Error ? error.message : String(error)}`); }
       }
@@ -2546,6 +2562,9 @@ export class ThreadArchiveCoordinator {
         ...restoredSession,
         updatedAt: Math.max(restoredSession.updatedAt, restoredAt),
       });
+      if (params.backend === "acp:antigravity") {
+        await this.context.providers.acp.discardAntigravityArchiveReplay(session, session.archivedAt!);
+      }
       await this.context.stores.archive.setThreadArchiveTombstone({ ...params, restoredAt });
       this.host().invalidateThreadListCache(params.backend, true, params.threadId);
       this.clearArchivedMessagingCleanupCache({

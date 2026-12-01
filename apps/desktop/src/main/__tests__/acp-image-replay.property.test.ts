@@ -5,9 +5,40 @@ import {
   AcpSessionReplayNormalizer,
   acpReplayPromptTextDigest,
   type AcpReplayPromptIdentity,
+  type AcpReplayTurnOutcome,
 } from "../acp/acp-session-normalizer";
 
 describe("ACP user image session/load replay properties", () => {
+  it("binds untimestamped replies in recorded turn order across rejected and split prompts", () => {
+    fc.assert(fc.property(fc.array(fc.record({ rejected: fc.boolean(), split: fc.boolean() }), {
+      minLength: 1, maxLength: 12, size: "max",
+    }), (turns) => {
+      const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+      const outcomes = new Map<string, AcpReplayTurnOutcome>();
+      const prompts = turns.map(({ rejected }, index) => {
+        const receivedAt = 1_795_600_000_000 + 1_000 * index;
+        const turnId = "local-" + index;
+        if (rejected) outcomes.set(turnId, { status: "failed", completedAt: receivedAt + 300 });
+        return { turnId, receivedAt, textDigest: acpReplayPromptTextDigest("Prompt " + index + "\nDetails") };
+      });
+      normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+      let receivedAt = 1_795_610_000_000;
+      const apply = (sessionUpdate: string, text: string) => normalizer.apply({
+        sessionId: "replay", receivedAt: receivedAt++, update: { sessionUpdate, content: { type: "text", text } },
+      });
+      for (const [index, { rejected, split }] of turns.entries()) {
+        if (rejected) continue;
+        const first = "Prompt " + index;
+        for (const text of split ? [first, "Details"] : [first + "\nDetails"]) apply("user_message_chunk", text);
+        apply("agent_message_chunk", "Reply " + index);
+      }
+      normalizer.endProviderPromptReplay(undefined);
+      expect(normalizer.replay().entries.flatMap((entry) =>
+        entry.type === "message" && entry.role === "assistant" ? [entry.turn?.id] : [],
+      )).toEqual(prompts.filter((_, index) => !turns[index]!.rejected).map(({ turnId }) => turnId));
+    }), { numRuns: 8 });
+  });
+
   it("reattaches saved image parts and suppresses split filename chunks across arbitrary session/load sequences", () => {
     const safeWord = fc.constantFrom("Continue", "Check this", "Try again", "Fix it");
     const safeFile = fc.stringMatching(/^[A-Za-z][A-Za-z0-9_-]{1,14}\.png$/);

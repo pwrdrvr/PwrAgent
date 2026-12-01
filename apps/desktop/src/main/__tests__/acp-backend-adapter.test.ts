@@ -28,6 +28,8 @@ import {
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import * as antigravityUsageCooldown from "../acp/antigravity-usage-cooldown";
+import { AcpRolloutStore } from "../acp/acp-rollout-store";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
@@ -6213,6 +6215,81 @@ describe("AcpBackendAdapter", () => {
     }
     expect(original.dispose).toHaveBeenCalledOnce();
     expect(cleared.dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("restores interleaved monitor output and includes late results (changed reply: %s)", async (changed) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agy-archive-monitor-"));
+    const backendId = "acp:antigravity";
+    const sessionId = "archive-monitor";
+    const started = 1_795_600_000_000;
+    let session: AcpSessionMetadata = {
+      backendId, sessionId, status: "idle", cwd: root, title: "Monitor archive", createdAt: started,
+      updatedAt: started + 300, archivedAt: started + 400, executionMode: "default", hasConversationHistory: true,
+    };
+    const rollout = new AcpRolloutStore(root);
+    const makeReplay = (replyAt: number, reply: string, interleave: boolean) => {
+      const normalizer = new AcpSessionReplayNormalizer();
+      normalizer.recordUserPrompt({ sessionId, turnId: "turn", receivedAt: started, prompt: "Prompt" });
+      if (interleave) normalizer.apply({
+        sessionId, receivedAt: started + 100, update: {
+          sessionUpdate: "agent_message_chunk", messageId: "monitor",
+          content: { type: "text", text: "Monitor finished" },
+        },
+      });
+      normalizer.apply({
+        sessionId, receivedAt: replyAt, update: {
+          sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text: reply },
+        },
+      });
+      return normalizer.recordTurnFinished("turn", started + 300);
+    };
+    const candidate = makeReplay(started, changed ? "Changed reply" : "Reply", false);
+    const agent = buildAntigravityQuotaAgent(process.execPath);
+    const adapter = createTestAcpBackendAdapter({
+      acpAgentStore: null, acpRolloutStore: rollout,
+      acpSessionStore: { listSessions: () => [session], getSession: () => session },
+      captureStores: [], discoverLocalAcpAgents: async () => [agent],
+      createAcpClient: () => ({
+        initialize: async () => {}, dispose: async () => {}, ensureSession: async () => {},
+        supportsArchivedSessionRestore: () => true, ownsSession: () => true,
+        supportsSessionLoad: () => true, readReplay: () => candidate,
+      }) as never,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    try {
+      await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+      const archivedAt = session.archivedAt!;
+      const original = makeReplay(started + 200, "Reply", true);
+      // Runtime monitor rows are normalized independently from provider turns.
+      const archived = { ...original, entries: original.entries.map((entry) =>
+        entry.id === "monitor" ? { ...entry, turn: undefined } : entry) };
+      await rollout.writeArchiveReplay({ backendId, sessionId, archivedAt, replay: archived });
+      for (const [messageId, receivedAt, text] of [
+        ["monitor", started + 100, "Monitor finished"], ["late", archivedAt + 1, "Late result"],
+      ] as const) {
+        adapter.persistSyntheticAssistantMessage({
+          backend: backendId, sessionId, messageId, receivedAt, text, source: "pwragent_task_monitor",
+        });
+      }
+      const displayed = await adapter.readReplay(backendId, sessionId);
+      if (changed) {
+        await expect(adapter.restoreWorktreeSession(backendId, sessionId)).rejects.toThrow("did not reproduce");
+        return;
+      }
+      await adapter.restoreWorktreeSession(backendId, sessionId);
+      session = { ...session, archivedAt: undefined };
+      await adapter.discardAntigravityArchiveReplay(session, archivedAt);
+      const expected = ["Prompt", "Monitor finished", "Reply", "Late result"];
+      expect(displayed.messages.map(({ text }) => text)).toEqual(expected);
+      expect((await adapter.readReplay(backendId, sessionId)).messages.map(({ text }) => text)).toEqual(expected);
+      const metadata = new AcpRolloutStore(root).readUpdates(session).find(({ update }) =>
+        update.kind === "pwragent_synthetic_archive_positions"
+      );
+      expect(metadata?.update.positions).toEqual([["monitor", "message:user:turn"], ["late", "message:reply"]]);
+    } finally {
+      await adapter.close();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   async function expectAntigravitySessionUpdaterGuard(managed: boolean, shellValue: string | undefined) {

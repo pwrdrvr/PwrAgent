@@ -22,7 +22,7 @@ import {
   formatWebSearchLabel,
 } from "@pwragent/shared/command-action-labels";
 import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
-import { ACP_WORKSPACE_HISTORY_URI } from "./acp-workspace-history.js";
+import { ACP_SYNTHETIC_ARCHIVE_POSITIONS, ACP_WORKSPACE_HISTORY_URI, mergeAcpSyntheticHistory } from "./acp-workspace-history.js";
 import {
   MANAGED_REVIEW_CONTEXT_CLOSE_MARKER,
   MANAGED_REVIEW_CONTEXT_OPEN_MARKER,
@@ -44,8 +44,8 @@ import {
   readAcpWebSearch,
   readFirstLocationPath,
 } from "./acp-command-extraction.js";
+import { acpDiffContentIsWholeFile } from "./acp-file-diff-window.js";
 import {
-  acpDiffContentIsWholeFile,
   readAcpFileEdit,
   type ReadAcpFileEditOptions,
 } from "./acp-file-edit.js";
@@ -107,6 +107,12 @@ export type AcpReplayPromptIdentity = {
   turnId: string;
   steerMessageId?: string;
   attachmentParts?: AppServerThreadMessagePart[];
+  recordedParts?: AppServerThreadMessagePart[];
+};
+
+export type AcpReplayTurnOutcome = {
+  status: "completed" | "interrupted" | "failed";
+  completedAt: number;
 };
 
 export function normalizeAcpReplayPromptText(text: string): string {
@@ -716,6 +722,11 @@ export class AcpSessionReplayNormalizer {
     indexesByDigest: Map<string, number[]>;
     attachmentIndexesByDigest: Map<string, number[]>;
     nextAttachmentFrom: Int32Array;
+    nextUnrejectedPromptFrom: Int32Array;
+    useLocalTimestamps: boolean;
+    localPromptAt?: number;
+    ambiguousThrough?: number;
+    pendingText?: Array<{ update: AcpSessionUpdate; createdAt: number; text: string }>;
   };
   /** Filename from a preceding synthetic image-annotation chunk, for a following image chunk. */
   private pendingUserImageAlt?: string;
@@ -751,18 +762,28 @@ export class AcpSessionReplayNormalizer {
     this.fileEditOptions = { ...this.fileEditOptions, cwd };
   }
 
-  beginProviderPromptReplay(prompts: AcpReplayPromptIdentity[]): void {
+  beginProviderPromptReplay(
+    prompts: AcpReplayPromptIdentity[],
+    useLocalTimestamps = false,
+    outcomes?: ReadonlyMap<string, AcpReplayTurnOutcome>,
+  ): void {
     const indexesByDigest = new Map<string, number[]>();
     const attachmentIndexesByDigest = new Map<string, number[]>();
     const nextAttachmentFrom = new Int32Array(prompts.length + 1);
+    const nextUnrejectedPromptFrom = new Int32Array(prompts.length + 1);
     let nextAttachment = prompts.length;
+    let nextUnrejected = prompts.length;
     for (let index = prompts.length - 1; index >= 0; index -= 1) {
-      if (prompts[index]!.attachmentParts?.length) {
+      const prompt = prompts[index]!;
+      if (prompt.attachmentParts?.length) {
         nextAttachment = index;
       }
+      if (outcomes?.get(prompt.turnId)?.status !== "failed") nextUnrejected = index;
       nextAttachmentFrom[index] = nextAttachment;
+      nextUnrejectedPromptFrom[index] = nextUnrejected;
     }
     nextAttachmentFrom[prompts.length] = prompts.length;
+    nextUnrejectedPromptFrom[prompts.length] = prompts.length;
     for (let index = 0; index < prompts.length; index += 1) {
       const prompt = prompts[index]!;
       const bucket = indexesByDigest.get(prompt.textDigest);
@@ -788,6 +809,8 @@ export class AcpSessionReplayNormalizer {
       indexesByDigest,
       attachmentIndexesByDigest,
       nextAttachmentFrom,
+      nextUnrejectedPromptFrom,
+      useLocalTimestamps,
     };
     this.pendingUserImageAlt = undefined;
     this.pendingUserImageAlts = [];
@@ -798,6 +821,8 @@ export class AcpSessionReplayNormalizer {
   }
 
   endProviderPromptReplay(completedAt: number | undefined): void {
+    this.flushProviderPromptText();
+    completedAt ??= this.providerPromptReplay?.localPromptAt;
     this.providerPromptReplay = undefined;
     this.pendingUserImageAlt = undefined;
     this.pendingUserImageAlts = [];
@@ -810,6 +835,48 @@ export class AcpSessionReplayNormalizer {
     }
     if (this.currentTurnId && completedAt !== undefined) {
       this.recordTurnFinished(this.currentTurnId, completedAt);
+    }
+  }
+
+  mergeLocalAntigravityHistory(
+    local: AppServerThreadReplay,
+    outcomes: ReadonlyMap<string, AcpReplayTurnOutcome>,
+  ): void {
+    const replay = this.replay();
+    const localIds = new Set(local.entries.map(({ id }) => id));
+    const unmatchedUserPrompts = new Map<string, number>();
+    const assistantTurns = new Set<string>();
+    for (const entry of replay.entries) {
+      if (entry.type !== "message") continue;
+      if (entry.role === "assistant" && entry.turn?.id) assistantTurns.add(entry.turn.id);
+      if (entry.role === "user" && !localIds.has(entry.id)) {
+        const digest = acpReplayPromptTextDigest(entry.text);
+        unmatchedUserPrompts.set(digest, (unmatchedUserPrompts.get(digest) ?? 0) + 1);
+      }
+    }
+    const entries = local.entries.filter((entry) => {
+      if (entry.type !== "message") return true;
+      if (entry.role === "assistant") return !entry.turn?.id || !assistantTurns.has(entry.turn.id);
+      if (this.messageIndexes.has(entry.id)) return false;
+      if (entry.turn?.id && outcomes.get(entry.turn.id)?.status === "failed") return true;
+      const digest = acpReplayPromptTextDigest(entry.text);
+      const matches = unmatchedUserPrompts.get(digest) ?? 0;
+      if (matches === 0) return true;
+      unmatchedUserPrompts.set(digest, matches - 1);
+      return false;
+    });
+    const kept = new Set(entries.map(({ id }) => id));
+    const merged = mergeAcpSyntheticHistory(replay, {
+      ...local,
+      entries,
+      messages: local.messages.filter(({ id }) => kept.has(id)),
+    });
+    this.entries = merged.entries;
+    this.messages = merged.messages;
+    this.rebuildEntryIndexes();
+    this.rebuildMessageIndexes();
+    for (const [turnId, { status, completedAt }] of outcomes) {
+      this.completeTurnEntries(turnId, status, completedAt);
     }
   }
 
@@ -1104,8 +1171,16 @@ export class AcpSessionReplayNormalizer {
   apply(update: AcpSessionUpdate): AppServerThreadReplay {
     this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
+    if (this.providerPromptReplay?.pendingText && kind !== "user_message_chunk" && !isAcpSessionMetadataUpdateKind(kind)
+      && !isAcpUsageUpdateKind(kind) && kind !== "available_commands_update"
+      && kind !== "config_option_update" && kind !== "current_mode_update" && kind !== "model_changed") {
+      this.flushProviderPromptText();
+    }
     const createdAt =
-      readAcpUpdateTimestamp(update.update) ?? update.receivedAt ?? Date.now();
+      readAcpUpdateTimestamp(update.update)
+      ?? (kind === "user_message_chunk" ? undefined : this.providerPromptReplay?.localPromptAt)
+      ?? update.receivedAt
+      ?? Date.now();
     if (this.openRetry && isAcpModelProgressUpdate(kind, update.update)) {
       // Any output after a retry means the model answered.
       this.settleOpenRetry("completed");
@@ -1340,7 +1415,8 @@ export class AcpSessionReplayNormalizer {
           ...(turnId ? { turnId } : {}),
           receivedAt: createdAt,
         });
-      } else if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
+      } else if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments"
+        || kind === ACP_SYNTHETIC_ARCHIVE_POSITIONS) {
         // Identity and attachment metadata is applied only to matching provider replay rows.
       } else if (kind === "pwragent_rewind_marker") {
         this.rewindToPromptIndex(
@@ -1454,6 +1530,7 @@ export class AcpSessionReplayNormalizer {
       if (this.isActiveLocalPromptEcho()) {
         return;
       }
+      this.flushProviderPromptText();
       this.attachReplayedUserImagePart(update, createdAt, imagePart);
       return;
     }
@@ -1500,6 +1577,7 @@ export class AcpSessionReplayNormalizer {
     }
     const extracted = extractAcpSyntheticImageAnnotations(text);
     if (extracted.fileNames.length > 0 && !extracted.text) {
+      this.flushProviderPromptText();
       const unmatched: string[] = [];
       for (const fileName of extracted.fileNames) {
         if (!this.handleSyntheticImageAnnotationChunk(update, createdAt, fileName)) {
@@ -1533,6 +1611,7 @@ export class AcpSessionReplayNormalizer {
       this.pendingUserImageAlts = [];
       this.pendingSyntheticImageAnnotation = undefined;
       this.appendUserTextBody(update, createdAt, extracted.text);
+      this.flushProviderPromptText();
       for (const fileName of extracted.fileNames) {
         if (!this.handleSyntheticImageAnnotationChunk(update, createdAt, fileName)) {
           this.pendingUserImageAlts.push(fileName);
@@ -1550,15 +1629,52 @@ export class AcpSessionReplayNormalizer {
   }
 
   private appendUserTextBody(update: AcpSessionUpdate, createdAt: number, text: string): void {
-    const isInterjection = isAcpInterjectionUpdate(update.update);
-    if (this.providerPromptReplay) {
-      if (this.foldConsecutiveUserTextChunk(update, createdAt, text)) return;
-      if (this.applyProviderPromptIdentity(update, createdAt, text)) return;
-      if (!isInterjection) {
-        this.knownToolCallIds.clear();
-        if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, createdAt);
+    const replay = this.providerPromptReplay;
+    if (replay) {
+      if (replay.useLocalTimestamps && readAcpUpdateTimestamp(update.update) === undefined) {
+        if (replay.pendingText) {
+          replay.pendingText.push({ update, createdAt, text });
+          return;
+        }
+        if (this.applyProviderPromptIdentity(update, createdAt, text)) return;
+        if (replay.nextIndex < replay.prompts.length) {
+          replay.pendingText = [{ update, createdAt, text }];
+          return;
+        }
+      } else {
+        this.flushProviderPromptText();
+        if (this.foldConsecutiveUserTextChunk(text)) return;
+        if (this.applyProviderPromptIdentity(update, createdAt, text)) return;
       }
+      this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
     }
+    this.appendUnboundUserText(update, createdAt, text);
+  }
+
+  // Hash a run of unmatched blocks once, when native replay moves on.
+  private flushProviderPromptText(): void {
+    const replay = this.providerPromptReplay;
+    const pending = replay?.pendingText;
+    if (!pending) return;
+    replay.pendingText = undefined;
+    const { update, createdAt } = pending[0]!;
+    if (pending.length > 1 && this.applyProviderPromptIdentity(
+      update, createdAt, pending.map(({ text }) => text).join("\n"),
+    )) return;
+    this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
+    for (const block of pending) this.appendUnboundUserText(block.update, block.createdAt, block.text);
+  }
+
+  private finishProviderTurnBeforeUnboundPrompt(update: AcpSessionUpdate, createdAt: number): void {
+    const replay = this.providerPromptReplay!;
+    if (!isAcpInterjectionUpdate(update.update)) {
+      this.knownToolCallIds.clear();
+      if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, replay.localPromptAt ?? createdAt);
+    }
+    replay.localPromptAt = undefined;
+  }
+
+  private appendUnboundUserText(update: AcpSessionUpdate, createdAt: number, text: string): void {
     const lastEntry = this.entries[this.entries.length - 1];
     const lastUserMessage = this.lastUserMessageIndex === undefined
       ? undefined : this.messages[this.lastUserMessageIndex];
@@ -1596,27 +1712,15 @@ export class AcpSessionReplayNormalizer {
    * matches a pending prompt digest in `providerPromptReplay`, fold it back
    * into that message so prompt identity and image attachment matching succeed.
    */
-  private foldConsecutiveUserTextChunk(
-    update: AcpSessionUpdate,
-    createdAt: number,
-    text: string,
-  ): boolean {
-    const replay = this.providerPromptReplay;
-    if (!replay) {
-      return false;
-    }
+  private foldConsecutiveUserTextChunk(text: string): boolean {
+    const replay = this.providerPromptReplay!;
     const lastEntry = this.entries[this.entries.length - 1];
-    if (lastEntry?.type !== "message" || lastEntry.role !== "user" || !lastEntry.text) {
-      return false;
-    }
+    if (lastEntry?.type !== "message" || lastEntry.role !== "user" || !lastEntry.text) return false;
     const combinedText = `${lastEntry.text}\n${text}`;
     const combinedDigest = acpReplayPromptTextDigest(combinedText);
     const startIndex = Math.min(replay.nextIndex, replay.attachmentNextIndex);
     const matchingIndexes = replay.indexesByDigest.get(combinedDigest);
-    const matchesCombined =
-      matchingIndexes !== undefined
-      && matchingIndexes[matchingIndexes.length - 1]! >= startIndex;
-    if (!matchesCombined) {
+    if (!matchingIndexes || matchingIndexes[matchingIndexes.length - 1]! < startIndex) {
       return false;
     }
     const messageIndex = this.messageIndexes.get(lastEntry.id);
@@ -1637,8 +1741,6 @@ export class AcpSessionReplayNormalizer {
     if (unnamedAttachments?.length) {
       this.attachPartsToUserMessage(lastEntry.id, unnamedAttachments);
     }
-    void update;
-    void createdAt;
     return true;
   }
 
@@ -1673,6 +1775,13 @@ export class AcpSessionReplayNormalizer {
           return true;
         }
       }
+    }
+    const boundPrompt = this.bindEmptyProviderPrompt(update, createdAt, fileName);
+    if (boundPrompt) {
+      this.matchedImageAnnotations.set(`${boundPrompt}\0${fileName}`, 1);
+      this.pendingUserImageAlt = fileName;
+      this.pendingSyntheticImageAnnotation = undefined;
+      return true;
     }
     const emptyTextAttachments = this.consumeEmptyTextAttachmentReplayParts(fileName);
     if (emptyTextAttachments?.length) {
@@ -1752,6 +1861,11 @@ export class AcpSessionReplayNormalizer {
       readString(update.update, "id") ??
       `user:${update.sessionId}:${createdAt}:${this.generatedMessageSequence++}`;
     const providerId = this.providerMessageId(id);
+    const boundPrompt = this.bindEmptyProviderPrompt(update, createdAt, imagePart.alt);
+    if (boundPrompt) {
+      this.appendImagePartToUserMessage(boundPrompt, imagePart);
+      return;
+    }
     const emptyTextOverlay = imagePart.url.startsWith("data:")
       ? this.consumeEmptyTextAttachmentReplayParts(imagePart.alt)
       : undefined;
@@ -1932,6 +2046,23 @@ export class AcpSessionReplayNormalizer {
     return undefined;
   }
 
+  private bindEmptyProviderPrompt(
+    update: AcpSessionUpdate,
+    createdAt: number,
+    fileName: string | undefined,
+  ): string | undefined {
+    const replay = this.providerPromptReplay;
+    if (!replay?.useLocalTimestamps || readAcpUpdateTimestamp(update.update) !== undefined) return undefined;
+    const index = this.findUntimestampedPrompt(acpReplayPromptTextDigest(""));
+    if (index === undefined) return undefined;
+    const prompt = replay.prompts[index]!;
+    if (!prompt.attachmentParts?.some((part) =>
+      (part.type === "image" && (!fileName || !part.alt || part.alt === fileName))
+      || (part.type === "file" && part.name === fileName))) return undefined;
+    this.bindProviderPrompt(update.sessionId, createdAt, "", index, true);
+    return prompt.steerMessageId ?? `user:${prompt.turnId}`;
+  }
+
   private consumeEmptyTextAttachmentReplayParts(
     fileName?: string,
   ): AppServerThreadMessagePart[] | undefined {
@@ -1970,9 +2101,17 @@ export class AcpSessionReplayNormalizer {
   private applyProviderPromptIdentity(update: AcpSessionUpdate, createdAt: number, text: string): boolean {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
-    if (!replay || (!timestamped && !this.options.workspaceSessionId)) return false;
+    if (!replay) return false;
+    const useLocalTimestamp = !timestamped && replay.useLocalTimestamps;
+    if (!timestamped && !useLocalTimestamp && !this.options.workspaceSessionId) return false;
     const isInterjection = isAcpInterjectionUpdate(update.update);
     const textDigest = acpReplayPromptTextDigest(text);
+    if (useLocalTimestamp) {
+      const index = this.findUntimestampedPrompt(textDigest);
+      if (index === undefined) return false;
+      this.bindProviderPrompt(update.sessionId, createdAt, text, index, true);
+      return true;
+    }
     // The same host timestamps both streams. Allow for dispatch/receipt and
     // timestamp rounding, and consume each matching occurrence in wire order.
     const timestampSlopMs = 1_000;
@@ -2006,29 +2145,68 @@ export class AcpSessionReplayNormalizer {
     if (matchIndex === -1) return false;
     const identity = replay.prompts[matchIndex]!;
     replay.nextIndex = matchIndex + 1;
-    if (!this.options.workspaceSessionId && !replay.steeredTurns.has(identity.turnId)) return false;
+    if (!replay.useLocalTimestamps && !this.options.workspaceSessionId && !replay.steeredTurns.has(identity.turnId)) return false;
+    this.bindProviderPrompt(update.sessionId, timestamped ? createdAt : identity.receivedAt, text, matchIndex, false);
+    return true;
+  }
+
+  private findUntimestampedPrompt(digest: string): number | undefined {
+    const replay = this.providerPromptReplay!;
+    const indexes = replay.indexesByDigest.get(digest);
+    if (!indexes) return undefined;
+    let bucketIndex = lowerBound(indexes, replay.nextIndex);
+    let index = indexes[bucketIndex];
+    let boundary = replay.nextUnrejectedPromptFrom[replay.nextIndex]!;
+    // One echo can be ambiguous between a failed prompt and its retry. Only
+    // pass that boundary when a following echo matches a later prompt.
+    if ((index === undefined || index > boundary) && replay.ambiguousThrough === boundary) {
+      bucketIndex = lowerBound(indexes, boundary + 1);
+      index = indexes[bucketIndex];
+      boundary = replay.nextUnrejectedPromptFrom[boundary + 1]!;
+    }
+    if (index === undefined || index > boundary) return undefined;
+    if (index < boundary && (indexes[bucketIndex + 1] ?? Infinity) <= boundary) {
+      if (replay.ambiguousThrough !== boundary || indexes[bucketIndex + 1] !== boundary) {
+        replay.ambiguousThrough = boundary;
+        return undefined;
+      }
+      index = boundary;
+    }
+    const identity = replay.prompts[index]!;
+    if (identity.steerMessageId && identity.turnId !== this.currentTurnId) return undefined;
+    return index;
+  }
+
+  private bindProviderPrompt(sessionId: string, createdAt: number, text: string, matchIndex: number, useLocalTimestamp: boolean): void {
+    const replay = this.providerPromptReplay!;
+    const identity = replay.prompts[matchIndex]!;
+    replay.nextIndex = matchIndex + 1;
     if (matchIndex >= replay.attachmentNextIndex) {
       replay.attachmentNextIndex = matchIndex + 1;
     }
-    const parts = identity.attachmentParts?.length
-      ? [{ type: "text" as const, text }, ...identity.attachmentParts]
-      : undefined;
+    replay.ambiguousThrough = undefined;
+    const parts = (replay.useLocalTimestamps ? identity.recordedParts : undefined)
+      ?? (identity.attachmentParts?.length
+        ? [...(text ? [{ type: "text" as const, text }] : []), ...identity.attachmentParts]
+        : undefined);
     const params = {
-      sessionId: update.sessionId,
+      sessionId,
       prompt: text,
       ...(parts ? { parts } : {}),
       turnId: identity.turnId,
-      receivedAt: timestamped ? createdAt : identity.receivedAt,
+      receivedAt: useLocalTimestamp ? identity.receivedAt : createdAt,
     };
     if (identity.steerMessageId) {
       this.recordSteeredUserPrompt({ ...params, messageId: identity.steerMessageId });
       this.recordOverlayImageParts(identity.steerMessageId, identity.attachmentParts);
     } else {
-      if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, createdAt);
+      if (this.currentTurnId) {
+        this.recordTurnFinished(this.currentTurnId, replay.localPromptAt ?? createdAt);
+      }
       this.recordUserPrompt(params);
       this.recordOverlayImageParts(`user:${identity.turnId}`, identity.attachmentParts);
     }
-    return true;
+    replay.localPromptAt = useLocalTimestamp ? identity.receivedAt : undefined;
   }
 
   private applyAgentThoughtChunk(update: AcpSessionUpdate, createdAt: number): void {
@@ -3556,7 +3734,7 @@ function readMessageParts(
   return readAcpMessageParts(record, "parts");
 }
 
-function readRecordedAcpPrompt(record: Record<string, unknown>): {
+export function readRecordedAcpPrompt(record: Record<string, unknown>): {
   prompt: string;
   parts?: AppServerThreadMessagePart[];
 } {

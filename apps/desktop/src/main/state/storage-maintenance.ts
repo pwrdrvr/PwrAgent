@@ -1,8 +1,8 @@
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 
-import { STORAGE_INTERVAL_MS } from "@pwragent/owner-core/storage-maintenance-storage";
-import type { StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
+import { antigravityRolloutsCompactionDue, STORAGE_INTERVAL_MS } from "@pwragent/owner-core/storage-maintenance-storage";
+import type { StartupStorageMaintenanceWork, StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
 export { STORAGE_HISTORY_DEFAULT, STORAGE_MIN_BYTES, STORAGE_INTERVAL_MS, storageHistoryPolicy, storageMaintenanceDue } from "@pwragent/owner-core/storage-maintenance-storage";
 export type { StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
 
@@ -20,6 +20,9 @@ export function readStorageMaintenance(db: Database.Database): StorageMaintenanc
       attemptedAt: Number.isFinite(value.attemptedAt) ? value.attemptedAt : undefined,
       completedAt: Number.isFinite(value.completedAt) ? value.completedAt : undefined,
       ownerPid: Number.isSafeInteger(value.ownerPid) ? value.ownerPid : undefined,
+      antigravityRolloutsCompactionAttemptedAt: Number.isFinite(value.antigravityRolloutsCompactionAttemptedAt)
+        ? value.antigravityRolloutsCompactionAttemptedAt : undefined,
+      antigravityRolloutsCompacted: value.antigravityRolloutsCompacted === true ? true : undefined,
     };
   } catch { return {}; }
 }
@@ -41,13 +44,23 @@ export function storageProcessAlive(pid: number): boolean {
   }
 }
 
-export function claimStorageMaintenance(db: Database.Database, now = Date.now(), ownerPid = process.pid): boolean {
+export function claimStorageMaintenance(
+  db: Database.Database,
+  now = Date.now(),
+  requested: StartupStorageMaintenanceWork = { database: true, antigravityRollouts: false },
+): StartupStorageMaintenanceWork | undefined {
   return db.transaction(() => {
     const record = readStorageMaintenance(db);
-    if ((record.ownerPid && storageProcessAlive(record.ownerPid))
-      || (record.attemptedAt !== undefined && now - record.attemptedAt < STORAGE_INTERVAL_MS)) return false;
-    writeStorageMaintenance(db, { ...record, attemptedAt: now, ownerPid });
-    return true;
+    if (record.ownerPid && storageProcessAlive(record.ownerPid)) return undefined;
+    const database = requested.database && (record.attemptedAt === undefined || now - record.attemptedAt >= STORAGE_INTERVAL_MS);
+    const antigravityRollouts = requested.antigravityRollouts && antigravityRolloutsCompactionDue(record, now);
+    if (!database && !antigravityRollouts) return undefined;
+    writeStorageMaintenance(db, {
+      ...record, ownerPid: process.pid,
+      ...(database ? { attemptedAt: now } : {}),
+      ...(antigravityRollouts ? { antigravityRolloutsCompactionAttemptedAt: now } : {}),
+    });
+    return { database, antigravityRollouts };
   }).immediate();
 }
 

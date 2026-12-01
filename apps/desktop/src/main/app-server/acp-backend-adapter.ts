@@ -7,6 +7,7 @@ import {
 } from "../storage/desktop-runtime-storage";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { sameAcpVisibleHistory } from "../acp/acp-history-parity";
 import { pathToFileURL } from "node:url";
 import { filterAllowedCapturedShellEnvironment } from "@pwragent/owner-core/agent-setup-variables";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -118,9 +119,18 @@ import {
 } from "../acp/acp-usage.js";
 import {
   AcpRolloutStore,
+  type AcpRolloutRecord,
   isPwrAgentSyntheticAcpUpdate,
+  usesAntigravityProviderHistory,
 } from "../acp/acp-rollout-store";
-import { acpWorkspaceHistory, mergeAcpSyntheticHistory, prependAcpWorkspaceHistory } from "../acp/acp-workspace-history";
+import {
+  ACP_SYNTHETIC_ARCHIVE_POSITIONS,
+  acpWorkspaceHistory,
+  addAcpSyntheticArchivePositions,
+  archivedAcpSyntheticPositions,
+  mergeAcpSyntheticHistory,
+  prependAcpWorkspaceHistory,
+} from "../acp/acp-workspace-history";
 import type { AcpInstalledAgentRecord, AcpRegistrySnapshot } from "../acp/acp-registry-types";
 import {
   acpRuntimeSupportsHttpMcp,
@@ -521,7 +531,9 @@ export type AcpBackendAdapterOptions = {
     AcpAgentStoreLike,
     "getInstalledAgent" | "listInstalledAgents" | "upsertInstalledAgent"
   > | null;
-  acpRolloutStore?: (Pick<AcpRolloutStore, "appendUpdate" | "readReplay" | "readUpdates"> & Partial<Pick<AcpRolloutStore, "deleteSession">>) | null;
+  acpRolloutStore?: (Pick<AcpRolloutStore, "appendUpdate" | "readReplay" | "readUpdates">
+    & Partial<Pick<AcpRolloutStore, "deleteSession" | "readUpdatesAsync" | "hasArchiveReplay" | "readArchiveReplay"
+      | "writeArchiveReplay" | "deleteArchiveReplay">>) | null;
   acpSessionStore?: AcpSessionStoreLike | null;
   captureStores: ProtocolCaptureStore[];
   /** Registry-owned endpoint shared with Codex and Claude. */
@@ -1596,10 +1608,7 @@ export class AcpBackendAdapter {
     "getInstalledAgent" | "listInstalledAgents" | "upsertInstalledAgent"
   >;
   private replayKit?: AcpReplayKit;
-  private readonly acpRolloutStore?: Pick<
-    AcpRolloutStore,
-    "appendUpdate" | "readReplay" | "readUpdates"
-  > & Partial<Pick<AcpRolloutStore, "deleteSession">>;
+  private readonly acpRolloutStore?: NonNullable<AcpBackendAdapterOptions["acpRolloutStore"]>;
   private readonly acpSessionStore?: AcpSessionStoreLike;
   private readonly captureStores: ProtocolCaptureStore[];
   private readonly agentToolMcpServer?: AgentToolMcpServerLike;
@@ -2479,6 +2488,52 @@ export class AcpBackendAdapter {
     await this.disposeAcpClient(owner);
   }
 
+  async saveAntigravityArchiveReplay(session: AcpSessionMetadata, archivedAt: number): Promise<boolean> {
+    const store = this.acpRolloutStore;
+    if (!store || session.backendId !== "acp:antigravity") return false;
+    const records = await (store.readUpdatesAsync?.(session) ?? store.readUpdates(session));
+    if (!records.some(({ update }) => usesAntigravityProviderHistory(update))) return false;
+    if (!store.writeArchiveReplay) {
+      throw new Error("The Antigravity archive store is unavailable.");
+    }
+    if (session.status !== "idle" && session.status !== "failed") {
+      throw new Error("Wait for the Antigravity turn to settle before archiving its history.");
+    }
+    const replay = await this.readReplay(session.backendId, session.sessionId);
+    const replies = new Set(replay.entries.flatMap((entry) =>
+      entry.type === "message" && entry.role === "assistant" && entry.turn?.id ? [entry.turn.id] : [],
+    ));
+    const { current } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
+    for (const { update } of current) {
+      // A successful turn that produced assistant output has only a receipt
+      // on disk. A rollout fallback cannot stand in for that body at archive.
+      if (update.kind === "turn_finished" && update.pwragentHadAssistantOutput === true
+        && typeof update.turnId === "string" && !replies.has(update.turnId)) {
+        throw new Error("Antigravity history is incomplete. The thread is still available to retry.");
+      }
+    }
+    if (replay.entries.length === 0 && acpSessionHasConversationHistory(session)) {
+      throw new Error("Antigravity history is unavailable. The thread is still available to retry.");
+    }
+    await store.writeArchiveReplay({ ...session, archivedAt, replay });
+    return true;
+  }
+
+  async discardAntigravityArchiveReplay(session: AcpSessionMetadata, archivedAt: number): Promise<void> {
+    if (session.backendId !== "acp:antigravity") return;
+    await this.acpRolloutStore?.deleteArchiveReplay?.({ ...session, archivedAt }).catch((error: unknown) => {
+      acpBackendAdapterLog.warn("acp_archive_replay_cleanup_failed", {
+        sessionId: session.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  async hasAntigravityArchiveReplay(session: AcpSessionMetadata): Promise<boolean> {
+    if (session.backendId !== "acp:antigravity" || !session.archivedAt) return false;
+    return await this.acpRolloutStore?.hasArchiveReplay?.({ ...session, archivedAt: session.archivedAt }) ?? false;
+  }
+
   /** A new process avoids retaining an OS cwd handle to the deleted checkout.
    * Load the original protocol id at the original cwd; never create a blank
    * replacement session or edit a provider-owned session file. */
@@ -2511,11 +2566,19 @@ export class AcpBackendAdapter {
       entry.promise = (async () => {
         await client.initialize();
         if (this.closed) throw new Error("ACP backend adapter is closed");
-        if (client.supportsArchivedSessionRestore?.() !== true) throw new Error("This ACP provider cannot reload the archived session.");
+        if (client.supportsArchivedSessionRestore?.({ attemptingRestore: true }) !== true) {
+          throw new Error("This ACP provider cannot reload the archived session.");
+        }
         if (backend === "acp:antigravity" || backend === "acp:grok") {
           await this.claimMultiSlotSession(backend, sessionId, entry);
         }
         await client.ensureSession(session);
+        if (backend === "acp:antigravity" && session.archivedAt) {
+          const archived = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt });
+          if (archived) {
+            this.validateRestoredAntigravityReplay(session, archived, client.readReplay(sessionId));
+          }
+        }
         if (this.closed) throw new Error("ACP backend adapter is closed");
         return client;
       })();
@@ -2672,6 +2735,14 @@ export class AcpBackendAdapter {
     timing?: AcpReplayReadTiming,
   ): Promise<AppServerThreadReplay> {
     const session = this.getSession(backend, sessionId);
+    if (session?.backendId === "acp:antigravity" && session.archivedAt) {
+      const snapshot = await this.acpRolloutStore?.readArchiveReplay?.({ ...session, archivedAt: session.archivedAt });
+      if (snapshot) {
+        const records = await (this.acpRolloutStore?.readUpdatesAsync?.(session)
+          ?? this.acpRolloutStore?.readUpdates(session) ?? []);
+        return this.appendArchivedSyntheticHistory(snapshot, this.readSyntheticHistory(session, records).replay);
+      }
+    }
     const clientStartedAt = performance.now();
     const cachedClient = selectedClient ?? await (
       this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend)
@@ -2694,13 +2765,14 @@ export class AcpBackendAdapter {
     }
     if (cachedClient) {
       const replay = cachedClient.readReplay(sessionId);
+      const advertisedLoad = acpRuntimeSupportsSessionLoad(this.getInstalledAgent(backend)?.runtimeCapabilities);
+      const canLoad = backend === "acp:antigravity"
+        ? cachedClient.supportsSessionLoad?.() ?? advertisedLoad : advertisedLoad;
       if (
         session &&
         (cold || acpSessionHasConversationHistory(session)) &&
         replay.entries.length === 0 &&
-        acpRuntimeSupportsSessionLoad(
-          this.getInstalledAgent(backend)?.runtimeCapabilities,
-        )
+        canLoad
       ) {
         try {
           const replay = await cachedClient.loadSession(session);
@@ -2727,9 +2799,7 @@ export class AcpBackendAdapter {
       if (
         session &&
         replay.entries.length === 0 &&
-        !acpRuntimeSupportsSessionLoad(
-          this.getInstalledAgent(backend)?.runtimeCapabilities,
-        )
+        !canLoad
       ) {
         return this.readRolloutReplay(session, "rollout-session-load-unsupported");
       }
@@ -3640,39 +3710,73 @@ export class AcpBackendAdapter {
     };
   }
 
+  private validateRestoredAntigravityReplay(
+    session: AcpSessionMetadata,
+    snapshot: AppServerThreadReplay,
+    replay: AppServerThreadReplay,
+  ): void {
+    const store = this.acpRolloutStore;
+    if (!store) return;
+    const records = store.readUpdates(session);
+    const { previous } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
+    const provider = prependAcpWorkspaceHistory(previous, replay);
+    const synthetic = this.readSyntheticHistory(session, records);
+    const positions = archivedAcpSyntheticPositions(snapshot, provider, synthetic.replay);
+    // Both sides receive the same local completions, including results that
+    // arrived after archiving. Only the snapshot can prove their prior order.
+    const archived = this.appendArchivedSyntheticHistory(snapshot, synthetic.replay);
+    const restored = mergeAcpSyntheticHistory(provider, synthetic.replay, positions);
+    if (!sameAcpVisibleHistory(archived, restored)) {
+      throw new Error("Antigravity did not reproduce the archived transcript.");
+    }
+    const changes = [...positions].filter(([id, key]) => synthetic.positions.get(id) !== key);
+    if (changes.length > 0) {
+      store.appendUpdate({
+        backendId: session.backendId, sessionId: session.sessionId, receivedAt: Date.now(),
+        update: { kind: ACP_SYNTHETIC_ARCHIVE_POSITIONS, positions: changes, _meta: { pwragentSynthetic: true } },
+      });
+    }
+  }
+
+  private appendArchivedSyntheticHistory(
+    snapshot: AppServerThreadReplay,
+    synthetic: AppServerThreadReplay,
+  ): AppServerThreadReplay {
+    const positions = archivedAcpSyntheticPositions(snapshot, snapshot, synthetic);
+    return mergeAcpSyntheticHistory(snapshot, synthetic, positions);
+  }
+
+  private readSyntheticHistory(
+    session: AcpSessionMetadata,
+    records: AcpRolloutRecord[],
+  ): { replay: AppServerThreadReplay; positions: Map<string, string | null> } {
+    const normalizer = new AcpSessionReplayNormalizer(
+      acpSessionReplayNormalizerOptions(session.backendId, session.cwd),
+    );
+    const positions = new Map<string, string | null>();
+    for (const { update, receivedAt } of records) {
+      if (!isPwrAgentSyntheticAcpUpdate(update)) continue;
+      if (update.kind === ACP_SYNTHETIC_ARCHIVE_POSITIONS) {
+        addAcpSyntheticArchivePositions(update, positions);
+      } else {
+        normalizer.apply({ sessionId: session.sessionId, receivedAt, update });
+      }
+    }
+    return { replay: normalizer.replay(), positions };
+  }
+
   private mergeReplayWithSyntheticHistory(
     session: AcpSessionMetadata,
     replay: AppServerThreadReplay,
   ): AppServerThreadReplay {
-    if (!this.acpRolloutStore) {
-      return inferAcpReplayTurns(replay);
-    }
-    const normalizer = new AcpSessionReplayNormalizer(
-      acpSessionReplayNormalizerOptions(session.backendId, session.cwd),
-    );
-    let syntheticUpdateCount = 0;
-    const records = this.acpRolloutStore.readUpdates({
-      backendId: session.backendId,
-      sessionId: session.sessionId,
-    });
+    const store = this.acpRolloutStore;
+    if (!store) return inferAcpReplayTurns(replay);
+    const records = store.readUpdates(session);
     const { previous } = acpWorkspaceHistory(records, antigravityWorkspaceAgentSessionId(session));
-    replay = prependAcpWorkspaceHistory(previous, replay);
-    for (const record of records) {
-      if (!isPwrAgentSyntheticAcpUpdate(record.update)) {
-        continue;
-      }
-      syntheticUpdateCount += 1;
-      normalizer.apply({
-        sessionId: session.sessionId,
-        receivedAt: record.receivedAt,
-        update: record.update,
-      });
-    }
-    return inferAcpReplayTurns(
-      syntheticUpdateCount > 0
-        ? mergeAcpSyntheticHistory(replay, normalizer.replay())
-        : replay,
-    );
+    const synthetic = this.readSyntheticHistory(session, records);
+    return inferAcpReplayTurns(mergeAcpSyntheticHistory(
+      prependAcpWorkspaceHistory(previous, replay), synthetic.replay, synthetic.positions,
+    ));
   }
 
   private providerReplayOrRolloutFallback(params: {
