@@ -99,6 +99,7 @@ function createReviewHarness(options: {
     resolveTokenMiserEnabledForOverride: () => false,
     resolveThreadEnvironmentCwd: async () => { await step("resolveThreadEnvironmentCwd"); return undefined; },
     getClient: () => client,
+    threadStarts: { admit: async <T>(_identity: unknown, start: () => Promise<T>) => await start() },
     withCodexThreadClient: async <T>(_threadId: string, operation: (client: BackendClient, mode: "default") => Promise<T>) =>
       await operation(client, "default"),
     buildSupportedCodexTokenMiserConfig: async () => { await step("buildSupportedCodexTokenMiserConfig"); return undefined; },

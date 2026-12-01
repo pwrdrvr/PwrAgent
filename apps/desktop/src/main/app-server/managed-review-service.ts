@@ -45,6 +45,7 @@ import {
 import type {
   ThreadTurnQueue,
 } from "@pwragent/owner-core/thread-turn-queue";
+import type { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
   AGENT_REVIEW_LIMIT,
@@ -171,6 +172,8 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   | "withArchiveWorkspaceWrite" | "withCodexThreadClient"
   | "prepareTokenMiserRuntime"
 > {
+  /** Admits review turns against a Git action holding their checkout. */
+  readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
   currentTurnInputSource(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): TurnInputSource;
   isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): boolean;
   readonly registrySessionId: string;
@@ -928,7 +931,10 @@ export class ManagedReviewService {
           ? await this.host().buildCodexAgentToolsMcpConfigForThread(params.threadId, tokenMiserEnabled)
           : undefined;
         const config = mergeCodexThreadConfigs(tokenMiserConfig, agentToolsMcpConfig);
-        return await client.startReview({
+        const startReview = client.startReview.bind(client);
+        // A native review runs in the thread's checkout; it waits while a Git
+        // action in another thread sharing that checkout holds it.
+        return await this.host().threadStarts.admit({ backend: params.backend, threadId: params.threadId }, async () => await startReview({
           threadId: params.threadId,
           target: params.target,
           delivery: params.delivery ?? "inline",
@@ -940,7 +946,7 @@ export class ManagedReviewService {
           ...(config ? { config } : {}),
           ...(agentToolsMcpConfig ? { requireThreadResume: true } : {}),
           ...(dynamicTools !== undefined ? { dynamicTools } : {}),
-        });
+        }), cwd);
       };
 
       result = managedMode
@@ -1183,9 +1189,10 @@ export class ManagedReviewService {
       const antigravityCommands = params.backend === "acp:antigravity" && thread.executionMode !== "full-access"
         ? antigravityReviewCommands(this.context.providers.acp.getSession(params.backend, thread.threadId)?.acpRuntime)
         : undefined;
+      const backend = params.backend;
       try {
-        const turn = await this.host().startAcpTurn({
-          backend: params.backend,
+        const turn = await this.host().threadStarts.admit({ backend, threadId: thread.threadId }, async () => await this.host().startAcpTurn({
+          backend,
           threadId: thread.threadId,
           input: [{
             type: "text",
@@ -1198,7 +1205,7 @@ export class ManagedReviewService {
           model: params.modelSettings.model,
           reasoningEffort: params.modelSettings.reasoningEffort,
           ...(candidateLedger ? { managedReviewLedger: true } : {}),
-        });
+        }), params.cwd);
         return {
           threadId: params.parentThreadId,
           reviewThreadId: turn.threadId,
@@ -1300,7 +1307,7 @@ export class ManagedReviewService {
           "Report findings at the reviewed head. If the range cannot be reviewed, report what is missing without issuing a correctness verdict.",
         ].join(" "),
       } : params.target;
-      const turn = await client.startTurn({
+      const turn = await this.host().threadStarts.admit({ backend: "codex", threadId: thread.threadId }, async () => await client.startTurn({
         ...params.turnAttribution,
         threadId: thread.threadId,
         input: [{
@@ -1319,7 +1326,7 @@ export class ManagedReviewService {
         // thread/start above. Re-sending dynamicTools here asks the client to
         // resume this ephemeral worker, which has no persisted rollout.
         ...(pwrdrvrTokenMiser !== undefined ? { pwrdrvrTokenMiser } : {}),
-      });
+      }), params.cwd);
       if (pin && !isPendingTurnId(turn.threadId, turn.turnId)) {
         this.observePinnedBranchReview(pin, turn.threadId, turn.turnId);
       }
