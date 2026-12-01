@@ -42,6 +42,20 @@ function nameCutText(event: PointerEvent<HTMLElement>): void {
   }
 }
 
+export type AppNoticeToastNavigation = {
+  /** Names the pager for assistive technology. */
+  label?: string;
+  current: number;
+  total: number;
+  dismissAll?: {
+    label: string;
+    actionLabel?: string;
+    onDismiss: () => void;
+  };
+  onPrevious?: () => void;
+  onNext?: () => void;
+};
+
 export type AppNoticeToastNotice = {
   actions?: readonly {
     label: string;
@@ -58,6 +72,19 @@ export type AppNoticeToastNotice = {
     };
   }[];
   autoDismiss?: boolean;
+  /** The countdown's length; 9 seconds when unset. */
+  autoDismissMs?: number;
+  /**
+   * Runs when the countdown ends, in place of the stack's dismissal. A
+   * producer that shares one card between several items uses it to move the
+   * card to the next one.
+   */
+  onExpire?: () => void;
+  /**
+   * A producer-owned pager, for one card that stands in for several items.
+   * The durable stack passes its own pager to the card instead.
+   */
+  navigation?: AppNoticeToastNavigation;
   /** Select this durable notice when it first enters the stack. */
   revealOnArrival?: boolean;
   /** Retain only the highest-priority durable notice in this logical slot. */
@@ -132,17 +159,7 @@ export type AppNoticeToastNotice = {
 export function AppNoticeToast(props: {
   children?: ReactNode;
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
-  navigation?: {
-    current: number;
-    total: number;
-    dismissAll?: {
-      label: string;
-      actionLabel?: string;
-      onDismiss: () => void;
-    };
-    onPrevious?: () => void;
-    onNext?: () => void;
-  };
+  navigation?: AppNoticeToastNavigation;
   notice?: AppNoticeToastNotice;
   noticeRef?: Ref<HTMLElement>;
   onDismiss: () => void;
@@ -158,9 +175,11 @@ export function AppNoticeToast(props: {
   const [suppressionError, setSuppressionError] = useState(false);
   const timeoutRef = useRef<number | undefined>(undefined);
   // What the bar has left to drain. A pause stops the timer and freezes the
-  // bar's animation, so a resume must continue from here, not from 9s.
-  const remainingRef = useRef(AUTO_DISMISS_MS);
+  // bar's animation, so a resume must continue from here, not from the start.
+  const autoDismissMs = props.notice?.autoDismissMs ?? AUTO_DISMISS_MS;
+  const remainingRef = useRef(autoDismissMs);
   const onDismissRef = useRef(props.onDismiss);
+  const onExpireRef = useRef(props.notice?.onExpire);
   const noticeId = props.notice?.id;
   const noticePresent = props.notice !== undefined;
   const autoDismiss = props.notice?.autoDismiss !== false;
@@ -172,23 +191,27 @@ export function AppNoticeToast(props: {
   }, [props.onDismiss]);
 
   useEffect(() => {
+    onExpireRef.current = props.notice?.onExpire;
+  }, [props.notice?.onExpire]);
+
+  useEffect(() => {
     if (timeoutRef.current) {
       window.clearTimeout(timeoutRef.current);
       timeoutRef.current = undefined;
     }
-    remainingRef.current = AUTO_DISMISS_MS;
+    remainingRef.current = autoDismissMs;
     setPaused(false);
     setSuppressOnDismiss(false);
     setSuppressionSaving(false);
     setSuppressionError(false);
-  }, [props.notice?.id]);
+  }, [autoDismissMs, props.notice?.id]);
 
   useEffect(() => {
     // A checked "Don't show again" waits for the operator to close the toast;
     // the timer must neither drop that choice nor apply it unasked.
     if (!noticePresent || !autoDismiss) {
       // The bar unmounts, so a later countdown starts over with a fresh bar.
-      remainingRef.current = AUTO_DISMISS_MS;
+      remainingRef.current = autoDismissMs;
       return;
     }
     if (countdownHeld) {
@@ -198,7 +221,7 @@ export function AppNoticeToast(props: {
     const startedAt = Date.now();
     timeoutRef.current = window.setTimeout(() => {
       timeoutRef.current = undefined;
-      onDismissRef.current();
+      (onExpireRef.current ?? onDismissRef.current)();
     }, remainingRef.current);
 
     return () => {
@@ -211,12 +234,13 @@ export function AppNoticeToast(props: {
         remainingRef.current - (Date.now() - startedAt),
       );
     };
-  }, [autoDismiss, countdownHeld, noticeId, noticePresent]);
+  }, [autoDismiss, autoDismissMs, countdownHeld, noticeId, noticePresent]);
 
   if (!props.notice) {
     return null;
   }
 
+  const navigation = props.navigation ?? props.notice.navigation;
   const copyValue =
     props.notice.copyText ??
     [
@@ -232,7 +256,7 @@ export function AppNoticeToast(props: {
       .join("\n");
   const customActions = props.notice.actions ?? [];
   const hasFooterActions = customActions.length > 0
-    || props.navigation?.dismissAll !== undefined;
+    || navigation?.dismissAll !== undefined;
   // One dot carries the state: a status when the notice reports one, the
   // tone otherwise. The card itself stays neutral.
   const pulsing = props.notice.status?.state === "progress";
@@ -252,7 +276,7 @@ export function AppNoticeToast(props: {
   const facts = props.notice.facts ?? [];
   const fixedShape = props.notice.fixedShape;
   const minimized = props.notice.minimize?.minimized === true;
-  const dismissAllText = props.navigation?.dismissAll?.actionLabel ?? "Dismiss all";
+  const dismissAllText = navigation?.dismissAll?.actionLabel ?? "Dismiss all";
   const dismissNotice = props.notice.onDismiss ?? props.onDismiss;
   const { warningSuppressionId } = props.notice;
   const onSuppressCodexWarning = props.onSuppressCodexWarning;
@@ -285,7 +309,7 @@ export function AppNoticeToast(props: {
     <aside
       ref={props.noticeRef}
       className="app-notice-toast"
-      data-navigable={props.navigation ? "true" : undefined}
+      data-navigable={navigation ? "true" : undefined}
       data-fixed-shape={fixedShape ? "true" : undefined}
       // The stack holds several notices at once — a durable backend warning
       // sits here for the whole run on a machine with no agent installed — so
@@ -428,31 +452,31 @@ export function AppNoticeToast(props: {
       {props.notice.body || props.children ? (
         <div className="app-notice-toast__body">{props.notice.body}{props.children}</div>
       ) : null}
-      {props.navigation || customActions.length > 0 ? (
+      {navigation || customActions.length > 0 ? (
         <div className="app-notice-toast__footer">
-          {props.navigation ? (
+          {navigation ? (
             <nav
               className="app-notice-toast__navigation"
-              aria-label="Durable notices"
+              aria-label={navigation.label ?? "Durable notices"}
             >
               <button
                 className="app-notice-toast__icon-button"
                 type="button"
                 aria-label="Previous notice"
-                disabled={!props.navigation.onPrevious}
-                onClick={props.navigation.onPrevious}
+                disabled={!navigation.onPrevious}
+                onClick={navigation.onPrevious}
               >
                 <ChevronLeftIcon size={13} aria-hidden="true" />
               </button>
               <span className="app-notice-toast__position">
-                {props.navigation.current} of {props.navigation.total}
+                {navigation.current} of {navigation.total}
               </span>
               <button
                 className="app-notice-toast__icon-button"
                 type="button"
                 aria-label="Next notice"
-                disabled={!props.navigation.onNext}
-                onClick={props.navigation.onNext}
+                disabled={!navigation.onNext}
+                onClick={navigation.onNext}
               >
                 <ChevronRightIcon size={13} aria-hidden="true" />
               </button>
@@ -481,13 +505,13 @@ export function AppNoticeToast(props: {
                   {action.label}
                 </button>
               ))}
-              {props.navigation?.dismissAll ? (
+              {navigation?.dismissAll ? (
                 <button
                   className="button app-notice-toast__button app-notice-toast__dismiss-all"
                   type="button"
-                  aria-label={`${dismissAllText} ${props.navigation.dismissAll.label}`}
-                  title={`${dismissAllText} ${props.navigation.dismissAll.label}`}
-                  onClick={props.navigation.dismissAll.onDismiss}
+                  aria-label={`${dismissAllText} ${navigation.dismissAll.label}`}
+                  title={`${dismissAllText} ${navigation.dismissAll.label}`}
+                  onClick={navigation.dismissAll.onDismiss}
                 >
                   {dismissAllText}
                 </button>
@@ -503,6 +527,9 @@ export function AppNoticeToast(props: {
           className="app-notice-toast__timer"
           aria-hidden="true"
           data-paused={countdownHeld ? "true" : undefined}
+          style={autoDismissMs === AUTO_DISMISS_MS
+            ? undefined
+            : { animationDuration: `${autoDismissMs}ms` }}
         />
       ) : null}
     </aside>
