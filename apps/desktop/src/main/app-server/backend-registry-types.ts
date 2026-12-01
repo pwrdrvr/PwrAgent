@@ -236,6 +236,7 @@ export type BackendClient = {
       maxPages?: number;
       requireComplete?: boolean;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
       deadlineAt?: number;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },

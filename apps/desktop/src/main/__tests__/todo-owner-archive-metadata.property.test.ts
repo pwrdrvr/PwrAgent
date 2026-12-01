@@ -1,0 +1,168 @@
+import { expect, it, onTestFinished, vi } from "vitest";
+import { createMessagingArchiveCleanupStoreMock, flushAsync, waitForCondition } from "./helpers/backend-registry-fixture";
+import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { CodexAppServerClient } from "../codex-app-server/desktop-client";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { disposeOperatorRequestService } from "../operator-requests/operator-request-runtime";
+import { startOwnerQueues } from "../owner-queue-services";
+import * as appState from "../state/app-state";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { StateDb } from "../state/state-db";
+import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
+import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
+import { disposeThreadTodoService, getThreadTodoFeed, getThreadTodoService } from "../thread-todos/thread-todo-runtime";
+
+async function makeOwnerFixture(messagingStore: ReturnType<typeof createMessagingArchiveCleanupStoreMock> | null = null) {
+  const temp = createTempStateDb("todo-owner-archive-metadata-");
+  const db = StateDb.open(temp.dbPath);
+  const state = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+  const overlay = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(overlay);
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+    codexClient: client, messagingStore, overlayStore: overlay,
+    resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex", version: "0.160.0" }),
+  }));
+  onTestFinished(async () => {
+    ArchiveCleanupTransport.latest?.releaseListings();
+    disposeThreadTodoService();
+    disposeOperatorRequestService();
+    await disposeDesktopBackendRegistry();
+    resetDesktopOverlayStoreForTests();
+    state.mockRestore();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  });
+  startOwnerQueues(new DesktopFederationRuntime(), { registry, readDefaultMergeMethod: () => "squash" });
+  for (const threadId of ["active", "archived-0"]) {
+    getThreadTodoService().add({ backend: "codex", threadId, input: { title: `Card for ${threadId}` } });
+  }
+  await client.getInitializeResult();
+  const transport = ArchiveCleanupTransport.latest;
+  return { client, registry, transport };
+}
+
+const todoOperations = localThreadTodoOperations;
+const scopedRead = (threadId: string) => todoOperations.listTodos({ status: "open", backend: "codex", threadId });
+
+it.each(["feed", "scoped list"] as const)("serves a cold %s without starting an archive metadata walk", async (kind) => {
+  const { transport } = await makeOwnerFixture();
+  transport.rows = {
+    active: [{ id: "active", cwd: "/fixture/project" }],
+    archived: Array.from({ length: 51 }, (_, index) => ({ id: `archived-${index}`, cwd: "/fixture/project" })),
+  };
+  const read = kind === "feed" ? () => todoOperations.snapshotFeed() : () => scopedRead("active");
+  expect((await read()).todos.map((todo) => [todo.threadId, todo.threadTitle])).toEqual([["active", "active"]]);
+  await flushAsync();
+  // Archived-only owners are unavailable. An active read cannot apply the
+  // result of a background archive walk when the metadata cache is cold.
+  expect(transport.listings.filter(({ archived }) => archived)).toEqual([]);
+  const requests = transport.listings.length;
+  expect((await read()).todos).toHaveLength(1);
+  expect((await scopedRead("archived-0")).todos).toEqual([]);
+  expect(transport.listings).toHaveLength(requests);
+});
+
+it("retries an incomplete active feed inventory without requesting archived metadata", async () => {
+  const { transport } = await makeOwnerFixture();
+  let activeAttempts = 0;
+  transport.listReply = ({ archived, cursor, sourceKinds }) => {
+    if (archived) return undefined;
+    if (sourceKinds?.includes("subAgentThreadSpawn")) return { result: { data: [], nextCursor: null } };
+    if (cursor === undefined) activeAttempts++;
+    return { result: activeAttempts === 1
+      ? { data: [], nextCursor: "repeated" }
+      : { data: [{ id: "active", name: "Complete retry" }], nextCursor: null } };
+  };
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadTitle }) => threadTitle)).toEqual(["Complete retry"]);
+  await flushAsync();
+  expect(activeAttempts).toBe(2);
+  expect(transport.listings.filter(({ archived }) => archived)).toEqual([]);
+});
+
+it("applies cached same-ID archive titles and eligibility until restore invalidates them", async () => {
+  const { client, registry, transport } = await makeOwnerFixture();
+  let archivedRows = [
+    { id: "active", name: "Cached title", updatedAt: 2 },
+    { id: "archived-0", name: "Archived duplicate", updatedAt: 2, archivedAt: 2 },
+    { id: "archive-only", name: "Archived only", updatedAt: 2 },
+  ];
+  let activeRows = [
+    { id: "active", name: "Active title", updatedAt: 1 },
+    { id: "archived-0", name: "Overlapping active row", updatedAt: 1 },
+  ];
+  transport.listReply = ({ archived, sourceKinds }) => ({ result: {
+    data: sourceKinds?.includes("subAgentThreadSpawn") ? [] : archived ? archivedRows : activeRows,
+    nextCursor: null,
+  } });
+  await client.listThreads({ archived: true, enrichDirectories: false });
+  expect((await todoOperations.snapshotFeed()).todos.map((todo) => [todo.threadId, todo.threadTitle]))
+    .toEqual([["active", "Cached title"]]);
+  expect((await scopedRead("active")).todos[0]?.threadTitle).toBe("Cached title");
+  expect((await scopedRead("archived-0")).todos).toEqual([]);
+
+  activeRows = [activeRows[0]!, { id: "archived-0", name: "Restored title", updatedAt: 3 }];
+  archivedRows = archivedRows.filter(({ id }) => id === "archive-only");
+  const restored = Promise.withResolvers<void>();
+  const unsubscribe = registry.onEvent(({ notification }) => {
+    if (notification.method === "thread/unarchived") restored.resolve();
+  });
+  onTestFinished(unsubscribe);
+  transport.emitNotification({ method: "thread/unarchived", params: { threadId: "archived-0" } });
+  await restored.promise;
+  await getThreadTodoFeed().idle();
+  expect((await todoOperations.snapshotFeed()).todos.map((todo) => [todo.threadId, todo.threadTitle]).sort())
+    .toEqual([["active", "Active title"], ["archived-0", "Restored title"]]);
+  expect((await scopedRead("archived-0")).todos[0]?.threadTitle).toBe("Restored title");
+  await flushAsync();
+  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+});
+
+it("allows navigation to request archive metadata after a To-do-only observation", async () => {
+  const { registry, transport } = await makeOwnerFixture();
+  await todoOperations.snapshotFeed();
+  await flushAsync();
+  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+  await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false });
+  await flushAsync();
+  expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(3);
+});
+
+it("reuses a settled navigation observation when the feed first opens", async () => {
+  const { registry, transport } = await makeOwnerFixture();
+  await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: false });
+  await flushAsync();
+  const requests = transport.listings.length;
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  await flushAsync();
+  expect(transport.listings).toHaveLength(requests);
+});
+
+it("lets concurrent archive display and messaging cleanup share canonical pages while safety reads keep their own cursor", async () => {
+  const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "archived-50" }] });
+  const { client, registry, transport } = await makeOwnerFixture(store);
+  transport.rows = {
+    active: [{ id: "active", cwd: "/fixture/project" }],
+    archived: Array.from({ length: 51 }, (_, index) => ({ id: `archived-${index}`, cwd: "/fixture/project" })),
+  };
+  transport.holdNextListing(true);
+  const display = registry.listThreads({ backend: "codex", archived: true, callerReason: "navigation-snapshot" });
+  await transport.whenListing(true);
+  const safety = await client.listArchiveCleanupThreadsPage({ archived: true, limit: 25, checkpoint: async () => {},
+    directoryFilter: async () => false });
+  expect(safety.nextCursor).toBe("25");
+  expect((await todoOperations.snapshotFeed()).todos.map(({ threadId }) => threadId)).toEqual(["active"]);
+  await flushAsync();
+  transport.releaseListings(true);
+  expect(await display).toHaveLength(51);
+  await waitForCondition(() => store.revokedBindingIds.length === 1);
+  expect(store.revokedBindingIds).toEqual(["binding"]);
+  expect(transport.listings.filter(({ archived }) => archived)).toEqual([
+    { archived: true, sortKey: "updated_at", cursor: undefined },
+    { archived: true, sortKey: "created_at", cursor: undefined },
+    { archived: true, sortKey: "updated_at", cursor: "50" },
+  ]);
+});

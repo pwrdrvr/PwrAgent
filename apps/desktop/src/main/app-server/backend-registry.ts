@@ -4679,6 +4679,10 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories:
         params.enrichDirectories ?? shouldEnrichThreadDirectories(params.callerReason),
+      // The To-do result can use an existing same-ID archive observation.
+      // A new archive scan cannot contribute to the current active read.
+      cacheOnlyArchivedMetadata: params.callerReason === "thread-todo-owners" && !params.archived
+        && !params.skipArchivedMetadataRefresh,
     };
     // A new inventory replaces the previous observation of the same query.
     // Point callers share provider rows, and keep retained hits separate from them.
@@ -5571,7 +5575,7 @@ export class DesktopBackendRegistry {
   }
 
   private async readThreadList(
-    params: RegistryThreadListParams & { enrichDirectories: boolean },
+    params: RegistryThreadListParams & { enrichDirectories: boolean; cacheOnlyArchivedMetadata?: boolean },
     displayMetadataObservationSequence: number,
     cache: { cacheKey: string; pendingState: ThreadListCacheState; nativeOnly: boolean },
   ): Promise<AppServerThreadSummary[]> {
@@ -5708,6 +5712,7 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     diagnostics: { callerReason: ThreadListCallerReason; ownerId: string },
     observationSequence: number,
@@ -5729,6 +5734,7 @@ export class DesktopBackendRegistry {
         limit: params.limit,
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
+        ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
       }, diagnostics);
       const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
@@ -20215,6 +20221,7 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    cacheOnlyArchivedMetadata?: boolean;
     requireComplete?: boolean;
   }): string {
     const includesCodex = params.backend === undefined || params.backend === "codex";
@@ -20237,6 +20244,7 @@ export class DesktopBackendRegistry {
       limit: params.limit,
       maxPages: params.maxPages,
       skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh === true,
+      cacheOnlyArchivedMetadata: includesCodex && params.cacheOnlyArchivedMetadata === true,
       // A failed authoritative read must not evict the sidebar's saved rows.
       requireComplete: params.requireComplete === true,
     });
@@ -20254,6 +20262,7 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     cacheKey: string,
     now: number,
@@ -20268,6 +20277,15 @@ export class DesktopBackendRegistry {
     }
 
     const includesCodex = params.backend === undefined || params.backend === "codex";
+    const displayParams = params.cacheOnlyArchivedMetadata && includesCodex
+      ? { ...params, cacheOnlyArchivedMetadata: false }
+      : params;
+    if (displayParams !== params) {
+      // Display callers own the refresh. To-dos can reuse their observation,
+      // while a To-do-only entry cannot satisfy that refresh obligation.
+      const display = this.readFreshThreadListCache(this.buildThreadListCacheKey(displayParams), now, "navigation-shared");
+      if (display) return display;
+    }
     if (
       !includesCodex ||
       params.archived === true ||
@@ -20281,7 +20299,7 @@ export class DesktopBackendRegistry {
     // consumers. A navigation inventory can reuse a finished observation
     // without joining a pending checkout scan started by another caller.
     const enrichedKey = this.buildThreadListCacheKey({
-      ...params,
+      ...displayParams,
       enrichDirectories: true,
     });
     const enriched = this.readFreshThreadListCache(enrichedKey, now, "navigation-shared");
@@ -20393,6 +20411,7 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    cacheOnlyArchivedMetadata?: boolean;
   } = {}, diagnostics?: {
     callerReason?: string;
     ownerId?: string;
