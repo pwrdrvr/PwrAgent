@@ -47,6 +47,7 @@ export class RegistryTurnState {
   private readonly otherProviderTurnsByThread = new Map<string, Set<TurnIdentity>>();
   private readonly otherProviderOrigins = new Set<StartingTurnOrigin>();
   private readonly turnInputSources = new Map<string, TurnInputSourceRecord>();
+  private readonly registrationListeners = new Set<(turn: TurnIdentity) => void>();
   private readonly deletionListeners = new Set<(key: string) => void>();
   private readonly openReviewStartThreads = new Map<string, ReviewStartOwner>();
   private readonly reviewsByChild = new Map<string, {
@@ -132,8 +133,10 @@ export class RegistryTurnState {
     const turn = this.registeredIdentity(reference);
     const key = typeof reference === "string" ? reference : buildActiveTurnKey(reference.backend, reference.threadId, reference.turnId);
     if (!turn) throw new Error(`Invalid registered turn identity: ${key}`);
-    if (turn.backend === "codex") this.transition(turn.threadId, { type: "announced", turnId: turn.turnId, order: ++this.order, delivery: delivery?.owner });
-    else if (!this.otherProviderRegistrations.has(key)) {
+    if (turn.backend === "codex") {
+      this.transition(turn.threadId, { type: "announced", turnId: turn.turnId, order: ++this.order, delivery: delivery?.owner });
+      for (const listener of this.registrationListeners) listener(turn);
+    } else if (!this.otherProviderRegistrations.has(key)) {
       const registered = { ...turn };
       this.otherProviderRegistrations.set(key, { turn: registered, order: ++this.order });
       const threadKey = buildThreadIdentityKey(turn.backend, turn.threadId);
@@ -143,6 +146,7 @@ export class RegistryTurnState {
         this.otherProviderTurnsByThread.set(threadKey, turns);
       }
       turns.add(registered);
+      for (const listener of this.registrationListeners) listener(registered);
     }
   }
 
@@ -224,6 +228,10 @@ export class RegistryTurnState {
   }
 
   get registeredTurnCount(): number { return this.registeredTurnKeys().length; }
+  onTurnRegistered(listener: (turn: TurnIdentity) => void): () => void {
+    this.registrationListeners.add(listener);
+    return () => { this.registrationListeners.delete(listener); };
+  }
   onTurnUnregistered(listener: (key: string) => void): () => void {
     this.deletionListeners.add(listener);
     return () => { this.deletionListeners.delete(listener); };

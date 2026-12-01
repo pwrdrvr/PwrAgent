@@ -180,6 +180,7 @@ export function reconcileCompleteNavigationQueue(params: {
       threadOwner: params.owner,
       manualReleaseRequired: entry.manualReleaseRequired,
       holdReason: entry.holdReason,
+      concurrencyWait: entry.concurrencyWait,
     }, entry);
   });
   applyPendingMoves(mirrors);

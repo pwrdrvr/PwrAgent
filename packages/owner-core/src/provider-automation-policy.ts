@@ -4,9 +4,11 @@ import {
   PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
   formatProviderAutomationRestrictionReason,
   isOperatorCallerOrigin,
+  normalizeMaxConcurrentTurns,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationPolicyEntry,
   type DesktopProviderAutomationStatus,
+  type DesktopProviderConcurrencyStatus,
   type ProviderAutomationPolicyDecisionKind,
   type ProviderAutomationPolicyEvaluation,
   type ProviderAutomationPolicyTable,
@@ -239,11 +241,19 @@ export class ProviderAutomationPolicyEvaluator {
 
   statusForProvider(
     provider: AppServerBackendKind,
+    concurrencyStatus?: DesktopProviderConcurrencyStatus,
   ): DesktopProviderAutomationStatus {
+    const policies = normalizeProviderAutomationPolicies(this.readPolicies());
+    const entry = policies[provider];
     const evaluation = this.evaluate({
       provider,
       callerOrigin: "automation",
     });
+    const configuredCap = normalizeMaxConcurrentTurns(entry?.maxConcurrentTurns);
+    const effectiveCap =
+      concurrencyStatus !== undefined
+        ? concurrencyStatus.effectiveCap
+        : (configuredCap ?? null);
     return {
       provider,
       configuredMode: evaluation.configuredMode,
@@ -253,6 +263,9 @@ export class ProviderAutomationPolicyEvaluator {
       ...(evaluation.reason ? { reason: evaluation.reason } : {}),
       ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
       ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
+      inFlightCount: concurrencyStatus?.inFlightCount ?? 0,
+      queuedCount: concurrencyStatus?.queuedCount ?? 0,
+      effectiveCap,
     };
   }
 
