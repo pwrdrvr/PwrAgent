@@ -18,6 +18,7 @@ import type {
 import type {
   DesktopProviderAutomationPolicyEntry,
   DesktopProviderAutomationStatus,
+  ProviderAutomationGlobalDefaultMode,
 } from "../provider-automation-policy";
 import type { ResearchHarnessConfig, ResearchHarnessSource, ResearchMathosConfig } from "../research-harness";
 import type {
@@ -1814,6 +1815,11 @@ export type DesktopSettingsSnapshot = {
      */
     autoCompaction?: DesktopAutoCompactionRule[];
     /**
+     * Global default agent dispatch policy saved in
+     * `[models] provider_automation_default`. Absent on older builds.
+     */
+    providerAutomationDefault?: DesktopSettingsValue<ProviderAutomationGlobalDefaultMode>;
+    /**
      * Per-provider automated invocation restriction policies saved in
      * `[[models.provider_automation_policies]]`, keyed by backend id.
      */
@@ -2247,6 +2253,8 @@ export type DesktopSettingsConfigPatch = {
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     /** Replaces every saved auto-compaction rule. An empty list keeps only the defaults. */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /** Global default agent dispatch policy (`[models] provider_automation_default`). */
+    providerAutomationDefault?: ProviderAutomationGlobalDefaultMode;
     /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
     providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */

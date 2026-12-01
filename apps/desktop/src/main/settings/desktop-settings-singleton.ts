@@ -24,6 +24,7 @@ import { onManagedGitVerificationFailed } from "../managed-git-runtime";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import {
   registerProviderAutomationConditionalRule,
+  setProviderAutomationGlobalDefaultResolver,
   setProviderAutomationPoliciesResolver,
 } from "./provider-automation-policy-service";
 import { createAntigravityAutomationPolicyRule } from "../acp/antigravity-automation-policy";
@@ -131,6 +132,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
     const service = desktopSettingsService;
     setGitCommandResolver(() => service.resolveGitCommandPreference());
     setManagedGitSelectionResolver(() => service.resolveManagedGitSelection());
+    setProviderAutomationGlobalDefaultResolver(() => service.resolveProviderAutomationGlobalDefault());
     setProviderAutomationPoliciesResolver(() => service.resolveProviderAutomationPolicies());
     const antigravityBillingDetector = getAntigravityBillingDetector();
     unregisterAntigravityAutomationRule = registerProviderAutomationConditionalRule(
@@ -191,6 +193,7 @@ export function disposeDesktopSettingsService(): void {
   commandDiscoveryClosed = false;
   setGitCommandResolver(undefined);
   setManagedGitSelectionResolver(undefined);
+  setProviderAutomationGlobalDefaultResolver(undefined);
   setProviderAutomationPoliciesResolver(undefined);
   disposeDesktopConfigStore();
 }

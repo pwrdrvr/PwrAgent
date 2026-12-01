@@ -1,9 +1,11 @@
-import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
+import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   EMPTY_PROVIDER_AUTOMATION_POLICIES,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationStatus,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
@@ -1786,11 +1788,21 @@ export class DesktopSettingsService {
         helperModels: config.models?.helperModels ?? { helpers: {} },
         taskMonitorModels: config.models?.taskMonitorModels ?? {},
         autoCompaction: config.models?.autoCompaction ?? [],
+        providerAutomationDefault: {
+          value: normalizeProviderAutomationGlobalDefault(
+            config.models?.providerAutomationDefault,
+          ),
+          source:
+            config.models?.providerAutomationDefault === undefined
+              ? "default"
+              : "config",
+        },
         providerAutomationPolicies: normalizeProviderAutomationPolicies(
           config.models?.providerAutomationPolicies,
         ),
         providerAutomationStatus: this.buildProviderAutomationStatuses(
           config.models?.providerAutomationPolicies,
+          config.models?.providerAutomationDefault,
         ),
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
@@ -4093,6 +4105,13 @@ export class DesktopSettingsService {
     return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
   }
 
+  /** Saved `[models] provider_automation_default`, normalized to a valid mode. */
+  resolveProviderAutomationGlobalDefault(): ProviderAutomationGlobalDefaultMode {
+    return normalizeProviderAutomationGlobalDefault(
+      this.readModelsConfig().providerAutomationDefault,
+    );
+  }
+
   /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
   resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
     return (
@@ -4103,7 +4122,11 @@ export class DesktopSettingsService {
 
   private buildProviderAutomationStatuses(
     policies: ProviderAutomationPolicyTable | undefined,
+    globalDefault?: ProviderAutomationGlobalDefaultMode,
   ): Record<string, DesktopProviderAutomationStatus> {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      globalDefault,
+    );
     const normalized = normalizeProviderAutomationPolicies(policies);
     const knownProviders: AppServerBackendKind[] = [
       "codex",
@@ -4120,26 +4143,16 @@ export class DesktopSettingsService {
     }
     const statuses: Record<string, DesktopProviderAutomationStatus> = {};
     for (const provider of providers) {
-      const evaluation = evaluateProviderAutomationPolicy({
+      statuses[provider] = buildProviderAutomationStatus({
         provider,
-        callerOrigin: "automation",
+        globalDefault: normalizedDefault,
         policies: normalized,
         conditionalRule: getProviderAutomationConditionalRule(provider),
+        concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+          provider,
+          normalized,
+        ),
       });
-      const concurrency = resolveDesktopProviderConcurrencyStatus(provider, normalized);
-      statuses[provider] = {
-        provider,
-        configuredMode: evaluation.configuredMode,
-        effectiveDecision: evaluation.decision,
-        source:
-          evaluation.source === "operator_caller" ? "default" : evaluation.source,
-        ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-        ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
-        ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
-        inFlightCount: concurrency.inFlightCount,
-        queuedCount: concurrency.queuedCount,
-        effectiveCap: concurrency.effectiveCap,
-      };
     }
     return statuses;
   }

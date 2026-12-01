@@ -722,7 +722,10 @@ import {
   assertDesktopProviderAutomationAllowed,
   evaluateDesktopProviderAutomationPolicy,
 } from "../settings/provider-automation-policy-service";
-import { buildSendMessageRedirectTodoInput } from "./provider-automation-todo-redirect";
+import {
+  buildRedirectTodoDedupeKey,
+  buildSendMessageRedirectTodoInput,
+} from "./provider-automation-todo-redirect";
 import {
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
@@ -23912,6 +23915,8 @@ export class DesktopBackendRegistry {
             },
             prompt,
             reason,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
           });
         }
       }
@@ -24093,6 +24098,8 @@ export class DesktopBackendRegistry {
             },
             prompt,
             reason: message,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
           });
         }
       } else if (correspondenceRecorded) {
@@ -24405,6 +24412,8 @@ export class DesktopBackendRegistry {
                 prompt: request.args.prompt,
                 reason,
                 requestId: request.args.requestId,
+                turnId: request.context.turnId,
+                callId: request.context.callId,
               });
             }
           }
@@ -24539,6 +24548,8 @@ export class DesktopBackendRegistry {
           prompt: request.args.prompt,
           reason: message,
           requestId: request.args.requestId,
+          turnId: request.context.turnId,
+          callId: request.context.callId,
         });
       }
       return threadOrchestrationFailure(
@@ -24574,6 +24585,8 @@ export class DesktopBackendRegistry {
     prompt: string;
     reason: string;
     requestId?: string;
+    turnId?: string;
+    callId?: string;
   }): Promise<PwrAgentThreadOrchestrationResponse> {
     if (!this.threadTodoHandler) {
       return threadOrchestrationFailure(
@@ -24586,11 +24599,18 @@ export class DesktopBackendRegistry {
         },
       );
     }
+    const dedupeKey = buildRedirectTodoDedupeKey({
+      operation: params.operation,
+      turnId: params.turnId,
+      callId: params.callId,
+      requestId: params.requestId,
+    });
     const input = buildSendMessageRedirectTodoInput({
       operation: params.operation,
       target: params.target,
       prompt: params.prompt,
       reason: params.reason,
+      ...(dedupeKey ? { dedupeKey } : {}),
     });
     let created: Awaited<ReturnType<typeof this.threadTodoHandler.add>>;
     try {

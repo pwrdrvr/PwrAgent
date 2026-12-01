@@ -6,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type {
   DesktopProviderAutomationStatus,
+  ProviderAutomationGlobalDefaultMode,
   ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -235,6 +236,9 @@ export function AcpAgentsSettings(props: {
                 : undefined
             }
             onEnabledChange={props.onEnabledChange}
+            providerAutomationGlobalDefault={
+              props.snapshot?.models?.providerAutomationDefault?.value
+            }
             providerAutomationPolicies={
               props.snapshot?.models?.providerAutomationPolicies ?? {}
             }
@@ -372,6 +376,7 @@ function AcpAgentSection(props: {
     cliPath: string,
   ) => Promise<AcpCliPathUpdateResult>;
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
+  providerAutomationGlobalDefault?: ProviderAutomationGlobalDefaultMode;
   providerAutomationPolicies?: ProviderAutomationPolicyTable;
   providerAutomationStatus?: DesktopProviderAutomationStatus;
   onSaveProviderAutomationPolicies?: (
@@ -500,6 +505,7 @@ function AcpAgentSection(props: {
             variant="field"
             backendId={entry.backendId}
             providerLabel={entry.name}
+            globalDefault={props.providerAutomationGlobalDefault}
             policies={props.providerAutomationPolicies ?? {}}
             status={props.providerAutomationStatus}
             saving={props.saving}

@@ -1,5 +1,6 @@
 import {
   ProviderAutomationRestrictedError,
+  buildProviderAutomationStatus,
   evaluateProviderAutomationPolicy,
   type ProviderAutomationConditionalRuleHook,
 } from "@pwragent/owner-core/provider-automation-policy";
@@ -7,6 +8,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type {
   DesktopProviderAutomationStatus,
   DesktopProviderConcurrencyStatus,
+  ProviderAutomationGlobalDefaultMode,
   ProviderAutomationPolicyEvaluation,
   ProviderAutomationPolicyTable,
   ProviderInvocationCallerOrigin,
@@ -19,6 +21,9 @@ import {
 
 let providerAutomationPoliciesResolver:
   | (() => ProviderAutomationPolicyTable | undefined)
+  | undefined;
+let providerAutomationGlobalDefaultResolver:
+  | (() => ProviderAutomationGlobalDefaultMode | undefined)
   | undefined;
 
 let providerConcurrencyStatusResolver:
@@ -62,6 +67,12 @@ export function resolveDesktopProviderConcurrencyStatus(
   };
 }
 
+export function setProviderAutomationGlobalDefaultResolver(
+  resolver: (() => ProviderAutomationGlobalDefaultMode | undefined) | undefined,
+): void {
+  providerAutomationGlobalDefaultResolver = resolver;
+}
+
 export {
   ProviderAutomationRestrictedError,
   isProviderAutomationRestrictedError,
@@ -74,15 +85,19 @@ export {
 
 /**
  * Single authoritative main-process evaluator for per-provider automated
- * invocation restrictions. Reads the live config-store policy table and any
- * registered provider-specific conditional rule hook.
+ * invocation restrictions. Reads the live config-store global default, policy
+ * table, and any registered provider-specific conditional rule hook.
  */
 export function evaluateDesktopProviderAutomationPolicy(params: {
   provider: AppServerBackendKind;
   callerOrigin: ProviderInvocationCallerOrigin;
+  globalDefault?: ProviderAutomationGlobalDefaultMode;
   policies?: ProviderAutomationPolicyTable;
   conditionalRule?: ProviderAutomationConditionalRuleHook;
 }): ProviderAutomationPolicyEvaluation {
+  const globalDefault =
+    params.globalDefault
+    ?? providerAutomationGlobalDefaultResolver?.();
   const policies =
     params.policies
     ?? providerAutomationPoliciesResolver?.()
@@ -93,6 +108,7 @@ export function evaluateDesktopProviderAutomationPolicy(params: {
   return evaluateProviderAutomationPolicy({
     provider: params.provider,
     callerOrigin: params.callerOrigin,
+    globalDefault,
     policies,
     conditionalRule,
   });
@@ -101,6 +117,7 @@ export function evaluateDesktopProviderAutomationPolicy(params: {
 export function assertDesktopProviderAutomationAllowed(params: {
   provider: AppServerBackendKind;
   callerOrigin: ProviderInvocationCallerOrigin;
+  globalDefault?: ProviderAutomationGlobalDefaultMode;
   policies?: ProviderAutomationPolicyTable;
   conditionalRule?: ProviderAutomationConditionalRuleHook;
 }): ProviderAutomationPolicyEvaluation {
@@ -114,24 +131,17 @@ export function assertDesktopProviderAutomationAllowed(params: {
 export function resolveDesktopProviderAutomationStatus(
   provider: AppServerBackendKind,
   policies?: ProviderAutomationPolicyTable,
+  globalDefault?: ProviderAutomationGlobalDefaultMode,
 ): DesktopProviderAutomationStatus {
-  const evaluation = evaluateDesktopProviderAutomationPolicy({
+  const resolvedPolicies = policies ?? providerAutomationPoliciesResolver?.() ?? {};
+  return buildProviderAutomationStatus({
     provider,
-    callerOrigin: "automation",
-    policies,
+    globalDefault: globalDefault ?? providerAutomationGlobalDefaultResolver?.(),
+    policies: resolvedPolicies,
+    conditionalRule: getProviderAutomationConditionalRule(provider),
+    concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+      provider,
+      resolvedPolicies,
+    ),
   });
-  const concurrency = resolveDesktopProviderConcurrencyStatus(provider, policies);
-  return {
-    provider,
-    configuredMode: evaluation.configuredMode,
-    effectiveDecision: evaluation.decision,
-    source:
-      evaluation.source === "operator_caller" ? "default" : evaluation.source,
-    ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-    ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
-    ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
-    inFlightCount: concurrency.inFlightCount,
-    queuedCount: concurrency.queuedCount,
-    effectiveCap: concurrency.effectiveCap,
-  };
 }

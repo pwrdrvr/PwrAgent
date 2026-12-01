@@ -18,6 +18,7 @@ import {
 import {
   PROVIDER_AUTOMATION_POLICY_MODES,
   PROVIDER_INVOCATION_CALLER_ORIGINS,
+  isAgentDispatchCallerOrigin,
   isOperatorCallerOrigin,
   type ProviderAutomationPolicyMode,
   type ProviderAutomationPolicyTable,
@@ -143,7 +144,11 @@ describe("Antigravity billing detection and supported harness automation", () =>
           },
           conditionalRule: createAntigravityAutomationPolicyRule(),
         });
-        const restricted = !isOperatorCallerOrigin(callerOrigin) && mode === "require_human_dispatch";
+        const restricted =
+          !isOperatorCallerOrigin(callerOrigin)
+          && (mode === "require_human_dispatch"
+            || (mode === "require_human_for_agent_dispatch"
+              && isAgentDispatchCallerOrigin(callerOrigin)));
         expect(evaluation.decision).toBe(restricted ? "require_human_dispatch" : "allow");
         if (!restricted) expect(evaluation.reason).toBeUndefined();
       },

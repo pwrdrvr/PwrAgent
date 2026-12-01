@@ -40,8 +40,12 @@ import {
   type DesktopAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
 import {
+  PROVIDER_AUTOMATION_GLOBAL_DEFAULT,
+  isProviderAutomationGlobalDefaultMode,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationPolicyEntry,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { normalizeModelProviderDefaults, providerPickerValue } from "@pwragent/shared/provider-picker";
@@ -418,6 +422,7 @@ export type DesktopSettingsConfig = {
     helperModels?: DesktopHelperModelSettings;
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     autoCompaction?: DesktopAutoCompactionRule[];
+    providerAutomationDefault?: ProviderAutomationGlobalDefaultMode;
     providerAutomationPolicies?: ProviderAutomationPolicyTable;
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
@@ -2335,6 +2340,20 @@ export function desktopSettingsPatchToEdits(
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
       : { op: "deleteTableArray", path: ["models", "auto_compaction"] });
   }
+  if (patch.models?.providerAutomationDefault !== undefined) {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      patch.models.providerAutomationDefault,
+    );
+    edits.push(
+      normalizedDefault === PROVIDER_AUTOMATION_GLOBAL_DEFAULT
+        ? { op: "delete", path: ["models", "provider_automation_default"] }
+        : {
+            op: "set",
+            path: ["models", "provider_automation_default"],
+            value: normalizedDefault,
+          },
+    );
+  }
   if (patch.models?.providerAutomationPolicies !== undefined) {
     appendProviderAutomationPolicyEdits(
       edits,
@@ -2702,16 +2721,15 @@ function normalizeDesktopConfig(
         && rawAntigravityPolicy.maxConcurrentTurns >= 0
           ? rawAntigravityPolicy.maxConcurrentTurns
           : undefined;
-      if (
+      const preservedMode =
         rawAntigravityPolicy?.mode === "require_human_dispatch"
-        || preservedCap !== undefined
-      ) {
+        || rawAntigravityPolicy?.mode === "require_human_for_agent_dispatch"
+          ? rawAntigravityPolicy.mode
+          : undefined;
+      if (preservedMode !== undefined || preservedCap !== undefined) {
         next["acp:antigravity"] = {
           provider: "acp:antigravity",
-          mode:
-            rawAntigravityPolicy?.mode === "require_human_dispatch"
-              ? "require_human_dispatch"
-              : "inherit_policy",
+          mode: preservedMode ?? "inherit_policy",
           ...(preservedCap !== undefined
             ? { maxConcurrentTurns: preservedCap }
             : {}),
@@ -3182,6 +3200,9 @@ function normalizeDesktopConfig(
       ),
       taskMonitorModels: readTaskMonitorModels(models?.task_monitor_models),
       autoCompaction: readAutoCompactionRules(models?.auto_compaction),
+      providerAutomationDefault: readProviderAutomationGlobalDefault(
+        models?.provider_automation_default,
+      ),
       providerAutomationPolicies: resolvedProviderAutomationPolicies,
       decisionModels: normalizeDecisionModelSettings({
         model: decision?.model,
@@ -3725,6 +3746,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   );
   const autoCompaction = config.models?.autoCompaction;
   const hasAutoCompaction = Boolean(autoCompaction && autoCompaction.length > 0);
+  const providerAutomationDefault = config.models?.providerAutomationDefault;
   const providerAutomationPolicies = config.models?.providerAutomationPolicies;
   const hasProviderAutomationPolicies = Boolean(
     providerAutomationPolicies && Object.keys(providerAutomationPolicies).length > 0,
@@ -3753,6 +3775,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || hasHelperModels
     || hasTaskMonitorModels
     || hasAutoCompaction
+    || providerAutomationDefault !== undefined
     || hasProviderAutomationPolicies
     || (usageAccountGroups && Object.keys(usageAccountGroups).length > 0)
     || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
@@ -3767,6 +3790,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(hasHelperModels ? { helperModels } : {}),
       ...(hasTaskMonitorModels ? { taskMonitorModels } : {}),
       ...(hasAutoCompaction ? { autoCompaction } : {}),
+      ...(providerAutomationDefault !== undefined ? { providerAutomationDefault } : {}),
       ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
@@ -4373,7 +4397,11 @@ function hasExplicitNonAllowAntigravityPolicyRow(
       lastMode = item.mode;
     }
   }
-  return lastMode === "require_human_dispatch" || lastMode === "inherit_policy";
+  return (
+    lastMode === "require_human_dispatch"
+    || lastMode === "require_human_for_agent_dispatch"
+    || lastMode === "inherit_policy"
+  );
 }
 
 function isAntigravityCurrentlyAllowed(tables: TomlTables): boolean {
@@ -4417,16 +4445,15 @@ function appendProviderAutomationPolicyEdits(
       && rawAntigravity.maxConcurrentTurns >= 0
         ? rawAntigravity.maxConcurrentTurns
         : undefined;
-    if (
+    const preservedMode =
       rawAntigravity.mode === "require_human_dispatch"
-      || preservedCap !== undefined
-    ) {
+      || rawAntigravity.mode === "require_human_for_agent_dispatch"
+        ? rawAntigravity.mode
+        : undefined;
+    if (preservedMode !== undefined || preservedCap !== undefined) {
       sanitized["acp:antigravity"] = {
         provider: "acp:antigravity",
-        mode:
-          rawAntigravity.mode === "require_human_dispatch"
-            ? "require_human_dispatch"
-            : "inherit_policy",
+        mode: preservedMode ?? "inherit_policy",
         ...(preservedCap !== undefined
           ? { maxConcurrentTurns: preservedCap }
           : {}),
@@ -5168,6 +5195,17 @@ function readAutoCompactionRules(
     }];
   }));
   return rules.length > 0 ? rules : undefined;
+}
+
+/**
+ * `[models] provider_automation_default` scalar. Additive key with no legacy
+ * shape: an unrecognized or wrong-typed value is ignored without discarding
+ * sibling keys in `[models]`.
+ */
+function readProviderAutomationGlobalDefault(
+  value: TomlScalar | undefined,
+): ProviderAutomationGlobalDefaultMode | undefined {
+  return isProviderAutomationGlobalDefaultMode(value) ? value : undefined;
 }
 
 /**
