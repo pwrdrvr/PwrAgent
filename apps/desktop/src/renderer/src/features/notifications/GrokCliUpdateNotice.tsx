@@ -182,9 +182,14 @@ export function GrokCliUpdateNotice(props: {
       });
       if (response?.applied && response.update) {
         setEntry((current) =>
-          current ? { ...current, update: response.update } : current,
+          current?.update?.status === "available" && current.update.latestVersion === latestVersion
+            ? { ...current, update: response.update }
+            : current,
         );
         setClock(now());
+        // Start a new generation from the committed acknowledgement. A plan
+        // read already in flight may still hold the pre-click offer.
+        void refreshRef.current().catch(() => undefined);
       }
     },
     [desktopApi, entry?.update?.latestVersion, now],

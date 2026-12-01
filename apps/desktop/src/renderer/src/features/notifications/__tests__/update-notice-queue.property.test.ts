@@ -1,8 +1,9 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
-import { buildXaiGrokCliUpdateNotice } from "../GrokCliUpdateNotice";
-import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../app-notice-state";
+import { CODEX_VERSION_NOTICE_ID_PREFIXES } from "../CodexVersionNotice";
+import { buildXaiGrokCliUpdateNotice, GROK_UPDATE_NOTICE_ID_PREFIXES } from "../GrokCliUpdateNotice";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE, syncAppNoticeFamily } from "../app-notice-state";
 
 const numRuns = Number(process.env.MBT_RUNS ?? 100);
 const commands = ["grok", "codex", "current", "codex-finished", "snooze"] as const;
@@ -14,19 +15,17 @@ function replay(steps: Command[]) {
   let acknowledged = false;
   for (const step of steps) {
     const provider = step === "codex" || step === "codex-finished" ? "codex" : "grok";
-    const id = provider + ":update";
+    const prefixes = provider === "codex" ? CODEX_VERSION_NOTICE_ID_PREFIXES : GROK_UPDATE_NOTICE_ID_PREFIXES;
+    const id = prefixes[0] + "1.0.97";
     if (step === "snooze" && pending.has(id)) acknowledged = true;
     const available = step === "codex" || (step === "grok" && !acknowledged);
     if (available) pending.add(id);
     else pending.delete(id);
-    state = appNoticeReducer(state, {
-      type: "dismiss-prefix", prefix: provider + ":", exceptId: available ? id : undefined,
-    });
-    if (available) {
-      state = appNoticeReducer(state, {
-        type: "show", notice: { id, title: provider, message: "Update available", autoDismiss: false, tone: "warning" },
-      });
-    }
+    syncAppNoticeFamily((action) => {
+      state = appNoticeReducer(state, action);
+    }, prefixes, available
+      ? { id, title: provider, message: "Update available", autoDismiss: false, tone: "warning" }
+      : undefined);
     expect(state.durable.map((notice) => notice.id)).toEqual([...pending]);
   }
 }

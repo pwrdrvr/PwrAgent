@@ -29,6 +29,17 @@ export type AppNoticeAction =
   | { type: "dismiss-ids"; ids: readonly string[] }
   | { type: "dismiss-prefix"; prefix: string; exceptId?: string };
 
+export function syncAppNoticeFamily(
+  dispatch: (action: AppNoticeAction) => void,
+  prefixes: readonly string[],
+  notice: AppNoticeToastNotice | undefined,
+): void {
+  for (const prefix of prefixes) {
+    dispatch({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
+  }
+  if (notice) dispatch({ type: "show", notice });
+}
+
 export const INITIAL_APP_NOTICE_STATE: AppNoticeState = {
   durable: [],
   transient: [],

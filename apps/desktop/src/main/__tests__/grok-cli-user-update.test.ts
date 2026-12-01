@@ -30,6 +30,14 @@ function plan(params: { command: string; realCommand?: string; downloads?: reado
 }
 
 describe("planGrokCliUpdate", () => {
+  it.each(["0.1.151", "0.1.151-alpha.2", "0.1.151-RC.1"])("reads version %s from the active download", async (version) => {
+    const result = await plan({
+      command: "/opt/grok/bin/grok",
+      realCommand: `/opt/grok/downloads/grok-${version}-macos-aarch64`,
+    });
+    expect(result.installedVersion).toBe(version);
+  });
+
   it("pins GROK_HOME to the install script's own home, whatever the inherited one says", async () => {
     await fc.assert(fc.asyncProperty(homeArb, versionArb, fc.boolean(), async (home, version, viaBin) => {
       const real = `${home}/downloads/grok-${version}-macos-aarch64`;
