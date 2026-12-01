@@ -44149,12 +44149,18 @@ div.composer-error-row__toggle {
    word too long for the box (a hash, a token) instead of letting it run out
    of the border; paths break at their slashes first (`.path-wrapping-text`).
    `break-word`, not `anywhere`: it leaves min-content alone, so flex and grid
-   rows inside a card tooltip do not squeeze a label to one letter a line. */
+   rows inside a card tooltip do not squeeze a label to one letter a line.
+   `--viewport-tooltip-bounds-width` is the room a caller's horizontal bounds
+   leave (useViewportTooltip sets it inline); it only ever narrows the cap. */
 .viewport-tooltip {
   position: fixed;
   z-index: 90;
   width: max-content;
-  max-width: min(420px, calc(100vw - 32px));
+  max-width: min(
+    420px,
+    calc(100vw - 32px),
+    var(--viewport-tooltip-bounds-width, 100vw)
+  );
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -54283,6 +54289,17 @@ button.composer__subthread-source-parent:hover {
   border-radius: 4px;
   font-size: 13px;
   line-height: 16px;
+}
+
+/* Rows stack with no gap, so the shared 2px-outside ring would paint over the
+   rows above and below the focused one. Draw it inside the row instead. The
+   shared rule rings plain `:focus` too (a clicked row, or the row the menu
+   focuses on open), so both states need the inset. */
+.composer-thread-options__menu .composer-dropdown__option:focus,
+.composer-thread-options__menu .composer-dropdown__option:focus-visible,
+.composer-dropdown--dense .composer-dropdown__option:focus,
+.composer-dropdown--dense .composer-dropdown__option:focus-visible {
+  outline-offset: -2px;
 }
 
 .composer-thread-options__menu .composer-dropdown__separator,
