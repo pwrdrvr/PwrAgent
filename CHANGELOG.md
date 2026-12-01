@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0-prerelease.4 - 2026-12-01
+
+- Claude Gateway - Discover runnable models reported by the gateway, group them in the picker, and preserve curated lineups. Avoid false Claude installation warnings at startup.
+- Thread Startup - Show each setup step and its elapsed time. Keep workspace and access controls clear of each other, put Run in the composer menu, and pin new threads automatically when Unpinned is empty.
+- Antigravity and Grok - Reuse Antigravity processes by workspace and retain replay-backed history. Update an operator-installed Grok CLI from its update notice.
+- Git and macOS Release Checks - Reduce redundant checkout work during sidebar refreshes and parallelize worktree checkout with bundled Git. Fix the macOS shell capture and signing-toolchain checks.
+
 ## v1.6.0-prerelease.3 - 2026-11-30
 
 - Setup and First Threads - Streamline the launchpad after onboarding and keep the bootstrap profile in the same app process. Preserve pending drafts on first send, bring Claude gateway sign-in into Setup, and show models offered by the gateway.
