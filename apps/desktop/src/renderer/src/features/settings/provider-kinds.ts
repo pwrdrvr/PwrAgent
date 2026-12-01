@@ -24,7 +24,7 @@ export const AUDIO_TRANSCRIPTION_FOCUS = "audio-transcription";
  * the providers that are not agent harnesses can be found without scrolling
  * the AI Providers page to its end.
  */
-export type ProviderKind = "harness" | "local" | "direct-api";
+export type ProviderKind = "harness" | "local" | "direct-api" | "credentials";
 
 export type ProviderKindEntry = {
   kind: ProviderKind;
@@ -48,6 +48,11 @@ export const PROVIDER_KINDS: ReadonlyArray<ProviderKindEntry> = [
     label: "Direct API",
     description: "Hosted APIs called with your key",
   },
+  {
+    kind: "credentials",
+    label: "Credentials",
+    description: "Named provider API keys shared across features",
+  },
 ];
 
 /** A kind's heading, for the nav and the AI Providers page alike. */
@@ -60,7 +65,7 @@ export function providerKindLabel(kind: ProviderKind): string {
  *  provider fails typecheck here until it is given a kind. */
 const DECISION_PROVIDER_KIND: Record<
   DecisionProviderId,
-  Exclude<ProviderKind, "harness">
+  Exclude<ProviderKind, "harness" | "credentials">
 > = {
   local: "local",
   jev: "direct-api",

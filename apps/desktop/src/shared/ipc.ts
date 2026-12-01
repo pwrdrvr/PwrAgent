@@ -953,6 +953,12 @@ export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
+export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
+export const SETTINGS_API_KEY_UPDATE_CHANNEL = "settings:api-key-update";
+export const SETTINGS_API_KEY_ROTATE_CHANNEL = "settings:api-key-rotate";
+export const SETTINGS_API_KEY_DELETE_CHANNEL = "settings:api-key-delete";
+export const SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL = "settings:api-key-promote-legacy";
+export const SETTINGS_API_KEY_TEST_CHANNEL = "settings:api-key-test";
 export const SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL =
   "settings:set-codex-model-provider-key";
 export const SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL =

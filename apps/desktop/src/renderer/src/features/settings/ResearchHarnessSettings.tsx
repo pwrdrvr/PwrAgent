@@ -6,7 +6,6 @@ import type {
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import {
-  MATHOS_API_KEY,
   MATHOS_PLATFORM_DEFAULT_ORIGIN,
   normalizeMathosPlatformOrigin,
   normalizeResearchHarnessConfig,
@@ -15,9 +14,10 @@ import {
   type ResearchHarnessCheck,
   type ResearchHarnessSource,
 } from "@pwragent/shared/research-harness";
+import { didEndpointOriginChange } from "@pwragent/shared/api-keys";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { SecretField } from "./SecretField";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import { SegmentedField, SettingsField, SettingsSection } from "./SettingsLayout";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { useSettingsDraft } from "./useSettingsDraft";
@@ -64,9 +64,10 @@ export function ResearchHarnessSettings(props: {
   desktopApi?: DesktopApi;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onWriteConfig: (patch: DesktopSettingsConfigPatch, onError?: (message: string) => void) => Promise<boolean>;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
-  onReplaceSecret: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
+  onReplaceSecret?: (secret: DesktopSettingsSecretName, value: string) => Promise<boolean>;
 }) {
   const research = props.snapshot.research;
   const saved = research?.harness;
@@ -81,6 +82,7 @@ export function ResearchHarnessSettings(props: {
     endpoint: saved?.endpoint ?? "",
     model: saved?.model ?? "",
     apiKeyEnv: saved?.apiKeyEnv ?? "",
+    apiKeyId: saved?.apiKeyId ?? "",
   });
   const [error, setError] = useState<{ field?: string; message: string }>();
   const [writing, setWriting] = useState(false);
@@ -119,6 +121,7 @@ export function ResearchHarnessSettings(props: {
         endpoint: values.endpoint,
         model: values.model,
         apiKeyEnv: values.apiKeyEnv,
+        apiKeyId: values.apiKeyId,
       });
       if (!normalized.ok) {
         setError({ field: normalized.field, message: normalized.error });
@@ -146,7 +149,7 @@ export function ResearchHarnessSettings(props: {
     setError(undefined);
     try {
       if (await props.onWriteConfig({ research: { harness: null } }, (message) => setError({ message }))) {
-        draft.discard("command", "args", "endpoint", "model", "apiKeyEnv");
+        draft.discard("command", "args", "endpoint", "model", "apiKeyEnv", "apiKeyId");
         setCheck(undefined);
       }
     } finally {
@@ -228,16 +231,22 @@ export function ResearchHarnessSettings(props: {
         />
         {source === "mathos" ? (
           <>
-            <SecretField
+            <ApiKeyPicker
               label="MathOS Platform API key"
               sub="Stored encrypted on this machine. PwrAgent signs in to the platform with it."
               help="Never written to config.toml, shown again, or given to an agent, a model or another program. Saves on its own."
-              secret="mathosPlatformApiKey"
-              state={platformKey}
-              validate={(value) => (MATHOS_API_KEY.test(value) ? undefined : "That is not a MathOS Platform API key: it has spaces or characters a key cannot hold.")}
-              disabled={props.saving || !platformKey.writable}
-              onClearSecret={props.onClearSecret}
-              onReplaceSecret={props.onReplaceSecret}
+              feature="research_mathos"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={research?.mathos?.apiKeyId}
+              endpointUrl={savedOrigin.ok ? savedOrigin.origin : MATHOS_PLATFORM_DEFAULT_ORIGIN}
+              legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.researchMathos)}
+              disabled={props.saving}
+              onApplySnapshot={props.onApplySnapshot}
+              onClearLegacy={() => props.onClearSecret("mathosPlatformApiKey")}
+              onSelectKeyId={async (apiKeyId) => {
+                await props.onWriteConfig({ research: { mathos: { apiKeyId: apiKeyId ?? null } } });
+              }}
             />
             <SettingsField
               label="Team"
@@ -339,7 +348,13 @@ export function ResearchHarnessSettings(props: {
                   placeholder="https://…/v1/chat/completions"
                   spellCheck={false}
                   disabled={disabled}
-                  onChange={(event) => draft.set("endpoint", event.target.value)}
+                  onChange={(event) => {
+                    const nextEndpoint = event.target.value;
+                    if (values.apiKeyId && values.endpoint && didEndpointOriginChange(values.endpoint, nextEndpoint)) {
+                      draft.set("apiKeyId", "");
+                    }
+                    draft.set("endpoint", nextEndpoint);
+                  }}
                 />
               }
             />
@@ -358,9 +373,26 @@ export function ResearchHarnessSettings(props: {
                 />
               }
             />
+            <ApiKeyPicker
+              deferBind
+              label="Model API key"
+              sub="Optional named key for PwrAgent’s model calls. Never passed to the bridge process."
+              feature="research_harness_model"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={values.apiKeyId || undefined}
+              endpointUrl={values.endpoint || undefined}
+              envOverrideName={saved?.apiKeyEnv}
+              envOverrideActive={Boolean(saved?.apiKeyEnv && research?.modelKeyEnvSet)}
+              disabled={disabled}
+              onApplySnapshot={props.onApplySnapshot}
+              onSelectKeyId={(apiKeyId) => {
+                draft.set("apiKeyId", apiKeyId ?? "");
+              }}
+            />
             <SettingsField
               label="Model key variable"
-              sub="Environment variable holding the model key. This is not your MathOS Platform key."
+              sub="Optional environment variable override holding the model key. Takes precedence over the selected key above when set."
               help="PwrAgent reads it for its own model calls and never passes it to the bridge. A MathOS model provider under AI Providers keeps its own key."
               error={fieldError("apiKeyEnv")}
               control={

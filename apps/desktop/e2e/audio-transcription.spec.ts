@@ -138,14 +138,16 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
     await openTranscriptionSettings("No API key");
     const settings = page.getByRole("region", { name: "Audio transcription settings" });
     const enabled = settings.getByRole("switch", { name: "Enabled — Audio transcription" });
-    const clear = settings.getByRole("button", { name: "Remove saved OpenAI project API key", exact: true });
-    const savedKey = settings.getByText(/aved in keychain$/);
+    const keyPicker = settings.getByRole("combobox", { name: "OpenAI project API key", exact: true });
     await expect(settings).toContainText("$0.017 per minute ($1.02 per hour)");
-    const secret = settings.getByLabel("OpenAI project API key", { exact: true });
-    await secret.fill(API_KEY);
-    await settings.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(secret).toHaveValue("");
-    await expect(savedKey).toBeVisible();
+    await settings.getByRole("button", { name: "+ Add key", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("API key", { exact: true }).fill(API_KEY);
+    await dialog.getByRole("button", { name: "Save key", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(keyPicker).toContainText("OpenAI");
+    await expect(settings).not.toContainText(API_KEY);
     await expect(enabled).toBeChecked();
     await exitSettings.click();
     await expect(start).toBeEnabled();
@@ -153,8 +155,8 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
     await openTranscriptionSettings("Enabled");
     await enabled.click();
     await expect(enabled).not.toBeChecked();
-    await expect(savedKey).toBeVisible();
-    await expect(clear).toBeEnabled();
+    await expect(keyPicker).toContainText("OpenAI");
+    await expect(keyPicker).toBeEnabled();
     await exitSettings.click();
     await expect(start).toHaveCount(0);
     await expect(page.evaluate(() => {
@@ -166,7 +168,7 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
 
     await openTranscriptionSettings("Disabled");
     await expect(enabled).not.toBeChecked();
-    await expect(savedKey).toBeVisible();
+    await expect(keyPicker).toContainText("OpenAI");
     await enabled.click();
     await expect(enabled).toBeChecked();
     await exitSettings.click();

@@ -12,7 +12,7 @@ import type { DesktopSettingsState } from "../../settings/useDesktopSettings";
 /** What the Decisions tab reads from and writes to the profile's Settings. */
 export type DecisionSetupSettings = Pick<
   DesktopSettingsState,
-  "snapshot" | "saving" | "replaceSecret" | "clearSecret" | "writeConfig"
+  "snapshot" | "saving" | "replaceSecret" | "clearSecret" | "writeConfig" | "applySnapshot"
 >;
 
 /** Settings → AI Providers screens, by the focus ids the Settings screen opens at. */

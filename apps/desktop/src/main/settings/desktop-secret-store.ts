@@ -71,8 +71,12 @@ export class MemoryDesktopSecretStore implements DesktopSecretStore {
     return undefined;
   }
 
-  async hasSecret(name: DesktopSettingsSecretName): Promise<boolean> {
+  hasSecretSync(name: DesktopSettingsSecretName): boolean {
     return this.values.has(name);
+  }
+
+  async hasSecret(name: DesktopSettingsSecretName): Promise<boolean> {
+    return this.hasSecretSync(name);
   }
 
   getSecretSync(name: DesktopSettingsSecretName): string | undefined {

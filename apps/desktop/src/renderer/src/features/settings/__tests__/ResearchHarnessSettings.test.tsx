@@ -54,7 +54,7 @@ describe("ResearchHarnessSettings — MathOS Platform", () => {
   it("reads the MathOS Platform by default: key, team and address, no bridge fields", () => {
     renderForm();
     expect(screen.getByRole("radio", { name: "MathOS Platform" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByLabelText("MathOS Platform API key", { selector: "input" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "MathOS Platform API key" })).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Team" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Bridge program")).toBeNull();
     // Finding teams needs the key first.
@@ -96,18 +96,32 @@ describe("ResearchHarnessSettings — MathOS Platform", () => {
     expect(onWriteConfig).not.toHaveBeenCalled();
   });
 
-  it("stores the Platform key through the secret store and only reports presence", async () => {
-    const { onReplaceSecret, onWriteConfig } = renderForm({ keyStored: true });
-    const row = screen.getByText("MathOS Platform API key").closest(".settings-field") as HTMLElement;
-    const input = within(row).getByLabelText("MathOS Platform API key", { selector: "input" });
-    // Write-only: a password box that is never filled from the store.
-    expect(input).toHaveAttribute("type", "password");
-    expect(input).toHaveValue("");
-    fireEvent.change(input, { target: { value: "nuc_ak_contrived_key_0000" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(onReplaceSecret).toHaveBeenCalledWith("mathosPlatformApiKey", "nuc_ak_contrived_key_0000"));
-    // The key is never part of a config write.
-    expect(onWriteConfig).not.toHaveBeenCalled();
+  it("stores a new MathOS Platform key through the vault and only writes its non-secret id to config", async () => {
+    const createApiKey = vi.fn(async () => ({
+      key: {
+        id: "ak_mathos00001",
+        provider: "mathos" as const,
+        name: "MathOS",
+        fingerprint: "nuc_ak_…0000",
+        valueSha256Prefix: "11223344",
+        allowedFeatures: ["research_mathos" as const],
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        secretStored: true,
+        boundFeatures: [],
+      },
+      snapshot: {} as DesktopSettingsSnapshot,
+    }));
+    const { onWriteConfig } = renderForm({ keyStored: false, api: { createApiKey } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add key" }));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "nuc_ak_contrived_key_0000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+    await waitFor(() => expect(createApiKey).toHaveBeenCalled());
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({
+      research: { mathos: { apiKeyId: "ak_mathos00001" } },
+    }));
+    // The raw key is never part of a config write.
+    expect(JSON.stringify(onWriteConfig.mock.calls)).not.toContain("nuc_ak_contrived_key_0000");
   });
 
   it("checks the saved connection and lists what the team's VM offers", async () => {

@@ -656,6 +656,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -1806,6 +1814,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   clearSettingsSecret?: (
     request: ClearDesktopSettingsSecretRequest
   ) => Promise<DesktopSettingsSecretWriteResponse>;
+  createApiKey?: (
+    request: CreateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  updateApiKey?: (
+    request: UpdateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  rotateApiKey?: (
+    request: RotateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  deleteApiKey?: (
+    request: DeleteApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  promoteLegacyApiKey?: (
+    request: PromoteLegacyApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  testApiKey?: (
+    request: TestApiKeyRequest
+  ) => Promise<TestApiKeyResponse>;
   readManagedCodexTrackTags?: () => Promise<ManagedCodexTrackLookup | undefined>;
   refreshCodexDiscovery?: (
     request: RefreshDesktopCodexDiscoveryRequest

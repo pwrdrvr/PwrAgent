@@ -40,7 +40,7 @@ let harness: ResearchHarnessService | undefined;
  * MathOS Platform key only as stored or not. No value leaves this process.
  */
 export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv = process.env,
-  platformKeyStored?: boolean): ResearchHarnessStatus {
+  platformKeyStored?: boolean, modelKeyStored?: boolean): ResearchHarnessStatus {
   let research: ReturnType<typeof readResearchConfig>;
   try { research = readResearchConfig(getDesktopConfigStore()); }
   catch (error) { return { configured: false, configError: error instanceof Error ? error.message : "This profile's config.toml cannot be used", ...(workspace ? { workspace } : {}) }; }
@@ -66,13 +66,33 @@ export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv
     try { status.endpointOrigin = selectHarnessModel(config, "execute")?.endpointOrigin; }
     catch (error) { status.endpointError = error instanceof Error ? error.message : "Invalid research model endpoint"; }
   } else if (config.endpoint || config.model) status.endpointError = "Set both research.harness.endpoint and research.harness.model to run a new swarm";
-  if (config.apiKeyEnv) { status.credentialEnv = config.apiKeyEnv; status.credentialSet = Boolean(env[config.apiKeyEnv]); }
+  if (config.apiKeyEnv) {
+    status.credentialEnv = config.apiKeyEnv;
+    status.credentialSet = Boolean(env[config.apiKeyEnv]);
+  }
+  if (!status.credentialSet && config.apiKeyId) {
+    if (modelKeyStored !== undefined) {
+      status.credentialSet = modelKeyStored;
+    } else {
+      try {
+        status.credentialSet = getDesktopSettingsService().hasResearchHarnessModelApiKeySync(config, env);
+      } catch {
+        status.credentialSet = false;
+      }
+    }
+  }
   return status;
 }
 
 /** Whether a Platform key is stored, without decrypting it. Undefined when the store cannot be read. */
 export async function researchHarnessPlatformKeyStored(): Promise<boolean | undefined> {
   try { return await getDesktopSettingsService().hasMathosPlatformApiKey(); }
+  catch { return undefined; }
+}
+
+/** Whether a Research bridge model key is stored, without decrypting it. Undefined when the store cannot be read. */
+export async function researchHarnessModelKeyStored(): Promise<boolean | undefined> {
+  try { return await getDesktopSettingsService().hasResearchHarnessModelApiKey(); }
   catch { return undefined; }
 }
 
@@ -139,7 +159,20 @@ export function initializeResearchRuntime(ports: ResearchPorts): ResearchService
       if (resolveResearchHarnessSource(research) === "mathos") return openMathosPlatformConnection(mathosPlatformTarget(research), mathosPlatformDeps());
       const config = research.harness;
       if (!config?.command) throw new Error("Choose a custom bridge program in Settings › Experimental › Open Math Harness");
-      const selectedModel = selectHarnessModel(config, mode);
+      const selectedModel = selectHarnessModel(
+        config,
+        mode,
+        () => getDesktopSettingsService().resolveResearchHarnessModelApiKeySync(config),
+        (status) => {
+          if (config.apiKeyId) {
+            getDesktopSettingsService().recordApiKeyAuthError(config.apiKeyId, {
+              message: `Research model endpoint rejected this API key (HTTP ${status}).`,
+              feature: "research_harness_model",
+              statusCode: status,
+            });
+          }
+        },
+      );
       let modelBusy = false;
       const connection = openResearchHarnessProcess(config, workspace, async (method, params, signal) => {
         const run = storage.header(id);

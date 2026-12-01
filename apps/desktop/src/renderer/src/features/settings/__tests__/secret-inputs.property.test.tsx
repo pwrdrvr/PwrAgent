@@ -2,14 +2,12 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DesktopCodexModelProvider } from "@pwragent/shared/codex-model-providers";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type {
   DesktopSettingsSecretState,
   DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { CodexModelProvidersSettings } from "../CodexModelProvidersSettings";
 import {
   GithubConnectionFields,
   emptyGithubConnectionDraft,
@@ -91,39 +89,6 @@ describe("every secret input states its stored value the same way", () => {
           stored,
           draft: Boolean(draft),
           removeName: "Remove saved Fixture key",
-        });
-      }),
-      { numRuns: 8 },
-    );
-  });
-
-  it("a Codex model provider's API key", () => {
-    fc.assert(
-      fc.property(fc.boolean(), arbDraft, (stored, draft) => {
-        cleanup();
-        const provider: DesktopCodexModelProvider = {
-          id: "fixture",
-          name: "Fixture",
-          baseUrl: "https://fixture.example/v1",
-          hasApiKey: stored,
-        };
-        render(
-          <CodexModelProvidersSettings
-            desktopApi={{} as DesktopApi}
-            providers={[provider]}
-            saving={false}
-            onRefresh={async () => undefined}
-            onRefreshCatalogs={async () => undefined}
-            onSave={async () => true}
-          />,
-        );
-        fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-        const input = screen.getByLabelText("API key");
-        if (draft) fireEvent.change(input, { target: { value: draft } });
-        expectSecretRow(input, {
-          stored,
-          draft: Boolean(draft),
-          removeName: "Remove saved API key",
         });
       }),
       { numRuns: 8 },

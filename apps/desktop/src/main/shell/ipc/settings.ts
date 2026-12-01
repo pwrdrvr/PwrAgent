@@ -67,6 +67,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -109,6 +117,12 @@ import {
   PROVIDER_CATALOG_REFRESH_START_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -2201,6 +2215,48 @@ export function registerSettingsIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_CREATE_CHANNEL,
+    async (_event, request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).createApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_UPDATE_CHANNEL,
+    async (_event, request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).updateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_ROTATE_CHANNEL,
+    async (_event, request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).rotateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_DELETE_CHANNEL,
+    async (_event, request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).deleteApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+    async (_event, request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).promoteLegacyApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_TEST_CHANNEL,
+    async (_event, request: TestApiKeyRequest): Promise<TestApiKeyResponse> =>
+      await getService(service).testApiKey(request),
+  );
+
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
   ipcMain.handle(
     SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
@@ -2226,11 +2282,20 @@ export function registerSettingsIpcHandlers(
       // URL that Settings would refuse to store.
       const [provider] = validateCodexModelProviders([request.provider]);
       // A stored key goes only to the URL it was saved with. A draft that
-      // points somewhere else must bring its own key.
+      // points somewhere else must bring its own key or select an eligible named key.
       const saved = activeService.resolveCodexModelProviders()
         .find((entry) => entry.id === provider.id);
+      const namedKeyId = request.apiKeyId ?? provider.apiKeyId;
+      const fromNamedKey = namedKeyId
+        ? await activeService.resolveNamedApiKeyById(
+            namedKeyId,
+            "codex_model_provider",
+            provider.baseUrl,
+          )
+        : undefined;
       const apiKey = request.apiKey?.trim()
-        || (request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
+        || fromNamedKey
+        || (!namedKeyId && !saved?.apiKeyId && request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
           ? (await activeService.resolveCodexModelProviderKeys())[provider.id]
           : undefined);
       return await new CodexModelProviderCatalog({
@@ -2941,6 +3006,12 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_WRITE_CONFIG_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REPLACE_SECRET_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CLEAR_SECRET_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_MODEL_PROVIDER_CATALOGS_CHANNEL);

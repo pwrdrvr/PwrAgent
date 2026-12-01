@@ -11257,6 +11257,7 @@ describe("SettingsScreen", () => {
       "TypeSafe Jev",
       "OpenAI Decisions",
       "Audio transcription",
+      "API Keys",
     ]);
     const geminiButton = within(nav).getByRole("button", {
       name: /Gemini CLI/,
@@ -11321,6 +11322,7 @@ describe("SettingsScreen", () => {
       "Harnesses",
       "On this computer",
       "Direct API",
+      "Credentials",
     ]);
 
     // A provider that needs a key says so without colour.
