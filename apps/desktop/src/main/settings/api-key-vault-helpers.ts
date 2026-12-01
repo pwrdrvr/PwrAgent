@@ -11,58 +11,60 @@ import { MATHOS_PLATFORM_DEFAULT_ORIGIN } from "@pwragent/shared/research-harnes
 import type { DesktopSettingsConfigPatch } from "@pwragent/shared/contracts/settings";
 import type { DesktopSettingsConfig } from "./desktop-config";
 
+/**
+ * Index every feature (and Codex custom provider) binding by `keyId` in a
+ * single O(P) pass so projection reads stay O(K + P) instead of O(K * P).
+ */
+export function indexApiKeyBindings(
+  config: DesktopSettingsConfig,
+): Map<string, ApiKeyFeatureBinding[]> {
+  const byKeyId = new Map<string, ApiKeyFeatureBinding[]>();
+  const add = (keyId: string | undefined, binding: ApiKeyFeatureBinding): void => {
+    if (!keyId) return;
+    const list = byKeyId.get(keyId);
+    if (list) list.push(binding);
+    else byKeyId.set(keyId, [binding]);
+  };
+  add(config.models?.audioTranscriptionApiKeyId, {
+    feature: "audio_transcription",
+    label: API_KEY_FEATURE_META.audio_transcription.label,
+  });
+  add(config.models?.openaiDecisions?.apiKeyId, {
+    feature: "openai_decisions",
+    label: API_KEY_FEATURE_META.openai_decisions.label,
+  });
+  add(config.models?.decisionModels?.jev?.apiKeyId, {
+    feature: "decision_jev",
+    label: API_KEY_FEATURE_META.decision_jev.label,
+  });
+  add(config.models?.decisionModels?.local?.apiKeyId, {
+    feature: "decision_local",
+    label: API_KEY_FEATURE_META.decision_local.label,
+  });
+  for (const provider of config.models?.codex?.providers ?? []) {
+    add(provider.apiKeyId, {
+      feature: "codex_model_provider",
+      targetId: provider.id,
+      label: `Codex · ${provider.name}`,
+    });
+  }
+  add(config.research?.mathos?.apiKeyId, {
+    feature: "research_mathos",
+    label: API_KEY_FEATURE_META.research_mathos.label,
+  });
+  add(config.research?.harness?.apiKeyId, {
+    feature: "research_harness_model",
+    label: API_KEY_FEATURE_META.research_harness_model.label,
+  });
+  return byKeyId;
+}
+
 /** Enumerate every feature (and Codex custom provider) currently bound to `keyId`. */
 export function collectApiKeyBindings(
   config: DesktopSettingsConfig,
   keyId: string,
 ): ApiKeyFeatureBinding[] {
-  const bindings: ApiKeyFeatureBinding[] = [];
-  if (config.models?.audioTranscriptionApiKeyId === keyId) {
-    bindings.push({
-      feature: "audio_transcription",
-      label: API_KEY_FEATURE_META.audio_transcription.label,
-    });
-  }
-  if (config.models?.openaiDecisions?.apiKeyId === keyId) {
-    bindings.push({
-      feature: "openai_decisions",
-      label: API_KEY_FEATURE_META.openai_decisions.label,
-    });
-  }
-  if (config.models?.decisionModels?.jev?.apiKeyId === keyId) {
-    bindings.push({
-      feature: "decision_jev",
-      label: API_KEY_FEATURE_META.decision_jev.label,
-    });
-  }
-  if (config.models?.decisionModels?.local?.apiKeyId === keyId) {
-    bindings.push({
-      feature: "decision_local",
-      label: API_KEY_FEATURE_META.decision_local.label,
-    });
-  }
-  for (const provider of config.models?.codex?.providers ?? []) {
-    if (provider.apiKeyId === keyId) {
-      bindings.push({
-        feature: "codex_model_provider",
-        targetId: provider.id,
-        label: `Codex · ${provider.name}`,
-      });
-    }
-  }
-  if (config.research?.mathos?.apiKeyId === keyId) {
-    bindings.push({
-      feature: "research_mathos",
-      label: API_KEY_FEATURE_META.research_mathos.label,
-    });
-  }
-  if (config.research?.harness?.apiKeyId === keyId) {
-    bindings.push({
-      feature: "research_harness_model",
-      label: API_KEY_FEATURE_META.research_harness_model.label,
-    });
-  }
-  return bindings;
+  return indexApiKeyBindings(config).get(keyId) ?? [];
 }
 
 export type FeatureBindTarget = {

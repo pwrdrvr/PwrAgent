@@ -32,6 +32,7 @@ import {
   buildBindFeaturesPatch,
   buildClearInvalidBindingsPatch,
   collectApiKeyBindings,
+  indexApiKeyBindings,
 } from "./api-key-vault-helpers";
 import { verifyApiKey } from "./api-key-verifier";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -1036,13 +1037,14 @@ export class DesktopSettingsService {
       researchMathos: legacyMathosPlatformApiKey.configured && legacyMathosPlatformApiKey.source === "keychain",
       codexModelProviderIds: [...codexModelProviderKeyIds],
     });
+    const apiKeysById = new Map(apiKeysSnapshot.keys.map((k) => [k.id, k]));
     const hasBoundKey = (
       feature: ApiKeyFeatureId,
       keyId: string | undefined,
       endpointUrl?: string,
     ): boolean => {
       if (!keyId) return false;
-      const entry = apiKeysSnapshot.keys.find((k) => k.id === keyId);
+      const entry = apiKeysById.get(keyId);
       return Boolean(entry?.secretStored && evaluateApiKeyEligibility(entry, feature, endpointUrl).eligible);
     };
     const effectiveSecretState = (
@@ -4464,15 +4466,27 @@ export class DesktopSettingsService {
   async resolveCodexModelProviderKeys(): Promise<Record<string, string>> {
     const legacy = await this.readLegacyCodexModelProviderKeys();
     const resolved: Record<string, string> = { ...legacy };
-    for (const provider of this.resolveCodexModelProviders()) {
+    const providers = this.resolveCodexModelProviders();
+    if (!providers.some((provider) => provider.apiKeyId)) {
+      return resolved;
+    }
+    const recordsById = new Map(this.readApiKeyRecords().map((record) => [record.id, record]));
+    const decryptedById = new Map<string, string | undefined>();
+    for (const provider of providers) {
       if (!provider.apiKeyId) continue;
-      const bound = await this.resolveBoundApiKey(
-        "codex_model_provider",
-        provider.apiKeyId,
-        provider.baseUrl,
-      );
-      if (bound) {
-        resolved[provider.id] = bound;
+      const record = recordsById.get(provider.apiKeyId);
+      if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+        continue;
+      }
+      let secret: string | undefined;
+      if (decryptedById.has(record.id)) {
+        secret = decryptedById.get(record.id);
+      } else {
+        secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+        decryptedById.set(record.id, secret);
+      }
+      if (secret) {
+        resolved[provider.id] = secret;
       }
     }
     return resolved;
@@ -6008,6 +6022,14 @@ export class DesktopSettingsService {
     string,
     { valueSha256Prefix: string; error: ApiKeyLastAuthError }
   >();
+  /** Serializes vault read-modify-write mutations so concurrent calls never clobber `[[api_keys.keys]]`. */
+  private apiKeyMutationTail: Promise<unknown> = Promise.resolve();
+
+  private runApiKeyMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.apiKeyMutationTail.then(fn, fn);
+    this.apiKeyMutationTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   /** Read the current named API key metadata records from config. */
   readApiKeyRecords(): ApiKeyRecord[] {
@@ -6099,14 +6121,20 @@ export class DesktopSettingsService {
     legacySlots: LegacyApiKeySlotStatus,
   ): Promise<DesktopApiKeysSnapshot> {
     const records = config.apiKeys?.keys ?? [];
-    const keys: DesktopApiKeySnapshotEntry[] = [];
-    for (const record of records) {
+    if (records.length === 0) {
+      return { keys: [], legacySlots };
+    }
+    const bindingsByKeyId = indexApiKeyBindings(config);
+    const hasSecretSync = this.options.secretStore.hasSecretSync?.bind(this.options.secretStore);
+    const keys = await Promise.all(records.map(async (record): Promise<DesktopApiKeySnapshotEntry> => {
       const slot = apiKeySecretName(record.id);
       let secretStored = false;
       let secretError: string | undefined;
       if (secretStoreAvailable) {
         try {
-          secretStored = await this.options.secretStore.hasSecret(slot);
+          secretStored = hasSecretSync
+            ? hasSecretSync(slot)
+            : await this.options.secretStore.hasSecret(slot);
           secretError = this.options.secretStore.getSecretAccessError?.(slot);
         } catch (error) {
           secretError = error instanceof Error ? error.message : String(error);
@@ -6120,14 +6148,14 @@ export class DesktopSettingsService {
       if (authErrorEntry && !lastAuthError) {
         this.apiKeyAuthErrors.delete(record.id);
       }
-      keys.push({
+      return {
         ...record,
         secretStored,
         ...(secretError ? { secretError } : {}),
         ...(lastAuthError ? { lastAuthError } : {}),
-        boundFeatures: collectApiKeyBindings(config, record.id),
-      });
-    }
+        boundFeatures: bindingsByKeyId.get(record.id) ?? [],
+      };
+    }));
     return { keys, legacySlots };
   }
 
@@ -6154,6 +6182,10 @@ export class DesktopSettingsService {
 
   /** Create a new named API key: encrypts secret in `state.db`, writes non-secret metadata + optional bindings to `config.toml`. */
   async createApiKey(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.createApiKeyLocked(request));
+  }
+
+  private async createApiKeyLocked(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
     if (!isApiKeyProvider(request.provider)) {
       throw new Error("Choose a valid API key provider.");
     }
@@ -6229,16 +6261,13 @@ export class DesktopSettingsService {
     try {
       const currentConfig = this.readCurrentConfigObject();
       const legacySlots = await this.readLegacySlotsForAutoBind();
-      const { patch: bindPatch, touchedCodexProviders } = request.bindFeatures?.length
+      const { patch: bindPatch } = request.bindFeatures?.length
         ? buildBindFeaturesPatch(currentConfig, record, request.bindFeatures, legacySlots)
-        : { patch: {}, touchedCodexProviders: false };
+        : { patch: {} };
       await this.writeConfigPatchTargeted({
         ...bindPatch,
         apiKeys: { keys: [...existing, record] },
       });
-      if (touchedCodexProviders) {
-        this.emitCodexModelProviderKeysChanged();
-      }
     } catch (error) {
       await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
       throw error;
@@ -6251,6 +6280,10 @@ export class DesktopSettingsService {
 
   /** Update non-secret metadata for an existing named key and clear any bindings invalidated by the change. */
   async updateApiKey(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.updateApiKeyLocked(request));
+  }
+
+  private async updateApiKeyLocked(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
     const existing = this.readApiKeyRecords();
     const index = existing.findIndex((entry) => entry.id === request.id);
     if (index === -1) throw new Error("API key not found.");
@@ -6352,7 +6385,7 @@ export class DesktopSettingsService {
 
     const nextKeys = existing.map((entry, idx) => (idx === index ? cleanUpdated : entry));
     const currentConfig = this.readCurrentConfigObject();
-    const { patch: unbindPatch, touchedCodexProviders } = buildClearInvalidBindingsPatch(
+    const { patch: unbindPatch } = buildClearInvalidBindingsPatch(
       currentConfig,
       current.id,
       cleanUpdated,
@@ -6361,9 +6394,6 @@ export class DesktopSettingsService {
       ...unbindPatch,
       apiKeys: { keys: nextKeys },
     });
-    if (touchedCodexProviders) {
-      this.emitCodexModelProviderKeysChanged();
-    }
     const snapshot = await this.readSettingsProjection();
     return {
       key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
@@ -6373,6 +6403,10 @@ export class DesktopSettingsService {
 
   /** Rotate a named key's secret in place without breaking feature bindings, clearing stale auth errors. */
   async rotateApiKey(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.rotateApiKeyLocked(request));
+  }
+
+  private async rotateApiKeyLocked(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
     const existing = this.readApiKeyRecords();
     const index = existing.findIndex((entry) => entry.id === request.id);
     if (index === -1) throw new Error("API key not found.");
@@ -6409,7 +6443,9 @@ export class DesktopSettingsService {
       }
     }
 
-    await this.options.secretStore.setSecret(apiKeySecretName(current.id), trimmedValue);
+    const slot = apiKeySecretName(current.id);
+    const previousSecret = await this.options.secretStore.getSecret(slot).catch(() => undefined);
+    await this.options.secretStore.setSecret(slot, trimmedValue);
     const rotated: ApiKeyRecord = {
       id: current.id,
       provider: current.provider,
@@ -6426,7 +6462,16 @@ export class DesktopSettingsService {
       updatedAt: new Date(this.now()).toISOString(),
     };
     const nextKeys = existing.map((entry, idx) => (idx === index ? rotated : entry));
-    await this.writeConfigPatchTargeted({ apiKeys: { keys: nextKeys } });
+    try {
+      await this.writeConfigPatchTargeted({ apiKeys: { keys: nextKeys } });
+    } catch (error) {
+      if (previousSecret !== undefined) {
+        await this.options.secretStore.setSecret(slot, previousSecret).catch(() => undefined);
+      } else {
+        await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
+      }
+      throw error;
+    }
     // Rotation clears any previously recorded auth error for this key.
     this.apiKeyAuthErrors.delete(current.id);
     const bindings = collectApiKeyBindings(this.readCurrentConfigObject(), current.id);
@@ -6442,6 +6487,10 @@ export class DesktopSettingsService {
 
   /** Atomically remove a named key from `config.toml`, clear all referencing bindings, and delete its `state.db` slot. */
   async deleteApiKey(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.deleteApiKeyLocked(request));
+  }
+
+  private async deleteApiKeyLocked(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
     const existing = this.readApiKeyRecords();
     const target = existing.find((entry) => entry.id === request.id);
     if (!target) {
@@ -6449,7 +6498,7 @@ export class DesktopSettingsService {
     }
     const remaining = existing.filter((entry) => entry.id !== request.id);
     const currentConfig = this.readCurrentConfigObject();
-    const { patch: clearBindingsPatch, touchedCodexProviders } = buildClearInvalidBindingsPatch(
+    const { patch: clearBindingsPatch } = buildClearInvalidBindingsPatch(
       currentConfig,
       request.id,
     );
@@ -6459,14 +6508,15 @@ export class DesktopSettingsService {
     });
     await this.options.secretStore.deleteSecret(apiKeySecretName(request.id));
     this.apiKeyAuthErrors.delete(request.id);
-    if (touchedCodexProviders) {
-      this.emitCodexModelProviderKeysChanged();
-    }
     return { snapshot: await this.readSettingsProjection() };
   }
 
   /** Promote an unmigrated legacy single-purpose secret into a named key and bind the feature atomically. */
   async promoteLegacyApiKey(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.promoteLegacyApiKeyLocked(request));
+  }
+
+  private async promoteLegacyApiKeyLocked(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
     let rawValue: string | undefined;
     let legacySecretToDelete: DesktopSettingsSecretName | undefined;
     let codexTargetId: string | undefined;
@@ -6522,7 +6572,7 @@ export class DesktopSettingsService {
       ? filterAllowedFeaturesForProvider(defaultProvider, [...request.allowedFeatures, request.feature])
       : [...compatibleFeaturesForProvider(defaultProvider)];
 
-    const created = await this.createApiKey({
+    const created = await this.createApiKeyLocked({
       provider: defaultProvider,
       name: suggestedName,
       value: rawValue,

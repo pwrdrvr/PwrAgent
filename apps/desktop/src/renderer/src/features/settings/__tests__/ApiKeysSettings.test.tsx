@@ -177,12 +177,14 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
     fireEvent.change(keyInput, { target: { value: jwt } });
     expect(screen.getByText("Detected")).toBeTruthy();
 
-    // Prefix auto-detection switches provider to OpenRouter and Test key detects expiry
+    // Prefix auto-detection switches provider to OpenRouter, clears stale JWT Detected expiry, and Test key detects expiry
     fireEvent.change(keyInput, { target: { value: "sk-or-v1-newopenrouterkey12345" } });
     expect(screen.getByText("Detected OpenRouter")).toBeTruthy();
+    expect(screen.queryByText("Detected")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Test key" }));
     await waitFor(() => expect(testApiKey).toHaveBeenCalled());
     expect(screen.getByText(/OpenRouter key verified\./)).toBeTruthy();
+    expect(screen.getByText("Detected")).toBeTruthy();
 
     // Submit saves key
     fireEvent.click(screen.getByRole("button", { name: "Save key" }));

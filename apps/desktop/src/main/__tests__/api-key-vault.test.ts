@@ -13,6 +13,7 @@ import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { verifyApiKey } from "../settings/api-key-verifier";
 import { normalizeConfigDomains } from "../settings/config-store/config-domains";
+import * as vaultHelpers from "../settings/api-key-vault-helpers";
 
 vi.mock("@pwrdrvr/codex-discovery", async (importOriginal) => {
   const { stubbedCodexDiscovery } = await import("./helpers/codex-discovery-stub");
@@ -581,5 +582,146 @@ describe("API key vault (PWR-252)", () => {
     expect(errRes.ok).toBe(false);
     expect(errRes.summary).toContain("[redacted]");
     expect(errRes.summary).not.toContain(rawKey);
+  });
+
+  // Pinned MBT counterexamples & scaling bounds
+  it("serializes concurrent createApiKey and promoteLegacyApiKey mutations without losing keys or duplicating legacy promotions", async () => {
+    const { secretStore, service } = createHarness();
+    await secretStore.setSecret("openaiTranscriptionApiKey", "sk-proj-legacy-doubleclick-1234");
+
+    const created = await Promise.all([
+      service.createApiKey({
+        provider: "openai",
+        name: "Concurrent A",
+        value: "sk-proj-concurrent-a-1111",
+        allowedFeatures: ["openai_decisions"],
+      }),
+      service.createApiKey({
+        provider: "openai",
+        name: "Concurrent B",
+        value: "sk-proj-concurrent-b-2222",
+        allowedFeatures: ["codex_model_provider"],
+      }),
+      service.createApiKey({
+        provider: "openrouter",
+        name: "Concurrent C",
+        value: "sk-or-v1-concurrent-c-3333",
+        allowedFeatures: ["codex_model_provider"],
+      }),
+    ]);
+
+    const promotions = await Promise.allSettled([
+      service.promoteLegacyApiKey({ feature: "audio_transcription" }),
+      service.promoteLegacyApiKey({ feature: "audio_transcription" }),
+    ]);
+    expect(promotions.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(promotions.filter((r) => r.status === "rejected")).toHaveLength(1);
+
+    const snap = await service.readSettingsProjection();
+    const ids = new Set(snap.apiKeys?.keys.map((k) => k.id));
+    expect(ids.size).toBe(4);
+    for (const res of created) {
+      expect(ids.has(res.key!.id)).toBe(true);
+    }
+  });
+
+  it("rolls back the secret in state.db when rotateApiKey fails while writing config.toml", async () => {
+    const { secretStore, service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Rotate Rollback",
+      value: "sk-proj-original-secret-1111",
+      allowedFeatures: ["audio_transcription"],
+    });
+    vi.spyOn(service, "writeConfigPatchTargeted").mockRejectedValueOnce(new Error("simulated disk full"));
+    await expect(service.rotateApiKey({
+      id: created.key!.id,
+      value: "sk-proj-uncommitted-new-2222",
+    })).rejects.toThrow("simulated disk full");
+    expect(await secretStore.getSecret(apiKeySecretName(created.key!.id))).toBe("sk-proj-original-secret-1111");
+  });
+
+  it("emits onCodexModelProviderKeysChanged once per create/update/delete touching Codex providers", async () => {
+    const { service } = createHarness();
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1" }],
+        },
+      },
+    });
+    const onChanged = vi.fn();
+    const unsub = service.onCodexModelProviderKeysChanged(onChanged);
+    try {
+      const created = await service.createApiKey({
+        provider: "openai",
+        name: "Single Emit Key",
+        value: "sk-proj-single-emit-123456",
+        allowedFeatures: ["codex_model_provider"],
+        bindFeatures: [{ feature: "codex_model_provider", targetId: "gw", force: true }],
+      });
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      onChanged.mockClear();
+      await service.updateApiKey({ id: created.key!.id, allowedFeatures: [] });
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      await service.writeConfigPatchTargeted({
+        models: {
+          codex: {
+            providers: [{ id: "gw", name: "GW", baseUrl: "https://api.openai.com/v1", apiKeyId: created.key!.id }],
+          },
+        },
+      });
+      onChanged.mockClear();
+      await service.deleteApiKey({ id: created.key!.id });
+      expect(onChanged).toHaveBeenCalledTimes(1);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("keeps readSettingsProjection O(K + P) and resolveCodexModelProviderKeys O(U) unique decrypts", async () => {
+    const { secretStore, service } = createHarness();
+    const K = 40;
+    const P = 16;
+    const keyIds: string[] = [];
+    for (let i = 0; i < K; i++) {
+      const res = await service.createApiKey({
+        provider: "openai",
+        name: `Scale Key ${i}`,
+        value: `sk-proj-scalekey${String(i).padStart(4, "0")}abcdef1234`,
+        allowedFeatures: ["codex_model_provider"],
+      });
+      keyIds.push(res.key!.id);
+    }
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: Array.from({ length: P }, (_, i) => ({
+            id: `prov-${i}`,
+            name: `Provider ${i}`,
+            baseUrl: `https://api.openai.com/v${i + 1}`,
+            apiKeyId: keyIds[i % 2]!,
+          })),
+        },
+      },
+    });
+
+    const getSecretSpy = vi.spyOn(secretStore, "getSecret");
+    const collectSpy = vi.spyOn(vaultHelpers, "collectApiKeyBindings");
+
+    const snap = await service.readSettingsProjection();
+    expect(snap.apiKeys?.keys).toHaveLength(K);
+    expect(snap.models.codex.providers?.every((p) => p.hasApiKey)).toBe(true);
+    expect(getSecretSpy).not.toHaveBeenCalled();
+    // Single-pass indexApiKeyBindings replaces K per-key collectApiKeyBindings calls.
+    expect(collectSpy).not.toHaveBeenCalled();
+
+    getSecretSpy.mockClear();
+    const resolved = await service.resolveCodexModelProviderKeys();
+    expect(Object.keys(resolved)).toHaveLength(P);
+    // 1 legacy slot check + 2 unique shared vault keys = at most 3 decrypts (not 1 + 16).
+    expect(getSecretSpy.mock.calls.length).toBeLessThanOrEqual(3);
   });
 });

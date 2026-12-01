@@ -174,6 +174,10 @@ export function AddApiKeyDialog(props: {
       setExpiresAt(jwtExpiry);
       setExpiresAtSource("detected");
       setActivePreset(undefined);
+    } else if (!jwtExpiry && expiresAtSource === "detected") {
+      setExpiresAt("");
+      setExpiresAtSource(undefined);
+      setActivePreset("never");
     }
   };
 
