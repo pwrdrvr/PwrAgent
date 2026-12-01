@@ -700,9 +700,9 @@ describe("desktop sidebar background stack Git reuse", () => {
         await prepared.promise;
         const owner = await loadSidebarNavigationQueryIndex(sidebar);
         expect(owner.threads.find(({ id }) => id === "bound-parent")?.title).toBe("Bound stack parent");
+        await dispatch();
+        await Promise.allSettled(passes);
       }
-      await dispatch();
-      await Promise.allSettled(passes);
       expect(fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toEqual([]);
       expect(observe).toHaveBeenCalledTimes(1);
 
@@ -710,6 +710,7 @@ describe("desktop sidebar background stack Git reuse", () => {
         release.resolve();
         await reconciled.promise;
       }
+      // The fresh read must get the slot before any deferred viewer cleanup.
       await loadSidebarNavigationQueryIndex(sidebar);
       await dispatch();
       expect(observe).toHaveBeenCalledTimes(2);
