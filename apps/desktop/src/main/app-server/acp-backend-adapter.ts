@@ -169,6 +169,7 @@ import {
 } from "../acp/acp-ephemeral-prompt";
 import {
   recordWithSessionRuntimeCapabilities,
+  retainAntigravityModelCatalog,
   retainedManagedAntigravityCatalog,
   shouldProbeAcpCapabilitiesAfterRuntimeChange,
   withAntigravityModelCatalog,
@@ -1677,6 +1678,7 @@ export class AcpBackendAdapter {
   private probingAntigravity = false;
   private lastAntigravityCatalogGap?: string;
   private deferredCatalogProbe?: NodeJS.Timeout;
+  private deferredUnknownModel = false;
   private antigravityCatalogRevision = 0;
   private backgroundCapabilityProbe?: Promise<void>;
   private closed = false;
@@ -2074,7 +2076,7 @@ export class AcpBackendAdapter {
         ...(antigravity ? { account, complete: true } : {}),
       });
       if (held.length) {
-        const recovered = recoveredAntigravityQuotaPools(providerStatus.rateLimits ?? []);
+        const recovered = recoveredAntigravityQuotaPools(providerStatus.rateLimits ?? [], providerStatus.incompleteQuotaPools);
         const keepLegacyPool = recovered.size === 1
           ? (recovered.has("gemini") ? "claude-gpt" : "gemini")
           : undefined;
@@ -4175,7 +4177,8 @@ export class AcpBackendAdapter {
     if (this.probingAntigravity || delay > 0) {
       // Recheck a newly observed gap after the running probe and cooldown.
       // Read the latest catalog then, even if the session has since gone idle.
-      if (gap && !this.deferredCatalogProbe) {
+      if (cause === "unknown-model") this.deferredUnknownModel = true;
+      if (!this.deferredCatalogProbe) {
         this.deferredCatalogProbe = setTimeout(() => {
           void this.recheckAntigravityCatalog().catch(error => {
             acpBackendAdapterLog.warn("antigravity_catalog_recheck_failed", { error: String(error) });
@@ -4194,7 +4197,9 @@ export class AcpBackendAdapter {
     this.deferredCatalogProbe = undefined;
     if (this.closed) return;
     const agent = this.acpAgentStore?.getInstalledAgent("acp:antigravity");
-    if (agent) this.requestAntigravityCatalogProbe(agent, "session");
+    const cause = this.deferredUnknownModel ? "unknown-model" : "session";
+    this.deferredUnknownModel = false;
+    if (agent) this.requestAntigravityCatalogProbe(agent, cause);
   }
 
   private probeChangedRuntimesInBackground(
@@ -4260,9 +4265,14 @@ export class AcpBackendAdapter {
       const useCurrentCapabilities = probed.runtimeCapabilities === before.runtimeCapabilities
         && !acpDiscoveryActionRequiredMessage(agent.registryId, probed.lastDiscoveryError);
       let capabilities = useCurrentCapabilities ? current.runtimeCapabilities : probed.runtimeCapabilities;
-      if (antigravity && !useCurrentCapabilities && capabilities?.models && revision !== this.antigravityCatalogRevision) {
-        // A newer session menu owns membership and selection. Enrich only models it still offers.
-        capabilities = withAntigravityModelCatalog(current.runtimeCapabilities, capabilities);
+      if (antigravity && !useCurrentCapabilities && capabilities) {
+        if (!capabilities.models?.availableModels.length && !capabilities.configOptions?.some(option => option.category === "model")) {
+          capabilities = retainAntigravityModelCatalog(capabilities, current.runtimeCapabilities);
+        } else if (revision !== this.antigravityCatalogRevision) {
+          // A newer session owns membership and selection. Retain other discoveries from the probe.
+          const catalog = withAntigravityModelCatalog(current.runtimeCapabilities, capabilities);
+          capabilities = retainAntigravityModelCatalog(capabilities, catalog);
+        }
       }
       this.acpAgentStore?.upsertInstalledAgent({
         ...current,
@@ -5480,6 +5490,7 @@ export class AcpBackendAdapter {
         });
       },
       onRuntimeCapabilities: async ({
+        reportedModelMenu,
         fromSessionLoad,
         runtimeCapabilities,
         runtimeState,
@@ -5499,9 +5510,9 @@ export class AcpBackendAdapter {
             && current.configDependencyFingerprint === agent.configDependencyFingerprint
             && current.launchDescriptor?.command === agent.launchDescriptor?.command
             && this.isRuntimeSelectionCurrent(current))) {
-          const updated = recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now);
+          const updated = recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now, reportedModelMenu);
           this.acpAgentStore?.upsertInstalledAgent(updated);
-          if (agent.registryId === "antigravity" && sessionId && runtimeCapabilities?.configOptions?.some(option => option.category === "model")) {
+          if (agent.registryId === "antigravity" && sessionId && reportedModelMenu) {
             this.antigravityCatalogRevision++;
             this.requestAntigravityCatalogProbe(updated, "session");
           }

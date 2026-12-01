@@ -113,6 +113,21 @@ export function retainedManagedAntigravityCatalog(
   return models?.availableModels.length ? { schemaVersion: 1, status: "stale", models } : undefined;
 }
 
+/** A sparse reply can update the protocol or mode without replacing the last
+ * observed model selector, its selection, or its per-model reasoning data. */
+export function retainAntigravityModelCatalog(
+  capabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
+  catalog: AcpInstalledAgentRecord["runtimeCapabilities"],
+): AcpInstalledAgentRecord["runtimeCapabilities"] {
+  if (!capabilities || !catalog?.models) return capabilities;
+  const isModelOption = (option: { category?: string }) => option.category === "model" || option.category === "thought_level";
+  const configOptions = [
+    ...(capabilities.configOptions ?? []).filter(option => !isModelOption(option)),
+    ...(catalog.configOptions ?? []).filter(isModelOption),
+  ];
+  return { ...capabilities, models: catalog.models, configOptions: configOptions.length ? configOptions : undefined };
+}
+
 /**
  * The record update for capabilities learned from a live session rather than a
  * probe.
@@ -133,11 +148,14 @@ export function recordWithSessionRuntimeCapabilities(
   current: AcpInstalledAgentRecord,
   runtimeCapabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
   now: number,
+  reportedModelMenu = true,
 ): AcpInstalledAgentRecord {
   return {
     ...current,
     runtimeCapabilities: current.registryId === "antigravity"
-      ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+      ? reportedModelMenu
+        ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+        : retainAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
       : runtimeCapabilities,
     updatedAt: Math.max(current.updatedAt, now),
   };

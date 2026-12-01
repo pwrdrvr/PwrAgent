@@ -99,3 +99,47 @@ it("cancels the recovered pool's timer without publishing a second expiry", () =
     vi.useRealTimers();
   }
 });
+
+it("publishes a sibling's durable clear while an owner with a restored hold is idle", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  let raw: string | undefined;
+  const storage = {
+    read: () => raw,
+    update: (fn: (previous: string | undefined) => string | undefined) => { raw = fn(raw) ?? raw; },
+  };
+  const writer = new AcpQuotaHolds(() => {}, storage);
+  const changed = vi.fn();
+  const reader = new AcpQuotaHolds(changed, storage);
+  const backend = "acp:antigravity";
+  try {
+    writer.record(backend, undefined, 7 * 86_400_000, undefined, "gemini");
+    reader.restore();
+    writer.clear(backend, undefined, writer.snapshot(backend, undefined));
+    vi.advanceTimersByTime(60_000);
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ backend, account: undefined, entered: false });
+    expect(reader.until(backend, undefined)).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    writer.close();
+    reader.close();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a rejection with the same reset until a later usage read confirms recovery", () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const holds = new AcpQuotaHolds(() => {});
+  const backend = "acp:antigravity";
+  try {
+    const deadline = holds.record(backend, undefined, 60_000, undefined, "gemini");
+    const before = holds.snapshot(backend, undefined);
+    holds.record(backend, undefined, 60_000, undefined, "gemini");
+    holds.clear(backend, undefined, before);
+    expect(holds.until(backend, undefined, "gemini")).toBe(deadline);
+    holds.clear(backend, undefined, holds.snapshot(backend, undefined));
+    expect(holds.until(backend, undefined, "gemini")).toBeUndefined();
+  } finally {
+    holds.close();
+    vi.useRealTimers();
+  }
+});

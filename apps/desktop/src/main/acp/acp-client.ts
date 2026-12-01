@@ -67,6 +67,7 @@ import {
   acpSessionRuntimeStateFromResponse,
   acpSessionRuntimeStateFromUpdate,
   normalizeAcpRuntimeCapabilities,
+  replyReportsAcpModelMenu,
 } from "./acp-runtime-capabilities.js";
 import {
   ACP_PROTOCOL_VERSION_V1,
@@ -570,6 +571,7 @@ export type AcpAgentClientOptions = {
     usage?: AcpUsageEnvelope;
   }) => Promise<void> | void;
   onRuntimeCapabilities?: (event: {
+    reportedModelMenu?: boolean;
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities: BackendAcpRuntimeCapabilities;
@@ -891,7 +893,7 @@ export class AcpAgentClient {
       source: "initialize",
       result,
     });
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       runtimeCapabilities,
     });
   }
@@ -2290,7 +2292,7 @@ export class AcpAgentClient {
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: appSessionId,
       runtimeCapabilities,
       runtimeState,
@@ -3209,7 +3211,7 @@ export class AcpAgentClient {
       requestedRuntimeState,
     );
     this.updateSessionRuntimeState(params.sessionId, runtimeState);
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: params.sessionId,
       runtimeCapabilities,
       runtimeState,
@@ -5005,7 +5007,7 @@ export class AcpAgentClient {
       && this.options.store.getSession(this.options.backendId, sessionId)?.hidden === true;
   }
 
-  private notifyRuntimeCapabilities(event: {
+  private notifyRuntimeCapabilities(result: unknown, event: {
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities?: BackendAcpRuntimeCapabilities;
@@ -5019,6 +5021,7 @@ export class AcpAgentClient {
     }
     void Promise.resolve(
       this.options.onRuntimeCapabilities?.({
+        ...(this.options.backendId === "acp:antigravity" ? { reportedModelMenu: replyReportsAcpModelMenu(result, event.runtimeCapabilities) } : {}),
         ...(event.fromSessionLoad ? { fromSessionLoad: true } : {}),
         sessionId: event.sessionId,
         runtimeCapabilities: event.runtimeCapabilities,
@@ -5255,7 +5258,7 @@ export class AcpAgentClient {
         }),
       ).catch(() => undefined);
     }
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       fromSessionLoad: true,
       sessionId: metadata.sessionId,
       runtimeCapabilities,

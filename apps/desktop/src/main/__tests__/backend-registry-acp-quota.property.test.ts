@@ -308,7 +308,8 @@ describe("ACP account quota holds", () => {
     const storage = createAcpQuotaHoldStorage(db);
     const changed = vi.fn();
     const holds = new AcpQuotaHolds(changed, storage);
-    const sibling = new AcpQuotaHolds(() => {}, storage);
+    const siblingDb = StateDb.open(temp.dbPath);
+    const sibling = new AcpQuotaHolds(() => {}, createAcpQuotaHoldStorage(siblingDb));
     const reopened = new AcpQuotaHolds(() => {}, storage);
     const backend = "acp:antigravity";
     try {
@@ -332,12 +333,44 @@ describe("ACP account quota holds", () => {
         writes,
       });
       expect(changed).toHaveBeenCalledExactlyOnceWith({ backend, account: undefined, entered: false });
+      expect(sibling.until(backend, undefined, "claude-gpt")).toBeUndefined();
       reopened.restore();
       expect(reopened.until(backend, undefined)).toBeUndefined();
     } finally {
+      siblingDb.close();
       holds.close();
       sibling.close();
       reopened.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps a sibling rejection with an earlier reset that arrived during a usage read", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const temp = createTempStateDb("acp-quota-observation-");
+    const db = StateDb.open(temp.dbPath);
+    const storage = createAcpQuotaHoldStorage(db);
+    const reader = new AcpQuotaHolds(() => {}, storage);
+    const writer = new AcpQuotaHolds(() => {}, storage);
+    const backend = "acp:antigravity";
+    try {
+      const deadline = reader.record(backend, undefined, 120_000, undefined, "gemini");
+      const snapshot = reader.snapshot(backend, undefined);
+      const { writes } = await measureSqliteWrites(() => {
+        writer.record(backend, undefined, 60_000, undefined, "gemini");
+        reader.clear(backend, undefined, snapshot);
+      });
+      expect(reader.until(backend, undefined, "gemini")).toBe(deadline);
+      expectSqliteWriteBudget({
+        scenario: "antigravity-quota-repeat-rejection",
+        note: "One later rejection persists new evidence. A stale clear commits nothing.",
+        writes,
+      });
+    } finally {
+      reader.close();
+      writer.close();
       db.close();
       removeTempStateDbDir(temp.tempDir);
       vi.unstubAllEnvs();
