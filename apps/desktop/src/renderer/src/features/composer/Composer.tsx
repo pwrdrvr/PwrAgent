@@ -182,7 +182,16 @@ import type {
 import { deriveThreadAutoFix } from "./thread-auto-fix";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
-import { ComposerRunSplit } from "./ComposerRunSplit";
+import {
+  ComposerMenuCascade,
+  ComposerMenuOwnerContext,
+  isInsideComposerSubmenu,
+} from "./ComposerMenuCascade";
+import {
+  ComposerRunMenuItems,
+  ComposerRunSplit,
+  type ComposerRunSplitProps,
+} from "./ComposerRunSplit";
 import { ComposerWhere, ComposerWhereSection } from "./ComposerWhere";
 import { LaunchpadWorkspaceBar } from "./LaunchpadWorkspaceBar";
 import type { ScheduledThreadAction, ScheduledThreadReviewPayload } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -2321,11 +2330,16 @@ function ComposerThreadOptionsMenu(props: {
     if (!open) return;
     const dismissOutside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) setOpen(false);
+      if (
+        !menuRef.current?.contains(target)
+        && !triggerRef.current?.contains(target)
+        // A submenu is a portal outside the menu's element.
+        && !isInsideComposerSubmenu(event.target, menuId)
+      ) setOpen(false);
     };
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
-  }, [open, triggerRef]);
+  }, [menuId, open, triggerRef]);
   const getTooltipHorizontalBounds = useCallback((target: HTMLElement) => {
     const composerSetup = target.closest<HTMLElement>(".composer__setup");
     if (!composerSetup) {
@@ -2363,6 +2377,28 @@ function ComposerThreadOptionsMenu(props: {
     getAnchorRect: getMenuTooltipAnchorRect,
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row that keyboard focus reaches below or above the menu's scrolled
+  // view is scrolled into it after the focus event, and a tooltip shown from
+  // that event read the scroll as its anchor leaving and hid. Showing on the
+  // next frame lets that scroll land first: scroll events are dispatched
+  // before animation frame callbacks, and the row is measured where it ended.
+  const focusTooltipFrame = useRef<number | null>(null);
+  const cancelFocusTooltip = useCallback(() => {
+    if (focusTooltipFrame.current !== null) {
+      window.cancelAnimationFrame(focusTooltipFrame.current);
+      focusTooltipFrame.current = null;
+    }
+  }, []);
+  useEffect(() => cancelFocusTooltip, [cancelFocusTooltip]);
+  const showMenuTooltipOnFocus = useCallback((target: HTMLElement, content: ReactNode) => {
+    cancelFocusTooltip();
+    focusTooltipFrame.current = window.requestAnimationFrame(() => {
+      focusTooltipFrame.current = null;
+      if (target.isConnected && target.contains(document.activeElement)) {
+        showMenuTooltip(target, content);
+      }
+    });
+  }, [cancelFocusTooltip, showMenuTooltip]);
   const agentThreadChangeDisabled =
     props.disabled || props.settingsSaving ||
     !props.onAgentThreadChange;
@@ -2488,7 +2524,7 @@ function ComposerThreadOptionsMenu(props: {
                 pointerOpenedMenu.current = false;
                 return;
               }
-              showMenuTooltip(event.currentTarget, agentThreadTooltip);
+              showMenuTooltipOnFocus(event.currentTarget, agentThreadTooltip);
             }}
             onMouseEnter={(event) => {
               showMenuTooltipAfterDelay(event.currentTarget, agentThreadTooltip);
@@ -2535,7 +2571,7 @@ function ComposerThreadOptionsMenu(props: {
                 role="menuitemcheckbox"
                 type="button"
                 onClick={() => { hideMenuTooltip(); void changeJobMonitorCreation(); }}
-                onFocus={(event) => showMenuTooltip(event.currentTarget, jobMonitorTooltip)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, jobMonitorTooltip)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, jobMonitorTooltip)}
                 onMouseLeave={hideMenuTooltip}
@@ -2581,7 +2617,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-dropdown__option composer-thread-options__option"
                 role="menuitemcheckbox"
                 type="button"
-                onFocus={(event) => showMenuTooltip(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
                 onMouseLeave={hideMenuTooltip}
@@ -2618,7 +2654,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-thread-options__item"
                 onBlur={hideMenuTooltip}
                 onFocus={(event) => {
-                  showMenuTooltip(event.currentTarget, tokenMiserTooltip);
+                  showMenuTooltipOnFocus(event.currentTarget, tokenMiserTooltip);
                 }}
                 onMouseEnter={(event) => {
                   showMenuTooltipAfterDelay(
@@ -2691,7 +2727,7 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpAccess?.();
               }}
-              onFocus={(event) => showMenuTooltip(event.currentTarget, MCP_ACCESS_TOOLTIP)}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MCP_ACCESS_TOOLTIP)}
               onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, MCP_ACCESS_TOOLTIP);
@@ -2721,7 +2757,7 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpInventory?.();
               }}
-              onFocus={(event) => showMenuTooltip(event.currentTarget, mcpInventoryTooltip)}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, mcpInventoryTooltip)}
               onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, mcpInventoryTooltip);
@@ -2740,7 +2776,9 @@ function ComposerThreadOptionsMenu(props: {
           {foldedItems ? (
             <>
               <div className="composer-dropdown__separator" role="separator" />
-              {foldedItems}
+              <ComposerMenuOwnerContext.Provider value={menuId}>
+                {foldedItems}
+              </ComposerMenuOwnerContext.Provider>
             </>
           ) : null}
         </div>
@@ -15882,7 +15920,7 @@ function useComposerController(props: ComposerProps) {
     // action never reads as one of the choices above it.
     const actions: ReactNode[] = [];
     const groups: ReactNode[][] = [];
-    let commandGroup: ReactNode[] | undefined;
+    let runRows: ReactNode[] | undefined;
     const label = (text: string) => (
       <div className="composer-thread-options__section" key={`label:${text}`} role="presentation">
         {text}
@@ -16006,89 +16044,64 @@ function useComposerController(props: ComposerProps) {
     if (supportsPlanMode && !planModeEnabled && composerTierFolded("details")) {
       actions.push(action("plan", "Plan mode", () => setPlanModeEnabled(true), sending, false));
     }
-    // The Run split folds whole: its environments and commands come to ⋮.
-    if (composerTierFolded("run")) {
-      if (!props.launchpad && threadCodexEnvironmentPickerOptions.length > 0) {
-        const environmentGroup = choices(
-          "environment",
-          "Environment",
-          [
-            { label: "No environment", value: "" },
-            ...threadCodexEnvironmentPickerOptions.map((environment) => ({
-              label: environment.name,
-              value: environment.id,
-              disabled: threadEnvironment.missingIds.has(environment.id),
-            })),
-          ],
-          threadEnvironmentValue,
-          (value) => { void selectThreadEnvironment(value); },
-          !props.desktopApi?.setCodexThreadEnvironment,
-        );
-        if (environmentMenuAction) {
-          environmentGroup.push(configurationAction("environment-edit", environmentMenuAction.label,
-            environmentMenuAction.onSelect));
-        }
-        groups.push(environmentGroup);
-      }
-      if (props.thread && controlRuntime && threadCodexEnvironmentActions.length > 0) {
-        // Choosing a command sets what the Run split's ▶ runs; each command's own
-        // ▶ runs it now and leaves that choice alone.
-        const thread = props.thread;
-        const runUnavailable = configurationReadOnly || threadEnvironmentBusy || !props.desktopApi?.runCodexEnvironmentAction;
-        commandGroup = [
-          label("Command"),
-          ...threadCodexEnvironmentActions.map((environmentAction) => {
-            const selected = environmentAction.id === selectedThreadCodexAction?.id;
-            const starting = sameThreadEnvActionStartingKey(threadEnvActionStarting, {
-              actionId: environmentAction.id,
-              backend: thread.source,
-              threadId: thread.id,
-            });
-            return (
-              <div className="composer-thread-options__command" key={`command:${environmentAction.id}`} role="none">
-                <button
-                  aria-checked={selected}
-                  className="composer-dropdown__option"
-                  disabled={runUnavailable}
-                  role="menuitemradio"
-                  type="button"
-                  onClick={() => {
-                    close();
-                    if (!selected) {
-                      void setThreadCodexEnvironment(thread.codexEnvironmentRuntime?.environmentId, environmentAction.id);
-                    }
-                  }}
-                >
-                  <span aria-hidden="true" className="composer-dropdown__check">
-                    {selected ? "✓" : ""}
-                  </span>
-                  {environmentAction.name}
-                </button>
-                <button
-                  aria-label={`Run ${environmentAction.name}`}
-                  className="composer-thread-options__command-run"
-                  disabled={runUnavailable || starting}
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    close();
-                    void runThreadCodexEnvironmentAction(environmentAction);
-                  }}
-                >
-                  {starting ? (
-                    <PendingSpinner
-                      pairing="standalone"
-                      standaloneReason="A command's Run button swaps its play glyph for a bare ring; its only text is the aria-label."
-                    />
-                  ) : (
-                    <PlayIcon size={13} aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-            );
-          }),
-        ];
-      }
+    // The Run split folds whole and keeps its shape: its ▶ becomes a row that
+    // runs the selected command, and its dropdown a submenu. Listing every
+    // environment and command inline made ⋮ taller than the window.
+    const runSplit = composerTierFolded("run") ? composerRunSplitProps() : undefined;
+    if (runSplit) {
+      // A thread whose configuration is still loading shows a preview: it
+      // can be read, not changed.
+      const folded: ComposerRunSplitProps = configurationReadOnly
+        ? { ...runSplit, environmentDisabled: true, runDisabled: true, editAction: undefined }
+        : runSplit;
+      const selectedCommand = folded.commands.find((command) => command.id === folded.selectedCommandId);
+      const environmentName = folded.environments.find((environment) => environment.id === folded.environmentId)?.name
+        ?? "No environment";
+      runRows = [
+        ...(selectedCommand ? [
+          <button
+            aria-busy={selectedCommand.starting || undefined}
+            className="composer-dropdown__option"
+            disabled={folded.runDisabled || folded.busy || selectedCommand.starting}
+            key="run"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              close();
+              folded.onRun();
+            }}
+          >
+            <span aria-hidden="true" className="composer-dropdown__check">
+              {selectedCommand.starting ? (
+                <PendingSpinner
+                  pairing="standalone"
+                  standaloneReason="The folded Run row swaps its play glyph for a bare ring; its label still names the command."
+                />
+              ) : (
+                <PlayIcon size={11} aria-hidden="true" />
+              )}
+            </span>
+            {`Run ${selectedCommand.name}`}
+          </button>,
+        ] : []),
+        <ComposerMenuCascade
+          closeMenu={close}
+          // As the split's menu button: the environment being replaced owns
+          // these commands, and a second switch must wait for this one.
+          disabled={folded.busy}
+          key="environment"
+          leading={<span aria-hidden="true" className="composer-dropdown__check" />}
+          label={(
+            <>
+              Environment{" "}
+              <span className="composer-thread-options__note">· {environmentName}</span>
+            </>
+          )}
+          menuLabel="Environment and commands"
+        >
+          {(closeAll) => <ComposerRunMenuItems {...folded} close={closeAll} />}
+        </ComposerMenuCascade>,
+      ];
     }
     if (composerTierFolded("dictation") && dictationApi && dictation.phase === "idle" && !preparingSend) {
       actions.push(action("dictation", dictationLabel, toggleDictation, launchpadSubmitting || forking));
@@ -16099,11 +16112,11 @@ function useComposerController(props: ComposerProps) {
         void refreshRecentFileReferences();
       }, launchpadSubmitting));
     }
-    // Nearest ⋮ last: the choices, then the actions, then the commands to run.
+    // Nearest ⋮ last: the choices, then the actions, then the Run split.
     const blocks = [
       ...groups,
       ...(actions.length > 0 ? [actions] : []),
-      ...(commandGroup ? [commandGroup] : []),
+      ...(runRows ? [runRows] : []),
     ];
     return blocks.length > 0
       ? blocks.flatMap((block, index) => index === 0 ? block : [
@@ -16111,6 +16124,57 @@ function useComposerController(props: ComposerProps) {
           ...block,
         ])
       : undefined;
+  }
+
+  /**
+   * The Run split's props, or undefined when the thread has no environment to
+   * show. The split renders them in the row; folded under ⋮, the same props
+   * become a run row and a submenu.
+   */
+  function composerRunSplitProps(): ComposerRunSplitProps | undefined {
+    if (props.launchpad || (threadCodexEnvironmentPickerOptions.length === 0 && !controlRuntime)) {
+      return undefined;
+    }
+    return {
+      busy: threadEnvironmentBusy,
+      commands: controlRuntime && props.thread
+        ? threadCodexEnvironmentActions.map((environmentAction) => ({
+            id: environmentAction.id,
+            name: environmentAction.name,
+            starting: sameThreadEnvActionStartingKey(threadEnvActionStarting, {
+              actionId: environmentAction.id,
+              backend: props.thread!.source,
+              threadId: props.thread!.id,
+            }),
+          }))
+        : [],
+      editAction: environmentMenuAction,
+      environmentDisabled: !props.desktopApi?.setCodexThreadEnvironment,
+      environmentId: threadEnvironmentValue,
+      environments: threadCodexEnvironmentPickerOptions.map((environment) => ({
+        id: environment.id,
+        name: environment.name,
+        // Main re-reads the workspace to select one, so an
+        // environment it cannot find is listed but not chosen.
+        unavailableReason: threadEnvironment.missingIds.has(environment.id)
+          ? "Not found in this workspace"
+          : undefined,
+      })),
+      runDisabled: !props.desktopApi?.runCodexEnvironmentAction,
+      selectedCommandId: selectedThreadCodexAction?.id,
+      onRun: (command) => {
+        void runThreadCodexEnvironmentAction(command
+          ? threadCodexEnvironmentActions.find((candidate) => candidate.id === command.id)
+          : undefined);
+      },
+      onSelectCommand: (commandId) => {
+        void setThreadCodexEnvironment(
+          props.thread?.codexEnvironmentRuntime?.environmentId,
+          commandId,
+        );
+      },
+      onSelectEnvironment: (value) => { void selectThreadEnvironment(value); },
+    };
   }
 
   function composerHasReferencePicker(): boolean {
@@ -16745,9 +16809,10 @@ function useComposerController(props: ComposerProps) {
 
   function renderComposerFooter(): ReactNode {
     const hasSetup = Boolean(props.launchpad || props.thread);
+    const runSplit = composerRunSplitProps();
     // A new thread's environment is in its Where panel, not this group.
     const hasApplicationActions = Boolean(
-      (!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime))
+      runSplit
       || (workspaceOpenPath && (editorApplication || terminalApplication))
       || props.integratedTerminal,
     );
@@ -16795,50 +16860,7 @@ function useComposerController(props: ComposerProps) {
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
             >
-            {!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime)
-              ? renderFoldSlot("run", (
-                <ComposerRunSplit
-                  busy={threadEnvironmentBusy}
-                  commands={controlRuntime && props.thread
-                    ? threadCodexEnvironmentActions.map((environmentAction) => ({
-                        id: environmentAction.id,
-                        name: environmentAction.name,
-                        starting: sameThreadEnvActionStartingKey(threadEnvActionStarting, {
-                          actionId: environmentAction.id,
-                          backend: props.thread!.source,
-                          threadId: props.thread!.id,
-                        }),
-                      }))
-                    : []}
-                  editAction={environmentMenuAction}
-                  environmentDisabled={!props.desktopApi?.setCodexThreadEnvironment}
-                  environmentId={threadEnvironmentValue}
-                  environments={threadCodexEnvironmentPickerOptions.map((environment) => ({
-                    id: environment.id,
-                    name: environment.name,
-                    // Main re-reads the workspace to select one, so an
-                    // environment it cannot find is listed but not chosen.
-                    unavailableReason: threadEnvironment.missingIds.has(environment.id)
-                      ? "Not found in this workspace"
-                      : undefined,
-                  }))}
-                  runDisabled={!props.desktopApi?.runCodexEnvironmentAction}
-                  selectedCommandId={selectedThreadCodexAction?.id}
-                  onRun={(command) => {
-                    void runThreadCodexEnvironmentAction(command
-                      ? threadCodexEnvironmentActions.find((candidate) => candidate.id === command.id)
-                      : undefined);
-                  }}
-                  onSelectCommand={(commandId) => {
-                    void setThreadCodexEnvironment(
-                      props.thread?.codexEnvironmentRuntime?.environmentId,
-                      commandId,
-                    );
-                  }}
-                  onSelectEnvironment={(value) => { void selectThreadEnvironment(value); }}
-                />
-              ))
-              : null}
+            {runSplit ? renderFoldSlot("run", <ComposerRunSplit {...runSplit} />) : null}
             </fieldset>
           </div>
         ) : null}

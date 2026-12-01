@@ -308,25 +308,147 @@ describe("composer controls layout", () => {
 
     fireEvent.click(within(setup).getByRole("button", { name: "Thread options" }));
     const menu = screen.getByRole("menu", { name: "Thread options" });
-    expect(within(menu).getByRole("menuitemradio", { name: /Demo/ })).toHaveAttribute("aria-checked", "true");
-    expect(within(menu).getByRole("menuitemradio", { name: /Work/ })).toHaveAttribute("aria-checked", "true");
-    expect(within(menu).getByRole("menuitemradio", { name: /Test/ })).toHaveAttribute("aria-checked", "false");
-    // Each command has its own ▶, so ⋮ needs no separate Run item.
-    expect(within(menu).getAllByRole("menuitem", { name: "Run Work" })).toHaveLength(1);
+    // The split keeps its shape under ⋮: its ▶ is one row and its dropdown one
+    // submenu, so the environments and commands cost two rows, not one each.
+    expect(within(menu).getByRole("menuitem", { name: "Run Work" })).toBeEnabled();
+    const environment = within(menu).getByRole("menuitem", { name: /^Environment · Demo/ });
+    expect(environment).toHaveAttribute("aria-haspopup", "menu");
+    expect(within(menu).queryByRole("menuitemradio")).toBeNull();
     // Attach still fits, so ⋮ does not repeat it.
     expect(within(menu).queryByRole("menuitem", { name: "Add reference…" })).toBeNull();
     // The menu opens above ⋮: its own switches stay on top, and what folded
     // out of the row sits below them, nearest the trigger.
     const agentThread = within(menu).getByRole("menuitemcheckbox", { name: /Agent thread/ });
-    const environment = within(menu).getByRole("menuitemradio", { name: /Demo/ });
     expect(agentThread.compareDocumentPosition(environment) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // The submenu holds what the split's dropdown holds.
+    fireEvent.click(environment);
+    const submenu = screen.getByRole("menu", { name: "Environment and commands" });
+    expect(within(submenu).getByRole("menuitemradio", { name: /Demo/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(submenu).getByRole("menuitemradio", { name: /Work/ })).toHaveAttribute("aria-checked", "true");
+    expect(within(submenu).getByRole("menuitemradio", { name: /Test/ })).toHaveAttribute("aria-checked", "false");
 
     // ▶ beside Test runs Test without making it the row's command.
     await act(async () => {
-      fireEvent.click(within(menu).getByRole("menuitem", { name: "Run Test" }));
+      fireEvent.click(within(submenu).getByRole("menuitem", { name: "Run Test" }));
     });
     expect(runCodexEnvironmentAction).toHaveBeenCalledWith(expect.objectContaining({ actionId: "test", threadId: "thread-env" }));
     expect(setCodexThreadEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("walks the folded Run submenu from the keyboard and keeps ⋮ open for a press inside it", async () => {
+    installRowLayout(377);
+    // Its own thread: an environment chosen here is kept with the thread for
+    // every surface that shows it, so it would outlive this render.
+    const thread = { ...environmentThread, id: "thread-env-submenu" };
+    const setCodexThreadEnvironment = vi.fn<NonNullable<DesktopApi["setCodexThreadEnvironment"]>>();
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ pickFileFromDisk: vi.fn(), runCodexEnvironmentAction: vi.fn(), setCodexThreadEnvironment }}
+        disabled={false}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={thread}
+      />,
+    );
+    await settleFold();
+    const setup = container.querySelector(".composer__setup") as HTMLElement;
+    const trigger = within(setup).getByRole("button", { name: "Thread options" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Thread options" });
+    const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
+
+    // ArrowRight opens the submenu with focus on its first row.
+    act(() => row.focus());
+    fireEvent.keyDown(row, { key: "ArrowRight" });
+    const submenu = await screen.findByRole("menu", { name: "Environment and commands" });
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() => expect(submenu).toContainElement(document.activeElement as HTMLElement));
+    // The submenu is a portal: ⋮ scrolls and may be transformed, either of
+    // which would clip a submenu inside it.
+    expect(menu).not.toContainElement(submenu);
+
+    // ArrowLeft returns to the row and closes the submenu, ⋮ still open.
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowLeft" });
+    expect(screen.queryByRole("menu", { name: "Environment and commands" })).toBeNull();
+    expect(row).toHaveFocus();
+    expect(menu).toBeInTheDocument();
+
+    // A press inside the submenu does not count as a press outside ⋮: the
+    // row it lands on still gets its click.
+    fireEvent.click(row);
+    const reopened = await screen.findByRole("menu", { name: "Environment and commands" });
+    const none = within(reopened).getByRole("menuitemradio", { name: "No environment" });
+    fireEvent.pointerDown(none);
+    expect(screen.getByRole("menu", { name: "Thread options" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(none); });
+    expect(setCodexThreadEnvironment).toHaveBeenCalled();
+    // Choosing closes both menus and hands focus back to ⋮.
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("closes ⋮ and its submenu on Tab, as Tab does anywhere in ⋮", async () => {
+    installRowLayout(377);
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ pickFileFromDisk: vi.fn(), runCodexEnvironmentAction: vi.fn(), setCodexThreadEnvironment: vi.fn() }}
+        disabled={false}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+      />,
+    );
+    await settleFold();
+    const setup = container.querySelector(".composer__setup") as HTMLElement;
+    const trigger = within(setup).getByRole("button", { name: "Thread options" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Thread options" });
+    const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
+    act(() => row.focus());
+    fireEvent.keyDown(row, { key: "ArrowRight" });
+    const submenu = await screen.findByRole("menu", { name: "Environment and commands" });
+    await waitFor(() => expect(submenu).toContainElement(document.activeElement as HTMLElement));
+
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("keeps the folded Environment submenu shut while the environment is switching", async () => {
+    installRowLayout(377);
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ pickFileFromDisk: vi.fn(), runCodexEnvironmentAction: vi.fn(), setCodexThreadEnvironment: vi.fn() }}
+        disabled={false}
+        environmentSetup={{
+          key: "progress:thread:codex:thread-env:1",
+          phase: "setup",
+          status: "running",
+          environmentId: "demo",
+          environmentName: "Demo",
+          command: "pnpm install",
+          startedAt: 1,
+        }}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+      />,
+    );
+    await settleFold();
+    const setup = container.querySelector(".composer__setup") as HTMLElement;
+    fireEvent.click(within(setup).getByRole("button", { name: "Thread options" }));
+    const menu = screen.getByRole("menu", { name: "Thread options" });
+    // The split's menu button is disabled while busy; folded, its row is too,
+    // so a second switch cannot start before this one lands.
+    const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
+    expect(row).toBeDisabled();
+    fireEvent.mouseEnter(row);
+    fireEvent.click(row);
+    expect(screen.queryByRole("menu", { name: "Environment and commands" })).toBeNull();
   });
 
   it.each(["toolbar", "overflow", "cleared"] as const)("shows only confirmed actions on the first commit of a revisit (%s)", async (scenario) => {
@@ -418,8 +540,11 @@ describe("composer controls layout", () => {
       await settleFold();
       fireEvent.click(within(setup).getByRole("button", { name: "Thread options" }));
       const menu = screen.getByRole("menu", { name: "Thread options" });
-      const run = within(menu).getByRole("menuitem", { name: "Run Test" });
-      const clear = within(menu).getByRole("menuitemradio", { name: "No environment" });
+      // ⋮'s run row runs the selected command.
+      const run = within(menu).getByRole("menuitem", { name: "Run Work" });
+      fireEvent.click(within(menu).getByRole("menuitem", { name: /^Environment/ }));
+      const submenu = screen.getByRole("menu", { name: "Environment and commands" });
+      const clear = within(submenu).getByRole("menuitemradio", { name: "No environment" });
       await act(async () => { run.click(); clear.click(); });
       expect.soft(run).toBeDisabled();
       expect.soft(clear).toBeDisabled();
