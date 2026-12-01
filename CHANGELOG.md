@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.0-prerelease.3 - 2026-11-30
+
+- Setup and First Threads - Streamline the launchpad after onboarding and keep the bootstrap profile in the same app process. Preserve pending drafts on first send, bring Claude gateway sign-in into Setup, and show models offered by the gateway.
+- Thread Navigation - Undo Settle, Snooze, and Archive. Keep the active Working-for group anchored to its turn and preserve queued sends when starting a turn directly.
+- Antigravity and ACP - Add consumer-plan detection and attestation for Antigravity's automated invocation restrictions. Improve session reopening, environment cleanup, and quota handling. Questionnaire answers support screenshots and Enter to send when the provider accepts attachments.
+- Transcript - Preserve each image's aspect ratio, keep completed Markdown blocks steady while new text streams, and improve link detection and sticky table headers.
+- Worktree and Git Actions - Coordinate checkout reservations across moves, reviews, compaction, and worker starts.
+- Release Packaging - Prepare unsigned packages alongside macOS validation and remove redundant files from the signing inputs. Signing still waits for validation and approval.
+
 ## v1.6.0-prerelease.2 - 2026-11-30
 
 - macOS Downloads - Ship separate native builds for Intel and Apple Silicon. Prepare, sign, and notarize them in parallel, with a shared update feed that selects the matching download. The legacy `PwrAgent.dmg` link now serves Intel. The Apple Silicon download keeps its existing link.
