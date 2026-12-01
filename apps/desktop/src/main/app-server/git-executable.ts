@@ -42,7 +42,9 @@ export async function runGitCommand(
   stdout: string;
   stderr: string;
 }> {
-  const env = gitCommandEnvironment(options.env ?? process.env);
+  const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
+    worktreeAdd: args[0] === "worktree" && args[1] === "add",
+  });
   options.signal?.throwIfAborted();
   const git = await resolveGitExecutable(options.env ?? process.env);
   // Admission must survive the executable resolver's asynchronous boundary.

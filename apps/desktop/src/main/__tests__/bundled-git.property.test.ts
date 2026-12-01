@@ -25,7 +25,10 @@ type Scenario = {
 };
 
 const KEYS = ["pwrtest.alpha", "pwrtest.beta", "checkout.reflink"];
-const entry = fc.tuple(fc.constantFrom(...KEYS), fc.constantFrom("true", "false", "one", "two"));
+const entry = fc.oneof(
+  fc.tuple(fc.constantFrom(...KEYS), fc.constantFrom("true", "false", "one", "two")),
+  fc.tuple(fc.constant("checkout.workers"), fc.constantFrom("1", "4", "8")),
+);
 const scenario: fc.Arbitrary<Scenario> = fc.record({
   operatorSystem: fc.option(fc.array(entry, { maxLength: 4 }), { nil: null }),
   global: fc.array(entry, { maxLength: 3 }),
@@ -41,9 +44,9 @@ function configText(entries: readonly Entry[], prefix = ""): string {
   }).join("");
 }
 
-/** Every pwrtest value and checkout.reflink, in the order Git reads them. */
+/** Every pwrtest and checkout value, in the order Git reads them. */
 function readConfig(env: NodeJS.ProcessEnv, cwd: string): string[] {
-  const result = spawnSync(bundledGitExecutable(), ["config", "--get-regexp", "^(pwrtest\\.|checkout\\.reflink$)"], {
+  const result = spawnSync(bundledGitExecutable(), ["config", "--get-regexp", "^(pwrtest\\.|checkout\\.(reflink|workers)$)"], {
     cwd,
     encoding: "utf8",
     env,
@@ -117,22 +120,23 @@ describe.skipIf(process.platform === "win32")("bundled Git system config, agains
   }
 
   it("reads the operator's system, global and repository config as Dugite's Git does", () => {
-    fc.assert(fc.property(scenario, (s) => {
+    fc.assert(fc.property(scenario, fc.boolean(), (s, worktreeAdd) => {
       const { source, operatorConfig } = setUp(s);
       let env = source;
-      for (let build = 0; build < s.builds; build += 1) env = bundledGitEnvironment(env, { platform: "linux" });
+      for (let build = 0; build < s.builds; build += 1) {
+        env = bundledGitEnvironment(env, { platform: "linux", worktreeAdd: build === 0 || worktreeAdd });
+      }
       const stock = dugite.setupEnvironment({}, {
         ...source,
         GIT_CONFIG_SYSTEM: operatorConfig ?? path.join(bundledGitDirectory(), "etc", "gitconfig"),
       }).env;
       const expected = readConfig(stock, repo);
       const actual = readConfig(env, repo);
-      const isReflink = (line: string) => line.startsWith("checkout.reflink ");
-      // The operator's values arrive complete and in order.
-      expect(actual.filter((line) => !isReflink(line))).toEqual(expected.filter((line) => !isReflink(line)));
-      // checkout.reflink is PwrAgent's default until the operator sets it.
-      const reflink = (lines: string[]) => lines.filter(isReflink).at(-1);
-      expect(reflink(actual)).toBe(reflink(expected) ?? "checkout.reflink true");
+      // A generated default precedes every operator value and an earlier
+      // worktree invocation must not leak its default into a later command.
+      const defaults = ["checkout.reflink true"];
+      if (s.builds === 1 || worktreeAdd) defaults.push("checkout.workers 0");
+      expect(actual).toEqual([...defaults, ...expected]);
     }), { numRuns: 30 });
   });
 
