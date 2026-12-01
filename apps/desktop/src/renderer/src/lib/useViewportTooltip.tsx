@@ -821,97 +821,73 @@ export function useViewportTooltip(options: {
       return;
     }
     const rect = tooltipElement.getBoundingClientRect();
+    const bridge = bridgeRef.current;
+    const target = {
+      top: state.targetTop,
+      bottom: state.targetBottom,
+      left: state.targetLeft,
+      right: state.targetRight,
+    };
+    const besideTarget = placement === "beside" ? targetRef.current : null;
+    const separateAnchor = besideTarget && (!state.followsPointer || bridge)
+      ? getAnchorRectRef.current?.(besideTarget)
+      : undefined;
+    let position: { left: number; top: number };
     if (state.followsPointer) {
       const point = pointerRef.current;
       if (!point) {
         return;
       }
-      const { left, top } = pointerTooltipPosition(rect, point, state.horizontalBounds);
-      if (state.left !== left || state.top !== top) {
-        recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-        setState({ ...state, left, top });
-      }
-      return;
-    }
-    const { left: horizontalLeft, right: horizontalRight } = tooltipHorizontalRange(
-      state.horizontalBounds,
-      window.innerWidth,
-    );
-    if (placement === "beside" && targetRef.current) {
-      const anchor = getAnchorRectRef.current?.(targetRef.current)
-        ?? targetRef.current.getBoundingClientRect();
-      const keep = state.keep;
-      // The card's top that puts the kept element back where it was; the
-      // viewport clamp below still wins.
-      const targetTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
-        ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
-        : state.targetTop;
-      const { left, top } = besideTooltipPosition({
-        anchor,
-        targetTop,
-        width: rect.width,
-        height: rect.height,
-        bounds: {
-          top: portalViewportTop(),
-          bottom: window.innerHeight - VIEWPORT_PADDING,
-          left: horizontalLeft,
-          right: horizontalRight,
-        },
-      });
-      if (state.left !== left || state.top !== top) {
-        recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-        setState({ ...state, left, top });
-      }
-      return;
-    }
-    const { left, top } = anchoredTooltipPosition({
-      target: {
-        top: state.targetTop,
-        bottom: state.targetBottom,
-        left: state.targetLeft,
-        right: state.targetRight,
-      },
-      width: rect.width,
-      height: rect.height,
-      bounds: {
+      position = pointerTooltipPosition(rect, point, state.horizontalBounds);
+    } else {
+      const horizontalRange = tooltipHorizontalRange(state.horizontalBounds, window.innerWidth);
+      const bounds = {
+        ...horizontalRange,
         top: portalViewportTop(),
         bottom: window.innerHeight - VIEWPORT_PADDING,
-        left: horizontalLeft,
-        right: horizontalRight,
-      },
-    });
-    if (state.left !== left || state.top !== top) {
-      recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
-      setState({ ...state, left, top });
+      };
+      if (besideTarget) {
+        const keep = state.keep;
+        // The card's top that puts the kept element back where it was; the
+        // viewport clamp below still wins.
+        const targetTop = keep && keep.targetTop === state.targetTop && tooltipElement.contains(keep.element)
+          ? keep.top - (keep.element.getBoundingClientRect().top - rect.top)
+          : state.targetTop;
+        position = besideTooltipPosition({
+          anchor: separateAnchor ?? besideTarget.getBoundingClientRect(),
+          targetTop,
+          width: rect.width,
+          height: rect.height,
+          bounds,
+        });
+      } else {
+        position = anchoredTooltipPosition({ target, width: rect.width, height: rect.height, bounds });
+      }
     }
-  }, [state, tooltipId, placement]);
+    if (state.left !== position.left || state.top !== position.top) {
+      recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
+      setState({ ...state, ...position });
+      // The bridge needs the card's rendered position. The layout effect
+      // after this commit measures that box before paint.
+      return;
+    }
 
-  // Sized from the boxes as laid out, after the card has its position. A
-  // direct style write rather than state: the strip changes nothing else on
-  // screen, and a second render per placement would be pure cost.
-  useLayoutEffect(() => {
-    const bridge = bridgeRef.current;
-    const card = tooltipRef.current;
-    if (!bridge || !card || state?.left === undefined || state.top === undefined) return;
-    const box = card.getBoundingClientRect();
-    const target = targetRef.current;
-    const anchor = placement === "beside" && target ? getAnchorRectRef.current?.(target) : undefined;
-    const rect = tooltipBridgeRect(
-      anchor ?? { top: state.targetTop, bottom: state.targetBottom, left: state.targetLeft, right: state.targetRight },
-      { top: box.top, bottom: box.bottom, left: box.left, right: box.right },
-    );
-    if (!rect) {
+    // Placement and the bridge need the same laid-out card and list boxes.
+    // Write the bridge directly since it changes nothing else on screen.
+    if (!bridge) return;
+    const gap = tooltipBridgeRect(separateAnchor ?? target, rect);
+    if (!gap) {
       bridge.style.display = "none";
       return;
     }
     // An absolute child is placed from the card's padding box, inside its
     // border; the rectangle is measured from the border box.
     bridge.style.display = "block";
-    bridge.style.left = `${rect.left - card.clientLeft}px`;
-    bridge.style.top = `${rect.top - card.clientTop}px`;
-    bridge.style.width = `${rect.width}px`;
-    bridge.style.height = `${rect.height}px`;
-  }, [state, placement]);
+    bridge.style.left = `${gap.left - tooltipElement.clientLeft}px`;
+    bridge.style.top = `${gap.top - tooltipElement.clientTop}px`;
+    bridge.style.width = `${gap.width}px`;
+    bridge.style.height = `${gap.height}px`;
+  }, [state, tooltipId, placement]);
 
   const show = useCallback((target: HTMLElement, content: ReactNode, reservedRequest?: number): void => {
     recordRendererUpdate(RendererUpdateEvent.tooltipShow, tooltipId);
