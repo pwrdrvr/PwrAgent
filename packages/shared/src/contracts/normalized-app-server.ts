@@ -3528,6 +3528,8 @@ export type AppServerNotification =
          * waiting for the next navigation snapshot.
          */
         displayText?: string;
+        /** Explicit model override on the queued entry. */
+        model?: string;
         /** The owner replaced pending input, so existing previews must refresh. */
         inputUpdated?: boolean;
         /**

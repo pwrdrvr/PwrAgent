@@ -38,6 +38,9 @@ import {
   DEFAULT_CAPABILITIES,
   DesktopFederationRuntime,
   disposeDesktopFederationRuntime,
+  eventMatchesThreadSelection,
+  federationEventClassForMethod,
+  navigationInvalidationForLocalEvent,
   initializeDesktopFederationRuntime,
   navigationWireResponseThreadCount,
 } from "../federation/federation-runtime";
@@ -308,6 +311,15 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it("delivers provider status changes to sparse viewers without invalidating their navigation", () => {
+    const backend = "acp:antigravity";
+    const event: AgentEvent = { backend, notification: { method: "backend/providerStatus/updated", params: { backend } } };
+    const eventClass = federationEventClassForMethod(event.notification.method);
+    expect(eventClass).toBe("navigation");
+    expect(eventMatchesThreadSelection(event, eventClass, { kind: "threads", threads: [{ backend, threadId: "selected" }] })).toBe(true);
+    expect(navigationInvalidationForLocalEvent(event)).toBeUndefined();
+  });
+
   it.each([true, false])("delivers owner identity and review correlation to the viewer (sequenced=%s)", (sequenced) => {
     const viewer = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;

@@ -70,7 +70,8 @@ import { withAntigravityUsageCooldown } from "../acp/antigravity-usage-cooldown.
 import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
 import { CALL_PWRAGENT_TOOL, readPwrAgentCallTarget } from "../agent-tools/antigravity-mcp-catalog";
 import { PlanLimitStore } from "./plan-limit-store";
-import { AcpQuotaHolds, acpQuotaDelayMs, antigravityLimitPool, antigravityModelPool, recoveredAntigravityQuotaPools, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
+import { antigravityModelPool, quotaDeadlineForPool } from "@pwragent/shared/acp-quota";
+import { AcpQuotaHolds, acpQuotaDelayMs, antigravityLimitPool, recoveredAntigravityQuotaPools, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import {
   MAX_TURN_INPUT_ATTACHMENT_BYTES,
@@ -1842,8 +1843,8 @@ export class AcpBackendAdapter {
             rateLimitsAccountKey: reading?.account,
           }
         : summary;
-      const quotaHeldUntil = this.quotaHeldUntil(agent.backendId);
-      summaries.push(quotaHeldUntil === undefined ? withStatus : { ...withStatus, quotaHeldUntil });
+      const account = this.options.resolveQuotaAccountKey?.(agent.backendId);
+      summaries.push({ ...withStatus, ...this.quotaHolds.summary(agent.backendId, account) });
     }
     return summaries;
   }
@@ -4751,9 +4752,10 @@ export class AcpBackendAdapter {
 
   quotaHeldUntil(backend: AcpBackendId, sessionId?: string, model?: string): number | undefined {
     const account = this.options.resolveQuotaAccountKey?.(backend);
-    const until = this.quotaHolds.until(backend, account);
-    if (until === undefined || backend !== "acp:antigravity" || (!sessionId && !model)) return until;
-    return this.quotaHolds.until(backend, account, this.quotaPool(backend, sessionId, model));
+    const summary = this.quotaHolds.summary(backend, account);
+    return summary.quotaHeldUntilByPool
+      ? quotaDeadlineForPool(summary, this.quotaPool(backend, sessionId, model))
+      : summary.quotaHeldUntil;
   }
 
   confirmAntigravitySignIn(): void {

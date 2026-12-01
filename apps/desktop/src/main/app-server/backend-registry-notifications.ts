@@ -561,12 +561,12 @@ export function errorMessageFromTerminalNotification(
 }
 
 /**
- * The pause fields every queued-entry read and event carries: the flag only
- * when set, and the revision once the entry has ever been paused.
+ * Dispatch settings shared by queued-entry snapshots and live updates.
  */
-export function queuedTurnPauseParams(entry: ThreadTurnQueueEntry): { paused?: true; pauseRevision?: number } {
+export function queuedTurnDispatchParams(entry: ThreadTurnQueueEntry) {
   return {
-    ...(entry.paused ? { paused: true } : {}),
+    ...(entry.model !== undefined ? { model: entry.model } : {}),
+    ...(entry.paused ? { paused: true as const } : {}),
     ...(entry.pauseRevision ? { pauseRevision: entry.pauseRevision } : {}),
   };
 }

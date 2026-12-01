@@ -827,7 +827,7 @@ import {
   pendingRequestDecisionFromMessagingApproval,
   questionnaireAnswerHasValue,
   queuedTurnDisplayText,
-  queuedTurnPauseParams,
+  queuedTurnDispatchParams,
   readFileChangeApprovalFile,
   readNotificationProjectLabel,
   readStatusType,
@@ -4260,7 +4260,7 @@ export class DesktopBackendRegistry {
                 displayText: queuedTurnDisplayText(event.entry.input),
                 manualReleaseRequired:
                   event.entry.manualReleaseRequired === true,
-                ...queuedTurnPauseParams(event.entry),
+                ...queuedTurnDispatchParams(event.entry),
                 ...(event.entry.concurrencyWait
                   ? { concurrencyWait: event.entry.concurrencyWait }
                   : {}),
@@ -4288,7 +4288,7 @@ export class DesktopBackendRegistry {
                       displayText: queuedTurnDisplayText(event.entry.input),
                       errorMessage: event.reason,
                       manualReleaseRequired: true,
-                      ...queuedTurnPauseParams(event.entry),
+                      ...queuedTurnDispatchParams(event.entry),
                     }
                   : event.type === "blocked"
                     ? {
@@ -12737,7 +12737,7 @@ export class DesktopBackendRegistry {
             displayText: queuedTurnDisplayText(current.input),
             ...(current.title ? { title: current.title } : {}),
             manualReleaseRequired: current.manualReleaseRequired === true,
-            ...queuedTurnPauseParams(current),
+            ...queuedTurnDispatchParams(current),
             ...(current.holdReason ? { errorMessage: current.holdReason } : {}),
           },
         },
@@ -12880,7 +12880,7 @@ export class DesktopBackendRegistry {
           inputUpdated: true,
           displayText: queuedTurnDisplayText(entry.input),
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -12954,7 +12954,7 @@ export class DesktopBackendRegistry {
           displayText: queuedTurnDisplayText(entry.input),
           title,
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -16772,7 +16772,7 @@ export class DesktopBackendRegistry {
         position: position++,
         ...(entry.manualReleaseRequired ? { manualReleaseRequired: true } : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
         ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       };
@@ -16803,7 +16803,7 @@ export class DesktopBackendRegistry {
           ? { manualReleaseRequired: true }
           : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
         ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       });

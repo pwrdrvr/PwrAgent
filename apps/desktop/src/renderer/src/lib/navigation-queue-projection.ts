@@ -178,6 +178,7 @@ export function reconcileCompleteNavigationQueue(params: {
         fileAttachments: [],
       }),
       threadOwner: params.owner,
+      model: entry.model,
       manualReleaseRequired: entry.manualReleaseRequired,
       holdReason: entry.holdReason,
       concurrencyWait: entry.concurrencyWait,

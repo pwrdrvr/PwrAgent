@@ -169,6 +169,7 @@ import type {
   ReviewRunMode,
   SteerTurnDelivery,
 } from "@pwragent/shared/contracts/agent";
+import { antigravityModelPool, quotaDeadlineForPool, readAcpSelectedModel } from "@pwragent/shared/acp-quota";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   NavigationGitCommitSummary,
@@ -1039,6 +1040,7 @@ type QueuedTurnDraft = {
   steerDelivery?: "sending" | "accepted";
   backendQueuePending?: boolean;
   queueEntryId?: string;
+  model?: string;
   /** See `ComposerQueuedTurnSnapshot.pendingMove`. */
   pendingMove?: { beforeQueueEntryId?: string; requestId?: number };
   scheduledActionId?: string;
@@ -1060,6 +1062,7 @@ type QueuedTurnDraft = {
   fileAttachments: ComposerFileAttachment[];
   scheduledSendAt?: number;
   reviewCommand?: {
+    reviewer?: ModelSettingsRecent;
     cwd?: string;
     displayText: string;
     runMode?: ReviewRunMode;
@@ -4264,13 +4267,12 @@ function useComposerController(props: ComposerProps) {
     };
   }
 
-  const backend = useMemo(
-    () =>
-      props.backends?.find((candidate) =>
-        candidate.kind === (props.launchpad?.backend ?? props.thread?.source)
-      ),
-    [props.backends, props.launchpad?.backend, props.thread?.source]
+  const backendsByKind = useMemo(
+    () => new Map(props.backends?.map(summary => [summary.kind, summary])),
+    [props.backends],
   );
+  const backendKind = props.launchpad?.backend ?? props.thread?.source;
+  const backend = backendKind && backendsByKind.get(backendKind);
   const supportsReview =
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
@@ -7219,6 +7221,7 @@ function useComposerController(props: ComposerProps) {
         event.notification.params !== null
           ? (event.notification.params as {
               displayText?: unknown;
+              model?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
               origin?: unknown;
@@ -7266,6 +7269,7 @@ function useComposerController(props: ComposerProps) {
           && typeof turnQueueRecord.errorMessage === "string"
             ? turnQueueRecord.errorMessage
             : undefined;
+        const model = typeof turnQueueRecord.model === "string" ? turnQueueRecord.model : undefined;
         const rawConcurrencyWait = turnQueueRecord.concurrencyWait;
         const concurrencyWait: ProviderConcurrencyWaitState | undefined =
           rawConcurrencyWait
@@ -7304,6 +7308,7 @@ function useComposerController(props: ComposerProps) {
                     : turnQueueRecord.inputUpdated === true
                       ? { title: undefined }
                       : {}),
+                  model,
                   manualReleaseRequired,
                   holdReason,
                   concurrencyWait,
@@ -7317,6 +7322,7 @@ function useComposerController(props: ComposerProps) {
               ...(typeof turnQueueRecord.queueEntryCreatedAt === "number"
                 ? { queueEntryCreatedAt: turnQueueRecord.queueEntryCreatedAt }
                 : {}),
+              model,
               manualReleaseRequired,
               holdReason,
               ...(concurrencyWait ? { concurrencyWait } : {}),
@@ -8822,6 +8828,7 @@ function useComposerController(props: ComposerProps) {
             (current) => ({
               ...current,
               backendQueuePending: false,
+              model: selectedModelOption?.id,
               input: payload.input,
               queueEntryId,
               ...(typeof response.queueEntryCreatedAt === "number"
@@ -8838,6 +8845,7 @@ function useComposerController(props: ComposerProps) {
               fileAttachments,
             }),
             input: payload.input,
+            model: selectedModelOption?.id,
             queueEntryId,
           });
         }
@@ -9176,6 +9184,7 @@ function useComposerController(props: ComposerProps) {
             upsertScheduledProjectionInScope(composerScopeKey, {
               id: `scheduled-projection:${response.action.id}`,
               scheduledActionId: response.action.id,
+              model: response.action.turn?.model,
               input: payload.input,
               ...(plan.collaborationMode
                 ? { collaborationMode: plan.collaborationMode }
@@ -9369,6 +9378,7 @@ function useComposerController(props: ComposerProps) {
         upsertScheduledProjectionInScope(submittedScopeKey, {
           id: `scheduled-projection:${response.action.id}`,
           scheduledActionId: response.action.id,
+          model: response.action.review?.model,
           ...(submittedReviewConfig?.reviewTodo
             ? { reviewTodoId: submittedReviewConfig.reviewTodo.id }
             : {}),
@@ -9384,7 +9394,14 @@ function useComposerController(props: ComposerProps) {
           ...(response.action.status === "queued" && response.action.queueEntryId
             ? { queueEntryId: response.action.queueEntryId }
             : {}),
-          reviewCommand,
+          reviewCommand: {
+            ...reviewCommand,
+            ...(response.action.review?.reviewBackend ? { reviewer: {
+              backend: response.action.review.reviewBackend,
+              model: response.action.review.model,
+              reasoningEffort: response.action.review.reasoningEffort,
+            } } : {}),
+          },
         });
       }
     };
@@ -9743,6 +9760,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -9775,6 +9793,7 @@ function useComposerController(props: ComposerProps) {
             ? `scheduled-projection:${response.scheduledAction.id}`
             : `backend-queued:${response.queueEntryId ?? pending.id}`,
           scheduledActionId: response.scheduledAction?.id,
+          model: response.scheduledAction?.turn?.model,
           queueEntryId: response.queueEntryId,
           manualReleaseRequired: true,
           holdReason:
@@ -9851,6 +9870,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -10056,6 +10076,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(scopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: queued.input,
             ...(queued.collaborationMode
               ? { collaborationMode: queued.collaborationMode }
@@ -13708,11 +13729,8 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
-    const quotaHoldLabel = backend?.quotaHeldUntil === undefined
-      ? undefined
-      : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
-          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
-        })}`;
+    const sessionModel = readAcpSelectedModel(props.thread?.acpRuntime);
+    const quotaLabels = new Map<number, string>();
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -13962,8 +13980,19 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
-        const heldForQuota = Boolean(quotaHoldLabel && backendOwned && !queued.paused
-          && (!queued.scheduledActionId || queued.manualReleaseRequired));
+        const reviewer = queued.reviewCommand?.reviewer;
+        const quotaBackend = reviewer && reviewer.backend !== backend?.kind
+          ? backendsByKind.get(reviewer.backend)
+          : backend;
+        const quotaModel = queued.model ?? reviewer?.model ?? (quotaBackend === backend ? sessionModel : undefined);
+        const deadline = quotaBackend && quotaDeadlineForPool(quotaBackend, antigravityModelPool(quotaModel));
+        const heldForQuota = deadline !== undefined && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired);
+        if (heldForQuota && !quotaLabels.has(deadline)) {
+          quotaLabels.set(deadline, `Held · try again at ${new Date(deadline).toLocaleString([], {
+            month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+          })}`);
+        }
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
@@ -13980,7 +14009,7 @@ function useComposerController(props: ComposerProps) {
           : queued.steerWhenReady
           ? "Steer when ready"
           : heldForQuota
-          ? quotaHoldLabel
+          ? quotaLabels.get(deadline)
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason

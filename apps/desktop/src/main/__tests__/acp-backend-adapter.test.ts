@@ -4295,7 +4295,9 @@ describe("AcpBackendAdapter", () => {
     });
     try {
       expect((await adapter.describeInstalledBackends())[0]?.quotaHeldUntil).toBe(until);
-      await adapter.describeInstalledBackends(true);
+      const [summary] = await adapter.describeInstalledBackends(true);
+      expect(summary?.quotaHeldUntilByPool?.gemini).toBeUndefined();
+      expect(summary?.quotaHeldUntilByPool?.["claude-gpt"]).toBe(thirdPartyUsed < 100 ? undefined : until);
       expect(JSON.parse(raw).deadlines).toEqual(thirdPartyUsed < 100 ? [] : [{ backend, until, pool: "claude-gpt" }]);
       expect(() => adapter.assertQuotaAvailable(backend, undefined, "gemini-4-neon")).not.toThrow();
       expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBe(thirdPartyUsed < 100 ? undefined : until);
@@ -4325,7 +4327,8 @@ describe("AcpBackendAdapter", () => {
       emit: async () => {}, handleServerRequest: async () => ({}),
     });
     try {
-      await adapter.describeInstalledBackends(true);
+      const [summary] = await adapter.describeInstalledBackends(true);
+      expect(summary?.quotaHeldUntilByPool).toEqual({ gemini: until });
       expect(adapter.quotaHeldUntil(backend, undefined, "gemini-4-neon")).toBe(until);
       expect(adapter.quotaHeldUntil(backend, undefined, "claude-sonnet-5-5")).toBeUndefined();
     } finally {

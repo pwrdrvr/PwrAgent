@@ -1,4 +1,4 @@
-import type { BackendAcpSessionRuntimeState } from "@pwragent/shared/contracts/backend";
+export { readAcpSelectedModel } from "@pwragent/shared/acp-quota";
 
 export type AcpTokenUsage = {
   cacheWriteInputTokens?: number;
@@ -414,15 +414,6 @@ export function foldAcpTurnUsage(
     ...sumPresentUsageField(previous, envelope.tokenUsage, "reasoningOutputTokens"),
     ...sumPresentUsageField(previous, envelope.tokenUsage, "totalTokens"),
   };
-}
-
-export function readAcpSelectedModel(
-  runtime: BackendAcpSessionRuntimeState | undefined,
-): string | undefined {
-  return (
-    readNonEmptyString(runtime?.currentModelId) ??
-    readNonEmptyString(runtime?.configValues?.model)
-  );
 }
 
 function sumPresentUsageField<K extends keyof AcpTokenUsage>(

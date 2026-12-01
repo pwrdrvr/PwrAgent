@@ -80,6 +80,7 @@ export function useQueuedTurnProjection(params: {
           return snapshot
             ? withOwnerPause({
                 ...entry,
+                model: snapshot.model,
                 manualReleaseRequired: snapshot.manualReleaseRequired,
                 holdReason: snapshot.holdReason,
                 concurrencyWait: snapshot.concurrencyWait,
@@ -93,6 +94,7 @@ export function useQueuedTurnProjection(params: {
           id: `backend-queued:${entry.queueEntryId}`,
           queueEntryId: entry.queueEntryId,
           queueEntryCreatedAt: entry.createdAt,
+          model: entry.model,
           manualReleaseRequired: entry.manualReleaseRequired,
           holdReason: entry.holdReason,
           ...(entry.concurrencyWait ? { concurrencyWait: entry.concurrencyWait } : {}),
@@ -128,6 +130,7 @@ export function useQueuedTurnProjection(params: {
           })();
       const queueStateChanged = next.some((entry, index) =>
         entry.id !== current[index]?.id
+        || entry.model !== current[index]?.model
         || entry.manualReleaseRequired !== current[index]?.manualReleaseRequired
         || entry.holdReason !== current[index]?.holdReason
         || entry.concurrencyWait?.inFlightCount !== current[index]?.concurrencyWait?.inFlightCount

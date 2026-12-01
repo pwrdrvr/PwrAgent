@@ -59,6 +59,15 @@ describe("independent complete FIFO projection", () => {
       isCancelled: () => false })).rejects.toThrow("no complete matching baseline");
   });
 
+  it("hydrates the owner’s model override into a remote queued turn", () => {
+    const ref = { ...owner, backend: "acp:antigravity" as const };
+    const entries = [{ queueEntryId: "reply", createdAt: 1, displayText: "Reply", origin: "manual" as const,
+      position: 0, model: "gemini-pro", manualReleaseRequired: true }];
+    expect(reconcileCompleteNavigationQueue({ owner: ref, current: [], atReadStart: [],
+      projection: projection({ ref: { ...projection().ref, backend: ref.backend }, entries }),
+    })).toMatchObject([{ threadOwner: ref, model: "gemini-pro", manualReleaseRequired: true }]);
+  });
+
   it("never prunes from an incomplete FIFO or a concurrent acknowledgement", () => {
     const before = queued("before");
     const newEntry = queued("new");

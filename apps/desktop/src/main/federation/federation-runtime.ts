@@ -1031,7 +1031,7 @@ export function federationEventClassForMethod(
   // Backend capability refreshes carry only `{ backend }` and let remote
   // viewers refresh composer/sidebar backend catalogs without invalidating
   // thread collections.
-  if (method === "backend/acpRuntimeCapabilities/updated") {
+  if (method === "backend/acpRuntimeCapabilities/updated" || method === "backend/providerStatus/updated") {
     return "navigation";
   }
   if (method === NAVIGATION_DIRECTORY_SET_CHANGED_METHOD) {

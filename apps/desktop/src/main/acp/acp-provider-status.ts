@@ -1,5 +1,6 @@
 import type { BackendAccountSummary, BackendRateLimitSummary } from "@pwragent/shared/contracts/backend";
-import { antigravityLimitPool, type AntigravityQuotaPool } from "./acp-quota-holds";
+import type { AntigravityQuotaPool } from "@pwragent/shared/contracts/backend";
+import { antigravityLimitPool } from "./acp-quota-holds";
 
 export type AcpProviderStatus = {
   account?: BackendAccountSummary;
