@@ -73,7 +73,7 @@ describe("explicit Git runtime selection", () => {
 });
 
 it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
-  "defaults bundled worktree adds to auto workers while letting Git config override it",
+  "bounds bundled worktree adds to four workers while letting Git config override it",
   async () => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-checkout-workers-")));
     try {
@@ -114,12 +114,12 @@ it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         return (await readFile(path.join(worktreePath, "workers"), "utf8")).trim();
       };
 
-      expect(await create("with-default")).toBe("0");
+      expect(await create("with-default")).toBe("4");
       expect(await create("custom-git", (args) => runGitCommand(repo, args, {
         env: { ...env, PWRAGENT_GIT_PATH: bundledGitExecutable() },
       }))).toBe("");
-      await git(["config", "checkout.workers", "3"]);
-      expect(await create("with-repository-config")).toBe("3");
+      await git(["config", "checkout.workers", "8"]);
+      expect(await create("with-repository-config")).toBe("8");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

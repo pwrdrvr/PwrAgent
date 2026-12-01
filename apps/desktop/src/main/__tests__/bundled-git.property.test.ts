@@ -135,7 +135,7 @@ describe.skipIf(process.platform === "win32")("bundled Git system config, agains
       // A generated default precedes every operator value and an earlier
       // worktree invocation must not leak its default into a later command.
       const defaults = ["checkout.reflink true"];
-      if (s.builds === 1 || worktreeAdd) defaults.push("checkout.workers 0");
+      if (s.builds === 1 || worktreeAdd) defaults.push("checkout.workers 4");
       expect(actual).toEqual([...defaults, ...expected]);
     }), { numRuns: 30 });
   });

@@ -129,7 +129,7 @@ export function bundledGitEnvironment(
       // The macOS and Linux bundle is the custom runtime; Windows keeps
       // Dugite's MinGit, which has no checkout.reflink.
       reflink: platform !== "win32",
-      autoCheckoutWorkers: options.worktreeAdd === true && (platform === "darwin" || platform === "linux"),
+      parallelWorktreeCheckout: options.worktreeAdd === true && (platform === "darwin" || platform === "linux"),
     })
     : undefined;
   if (systemConfig) env.GIT_CONFIG_SYSTEM = systemConfig;
@@ -439,7 +439,7 @@ function parseGeneratedConfigInclude(file: string, content: string, ours: boolea
  * - On macOS and Linux, `checkout.reflink`, which the custom runtime reads to
  *   share file contents between checkouts. The app enables it here; the
  *   runtime itself sets no default.
- * - For managed worktree adds on macOS and Linux, auto checkout workers.
+ * - For managed worktree adds on macOS and Linux, four checkout workers.
  *
  * System scope, like the installed Git's, so global and repository config
  * still override every default: `lfs install --skip-smudge` keeps pointers,
@@ -454,9 +454,9 @@ function parseGeneratedConfigInclude(file: string, content: string, ours: boolea
  */
 function bundledSystemConfig(
   bundleConfig: string,
-  defaults: { keychainHelper?: string; reflink: boolean; autoCheckoutWorkers: boolean },
+  defaults: { keychainHelper?: string; reflink: boolean; parallelWorktreeCheckout: boolean },
 ): string | undefined {
-  const { keychainHelper, reflink, autoCheckoutWorkers } = defaults;
+  const { keychainHelper, reflink, parallelWorktreeCheckout } = defaults;
   const content = [
     `${GENERATED_CONFIG_MARKER} defaults for its bundled Git, then the system`,
     "# config it would otherwise read. PwrAgent rewrites this file, so edit your",
@@ -475,7 +475,8 @@ function bundledSystemConfig(
       ]
       : []),
     ...(reflink ? ["[checkout]", "\treflink = true"] : []),
-    ...(autoCheckoutWorkers ? ["[checkout]", "\tworkers = 0"] : []),
+    // Every reflink worker loads the full donor index.
+    ...(parallelWorktreeCheckout ? ["[checkout]", "\tworkers = 4"] : []),
     "[include]",
     `\tpath = ${quoteConfigValue(bundleConfig)}`,
     "",
