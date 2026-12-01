@@ -13,6 +13,7 @@ import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation"
 import { resolvePullRequestIdentity } from "@pwragent/shared/contracts/navigation";
 import { buildDirectoryReferenceMarkdown, normalizeDirectoryReferencePath } from "../../lib/directory-references";
 import { buildInstanceReferenceMarkdown } from "../../lib/instance-references";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { composerThreadLabel } from "./composer-thread-references";
 import { buildSkillMentionMarkdown } from "../../lib/skill-mentions";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
@@ -108,14 +109,15 @@ export function applySkillOriginVisibility(
 }
 
 export function createComposerDirectoryToken(
-  directory: Pick<NavigationDirectorySummary, "label" | "path">,
+  directory: Pick<NavigationDirectorySummary, "label" | "path"> & { kind?: string },
   index: number,
 ): ComposerSkillToken {
+  const name = formatDirectoryDisplayLabel(directory) ?? directory.label;
   return {
     kind: "directory",
-    name: directory.label,
+    name,
     path: directory.path,
-    id: `${directory.path ?? directory.label}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+    id: `${directory.path ?? name}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
     index,
   };
 }

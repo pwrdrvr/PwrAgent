@@ -21,6 +21,7 @@ import {
   buildDirectoryReferenceInsertText,
   findDirectoryReferenceTrigger,
 } from "../../lib/directory-references";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
   buildHashReferenceOptions,
   describeHashReferenceThread,
@@ -884,7 +885,7 @@ export function useComposerMentions(params: {
             <HighlightedAutocompleteLabel
               label={directory.kind === "instance"
                 ? directory.shortLabel ?? directory.label
-                : directory.label}
+                : formatDirectoryDisplayLabel(directory) ?? directory.label}
               query={query}
             />
           </span>
