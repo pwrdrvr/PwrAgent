@@ -6431,7 +6431,7 @@ describe("app server ipc", () => {
       git.resolve();
       await vi.waitFor(async () => {
         expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ notification: {
-          method: NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, params: {},
+          method: NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, params: { sidebarEnrichmentRows: [selected] },
         } }));
         const enriched = (await read(lens)).entries[0]?.row;
         expect(enriched?.stackMemberships).toEqual([expect.objectContaining({ key: "saved-stack" })]);
