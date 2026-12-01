@@ -321,6 +321,25 @@ export class ThreadWorkspaceService {
   }
 
   private readonly resolveCheckoutIdentity: (cwd: string) => Promise<string>;
+  private readonly queuedCheckoutScans = new Map<string, Promise<string>>();
+
+  /**
+   * Concurrent reservation scans can ask about the same cwd. Share requests
+   * queued before the filesystem read starts. A later scan must start a new
+   * read even if the previous one is still pending: Git metadata or a
+   * symlink may have changed after that observation began.
+   */
+  private readonly resolveScannedCheckoutIdentity = (cwd: string): Promise<string> => {
+    const queued = this.queuedCheckoutScans.get(cwd);
+    if (queued) return queued;
+    const read = Promise.resolve().then(() => {
+      this.queuedCheckoutScans.delete(cwd);
+      return this.resolveCheckoutIdentity(cwd);
+    });
+    this.queuedCheckoutScans.set(cwd, read);
+    return read;
+  };
+
   /**
    * Checkouts a Git action holds, by checkout key. Threads in local work
    * mode share one checkout, so the hold covers every thread in it.
@@ -630,7 +649,10 @@ export class ThreadWorkspaceService {
   }
 
   /** The checkout of a thread this owner has started or listed, without asking the provider. */
-  private async knownThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+  private async knownThreadCheckout(
+    identity: TurnStartIdentity,
+    resolveCheckout = this.resolveCheckoutIdentity,
+  ): Promise<string | undefined> {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     const host = this.host();
     const thread = host.pendingStartedThreads.get(key) ?? host.threadInfoStore.getSummary(identity);
@@ -648,7 +670,7 @@ export class ThreadWorkspaceService {
       this.threadCheckouts.delete(key);
       return undefined;
     }
-    const checkout = await this.resolveCheckoutIdentity(cwd);
+    const checkout = await resolveCheckout(cwd);
     this.threadCheckouts.set(key, checkout);
     return checkout;
   }
@@ -690,11 +712,11 @@ export class ThreadWorkspaceService {
    * uses; unlike a turn start, a Git action can wait for a listing.
    */
   private async busyThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
-    const known = await this.knownThreadCheckout(identity);
+    const known = await this.knownThreadCheckout(identity, this.resolveScannedCheckoutIdentity);
     if (known !== undefined) return known;
     try {
       const cwd = await this.resolveThreadPrimaryCheckout(identity);
-      return cwd ? await this.resolveCheckoutIdentity(cwd) : undefined;
+      return cwd ? await this.resolveScannedCheckoutIdentity(cwd) : undefined;
     } catch (error) {
       backendRegistryLog.warn("could not resolve a busy thread's checkout for a Git action", {
         ...identity,

@@ -596,6 +596,15 @@ describe("checkout-wide Git reservation", () => {
     ] });
   });
 
+  it("finds a thread's active turn in the main checkout after it moves there", async () => {
+    await replay({ folders: { a: "/w/linked", b: "/w/repo/sub", c: "/w/plain" }, expectedStarts: ["a", "a"], commands: [
+      { kind: "start", thread: "a" }, { kind: "git", thread: "c" }, { kind: "tick" }, { kind: "finishGit" },
+      { kind: "settle", thread: "a" },
+      { kind: "moveToMain", thread: "a", expected: "completed" }, { kind: "tick" }, { kind: "finishGit", expected: "archive worktree" },
+      { kind: "start", thread: "a" }, { kind: "git", thread: "b" }, { kind: "tick" },
+    ] });
+  });
+
   // b runs a turn but the owner has not listed it yet; the scan's known-only
   // lookup found no folder for b, and a's commit ran during b's turn.
   it("finds an unlisted busy thread's checkout before a Git action runs", async () => {
