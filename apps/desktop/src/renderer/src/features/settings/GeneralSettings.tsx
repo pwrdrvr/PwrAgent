@@ -7,6 +7,11 @@ import {
   type DesktopContextMoonStyle,
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
+import {
+  DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+  DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+  type DesktopTurnRecoverySettings,
+} from "@pwragent/shared/turn-recovery";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { xrayKeyLabel } from "../../lib/xray-mode";
@@ -269,6 +274,7 @@ export function GeneralSettings(props: {
   onMarkdownMathRenderingChange: (value: boolean) => Promise<void>;
   onIncrementalMarkdownRenderingChange: (value: boolean) => Promise<void>;
   onPdfAnalysisEnabledChange: (value: boolean) => Promise<void>;
+  onTurnRecoveryChange?: (patch: Partial<DesktopTurnRecoverySettings>) => Promise<void>;
   onPastedImageMaxPatchesChange: (value: number) => Promise<void>;
   onNotificationsEnabledChange: (value: boolean) => Promise<void>;
   onAgentNotificationsChange?: (value: Partial<DesktopAgentNotificationPolicy>) => Promise<void>;
@@ -305,6 +311,12 @@ export function GeneralSettings(props: {
     props.snapshot.general.markdown?.incrementalRendering
     ?? { value: true, source: "default" as const };
   const pdfAnalysisEnabled = props.snapshot.general.pdfAnalysisEnabled;
+  const turnRecoveryRateLimitAutoContinue =
+    props.snapshot.general.turnRecovery?.rateLimitAutoContinue
+    ?? { value: DEFAULT_RATE_LIMIT_AUTO_CONTINUE, source: "default" as const };
+  const turnRecoveryTransientAutoRetry =
+    props.snapshot.general.turnRecovery?.transientErrorAutoRetry
+    ?? { value: DEFAULT_TRANSIENT_ERROR_AUTO_RETRY, source: "default" as const };
   const notificationsEnabled = props.snapshot.general.notificationsEnabled;
   const agentNotifications = props.snapshot.general.agentNotifications;
   const themedDockIcon = props.snapshot.general.appearance.themedDockIcon;
@@ -759,6 +771,33 @@ export function GeneralSettings(props: {
           />
         </div>
       </SettingsSection>
+
+      {props.onTurnRecoveryChange ? (
+        <SettingsSection
+          eyebrow="General"
+          title="Turn recovery"
+          description="Recover agent turns interrupted by provider rate limits or temporary network and server errors."
+        >
+          <div className="settings-fields">
+            <ToggleField
+              checked={turnRecoveryRateLimitAutoContinue.value}
+              disabled={props.saving}
+              label="Auto-continue after rate limit"
+              sub="Automatically send “Continue where you left off.” once a provider's usage-limit window resets. You can still opt in or cancel inline on any rate-limited thread."
+              source={sourceBadge(turnRecoveryRateLimitAutoContinue)}
+              onChange={(next) => props.onTurnRecoveryChange!({ rateLimitAutoContinue: next })}
+            />
+            <ToggleField
+              checked={turnRecoveryTransientAutoRetry.value}
+              disabled={props.saving}
+              label="Auto-retry transient turn errors"
+              sub="Automatically retry turns interrupted by temporary 5xx, overload, or transport disconnects with exponential backoff (up to 4 attempts). Auth, billing, permission, and cancelled turns never retry."
+              source={sourceBadge(turnRecoveryTransientAutoRetry)}
+              onChange={(next) => props.onTurnRecoveryChange!({ transientErrorAutoRetry: next })}
+            />
+          </div>
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection
         eyebrow="General"

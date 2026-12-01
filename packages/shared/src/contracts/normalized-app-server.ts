@@ -4,6 +4,7 @@ import type { ProjectForgeAutomation } from "../project-forge-automation";
 import type { ToolAccountingTotals } from "../thread-tool-display";
 import type { ThreadIncidentSummary } from "../thread-incident-summary";
 import type { ThreadPricingDisplay } from "../thread-pricing-display";
+import type { AppServerThreadTurnRecoveryStatus } from "../turn-recovery";
 import type { ThreadGoalState, ThreadGoalView } from "./thread-goal";
 import type {
   AutomationRunFailureReason,
@@ -863,7 +864,7 @@ export type AppServerThreadMessageOrigin = {
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;
-  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction";
+  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction" | "turn-recovery";
   /** Sequence in the sender's durable correspondence log, scoped to this message ID. */
   correspondenceRevision?: number;
   /**
@@ -1950,6 +1951,8 @@ export type AppServerReadThreadResponse = {
   display?: ThreadDisplayData;
   /** Transcript read: null if the owner tracks no compaction state. */
   autoCompaction?: AppServerThreadAutoCompactionStatus | null;
+  /** Transcript read: null if the owner tracks no active turn-recovery state. */
+  turnRecovery?: AppServerThreadTurnRecoveryStatus | null;
   /** Opaque hash of the complete owner response, excluding observation timings. */
   replayRevision?: string;
   /** Only in response to knownRevision. Reuse that exact cached response, not this empty replay. */
@@ -2710,6 +2713,14 @@ export type AppServerNotification =
             message: string;
             /** This refusal installed a timed account hold for queued work. */
             quotaHeldUntil?: number;
+            /** Explicit rate-limit reset epoch ms reported by the provider protocol. */
+            rateLimitResetAt?: number;
+            /** Sanitized Codex protocol error info for structured failure classification. */
+            codexErrorInfo?: unknown;
+            /** Structured HTTP status code when surfaced by the backend protocol. */
+            httpStatusCode?: number;
+            /** Structured backend error code or result subtype (e.g. Claude subtype or JSON-RPC code). */
+            errorCode?: string | number;
             /**
              * A way forward the client can offer.
              * `claudeSessionGone` resumes the thread in a new session.
@@ -3022,6 +3033,11 @@ export type AppServerNotification =
       /** Sent when the owner's transient compaction status changes. */
       method: "thread/autoCompaction/updated";
       params: AppServerThreadAutoCompactionStatus;
+    }
+  | {
+      /** Sent when the owner's transient turn-recovery status changes. */
+      method: "thread/turnRecovery/updated";
+      params: AppServerThreadTurnRecoveryStatus;
     }
   | {
       method: "thread/pricing/updated";

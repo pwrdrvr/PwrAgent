@@ -1,0 +1,406 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { BackendRateLimitSummary } from "@pwragent/shared/contracts/backend";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { DesktopTurnRecoverySettings } from "@pwragent/shared/turn-recovery";
+import {
+  ThreadTurnRecoveryController,
+  type ThreadTurnRecoveryHost,
+  type TurnRecoveryDispatchResult,
+} from "../app-server/thread-turn-recovery-controller";
+
+type ScheduledTimer = {
+  id: number;
+  at: number;
+  callback: () => void;
+  cleared: boolean;
+};
+
+function createHarness(options?: {
+  settings?: DesktopTurnRecoverySettings;
+  rateLimits?: Partial<Record<AppServerBackendKind, BackendRateLimitSummary[]>>;
+  dispatchImpl?: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    promptText: string;
+    manual: boolean;
+  }) => Promise<TurnRecoveryDispatchResult>;
+}) {
+  let now = 1_700_000_000_000;
+  let nextTimerId = 1;
+  const timers: ScheduledTimer[] = [];
+  const listeners = new Set<(event: AgentEvent) => void | Promise<void>>();
+  const published: AgentEvent[] = [];
+  const dispatched: Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    promptText: string;
+    manual: boolean;
+  }> = [];
+  let settings: DesktopTurnRecoverySettings = options?.settings ?? {
+    rateLimitAutoContinue: false,
+    transientErrorAutoRetry: true,
+  };
+  let turnRunning = false;
+  const rateLimits = options?.rateLimits ?? {};
+
+  const host: ThreadTurnRecoveryHost = {
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    resolveSettings: () => settings,
+    resolveBackendRateLimits: (backend) => rateLimits[backend],
+    resolveThreadModel: async () => "gpt-5.4",
+    resolveThreadContext: ({ ended }) => ({
+      turnRunning: ended ? false : turnRunning,
+      hasQueuedWork: false,
+      archived: false,
+      settled: false,
+      locked: false,
+    }),
+    dispatchRecovery: async (params) => {
+      dispatched.push(params);
+      if (options?.dispatchImpl) {
+        return await options.dispatchImpl(params);
+      }
+      return { status: "started", turnId: `recovery-turn-${dispatched.length}` };
+    },
+    publish: async (event) => {
+      published.push(event);
+    },
+    log: {
+      info: vi.fn(),
+      warn: vi.fn(),
+    },
+    now: () => now,
+    random: () => 0,
+    setTimer: (callback, ms) => {
+      const timer: ScheduledTimer = {
+        id: nextTimerId++,
+        at: now + ms,
+        callback,
+        cleared: false,
+      };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer: (handle) => {
+      (handle as ScheduledTimer).cleared = true;
+    },
+  };
+
+  const controller = new ThreadTurnRecoveryController(host);
+  controller.start();
+
+  const emit = async (event: AgentEvent) => {
+    for (const listener of listeners) {
+      await listener(event);
+    }
+    await controller.idle();
+  };
+
+  const advanceToNextTimer = async (): Promise<boolean> => {
+    const active = timers.filter((timer) => !timer.cleared).sort((a, b) => a.at - b.at);
+    const next = active[0];
+    if (!next) return false;
+    now = Math.max(now, next.at);
+    next.cleared = true;
+    next.callback();
+    await controller.idle();
+    return true;
+  };
+
+  return {
+    controller,
+    dispatched,
+    published,
+    timers,
+    emit,
+    advanceToNextTimer,
+    getNow: () => now,
+    setNow: (value: number) => {
+      now = value;
+    },
+    setSettings: (next: DesktopTurnRecoverySettings) => {
+      settings = next;
+    },
+    setTurnRunning: (value: boolean) => {
+      turnRunning = value;
+    },
+  };
+}
+
+describe("ThreadTurnRecoveryController", () => {
+  it("retries transient 5xx failures with exponential backoff up to 4 attempts and stops exhausted", async () => {
+    const h = createHarness();
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await h.emit({
+        backend: "codex",
+        notification: {
+          method: "turn/failed",
+          params: {
+            threadId: "thread-1",
+            turnId: `turn-${attempt}`,
+            turn: {
+              id: `turn-${attempt}`,
+              status: "failed",
+              error: {
+                message: "503 Service Unavailable",
+                codexErrorInfo: "serverOverloaded",
+              },
+            },
+          },
+        },
+      });
+
+      const status = h.controller.readStatus("codex", "thread-1");
+      if (attempt <= 4) {
+        expect(status?.phase).toBe("armed");
+        expect(status?.mode).toBe("transient-error");
+        expect(status?.attempt).toBe(attempt);
+        expect(status?.maxAttempts).toBe(4);
+        expect(await h.advanceToNextTimer()).toBe(true);
+        expect(h.dispatched).toHaveLength(attempt);
+        expect(h.dispatched[attempt - 1]).toMatchObject({
+          backend: "codex",
+          threadId: "thread-1",
+          promptText: "Continue where you left off.",
+          manual: false,
+        });
+      } else {
+        expect(status?.phase).toBe("exhausted");
+        expect(await h.advanceToNextTimer()).toBe(false);
+        expect(h.dispatched).toHaveLength(4);
+      }
+    }
+
+    h.controller.dispose();
+  });
+
+  it("offers rate-limit auto-continue when disabled in settings and arms on inline opt-in", async () => {
+    const now = 1_700_000_000_000;
+    const resetAt = now + 120_000;
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: false, transientErrorAutoRetry: true },
+      rateLimits: {
+        codex: [
+          {
+            name: "5h limit",
+            limitId: "codex",
+            usedPercent: 100,
+            resetAt,
+            windowMinutes: 300,
+          },
+        ],
+      },
+    });
+
+    await h.emit({
+      backend: "codex",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "thread-rl",
+          turnId: "t1",
+          turn: {
+            id: "t1",
+            status: "failed",
+            error: {
+              message: "Usage limit exceeded",
+              codexErrorInfo: "usageLimitExceeded",
+            },
+          },
+        },
+      },
+    });
+
+    // Offered only: no timer scheduled, no unsolicited dispatch.
+    expect(h.controller.readStatus("codex", "thread-rl")).toMatchObject({
+      phase: "offered",
+      mode: "rate-limit",
+      resetAt,
+    });
+    expect(await h.advanceToNextTimer()).toBe(false);
+
+    // Operator opts in via inline control("arm").
+    const armed = await h.controller.control({
+      backend: "codex",
+      threadId: "thread-rl",
+      action: "arm",
+    });
+    expect(armed.status?.phase).toBe("armed");
+    expect(await h.advanceToNextTimer()).toBe(true);
+    expect(h.dispatched).toHaveLength(1);
+    expect(h.dispatched[0]?.promptText).toBe("Continue where you left off.");
+
+    h.controller.dispose();
+  });
+
+  it("arms automatically across Claude and ACP (Antigravity/Grok) when rateLimitAutoContinue is enabled", async () => {
+    const now = 1_700_000_000_000;
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: true, transientErrorAutoRetry: true },
+    });
+
+    // Claude rateLimitResetAt
+    await h.emit({
+      backend: "claude",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "claude-1",
+          turnId: "c1",
+          turn: {
+            id: "c1",
+            status: "failed",
+            error: {
+              message: "You've hit your limit",
+              rateLimitResetAt: now + 90_000,
+            },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("claude", "claude-1")).toMatchObject({
+      phase: "armed",
+      mode: "rate-limit",
+      resetAt: now + 90_000,
+    });
+
+    // ACP Antigravity quotaHeldUntil
+    await h.emit({
+      backend: "acp:antigravity",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "agy-1",
+          turnId: "a1",
+          turn: {
+            id: "a1",
+            status: "failed",
+            error: {
+              message: "JSON-RPC error (429): RESOURCE_EXHAUSTED",
+              quotaHeldUntil: now + 60_000,
+            },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("acp:antigravity", "agy-1")).toMatchObject({
+      phase: "armed",
+      mode: "rate-limit",
+      resetAt: now + 60_000,
+    });
+
+    h.controller.dispose();
+  });
+
+  it("disarms immediately on operator reply, cancel, archive, settle, and manual retry", async () => {
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: true, transientErrorAutoRetry: true },
+    });
+
+    const failThread = async (threadId: string) => {
+      await h.emit({
+        backend: "codex",
+        notification: {
+          method: "turn/failed",
+          params: {
+            threadId,
+            turnId: `t-${threadId}`,
+            turn: {
+              id: `t-${threadId}`,
+              status: "failed",
+              error: { message: "503 Service Unavailable" },
+            },
+          },
+        },
+      });
+      expect(h.controller.readStatus("codex", threadId)?.phase).toBe("armed");
+    };
+
+    // 1. Operator reply
+    await failThread("t-reply");
+    h.controller.observeOperatorActivity({ backend: "codex", threadId: "t-reply" });
+    await h.controller.idle();
+    expect(h.controller.readStatus("codex", "t-reply")).toBeUndefined();
+
+    // 2. Archive
+    await failThread("t-archive");
+    await h.emit({
+      backend: "codex",
+      notification: { method: "thread/archived", params: { threadId: "t-archive" } },
+    });
+    expect(h.controller.readStatus("codex", "t-archive")).toBeUndefined();
+
+    // 3. Settle
+    await failThread("t-settle");
+    await h.emit({
+      backend: "codex",
+      notification: {
+        method: "thread/settled/updated",
+        params: { threadId: "t-settle", settledAt: h.getNow() },
+      },
+    });
+    expect(h.controller.readStatus("codex", "t-settle")).toBeUndefined();
+
+    // 4. Manual retry-now
+    await failThread("t-manual");
+    const retried = await h.controller.control({
+      backend: "codex",
+      threadId: "t-manual",
+      action: "retry-now",
+    });
+    expect(retried.dispatched).toBe(true);
+    expect(h.controller.readStatus("codex", "t-manual")).toBeUndefined();
+    expect(h.dispatched.at(-1)?.manual).toBe(true);
+
+    // 5. Never fires any cancelled timers
+    expect(await h.advanceToNextTimer()).toBe(false);
+    h.controller.dispose();
+  });
+
+  it("ignores non-retryable auth/billing failures and remote federation events", async () => {
+    const h = createHarness();
+
+    await h.emit({
+      backend: "claude",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-auth",
+          turnId: "t1",
+          turn: {
+            id: "t1",
+            status: "failed",
+            error: { message: "401 Unauthorized", recovery: "claudeSignIn" },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("claude", "t-auth")).toBeUndefined();
+
+    await h.emit({
+      backend: "codex",
+      federationTarget: { scope: "remote", instanceId: "peer-1" },
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-remote",
+          turnId: "t1",
+          turn: {
+            id: "t1",
+            status: "failed",
+            error: { message: "503 Service Unavailable" },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("codex", "t-remote")).toBeUndefined();
+    h.controller.dispose();
+  });
+});

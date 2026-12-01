@@ -40,6 +40,11 @@ import { gitRuntimeEnvironment } from "../git-runtime";
 import { createTokenMiserStorage } from "../storage/desktop-runtime-storage";
 import { resolveResearchHarnessSource } from "@pwragent/shared/research-harness";
 import {
+  DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+  DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+  type DesktopTurnRecoverySettings,
+} from "@pwragent/shared/turn-recovery";
+import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   DESKTOP_UI_LAYOUT_DEFAULTS,
 } from "@pwragent/shared/contracts/settings";
@@ -1153,6 +1158,16 @@ export class DesktopSettingsService {
           config.general?.pdfAnalysisEnabled,
           true,
         ),
+        turnRecovery: {
+          rateLimitAutoContinue: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.rateLimitAutoContinue,
+            DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+          ),
+          transientErrorAutoRetry: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.transientErrorAutoRetry,
+            DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+          ),
+        },
         developerMode: this.resolveConfigBoolean(
           config.general?.developerMode,
           this.defaultDeveloperMode(),
@@ -2408,6 +2423,20 @@ export class DesktopSettingsService {
       this.readGeneralConfig().pdfAnalysisEnabled,
       true,
     ).value;
+  }
+
+  resolveTurnRecoverySettings(): DesktopTurnRecoverySettings {
+    const turnRecovery = this.readGeneralConfig().turnRecovery;
+    return {
+      rateLimitAutoContinue: this.resolveConfigBoolean(
+        turnRecovery?.rateLimitAutoContinue,
+        DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+      ).value,
+      transientErrorAutoRetry: this.resolveConfigBoolean(
+        turnRecovery?.transientErrorAutoRetry,
+        DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+      ).value,
+    };
   }
 
   /** The operator's bounds on agents' `notify_operator` notices. */

@@ -238,6 +238,8 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CheckThreadBranchDriftRequest,
   CheckThreadBranchDriftResponse,
   CompactThreadRequest,
@@ -1514,6 +1516,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   releaseQueuedTurn?: (
     request: ReleaseQueuedTurnRequest,
   ) => Promise<ReleaseQueuedTurnResponse>;
+  controlThreadTurnRecovery?: (
+    request: ControlThreadTurnRecoveryRequest,
+  ) => Promise<ControlThreadTurnRecoveryResponse>;
   moveQueuedTurn?: (
     request: MoveQueuedTurnRequest,
   ) => Promise<MoveQueuedTurnResponse>;

@@ -219,6 +219,7 @@ export const AGENT_SUBMIT_THREAD_REPLY_CHANNEL = "agent:submit-thread-reply";
 export const AGENT_READ_QUEUED_TURN_CHANNEL = "agent:read-queued-turn";
 export const AGENT_CANCEL_QUEUED_TURN_CHANNEL = "agent:cancel-queued-turn";
 export const AGENT_RELEASE_QUEUED_TURN_CHANNEL = "agent:release-queued-turn";
+export const AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL = "agent:control-thread-turn-recovery";
 export const AGENT_MOVE_QUEUED_TURN_CHANNEL = "agent:move-queued-turn";
 export const AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL = "agent:set-queued-turn-paused";
 export const SCHEDULED_ACTIONS_LIST_CHANNEL = "scheduled-actions:list";

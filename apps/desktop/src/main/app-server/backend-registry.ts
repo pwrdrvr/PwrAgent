@@ -1856,9 +1856,84 @@ export class DesktopBackendRegistry {
   }
 
   private readThreadAutoCompaction?: (backend: AppServerBackendKind, threadId: string) => AppServerThreadAutoCompactionStatus | undefined;
+  private readThreadTurnRecovery?: (
+    backend: AppServerBackendKind,
+    threadId: string,
+  ) => import("@pwragent/shared/turn-recovery").AppServerThreadTurnRecoveryStatus | undefined;
+  private controlThreadTurnRecoveryHandler?: (request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }) => Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse>;
+  private onTurnRecoveryOperatorActivity?: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }) => void;
 
   setThreadAutoCompactionReader(reader: typeof this.readThreadAutoCompaction): void {
     this.readThreadAutoCompaction = reader;
+  }
+
+  setThreadTurnRecoveryReader(reader: typeof this.readThreadTurnRecovery): void {
+    this.readThreadTurnRecovery = reader;
+  }
+
+  setThreadTurnRecoveryController(handler: typeof this.controlThreadTurnRecoveryHandler): void {
+    this.controlThreadTurnRecoveryHandler = handler;
+  }
+
+  setThreadTurnRecoveryOperatorActivityHook(hook: typeof this.onTurnRecoveryOperatorActivity): void {
+    this.onTurnRecoveryOperatorActivity = hook;
+  }
+
+  getBackendRateLimits(
+    backend: AppServerBackendKind,
+  ): readonly BackendRateLimitSummary[] | undefined {
+    return this.planLimits.limits(backend);
+  }
+
+  async resolveTurnRecoveryContext(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    ended?: boolean;
+  }): Promise<import("@pwragent/owner-core/turn-recovery-lifecycle").TurnRecoveryContext> {
+    if (this.closed) {
+      return { turnRunning: false, locked: true };
+    }
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const queued = this.threadTurnQueue.getQueuedEntries({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const hasQueuedWork = queued.some((entry) => !entry.paused);
+    const turnRunning = params.ended
+      ? false
+      : Boolean(this.getActiveTurnForThread({ backend: params.backend, threadId: params.threadId }));
+    const cached = this.getCachedThreadSummary({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    return {
+      turnRunning,
+      hasQueuedWork,
+      archived: Boolean(cached?.archivedAt),
+      settled: Boolean(overlay?.settledAt),
+      locked: Boolean(overlay?.lock),
+    };
+  }
+
+  async controlThreadTurnRecovery(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }): Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse> {
+    if (!this.controlThreadTurnRecoveryHandler) {
+      return { status: null };
+    }
+    return await this.controlThreadTurnRecoveryHandler(request);
   }
 
   setLocalPullRequestAuthorityResolver(resolver: LocalPullRequestAuthorityResolver | null | undefined): void {
@@ -8801,9 +8876,12 @@ export class DesktopBackendRegistry {
         ...await this.threadUsageLedger.readPricingSubAgents({ backend, threadId: request.threadId, pricing: data.pricing }),
         activeTurnId: this.getActiveTurnForThread({ backend, threadId: request.threadId })?.turnId,
       });
-      return this.readThreadAutoCompaction
+      const withCompaction = this.readThreadAutoCompaction
         ? { ...display, autoCompaction: this.readThreadAutoCompaction(backend, request.threadId) ?? null }
         : display;
+      return this.readThreadTurnRecovery
+        ? { ...withCompaction, turnRecovery: this.readThreadTurnRecovery(backend, request.threadId) ?? null }
+        : withCompaction;
     }
     this.assertNotBootstrap("readThread");
     const { resource, monitorId } = request.display;
@@ -11393,6 +11471,12 @@ export class DesktopBackendRegistry {
     queueIndex?: number,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    if (params.messageOrigin?.systemReason !== "turn-recovery") {
+      this.onTurnRecoveryOperatorActivity?.({
+        backend: params.backend,
+        threadId: params.threadId,
+      });
+    }
     if (
       (params.origin === "automation" && !params.messageOrigin?.operatorApproved)
       || params.boundedStart !== undefined
@@ -11529,6 +11613,10 @@ export class DesktopBackendRegistry {
     input: AppServerTurnInputItem[];
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    this.onTurnRecoveryOperatorActivity?.({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertThreadNotLocked(params.backend, params.threadId);
     this.assertThreadNotHandingOff(params.backend, params.threadId);
@@ -15154,6 +15242,7 @@ export class DesktopBackendRegistry {
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
     this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
+    this.onTurnRecoveryOperatorActivity?.({ backend: params.backend, threadId: params.threadId });
     return await this.withGoalGate(params, "stop", () => this.threadInterruption.interruptTurn(params));
   }
 

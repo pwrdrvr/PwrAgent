@@ -1147,6 +1147,11 @@ function SettingsSectionBody(props: {
             general: { pdfAnalysisEnabled },
           });
         }}
+        onTurnRecoveryChange={async (turnRecovery) => {
+          await props.settings.writeConfig({
+            general: { turnRecovery },
+          });
+        }}
         onPastedImageMaxPatchesChange={async (pastedImageMaxPatches) => {
           await props.settings.writeConfig({
             imageUploads: {

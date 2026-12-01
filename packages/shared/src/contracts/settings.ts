@@ -11,6 +11,7 @@ import type {
 } from "../helper-models";
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
+import type { DesktopTurnRecoverySettings } from "../turn-recovery";
 import type {
   AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
@@ -1059,6 +1060,11 @@ export type DesktopGeneralSettingsSnapshot = {
    * local PDF reference to the model.
    */
   pdfAnalysisEnabled: DesktopSettingsValue<boolean>;
+  /** Automatic recovery for rate-limited and transient-error agent turns. */
+  turnRecovery?: {
+    rateLimitAutoContinue: DesktopSettingsValue<boolean>;
+    transientErrorAutoRetry: DesktopSettingsValue<boolean>;
+  };
   developerMode: DesktopSettingsValue<boolean>;
   hotCpuProfilingEnabled: DesktopSettingsValue<boolean>;
   hotCpuProfilingStartDelayMs: DesktopSettingsValue<DesktopHotCpuProfileStartDelayMs>;
@@ -2030,6 +2036,7 @@ export type DesktopSettingsConfigPatch = {
     htmlPreviewRunScripts?: boolean;
     mcpGatewayEnabled?: boolean;
     pdfAnalysisEnabled?: boolean;
+    turnRecovery?: Partial<DesktopTurnRecoverySettings>;
     developerMode?: boolean;
     hotCpuProfilingEnabled?: boolean;
     hotCpuProfilingStartDelayMs?: DesktopHotCpuProfileStartDelayMs;

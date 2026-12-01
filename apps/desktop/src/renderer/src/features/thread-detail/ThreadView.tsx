@@ -1,5 +1,10 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
+import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
+import type {
+  AppServerThreadTurnRecoveryStatus,
+  ThreadTurnRecoveryAction,
+} from "@pwragent/shared/turn-recovery";
 import type { ModelRoutingNotification } from "./model-routing-activity";
 import {
   applyProtocolActivityNotice,
@@ -815,6 +820,8 @@ export type ThreadViewProps = {
   loadingMore: boolean;
   messageCount: number;
   autoCompaction?: ComposerProps["autoCompaction"];
+  turnRecovery?: AppServerThreadTurnRecoveryStatus;
+  onControlTurnRecovery?: (action: ThreadTurnRecoveryAction) => Promise<void>;
   contextWindow?: ThreadContextWindowState;
   pricing?: {
     compactions?: ThreadCompactionRecord[];
@@ -3916,6 +3923,13 @@ export function ThreadView(props: ThreadViewProps) {
               /> : null}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
+              {selectedThread && props.turnRecovery ? (
+                <TurnRecoveryBanner
+                  canControl={Boolean(props.onControlTurnRecovery)}
+                  status={props.turnRecovery}
+                  onAction={props.onControlTurnRecovery}
+                />
+              ) : null}
               {composerSlotElement}
               {threadLock ? (
                 <ThreadLockCard

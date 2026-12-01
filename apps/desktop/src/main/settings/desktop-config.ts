@@ -209,6 +209,7 @@ export type DesktopSettingsConfig = {
     htmlPreviewRunScripts?: boolean;
     mcpGatewayEnabled?: boolean;
     pdfAnalysisEnabled?: boolean;
+    turnRecovery?: Partial<import("@pwragent/shared/turn-recovery").DesktopTurnRecoverySettings>;
     developerMode?: boolean;
     hotCpuProfilingEnabled?: boolean;
     hotCpuProfilingStartDelayMs?: DesktopHotCpuProfileStartDelayMs;
@@ -1113,6 +1114,18 @@ export function desktopSettingsPatchToEdits(
     } else {
       set(["general", "pdf_analysis_enabled"], false);
     }
+  }
+  if (patch.general?.turnRecovery?.rateLimitAutoContinue !== undefined) {
+    set(
+      ["general", "turn_recovery", "rate_limit_auto_continue"],
+      patch.general.turnRecovery.rateLimitAutoContinue,
+    );
+  }
+  if (patch.general?.turnRecovery?.transientErrorAutoRetry !== undefined) {
+    set(
+      ["general", "turn_recovery", "transient_error_auto_retry"],
+      patch.general.turnRecovery.transientErrorAutoRetry,
+    );
   }
   if (patch.general?.notificationsEnabled !== undefined) {
     set(["general", "notifications_enabled"], patch.general.notificationsEnabled);
@@ -2650,6 +2663,7 @@ function normalizeDesktopConfig(
   const generalToolOutputAlerts = tables["general.tool_output_alerts"];
   const generalSpendAlerts = tables["general.spend_alerts"];
   const generalAgentNotifications = tables["general.agent_notifications"];
+  const generalTurnRecovery = tables["general.turn_recovery"];
   const generalMessagingAck = tables["general.messaging_acknowledgment"];
   const onboarding = tables["onboarding"];
   const experimental = tables["experimental"];
@@ -2816,6 +2830,14 @@ function normalizeDesktopConfig(
       htmlPreviewRunScripts: readBoolean(general?.html_preview_run_scripts),
       mcpGatewayEnabled: readBoolean(general?.mcp_gateway_enabled),
       pdfAnalysisEnabled: readBoolean(general?.pdf_analysis_enabled),
+      turnRecovery: {
+        rateLimitAutoContinue: readBoolean(
+          generalTurnRecovery?.rate_limit_auto_continue,
+        ),
+        transientErrorAutoRetry: readBoolean(
+          generalTurnRecovery?.transient_error_auto_retry,
+        ),
+      },
       developerMode: readBoolean(general?.developer_mode),
       hotCpuProfilingEnabled: readBoolean(general?.hot_cpu_profiling_enabled),
       hotCpuProfilingStartDelayMs: readHotCpuProfileStartDelayMs(
@@ -3483,6 +3505,8 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const interactiveSvgAutoOpen = config.general?.interactiveSvgAutoOpen;
   const htmlPreviewRunScripts = config.general?.htmlPreviewRunScripts;
   const pdfAnalysisEnabled = config.general?.pdfAnalysisEnabled;
+  const turnRecovery = config.general?.turnRecovery;
+  const turnRecoveryDefined = turnRecovery && hasDefinedValue(turnRecovery);
   const notificationsEnabled = config.general?.notificationsEnabled;
   const toolOutputAlerts = config.general?.toolOutputAlerts;
   const toolOutputAlertsDefined =
@@ -3516,6 +3540,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     interactiveSvgAutoOpen !== undefined ||
     htmlPreviewRunScripts !== undefined ||
     pdfAnalysisEnabled !== undefined ||
+    turnRecoveryDefined ||
     notificationsEnabled !== undefined ||
     toolOutputAlertsDefined ||
     spendAlertsDefined ||
@@ -3583,6 +3608,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     }
     if (pdfAnalysisEnabled !== undefined) {
       pruned.general.pdfAnalysisEnabled = pdfAnalysisEnabled;
+    }
+    if (turnRecoveryDefined) {
+      pruned.general.turnRecovery = turnRecovery;
     }
     if (notificationsEnabled !== undefined) {
       pruned.general.notificationsEnabled = notificationsEnabled;

@@ -376,6 +376,8 @@ import {
   type MoveQueuedTurnRequest,
   type SetQueuedTurnPausedRequest,
   type ReleaseQueuedTurnRequest,
+  type ControlThreadTurnRecoveryRequest,
+  type ControlThreadTurnRecoveryResponse,
   type CancelThreadExecutionModeQueueRequest,
   type CheckThreadBranchDriftRequest,
   type CompactThreadRequest,
@@ -8933,6 +8935,15 @@ function localBackendOperations(
       return await getDesktopBackendRegistry().releaseQueuedTurnWithDisposition(
         request.queueEntryId,
       );
+    },
+    async controlThreadTurnRecovery(
+      request: ControlThreadTurnRecoveryRequest,
+    ): Promise<ControlThreadTurnRecoveryResponse> {
+      return await getDesktopBackendRegistry().controlThreadTurnRecovery({
+        backend: request.backend,
+        threadId: request.threadId,
+        action: request.action,
+      });
     },
     async moveQueuedTurn(
       request: MoveQueuedTurnRequest,
