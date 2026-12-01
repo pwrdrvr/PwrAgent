@@ -13600,8 +13600,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "model-settings",
-        label: "Couldn't change model settings",
-        message: props.threadModelSettingsError,
+        label: parseUnavailableModelError(props.threadModelSettingsError) ? "Model unavailable" : "Couldn't change model settings",
+        message: formatComposerUnavailableModelError(
+          props.threadModelSettingsError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
         onDismiss: props.onClearThreadModelSettingsError,
       },
       {
@@ -13764,7 +13768,7 @@ function useComposerController(props: ComposerProps) {
           && !props.launchpad
           && currentSettings?.model
           && modelOptions.length > 0
-          && !modelOptions.some((option) => option.id === currentSettings.model)
+          && !findModelOption(modelOptions, currentSettings.model)
             ? currentSettings.model
             : undefined
         }
@@ -15808,7 +15812,7 @@ function useComposerController(props: ComposerProps) {
     const selectedModelUnavailable = Boolean(
       selectedModelOption
       && modelOptions.length > 0
-      && !modelOptions.some((option) => option.id === selectedModelOption.id),
+      && !findModelOption(modelOptions, selectedModelOption.id),
     );
     const modelLabel = selectedModelUnavailable
       ? `${selectedModelOption?.label ?? selectedModelOption?.id} (unavailable)`

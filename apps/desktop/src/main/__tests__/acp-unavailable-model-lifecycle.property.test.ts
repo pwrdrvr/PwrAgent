@@ -115,6 +115,14 @@ async function replay(config: ScenarioConfig, commands: Command[]) {
   const promptCalls: Array<{ sessionId: string }> = [];
 
   vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+    if (method === "initialize") {
+      return {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: { close: {} },
+        },
+      };
+    }
     if (method === "session/new") {
       const sessionId = `agy-mbt-${++sessionSeq}`;
       liveRemoteSessions.add(sessionId);
@@ -261,6 +269,7 @@ async function replay(config: ScenarioConfig, commands: Command[]) {
       if (cmd.kind === "startThread") {
         const expectedAvailable = liveModels.some((model) => model.id === cmd.model);
         const sessionsBefore = sessionStore.listSessions("acp:antigravity").map((s) => s.sessionId);
+        const remoteSessionsBefore = new Set(liveRemoteSessions);
         let caughtError: unknown;
         let startedId: string | undefined;
         try {
@@ -291,6 +300,10 @@ async function replay(config: ScenarioConfig, commands: Command[]) {
           expect({ step, orphanCleanup: sessionsAfter }).toEqual({
             step,
             orphanCleanup: sessionsBefore,
+          });
+          expect({ step, remoteSessions: [...liveRemoteSessions] }).toEqual({
+            step,
+            remoteSessions: [...remoteSessionsBefore],
           });
         } else if (caughtError) {
           throw caughtError;

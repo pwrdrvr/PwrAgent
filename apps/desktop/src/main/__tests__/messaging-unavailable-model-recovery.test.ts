@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { MessagingPermissionId } from "@pwragent/shared/contracts/rbac";
 import { UNAVAILABLE_MODEL_SWITCH_COST_NOTE } from "@pwragent/shared/unavailable-model";
 import { messagingInboundHarness } from "./fixtures/messaging-inbound-harness";
 
@@ -208,6 +209,81 @@ describe("messaging unavailable-model recovery", () => {
         expect(fallbackError.body).toContain("gemini-4-argon");
         expect(fallbackError.body).toContain(UNAVAILABLE_MODEL_SWITCH_COST_NOTE);
       }
+
+      // When a picker is active and the catalog empties before a callback click,
+      // the empty-catalog error path must clear the stale pending intent.
+      offerModels = true;
+      await harness.controller.handleInboundEvent(harness.event("Re-arm picker"));
+      const rearmed = await harness.store.findActivePendingIntentForChannel({
+        actorId: "fixture-actor",
+        channel: harness.channel,
+        now: 2_000,
+      });
+      expect(rearmed).toBeDefined();
+
+      offerModels = false;
+      await harness.controller.handleInboundEvent({
+        ...harness.event(),
+        kind: "callback",
+        actionId: "status:model:recovery-set",
+        value: { model: "gemini-4-neon" },
+        sourceSurface: rearmed?.surface,
+        interaction: { channel: harness.channel.channel, id: "pick-after-empty-catalog" },
+      });
+      expect(await harness.store.findActivePendingIntentForChannel({
+        actorId: "fixture-actor",
+        channel: harness.channel,
+        now: 2_000,
+      })).toBeUndefined();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("delivers a non-interactive error without storing a pending intent when the actor lacks thread.settings.model permission", async () => {
+    const harness = await messagingInboundHarness({ route: "binding" });
+    try {
+      const existing = await harness.store.findActiveBindingForChannel(harness.channel);
+      await harness.store.upsertBinding({
+        ...existing!,
+        backend: "acp:antigravity",
+        preferences: { ...existing!.preferences, model: "gemini-3.8-flash", updatedAt: 1_000 },
+      });
+
+      const chatUserPermissions = new Set<MessagingPermissionId>(["message.reply"]);
+      harness.controllerOptions.rbacPolicy = {
+        isEnforcing: () => true,
+        resolve: () => ({
+          permissions: chatUserPermissions,
+          roleIds: ["chat_user"],
+          matchedSubjects: [],
+          rejected: false,
+        }),
+      };
+      harness.controllerOptions.backend = {
+        ...harness.backend,
+        listBackends: async () => ({ fetchedAt: 2_000, backends: [ANTIGRAVITY_SUMMARY] }),
+        startTurn: async () => {
+          throw new Error('model="gemini-3.8-flash" is not available for backend="acp:antigravity".');
+        },
+      };
+
+      await harness.controller.handleInboundEvent(harness.event("Can you help with this?"));
+
+      expect(harness.deliveries.some((intent) => intent.kind === "single_select")).toBe(false);
+      const reply = harness.deliveries.at(-1);
+      expect(reply?.kind).toBe("error");
+      if (reply?.kind === "error") {
+        expect(reply.title).toBe("Model unavailable");
+        expect(reply.body).toContain("gemini-3.8-flash");
+        expect(reply.body).toContain(UNAVAILABLE_MODEL_SWITCH_COST_NOTE);
+        expect(reply.body).toContain("model-change permission");
+      }
+      expect(await harness.store.findActivePendingIntentForChannel({
+        actorId: "fixture-actor",
+        channel: harness.channel,
+        now: 2_000,
+      })).toBeUndefined();
     } finally {
       await harness.close();
     }

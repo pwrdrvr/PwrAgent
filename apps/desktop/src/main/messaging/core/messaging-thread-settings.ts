@@ -62,7 +62,9 @@ interface MessagingThreadSettingsContext {
   readonly store:
     Pick<MessagingStoreLike, "getBinding" | "getBrowseSession" | "upsertBrowseSession" | "upsertPendingIntent" | "upsertBinding">
     & Partial<Pick<MessagingStoreLike, "deletePendingIntent">>;
-  readonly accessControl: Pick<MessagingAccessControl, "deliverFullAccessPolicyError" | "ensureFullAccessEscalationAllowed" | "requirePermission" | "resolveFullAccessControls" | "resolveFullAccessWarning">;
+  readonly accessControl:
+    Pick<MessagingAccessControl, "deliverFullAccessPolicyError" | "ensureFullAccessEscalationAllowed" | "requirePermission" | "resolveFullAccessControls" | "resolveFullAccessWarning">
+    & Partial<Pick<MessagingAccessControl, "actorHasPermission">>;
   readonly bindingService: Pick<MessagingBindingService, "clearActiveBindingSubmodeIntent" | "deliverAndStoreStatusSubmode" | "renderBindingStatus" | "resolveToolUpdateDefaultMode" | "updateBindingPreferences">;
   readonly inboundTurns: Pick<MessagingInboundTurns, "responseModeForConversation">;
   readonly capabilityProfile: MessagingCapabilityProfile;
@@ -135,11 +137,32 @@ export class MessagingThreadSettings {
       menuValue?: MessagingJsonValue;
     },
   ): Promise<void> {
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
     const summary = await this.context.getBackendSummary(
       binding.backend,
       federationTargetForBinding(binding),
     );
     const providerLabel = summary?.label ?? binding.backend;
+    const canChangeModel =
+      this.context.accessControl.actorHasPermission?.(event, "thread.settings.model") ?? true;
+    if (!canChangeModel) {
+      await this.context.deliver(
+        buildErrorIntent({
+          id: this.context.newIntentId("unavailable-model-read-only"),
+          createdAt: this.context.now(),
+          title: "Model unavailable",
+          body: `${formatUnavailableModelRecoveryPrompt({
+            model: unavailableModel,
+            providerLabel,
+            hasContext: true,
+          })} Ask an operator with model-change permission to switch the thread's model.`,
+          recoverable: true,
+        }),
+        binding,
+        event,
+      );
+      return;
+    }
     const models = summary?.launchpadOptions?.models ?? [];
     if (models.length === 0) {
       await this.context.deliver(
@@ -160,7 +183,6 @@ export class MessagingThreadSettings {
       return;
     }
 
-    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
     const intent = buildUnavailableModelRecoveryPickerIntent({
       id: this.context.newIntentId("unavailable-model-picker"),
       capabilityProfile: this.context.capabilityProfile,

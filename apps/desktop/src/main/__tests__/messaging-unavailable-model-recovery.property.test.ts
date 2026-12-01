@@ -71,8 +71,13 @@ function makeSummary(models: BackendModelOption[]): BackendSummary {
   };
 }
 
-async function replay(config: MessagingScenarioConfig, commands: MessagingCommand[]) {
+async function replay(
+  config: MessagingScenarioConfig,
+  commands: MessagingCommand[],
+  options?: { expectPaginationExecutions?: number },
+) {
   const harness = await messagingInboundHarness({ route: "binding" });
+  let paginationExecutions = 0;
   try {
     const initialStatusSurface = {
       channel: harness.channel.channel,
@@ -246,11 +251,20 @@ async function replay(config: MessagingScenarioConfig, commands: MessagingComman
       }
 
       if (cmd.kind === "paginateNext" || cmd.kind === "paginatePrev") {
+        const expectedActionId =
+          cmd.kind === "paginateNext"
+            ? "status:model:recovery:next"
+            : "status:model:recovery:previous";
         const target = pending.intent.choices.find(
-          (choice) => choice.id === "status:model:recovery"
-            && (cmd.kind === "paginateNext" ? /next/iu.test(choice.label) : /prev/iu.test(choice.label)),
+          (choice) => choice.id === expectedActionId,
         );
-        if (!target) continue;
+        if (!target) {
+          if (options?.expectPaginationExecutions) {
+            throw new Error(`Expected pagination choice ${expectedActionId} at ${label}`);
+          }
+          continue;
+        }
+        const deliveriesBefore = harness.deliveries.length;
         await harness.controller.handleInboundEvent({
           ...harness.event(),
           kind: "callback",
@@ -259,6 +273,12 @@ async function replay(config: MessagingScenarioConfig, commands: MessagingComman
           sourceSurface: pending.surface,
           interaction: { channel: harness.channel.channel, id: `page-${index}` },
         });
+        paginationExecutions += 1;
+        const pagePicker = harness.deliveries.slice(deliveriesBefore).find((i) => i.kind === "single_select");
+        if (pagePicker && pagePicker.kind === "single_select") {
+          expect(pagePicker.prompt).toContain(ownerModel);
+          expect(pagePicker.prompt).toContain(UNAVAILABLE_MODEL_SWITCH_COST_NOTE);
+        }
         await assertInvariants(label);
         continue;
       }
@@ -311,6 +331,9 @@ async function replay(config: MessagingScenarioConfig, commands: MessagingComman
         await assertInvariants(label);
       }
     }
+    if (options?.expectPaginationExecutions !== undefined) {
+      expect(paginationExecutions).toBe(options.expectPaginationExecutions);
+    }
   } finally {
     await harness.close();
   }
@@ -341,10 +364,12 @@ describe("messaging unavailable-model recovery MBT", () => {
       [
         { kind: "sendMessage" },
         { kind: "paginateNext" },
+        { kind: "paginatePrev" },
         { kind: "selectRetiredModel" },
         { kind: "sendMessage" },
         { kind: "cancel" },
       ],
+      { expectPaginationExecutions: 2 },
     ));
 
   // Pinned counterexample: a rejected picker delivery previously leaked an orphaned pending intent.
@@ -367,7 +392,7 @@ describe("messaging unavailable-model recovery MBT", () => {
       fc.asyncProperty(
         configArb,
         fc.array(commandArb, { minLength: 1, maxLength: 8, size: "max" }),
-        replay,
+        (config, commands) => replay(config, commands),
       ),
       { numRuns: 5 },
     );

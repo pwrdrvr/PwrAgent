@@ -7393,8 +7393,10 @@ export class DesktopBackendRegistry {
         ?? effectiveAcpRuntime?.configValues?.model;
     };
     const cleanupFailedStartSession = async (): Promise<void> => {
-      await (client.deleteSession?.(session.sessionId) ?? client.closeSessionForArchive?.(session.sessionId))
-        ?.catch(() => undefined);
+      const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
+      if (!deleted) {
+        await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
+      }
       this.acpBackend.discardFailedSession(params.backend, session.sessionId);
     };
     try {
@@ -7638,6 +7640,16 @@ export class DesktopBackendRegistry {
         this.acpBackend.upsertSession({
           ...latestSession,
           acpRuntime: priorAcpRuntime,
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: sessionForTurn.sessionId,
+              acpRuntime: priorAcpRuntime,
+            },
+          },
         });
       }
       throw new Error(formatUnavailableModelMessage({

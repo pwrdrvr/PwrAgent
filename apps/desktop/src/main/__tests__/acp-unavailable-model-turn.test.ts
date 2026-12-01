@@ -110,7 +110,15 @@ describe("ACP unavailable-model turn and session recovery", () => {
   it("cleans up the orphan session and reports unavailable model when a stale catalog lets a retired model reach startThread", async () => {
     const transport = new FakeAcpAgentTransport();
     const baseRequest = transport.request.bind(transport);
-    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+    const requestSpy = vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentCapabilities: {
+            sessionCapabilities: { close: {} },
+          },
+        };
+      }
       if (method === "session/new") {
         return {
           sessionId: "agy-orphan-1",
@@ -155,6 +163,12 @@ describe("ACP unavailable-model turn and session recovery", () => {
       );
       expect(sessionStore.getSession("acp:antigravity", "agy-orphan-1")).toBeUndefined();
       expect(sessionStore.listSessions("acp:antigravity")).toHaveLength(0);
+      // Agent did not advertise session/delete, so cleanup falls back to session/close.
+      expect(
+        requestSpy.mock.calls.some(
+          ([method, params]) => method === "session/close" && params?.sessionId === "agy-orphan-1",
+        ),
+      ).toBe(true);
     } finally {
       await registry.close();
     }
@@ -216,6 +230,111 @@ describe("ACP unavailable-model turn and session recovery", () => {
       );
       expect(requestSpy).not.toHaveBeenCalledWith("session/prompt", expect.anything(), expect.anything());
     } finally {
+      await registry.close();
+    }
+  });
+
+  it("emits thread/acpRuntime/updated and restores prior session.acpRuntime on both unavailable-model turn rollback and non-catalog setThreadModelSettings failure", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const baseRequest = transport.request.bind(transport);
+    let failSetModelWithTransportError = false;
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method === "session/load") {
+        return {
+          sessionId: "agy-rollback-thread",
+          configOptions: POST_RETIREMENT_CONFIG_OPTIONS,
+          models: {
+            currentModelId: "gemini-4-neon",
+            availableModels: POST_RETIREMENT_MODELS.map((model) => ({
+              modelId: model.id,
+              name: model.label,
+            })),
+          },
+        };
+      }
+      if (
+        (method === "session/set_model" || method === "session/set_config_option")
+        && failSetModelWithTransportError
+      ) {
+        throw new Error("transient transport disconnect");
+      }
+      return await baseRequest(method, params, timeout);
+    });
+
+    const staleModels = [
+      ...POST_RETIREMENT_MODELS,
+      { id: "gemini-4-argon", label: "Gemini 4 Argon", supportsReasoning: true, defaultReasoningEffort: "high", reasoningEfforts: ["low", "medium", "high"] },
+    ];
+    const overlayStore = createOverlayStoreMock();
+    const sessionStore = createAcpSessionStoreMock([
+      {
+        backendId: "acp:antigravity",
+        sessionId: "agy-rollback-thread",
+        cwd: "/repo",
+        executionMode: "default",
+        status: "idle",
+        title: "Rollback thread",
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        acpRuntime: { currentModelId: "gemini-4-argon", updatedAt: 1_000 },
+      },
+    ]);
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore,
+      acpAgentStore: createAcpAgentStoreMock([createAntigravityRecord(staleModels)]),
+      acpSessionStore: sessionStore,
+      threadTitleGenerationService: null,
+      createAcpTransport: () => transport,
+    });
+    const runtimeEvents: Array<{ threadId: string; currentModelId?: string }> = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (
+        event.backend === "acp:antigravity"
+        && "notification" in event
+        && event.notification.method === "thread/acpRuntime/updated"
+      ) {
+        const params = event.notification.params as {
+          threadId: string;
+          acpRuntime?: { currentModelId?: string };
+        };
+        runtimeEvents.push({
+          threadId: params.threadId,
+          currentModelId: params.acpRuntime?.currentModelId,
+        });
+      }
+    });
+    try {
+      // 1. Stale-catalog startTurn fails after session/load refreshes catalog ->
+      // restores prior acpRuntime and emits thread/acpRuntime/updated with gemini-4-argon.
+      await expect(registry.startTurn({
+        backend: "acp:antigravity",
+        threadId: "agy-rollback-thread",
+        input: [{ type: "text", text: "Continue" }],
+      })).rejects.toThrow('model="gemini-4-argon" is not available for backend="acp:antigravity"');
+      expect(sessionStore.getSession("acp:antigravity", "agy-rollback-thread")?.acpRuntime?.currentModelId)
+        .toBe("gemini-4-argon");
+      expect(runtimeEvents.at(-1)).toEqual({
+        threadId: "agy-rollback-thread",
+        currentModelId: "gemini-4-argon",
+      });
+
+      // 2. Non-catalog setRuntimeOption error in setThreadModelSettings also rolls back
+      // session.acpRuntime and emits thread/acpRuntime/updated with gemini-4-argon.
+      failSetModelWithTransportError = true;
+      await expect(registry.setThreadModelSettings({
+        backend: "acp:antigravity",
+        threadId: "agy-rollback-thread",
+        model: "gemini-4-carbon",
+      })).rejects.toThrow("transient transport disconnect");
+      expect(sessionStore.getSession("acp:antigravity", "agy-rollback-thread")?.acpRuntime?.currentModelId)
+        .toBe("gemini-4-argon");
+      expect(runtimeEvents.at(-1)).toEqual({
+        threadId: "agy-rollback-thread",
+        currentModelId: "gemini-4-argon",
+      });
+    } finally {
+      unsubscribe();
       await registry.close();
     }
   });

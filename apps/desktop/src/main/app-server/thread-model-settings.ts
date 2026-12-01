@@ -185,12 +185,22 @@ export class ThreadModelSettings {
             );
             const { client } = lease;
             const priorAcpRuntime = session.acpRuntime;
-            const restorePriorAcpRuntime = (): void => {
+            const restorePriorAcpRuntime = async (): Promise<void> => {
               const latest = this.acpBackend.getSession(acpBackend, params.threadId);
               if (latest && priorAcpRuntime) {
                 this.acpBackend.upsertSession?.({
                   ...latest,
                   acpRuntime: priorAcpRuntime,
+                });
+                await this.emit({
+                  backend: acpBackend,
+                  notification: {
+                    method: "thread/acpRuntime/updated",
+                    params: {
+                      threadId: params.threadId,
+                      acpRuntime: priorAcpRuntime,
+                    },
+                  },
                 });
               }
             };
@@ -201,7 +211,7 @@ export class ThreadModelSettings {
               liveModelsAfterEnsure.length > 0
               && !liveModelsAfterEnsure.some((model) => model.id === runtimeModel)
             ) {
-              restorePriorAcpRuntime();
+              await restorePriorAcpRuntime();
               throw new Error(formatUnavailableModelMessage({
                 backend: acpBackend,
                 model: runtimeModel,
@@ -217,13 +227,13 @@ export class ThreadModelSettings {
                 reasoningEffort: modelSettings.reasoningEffort,
               });
             } catch (error) {
+              await restorePriorAcpRuntime();
               const liveModelsAfterError =
                 this.acpBackend.getLaunchpadOptions?.(acpBackend)?.models ?? [];
               if (
                 liveModelsAfterError.length > 0
                 && !liveModelsAfterError.some((model) => model.id === runtimeModel)
               ) {
-                restorePriorAcpRuntime();
                 throw new Error(formatUnavailableModelMessage({
                   backend: acpBackend,
                   model: runtimeModel,
