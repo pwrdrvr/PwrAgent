@@ -26,6 +26,7 @@ import { JUMP_MAX_RESULTS, useThreadJumpSearch } from "./useThreadJumpSearch";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 
 /** Provider history can include foreign paths without a federation owner. */
 function foreignProjectPlatform(path: string | undefined, platform: string | undefined): string | undefined {
@@ -92,11 +93,14 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
   const label = props.label ?? (props.onJumpToProject ? "Jump to thread or project" : "Jump to thread");
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
-  const [activeIndex, setActiveIndex] = useState(0);
   // The row the operator chose with an arrow or the pointer. Rows can be
   // replaced under it (owner results, the recent-threads page), and Enter
-  // must still open the row they chose.
-  const pickedRowKey = useRef<string | undefined>(undefined);
+  // must synchronously open the row currently highlighted on screen.
+  const [selectionCursor, setSelectionCursor] = useState<{
+    query: string;
+    index: number;
+    chosenKey?: string;
+  }>({ query: "", index: 0 });
   // Chromium re-runs hover when rows appear under a still pointer. Only a
   // move to new coordinates is the operator pointing at a row.
   const lastPointer = useRef<{ x: number; y: number } | undefined>(undefined);
@@ -161,20 +165,22 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
       && projectSearch.state.request.query.filter === projectFilter) {
       for (const directory of projectSearch.state.page?.directories ?? []) candidates.set(directory.key, directory);
     }
+    const displayLabel = (directory: NavigationDirectoryView): string =>
+      formatDirectoryDisplayLabel(directory) ?? directory.label;
     const rank = (directory: NavigationDirectoryView): number => {
-      const names = [directory.label, directory.path?.split(/[\\/]/).filter(Boolean).at(-1) ?? ""].map((name) => name.toLowerCase());
+      const names = [displayLabel(directory), directory.path?.split(/[\\/]/).filter(Boolean).at(-1) ?? ""].map((name) => name.toLowerCase());
       return names.includes(query) ? 0 : names.some((name) => name.startsWith(query)) ? 1 : 2;
     };
     return [...candidates.values()].filter((directory) =>
       (directory.kind === "directory" || directory.kind === "workspace")
       && directory.localAvailability !== "unconfigured"
       && !isSubthreadLaunchpadKey(directory.key)
-      && (!query || [directory.label, directory.path].some((text) => textMatchesJumpQuery(text, query))))
+      && (!query || [displayLabel(directory), directory.path].some((text) => textMatchesJumpQuery(text, query))))
       .sort((left, right) =>
         (ownerInstanceId ? 0 : Number(Boolean(foreignProjectPlatform(left.path, platform)))
           - Number(Boolean(foreignProjectPlatform(right.path, platform))))
         || rank(left) - rank(right)
-        || left.label.localeCompare(right.label))
+        || displayLabel(left).localeCompare(displayLabel(right)))
       .slice(0, JUMP_MAX_RESULTS)
       // A foreign-platform path keeps its place behind every local project,
       // so it never leads, however exactly it is named.
@@ -213,15 +219,25 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     [leadProjects, results, trailingProjects, remoteRows],
   );
 
-  useEffect(() => {
-    pickedRowKey.current = undefined;
-    setActiveIndex(0);
-  }, [query]);
+  const combinedRowKeys = useMemo(
+    () => combinedRows.map(jumpResultKey),
+    [combinedRows],
+  );
+  const activeCursor = selectionCursor.query === query
+    ? selectionCursor
+    : { query, index: 0 };
+  const chosenRowIndex = activeCursor.chosenKey === undefined
+    ? -1
+    : combinedRowKeys.indexOf(activeCursor.chosenKey);
+  const activeIndex = combinedRows.length === 0
+    ? 0
+    : chosenRowIndex >= 0
+      ? chosenRowIndex
+      : Math.min(activeCursor.index, combinedRows.length - 1);
 
   const pickRow = (index: number): void => {
-    const row = combinedRows[index];
-    pickedRowKey.current = row ? jumpResultKey(row) : undefined;
-    setActiveIndex(index);
+    const key = combinedRowKeys[index];
+    setSelectionCursor({ query, index, ...(key !== undefined ? { chosenKey: key } : {}) });
   };
 
   const pointAtRow = (event: ReactMouseEvent<HTMLButtonElement>, index: number): void => {
@@ -254,19 +270,29 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
     props.onClose();
   };
 
+  // Settle the stored cursor after rows change: keep the chosen row's new
+  // index if it survived, and forget a disappeared chosen key so a later
+  // reappearance cannot teleport the highlight off the row now on screen.
   useEffect(() => {
-    const picked = pickedRowKey.current;
-    const pickedIndex = picked === undefined
-      ? -1
-      : combinedRows.findIndex((row) => jumpResultKey(row) === picked);
-    setActiveIndex((index) =>
-      pickedIndex >= 0
-        ? pickedIndex
-        : combinedRows.length === 0
-          ? 0
-          : Math.min(index, combinedRows.length - 1),
-    );
-  }, [combinedRows]);
+    setSelectionCursor((current) => {
+      if (current.query !== query) {
+        return { query, index: 0 };
+      }
+      const nextChosen = current.chosenKey === undefined
+        ? undefined
+        : combinedRowKeys.includes(current.chosenKey)
+          ? current.chosenKey
+          : combinedRowKeys[activeIndex];
+      if (current.index === activeIndex && current.chosenKey === nextChosen) {
+        return current;
+      }
+      return {
+        query,
+        index: activeIndex,
+        ...(nextChosen !== undefined ? { chosenKey: nextChosen } : {}),
+      };
+    });
+  }, [activeIndex, combinedRowKeys, query]);
 
   // Keyboard steering is the point of this surface, so the active row has to
   // stay on screen once the list scrolls past its own height.
@@ -428,7 +454,9 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         title={directory.path}
       >
         <FolderIcon size={14} aria-hidden />
-        <span className="jump-palette__row-title">{directory.label}</span>
+        <span className="jump-palette__row-title">
+          {formatDirectoryDisplayLabel(directory) ?? directory.label}
+        </span>
         {ownerInstanceId ? (
           <InstanceChip instanceId={ownerInstanceId}
             label={readRendererFederationLabel() ?? ownerInstanceId} />

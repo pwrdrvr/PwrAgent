@@ -18,6 +18,7 @@ import type {
   NavigationLaunchpadFileAttachment,
   NavigationLaunchpadImageAttachment,
 } from "@pwragent/shared/contracts/navigation";
+import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import type {
   AppServerCollaborationModeRequest,
   ModelSettingsRecent,
@@ -77,6 +78,8 @@ export type ComposerQueuedTurnSnapshot = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  /** Live per-provider concurrency slot wait state when held at capacity. */
+  concurrencyWait?: ProviderConcurrencyWaitState;
   /**
    * The operator paused it. Release passes over it, here and in the owner's
    * FIFO, until it is resumed.

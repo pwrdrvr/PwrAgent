@@ -410,7 +410,7 @@ it.each([
     const groups = project({ kind: "directory-index" }).directories;
     const workspaces = groups.filter((directory) => directory.kind === "workspace");
     expect(workspaces).toHaveLength(1);
-    expect(workspaces[0]).toMatchObject({ label: "Workspaces", counts: { total: 2 } });
+    expect(workspaces[0]).toMatchObject({ label: "Scratch", counts: { total: 2 } });
     expect(viewer.directories).toHaveLength(directories.length || 1);
     expect(project({ kind: "directory", directoryKey: workspaces[0]!.key }).entries.map(({ row }) => row.id).sort())
       .toEqual(["scratch", "second"]);

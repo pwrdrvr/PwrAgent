@@ -57,7 +57,13 @@ import {
   pullRequestRollupPriority,
   resolveLifecycleState,
 } from "@pwragent/shared/pull-request-rollup";
-import { canonicalizeNavigationPath, classifyDirectory, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
+import {
+  canonicalizeNavigationPath,
+  classifyDirectory,
+  directoryIncludesCheckout,
+  formatDirectoryDisplayLabel,
+  SCRATCH_WORKSPACE_LABEL,
+} from "@pwragent/shared/directory-navigation";
 import {
   countNavigationStarMapFacets,
   passesNavigationStarMapFilters,
@@ -1679,7 +1685,7 @@ function buildDirectoryRows(params: {
     return {
       key: directory.key,
       kind: directory.kind,
-      label: directory.label,
+      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       ...(directory.path ? { path: directory.path } : {}),
       ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
       ...(repositoryKey ? { repositoryKey } : {}),
@@ -1746,7 +1752,8 @@ function selectIndexedDirectories(
   if (query.match === "mention") {
     return rankDirectoryMentionMatches(candidates, filter, homedir());
   }
-  return filter ? candidates.filter((directory) => textMatchesJumpQuery(directory.label, filter)
+  return filter ? candidates.filter((directory) =>
+    textMatchesJumpQuery(formatDirectoryDisplayLabel(directory) ?? directory.label, filter)
     || textMatchesJumpQuery(directory.path, filter)
     || directory.checkoutPaths?.some((path) => textMatchesJumpQuery(path, filter))) : candidates;
 }
@@ -2873,7 +2880,7 @@ export function projectNavigationQuery(params: {
     const filter = query.filter?.trim().toLowerCase();
     const directories = buildDirectoryRows({ snapshot: { ...params.index, directories: sourceDirectories }, threadsByLegacyKey: eligibleByLegacyKey, parentCandidates })
       .filter((directory) => !filter || [directory.key, directory.label, directory.path,
-        query.scratchpadFirst && directory.kind === "workspace" ? "Workspaces Scratchpad" : undefined]
+        query.scratchpadFirst && directory.kind === "workspace" ? SCRATCH_WORKSPACE_LABEL : undefined]
         .some((value) => value?.toLowerCase().includes(filter)))
       .sort((left, right) => (query.scratchpadFirst ? Number(right.kind === "workspace") - Number(left.kind === "workspace") : 0)
         || (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0) || left.label.localeCompare(right.label));

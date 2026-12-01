@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import {
   createThreadJumpMatcher,
   parseThreadJumpQuery,
-  threadHasExactPrNumberMatch,
+  sortThreadJumpMatches,
 } from "@pwragent/shared/thread-jump-match";
 import { type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -78,18 +78,23 @@ export function useThreadJumpSearch(params: {
     if (!threadQuery) {
       return [];
     }
-    const immediate = params.threads
-      .filter(createThreadJumpMatcher(threadQuery))
-      .sort(
-        (left, right) =>
-          Number(threadHasExactPrNumberMatch(right, jumpText))
-          - Number(threadHasExactPrNumberMatch(left, jumpText)),
-      )
+    const matches = createThreadJumpMatcher(threadQuery);
+    const mergedByKey = new Map<string, NavigationThreadSummary>();
+    for (const row of ownerSearch.rows) {
+      mergedByKey.set(threadSummaryIdentityKey(row), row);
+    }
+    for (const thread of params.threads) {
+      if (thread.archivedAt !== undefined || thread.codexNativeSubAgent !== undefined) {
+        continue;
+      }
+      const key = threadSummaryIdentityKey(thread);
+      if (!mergedByKey.has(key) && matches(thread)) {
+        mergedByKey.set(key, thread);
+      }
+    }
+    return sortThreadJumpMatches([...mergedByKey.values()], threadQuery)
       .slice(0, JUMP_MAX_RESULTS);
-    const ownerKeys = new Set(ownerSearch.rows.map(threadSummaryIdentityKey));
-    return [...ownerSearch.rows, ...immediate.filter((thread) => !ownerKeys.has(threadSummaryIdentityKey(thread)))]
-      .slice(0, JUMP_MAX_RESULTS);
-  }, [trimmed, threadQuery, jumpText, params.threads, ownerSearch.rows, recentThreads.state]);
+  }, [trimmed, threadQuery, params.threads, ownerSearch.rows, recentThreads.state]);
 
   const remote = useFederatedThreadSearch({
     query: threadQuery,
@@ -98,13 +103,20 @@ export function useThreadJumpSearch(params: {
   });
 
   // A remote thread already pinned into the local list surfaces as a local
-  // hit; don't show it twice.
+  // hit; don't show it twice. While a new query is debouncing or in flight,
+  // never expose stale remote rows that do not match the current query.
   const remoteRows = useMemo(() => {
+    if (!threadQuery) return [];
     const localKeys = new Set(results.map((thread) => threadSummaryIdentityKey(thread)));
-    return !threadQuery ? [] : remote.results.filter(
-      (thread) => !localKeys.has(threadSummaryIdentityKey(thread)),
+    const matches = remote.settledQuery === threadQuery
+      ? undefined
+      : createThreadJumpMatcher(threadQuery);
+    return remote.results.filter(
+      (thread) =>
+        !localKeys.has(threadSummaryIdentityKey(thread))
+        && (!matches || matches(thread)),
     );
-  }, [threadQuery, remote.results, results]);
+  }, [threadQuery, remote.results, remote.settledQuery, results]);
 
   return { jumpText, results, remoteRows, ownerSearch, recentThreads, remote };
 }

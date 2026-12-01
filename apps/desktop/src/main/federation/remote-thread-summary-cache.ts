@@ -17,8 +17,10 @@ import type {
   RemoteThreadPin,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationInvalidationMayChangeMembership,
   navigationWorkingStatePath,
+  readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
 import { parseThreadIdentityKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -321,6 +323,7 @@ export class RemoteThreadSummaryCache {
     if (instanceId && event) {
       const params = event.notification.params as {
         sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; directoryGitRevisions?: unknown;
+        sidebarEnrichmentRows?: unknown;
       };
       const sourceMethod = event.notification.method === "navigation/invalidated"
         ? params?.sourceMethod : event.notification.method;
@@ -347,6 +350,13 @@ export class RemoteThreadSummaryCache {
       if (sourceMethod === "navigation/threadGitWorkingState/updated" && typeof params?.worktreePath === "string"
         && this.hasCompletePinnedMembership(instanceId)
         && !this.cache.get(instanceId)?.threads.some((thread) => navigationWorkingStatePath(thread) === params.worktreePath)) return;
+      if (sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD) {
+        const rows = readNavigationSidebarEnrichmentRows(params?.sidebarEnrichmentRows);
+        if (rows && this.hasCompletePinnedMembership(instanceId)) {
+          const keys = this.pinnedThreadKeys(instanceId);
+          if (keys.size && !rows.some((row) => keys.has(buildThreadIdentityKey(row.backend, row.threadId)))) return;
+        }
+      }
       // A broader consumer (for example a remote window) can cause delivery of
       // events outside the mounted groups. Do not turn those into pin reads.
       if (!navigationInvalidationMayChangeMembership(sourceMethod) && typeof params?.threadId === "string"

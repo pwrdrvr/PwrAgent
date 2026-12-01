@@ -18,7 +18,7 @@ the CLI owns sign-in, and opts in to CLI behavior that PwrAgent renders:
 | `CLAUDE_CODE_ARTIFACT=1` | Turns on artifacts (see below). |
 | `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` | A publish does not open the browser. |
 | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` | A gateway's `GET /v1/models` reaches the model picker (see below). |
-| `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | Only when Settings → Claude → Context window is Standard. |
+| `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | On turns that select a standard (200k) model or inherit `Standard` as the Default context window. Never set during model discovery. |
 
 Each is set only when the operator's environment has not set it, so an
 operator's `0` wins.
@@ -89,12 +89,13 @@ never calls the gateway itself.
   SDK when available. The picker retains the exact ID that worked. Validation
   gets up to 45 seconds within the overall discovery deadline and returns
   the SDK catalog plus all releases confirmed by then.
-  The gateway may bill these checks. Startup, sign-in, a context-window change
-  and an explicit model refresh run discovery. Startup publishes the thread
-  inventory independently of gateway validation. The initial SDK lineup is
-  available while checks run, then the picker receives the verified choices.
-  Ordinary turns reuse a catalog verified for the current sign-in and context
-  window and can retry a failed settings refresh.
+  The gateway may bill these checks. Startup, sign-in and an explicit model
+  refresh run discovery. Changing Default context window re-projects the
+  already-verified catalog locally without re-probing. Startup publishes the
+  thread inventory independently of gateway validation. The initial SDK lineup
+  is available while checks run, then the picker receives the verified choices.
+  Ordinary turns reuse a catalog verified for the current sign-in and can retry
+  a failed settings refresh.
 - The automatic gateway picker leads with the newest reported Opus, Fable,
   Sonnet and Haiku versions. Older versions and other routes stay selectable
   under Other Models. Curated lineups keep Claude Code's labels, placement
@@ -120,15 +121,23 @@ never calls the gateway itself.
   `supportedModels` and the fresh initialization, final picker placement,
   and each attempted switch's result or CLI error. A switch can be rejected
   locally before the CLI makes an HTTP request.
-- Claude Code lists the 1M variant of Opus 4.6 and Sonnet 4.6 as a second
-  row (`X[1m]`). The picker shows one row named after `X` that runs `X[1m]`,
-  Claude Code's own default. Other current models run their 1M window
-  natively. The Context window setting's Standard choice sets
-  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, which drops the `[1m]` rows and runs
-  every model at its standard window.
-- A model discovery serves the sign-in and window it started under. A
-  sign-in or Context window change starts a new one and never reuses or
-  publishes an older answer
+- Model discovery always runs without `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` so
+  every 1M-capable model is discovered regardless of Settings → Claude →
+  Default context window. For every 1M-capable model (both opt-in `[1m]`
+  models like Opus 4.6 / Sonnet 4.6 and native-1M models like Opus 4.7+,
+  Fable 5+, and Sonnet 5+), PwrAgent exposes paired standard (`X`, 200k) and
+  1M (`X[1m]`, `… 1M`) catalog entries. In the desktop picker, each pair
+  renders on one line with inline `200k` and `1M` choices; messaging and agent
+  tools see both entries as distinct models. On a turn, `X[1m]` runs with 1M
+  enabled (sending `X` on the wire for native-1M models unless the SDK
+  advertised `X[1m]`), `X` runs with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (200k),
+  and `default` / unspecified models inherit the Default context window
+  setting. Switching a live thread between 200k and 1M relaunches the session
+  with `--resume` so the new environment takes effect.
+- A model discovery serves the sign-in it started under. A sign-in change
+  starts a new discovery epoch and never reuses or publishes an older answer.
+  Changing Default context window re-projects the already-verified catalog
+  locally via `applyClaudeDefaultContextWindow` without re-probing
   ([model test](../src/main/__tests__/claude-model-catalog-ordering.property.test.ts)).
 
 ## Session reads

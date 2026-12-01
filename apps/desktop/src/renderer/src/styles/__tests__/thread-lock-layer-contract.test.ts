@@ -1,15 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { firstCssRuleBody } from "./css-rule-body";
+import { appCss, firstCssRuleBody } from "./css-rule-body";
 
 /**
- * Locks the lock card above every overlay in the chat column.
+ * Pins the stacking and dimming contract for a locked thread column.
  *
- * The lock layer sat at z-index 4 while the to-do stack (29) and the find bar
- * (30) share its positioning context, `.thread-view__primary`. A tall open
- * to-do card reached the centered lock card and painted over it at the dim's
- * 45% opacity, so the card read as translucent. jsdom performs no layout or
- * stacking, so this suite pins the declarations.
+ * The transcript and composer dim behind `.thread-lock-layer`, while the
+ * column's own overlays (`.thread-todo-stack`, `.thread-find`) stay undimmed
+ * above `.thread-lock-layer` so the operator can read/dispatch to-do cards
+ * (such as a handoff to a new thread) and search the transcript without a
+ * translucent overlay bleeding the lock card through. jsdom performs no layout
+ * or stacking, so this suite pins the declarations.
  */
 function zIndex(selector: string): number {
   const match = /z-index:\s*(-?\d+);/.exec(firstCssRuleBody(selector));
@@ -18,16 +19,30 @@ function zIndex(selector: string): number {
 }
 
 describe("thread lock layer contract", () => {
-  it("stacks the lock layer above the column's overlays", () => {
+  it("stacks the column's overlays above the lock layer, and the lock layer above transcript chrome", () => {
     const lock = zIndex(".thread-lock-layer");
+    expect(lock, "lock layer must stay above transcript chrome").toBeGreaterThan(
+      zIndex(".transcript-list__scroll-bottom"),
+    );
     for (const overlay of [".thread-todo-stack", ".thread-find"]) {
-      expect(lock, `${overlay} must stay under the lock layer`).toBeGreaterThan(zIndex(overlay));
+      expect(zIndex(overlay), `${overlay} must stack above the lock layer`).toBeGreaterThan(lock);
     }
   });
 
-  it("isolates a locked column so the lock layer stays under the context rail", () => {
-    // Without the isolation, a lock layer above the rail would also cover
-    // the rail's flyout, which is a sibling of the column, not a child.
+  it("excludes the column's overlays from locked-thread dimming so they stay opaque above the lock card", () => {
+    const dimSelectorMatch = /^\.thread-view__primary--locked\s*>\s*[^\n]+/m.exec(appCss);
+    expect(dimSelectorMatch, "Expected locked-thread dim selector in app.css").not.toBeNull();
+    const dimSelector = dimSelectorMatch![0];
+    for (const overlay of [".thread-todo-stack", ".thread-find"]) {
+      expect(dimSelector, `${overlay} must be excluded from locked-thread dimming`).toContain(
+        `:not(${overlay})`,
+      );
+    }
+  });
+
+  it("isolates a locked column so its overlays and lock layer stay under the context rail", () => {
+    // Without the isolation, the column's overlays (29, 30) outrank the
+    // sibling `.context-rail` (10) and would cover its flyout.
     expect(firstCssRuleBody(".thread-view__primary--locked")).toMatch(/isolation:\s*isolate;/);
   });
 });

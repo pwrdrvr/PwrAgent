@@ -3,9 +3,10 @@ import type {
   SettleDirectoryUnpinnedCandidate,
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useModalDialog } from "../../lib/useModalDialog";
 
-type SettleUnpinnedDirectory = { key: string; label: string };
+type SettleUnpinnedDirectory = { key: string; kind?: string; label: string };
 
 type SettleUnpinnedDialogProps = {
   directory: SettleUnpinnedDirectory;
@@ -91,10 +92,10 @@ export function SettleUnpinnedDialog(props: SettleUnpinnedDialogProps) {
       >
         <h2 id="settle-unpinned-title">
           {state.kind === "partial"
-            ? `Settled ${formatThreads(state.settled)} in ${directory.label}`
+            ? `Settled ${formatThreads(state.settled)} in ${formatDirectoryDisplayLabel(directory) ?? directory.label}`
             : candidates.length > 0
-              ? `Settle ${formatThreads(candidates.length)} in ${directory.label}?`
-              : `Settle unpinned threads in ${directory.label}`}
+              ? `Settle ${formatThreads(candidates.length)} in ${formatDirectoryDisplayLabel(directory) ?? directory.label}?`
+              : `Settle unpinned threads in ${formatDirectoryDisplayLabel(directory) ?? directory.label}`}
         </h2>
         <p id="settle-unpinned-summary">
           {state.kind === "partial"

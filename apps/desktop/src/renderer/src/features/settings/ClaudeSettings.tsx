@@ -53,14 +53,14 @@ export function ClaudeSettings(props: {
         ) : null}
         {props.onContextWindowChange ? (
           <SettingsField
-            label="Context window"
-            sub="1M uses each model’s 1M-token window when it has one, as Claude Code does by default. Standard runs every model at its standard window, so long threads compact sooner. New turns use the change."
+            label="Default context window"
+            sub="Used when a thread uses Claude’s default model. Supported models offer both 200k and 1M in the model picker."
             control={
               <SegmentedControl<ClaudeContextWindowSetting>
-                label="Claude context window"
+                label="Claude default context window"
                 options={[
                   { label: "1M when available", value: "1m" },
-                  { label: "Standard", value: "standard" },
+                  { label: "Standard (200k)", value: "standard" },
                 ]}
                 value={props.contextWindow ?? "1m"}
                 onChange={props.onContextWindowChange}
@@ -98,10 +98,15 @@ export function ClaudeSettings(props: {
   );
 }
 
+const ONE_MILLION_SUFFIX = /\[1m\]$/i;
+
 /** "Opus 5.5, Sonnet 5.5, Haiku 5.5 and 9 older models" — the picker's own split. */
 export function claudeModelSummary(models: readonly { id: string; label?: string; other?: boolean }[]): string {
-  const main = models.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
-  const older = models.filter((model) => model.other).length;
-  const names = main.length > 0 ? main.join(", ") : `${models.length} models`;
+  const baseIds = new Set(models.filter((model) => !ONE_MILLION_SUFFIX.test(model.id)).map((model) => model.id.toLowerCase()));
+  const deduped = models.filter((model) => !ONE_MILLION_SUFFIX.test(model.id)
+    || !baseIds.has(model.id.replace(ONE_MILLION_SUFFIX, "").toLowerCase()));
+  const main = deduped.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
+  const older = deduped.filter((model) => model.other).length;
+  const names = main.length > 0 ? main.join(", ") : `${deduped.length} models`;
   return older > 0 ? `${names} and ${older} older ${older === 1 ? "model" : "models"}` : names;
 }

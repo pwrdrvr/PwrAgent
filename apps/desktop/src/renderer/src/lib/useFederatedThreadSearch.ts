@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { createThreadJumpMatcher } from "@pwragent/shared/thread-jump-match";
 import { getDesktopApi, type DesktopApi } from "./desktop-api";
 import { readRendererFederationTarget } from "./federation-window";
 
@@ -64,6 +65,12 @@ export function useFederatedThreadSearch(params: {
       return;
     }
 
+    setResults((current) => {
+      if (current.length === 0) return current;
+      const matches = createThreadJumpMatcher(query);
+      const retained = current.filter(matches);
+      return retained.length === current.length ? current : retained;
+    });
     setLoading(true);
     setNotes([]);
     setCompletedPeerCount(0);

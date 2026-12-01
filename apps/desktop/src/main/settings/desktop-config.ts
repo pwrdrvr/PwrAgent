@@ -40,8 +40,12 @@ import {
   type DesktopAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
 import {
+  PROVIDER_AUTOMATION_GLOBAL_DEFAULT,
+  isProviderAutomationGlobalDefaultMode,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationPolicyEntry,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { normalizeModelProviderDefaults, providerPickerValue } from "@pwragent/shared/provider-picker";
@@ -65,7 +69,6 @@ import {
   type AntigravityApiBillingAttestation,
 } from "@pwragent/shared/antigravity-billing";
 import { validateCodexConfigOverrides } from "./codex-config-overrides";
-import { requireAntigravityApiBillingAttestation } from "./antigravity-automation-safety";
 import { requireMessagingSafetyAcknowledgment } from "./messaging-safety";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
@@ -419,6 +422,7 @@ export type DesktopSettingsConfig = {
     helperModels?: DesktopHelperModelSettings;
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     autoCompaction?: DesktopAutoCompactionRule[];
+    providerAutomationDefault?: ProviderAutomationGlobalDefaultMode;
     providerAutomationPolicies?: ProviderAutomationPolicyTable;
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
@@ -708,13 +712,6 @@ export function applyDesktopSettingsPatch(
     } else {
       requireMessagingSafetyAcknowledgment(acknowledgment?.acknowledgedAt);
     }
-  }
-  const touchesAntigravityAutomation =
-    patch.models?.providerAutomationPolicies !== undefined
-    || patch.acpAgents?.antigravity?.automationRestrictionDisabled !== undefined
-    || patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined;
-  if (touchesAntigravityAutomation) {
-    validateAntigravityAutomationPatch(patch, tables, readSavedTables);
   }
   if (next === source) {
     return { changed: false, text: source };
@@ -2343,6 +2340,20 @@ export function desktopSettingsPatchToEdits(
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
       : { op: "deleteTableArray", path: ["models", "auto_compaction"] });
   }
+  if (patch.models?.providerAutomationDefault !== undefined) {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      patch.models.providerAutomationDefault,
+    );
+    edits.push(
+      normalizedDefault === PROVIDER_AUTOMATION_GLOBAL_DEFAULT
+        ? { op: "delete", path: ["models", "provider_automation_default"] }
+        : {
+            op: "set",
+            path: ["models", "provider_automation_default"],
+            value: normalizedDefault,
+          },
+    );
+  }
   if (patch.models?.providerAutomationPolicies !== undefined) {
     appendProviderAutomationPolicyEdits(
       edits,
@@ -2704,10 +2715,24 @@ function normalizeDesktopConfig(
       const next: ProviderAutomationPolicyTable = {
         ...(rawProviderAutomationPolicies ?? {}),
       };
-      if (rawAntigravityPolicy?.mode === "require_human_dispatch") {
+      const preservedCap =
+        typeof rawAntigravityPolicy?.maxConcurrentTurns === "number"
+        && Number.isInteger(rawAntigravityPolicy.maxConcurrentTurns)
+        && rawAntigravityPolicy.maxConcurrentTurns >= 0
+          ? rawAntigravityPolicy.maxConcurrentTurns
+          : undefined;
+      const preservedMode =
+        rawAntigravityPolicy?.mode === "require_human_dispatch"
+        || rawAntigravityPolicy?.mode === "require_human_for_agent_dispatch"
+          ? rawAntigravityPolicy.mode
+          : undefined;
+      if (preservedMode !== undefined || preservedCap !== undefined) {
         next["acp:antigravity"] = {
           provider: "acp:antigravity",
-          mode: "require_human_dispatch",
+          mode: preservedMode ?? "inherit_policy",
+          ...(preservedCap !== undefined
+            ? { maxConcurrentTurns: preservedCap }
+            : {}),
         };
       } else {
         delete next["acp:antigravity"];
@@ -2728,11 +2753,20 @@ function normalizeDesktopConfig(
       });
     }
     if (antigravityAllowed && rawAntigravityPolicy?.mode === "allow") {
+      const preservedCap =
+        typeof rawAntigravityPolicy.maxConcurrentTurns === "number"
+        && Number.isInteger(rawAntigravityPolicy.maxConcurrentTurns)
+        && rawAntigravityPolicy.maxConcurrentTurns >= 0
+          ? rawAntigravityPolicy.maxConcurrentTurns
+          : undefined;
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
           provider: "acp:antigravity",
           mode: "allow",
+          ...(preservedCap !== undefined
+            ? { maxConcurrentTurns: preservedCap }
+            : {}),
           ...(resolvedAntigravityAttestation
             ? { attestation: resolvedAntigravityAttestation }
             : {}),
@@ -3166,6 +3200,9 @@ function normalizeDesktopConfig(
       ),
       taskMonitorModels: readTaskMonitorModels(models?.task_monitor_models),
       autoCompaction: readAutoCompactionRules(models?.auto_compaction),
+      providerAutomationDefault: readProviderAutomationGlobalDefault(
+        models?.provider_automation_default,
+      ),
       providerAutomationPolicies: resolvedProviderAutomationPolicies,
       decisionModels: normalizeDecisionModelSettings({
         model: decision?.model,
@@ -3709,6 +3746,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   );
   const autoCompaction = config.models?.autoCompaction;
   const hasAutoCompaction = Boolean(autoCompaction && autoCompaction.length > 0);
+  const providerAutomationDefault = config.models?.providerAutomationDefault;
   const providerAutomationPolicies = config.models?.providerAutomationPolicies;
   const hasProviderAutomationPolicies = Boolean(
     providerAutomationPolicies && Object.keys(providerAutomationPolicies).length > 0,
@@ -3737,6 +3775,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || hasHelperModels
     || hasTaskMonitorModels
     || hasAutoCompaction
+    || providerAutomationDefault !== undefined
     || hasProviderAutomationPolicies
     || (usageAccountGroups && Object.keys(usageAccountGroups).length > 0)
     || (usageAccountNames && Object.keys(usageAccountNames).length > 0)
@@ -3751,6 +3790,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(hasHelperModels ? { helperModels } : {}),
       ...(hasTaskMonitorModels ? { taskMonitorModels } : {}),
       ...(hasAutoCompaction ? { autoCompaction } : {}),
+      ...(providerAutomationDefault !== undefined ? { providerAutomationDefault } : {}),
       ...(hasProviderAutomationPolicies ? { providerAutomationPolicies } : {}),
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
@@ -4281,6 +4321,9 @@ function pushProviderAutomationPolicyTableEdits(
   const entries = Object.values(normalized).map((entry) => ({
     provider: entry.provider,
     mode: entry.mode,
+    ...(entry.maxConcurrentTurns !== undefined && entry.maxConcurrentTurns !== null
+      ? { max_concurrent_turns: entry.maxConcurrentTurns }
+      : {}),
     ...(entry.attestation
       ? {
           attestation_acknowledged_at: entry.attestation.acknowledgedAt,
@@ -4354,7 +4397,11 @@ function hasExplicitNonAllowAntigravityPolicyRow(
       lastMode = item.mode;
     }
   }
-  return lastMode === "require_human_dispatch" || lastMode === "inherit_policy";
+  return (
+    lastMode === "require_human_dispatch"
+    || lastMode === "require_human_for_agent_dispatch"
+    || lastMode === "inherit_policy"
+  );
 }
 
 function isAntigravityCurrentlyAllowed(tables: TomlTables): boolean {
@@ -4376,53 +4423,6 @@ function isAntigravityCurrentlyAllowed(tables: TomlTables): boolean {
   return rawDisabled === true || rawPolicy?.mode === "allow";
 }
 
-function validateAntigravityAutomationPatch(
-  patch: DesktopSettingsConfigPatch,
-  currentTables: TomlTables,
-  readSavedTables: () => TomlTables,
-): void {
-  if (
-    patch.acpAgents?.antigravity?.apiBillingAttestation !== undefined
-    && patch.acpAgents.antigravity.apiBillingAttestation !== null
-  ) {
-    requireAntigravityApiBillingAttestation(
-      patch.acpAgents.antigravity.apiBillingAttestation,
-    );
-  }
-  const savedTables = readSavedTables();
-  const savedDisabled = readBoolean(
-    savedTables["acp_agents.antigravity"]?.automation_restriction_disabled,
-  );
-  const savedPolicy = readProviderAutomationPolicies(
-    savedTables.models?.provider_automation_policies,
-  )?.["acp:antigravity"];
-  if (savedDisabled !== true && savedPolicy?.mode !== "allow") {
-    return;
-  }
-  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
-  if (!wasAllowed) {
-    // Transitioning from restricted to allowed/disabled requires the incoming
-    // patch itself to supply a valid attestation; never resurrect an orphaned
-    // or inactive on-disk attestation.
-    const patchPolicy = patch.models?.providerAutomationPolicies?.["acp:antigravity"];
-    const patchAttestation =
-      patch.acpAgents?.antigravity?.apiBillingAttestation
-      ?? (patchPolicy?.mode === "allow" ? patchPolicy.attestation : undefined);
-    requireAntigravityApiBillingAttestation(patchAttestation);
-    return;
-  }
-  const savedAttestation =
-    readAntigravityApiBillingAttestation(
-      savedTables["acp_agents.antigravity.api_billing_attestation"],
-    )
-    ?? (
-      savedPolicy?.mode === "allow"
-        ? normalizeAntigravityApiBillingAttestation(savedPolicy.attestation, 1)
-        : undefined
-    );
-  requireAntigravityApiBillingAttestation(savedAttestation);
-}
-
 function appendProviderAutomationPolicyEdits(
   edits: TomlEdit[],
   policies: ProviderAutomationPolicyTable,
@@ -4439,10 +4439,24 @@ function appendProviderAutomationPolicyEdits(
       || antigravityPatch?.automationRestrictionDisabled === false
     )
   ) {
-    if (rawAntigravity.mode === "require_human_dispatch") {
+    const preservedCap =
+      typeof rawAntigravity.maxConcurrentTurns === "number"
+      && Number.isInteger(rawAntigravity.maxConcurrentTurns)
+      && rawAntigravity.maxConcurrentTurns >= 0
+        ? rawAntigravity.maxConcurrentTurns
+        : undefined;
+    const preservedMode =
+      rawAntigravity.mode === "require_human_dispatch"
+      || rawAntigravity.mode === "require_human_for_agent_dispatch"
+        ? rawAntigravity.mode
+        : undefined;
+    if (preservedMode !== undefined || preservedCap !== undefined) {
       sanitized["acp:antigravity"] = {
         provider: "acp:antigravity",
-        mode: "require_human_dispatch",
+        mode: preservedMode ?? "inherit_policy",
+        ...(preservedCap !== undefined
+          ? { maxConcurrentTurns: preservedCap }
+          : {}),
       };
     } else {
       delete sanitized["acp:antigravity"];
@@ -4549,17 +4563,37 @@ function appendAcpAgentsPatchEdits(
     antigravity.apiBillingAttestation === null
       ? undefined
       : antigravity.apiBillingAttestation ?? existingAttestation;
+  const preservedCap =
+    typeof existingAntigravity?.maxConcurrentTurns === "number"
+    && Number.isInteger(existingAntigravity.maxConcurrentTurns)
+    && existingAntigravity.maxConcurrentTurns >= 0
+      ? existingAntigravity.maxConcurrentTurns
+      : undefined;
   const nextPolicies: ProviderAutomationPolicyTable = { ...currentPolicies };
   if (nextDisabled) {
     nextPolicies["acp:antigravity"] = {
       provider: "acp:antigravity",
       mode: "allow",
+      ...(preservedCap !== undefined
+        ? { maxConcurrentTurns: preservedCap }
+        : {}),
       ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
-  } else if (existingAntigravity?.mode === "require_human_dispatch") {
+  } else if (
+    existingAntigravity?.mode === "require_human_dispatch"
+    || existingAntigravity?.mode === "require_human_for_agent_dispatch"
+    || preservedCap !== undefined
+  ) {
     nextPolicies["acp:antigravity"] = {
       provider: "acp:antigravity",
-      mode: "require_human_dispatch",
+      mode:
+        existingAntigravity?.mode === "require_human_dispatch"
+        || existingAntigravity?.mode === "require_human_for_agent_dispatch"
+          ? existingAntigravity.mode
+          : "inherit_policy",
+      ...(preservedCap !== undefined
+        ? { maxConcurrentTurns: preservedCap }
+        : {}),
     };
   } else {
     delete nextPolicies["acp:antigravity"];
@@ -5184,6 +5218,17 @@ function readAutoCompactionRules(
 }
 
 /**
+ * `[models] provider_automation_default` scalar. Additive key with no legacy
+ * shape: an unrecognized or wrong-typed value is ignored without discarding
+ * sibling keys in `[models]`.
+ */
+function readProviderAutomationGlobalDefault(
+  value: TomlScalar | undefined,
+): ProviderAutomationGlobalDefaultMode | undefined {
+  return isProviderAutomationGlobalDefaultMode(value) ? value : undefined;
+}
+
+/**
  * `[[models.provider_automation_policies]]` rows. A new key with no legacy
  * shape: a malformed row is skipped, never the section.
  */
@@ -5212,6 +5257,9 @@ function readProviderAutomationPolicies(
       {
         provider: item.provider,
         mode: item.mode,
+        ...(item.max_concurrent_turns !== undefined
+          ? { maxConcurrentTurns: item.max_concurrent_turns }
+          : {}),
         ...(attestation ? { attestation } : {}),
       },
     ];

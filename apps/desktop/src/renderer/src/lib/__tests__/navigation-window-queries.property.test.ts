@@ -623,6 +623,63 @@ const workingStateChange = (index: number): AgentEvent => ({ backend: "codex", n
   params: { worktreePath: `/checkout/${index}`, fetchedAt: 1, gitWorkingState: null },
 } });
 
+async function checkScopedEnrichmentContinuation(paginated: boolean, noticeMatches: boolean) {
+  const peer = { scope: "remote", instanceId: "peer" } as const;
+  const cursorDispatched = deferred<void>();
+  const release = deferred<void>();
+  let generation = "before";
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const observed = generation;
+    if (sent.cursor && observed === "before") {
+      cursorDispatched.resolve();
+      await release.promise;
+    }
+    if (sent.federationTarget?.scope === "remote") {
+      return { ...checkoutPage(observed, 0, 1, 1), remoteOwner: { instanceId: peer.instanceId, instanceLabel: "Peer" } };
+    }
+    const start = sent.cursor ? Number(sent.cursor) : 0;
+    const result = checkoutPage(observed, start, paginated && observed === "before" ? 1 : 2, paginated ? 2 : 1);
+    return { ...result, metadataDependencies: { version: 1 as const,
+      threadKeys: [navigationIdentityKey({ backend: "codex", threadId: "thread-0" }),
+        ...(paginated ? [navigationIdentityKey({ backend: "codex", threadId: "thread-1" })] : [])], prKeys: [] } };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([
+      ["project", checkoutDirectoryRequest],
+      ["peer", { ...checkoutDirectoryRequest, inventory: "owner", federationTarget: peer }],
+    ]));
+    await queries.refresh();
+    read.mockClear();
+    const more = paginated ? queries.loadMore("project") : Promise.resolve();
+    if (paginated) await cursorDispatched.promise;
+    generation = "after";
+    // The peer has the same thread id as a local row. Only the local owner is
+    // publishing, and the local continuation may already contain an old chip.
+    const threadId = noticeMatches ? `thread-${Number(paginated)}` : "other-thread";
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: {
+      method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: [{ backend: "codex", threadId }] },
+    } });
+    const refreshed = queries.refresh(undefined, undefined, true);
+    release.resolve();
+    await Promise.all([more, refreshed]);
+    const published = queries.getSnapshot().resources;
+    expect(published.get("peer")?.state.page?.generation).toBe("before");
+    expect(published.get("project")?.state.page).toMatchObject({ generation: noticeMatches ? "after" : "before",
+      complete: true, entries: Array.from({ length: paginated ? 2 : 1 }, (_, index) =>
+        ({ row: { id: `thread-${index}`, rowRevision: noticeMatches ? "after" : "before" } })) });
+    expect(read.mock.calls.filter(([request]) => !request.cursor)).toHaveLength(Number(noticeMatches));
+  } finally { release.resolve(); queries.dispose(); }
+}
+
+it("fences a continuation when enrichment changes an off-page row without refreshing another owner", async () => {
+  await checkScopedEnrichmentContinuation(true, true);
+});
+
+it("uses the complete row population to scope sidebar enrichment across reads", async () => {
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), checkScopedEnrichmentContinuation), { numRuns: 5 });
+});
+
 async function checkExpiredFencedRefresh(visibleRows: number, firstPageRows: number) {
   const cursorDispatched = deferred<void>();
   const expireCursor = deferred<void>();

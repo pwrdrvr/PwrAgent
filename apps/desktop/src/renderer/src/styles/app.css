@@ -19864,6 +19864,24 @@ button.stack-display__thread,
   max-width: 320px;
 }
 
+.settings-concurrency-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-concurrency-cap__input {
+  width: 112px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-concurrency-cap__clear {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .settings-input--multiline {
   height: auto;
   min-height: 64px;
@@ -30763,30 +30781,33 @@ button.stack-display__thread,
   min-height: 0;
 }
 
-/* A locked thread. Everything in the primary column dims together (the
-   transcript, banners, and the composer, which the lock also disables) and
-   the lock card sits centered over it. Opacity only: a filter would make each
-   dimmed pane a containing block for its fixed-position descendants. */
-.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot),
+/* A locked thread. The transcript, banners, terminal panels, and the composer
+   (which the lock also disables) dim together behind the lock card. The
+   column's own overlays (`.thread-todo-stack`, `.thread-find`) stay undimmed
+   above it so the operator can still search the transcript and read or
+   dispatch to-dos (such as a handoff to a new thread). Opacity only: a filter
+   would make each dimmed pane a containing block for its fixed-position
+   descendants. */
+.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot):not(.thread-todo-stack):not(.thread-find),
 .thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
   opacity: 0.45;
 }
 
 /* The column's own overlays (`.thread-todo-stack`, `.thread-find`) outrank
-   `.context-rail` beside it. Isolating a locked column keeps
-   them, and the lock layer, inside it, so the lock layer can top them
-   without also covering the rail's flyout. */
+   `.context-rail` beside it. Isolating a locked column keeps them, and the
+   lock layer, inside it, so none of them cover the rail's flyout. */
 .thread-view__primary--locked {
   isolation: isolate;
 }
 
 /* Pointer-transparent, so the transcript under the dim still scrolls and
-   selects; only the card takes the pointer. Above every overlay in the
-   column: an open to-do card once painted over the card at 45% opacity. */
+   selects; only the card takes the pointer. Above the transcript and composer
+   (`.transcript-list__scroll-bottom` is 3), below the column's own undimmed
+   overlays (`.thread-todo-stack` is 29, `.thread-find` is 30). */
 .thread-lock-layer {
   position: absolute;
   inset: 0;
-  z-index: 31;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -51300,6 +51321,16 @@ button.details-row {
   color: var(--status-warning-text);
 }
 
+/* The send waits for a per-provider concurrency slot to open. */
+.composer__queued--waiting-slot {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.composer__queued--waiting-slot .composer__queued-label {
+  color: var(--accent-bright);
+}
+
 .composer__queued-pause-glyph {
   flex: none;
 }
@@ -57228,12 +57259,81 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__option:focus-visible,
+.model-settings__context-chip--1m:focus-visible,
 .model-settings__disclosure:focus-visible,
 .model-settings__reset:focus-visible,
 .model-settings__effort-default:focus-visible,
 .model-settings__speed-option:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.model-settings__option-pair {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-radius: 6px;
+}
+
+.model-settings__option-pair.is-selected {
+  background: var(--bg-row-active);
+}
+
+.model-settings__option--paired-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 2px;
+}
+
+.model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"] {
+  background: transparent;
+}
+
+.model-settings__context-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.model-settings__option--paired-main .model-settings__context-chip {
+  margin-left: auto;
+}
+
+.model-settings__context-chip--1m {
+  cursor: pointer;
+}
+
+.model-settings__context-chip--1m:hover:not([aria-disabled="true"]),
+.model-settings__context-chip--1m:focus-visible:not([aria-disabled="true"]),
+.model-settings__option--paired-main:hover:not([aria-disabled="true"]) .model-settings__context-chip {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.model-settings__context-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-weight: 600;
+}
+
+.model-settings__context-chip--1m[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
 }
 
 .model-settings__option[aria-disabled="true"] {
@@ -58113,6 +58213,63 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--hash-references {
   right: auto;
   width: min(100%, 440px);
+  overflow: hidden;
+}
+
+.composer__hash-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.composer__hash-picker-label {
+  font-weight: 500;
+}
+
+.composer__hash-picker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.composer__hash-picker-toggle-option {
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.composer__hash-picker-toggle-option:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.composer__hash-picker-toggle-option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.composer__hash-picker-toggle-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .composer__autocomplete--emoji {

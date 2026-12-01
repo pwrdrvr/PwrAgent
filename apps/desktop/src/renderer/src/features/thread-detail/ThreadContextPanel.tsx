@@ -157,7 +157,7 @@ type ThreadContextPanelProps = {
     threadKey: string;
     projectKey?: string;
     projectOwner?: FederationRemoteTarget;
-    onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+    onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
     reviewSetup?: ThreadTodoReviewSetup;
     onDoHere?: (todo: ThreadTodo, options?: ThreadTodoDoHereOptions) => void;
     /** Answers a question in this thread through its composer. */

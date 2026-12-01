@@ -140,7 +140,13 @@ async function assertChildPlacement(options: {
   parentLocation: "same" | "elsewhere" | "unknown";
   staleProject: boolean;
   syntheticKey: boolean;
+  directoryCollapsed?: boolean;
+  hasPinnedRoot?: boolean;
+  nestedParent?: boolean;
 }): Promise<void> {
+  const directoryCollapsed = options.directoryCollapsed ?? true;
+  const hasPinnedRoot = options.hasPinnedRoot ?? true;
+  const nestedParent = options.nestedParent ?? false;
   const temp = createTempStateDb("pwragent-child-visibility-");
   const db = StateDb.open(temp.dbPath);
   const store = new SqliteOverlayStore(db);
@@ -152,29 +158,46 @@ async function assertChildPlacement(options: {
     id: "existing-root", source: "codex", title: "Existing root", titleSource: "explicit",
     linkedDirectories: [{ id: directoryPath, kind: "local", label: "project", path: directoryPath }],
   };
+  const grandparent: AppServerThreadSummary = {
+    ...pinned, id: "grandparent", title: "Grandparent",
+    linkedDirectories: [{ id: parentPath, kind: "local", label: "parent project", path: parentPath }],
+  };
   const parent: AppServerThreadSummary = {
     ...pinned, id: "parent", title: "Parent",
+    ...(nestedParent ? { parentThreadId: grandparent.id, parentThreadBackend: "codex" as const } : {}),
     linkedDirectories: [{ id: parentPath, kind: "local", label: "parent project", path: parentPath }],
   };
   const knownParent = options.parentLocation !== "unknown";
+  const allThreads = knownParent
+    ? (nestedParent ? [pinned, grandparent, parent] : [pinned, parent])
+    : [pinned];
   const registry = createDesktopBackendRegistry({
-    codexClient: new MockBackendClient({ threads: knownParent ? [pinned, parent] : [pinned] }),
+    codexClient: new MockBackendClient({ threads: allThreads }),
     overlayStore: store,
   });
   try {
-    if (!options.staleProject) {
+    if (!options.staleProject && hasPinnedRoot) {
       await store.setThreadPin({ backend: "codex", threadId: pinned.id, pinnedRank: "1024" });
     }
+    if (knownParent && nestedParent) {
+      await store.setThreadParent({ backend: "codex", threadId: parent.id, parentThreadId: grandparent.id, parentThreadBackend: "codex" });
+      await store.addLinkedDirectory({ backend: "codex", threadId: grandparent.id, directory: grandparent.linkedDirectories[0]! });
+    }
     // An index can predate both the first pin and the arrival of a parent.
-    const listed = knownParent && !options.staleProject ? [pinned, parent] : [pinned];
+    const listed = knownParent && !options.staleProject ? allThreads : [pinned];
     registry.rememberNavigationVisibilityIndex(store.readNavigationQueryIndex({ backend: "all", threads: listed }));
-    await store.setThreadPin({ backend: "codex", threadId: pinned.id, pinnedRank: "1024" });
-    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: true });
+    if (hasPinnedRoot) {
+      await store.setThreadPin({ backend: "codex", threadId: pinned.id, pinnedRank: "1024" });
+    }
+    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: directoryCollapsed });
     // An attachment alone cannot prove that an unobserved parent's primary
     // checkout is in another project.
     await store.addLinkedDirectory({ backend: "codex", threadId: parent.id, directory: parent.linkedDirectories[0]! });
     if (knownParent) {
       await store.setSubthreadsCollapsed({ backend: "codex", parentThreadId: parent.id, collapsed: true });
+      if (nestedParent) {
+        await store.setSubthreadsCollapsed({ backend: "codex", parentThreadId: grandparent.id, collapsed: true });
+      }
     }
     if (options.parentLocation === "elsewhere") {
       // A provider observation can establish the parent's primary checkout
@@ -187,13 +210,26 @@ async function assertChildPlacement(options: {
     });
     const child = await store.getThreadOverlayState({ backend: "codex", threadId: result.threadId });
     const parentOverlay = await store.getThreadOverlayState({ backend: "codex", threadId: parent.id });
-    const current = store.readNavigationQueryIndex({ backend: "all", threads: knownParent ? [pinned, parent] : [pinned] });
+    const grandparentOverlay = nestedParent
+      ? await store.getThreadOverlayState({ backend: "codex", threadId: grandparent.id })
+      : undefined;
+    const current = store.readNavigationQueryIndex({ backend: "all", threads: allThreads });
     const parentRendersHere = current.directories.find((directory) => directory.key === directoryKey)
       ?.threadKeys.includes("codex:parent");
     expect(child?.parentThreadId).toBe(parent.id);
-    expect(Boolean(child?.pinnedRank)).toBe(knownParent && !parentRendersHere);
-    expect(Boolean(parentOverlay?.pinnedRank)).toBe(Boolean(parentRendersHere));
-    if (parentRendersHere) expect(parentOverlay?.subthreadsCollapsed).toBe(false);
+    if (directoryCollapsed) {
+      expect(Boolean(child?.pinnedRank)).toBe(knownParent && !parentRendersHere);
+      const topOverlay = nestedParent ? grandparentOverlay : parentOverlay;
+      expect(Boolean(topOverlay?.pinnedRank)).toBe(Boolean(parentRendersHere));
+    } else {
+      expect(child?.pinnedRank).toBeUndefined();
+      expect(parentOverlay?.pinnedRank).toBeUndefined();
+      expect(grandparentOverlay?.pinnedRank).toBeUndefined();
+    }
+    if (parentRendersHere) {
+      expect(parentOverlay?.subthreadsCollapsed).toBe(false);
+      if (nestedParent) expect(grandparentOverlay?.subthreadsCollapsed).toBe(false);
+    }
   } finally {
     await registry.close();
     db.close();
@@ -209,10 +245,29 @@ it("reveals a newly observed parent without pinning its nested child", async () 
   await assertChildPlacement({ parentLocation: "same", staleProject: true, syntheticKey: false });
 });
 
+it("uncollapses a collapsed parent tray when a child starts in an expanded directory", async () => {
+  await assertChildPlacement({
+    parentLocation: "same", staleProject: false, syntheticKey: false, directoryCollapsed: false, hasPinnedRoot: true,
+  });
+});
+
+it("uncollapses a collapsed parent tray in an expanded directory with no pinned roots", async () => {
+  await assertChildPlacement({
+    parentLocation: "same", staleProject: false, syntheticKey: false, directoryCollapsed: false, hasPinnedRoot: false,
+  });
+});
+
+it("uncollapses a collapsed intermediate parent when a grandchild starts", async () => {
+  await assertChildPlacement({
+    parentLocation: "same", staleProject: false, syntheticKey: false, directoryCollapsed: false, hasPinnedRoot: true, nestedParent: true,
+  });
+});
+
 it("pins a child only when the owner can establish it renders outside its parent's project", async () => {
   await fc.assert(fc.asyncProperty(
-    fc.constantFrom("same" as const, "elsewhere" as const, "unknown" as const), fc.boolean(), fc.boolean(),
-    (parentLocation, staleProject, syntheticKey) => assertChildPlacement({ parentLocation, staleProject, syntheticKey }),
+    fc.constantFrom("same" as const, "elsewhere" as const, "unknown" as const), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(),
+    (parentLocation, staleProject, syntheticKey, directoryCollapsed, hasPinnedRoot) =>
+      assertChildPlacement({ parentLocation, staleProject, syntheticKey, directoryCollapsed, hasPinnedRoot }),
   ), { numRuns: 8 });
 });
 

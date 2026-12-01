@@ -1825,22 +1825,14 @@ function SettingsSectionBody(props: {
       onSaveAutoCompaction={async (autoCompaction) => {
         return await props.settings.writeConfig({ models: { autoCompaction } });
       }}
+      onSaveProviderAutomationDefault={async (providerAutomationDefault) => {
+        return await props.settings.writeConfig({
+          models: { providerAutomationDefault },
+        });
+      }}
       onSaveProviderAutomationPolicies={async (providerAutomationPolicies) => {
         return await props.settings.writeConfig({
           models: { providerAutomationPolicies },
-        });
-      }}
-      onSaveAntigravityCompliance={async (update) => {
-        return await props.settings.writeConfig({
-          acpAgents: {
-            antigravity: {
-              automationRestrictionDisabled: update.automationRestrictionDisabled,
-              apiBillingAttestation: update.apiBillingAttestation,
-            },
-          },
-          ...(update.policies
-            ? { models: { providerAutomationPolicies: update.policies } }
-            : {}),
         });
       }}
       onSaveUsageAccountGroups={async (usageAccountGroups) => {

@@ -1,15 +1,19 @@
 import {
   ProviderAutomationRestrictedError,
+  buildProviderAutomationStatus,
   evaluateProviderAutomationPolicy,
   type ProviderAutomationConditionalRuleHook,
 } from "@pwragent/owner-core/provider-automation-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopProviderAutomationStatus,
+  DesktopProviderConcurrencyStatus,
+  ProviderAutomationGlobalDefaultMode,
   ProviderAutomationPolicyEvaluation,
   ProviderAutomationPolicyTable,
   ProviderInvocationCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
+import { normalizeMaxConcurrentTurns } from "@pwragent/shared/provider-automation-policy";
 import {
   getProviderAutomationConditionalRule,
   registerProviderAutomationConditionalRule,
@@ -18,11 +22,55 @@ import {
 let providerAutomationPoliciesResolver:
   | (() => ProviderAutomationPolicyTable | undefined)
   | undefined;
+let providerAutomationGlobalDefaultResolver:
+  | (() => ProviderAutomationGlobalDefaultMode | undefined)
+  | undefined;
+
+let providerConcurrencyStatusResolver:
+  | ((provider: AppServerBackendKind) => DesktopProviderConcurrencyStatus | undefined)
+  | undefined;
 
 export function setProviderAutomationPoliciesResolver(
   resolver: (() => ProviderAutomationPolicyTable | undefined) | undefined,
 ): void {
   providerAutomationPoliciesResolver = resolver;
+}
+
+export function setProviderConcurrencyStatusResolver(
+  resolver:
+    | ((provider: AppServerBackendKind) => DesktopProviderConcurrencyStatus | undefined)
+    | undefined,
+): void {
+  providerConcurrencyStatusResolver = resolver;
+}
+
+export function resolveDesktopProviderConcurrencyStatus(
+  provider: AppServerBackendKind,
+  policies?: ProviderAutomationPolicyTable,
+): DesktopProviderConcurrencyStatus {
+  const live = providerConcurrencyStatusResolver?.(provider);
+  const resolvedPolicies =
+    policies ?? providerAutomationPoliciesResolver?.() ?? {};
+  const configuredCap =
+    normalizeMaxConcurrentTurns(resolvedPolicies[provider]?.maxConcurrentTurns) ?? null;
+  if (live) {
+    return {
+      inFlightCount: live.inFlightCount,
+      queuedCount: live.queuedCount,
+      effectiveCap: configuredCap,
+    };
+  }
+  return {
+    inFlightCount: 0,
+    queuedCount: 0,
+    effectiveCap: configuredCap,
+  };
+}
+
+export function setProviderAutomationGlobalDefaultResolver(
+  resolver: (() => ProviderAutomationGlobalDefaultMode | undefined) | undefined,
+): void {
+  providerAutomationGlobalDefaultResolver = resolver;
 }
 
 export {
@@ -37,15 +85,19 @@ export {
 
 /**
  * Single authoritative main-process evaluator for per-provider automated
- * invocation restrictions. Reads the live config-store policy table and any
- * registered provider-specific conditional rule hook.
+ * invocation restrictions. Reads the live config-store global default, policy
+ * table, and any registered provider-specific conditional rule hook.
  */
 export function evaluateDesktopProviderAutomationPolicy(params: {
   provider: AppServerBackendKind;
   callerOrigin: ProviderInvocationCallerOrigin;
+  globalDefault?: ProviderAutomationGlobalDefaultMode;
   policies?: ProviderAutomationPolicyTable;
   conditionalRule?: ProviderAutomationConditionalRuleHook;
 }): ProviderAutomationPolicyEvaluation {
+  const globalDefault =
+    params.globalDefault
+    ?? providerAutomationGlobalDefaultResolver?.();
   const policies =
     params.policies
     ?? providerAutomationPoliciesResolver?.()
@@ -56,6 +108,7 @@ export function evaluateDesktopProviderAutomationPolicy(params: {
   return evaluateProviderAutomationPolicy({
     provider: params.provider,
     callerOrigin: params.callerOrigin,
+    globalDefault,
     policies,
     conditionalRule,
   });
@@ -64,6 +117,7 @@ export function evaluateDesktopProviderAutomationPolicy(params: {
 export function assertDesktopProviderAutomationAllowed(params: {
   provider: AppServerBackendKind;
   callerOrigin: ProviderInvocationCallerOrigin;
+  globalDefault?: ProviderAutomationGlobalDefaultMode;
   policies?: ProviderAutomationPolicyTable;
   conditionalRule?: ProviderAutomationConditionalRuleHook;
 }): ProviderAutomationPolicyEvaluation {
@@ -77,20 +131,17 @@ export function assertDesktopProviderAutomationAllowed(params: {
 export function resolveDesktopProviderAutomationStatus(
   provider: AppServerBackendKind,
   policies?: ProviderAutomationPolicyTable,
+  globalDefault?: ProviderAutomationGlobalDefaultMode,
 ): DesktopProviderAutomationStatus {
-  const evaluation = evaluateDesktopProviderAutomationPolicy({
+  const resolvedPolicies = policies ?? providerAutomationPoliciesResolver?.() ?? {};
+  return buildProviderAutomationStatus({
     provider,
-    callerOrigin: "automation",
-    policies,
+    globalDefault: globalDefault ?? providerAutomationGlobalDefaultResolver?.(),
+    policies: resolvedPolicies,
+    conditionalRule: getProviderAutomationConditionalRule(provider),
+    concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+      provider,
+      resolvedPolicies,
+    ),
   });
-  return {
-    provider,
-    configuredMode: evaluation.configuredMode,
-    effectiveDecision: evaluation.decision,
-    source:
-      evaluation.source === "operator_caller" ? "default" : evaluation.source,
-    ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-    ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
-    ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
-  };
 }

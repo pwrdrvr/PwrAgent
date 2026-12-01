@@ -8,11 +8,17 @@ import type {
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
 import {
   buildTodoNavigatorIntent,
+  buildTodoStartingIntent,
+  buildTodoStartingText,
   createEmptyTodoNavigatorState,
+  filterActionableTodos,
   reconcileTodoNavigatorSelection,
   resolveTodoCallbackTarget,
+  startingLaunchesList,
   stepTodoNavigator,
   updateTodoNavigatorDraft,
+  type MessagingTodoLaunchRecord,
+  type MessagingTodoLaunchStatus,
   type MessagingTodoNavigatorState,
 } from "../messaging/core/messaging-todo-navigator";
 
@@ -311,6 +317,116 @@ describe("messaging todo navigator properties", () => {
             }
           } else {
             expect(resolved.stale).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("enforces launch-state invariants: excludes starting cards from actionable count, never offers blind Start on unknown outcome, and strips buttons on zero-pending starting intent", () => {
+    const launchStatusArb = fc.constantFrom<MessagingTodoLaunchStatus | "pending">(
+      "pending",
+      "starting",
+      "failed",
+      "unknown",
+    );
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(fc.string({ minLength: 1, maxLength: 10 }), {
+          minLength: 1,
+          maxLength: 8,
+          size: "max",
+        }),
+        fc.array(launchStatusArb, { minLength: 8, maxLength: 8, size: "max" }),
+        fc.integer({ min: 1, max: 16 }),
+        fc.integer({ min: 14, max: 64 }),
+        (ids, statuses, maxActions, maxLabelLength) => {
+          const openTodos = ids.map((id) =>
+            makeTodo(id, { type: "start_thread", prompt: `Run ${id}` }, `Task ${id}`),
+          );
+          const launches = new Map<string, MessagingTodoLaunchRecord>();
+          ids.forEach((id, index) => {
+            const status = statuses[index % statuses.length]!;
+            if (status !== "pending") {
+              launches.set(id, {
+                todoId: id,
+                title: `Task ${id}`,
+                status,
+                operationId: `thread-todo:${id}:op`,
+                startedAt: 1_000 + index,
+                actorId: "actor-1",
+                ...(status === "failed" || status === "unknown"
+                  ? { error: `err-${id}` }
+                  : {}),
+              });
+            }
+          });
+
+          const actionable = filterActionableTodos(openTodos, launches);
+          const starting = startingLaunchesList(launches);
+          // Partition invariant: actionable + starting === openTodos (disjoint & exhaustive).
+          expect(actionable.length + starting.length).toBe(openTodos.length);
+          const startingIds = new Set(starting.map((entry) => entry.todoId));
+          for (const todo of actionable) {
+            expect(startingIds.has(todo.id)).toBe(false);
+          }
+
+          const profile: MessagingCapabilityProfile = {
+            ...PERMISSIVE_CAPABILITY_PROFILE,
+            actions: {
+              ...PERMISSIVE_CAPABILITY_PROFILE.actions!,
+              maxActions,
+              maxLabelLength,
+            },
+          };
+
+          if (actionable.length === 0) {
+            const text = buildTodoStartingText({
+              startedTitle: starting[0]!.title,
+              otherStartingTitles: starting.slice(1).map((entry) => entry.title),
+            });
+            const intent = buildTodoStartingIntent({
+              id: "todo-starting:1",
+              binding: {
+                ...makeBinding(),
+                todoSurface: { channel: "telegram", id: "msg-1" },
+                pinnedTodoSurface: { channel: "telegram", id: "msg-1" },
+              },
+              createdAt: 2_000,
+              text,
+              mode: "update",
+            });
+            expect(intent.text).toContain(`Starting thread: ${starting[0]!.title}`);
+            expect(intent.actions ?? []).toEqual([]);
+            expect(intent.delivery?.replaceMarkup).toBe(true);
+            return;
+          }
+
+          const selected = actionable[0]!;
+          const selectedLaunch = launches.get(selected.id);
+          const intent = buildTodoNavigatorIntent({
+            id: "todo-nav:launch",
+            binding: makeBinding(),
+            todo: selected,
+            index: 0,
+            total: actionable.length,
+            launchState: selectedLaunch,
+            startingLaunches: starting,
+            capabilityProfile: profile,
+            createdAt: 2_000,
+          });
+          const actions = intent.actions ?? [];
+          expect(actions.length).toBeLessThanOrEqual(maxActions);
+          for (const action of actions) {
+            expect(action.label.length).toBeLessThanOrEqual(maxLabelLength);
+          }
+          if (selectedLaunch?.status === "unknown") {
+            expect(actions.some((action) => action.id === "todo:dispatch:start_thread")).toBe(false);
+            expect(actions[0]?.id).toBe("todo:reconcile:start_thread");
+          } else if (selectedLaunch?.status === "failed") {
+            expect(actions[0]?.id).toBe("todo:dispatch:start_thread");
+            expect(actions[0]?.label).toBe("Retry start");
           }
         },
       ),

@@ -37,7 +37,9 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import type { AntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
 import {
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
@@ -360,6 +362,14 @@ export function providerDependencyFingerprint(params: {
       schemaVersion: CONFIG_STORE_DURABLE_SCHEMA_VERSION,
     }))
     .digest("hex");
+}
+
+export function resolveProviderAutomationGlobalDefault(
+  models: ConfigDomainMap["models"],
+): ProviderAutomationGlobalDefaultMode {
+  return normalizeProviderAutomationGlobalDefault(
+    models.providerAutomationDefault,
+  );
 }
 
 export function resolveProviderAutomationPolicies(

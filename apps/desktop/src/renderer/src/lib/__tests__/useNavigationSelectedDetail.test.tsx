@@ -65,6 +65,29 @@ it("keeps composer configuration ready while independent history pages load", as
   unmount();
 });
 
+it.each([false, true])("keeps selected configuration ready through unrelated sidebar enrichment (peer: %s)", async (remote) => {
+  let listener: ((event: AgentEvent) => void) | undefined;
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>().mockResolvedValue(detail("initial"));
+  const api: DesktopApi = { getNavigationSelectedDetail: read, onAgentEvent: (callback) => { listener = callback; return () => {}; } };
+  const target = remote ? { scope: "remote" as const, instanceId: "owner" } : undefined;
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref, federationTarget: target }));
+  await waitFor(() => expect(result.current.state?.readiness).toBe("ready"));
+  const notice = (threadId: string): AgentEvent => {
+    const rows = [{ backend: "codex" as const, threadId }];
+    return { backend: "codex", federationTarget: target,
+      notification: remote ? { method: "navigation/invalidated", params: {
+        sourceMethod: "navigation/sidebarEnrichment/updated", sidebarEnrichmentRows: rows,
+      } } : { method: "navigation/sidebarEnrichment/updated", params: { sidebarEnrichmentRows: rows } } };
+  };
+  act(() => listener!(notice("another-thread")));
+  expect(result.current.state?.readiness).toBe("ready");
+  expect(read).toHaveBeenCalledOnce();
+  act(() => listener!(notice(ref.threadId)));
+  expect(result.current.state?.readiness).toBe("loading");
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  unmount();
+});
+
 it("revalidates exact workspace configuration after an owner handoff event", async () => {
   let listener: ((event: AgentEvent) => void) | undefined;
   const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()

@@ -3,8 +3,7 @@ import type { ProviderAutomationConditionalRuleHook } from "@pwragent/owner-core
 
 /**
  * Process-wide registry of provider-specific conditional automation policy
- * hooks (such as Antigravity's plan/auth detection & attestation check in
- * PWR-271). Kept separate from `desktop-settings-service.ts` so both the
+ * hooks. Kept separate from `desktop-settings-service.ts` so both the
  * snapshot builder and the main-process policy evaluator can read hooks
  * without forming an import cycle.
  */

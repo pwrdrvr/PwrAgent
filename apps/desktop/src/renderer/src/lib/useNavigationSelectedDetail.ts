@@ -13,6 +13,7 @@ import {
 import { isThreadPendingWakeInvalidation } from "@pwragent/shared/contracts/thread-pending-wakes";
 import type { DesktopApi } from "./desktop-api";
 import { applyNavigationThreadEvent } from "./navigation-thread-event";
+import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import {
   applyNavigationSelectedDetail,
@@ -258,6 +259,12 @@ export function useNavigationSelectedDetail(params: {
         return;
       }
       if (!selected || eventOwner !== selectedOwner) return;
+      const sidebarEnrichment = notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+        || (notification.method === "navigation/invalidated" && notification.params.sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD);
+      if (sidebarEnrichment) {
+        const changed = readNavigationSidebarEnrichmentRows(notification.params.sidebarEnrichmentRows);
+        if (changed && !changed.some((row) => row.backend === selected.backend && row.threadId === selected.threadId)) return;
+      }
       if (notification.method === "pullRequest/status/updated"
         && (typeof notification.params.prKey !== "string" || !pullRequestKeysRef.current.has(notification.params.prKey))) return;
       const currentThread = currentRef.current?.detail?.thread;

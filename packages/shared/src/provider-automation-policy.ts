@@ -5,19 +5,51 @@ import type {
 } from "./contracts/normalized-app-server";
 
 /**
- * Per-provider automated invocation restriction modes stored in
+ * Global default automated dispatch modes stored in
+ * `[models] provider_automation_default`.
+ *
+ * - `"allow"`: allow agent handoffs, cross-thread messages/steering, and
+ *   background monitors/reviews/automations unless restricted by a per-provider
+ *   override or conditional provider rule. This is the shipped default.
+ * - `"require_human_for_agent_dispatch"`: redirect agent-initiated handoffs,
+ *   cross-thread messages, and active-turn steering into To-do cards waiting
+ *   for a direct operator click, while allowing background monitors, managed
+ *   reviews, Research workers, scheduled automations, PR auto-dispatch, and
+ *   Factory runs (subject to any provider rule).
+ * - `"require_human_dispatch"`: redirect agent handoffs/messages/steering to
+ *   To-do cards and block all background automated runs.
+ */
+export const PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES = [
+  "allow",
+  "require_human_for_agent_dispatch",
+  "require_human_dispatch",
+] as const;
+
+export type ProviderAutomationGlobalDefaultMode =
+  (typeof PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES)[number];
+
+export const PROVIDER_AUTOMATION_GLOBAL_DEFAULT: ProviderAutomationGlobalDefaultMode =
+  "allow";
+
+/**
+ * Per-provider automated dispatch policy modes stored in
  * `[[models.provider_automation_policies]]`.
  *
- * - `"inherit_policy"`: defer to the provider's built-in / conditional default
- *   policy rule (such as Antigravity's plan/auth rule in PWR-271).
- * - `"require_human_dispatch"`: block automated/agent-initiated invocations and
- *   redirect supported agent handoffs/messages into To-Do cards requiring a
- *   direct operator click.
+ * - `"inherit_policy"`: follow the global default and the provider's built-in /
+ *   conditional policy rule.
+ * - `"require_human_for_agent_dispatch"`: redirect agent handoffs, cross-thread
+ *   messages, and active-turn steering into To-do cards requiring an operator
+ *   click, while still allowing background monitors, reviews, Research workers,
+ *   and automations (unless an enforced provider rule restricts them).
+ * - `"require_human_dispatch"`: block all automated/agent-initiated invocations
+ *   and redirect supported agent handoffs/messages/steering into To-do cards
+ *   requiring a direct operator click.
  * - `"allow"`: allow automated/agent-initiated invocations (subject to any
  *   conditional provider rule that enforces attestation).
  */
 export const PROVIDER_AUTOMATION_POLICY_MODES = [
   "inherit_policy",
+  "require_human_for_agent_dispatch",
   "require_human_dispatch",
   "allow",
 ] as const;
@@ -46,6 +78,11 @@ export type DesktopProviderAutomationPolicyEntry = {
   provider: AppServerBackendKind;
   /** Operator-configured policy mode for automated invocations. */
   mode: ProviderAutomationPolicyMode;
+  /**
+   * Optional per-provider concurrent in-flight turn cap on this owning
+   * instance. `null` or omitted = unlimited; `0` = hold all new turns.
+   */
+  maxConcurrentTurns?: number | null;
   /** Optional provider-specific attestation metadata. */
   attestation?: ProviderAutomationAttestation;
 };
@@ -81,6 +118,7 @@ export type ProviderAutomationPolicyDecisionKind =
 export type ProviderAutomationPolicySource =
   | "operator_caller"
   | "operator_override"
+  | "global_default"
   | "provider_rule"
   | "default";
 
@@ -95,6 +133,15 @@ export type ProviderAutomationPolicyEvaluation = {
   attestation?: ProviderAutomationAttestation;
 };
 
+export type DesktopProviderConcurrencyStatus = {
+  /** Currently active in-flight turns on this owning instance for the provider. */
+  inFlightCount: number;
+  /** Currently held/waiting turns in the provider's concurrency wait queue. */
+  queuedCount: number;
+  /** Effective concurrent in-flight turn cap (`null` = unlimited). */
+  effectiveCap: number | null;
+};
+
 /**
  * Snapshot summary of a provider's effective automation policy for automated
  * callers, computed by the main process for Settings UI display.
@@ -102,15 +149,57 @@ export type ProviderAutomationPolicyEvaluation = {
 export type DesktopProviderAutomationStatus = {
   provider: AppServerBackendKind;
   configuredMode: ProviderAutomationPolicyMode;
+  /** Effective decision for background automation callers (monitors, reviews, Research, automations, Factory). */
   effectiveDecision: ProviderAutomationPolicyDecisionKind;
+  /** Effective decision for agent-initiated handoffs, cross-thread messages, and steering. */
+  agentDispatchDecision?: ProviderAutomationPolicyDecisionKind;
+  /** Source governing `agentDispatchDecision`. */
+  agentDispatchSource?: Exclude<ProviderAutomationPolicySource, "operator_caller">;
+  /** Reason explaining `agentDispatchDecision` when restricted. */
+  agentDispatchReason?: string;
   source: Exclude<ProviderAutomationPolicySource, "operator_caller">;
   reason?: string;
   ruleId?: string;
   attestation?: ProviderAutomationAttestation;
+  /** Live in-flight turn count for this provider on this owning instance. */
+  inFlightCount?: number;
+  /** Live waiting turn count in this provider's concurrency wait queue. */
+  queuedCount?: number;
+  /** Effective concurrent in-flight turn cap (`null` = unlimited). */
+  effectiveCap?: number | null;
+};
+
+/**
+ * Wait-state metadata for a thread turn held by a provider's concurrency cap.
+ */
+export type ProviderConcurrencyWaitState = {
+  provider: AppServerBackendKind;
+  inFlightCount: number;
+  effectiveCap: number;
+  position: number;
+  tier: "interactive" | "background";
+  canStartNow: boolean;
 };
 
 export const PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE =
   "provider_automation_restricted" as const;
+
+export function isProviderAutomationGlobalDefaultMode(
+  value: unknown,
+): value is ProviderAutomationGlobalDefaultMode {
+  return (
+    typeof value === "string"
+    && (PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeProviderAutomationGlobalDefault(
+  value: unknown,
+): ProviderAutomationGlobalDefaultMode {
+  return isProviderAutomationGlobalDefaultMode(value)
+    ? value
+    : PROVIDER_AUTOMATION_GLOBAL_DEFAULT;
+}
 
 export function isProviderAutomationPolicyMode(
   value: unknown,
@@ -125,6 +214,16 @@ export function isOperatorCallerOrigin(
   origin: ProviderInvocationCallerOrigin,
 ): boolean {
   return origin === "operator" || origin === "federated_operator";
+}
+
+/**
+ * Agent-initiated thread orchestration callers (handoffs, cross-thread messages,
+ * and active-turn steering) that redirect into operator-dispatched To-do cards.
+ */
+export function isAgentDispatchCallerOrigin(
+  origin: ProviderInvocationCallerOrigin,
+): boolean {
+  return origin === "agent" || origin === "federated_agent";
 }
 
 export function resolveFederatedCallerOrigin(
@@ -188,6 +287,15 @@ export function normalizeProviderAutomationAttestation(
   };
 }
 
+export function normalizeMaxConcurrentTurns(
+  value: unknown,
+): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+}
+
 export function normalizeProviderAutomationPolicyEntry(
   value: unknown,
 ): DesktopProviderAutomationPolicyEntry | undefined {
@@ -200,13 +308,21 @@ export function normalizeProviderAutomationPolicyEntry(
   if (!providerRaw || !isAppServerBackendKind(providerRaw)) {
     return undefined;
   }
-  if (!isProviderAutomationPolicyMode(raw.mode)) {
+  const mode =
+    raw.mode === undefined
+      ? PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+      : isProviderAutomationPolicyMode(raw.mode)
+        ? raw.mode
+        : undefined;
+  if (!mode) {
     return undefined;
   }
+  const maxConcurrentTurns = normalizeMaxConcurrentTurns(raw.maxConcurrentTurns);
   const attestation = normalizeProviderAutomationAttestation(raw.attestation);
   return {
     provider: providerRaw,
-    mode: raw.mode,
+    mode,
+    ...(maxConcurrentTurns !== undefined ? { maxConcurrentTurns } : {}),
     ...(attestation ? { attestation } : {}),
   };
 }
@@ -215,8 +331,8 @@ export function normalizeProviderAutomationPolicyEntry(
  * Normalize a provider automation policy table or list into a clean record
  * keyed by canonical `AppServerBackendKind`.
  *
- * Pure default rows (`mode === "inherit_policy"` with no attestation) are
- * omitted so `config.toml` only stores explicit overrides or attestations.
+ * Pure default rows (`mode === "inherit_policy"` with no concurrency cap and
+ * no attestation) are omitted so `config.toml` only stores explicit overrides.
  */
 export function normalizeProviderAutomationPolicies(
   input:
@@ -250,6 +366,7 @@ export function normalizeProviderAutomationPolicies(
   for (const entry of entries) {
     if (
       entry.mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+      && entry.maxConcurrentTurns === undefined
       && !entry.attestation
     ) {
       byProvider.delete(entry.provider);
@@ -294,9 +411,33 @@ export function providerAutomationDisplayName(
 export function formatProviderAutomationRestrictionReason(params: {
   provider: AppServerBackendKind;
   customReason?: string;
+  inheritedFromGlobalDefault?: boolean;
 }): string {
   const custom = params.customReason?.trim();
   if (custom) return custom;
   const label = providerAutomationDisplayName(params.provider);
+  if (params.inheritedFromGlobalDefault) {
+    return `${label} (${params.provider}) follows the global Agent dispatch setting requiring direct operator click for all automated runs.`;
+  }
   return `${label} (${params.provider}) is configured to require direct operator dispatch; automated and agent-initiated invocations are blocked.`;
+}
+
+export function formatProviderConcurrencyWaitLabel(params: {
+  provider: AppServerBackendKind;
+  inFlightCount: number;
+  effectiveCap: number;
+}): string {
+  const label = providerAutomationDisplayName(params.provider);
+  return `Waiting for ${label} slot (${params.inFlightCount}/${params.effectiveCap} running)`;
+}
+
+export function formatProviderAgentDispatchRedirectReason(params: {
+  provider: AppServerBackendKind;
+  scope: "global_default" | "provider_override";
+}): string {
+  const label = providerAutomationDisplayName(params.provider);
+  if (params.scope === "global_default") {
+    return `${label} (${params.provider}) follows the global Agent dispatch setting routing agent handoffs, cross-thread messages, and steering to To-do cards.`;
+  }
+  return `${label} (${params.provider}) is configured to route agent handoffs, cross-thread messages, and steering to To-do cards.`;
 }

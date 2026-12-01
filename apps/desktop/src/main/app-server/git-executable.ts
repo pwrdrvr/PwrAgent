@@ -1,7 +1,9 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
+import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
 import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
@@ -22,26 +24,44 @@ export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env)
   return await resolveRuntimeGitExecutable(env);
 }
 
+type GitOutput = { stdout: string; stderr: string };
+type ScheduleGit = (launch: () => Promise<GitOutput>) => Promise<GitOutput>;
+type GitCommandOptions = {
+  env?: NodeJS.ProcessEnv;
+  ownProcessTree?: boolean;
+  timeout?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+  input?: string;
+  /** Bind relative Git paths to the working directory chosen when the child starts. */
+  useProcessCwd?: boolean;
+  beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
+  purpose?: GitSubprocessPurpose;
+  stackCheckoutSource?: StackCheckoutSource;
+  stackCheckoutOperation?: StackCheckoutOperation;
+  checkoutPathClass?: CheckoutPathClass;
+  sidebarObservation?: SidebarCheckoutObservation;
+  checkDemand?: () => void;
+  checkoutWaitChanged?: (waiting: boolean) => void;
+};
+
 export async function runGitCommand(
-  cwd: string,
-  args: string[],
-  options: {
-    env?: NodeJS.ProcessEnv;
-    ownProcessTree?: boolean;
-    timeout?: number;
-    maxBuffer?: number;
-    signal?: AbortSignal;
-    input?: string;
-    /** Bind relative Git paths to the working directory chosen when the child starts. */
-    useProcessCwd?: boolean;
-    beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
-    purpose?: GitSubprocessPurpose;
-    stackCheckoutSource?: StackCheckoutSource;
-  } = {},
-): Promise<{
-  stdout: string;
-  stderr: string;
-}> {
+  cwd: string, args: string[], options: GitCommandOptions = {}, schedule?: ScheduleGit,
+): Promise<GitOutput> {
+  const launch = (started?: () => void) => {
+    const run = () => launchGitCommand(cwd, args, options, started);
+    return schedule ? schedule(run) : run();
+  };
+  if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
+    return await sidebarCheckoutLaunchBudget.run(
+      options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation, options.checkoutWaitChanged,
+      { cwd, pathClass: options.checkoutPathClass ?? "unclassified" },
+    );
+  }
+  return await launch();
+}
+
+async function launchGitCommand(cwd: string, args: string[], options: GitCommandOptions, started?: () => void): Promise<GitOutput> {
   const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
     worktreeAdd: args[0] === "worktree" && args[1] === "add",
   });
@@ -50,6 +70,7 @@ export async function runGitCommand(
   // Admission must survive the executable resolver's asynchronous boundary.
   const admission = options.beforeSpawn?.(git, env);
   if (admission) await admission;
+  options.checkDemand?.();
   options.signal?.throwIfAborted();
   const gitArgs = options.useProcessCwd ? args : ["-C", cwd, ...args];
   const childCwd = options.useProcessCwd ? cwd : os.tmpdir();
@@ -76,6 +97,7 @@ export async function runGitCommand(
   try {
     if (options.ownProcessTree) {
       const result = await runOwnedGitProcess({
+        started,
         launch,
         cwd: childCwd,
         windowsJob: windowsJobLaunch,
@@ -96,6 +118,7 @@ export async function runGitCommand(
       maxBuffer: options.maxBuffer ?? 1024 * 1024 * 10,
       signal: options.signal,
     });
+    started?.();
     // Git may exit before reading all revision exclusions. EPIPE is expected
     // then; other stdin failures must not become unhandled process errors.
     execution.child?.stdin?.on("error", () => undefined);
@@ -123,6 +146,7 @@ export async function runGitCommand(
  * execFile's error shape.
  */
 async function runOwnedGitProcess(params: {
+  started?: () => void;
   launch: { command: string; args: string[]; env: NodeJS.ProcessEnv };
   cwd: string;
   windowsJob?: ReturnType<typeof wrapCommandInWindowsJob>;
@@ -179,6 +203,13 @@ async function runOwnedGitProcess(params: {
     const timedOut = (message: string) => stop(Object.assign(new Error(message), {
       killed: true, code: null, signal: "SIGTERM", cmd,
     }));
+    // A Job owns its reservation through wrapper startup. Its ready marker
+    // survives a target that exits between polls.
+    let started = params.started;
+    const targetStarted = () => {
+      started?.();
+      started = undefined;
+    };
     const startCommandTimeout = () => {
       timer = setTimeout(() => timedOut(`Command failed: ${cmd}`), params.timeout);
     };
@@ -187,10 +218,14 @@ async function runOwnedGitProcess(params: {
     if (windowsJob) {
       readyPoll = startWindowsJobReadyPoll({
         launch: windowsJob,
-        onReady: startCommandTimeout,
+        onReady: () => {
+          targetStarted();
+          startCommandTimeout();
+        },
         onTimeout: (timeout) => timedOut(formatWindowsJobStartupTimeout(timeout)),
       });
     } else {
+      child.once("spawn", targetStarted);
       startCommandTimeout();
     }
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -226,6 +261,11 @@ async function runOwnedGitProcess(params: {
       reject(error);
     });
     child.once("close", (code, exitSignal) => {
+      // A wrapper killed between ResumeThread and writing the marker leaves
+      // no reliable start time. Charge at close unless it confirmed cleanup
+      // without readiness (e.g. it fenced the still-suspended target).
+      if (started && windowsJob && child.pid
+        && (existsSync(windowsJob.readyFilePath) || !windowsJobCleanupVerified(windowsJob))) targetStarted();
       finish();
       void (async () => {
         await termination;

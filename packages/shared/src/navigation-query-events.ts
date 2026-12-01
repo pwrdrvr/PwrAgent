@@ -1,3 +1,5 @@
+import { isAppServerBackendKind, type NavigationIdentity } from "./contracts/navigation";
+
 /**
  * An owner's directory identity set (key, kind, label, path, origin and
  * availability) changed, or a viewer just subscribed to the `directory_set`
@@ -7,6 +9,20 @@
  */
 export const NAVIGATION_DIRECTORY_SET_CHANGED_METHOD = "navigation/directorySet/changed";
 export const NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD = "navigation/sidebarEnrichment/updated";
+
+export const NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS = 32;
+
+/** An omitted or invalid scope requires a refresh of every row-bearing page. */
+export function readNavigationSidebarEnrichmentRows(value: unknown): readonly NavigationIdentity[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return undefined;
+  const rows: NavigationIdentity[] = [];
+  for (const row of value) {
+    if (!row || typeof row.backend !== "string" || row.backend.length > 128 || !isAppServerBackendKind(row.backend)
+      || typeof row.threadId !== "string" || !row.threadId || row.threadId.length > 128 || row.ownerInstanceId !== undefined) return undefined;
+    rows.push({ backend: row.backend, threadId: row.threadId });
+  }
+  return rows;
+}
 
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";

@@ -226,6 +226,7 @@ export type BackendClient = {
     cwd?: string;
   }): Promise<string[]>;
   invalidateThreadListings?(notification?: AppServerNotification): void;
+  scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
       archived?: boolean;
@@ -236,6 +237,7 @@ export type BackendClient = {
       maxPages?: number;
       requireComplete?: boolean;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
       deadlineAt?: number;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
@@ -1142,6 +1144,8 @@ export type McpGatewayConversationConsent = {
 export type ThreadListCacheState = {
   archived: boolean;
   backend?: AppServerBackendKind;
+  /** Display readers can request a refresh separately when reusing this observation. */
+  cacheOnlyArchivedMetadata?: boolean;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;

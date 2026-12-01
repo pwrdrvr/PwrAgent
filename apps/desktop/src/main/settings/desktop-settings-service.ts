@@ -1,12 +1,15 @@
-import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
+import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   EMPTY_PROVIDER_AUTOMATION_POLICIES,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationStatus,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
+import { resolveDesktopProviderConcurrencyStatus } from "./provider-automation-policy-service";
 import { assertHotCpuCaptureRules, primaryHotCpuRule } from "@pwragent/shared/hot-cpu-rules";
 import { telegramBotAccountId } from "@pwragent/shared/messaging-id-validation";
 import { createTelegramConnectionId, telegramConnectionSecretName } from "./telegram-connections-config";
@@ -103,7 +106,6 @@ import type {
   DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
 import type {
-  AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
 } from "@pwragent/shared/antigravity-billing";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
@@ -195,6 +197,7 @@ import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
   CONFIG_DOMAIN_KEYS,
+  resolveProviderAutomationGlobalDefault,
   resolveSpendAlertPolicy,
   resolveToolOutputAlertPolicy,
   type ConfigDomainMap,
@@ -1786,11 +1789,21 @@ export class DesktopSettingsService {
         helperModels: config.models?.helperModels ?? { helpers: {} },
         taskMonitorModels: config.models?.taskMonitorModels ?? {},
         autoCompaction: config.models?.autoCompaction ?? [],
+        providerAutomationDefault: {
+          value: normalizeProviderAutomationGlobalDefault(
+            config.models?.providerAutomationDefault,
+          ),
+          source:
+            config.models?.providerAutomationDefault === undefined
+              ? "default"
+              : "config",
+        },
         providerAutomationPolicies: normalizeProviderAutomationPolicies(
           config.models?.providerAutomationPolicies,
         ),
         providerAutomationStatus: this.buildProviderAutomationStatuses(
           config.models?.providerAutomationPolicies,
+          config.models?.providerAutomationDefault,
         ),
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
@@ -4093,6 +4106,11 @@ export class DesktopSettingsService {
     return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
   }
 
+  /** Saved `[models] provider_automation_default`, normalized to a valid mode. */
+  resolveProviderAutomationGlobalDefault(): ProviderAutomationGlobalDefaultMode {
+    return resolveProviderAutomationGlobalDefault(this.readModelsConfig());
+  }
+
   /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
   resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
     return (
@@ -4101,60 +4119,13 @@ export class DesktopSettingsService {
     );
   }
 
-  resolveAntigravityApiBillingAttestation(): AntigravityApiBillingAttestation | undefined {
-    return (
-      this.configStore.read("providers").antigravity.configured.apiBillingAttestation
-      ?? this.resolveProviderAutomationPolicies()["acp:antigravity"]?.attestation
-    );
-  }
-
-  /**
-   * Automatically re-enable Antigravity's automated-invocation restriction and
-   * clear any prior API-rate attestation after a fresh Google OAuth sign-in.
-   */
-  async reLockAntigravityAutomationRestriction(): Promise<boolean> {
-    // Reload from disk through configStore first so a recent cross-window write
-    // cannot slip past a file watcher that is still catching up.
-    this.configStore.reloadFromDisk("watch");
-    const current = this.readConfig().config;
-    const policies = normalizeProviderAutomationPolicies(
-      current.models?.providerAutomationPolicies,
-    );
-    const antigravityPolicy = policies["acp:antigravity"];
-    const wasDisabled =
-      current.acpAgents?.antigravity?.automationRestrictionDisabled === true
-      || antigravityPolicy?.mode === "allow"
-      || Boolean(current.acpAgents?.antigravity?.apiBillingAttestation)
-      || Boolean(antigravityPolicy?.attestation);
-    if (!wasDisabled) {
-      return false;
-    }
-    const nextPolicies: ProviderAutomationPolicyTable = { ...policies };
-    if (antigravityPolicy?.mode === "require_human_dispatch") {
-      nextPolicies["acp:antigravity"] = {
-        provider: "acp:antigravity",
-        mode: "require_human_dispatch",
-      };
-    } else {
-      delete nextPolicies["acp:antigravity"];
-    }
-    await this.writeConfigPatchTargeted({
-      acpAgents: {
-        antigravity: {
-          automationRestrictionDisabled: false,
-          apiBillingAttestation: null,
-        },
-      },
-      models: {
-        providerAutomationPolicies: nextPolicies,
-      },
-    });
-    return true;
-  }
-
   private buildProviderAutomationStatuses(
     policies: ProviderAutomationPolicyTable | undefined,
+    globalDefault?: ProviderAutomationGlobalDefaultMode,
   ): Record<string, DesktopProviderAutomationStatus> {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      globalDefault,
+    );
     const normalized = normalizeProviderAutomationPolicies(policies);
     const knownProviders: AppServerBackendKind[] = [
       "codex",
@@ -4171,22 +4142,16 @@ export class DesktopSettingsService {
     }
     const statuses: Record<string, DesktopProviderAutomationStatus> = {};
     for (const provider of providers) {
-      const evaluation = evaluateProviderAutomationPolicy({
+      statuses[provider] = buildProviderAutomationStatus({
         provider,
-        callerOrigin: "automation",
+        globalDefault: normalizedDefault,
         policies: normalized,
         conditionalRule: getProviderAutomationConditionalRule(provider),
+        concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+          provider,
+          normalized,
+        ),
       });
-      statuses[provider] = {
-        provider,
-        configuredMode: evaluation.configuredMode,
-        effectiveDecision: evaluation.decision,
-        source:
-          evaluation.source === "operator_caller" ? "default" : evaluation.source,
-        ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-        ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
-        ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
-      };
     }
     return statuses;
   }

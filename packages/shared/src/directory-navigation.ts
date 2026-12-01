@@ -105,6 +105,20 @@ export function normalizeGitOriginUrl(value?: string): string | undefined {
   return normalized || undefined;
 }
 
+export const SCRATCH_WORKSPACE_LABEL = "Scratch";
+
+export function formatDirectoryDisplayLabel(
+  directory: { kind?: string; label?: string } | undefined,
+): string | undefined {
+  if (!directory) {
+    return undefined;
+  }
+  if (directory.kind === "workspace") {
+    return SCRATCH_WORKSPACE_LABEL;
+  }
+  return directory.label;
+}
+
 function isInternalDirectoryLabel(value?: string): boolean {
   return Boolean(value?.startsWith("directory:") || value?.startsWith("workspace:"));
 }
@@ -114,13 +128,13 @@ function displayDirectoryLabel(params: {
   label?: string;
   path?: string;
 }): string {
+  if (params.kind === "workspace") {
+    return SCRATCH_WORKSPACE_LABEL;
+  }
+
   const label = params.label?.trim();
   if (label && !isInternalDirectoryLabel(label)) {
     return label;
-  }
-
-  if (params.kind === "workspace") {
-    return "Workspaces";
   }
 
   return pathBaseName(params.path) || label || "Directory";
@@ -200,10 +214,10 @@ export function isCodexChatsDirectory(directory: Pick<LinkedDirectorySummary, "p
 
 /**
  * Classify a linked directory into the row the Directories lens would file
- * it under: scratch checkouts collapse into one "Workspaces" pseudo-
+ * it under: scratch checkouts collapse into one "Scratch" pseudo-
  * directory, Codex chat dirs into "Codex Chats", worktrees onto their repo
  * root. Exported so the Star Map groups threads by the same brain — twenty
- * scratch chats must read as one Workspaces cloud, not twenty hash-named
+ * scratch chats must read as one Scratch cloud, not twenty hash-named
  * bodies.
  */
 export function classifyDirectory(
@@ -221,7 +235,7 @@ export function classifyDirectory(
     return {
       key: `workspace:${scratchProjectsRoot}`,
       kind: "workspace",
-      label: "Workspaces",
+      label: SCRATCH_WORKSPACE_LABEL,
       path: scratchProjectsRoot,
     };
   }

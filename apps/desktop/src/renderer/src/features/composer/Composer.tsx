@@ -1,4 +1,8 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import {
+  formatProviderConcurrencyWaitLabel,
+  type ProviderConcurrencyWaitState,
+} from "@pwragent/shared/provider-automation-policy";
 import { useComposerWorkspaceHandoffState } from "./useComposerWorkspaceHandoffState";
 import {
   ComposerTerminalToggle,
@@ -26,6 +30,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
@@ -307,12 +312,12 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
-  buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
   hashReferenceAnchorKey,
+  isHashReferencePeerSearchOption,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -391,7 +396,8 @@ import {
 import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
-import { useComposerAutocomplete } from "./useComposerAutocomplete";
+import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
@@ -1042,6 +1048,7 @@ type QueuedTurnDraft = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  concurrencyWait?: ProviderConcurrencyWaitState;
   paused?: boolean;
   pauseRevision?: number;
   title?: string;
@@ -6110,7 +6117,7 @@ function useComposerController(props: ComposerProps) {
     desktopApi: props.desktopApi,
     federationTarget: filesystemFederationTarget,
   });
-  const mentionNavigationQuery = directoryRefTrigger?.query ?? rawHashReferenceQuery;
+  const mentionNavigationQuery = directoryRefTrigger?.query ?? hashReferenceTrigger?.query;
   const ensureMentionNavigation = mentionNavigation.ensureLoaded;
   const releaseMentionNavigation = mentionNavigation.release;
   useEffect(() => {
@@ -6214,32 +6221,20 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
-  const hashReferenceQuery = hashReferenceTrigger?.query;
-  const hashReferenceViewerId = readRendererFederationTarget()?.instanceId;
-  const filteredHashReferenceOptions = useMemo(() => {
-    if (hashReferenceQuery === undefined) {
-      return [];
-    }
-    return buildHashReferenceOptions({
-      currentThread: props.thread,
-      loadedThreads: props.threads,
-      viewerInstanceId: hashReferenceViewerId,
-      localThreads: mentionNavigation.threads,
-      localOwnerMatched: mentionNavigation.settledQuery === hashReferenceQuery.trim().toLowerCase(),
-      query: hashReferenceQuery,
-      remoteThreads: federatedHashSearchResults,
-      remoteOwnerMatched: federatedHashSearchSettledQuery === hashReferenceQuery.trim(),
-    });
-  }, [
-    federatedHashSearchResults,
-    federatedHashSearchSettledQuery,
-    hashReferenceQuery,
-    hashReferenceViewerId,
-    props.thread,
-    props.threads,
-    mentionNavigation.threads,
-    mentionNavigation.settledQuery,
-  ]);
+  const {
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    numericOrder: hashNumericOrder,
+    options: filteredHashReferenceOptions,
+    setNumericOrder: setHashNumericOrder,
+  } = useComposerHashReferences({
+    currentThread: props.thread,
+    loadedThreads: props.threads,
+    localThreads: mentionNavigation.threads,
+    localSettledQuery: mentionNavigation.settledQuery,
+    query: hashReferenceTrigger?.query,
+    remoteThreads: federatedHashSearchResults,
+    remoteSettledQuery: federatedHashSearchSettledQuery,
+  });
   const {
     activeAutocompleteIndex,
     activeAutocompleteOptionId,
@@ -6268,6 +6263,7 @@ function useComposerController(props: ComposerProps) {
     federatedHashSearchLoading,
     filteredSkillCount: filteredSkills.length,
     hashReferenceListboxId,
+    hashReferenceNumericOrder: hashNumericOrder,
     hashReferenceOptions: filteredHashReferenceOptions,
     hashReferenceTrigger,
     hasEnsureSkillsLoaded: Boolean(props.onEnsureSkillsLoaded),
@@ -7228,6 +7224,7 @@ function useComposerController(props: ComposerProps) {
               origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
+              concurrencyWait?: unknown;
               paused?: unknown;
               pauseRevision?: unknown;
               position?: unknown;
@@ -7269,6 +7266,15 @@ function useComposerController(props: ComposerProps) {
           && typeof turnQueueRecord.errorMessage === "string"
             ? turnQueueRecord.errorMessage
             : undefined;
+        const rawConcurrencyWait = turnQueueRecord.concurrencyWait;
+        const concurrencyWait: ProviderConcurrencyWaitState | undefined =
+          rawConcurrencyWait
+          && typeof rawConcurrencyWait === "object"
+          && typeof (rawConcurrencyWait as { provider?: unknown }).provider === "string"
+          && typeof (rawConcurrencyWait as { inFlightCount?: unknown }).inFlightCount === "number"
+          && typeof (rawConcurrencyWait as { effectiveCap?: unknown }).effectiveCap === "number"
+            ? (rawConcurrencyWait as ProviderConcurrencyWaitState)
+            : undefined;
         const title =
           typeof turnQueueRecord.title === "string" && turnQueueRecord.title
             ? turnQueueRecord.title
@@ -7300,6 +7306,7 @@ function useComposerController(props: ComposerProps) {
                       : {}),
                   manualReleaseRequired,
                   holdReason,
+                  concurrencyWait,
                 }, ownerPause)
               : queued
           );
@@ -7312,6 +7319,7 @@ function useComposerController(props: ComposerProps) {
                 : {}),
               manualReleaseRequired,
               holdReason,
+              ...(concurrencyWait ? { concurrencyWait } : {}),
               ...(title ? { title } : {}),
               text:
                 typeof turnQueueRecord.displayText === "string"
@@ -13960,6 +13968,9 @@ function useComposerController(props: ComposerProps) {
           queued.scheduledSendAt,
           scheduleNow,
         );
+        const concurrencyWaitLabel = queued.concurrencyWait
+          ? formatProviderConcurrencyWaitLabel(queued.concurrencyWait)
+          : undefined;
         const queuedLabel = queued.steerDelivery === "sending"
           ? "Steering…"
           : queued.steerDelivery === "accepted"
@@ -13974,6 +13985,8 @@ function useComposerController(props: ComposerProps) {
           ? "Held for retry"
           : queued.paused && queued.holdReason
           ? "Held"
+          : concurrencyWaitLabel
+          ? concurrencyWaitLabel
           : queued.errorMessage
           ? "Failed to send"
           : scheduledSendAt
@@ -13997,9 +14010,10 @@ function useComposerController(props: ComposerProps) {
               scheduledSendAt ? "composer__queued--scheduled" : "",
               failed ? "composer__queued--failed" : "",
               queued.paused ? "composer__queued--paused" : "",
+              concurrencyWaitLabel ? "composer__queued--waiting-slot" : "",
               queuedLabel === "Waiting for checkout" ? "composer__queued--waiting-checkout" : "",
               // Rows waiting on an answer keep their actions on screen.
-              failed || scheduledSendAt || queued.paused
+              failed || scheduledSendAt || queued.paused || concurrencyWaitLabel
                 ? "composer__queued--pinned-actions"
                 : "",
               queuedBandHasMovableRow ? "composer__queued--reorderable" : "",
@@ -14107,6 +14121,17 @@ function useComposerController(props: ComposerProps) {
                   }}
                 >
                   Retry
+                </button>
+              ) : queued.concurrencyWait?.canStartNow && queued.queueEntryId ? (
+                <button
+                  className="composer__secondary-action"
+                  disabled={props.disabled || sending || Boolean(activeTurnId)}
+                  type="button"
+                  onClick={() => {
+                    void releaseHeldQueuedTurn(queued, queuedScopeKey);
+                  }}
+                >
+                  Start now
                 </button>
               ) : queued.scheduledActionId && scheduledSendAt ? (
                 <button
@@ -15166,7 +15191,7 @@ function useComposerController(props: ComposerProps) {
                   <HighlightedAutocompleteLabel
                     label={directory.kind === "instance"
                       ? directory.shortLabel ?? directory.label
-                      : directory.label}
+                      : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
                 </span>
@@ -15250,16 +15275,26 @@ function useComposerController(props: ComposerProps) {
         <div
           className={`composer__autocomplete composer__autocomplete--hash-references composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Threads and pull requests"
-          id={hashReferenceListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
+          {hasSeenHashPullRequests ? (
+            <HashReferencePickerHeader
+              numericOrder={hashNumericOrder}
+              onChangeNumericOrder={setHashNumericOrder}
+              onDismiss={() => dismissAutocomplete(true)}
+            />
+          ) : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label="Threads and pull requests"
+            id={hashReferenceListboxId}
+          >
           {filteredHashReferenceOptions.map((option, index) => {
             const key = hashReferenceOptionKeys[index];
             const showRemoteDivider =
-              option.remote
-              && !filteredHashReferenceOptions[index - 1]?.remote;
+              isHashReferencePeerSearchOption(option)
+              && !isHashReferencePeerSearchOption(filteredHashReferenceOptions[index - 1]);
             if (option.kind === "thread") {
               const thread = option.thread;
               const threadLabel = formatHashReferenceThreadLabel(thread);
@@ -15409,6 +15444,7 @@ function useComposerController(props: ComposerProps) {
               Searching other instances…
             </div>
           ) : null}
+          </div>
         </div>
       ) : null
     );
