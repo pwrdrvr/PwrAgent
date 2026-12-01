@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -180,6 +181,13 @@ export function AppNoticeToast(props: {
   const remainingRef = useRef(autoDismissMs);
   const onDismissRef = useRef(props.onDismiss);
   const onExpireRef = useRef(props.notice?.onExpire);
+  const cardRef = useRef<HTMLElement | null>(null);
+  const noticeRef = props.noticeRef;
+  const setCardRef = useCallback((element: HTMLElement | null) => {
+    cardRef.current = element;
+    if (typeof noticeRef === "function") noticeRef(element);
+    else if (noticeRef) noticeRef.current = element;
+  }, [noticeRef]);
   const noticeId = props.notice?.id;
   const noticePresent = props.notice !== undefined;
   const autoDismiss = props.notice?.autoDismiss !== false;
@@ -200,7 +208,11 @@ export function AppNoticeToast(props: {
       timeoutRef.current = undefined;
     }
     remainingRef.current = autoDismissMs;
-    setPaused(false);
+    // The card can stay mounted as one notice replaces another, with the
+    // pointer or focus still on it; the new countdown holds until they leave.
+    const card = cardRef.current;
+    setPaused(card !== null
+      && (card.matches(":hover") || card.contains(card.ownerDocument.activeElement)));
     setSuppressOnDismiss(false);
     setSuppressionSaving(false);
     setSuppressionError(false);
@@ -307,7 +319,7 @@ export function AppNoticeToast(props: {
 
   return (
     <aside
-      ref={props.noticeRef}
+      ref={setCardRef}
       className="app-notice-toast"
       data-navigable={navigation ? "true" : undefined}
       data-fixed-shape={fixedShape ? "true" : undefined}
@@ -522,8 +534,8 @@ export function AppNoticeToast(props: {
       ) : null}
       {autoDismiss ? (
         <span
-          // A new notice in this slot drains a new bar.
-          key={noticeId}
+          // A new notice in this slot, or a new countdown length, drains a new bar.
+          key={`${noticeId}:${autoDismissMs}`}
           className="app-notice-toast__timer"
           aria-hidden="true"
           data-paused={countdownHeld ? "true" : undefined}

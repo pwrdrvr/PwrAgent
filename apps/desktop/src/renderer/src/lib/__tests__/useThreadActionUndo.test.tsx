@@ -128,6 +128,9 @@ async function replay(ops: readonly Op[]): Promise<void> {
           break;
         case "expire":
           if (!view || !shown) continue;
+          // The other steps click the card, which leaves the pointer on it
+          // and holds the countdown; it runs once the pointer leaves.
+          fireEvent.mouseLeave(view);
           act(() => { vi.advanceTimersByTime(revealed ? 4_000 : 9_000); });
           leave(shown);
           break;
@@ -273,5 +276,29 @@ describe("useThreadActionUndo", () => {
     });
     expect(runs).toEqual(["First", "First"]);
     expect(cards()).toHaveLength(0);
+  });
+
+  it("keeps keyboard focus on the pager as it steps through actions", () => {
+    const { settle } = setup();
+    settle("First");
+    settle("Second");
+    settle("Third");
+    const next = within(card()).getByRole("button", { name: "Next notice" });
+    act(() => next.focus());
+    fireEvent.click(next);
+    expect(card()).toHaveTextContent("2 of 3");
+    expect(within(card()).getByRole("button", { name: "Next notice" })).toHaveFocus();
+  });
+
+  it("holds the next action's countdown while the operator is still on the card", () => {
+    vi.useFakeTimers();
+    const { settle } = setup();
+    settle("First");
+    settle("Second");
+    const close = within(card()).getByRole("button", { name: "Dismiss notice" });
+    act(() => close.focus());
+    fireEvent.click(close);
+    act(() => { vi.advanceTimersByTime(10_000); });
+    expect(card()).toHaveTextContent("First");
   });
 });
