@@ -11068,7 +11068,10 @@ describe("CodexAppServerClient", () => {
           turn: expect.objectContaining({
             id: "turn-failed-1",
             status: "failed",
-            error: { message: "The model 'gpt-image-2' does not exist." }
+            error: {
+              message: "The model 'gpt-image-2' does not exist.",
+              codexErrorInfo: "other",
+            }
           })
         })
       }
@@ -11531,7 +11534,10 @@ describe("CodexAppServerClient", () => {
           turnId: "turn-1",
           turn: expect.objectContaining({
             status: "failed",
-            error: { message: denialLimitMessage },
+            error: {
+              message: denialLimitMessage,
+              codexErrorInfo: "tooManyDenials",
+            },
           }),
         }),
       });

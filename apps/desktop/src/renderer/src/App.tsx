@@ -4231,6 +4231,20 @@ function DesktopAppShell(props: {
         loadingMore: session.loadingMore,
         messageCount: session.messages.length,
         autoCompaction: session.autoCompaction,
+        turnRecovery: session.turnRecovery,
+        onControlTurnRecovery: desktopApi?.controlThreadTurnRecovery && navigation.selectedThread
+          && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
+          ? async (action) => {
+              const target = navigation.selectedThread;
+              if (!target || !desktopApi?.controlThreadTurnRecovery) return;
+              await desktopApi.controlThreadTurnRecovery({
+                backend: target.source,
+                threadId: target.id,
+                action,
+                ...(activeFederationTarget ? { federationTarget: activeFederationTarget } : {}),
+              });
+            }
+          : undefined,
         contextWindow: session.contextWindow,
         pricing: session.response?.pricing,
         tokenMiserAccounting: session.response?.toolAccounting?.tokenMiser,

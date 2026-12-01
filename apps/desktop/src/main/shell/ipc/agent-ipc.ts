@@ -46,6 +46,8 @@ import {
   type SetQueuedTurnPausedResponse,
   type ReleaseQueuedTurnRequest,
   type ReleaseQueuedTurnResponse,
+  type ControlThreadTurnRecoveryRequest,
+  type ControlThreadTurnRecoveryResponse,
   type CancelThreadExecutionModeQueueRequest,
   type CancelThreadExecutionModeQueueResponse,
   type CheckThreadBranchDriftRequest,
@@ -145,6 +147,7 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
@@ -863,6 +866,30 @@ export function registerAgentIpcHandlers(): void {
       return await registry.releaseQueuedTurnWithDisposition(
         request.queueEntryId,
       );
+    },
+  );
+
+  ipcMain.removeHandler(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL);
+  ipcMain.handle(
+    AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
+    async (
+      _event,
+      request: ControlThreadTurnRecoveryRequest,
+    ): Promise<ControlThreadTurnRecoveryResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        const { federationTarget, ...remoteRequest } = request;
+        return await getDesktopFederationRuntime()
+          .remoteBackend(federationTarget)
+          .controlThreadTurnRecovery(remoteRequest);
+      }
+      return await registry.controlThreadTurnRecovery({
+        backend: request.backend,
+        threadId: request.threadId,
+        action: request.action,
+      });
     },
   );
 

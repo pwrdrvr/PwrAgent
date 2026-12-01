@@ -18,6 +18,7 @@
     "backend.compactThread",
     "backend.continueThreadEnvironmentStartup",
     "backend.controlActiveTurn",
+    "backend.controlThreadTurnRecovery",
     "backend.createScheduledExtendedReview",
     "backend.createScheduledPullRequestReview",
     "backend.createScheduledThreadAction",

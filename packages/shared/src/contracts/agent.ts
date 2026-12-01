@@ -455,6 +455,19 @@ export type ReleaseQueuedTurnResponse = {
   errorMessage?: string;
 };
 
+export type ControlThreadTurnRecoveryRequest = {
+  federationTarget?: FederationTarget;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  action: import("../turn-recovery").ThreadTurnRecoveryAction;
+};
+
+export type ControlThreadTurnRecoveryResponse = {
+  status: import("../turn-recovery").AppServerThreadTurnRecoveryStatus | null;
+  dispatched?: boolean;
+  turnId?: string;
+};
+
 /**
  * Product execution modes; independent of native protocol delivery.
  * `claude-code-review` sends Claude Code's `/code-review` as a turn of the

@@ -66428,6 +66428,173 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .continue-after-status strong { color: var(--accent); }
 .continue-after-status .button { flex-shrink: 0; }
 
+/* Inline transcript recovery banner (rate-limit auto-continue & transient auto-retry). */
+.turn-recovery-banner {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  width: min(100%, var(--chat-column-max));
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.turn-recovery-banner--exhausted {
+  border-color: var(--border-strong);
+}
+
+.turn-recovery-banner__body {
+  display: flex;
+  flex: 1 1 220px;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.turn-recovery-banner__dot {
+  flex: 0 0 auto;
+  margin-top: 5px;
+}
+
+.turn-recovery-banner__dot--warning {
+  background: var(--status-warning);
+}
+
+.turn-recovery-banner__dot--error {
+  background: var(--status-error);
+}
+
+.turn-recovery-banner__dot--active {
+  background: var(--accent);
+}
+
+.turn-recovery-banner__copy {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.turn-recovery-banner__headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.turn-recovery-banner--exhausted .turn-recovery-banner__headline {
+  color: var(--danger-text);
+}
+
+.turn-recovery-banner__countdown {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--status-warning-text);
+}
+
+.turn-recovery-banner__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.turn-recovery-banner__error {
+  margin: 2px 0 0;
+  color: var(--danger-text);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.turn-recovery-banner__actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.turn-recovery-banner__button {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.turn-recovery-banner__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.turn-recovery-banner__toggle:hover:not(:disabled):not([aria-checked="true"]) {
+  background: var(--surface-overlay-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.turn-recovery-banner__toggle:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.turn-recovery-banner__toggle-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 24px;
+  height: 14px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--border-strong);
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] .turn-recovery-banner__toggle-track {
+  background: var(--accent-fill);
+}
+
+.turn-recovery-banner__toggle-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-primary);
+  transform: translateX(0);
+  transition: transform 120ms ease;
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] .turn-recovery-banner__toggle-thumb {
+  background: var(--button-text);
+  transform: translateX(10px);
+}
+
 /* A reminder's steps on its Continue After card. */
 .thread-dependencies__steps {
   margin: 0;

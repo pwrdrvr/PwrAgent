@@ -45,6 +45,7 @@ import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, disposeDesktopAutomationService } from "./automations/desktop-automation-service";
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
+import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-recovery-controller";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
@@ -1659,6 +1660,20 @@ wireOwnerRendererEvents();
     registry.setThreadAutoCompactionReader(undefined);
     autoCompaction.dispose();
   });
+  const turnRecovery = createRegistryTurnRecoveryController({
+    registry,
+    resolveSettings: () => getDesktopSettingsService().resolveTurnRecoverySettings(),
+    log: mainLog,
+  });
+  registry.setThreadTurnRecoveryReader((backend, threadId) => turnRecovery.readStatus(backend, threadId));
+  registry.setThreadTurnRecoveryController((request) => turnRecovery.control(request));
+  registry.setThreadTurnRecoveryOperatorActivityHook((identity) => turnRecovery.observeOperatorActivity(identity));
+  ownerSubscriptions.add(() => {
+    registry.setThreadTurnRecoveryReader(undefined);
+    registry.setThreadTurnRecoveryController(undefined);
+    registry.setThreadTurnRecoveryOperatorActivityHook(undefined);
+    turnRecovery.dispose();
+  });
   const queues = startOwnerQueues(federationRuntime, {
     registry,
     readDefaultMergeMethod: () => settings.resolveDefaultMergeMethod(),
@@ -1698,6 +1713,8 @@ wireOwnerRendererEvents();
   scheduledActions.start();
   // Compacts threads past their model's auto-compaction threshold.
   autoCompaction.start();
+  // Schedules opt-in rate-limit continuations and bounded transient-error retries.
+  turnRecovery.start();
   // Windows read the status once at load; this tells them when another
   // instance on the profile takes or hands back scheduled automations.
   ownerSubscriptions.add(automations.onSchedulingStatusChanged((status) => {
@@ -1845,6 +1862,9 @@ wireOwnerRendererEvents();
         // direct settings writes awaiting the runtime change, while the
         // Cloudflare ingress switch leaves other peer sessions intact.
         await applyFederationConfigPatch(getDesktopFederationRuntime(), patch.federation);
+      }
+      if (patch.general?.turnRecovery !== undefined) {
+        turnRecovery.observeSettingsChanged(patch.general.turnRecovery);
       }
       if (patch.general?.mcpGatewayEnabled === false) {
         // The switch forbids new bridges on its own, but a session opened

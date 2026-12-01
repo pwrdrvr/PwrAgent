@@ -5471,6 +5471,15 @@ export class AcpBackendAdapter {
             });
           }
         }
+        const errorRecord = typeof error === "object" && error !== null
+          ? (error as { code?: unknown; status?: unknown })
+          : undefined;
+        const errorCode = typeof errorRecord?.code === "number" && Number.isFinite(errorRecord.code)
+          ? errorRecord.code
+          : undefined;
+        const httpStatusCode = typeof errorRecord?.status === "number" && Number.isFinite(errorRecord.status)
+          ? errorRecord.status
+          : undefined;
         await this.emit({
           backend: agent.backendId,
           notification: {
@@ -5485,6 +5494,8 @@ export class AcpBackendAdapter {
                 error: {
                   message: error instanceof Error ? error.message : String(error),
                   ...(quotaHeldUntil !== undefined ? { quotaHeldUntil } : {}),
+                  ...(errorCode !== undefined ? { errorCode } : {}),
+                  ...(httpStatusCode !== undefined ? { httpStatusCode } : {}),
                 },
               },
             },

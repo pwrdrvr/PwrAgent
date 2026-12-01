@@ -1619,6 +1619,9 @@ function normalizeFailedTurnCompletedNotification(
   );
   const durationMs = pickFiniteNumber(turn, ["durationMs", "duration_ms"]);
 
+  const rawCodexErrorInfo = turnError?.codexErrorInfo;
+  const sanitizedCodexErrorInfo = sanitizeCodexErrorInfoForTurnFailure(rawCodexErrorInfo);
+
   return {
     method: "turn/failed",
     params: {
@@ -1634,12 +1637,38 @@ function normalizeFailedTurnCompletedNotification(
         ...(durationMs !== undefined ? { durationMs } : {}),
         error: {
           message,
+          ...(sanitizedCodexErrorInfo !== undefined ? { codexErrorInfo: sanitizedCodexErrorInfo } : {}),
           ...(recovery ? { recovery } : {}),
           ...(block ? { block } : {}),
         },
       },
     },
   };
+}
+
+function sanitizeCodexErrorInfoForTurnFailure(value: unknown): unknown {
+  if (typeof value === "string" && value.trim()) {
+    return value.trim();
+  }
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const key of [
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+    "activeTurnNotSteerable",
+    "contentFilter",
+  ] as const) {
+    if (!(key in record)) continue;
+    const inner = asRecord(record[key]);
+    const status = inner && typeof inner.httpStatusCode === "number" && Number.isFinite(inner.httpStatusCode)
+      ? inner.httpStatusCode
+      : null;
+    result[key] = inner ? { httpStatusCode: status } : {};
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /**

@@ -809,6 +809,9 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setPullRequestReferenceResolver: vi.fn(),
     setThreadPrimaryGitRepositoryReader: vi.fn(),
     setThreadAutoCompactionReader: vi.fn(),
+    setThreadTurnRecoveryReader: vi.fn(),
+    setThreadTurnRecoveryController: vi.fn(),
+    setThreadTurnRecoveryOperatorActivityHook: vi.fn(),
     setThreadProjectRepositoryResolver: vi.fn(),
     setLocalPullRequestAuthorityResolver: vi.fn(),
     setThreadMaintenanceToolHandler: vi.fn(),
@@ -1011,7 +1014,14 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
     });
-    const handlers = [...coreHandlers, "registry.setThreadAutoCompactionReader", "registry.setPwrAgentThreadTodoHandler"];
+    const handlers = [
+      ...coreHandlers,
+      "registry.setThreadAutoCompactionReader",
+      "registry.setThreadTurnRecoveryReader",
+      "registry.setThreadTurnRecoveryController",
+      "registry.setThreadTurnRecoveryOperatorActivityHook",
+      "registry.setPwrAgentThreadTodoHandler",
+    ];
     expect(events.filter(isHandler)).toEqual(handlers);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
@@ -1042,9 +1052,10 @@ describe("bootstrapApp", async () => {
       ...handlers, "research.subscribe", "factoryAutopilot.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
       "operatorRequestMounts.subscribe",
     ], ["navigation.start", "scheduled.start", "automations.start", "gateway.start", "federation.start", "messaging.start"]);
-    // Auto-compaction dispatches through the registry, so it observes only once every handler is bound.
+    // Auto-compaction and turn-recovery dispatch through the registry, so they observe only once every handler is bound.
     expect(events.filter((name) => name === "autoCompaction.subscribe")).toHaveLength(1);
-    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe"]);
+    expect(events.filter((name) => name === "turnRecovery.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe", "turnRecovery.subscribe"]);
     // The unmodified boot recording exposes the ordering defect this extraction fixes.
     expect(() => assertOwnerHooksBeforeWork(legacy, legacyHandlers, ["federation.restart"]))
       .toThrow(/setMessagingArchiveCleaner/);

@@ -493,6 +493,8 @@ type RunningTurn = {
   /** Monotonic first-observed sequence for streamed messages and reasoning entries. */
   entryOrder: Map<string, number>;
   entryOrderSeq: number;
+  /** Provider-reported reset timestamp (epoch ms) when a rate_limit_event rejects this turn. */
+  rateLimitResetAt?: number;
   /** Current SSE message id for this turn's stream_events; never leaks across turns. */
   streamMessageId: string;
   /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
@@ -2431,7 +2433,14 @@ export class ClaudeBackend {
           }
         }
         if (message.type === "rate_limit_event") {
-          if (this.mergeRateLimits(claudeStreamRateLimits(message.rate_limit_info), false)) {
+          const streamLimits = claudeStreamRateLimits(message.rate_limit_info);
+          if (turn) {
+            const info = message.rate_limit_info as { status?: unknown; resetsAt?: unknown } | undefined;
+            if (info?.status === "rejected" && typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt)) {
+              turn.rateLimitResetAt = Math.max(turn.rateLimitResetAt ?? 0, info.resetsAt * 1000);
+            }
+          }
+          if (this.mergeRateLimits(streamLimits, false)) {
             await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
           }
         }
@@ -2783,8 +2792,20 @@ export class ClaudeBackend {
         const recovery = loginRejected && failure === outcome.failure ? "claudeSignIn"
           : failure === CLAUDE_SESSION_GONE_MESSAGE || failure === CLAUDE_FORK_SOURCE_GONE_MESSAGE
             ? "claudeSessionGone" : undefined;
+        const resultSubtype = turn.lastResult && turn.lastResult.subtype !== "success"
+          ? turn.lastResult.subtype
+          : turn.lastResult?.stop_reason === "refusal"
+            ? "refusal"
+            : turn.lastResult?.stop_reason === "max_tokens"
+              ? "max_tokens"
+              : undefined;
         await this.emit({ method: "turn/failed", params: { threadId, turnId, turn: {
-          id: turnId, status: "failed", startedAt: turn.startedAt, error: { message: failure, ...(recovery ? { recovery } : {}) },
+          id: turnId, status: "failed", startedAt: turn.startedAt, error: {
+            message: failure,
+            ...(recovery ? { recovery } : {}),
+            ...(resultSubtype ? { errorCode: resultSubtype } : {}),
+            ...(turn.rateLimitResetAt !== undefined ? { rateLimitResetAt: turn.rateLimitResetAt } : {}),
+          },
         } } });
       } else {
         await this.emit({ method: "turn/completed", params: { threadId, turnId, turn: {

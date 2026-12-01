@@ -266,6 +266,8 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CancelThreadExecutionModeQueueRequest,
   CancelThreadExecutionModeQueueResponse,
   EnsureDirectoryLaunchpadRequest,
@@ -972,6 +974,7 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   SCHEDULED_ACTIONS_CANCEL_CHANNEL,
@@ -3095,6 +3098,10 @@ const desktopApi = Object.freeze({
     request: ReleaseQueuedTurnRequest,
   ): Promise<ReleaseQueuedTurnResponse> =>
     await ipcRenderer.invoke(AGENT_RELEASE_QUEUED_TURN_CHANNEL, request),
+  controlThreadTurnRecovery: async (
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse> =>
+    await ipcRenderer.invoke(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL, request),
   moveQueuedTurn: async (
     request: MoveQueuedTurnRequest,
   ): Promise<MoveQueuedTurnResponse> =>

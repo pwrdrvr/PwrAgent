@@ -383,6 +383,8 @@ export function isSteerableAgentTraffic(origin: AppServerThreadMessageOrigin | u
     && origin?.systemReason !== "compaction-recovery"
     // A `/compact` must arrive alone: shared with other text it is not a command.
     && origin?.systemReason !== "auto-compaction"
+    // A turn-recovery continuation starts its own clean turn.
+    && origin?.systemReason !== "turn-recovery"
     && !origin?.reviewAutoFix
     && origin?.prAutomation?.kind !== "auto-fix";
 }
