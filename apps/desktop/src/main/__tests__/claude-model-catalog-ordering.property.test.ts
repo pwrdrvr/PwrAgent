@@ -61,8 +61,9 @@ async function replay(commands: Command[], options: { slowInspect?: boolean } = 
   const world: { account: Account; contextWindow?: ContextWindow } = { account: "account" };
   const pendingDiscoveries: Array<() => void> = [];
   const discoverModels = vi.fn(((params: Parameters<typeof discoverClaudeModels>[0]) => new Promise<BackendModelOption[]>((resolve) => {
-    // What Claude Code serves is fixed by the sign-in and window at launch.
-    const answer = catalogFor(world.account, params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "standard" : "1m");
+    // Discovery never disables 1M in env; defaultContextWindow marks the active default.
+    expect(params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    const answer = catalogFor(world.account, params.defaultContextWindow ?? "1m");
     pendingDiscoveries.push(() => resolve(answer));
   })) as typeof discoverClaudeModels);
   const backend = new ClaudeBackend({

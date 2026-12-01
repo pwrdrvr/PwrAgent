@@ -56837,12 +56837,81 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__option:focus-visible,
+.model-settings__context-chip--1m:focus-visible,
 .model-settings__disclosure:focus-visible,
 .model-settings__reset:focus-visible,
 .model-settings__effort-default:focus-visible,
 .model-settings__speed-option:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.model-settings__option-pair {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-radius: 6px;
+}
+
+.model-settings__option-pair.is-selected {
+  background: var(--bg-row-active);
+}
+
+.model-settings__option--paired-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 2px;
+}
+
+.model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"] {
+  background: transparent;
+}
+
+.model-settings__context-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.model-settings__option--paired-main .model-settings__context-chip {
+  margin-left: auto;
+}
+
+.model-settings__context-chip--1m {
+  cursor: pointer;
+}
+
+.model-settings__context-chip--1m:hover:not([aria-disabled="true"]),
+.model-settings__context-chip--1m:focus-visible:not([aria-disabled="true"]),
+.model-settings__option--paired-main:hover:not([aria-disabled="true"]) .model-settings__context-chip {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.model-settings__context-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-weight: 600;
+}
+
+.model-settings__context-chip--1m[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
 }
 
 .model-settings__option[aria-disabled="true"] {

@@ -1536,17 +1536,39 @@ describe("Claude SDK backend", () => {
     }));
   });
 
-  it("launches Claude Code with the standard context window once the operator chooses it", async () => {
+  it("discovers with 1M enabled while passing the default context window, and switches live sessions between 200k and 1M", async () => {
     const f = await fixture();
     let contextWindow: "1m" | "standard" | undefined;
-    const discoverModels = vi.fn().mockResolvedValue([{ id: "opus", label: "Opus" }]);
+    const discoverModels = vi.fn(async ({ onRawCatalog }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => {
+      onRawCatalog?.([{ value: "claude-opus-5-5", displayName: "Opus 5.5", description: "Opus 5.5" }]);
+      return [
+        { id: "claude-opus-5-5", label: "Opus 5.5", contextWindow: 200_000 },
+        { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000 },
+      ];
+    });
     const backend = f.openBackend({ ...f.backendOptions, discoverModels, readContextWindow: () => contextWindow });
     await backend.discover();
     expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(discoverModels.mock.calls.at(-1)![0].defaultContextWindow).toBe("1m");
     contextWindow = "standard";
     await backend.contextWindowChanged();
     expect(discoverModels).toHaveBeenCalledTimes(2);
-    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(discoverModels.mock.calls.at(-1)![0].env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(discoverModels.mock.calls.at(-1)![0].defaultContextWindow).toBe("standard");
+
+    // Standard model runs with CLAUDE_CODE_DISABLE_1M_CONTEXT=1; switching to
+    // the 1M variant relaunches without it and sends the native wire ID.
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default", model: "claude-opus-5-5" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }], model: "claude-opus-5-5" });
+    await f.waitForTurn();
+    expect(f.backendOptions.query.mock.calls[0][0].options?.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(f.backendOptions.query.mock.calls[0][0].options?.model).toBe("claude-opus-5-5");
+
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Expand" }], model: "claude-opus-5-5[1m]" });
+    await f.waitForTurn();
+    expect(f.backendOptions.query).toHaveBeenCalledTimes(2);
+    expect(f.backendOptions.query.mock.calls[1][0].options?.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    expect(f.backendOptions.query.mock.calls[1][0].options?.model).toBe("claude-opus-5-5");
   });
 
   it("clears remembered limits when Claude is signed out", async () => {
@@ -1782,10 +1804,15 @@ describe("Claude SDK backend", () => {
     expect(discoverModels).not.toHaveBeenCalled();
     f.events.length = 0;
     await backend.discover();
-    expect(discoverModels).toHaveBeenCalledWith({ executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal), env: {
-      PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
-      CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
-    }, context: { authMethod: "unknown" } });
+    expect(discoverModels).toHaveBeenCalledWith({
+      executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal),
+      defaultContextWindow: "1m", onRawCatalog: expect.any(Function),
+      env: {
+        PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
+        CLAUDE_CODE_ARTIFACT: "1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN: "0", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
+      },
+      context: { authMethod: "unknown" },
+    });
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
     expect(f.events).toEqual([{ backend: "claude", notification: {
       method: "backend/providerStatus/updated", params: { backend: "claude" },
@@ -1822,8 +1849,8 @@ describe("Claude SDK backend", () => {
   it.each(["succeeded", "failed", "failed during a turn"])("reads the current gateway window after a settings refresh %s", async (outcome) => {
     const f = await fixture();
     let window: "1m" | "standard" = "1m";
-    const discoverModels = vi.fn(async ({ env }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
-      { id: env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "claude-opus-5-5" : "claude-opus-5-5[1m]" },
+    const discoverModels = vi.fn(async ({ defaultContextWindow }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
+      { id: defaultContextWindow === "standard" ? "claude-opus-5-5" : "claude-opus-5-5[1m]" },
     ]);
     const backend = f.openBackend({
       ...f.backendOptions, discoverModels, readContextWindow: () => window,
