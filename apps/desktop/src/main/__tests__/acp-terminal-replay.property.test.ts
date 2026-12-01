@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { AcpAgentClient, type AcpAgentClientOptions } from "../acp/acp-client";
 import { AcpClientTerminalHost } from "../acp/acp-client-terminals";
 import { AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
@@ -24,6 +24,9 @@ type Scenario = {
   exitCode: number;
   inlineOnReplay: boolean;
   continuesAfterExit: boolean;
+  referenceTiming?: "after-exit" | "after-release";
+  historySize?: number;
+  reportsBeforeRelease?: boolean;
 };
 
 type SessionStore = AcpAgentClientOptions["store"];
@@ -59,6 +62,23 @@ function commandRows(replay: ReturnType<AcpAgentClient["readReplay"]>) {
     : []);
 }
 
+function makeTerminalChild() {
+  return Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null as number | null,
+    signalCode: null,
+    kill: () => true,
+  });
+}
+
+function exitTerminal(child: ReturnType<typeof makeTerminalChild>, exitCode: number) {
+  child.exitCode = exitCode;
+  child.stdout.end();
+  child.stderr.end();
+  child.emit("close");
+}
+
 async function replayTerminalTurns(
   scenarios: Scenario[],
   store: SessionStore,
@@ -75,14 +95,7 @@ async function replayTerminalTurns(
   const expectedLive: ReturnType<typeof commandRows> = [];
   const expectedCold: ReturnType<typeof commandRows> = [];
   let runPrompt: () => Promise<void>;
-  const makeChild = () => Object.assign(new EventEmitter(), {
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-    exitCode: null as number | null,
-    signalCode: null,
-    kill: () => true,
-  });
-  let child: ReturnType<typeof makeChild>;
+  let child: ReturnType<typeof makeTerminalChild>;
 
   function connect(rollouts = rolloutStore) {
     const transport = new FakeAcpAgentTransport({
@@ -109,7 +122,7 @@ async function replayTerminalTurns(
       rolloutStore: rollouts,
       transport,
       clientTerminalHost: new AcpClientTerminalHost({ spawn: () => {
-        child = makeChild();
+        child = makeTerminalChild();
         return child;
       } }),
       processExecutionMode: "full-access",
@@ -145,20 +158,31 @@ async function replayTerminalTurns(
           sessionId, command: "probe", cwd: workspace, outputByteLimit: 64,
         }) as { terminalId: string };
         const terminalRef = { type: "terminal", terminalId };
-        transport.emitSessionUpdate(sessionId, { ...toolCall, content: [terminalRef] });
+        const bind = () => transport.emitSessionUpdate(sessionId, { ...toolCall, content: [terminalRef] });
+        if (!scenario.referenceTiming) bind();
+        // History can arrive for one session while another has a live tool.
+        for (let index = 0; index < (scenario.historySize ?? 0); index++) {
+          transport.emitSessionUpdate("another-session", {
+            ...toolCall,
+            toolCallId: `historical-call-${index}`,
+            content: [{ type: "terminal", terminalId: `historical-terminal-${index}` }],
+          }, { agentTimestampMs: timestamp + index, isReplay: true });
+        }
         for (let chunk = 0; chunk < scenario.chunks; chunk++) {
           child.stdout.write("🚀".repeat(40));
         }
         child.stdout.write(marker);
         expect(readRollout()).toHaveLength(durableCount);
 
-        child.exitCode = scenario.exitCode;
-        child.stdout.end();
-        child.stderr.end();
-        child.emit("close");
+        exitTerminal(child, scenario.exitCode);
         await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId });
+        if (scenario.referenceTiming === "after-exit") bind();
+        const reportToolStatus = () => transport.emitSessionUpdate(sessionId, { ...completion, content: [terminalRef] });
+        const reportsBeforeRelease = scenario.reportsBeforeRelease && scenario.referenceTiming !== "after-release";
+        if (reportsBeforeRelease) reportToolStatus();
         await transport.emitRequest("terminal/release", { sessionId, terminalId });
-        transport.emitSessionUpdate(sessionId, { ...completion, content: [terminalRef] });
+        if (scenario.referenceTiming === "after-release") bind();
+        if (!reportsBeforeRelease) reportToolStatus();
         transport.emitSessionUpdate(sessionId, reply);
         providerHistory.push(
           { sessionUpdate: "user_message_chunk", content: { type: "text", text: prompt } },
@@ -338,6 +362,73 @@ it("keeps the provider tool in progress when its child terminal has exited", asy
   );
 });
 
+it("retains a terminal first referenced after release", async () => {
+  await replayTerminalTurns(
+    [{ chunks: 1, exitCode: 7, inlineOnReplay: false, continuesAfterExit: false, referenceTiming: "after-release" }],
+    memorySessionStore(),
+    memoryRolloutStore(),
+  );
+});
+
+it("keeps a provider status update between terminal exit and release", async () => {
+  await replayTerminalTurns(
+    [{ chunks: 1, exitCode: 0, inlineOnReplay: false, continuesAfterExit: true, reportsBeforeRelease: true }],
+    memorySessionStore(),
+    memoryRolloutStore(),
+  );
+});
+
+it("keeps a live terminal bound while another session replays historical terminal references", async () => {
+  await replayTerminalTurns(
+    [{ chunks: 1, exitCode: 0, inlineOnReplay: false, continuesAfterExit: false, historySize: 128 }],
+    memorySessionStore(),
+    memoryRolloutStore(),
+  );
+});
+
+async function reuseTerminalTool(terminalCount: number, retainedCount: number) {
+  let child: ReturnType<typeof makeTerminalChild>;
+  const host = new AcpClientTerminalHost({
+    maxRetainedTerminals: retainedCount,
+    spawn: () => { child = makeTerminalChild(); return child; },
+  });
+  const reads = vi.spyOn(host, "readRetainedTerminal");
+  const transport = new FakeAcpAgentTransport();
+  const client = new AcpAgentClient({
+    backendId, store: memorySessionStore(), transport, clientTerminalHost: host, processExecutionMode: "full-access",
+  });
+  try {
+    await client.initialize();
+    const { sessionId } = await client.startSession({ cwd: workspace, executionMode: "full-access" });
+    for (let index = 0; index < terminalCount; index++) {
+      const terminal = await transport.emitRequest("terminal/create", { sessionId, command: "probe", cwd: workspace }) as { terminalId: string };
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: index === 0 ? "tool_call" : "tool_call_update",
+        toolCallId: "shared-tool",
+        kind: "execute",
+        content: [{ type: "terminal", ...terminal }],
+      });
+      child!.stdout.write(`output-${index}\n`);
+      exitTerminal(child!, 0);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, ...terminal });
+      await transport.emitRequest("terminal/release", { sessionId, ...terminal });
+    }
+    const output = commandRows(client.readReplay(sessionId))[0]?.output;
+    expect(output).toContain(`output-${terminalCount - 1}\n`);
+    return reads.mock.calls.length;
+  } finally {
+    await client.dispose();
+  }
+}
+
+it("only revisits retained siblings when a tool successively opens terminals", async () => {
+  const terminalCount = 12;
+  const retainedCount = 2;
+  const reads = await reuseTerminalTool(terminalCount, retainedCount);
+  // Each terminal is read at binding, exit, and release with its retained siblings.
+  expect(reads).toBeLessThanOrEqual(3 * terminalCount * (retainedCount + 1));
+});
+
 it("overlays each tool's client snapshot only where replay lacks output", async () => {
   await fc.assert(fc.asyncProperty(
     fc.array(fc.record({
@@ -345,6 +436,9 @@ it("overlays each tool's client snapshot only where replay lacks output", async 
       exitCode: fc.constantFrom(0, 7),
       inlineOnReplay: fc.boolean(),
       continuesAfterExit: fc.boolean(),
+      referenceTiming: fc.constantFrom(undefined, "after-exit" as const, "after-release" as const),
+      historySize: fc.constantFrom(0, 4, 128),
+      reportsBeforeRelease: fc.boolean(),
     }), { minLength: 1, maxLength: 4 }),
     (scenarios) => replayTerminalTurns(scenarios, memorySessionStore(), memoryRolloutStore()),
   ), { numRuns: 5 });

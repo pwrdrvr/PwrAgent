@@ -457,7 +457,7 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
     const singleOutput = String(truncatedSingle.output ?? "");
     expect(singleOutput.startsWith("[output truncated]\n")).toBe(true);
     expect(singleOutput.endsWith("[terminated by SIGTERM]")).toBe(true);
-    expect(singleOutput.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    expect(Buffer.byteLength(singleOutput)).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
 
     // Oversized output with truncated=false must also be marked truncated within budget.
     const oversizedUntruncated = enrichAcpToolUpdateWithTerminalSnapshots(
@@ -481,10 +481,11 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
     );
     const oversizedOutput = String(oversizedUntruncated.output ?? "");
     expect(oversizedOutput.startsWith("[output truncated]\n")).toBe(true);
-    expect(oversizedOutput.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    expect(Buffer.byteLength(oversizedOutput)).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
     expect(/^\[output truncated\]\n[\uDC00-\uDFFF]/.test(oversizedOutput)).toBe(false);
+  });
 
-    // Multi-terminal combined output exceeding 256 KiB preserves [output truncated] and stays bounded.
+  it("caps combined multibyte sibling output by UTF-8 bytes", () => {
     const combinedMulti = enrichAcpToolUpdateWithTerminalSnapshots(
       {
         sessionUpdate: "tool_call_update",
@@ -502,7 +503,7 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
         cwd: "/repo",
         output: id === "t-a"
           ? "A".repeat(200 * 1024)
-          : `${"😀".repeat(10)}${"B".repeat(200 * 1024)}`,
+          : `${"界".repeat(66_000)}last terminal`,
         truncated: false,
         exitStatus: { exitCode: 0, signal: null },
         released: true,
@@ -511,8 +512,9 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
     );
     const combinedStr = String(combinedMulti.output ?? "");
     expect(combinedStr.startsWith("[output truncated]\n")).toBe(true);
-    expect(combinedStr.length).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
-    expect(/^\[output truncated\]\n[\uDC00-\uDFFF]/.test(combinedStr)).toBe(false);
+    expect(combinedStr.endsWith("last terminal")).toBe(true);
+    expect(Buffer.byteLength(combinedStr)).toBeLessThanOrEqual(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    expect(combinedStr).not.toContain("\uFFFD");
   });
 
   it("preserves sibling terminal outputs and exitCode across incremental multi-terminal tool_call_update events", async () => {
