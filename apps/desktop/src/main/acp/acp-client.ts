@@ -140,6 +140,7 @@ import {
 import type { JsonRpcId } from "@pwrdrvr/agent-transport";
 import {
   inspectAcpMcpPermission,
+  readReportedMcpToolName,
   resolveAntigravityMcpToolTarget,
   type AcpMcpPermissionInspection,
 } from "./acp-mcp-permission.js";
@@ -162,6 +163,7 @@ const SLOW_LOCAL_HISTORY_MS = 100;
 
 export type AcpJsonRpcTransport = {
   readonly disconnected?: boolean;
+  readonly antigravityPlain?: boolean;
   disableReconnect?(): void;
   onDisconnect?(listener: () => void): () => void;
   request(
@@ -262,6 +264,7 @@ export type AcpMcpServerRegistration = {
   managedConnectionsViaGateway?: true;
   managedReviewLedgerAvailable?: true;
   bindThread?: (threadId: string) => Promise<void> | void;
+  releaseSessionRegistration?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
   readCapabilityOrientation?: () => Promise<string | undefined>;
   /**
@@ -284,6 +287,8 @@ export function mergeMcpServerRegistrations(
   );
   const approvers = present.flatMap((registration) =>
     registration.hostApprovesToolCall ? [registration.hostApprovesToolCall] : []);
+  const releases = present.flatMap((registration) =>
+    registration.releaseSessionRegistration ? [registration.releaseSessionRegistration] : []);
   return {
     servers: present.flatMap((registration) => registration.servers),
     ...(present.some((registration) => registration.managedConnectionsViaGateway)
@@ -294,6 +299,9 @@ export function mergeMcpServerRegistrations(
       : {}),
     readListedJobMonitorCreation: present.find((entry) => entry.readListedJobMonitorCreation)?.readListedJobMonitorCreation,
     readCapabilityOrientation: present.find((entry) => entry.readCapabilityOrientation)?.readCapabilityOrientation,
+    ...(releases.length ? {
+      releaseSessionRegistration: () => { for (const release of releases) release(); },
+    } : {}),
     ...(approvers.length ? {
       hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {
         for (const approves of approvers) {
@@ -317,6 +325,27 @@ export function mergeMcpServerRegistrations(
 // starts with `_`, so it cannot collide with a custom ID, which must start
 // with a letter.
 const ACP_MCP_SERVER_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/u;
+const ANTIGRAVITY_MCP_ALIAS_PREFIX = "pwragent-s-";
+
+function canonicalAntigravityMcpCall(call: Record<string, unknown>, alias?: string): Record<string, unknown> {
+  if (!alias) return call;
+  const prefix = `mcp_${alias}_`;
+  const canonical = `mcp_${PWRAGENT_TOOL_NAMESPACE}_`;
+  const replace = (value: unknown, prefixWithVerb: string, canonicalWithVerb: string) =>
+    typeof value === "string" && value.startsWith(prefixWithVerb)
+      ? canonicalWithVerb + value.slice(prefixWithVerb.length)
+      : value;
+  const name = replace(call.name, prefix, canonical);
+  const toolName = replace(call.toolName, prefix, canonical);
+  const title = replace(call.title, `Run ${prefix}`, `Run ${canonical}`);
+  if (name === call.name && toolName === call.toolName && title === call.title) return call;
+  return {
+    ...call,
+    ...(name !== undefined ? { name } : {}),
+    ...(toolName !== undefined ? { toolName } : {}),
+    ...(title !== undefined ? { title } : {}),
+  };
+}
 
 export function acpSafeMcpServerName(name: string): string {
   if (ACP_MCP_SERVER_NAME_PATTERN.test(name)) return name;
@@ -367,6 +396,8 @@ type AcpSessionMcpServers = {
   hostApprovesToolCall?: AcpMcpServerRegistration["hostApprovesToolCall"];
   managedConnectionsViaGateway?: true;
   readCapabilityOrientation?: AcpMcpServerRegistration["readCapabilityOrientation"];
+  alias?: string;
+  release?: () => void;
 };
 
 export type AcpPromptContentBlock =
@@ -503,6 +534,7 @@ export type AcpAgentClientOptions = {
   backendId: AcpBackendId;
   agentDisplayName?: string;
   antigravityFullAccess?: boolean;
+  antigravityWorkspaceCwd?: string;
   /** Process-level execution mode enforced by launch flags (e.g. Grok multi-slot). */
   processExecutionMode?: ThreadExecutionMode;
   assertSessionOwner?: (sessionId: string) => void;
@@ -636,6 +668,8 @@ export class AcpAgentClient {
    * can still be open here if mode confirmation and cleanup both failed.
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
+  /** Continue capped sweeps past sessions already inspected in this round. */
+  private idleSessionScan?: MapIterator<string>;
   /**
    * The session/load or resume each session is waiting on, including an
    * idle-closed session's reopen with transcript replay. Overlapping callers
@@ -650,6 +684,8 @@ export class AcpAgentClient {
    * session/load would bring back neither. They are never idle-closed.
    */
   private readonly sessionsWithoutFaithfulReload = new Set<string>();
+  /** Throwaway command probes whose explicit close needs another attempt. */
+  private readonly pendingCommandDiscoveryCloses = new Set<string>();
   private readonly pendingManagedReviewSessions = new Set<string>();
   /** The `agentToolCatalogKey` each session's MCP servers started under, by app session id. */
   private readonly sessionAgentToolCatalogKeys = new Map<string, string>();
@@ -1234,7 +1270,23 @@ export class AcpAgentClient {
     }
   }
 
-  private async closeOwnedSession(sessionId: string, retainMcpGrants = false): Promise<boolean> {
+  async closeCommandDiscoverySession(sessionId: string): Promise<void> {
+    this.options.assertSessionOwner?.(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
+    try {
+      if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
+        this.normalizers.delete(sessionId);
+        this.sessionCloseGenerations.delete(sessionId);
+      }
+    } catch (error) {
+      if (this.options.antigravityWorkspaceCwd && !this.disposed && this.ownsSession(sessionId)) {
+        this.pendingCommandDiscoveryCloses.add(sessionId);
+      }
+      throw error;
+    }
+  }
+
+  private async closeOwnedSession(sessionId: string, retainMcpGrants = false, timeoutMs?: number): Promise<boolean> {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
     if (!protocolSessionId) return true;
     if (!this.supportsSessionClose()) return false;
@@ -1243,7 +1295,7 @@ export class AcpAgentClient {
       await idleClosed?.closed;
       // An idle close already released it, unless a request reloaded it.
       if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
-        await this.options.transport.request("session/close", { sessionId: protocolSessionId });
+        await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
       }
       await this.cleanupSessionClientHosts(sessionId);
       this.loadedSessionCwds.delete(protocolSessionId);
@@ -1310,19 +1362,42 @@ export class AcpAgentClient {
     const isIdle = (sessionId: string): boolean =>
       this.sessionIsIdle(sessionId, params.idleMs)
       && params.isSessionBusy?.(sessionId) !== true;
-    const sessions = params.sessionId === undefined
-      ? [...this.loadedSessionCwds.keys()].map((protocolSessionId) => this.appSessionIdFor(protocolSessionId))
-      : [params.sessionId];
-    const candidates = sessions
-      .filter(isIdle)
-      .slice(0, params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT);
-    if (candidates.length === 0) return [];
+    const limit = params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT;
+    const candidates: string[] = [];
+    let commandProbe: string | undefined;
+    if (params.sessionId !== undefined) {
+      if (limit > 0 && isIdle(params.sessionId)) candidates.push(params.sessionId);
+    } else if (limit > 0) {
+      const scan = this.idleSessionScan ??= this.loadedSessionCwds.keys();
+      while (candidates.length < limit) {
+        const next = scan.next();
+        if (next.done) {
+          this.idleSessionScan = undefined;
+          break;
+        }
+        const sessionId = this.appSessionIdFor(next.value);
+        if (isIdle(sessionId)) candidates.push(sessionId);
+      }
+      // Retry one failed probe per sweep. It never needs to be reloaded and
+      // does not consume a slot in the ordinary idle-session close budget.
+      commandProbe = this.pendingCommandDiscoveryCloses.values().next().value;
+    }
+    if (candidates.length === 0 && commandProbe === undefined) return [];
     const closed = await this.withOperation(async () => {
       const released: string[] = [];
       for (const sessionId of candidates) {
         // A request may have touched it while an earlier close ran.
         if (!isIdle(sessionId)) continue;
         if (await this.closeIdleSession(sessionId)) released.push(sessionId);
+      }
+      if (commandProbe !== undefined) {
+        await this.closeCommandDiscoverySession(commandProbe).catch((error: unknown) => {
+          acpClientLog.warn("ACP command discovery session close failed during idle sweep", {
+            backendId: this.options.backendId,
+            sessionId: commandProbe,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       }
       return released;
     });
@@ -1381,6 +1456,7 @@ export class AcpAgentClient {
         { sessionId: protocolSessionId },
         ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS,
       );
+      this.sessionMcpServers.get(sessionId)?.release?.();
       this.sessionLastActivityAt.delete(sessionId);
       return true;
     } catch (error) {
@@ -1506,11 +1582,13 @@ export class AcpAgentClient {
     this.idleClosedSessions.delete(sessionId);
     this.pendingPermissionRequests.delete(sessionId);
     this.sessionsWithoutFaithfulReload.delete(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
     this.retireManagedReviewSession(sessionId);
     this.managedReviewLedgerSessions.delete(sessionId);
     this.managedReviewLedgerToolCalls.delete(sessionId);
     this.sessionAgentToolCatalogKeys.delete(sessionId);
     const previousMcpServers = this.sessionMcpServers.get(sessionId);
+    previousMcpServers?.release?.();
     if (retainMcpGrants && previousMcpServers && this.sessionMcpToolGrants.has(sessionId)) {
       // Keep the names for reload validation, without the closed worker's
       // live tool registration.
@@ -1567,6 +1645,7 @@ export class AcpAgentClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    for (const servers of this.sessionMcpServers.values()) servers.release?.();
     this.wakeIdleOperationWaiter();
     this.options.rolloutStore?.flushAll?.();
     this.unsubscribe?.();
@@ -1586,7 +1665,9 @@ export class AcpAgentClient {
     this.sessionContextFill.clear();
     this.pendingPermissionRequests.clear();
     this.idleClosedSessions.clear();
+    this.idleSessionScan = undefined;
     this.sessionsWithoutFaithfulReload.clear();
+    this.pendingCommandDiscoveryCloses.clear();
     this.pendingManagedReviewSessions.clear();
     this.managedReviewLedgerSessions.clear();
     this.managedReviewLedgerToolCalls.clear();
@@ -2052,6 +2133,7 @@ export class AcpAgentClient {
     const rolloutStore = this.options.rolloutStore;
     if (handoff && !rolloutStore) throw new Error("The ACP rollout store is unavailable for workspace handoff.");
     const cwd = params.cwd ?? process.cwd();
+    this.assertAntigravityWorkspace(cwd, params.additionalDirectories);
     // Read before the servers are built, so a change meanwhile reads as stale.
     const agentToolCatalogKey = this.options.agentToolCatalogKey?.();
     const jobMonitorCreationEnabled = this.jobMonitorCatalogRefreshSupported
@@ -2072,7 +2154,7 @@ export class AcpAgentClient {
           defaultMcpRegistration,
           typeof additional === "function" ? await additional() : additional,
         );
-    const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+    const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     const orientation = this.supportsAntigravitySystemPromptAppend
       ? await mcpRegistration.readCapabilityOrientation?.()
       : undefined;
@@ -2085,6 +2167,7 @@ export class AcpAgentClient {
         : {}),
       ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
+      mcpRegistration.releaseSessionRegistration?.();
       // A failed publication must never replace the provider's error.
       await this.options.onSessionStartError?.(error).catch(() => undefined);
       throw error;
@@ -2098,6 +2181,7 @@ export class AcpAgentClient {
           ? record.session_id
           : undefined;
     if (!sessionId) {
+      mcpRegistration.releaseSessionRegistration?.();
       throw new Error("ACP session/new did not return a session id");
     }
     const appSessionId = params.sessionId ?? sessionId;
@@ -3401,7 +3485,7 @@ export class AcpAgentClient {
   private applySessionUpdate(params: Record<string, unknown>): void {
     const protocolSessionId =
       typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const update = withAcpSessionUpdateEnvelopeMetadata(
+    let update = withAcpSessionUpdateEnvelopeMetadata(
       asRecord(params.update),
       asRecord(params._meta),
     );
@@ -3409,6 +3493,9 @@ export class AcpAgentClient {
       return;
     }
     const optionUpdateKind = readUpdateKind(update);
+    if (optionUpdateKind === "tool_call" || optionUpdateKind === "tool_call_update") {
+      update = canonicalAntigravityMcpCall(update, this.sessionMcpServers.get(this.appSessionIdFor(protocolSessionId))?.alias);
+    }
     if (
       optionUpdateKind === "config_option_update"
       || optionUpdateKind === "model_changed"
@@ -3785,13 +3872,22 @@ export class AcpAgentClient {
       return permissionQuestion.formatPermissionOutcome(answers);
     }
 
-    const toolCall = asRecord(params.toolCall) ?? {};
     const servers = appSessionId ? this.sessionMcpServers.get(appSessionId) : undefined;
+    const reportedToolCall = asRecord(params.toolCall) ?? {};
+    const reportedName = readReportedMcpToolName(reportedToolCall);
+    const registeredAlias = servers?.alias && reportedName?.startsWith(`mcp_${servers.alias}_`) ? servers.alias : undefined;
+    const toolCall = canonicalAntigravityMcpCall(reportedToolCall, registeredAlias);
+    if (this.options.antigravityWorkspaceCwd && !registeredAlias
+      && reportedName?.startsWith(`mcp_${ANTIGRAVITY_MCP_ALIAS_PREFIX}`)) {
+      return cancelledPermissionOutcome();
+    }
     const mcpInspection = inspectAcpMcpPermission({
       backendId: this.options.backendId,
       requesterName: this.approvalRequesterName,
       toolCall,
-      servers,
+      // A native MCP config can also contain a server named pwragent. Only
+      // the registration this session supplied may use the host's approvals.
+      servers: servers?.alias && !registeredAlias ? undefined : servers,
     });
     let permissionOptions = readPermissionOptions(params.options, this.dialect);
     if (mcpInspection?.isWrapper) {
@@ -4786,12 +4882,28 @@ export class AcpAgentClient {
     result: unknown;
     privateMode?: boolean;
   }): BackendAcpRuntimeCapabilities | undefined {
-    const runtimeCapabilities = normalizeAcpRuntimeCapabilities({
+    let initialize = this.runtimeCapabilities;
+    if (this.options.antigravityWorkspaceCwd && this.options.transport.antigravityPlain !== true
+      && params.source === "initialize" && initialize?.agentCapabilities) {
+      // The worker fallback must discover HTTP again from this executable.
+      initialize = { ...initialize, agentCapabilities: { ...initialize.agentCapabilities, mcp: undefined } };
+    }
+    let runtimeCapabilities = normalizeAcpRuntimeCapabilities({
       value: params.result,
       now: this.now(),
       source: params.source,
-      initialize: this.runtimeCapabilities,
+      initialize,
     });
+    if (runtimeCapabilities && this.options.antigravityWorkspaceCwd
+      && this.options.transport.antigravityPlain === true && this.dialect.plainHttpMcp) {
+      runtimeCapabilities = {
+        ...runtimeCapabilities,
+        agentCapabilities: {
+          ...runtimeCapabilities.agentCapabilities,
+          mcp: { ...runtimeCapabilities.agentCapabilities?.mcp, http: true },
+        },
+      };
+    }
     if (runtimeCapabilities) {
       const previous = this.runtimeCapabilities;
       // Keep the menu for model and option writes, but never carry a private
@@ -4916,6 +5028,11 @@ export class AcpAgentClient {
     }
     const loadStartedAt = performance.now();
     const cwd = metadata.cwd ?? process.cwd();
+    const additionalDirectories =
+      options.additionalDirectories
+      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
+      ?? metadata.additionalDirectories;
+    this.assertAntigravityWorkspace(cwd, additionalDirectories);
     const protocolSessionId = protocolSessionIdForMetadata(metadata);
     const agentToolCatalogKey = this.options.agentToolCatalogKey?.();
     const jobMonitorCreationEnabled = this.jobMonitorCatalogRefreshSupported
@@ -4939,11 +5056,7 @@ export class AcpAgentClient {
       suppressTranscriptReplay: options.suppressTranscriptReplay === true,
       restoringAntigravityMode: Boolean(mode),
     };
-    const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
-    const additionalDirectories =
-      options.additionalDirectories
-      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
-      ?? metadata.additionalDirectories;
+    const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     if (additionalDirectories?.length) {
       this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
     } else {
@@ -5013,6 +5126,7 @@ export class AcpAgentClient {
       }
       loaded = true;
     } finally {
+      if (!loaded) mcpRegistration.releaseSessionRegistration?.();
       this.loadingSessions.delete(protocolSessionId);
       if (requestSent) {
         acpClientLog.info("acp_session_load_timing", {
@@ -5146,21 +5260,44 @@ export class AcpAgentClient {
     }
   }
 
+  private assertAntigravityWorkspace(cwd: string, additionalDirectories: readonly string[] | undefined): void {
+    const scope = this.options.antigravityWorkspaceCwd;
+    if (scope && (path.resolve(cwd) !== scope || additionalDirectories?.length)) {
+      throw new Error("The Antigravity process cannot open a session outside its workspace.");
+    }
+  }
+
+  private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
+    const servers = toAcpMcpServerWireConfigs(registration.servers);
+    if (this.options.transport.antigravityPlain !== true || !registration.releaseSessionRegistration) return servers;
+    return servers.map((server) => {
+      if (server.name !== PWRAGENT_TOOL_NAMESPACE || !("type" in server) || server.type !== "http") return server;
+      const identity = createHash("sha256").update(JSON.stringify(server)).digest("hex").slice(0, 16);
+      return { ...server, name: ANTIGRAVITY_MCP_ALIAS_PREFIX + identity };
+    });
+  }
+
   private rememberSessionMcpServers(
     sessionId: string,
     registration: AcpMcpServerRegistration,
     wireConfigs: ReadonlyArray<{ name: string }>,
   ): void {
-    const agentNames = wireConfigs.map((server) => server.name);
+    const alias = registration.releaseSessionRegistration
+      ? wireConfigs.find((server) => server.name.startsWith(ANTIGRAVITY_MCP_ALIAS_PREFIX))?.name
+      : undefined;
+    const agentNames = wireConfigs.map((server) => server.name === alias ? PWRAGENT_TOOL_NAMESPACE : server.name);
     const sent = new Set(agentNames);
     // A grant names a tool as the agent flattened it. When the servers behind
     // those names change, the same name can reach a different server.
     const previous = this.sessionMcpServers.get(sessionId);
+    previous?.release?.();
     if (previous && !sameNames(previous.agentNames, agentNames)) {
       this.sessionMcpToolGrants.delete(sessionId);
     }
     this.sessionMcpServers.set(sessionId, {
       agentNames,
+      alias,
+      release: registration.releaseSessionRegistration,
       ...(registration.managedConnectionsViaGateway ? { managedConnectionsViaGateway: true } : {}),
       readCapabilityOrientation: registration.readCapabilityOrientation,
       registeredNames: new Set(registration.servers

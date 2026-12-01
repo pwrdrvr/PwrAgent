@@ -269,12 +269,51 @@ request used `mcp_pwragent_<8 hex digits>_sentinel_tool`. Worker mode reported
 `mcp_pwragent_sentinel_tool` for both. PwrAgent uses the reported names to
 identify its dispatch tools for approval and per-tool grants.
 
-PwrAgent keeps the pooled worker-mode front per access mode and environment.
-The workspace benchmark takes its Antigravity launch args from production
-and verifies rules, skills, personas, and the canonical MCP dispatcher name
-on start, reload, and after compaction. It also runs two threads in the same
-workspace. Raw frames, model bodies, the probe, and timing samples are under
-the ignored
+The follow-up tested 1.5.16, 1.5.19, and 1.5.20. Both the sibling-root leak
+and the same-name MCP rename reproduced. With a distinct explicit name per
+HTTP registration, each same-workspace session called only its own server.
+In a Full Access control a scripted call to the peer's undeclared tool never
+reached its server.
+
+Plain `session/load` can advertise an old registration alongside its
+replacement. Returning 404 from the retired endpoint removed the old
+declaration on the first subsequent prompt. Across 4, 8 and 12 rotations,
+agy made three requests to retired endpoints on the rotation prompt and two
+on a later settled prompt. The active peer made zero, and a fresh front
+loading the same app data made two. Worker mode made zero throughout.
+The repeatable work is linear in live registrations and bounded in this
+retired-registration sweep. Each `session/load` sends a single registration.
+
+On the same macOS loopback fixture with 1.5.20, the worker front loaded
+three sessions with five live agy processes. Its nine warm loads took
+88–93 ms, and three cold starts through load took 238–253 ms. The scoped
+layout used two agy processes, took 1 ms per warm load, and took 88–123 ms
+per cold start through load. The unscoped process took 1 ms warm and
+86–89 ms cold and mixed both workspaces' markers.
+
+PwrAgent uses plain processes for the verified 1.5.19 and 1.5.20 builds
+when the managed HTTP gateway is available, keyed by primary directory,
+access mode and setup environment. A leased process only accepts its one
+workspace. Sessions with additional roots, a pending workspace handoff, an
+unconfirmed primary directory, or an unverified runtime use workers.
+Before removing the worker flag, the transport checks `--version` on the
+resolved executable and checks its file identity at spawn. A version
+mismatch keeps worker mode and uses the process's own MCP advertisement.
+Archive restore uses a worker before the session rejoins its workspace.
+The dialect selects HTTP MCP even when plain agy omits the capability.
+PwrAgent binds an explicit alias to each live HTTP registration. The
+permission handler resolves the reported name against that session's
+registration before granting approval. The loopback MCP endpoint returns
+404 for a retired registration.
+
+The 1.5.16 benchmark still checks the production worker fallback. The
+1.5.20 wire check uses the same fixtures and checks three workspace fronts
+for four threads, including same-workspace reuse. It covers reload,
+compaction, HTTP tool dispatch, secondary-root fallback, workspace handoff,
+and archive restore. The process-pool model also varies setup variables
+and access, checks the process budget after each action, and exercises
+idle release. Raw frames, model bodies, the probe, and timing samples are
+under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-workspace-isolation/`.
 
 ### Antigravity primary workspace on reload
