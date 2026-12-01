@@ -20,10 +20,18 @@ import {
 } from "./native-drag-interaction";
 import { anchorRectsMatch, observeTooltipAnchor } from "./observe-tooltip-anchor";
 import { PathWrappingText } from "./path-wrapping-text";
-import { anchoredTooltipPosition, TOOLTIP_GAP, tooltipBridgeRect } from "./tooltip-placement";
+import {
+  anchoredTooltipPosition,
+  besideTooltipPosition,
+  TOOLTIP_GAP,
+  tooltipBridgeRect,
+  tooltipBoundsWidth,
+  tooltipHorizontalRange,
+  TOOLTIP_VIEWPORT_PADDING,
+} from "./tooltip-placement";
 import { HOVER_TRANSITION_GRACE_MS } from "./useHoverTransitionGrace";
 
-const VIEWPORT_PADDING = 12;
+const VIEWPORT_PADDING = TOOLTIP_VIEWPORT_PADDING;
 /**
  * The width `getHorizontalBounds` leaves a tooltip, as a custom property the
  * tooltip's class folds into its own `max-width` (`.viewport-tooltip` in
@@ -832,16 +840,9 @@ export function useViewportTooltip(options: {
       }
       return;
     }
-    const horizontalLeft = Math.max(
-      VIEWPORT_PADDING,
-      state.horizontalBounds?.left ?? VIEWPORT_PADDING,
-    );
-    const horizontalRight = Math.max(
-      horizontalLeft,
-      Math.min(
-        window.innerWidth - VIEWPORT_PADDING,
-        state.horizontalBounds?.right ?? window.innerWidth - VIEWPORT_PADDING,
-      ),
+    const { left: horizontalLeft, right: horizontalRight } = tooltipHorizontalRange(
+      state.horizontalBounds,
+      window.innerWidth,
     );
     if (placement === "beside" && targetRef.current) {
       const anchor = getAnchorRectRef.current?.(targetRef.current)
@@ -857,8 +858,12 @@ export function useViewportTooltip(options: {
         targetTop,
         width: rect.width,
         height: rect.height,
-        minLeft: horizontalLeft,
-        maxRight: horizontalRight,
+        bounds: {
+          top: portalViewportTop(),
+          bottom: window.innerHeight - VIEWPORT_PADDING,
+          left: horizontalLeft,
+          right: horizontalRight,
+        },
       });
       if (state.left !== left || state.top !== top) {
         recordRendererUpdate(RendererUpdateEvent.tooltipReposition, tooltipId);
@@ -1228,9 +1233,9 @@ export function useViewportTooltip(options: {
               left: state.left,
               ...(state.horizontalBounds
                 ? {
-                    [TOOLTIP_BOUNDS_WIDTH_PROPERTY]: `${Math.max(
-                      0,
-                      state.horizontalBounds.right - state.horizontalBounds.left,
+                    [TOOLTIP_BOUNDS_WIDTH_PROPERTY]: `${tooltipBoundsWidth(
+                      state.horizontalBounds,
+                      window.innerWidth,
                     )}px`,
                   }
                 : {}),
@@ -1267,40 +1272,6 @@ export function useViewportTooltip(options: {
 
 function stopReactPropagation(event: { stopPropagation: () => void }): void {
   event.stopPropagation();
-}
-
-/** Keep the whole anchor clear before falling back to viewport clamping. */
-function besideTooltipPosition(params: {
-  anchor: TooltipTargetRect;
-  targetTop: number;
-  width: number;
-  height: number;
-  minLeft: number;
-  maxRight: number;
-}): { top: number; left: number } {
-  const { anchor, width, height, minLeft } = params;
-  const viewportTop = portalViewportTop();
-  const maxLeft = Math.max(minLeft, params.maxRight - width);
-  const maxTop = Math.max(viewportTop, window.innerHeight - VIEWPORT_PADDING - height);
-  const besideTop = Math.max(viewportTop, Math.min(params.targetTop, maxTop));
-  const right = anchor.right + TOOLTIP_GAP;
-  if (right <= maxLeft) {
-    return { top: besideTop, left: right };
-  }
-  const leftSide = anchor.left - TOOLTIP_GAP - width;
-  if (leftSide >= minLeft) {
-    return { top: besideTop, left: leftSide };
-  }
-  const alignedLeft = Math.max(minLeft, Math.min(anchor.left, maxLeft));
-  const below = anchor.bottom + TOOLTIP_GAP;
-  if (below <= maxTop) {
-    return { top: below, left: alignedLeft };
-  }
-  const above = anchor.top - TOOLTIP_GAP - height;
-  if (above >= viewportTop) {
-    return { top: above, left: alignedLeft };
-  }
-  return { top: besideTop, left: Math.min(maxLeft, Math.max(minLeft, leftSide)) };
 }
 
 /** Beside the cursor, flipped to its left near the right edge and above it

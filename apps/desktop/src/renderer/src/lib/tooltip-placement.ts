@@ -1,6 +1,9 @@
 /** Gap between a tooltip and its placement anchor. */
 export const TOOLTIP_GAP = 10;
 
+/** The margin a portalled tooltip keeps from each edge of the viewport. */
+export const TOOLTIP_VIEWPORT_PADDING = 12;
+
 export type TooltipRect = {
   top: number;
   bottom: number;
@@ -95,4 +98,79 @@ export function tooltipBridgeRect(
     return { left: card.right - card.left, top: spanTop, width: target.left - card.right, height: spanHeight };
   }
   return undefined;
+}
+
+/**
+ * The horizontal room a tooltip is placed in: a caller's bounds, if any,
+ * inside the viewport less its padding.
+ */
+export function tooltipHorizontalRange(
+  bounds: { left: number; right: number } | undefined,
+  viewportWidth: number,
+): { left: number; right: number } {
+  const left = Math.max(
+    TOOLTIP_VIEWPORT_PADDING,
+    bounds?.left ?? TOOLTIP_VIEWPORT_PADDING,
+  );
+  const right = Math.max(
+    left,
+    Math.min(
+      viewportWidth - TOOLTIP_VIEWPORT_PADDING,
+      bounds?.right ?? viewportWidth - TOOLTIP_VIEWPORT_PADDING,
+    ),
+  );
+  return { left, right };
+}
+
+/**
+ * The width cap a caller's bounds put on a tooltip
+ * (`--viewport-tooltip-bounds-width`): the room it is placed in, not the raw
+ * bounds. Bounds that reach into the viewport's padding leave less room than
+ * their width, and a tooltip capped to that width ran past them.
+ */
+export function tooltipBoundsWidth(
+  bounds: { left: number; right: number },
+  viewportWidth: number,
+): number {
+  const range = tooltipHorizontalRange(bounds, viewportWidth);
+  return range.right - range.left;
+}
+
+/**
+ * Where a beside tooltip goes: right of the anchor, else left of it, level
+ * with `targetTop`; else below the anchor, else above it. Only when none of
+ * those fits does it fall back to clamping, which may cover the anchor.
+ */
+export function besideTooltipPosition(params: {
+  anchor: TooltipRect;
+  targetTop: number;
+  width: number;
+  height: number;
+  /** The area the tooltip may occupy. */
+  bounds: TooltipRect;
+}): { top: number; left: number } {
+  const { anchor, width, height, bounds } = params;
+  const minLeft = bounds.left;
+  const viewportTop = bounds.top;
+  const maxLeft = Math.max(minLeft, bounds.right - width);
+  const maxTop = Math.max(viewportTop, bounds.bottom - height);
+  const besideTop = Math.max(viewportTop, Math.min(params.targetTop, maxTop));
+  const right = anchor.right + TOOLTIP_GAP;
+  if (right <= maxLeft) {
+    return { top: besideTop, left: right };
+  }
+  const leftSide = anchor.left - TOOLTIP_GAP - width;
+  if (leftSide >= minLeft) {
+    return { top: besideTop, left: leftSide };
+  }
+  const alignedLeft = Math.max(minLeft, Math.min(anchor.left, maxLeft));
+  const below = anchor.bottom + TOOLTIP_GAP;
+  if (below <= maxTop) {
+    return { top: below, left: alignedLeft };
+  }
+  const above = anchor.top - TOOLTIP_GAP - height;
+  if (above >= viewportTop) {
+    return { top: above, left: alignedLeft };
+  }
+  return { top: besideTop, left: Math.min(maxLeft, Math.max(minLeft, leftSide)) };
 }
