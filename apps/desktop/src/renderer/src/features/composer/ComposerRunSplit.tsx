@@ -128,114 +128,129 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
           style={menuStyle}
           tabIndex={-1}
         >
-          {props.commands.length > 0 ? (
-            <>
-              <div aria-label="Command" role="group">
-                <div aria-hidden="true" className="composer-thread-options__section">Command</div>
-                {props.commands.map((command) => {
-                  const selected = command.id === props.selectedCommandId;
-                  return (
-                    <div className="composer-thread-options__command" key={command.id} role="none">
-                      <button
-                        aria-checked={selected}
-                        className="composer-dropdown__option"
-                        disabled={props.runDisabled || props.busy}
-                        role="menuitemradio"
-                        type="button"
-                        onClick={() => {
-                          close();
-                          if (!selected) props.onSelectCommand(command.id);
-                        }}
-                      >
-                        <span aria-hidden="true" className="composer-dropdown__check">
-                          {selected ? "✓" : ""}
-                        </span>
-                        {command.name}
-                      </button>
-                      <button
-                        aria-label={`Run ${command.name}`}
-                        className="composer-thread-options__command-run"
-                        disabled={props.runDisabled || props.busy || command.starting}
-                        role="menuitem"
-                        type="button"
-                        onClick={() => {
-                          close();
-                          props.onRun(command);
-                        }}
-                      >
-                        {command.starting ? (
-                          <PendingSpinner
-                            pairing="standalone"
-                            standaloneReason="A command's Run button swaps its play glyph for a bare ring; its only text is the aria-label."
-                          />
-                        ) : (
-                          <PlayIcon size={13} aria-hidden="true" />
-                        )}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="composer-dropdown__separator" role="separator" />
-            </>
-          ) : null}
-          <div aria-label="Environment" role="group">
-            <div aria-hidden="true" className="composer-thread-options__section">Environment</div>
-            {[{ id: "", name: "No environment" } as ComposerRunSplitEnvironment, ...props.environments].map((option) => {
-              const selected = option.id === props.environmentId;
-              const unavailable = Boolean(option.unavailableReason);
-              return (
-                <button
-                  aria-checked={selected}
-                  aria-description={option.unavailableReason}
-                  aria-disabled={unavailable || undefined}
-                  className="composer-dropdown__option"
-                  disabled={props.environmentDisabled}
-                  key={option.id || "none"}
-                  role="menuitemradio"
-                  type="button"
-                  onClick={() => {
-                    if (unavailable) return;
-                    close();
-                    if (!selected) props.onSelectEnvironment(option.id);
-                  }}
-                >
-                  <span aria-hidden="true" className="composer-dropdown__check">
-                    {selected ? "✓" : ""}
-                  </span>
-                  <span className="composer-dropdown__option-body">
-                    <span className="composer-dropdown__option-label">{option.name}</span>
-                    {option.unavailableReason ? (
-                      <span aria-hidden="true" className="composer-dropdown__option-description">
-                        {option.unavailableReason}
-                      </span>
-                    ) : null}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {props.editAction ? (
-            <>
-              <div className="composer-dropdown__separator" role="separator" />
-              <button
-                className="composer-dropdown__option"
-                role="menuitem"
-                type="button"
-                onClick={() => {
-                  close();
-                  props.editAction?.onSelect();
-                }}
-              >
-                <span aria-hidden="true" className="composer-dropdown__check">
-                  <PencilIcon size={12} aria-hidden="true" />
-                </span>
-                {props.editAction.label}
-              </button>
-            </>
-          ) : null}
+          <ComposerRunMenuItems {...props} close={close} />
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The split's menu rows: the environment's commands (each with its own ▶),
+ * the environments, and Edit environments. The split's dropdown and the
+ * submenu the split folds into under ⋮ both render these, so the two cannot
+ * drift apart. `close` runs before any row acts.
+ */
+export function ComposerRunMenuItems(props: ComposerRunSplitProps & { close: () => void }) {
+  const close = props.close;
+  return (
+    <>
+      {props.commands.length > 0 ? (
+        <>
+          <div aria-label="Command" role="group">
+            <div aria-hidden="true" className="composer-thread-options__section">Command</div>
+            {props.commands.map((command) => {
+              const selected = command.id === props.selectedCommandId;
+              return (
+                <div className="composer-thread-options__command" key={command.id} role="none">
+                  <button
+                    aria-checked={selected}
+                    className="composer-dropdown__option"
+                    disabled={props.runDisabled || props.busy}
+                    role="menuitemradio"
+                    type="button"
+                    onClick={() => {
+                      close();
+                      if (!selected) props.onSelectCommand(command.id);
+                    }}
+                  >
+                    <span aria-hidden="true" className="composer-dropdown__check">
+                      {selected ? "✓" : ""}
+                    </span>
+                    {command.name}
+                  </button>
+                  <button
+                    aria-label={`Run ${command.name}`}
+                    className="composer-thread-options__command-run"
+                    disabled={props.runDisabled || props.busy || command.starting}
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      close();
+                      props.onRun(command);
+                    }}
+                  >
+                    {command.starting ? (
+                      <PendingSpinner
+                        pairing="standalone"
+                        standaloneReason="A command's Run button swaps its play glyph for a bare ring; its only text is the aria-label."
+                      />
+                    ) : (
+                      <PlayIcon size={13} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="composer-dropdown__separator" role="separator" />
+        </>
+      ) : null}
+      <div aria-label="Environment" role="group">
+        <div aria-hidden="true" className="composer-thread-options__section">Environment</div>
+        {[{ id: "", name: "No environment" } as ComposerRunSplitEnvironment, ...props.environments].map((option) => {
+          const selected = option.id === props.environmentId;
+          const unavailable = Boolean(option.unavailableReason);
+          return (
+            <button
+              aria-checked={selected}
+              aria-description={option.unavailableReason}
+              aria-disabled={unavailable || undefined}
+              className="composer-dropdown__option"
+              disabled={props.environmentDisabled}
+              key={option.id || "none"}
+              role="menuitemradio"
+              type="button"
+              onClick={() => {
+                if (unavailable) return;
+                close();
+                if (!selected) props.onSelectEnvironment(option.id);
+              }}
+            >
+              <span aria-hidden="true" className="composer-dropdown__check">
+                {selected ? "✓" : ""}
+              </span>
+              <span className="composer-dropdown__option-body">
+                <span className="composer-dropdown__option-label">{option.name}</span>
+                {option.unavailableReason ? (
+                  <span aria-hidden="true" className="composer-dropdown__option-description">
+                    {option.unavailableReason}
+                  </span>
+                ) : null}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {props.editAction ? (
+        <>
+          <div className="composer-dropdown__separator" role="separator" />
+          <button
+            className="composer-dropdown__option"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              close();
+              props.editAction?.onSelect();
+            }}
+          >
+            <span aria-hidden="true" className="composer-dropdown__check">
+              <PencilIcon size={12} aria-hidden="true" />
+            </span>
+            {props.editAction.label}
+          </button>
+        </>
+      ) : null}
+    </>
   );
 }

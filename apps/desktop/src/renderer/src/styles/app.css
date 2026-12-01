@@ -59198,6 +59198,41 @@ button.stepped-bar__tick:focus-visible {
   text-transform: uppercase;
 }
 
+/* A ⋮ row that opens a submenu (ComposerMenuCascade): its check column,
+   its label taking the free space, then a chevron at the trailing edge
+   where the switches sit. */
+.composer-menu-cascade__row {
+  align-items: center;
+}
+
+.composer-menu-cascade__label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The row whose submenu is open stays lit while the pointer is in the
+   submenu, so it is plain which row the submenu belongs to. */
+.composer-menu-cascade__row[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.composer-menu-cascade__chevron {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+/* The submenu is a portal on document.body, placed in the viewport by
+   placeMenuFlyout, so neither the menu's scrolling nor its clamp transform
+   clips it. One layer above the menu it opens from. */
+.composer-dropdown__menu.composer-menu-cascade__flyout {
+  position: fixed;
+  z-index: 31;
+  right: auto;
+  bottom: auto;
+  max-height: min(420px, calc(100dvh - 16px));
+}
+
 /* A ⋮ command row: the command to choose, and a ▶ that runs it now. */
 .composer-thread-options__command {
   display: flex;
