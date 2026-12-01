@@ -1,10 +1,11 @@
-import { createReadStream, createWriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { copyFile, lstat, mkdir, realpath, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { type AcpRolloutRecord, compactAcpRolloutUpdate } from "../src/main/acp/acp-rollout-store.js";
+import { readAcpRolloutLines } from "../src/main/acp/acp-rollout-compaction.js";
 
 // Build a replacement tree without changing the active profile. All of the
 // state needed to open an existing rollout remains in the compact copy.
@@ -49,13 +50,13 @@ async function main(): Promise<void> {
       const records: AcpRolloutRecord[] | undefined = metadata ? [] : undefined;
 
       async function* compactLines() {
-        for await (const line of readRolloutLines(inputFile)) {
+        for await (const line of readAcpRolloutLines(inputFile)) {
           lineNumber += 1;
           let result = line;
           if (line.trim()) {
             const record = parseRolloutLine(line, inputFile, lineNumber);
             const update = compactAcpRolloutUpdate("acp:antigravity", record.update);
-              records?.push(update === record.update ? record : { ...record, update });
+            records?.push(update === record.update ? record : { ...record, update });
             if (update !== record.update) {
               result = JSON.stringify({ ...record, update });
               compactedRecords += 1;
@@ -125,25 +126,6 @@ async function readAntigravitySessions(dbPath: string): Promise<Map<string, AcpS
   } finally {
     db.close();
   }
-}
-
-async function* readRolloutLines(file: string): AsyncGenerator<string> {
-  // JSONL uses LF boundaries. In particular, U+2028 and U+2029 are valid
-  // literal characters in JSON strings, even though readline splits on them.
-  let fragments: string[] = [];
-  for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
-    const lines = String(chunk).split("\n");
-    if (lines.length === 1) {
-      fragments.push(lines[0]!);
-      continue;
-    }
-    fragments.push(lines[0]!);
-    yield fragments.join("");
-    for (const line of lines.slice(1, -1)) yield line;
-    fragments = [lines[lines.length - 1]!];
-  }
-  const tail = fragments.join("");
-  if (tail) yield tail;
 }
 
 function parseRolloutLine(line: string, file: string, lineNumber: number): AcpRolloutRecord {

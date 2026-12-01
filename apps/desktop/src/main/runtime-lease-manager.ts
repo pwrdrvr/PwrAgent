@@ -64,11 +64,12 @@ function systemBootedAt(now: () => number): number {
 let manager: RuntimeLeaseManager | null = null;
 
 export function initializeRuntimeLeaseManager(
-  options?: Pick<RuntimeLeaseManagerOptions, "exitedInstanceIds">,
+  options?: Pick<RuntimeLeaseManagerOptions, "exitedInstanceIds"> & { recordInstance?: boolean },
 ): RuntimeLeaseManager {
   if (!manager) {
     manager = new RuntimeLeaseManager(options);
   }
+  if (options?.recordInstance) manager.ensureInstanceRecorded();
   return manager;
 }
 

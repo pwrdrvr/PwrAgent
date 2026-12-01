@@ -155,7 +155,10 @@ describe("ACP image storage and session/load replay integration", () => {
     }
   });
 
-  it.each(["1.5.19", "1.5.20"])("stores only local history for the captured Antigravity build (%s)", async (version) => {
+  it.each([
+    ["1.5.18", false, true], ["1.5.19", true, true], ["1.5.20", true, true],
+    ["1.6.0-beta.1", true, true], ["1.6.0", true, false],
+  ] as const)("uses the Antigravity replay retention policy for %s", async (version, sparse, loadSession) => {
     const stateDb = openInMemoryStateDb();
     const store = new AcpSessionStore(stateDb);
     const rolloutStore = new AcpRolloutStore(path.join(testRoot, "retention"));
@@ -163,7 +166,7 @@ describe("ACP image storage and session/load replay integration", () => {
       initialize: {
         protocolVersion: 1,
         agentInfo: { name: "antigravity", version },
-        agentCapabilities: { loadSession: true },
+        agentCapabilities: { loadSession },
       },
     });
     const request = transport.request.bind(transport);
@@ -173,6 +176,8 @@ describe("ACP image storage and session/load replay integration", () => {
           transport.emitSessionUpdate("session-1", {
             sessionUpdate: "user_message_chunk", content: { type: "text", text: "Local prompt" },
           });
+        } else {
+          transport.emitSessionUpdate("session-1", { sessionUpdate: "future_provider_file_snapshot", body: "large file data" });
         }
         transport.emitSessionUpdate("session-1", {
           sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Provider reply" },
@@ -188,15 +193,17 @@ describe("ACP image storage and session/load replay integration", () => {
       const session = await first.startSession({ cwd: testRoot, executionMode: "default" });
       await first.prompt({ sessionId: session.sessionId, prompt: "Local prompt" });
       const updates = rolloutStore.readUpdates(session);
-      expect(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(version !== "1.5.19");
+      expect(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(!sparse);
+      expect(updates.some(({ update }) => update.sessionUpdate === "future_provider_file_snapshot")).toBe(!sparse);
       expect(updates.some(({ update }) => update.kind === "pwragent_user_prompt")).toBe(true);
+      if (!loadSession) return;
       await first.dispose();
       const cold = makeClient();
       try {
         await cold.initialize();
         const replay = await cold.loadSession(store.getSession("acp:antigravity", session.sessionId)!);
         expect(replay.messages.map(({ text }) => text)).toEqual(["Local prompt", "Provider reply"]);
-        if (version === "1.5.19") {
+        if (version === "1.5.20") {
           const makeAdapter = () => new AcpBackendAdapter({
             acpRolloutStore: rolloutStore, acpSessionStore: store,
             captureStores: [], discoverLocalAcpAgents: async () => [],

@@ -81,16 +81,8 @@ export function isAcpClientTerminalSnapshot(record: Pick<AcpRolloutRecord, "clie
  * and synthetic updates. Client terminal snapshots are retained independently. */
 export function retainAntigravityHistoryUpdate(update: Record<string, unknown>): Record<string, unknown> | undefined {
   if (isPwrAgentSyntheticAcpUpdate(update)) return update;
-  switch (readKind(update)) {
-    case "user_message_chunk":
-    case "agent_message_chunk":
-    case "agent_thought_chunk":
-    case "tool_call":
-    case "tool_call_update":
-    case "plan":
-    case "file":
-    case "terminal":
-      return undefined;
+  const kind = readKind(update);
+  switch (kind) {
     case "pwragent_user_prompt":
     case "pwragent_steered_user_prompt":
       return { ...update, [ANTIGRAVITY_PROVIDER_HISTORY]: true };
@@ -102,7 +94,9 @@ export function retainAntigravityHistoryUpdate(update: Record<string, unknown>):
         : metadata;
     }
     default:
-      return update;
+      // New provider frame kinds remain provider-owned. Keep only records
+      // written by PwrAgent and the lifecycle metadata handled above.
+      return kind.startsWith("pwragent_") ? update : undefined;
   }
 }
 

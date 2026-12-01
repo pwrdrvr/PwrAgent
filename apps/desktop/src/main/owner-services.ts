@@ -462,7 +462,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const bootMode = options.bootMode;
   const state = initializeDesktopState(bootMode);
   options.onStateInitialized?.(state);
-  const leaseManager = initializeRuntimeLeaseManager({ exitedInstanceIds: host.runtimePolicy?.exitedRuntimeInstanceIds });
+  // The startup maintenance worker serializes rollout replacement with this
+  // registration before the ACP registry can accept work for the profile.
+  const leaseManager = initializeRuntimeLeaseManager({
+    exitedInstanceIds: host.runtimePolicy?.exitedRuntimeInstanceIds,
+    recordInstance: bootMode === "active-profile",
+  });
   if (host.runtimePolicy?.exclusiveProfileOwner) {
     for (const kind of ["federation", "messaging"] as const) {
       const result = leaseManager.acquire(kind, "thread_owner");

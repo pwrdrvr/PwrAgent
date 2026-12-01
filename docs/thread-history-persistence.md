@@ -15,21 +15,25 @@ sqlite payload columns.
 - ACP providers that support `session/load` should restore history from the ACP
   provider process. Desktop should cache only the session metadata needed to
   locate and resume that provider-owned session.
-- Antigravity 1.5.19 replays its own history in a fresh ACP process, including
-  completed edit diffs, without per-message timestamps. New rollouts for this
-  build retain local prompt inputs and times, turn lifecycle, and client-owned
-  terminal output. Cold opens combine those records with the native replay.
-  Unknown builds, hidden helpers and sessions without a faithful reload
-  keep the fallback policy. Archiving provider-backed history takes an offline
-  snapshot before releasing the checkout.
+- Antigravity 1.5.19 and 1.5.20 replay their own history in a fresh ACP process,
+  including completed edit diffs, without per-message timestamps. Releases
+  from 1.5.19 onward retain local prompt inputs and times, turn lifecycle, and
+  client-owned terminal output. Cold opens combine those records with native
+  replay. Capability changes in newer releases require updating the overlay.
+  Earlier or unrecognized builds,
+  hidden helpers and sessions without a faithful reload keep the fallback policy.
+  Archiving provider-backed history takes an offline snapshot before releasing
+  the checkout.
 - If an ACP provider cannot return history itself and PwrAgent must persist a
   fallback transcript, that fallback must use append-only JSONL rollout files,
   not sqlite.
 - Agents that send whole files in edit `diff` content (Antigravity, Gemini,
   Qwen) have each stored diff cut to its changed lines and three lines of
   context, with `_meta.pwragentWindowStartLine` naming the line both texts
-  start on. Rollouts written before this keep whole files; they are cut the
-  same way in memory when read. An older build reading a
+  start on. Older rollouts are cut the same way in memory when read. Startup
+  storage maintenance also rewrites existing Antigravity rollout files, one
+  file at a time, to reclaim the redundant diff context on disk. It works with
+  a small profile database and leaves archive snapshots in place. An older build reading a
   cut diff shows the right lines numbered from 1.
 - The Claude SDK backend keeps its desktop history in append-only JSONL under
   the active profile's `state/claude/`. This is the fallback copy described

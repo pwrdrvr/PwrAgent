@@ -124,6 +124,8 @@ import {
   type AcpSessionStorage,
 } from "@pwragent/owner-core/acp-storage";
 import { acpSessionHasConversationHistory } from "@pwragent/owner-core/acp-thread-projection";
+import { compareAntigravityVersions } from "../../shared/antigravity-setup.js";
+import { isAntigravityVersion } from "./antigravity-runtime-retention.js";
 import {
   isAcpClientTerminalSnapshot,
   isPwrAgentSyntheticAcpUpdate,
@@ -692,6 +694,7 @@ export class AcpAgentClient {
    * session/load would bring back neither. They are never idle-closed.
    */
   private readonly sessionsWithoutFaithfulReload = new Set<string>();
+  private antigravityReplayStorageSupported = false;
   /** Throwaway command probes whose explicit close needs another attempt. */
   private readonly pendingCommandDiscoveryCloses = new Set<string>();
   private readonly pendingManagedReviewSessions = new Set<string>();
@@ -4961,6 +4964,11 @@ export class AcpAgentClient {
     }
     if (runtimeCapabilities) {
       const previous = this.runtimeCapabilities;
+      const version = runtimeCapabilities.agentInfo?.version?.split(/[+-]/, 1)[0];
+      if (this.options.backendId === "acp:antigravity") {
+        this.antigravityReplayStorageSupported = Boolean(version && isAntigravityVersion(version)
+          && compareAntigravityVersions(version, "1.5.19") >= 0);
+      }
       // Keep the menu for model and option writes, but never carry a private
       // session's selected mode into another session's sparse reply.
       this.runtimeCapabilities = params.privateMode ? {
@@ -5843,12 +5851,11 @@ export class AcpAgentClient {
     if (
       this.options.backendId === "acp:antigravity"
       && metadata && !metadata.hidden
-      && this.supportsSessionLoad()
-      && this.runtimeCapabilities?.agentInfo?.version === "1.5.19"
+      && this.antigravityReplayStorageSupported
       && !this.sessionsWithoutFaithfulReload.has(sessionId)
     ) {
-      // This exact build replayed untimestamped turns, thoughts, and completed
-      // tools from a fresh process. Unknown builds keep the ordinary fallback.
+      // ACP history belongs to Antigravity from 1.5.19 onward. A missing
+      // capability advertisement must not restore full local recording.
       const retained = retainAntigravityHistoryUpdate(update);
       if (!retained) return;
       update = retained;

@@ -19,6 +19,7 @@ const fixture = vi.hoisted(() => ({
   windows: [] as FakeWindow[], workers: [] as FakeWorker[],
   handlers: new Map<string, (event: { sender: unknown }, command: StorageMaintenanceCommand) => Promise<StorageMaintenanceStatus>>(),
   otherInstance: false,
+  hasAntigravityRollouts: false,
   record: { historyEnabled: true } as Record<string, unknown>,
   load: (): Promise<void> => Promise.resolve(),
   warn: vi.fn(),
@@ -52,6 +53,9 @@ vi.mock("../profile", () => ({
   findLiveProfileRuntimeMarkers: () => fixture.otherInstance ? [{ processId: -1 }] : [],
   resolveActiveProfileName: () => "fixture",
   resolveActiveProfilePath: () => "/synthetic/state.db",
+}));
+vi.mock("../acp/acp-rollout-compaction", () => ({
+  hasAntigravityRolloutDirectory: () => fixture.hasAntigravityRollouts,
 }));
 vi.mock("../log", () => ({ getMainLogger: () => ({ info: vi.fn(), warn: fixture.warn, error: vi.fn() }) }));
 vi.mock("../settings/appearance-bootstrap", () => ({ readBootstrapAppearance: () => ({ theme: "dark" }), themedWindowAdditionalArguments: () => [] }));
@@ -87,7 +91,24 @@ afterEach(() => {
   for (const window of fixture.windows) window.close();
   fixture.windows.length = 0; fixture.workers.length = 0; fixture.handlers.clear();
   fixture.otherInstance = false; fixture.record = { historyEnabled: true }; write.mockClear(); vi.restoreAllMocks(); vi.useRealTimers();
+  fixture.hasAntigravityRollouts = false;
   fixture.load = () => Promise.resolve(); fixture.warn.mockClear();
+});
+
+it.each(["small database", "manual database"])("starts lossless rollout maintenance independently of SQLite (%s)", async (database) => {
+  vi.useFakeTimers();
+  fixture.hasAntigravityRollouts = true;
+  fixture.record = database === "small database" ? { attemptedAt: Date.now(), historyEnabled: true } : {};
+  if (database === "small database") vi.spyOn(storage, "readBytes").mockReturnValueOnce(32 * 1024 * 1024);
+  const discover = vi.fn(async () => ({ archived: [], active: [] }));
+  const done = run(discover);
+  await vi.waitFor(() => expect(fixture.workers).toHaveLength(1));
+  const worker = fixture.workers[0];
+  expect(worker.postMessage).toHaveBeenCalledWith(expect.objectContaining({ database: false, rolloutRoot: expect.any(String) }));
+  expect(discover).not.toHaveBeenCalled();
+  worker.emit("message", { phase: "complete" });
+  worker.emit("exit", 0);
+  await done;
 });
 
 it("releases startup on completion and keeps a held window above the app with its settings", async () => {

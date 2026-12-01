@@ -3,10 +3,11 @@ import { getOwnerHostServices } from "./owner-host";
 import type { StorageMaintenanceWorker } from "./storage-maintenance-host";
 import type { StorageMaintenanceStorage } from "@pwragent/owner-core/storage-maintenance-storage";
 import { findLiveProfileRuntimeMarkers, resolveActiveProfileName, resolveActiveProfilePath } from "./profile";
-import { storageHistoryPolicy, storageMaintenanceDue, type StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
+import { antigravityRolloutsCompactionDue, STORAGE_INTERVAL_MS, storageHistoryPolicy, storageMaintenanceDue, type StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
 import { storageProcessAlive } from "./storage/desktop-storage-maintenance";
 import { type StorageMaintenanceStatus } from "../shared/storage-maintenance";
 import { getMainLogger } from "./log";
+import { hasAntigravityRolloutDirectory } from "./acp/acp-rollout-compaction";
 
 const storageLog = getMainLogger("pwragent:storage-maintenance");
 
@@ -35,8 +36,15 @@ export async function runStartupStorageMaintenance(options: {
   const storage = options.storage;
   const record = storage.read();
   const policy = storageHistoryPolicy(record);
+  if (!options.existingDatabase || !options.onboardingCompleted) return;
   const bytes = storage.readBytes();
-  if (!storageMaintenanceDue({ ...options, bytes, attemptedAt: record.attemptedAt, now: Date.now() })) return;
+  const now = Date.now();
+  const rolloutRoot = resolveActiveProfilePath("state/acp-rollouts");
+  const antigravityRollouts = antigravityRolloutsCompactionDue(record, now) && hasAntigravityRolloutDirectory(rolloutRoot);
+  const database = (!antigravityRollouts || policy.automatic)
+    && storageMaintenanceDue({ ...options, bytes, attemptedAt: record.attemptedAt, now });
+  if (!database && !antigravityRollouts) return;
+  const automatic = policy.automatic || antigravityRollouts;
   const otherInstances = () => {
     if (findLiveProfileRuntimeMarkers(resolveActiveProfileName()).some((marker) => marker.processId !== process.pid)) return true;
     // An old or busy process can miss a file heartbeat; a live registered PID
@@ -47,11 +55,11 @@ export async function runStartupStorageMaintenance(options: {
   const startedAt = Date.now();
   storageLog.info("startup storage maintenance due", {
     bytes,
-    automatic: policy.automatic,
+    automatic,
     historyEnabled: policy.historyEnabled,
   });
   const host = getOwnerHostServices().storageMaintenance;
-  if (!policy.automatic && host.interactive === false) {
+  if (!automatic && host.interactive === false) {
     storageLog.info("manual storage maintenance awaits an interactive host");
     return;
   }
@@ -83,16 +91,24 @@ export async function runStartupStorageMaintenance(options: {
     });
     release();
   };
+  const recordUnstartedAttempt = () => {
+    const latest = storage.read();
+    const attemptedAt = Date.now();
+    const databaseDue = database && (latest.attemptedAt === undefined || attemptedAt - latest.attemptedAt >= STORAGE_INTERVAL_MS);
+    const rolloutDue = antigravityRollouts && antigravityRolloutsCompactionDue(latest, attemptedAt);
+    if (databaseDue || rolloutDue) storage.write({
+      ...latest,
+      ...(databaseDue ? { attemptedAt } : {}),
+      ...(rolloutDue ? { antigravityRolloutsCompactionAttemptedAt: attemptedAt } : {}),
+    });
+  };
   const cancel = () => {
     if (finished) return;
     stopping = true;
     publish({ phase: "cancelled", message: "Stopped. Completed cleanup is kept; unfinished work can continue on a later startup." });
     if (worker) worker.kill();
     else {
-      const latest = storage.read();
-      if (latest.attemptedAt === undefined || Date.now() - latest.attemptedAt >= 24 * 60 * 60 * 1000) {
-        storage.write({ ...latest, attemptedAt: Date.now() });
-      }
+      recordUnstartedAttempt();
       finish();
     }
   };
@@ -106,7 +122,15 @@ export async function runStartupStorageMaintenance(options: {
     try {
       // No provider access is needed for ordinary expiry/compaction when the
       // operator declines history cleanup.
-      const identities = historyEnabled ? await options.discover() : { archived: [], active: [] };
+      let runDatabase = database;
+      const emptyIdentities = { archived: [], active: [] };
+      const identities = database && historyEnabled ? await options.discover().catch((error) => {
+        if (!antigravityRollouts) throw error;
+        // Provider discovery only gates the optional SQLite history cleanup.
+        runDatabase = false;
+        storageLog.warn("archived thread discovery deferred; continuing rollout compaction");
+        return emptyIdentities;
+      }) : emptyIdentities;
       if (finished || status.phase === "cancelled") return;
       if (otherInstances()) {
         publish({ phase: "deferred", message: "Another PwrAgent instance is using this profile. Storage optimization will wait." });
@@ -128,7 +152,10 @@ export async function runStartupStorageMaintenance(options: {
         worker = undefined;
         finish();
       });
-      worker.postMessage({ dbPath: resolveActiveProfilePath("state/state.db"), historyEnabled, ...identities });
+      worker.postMessage({
+        dbPath: resolveActiveProfilePath("state/state.db"), hostPid: process.pid, database: runDatabase,
+        ...(antigravityRollouts ? { rolloutRoot } : {}), historyEnabled, ...identities,
+      });
     } catch {
       if (worker) {
         stopping = true;
@@ -136,10 +163,7 @@ export async function runStartupStorageMaintenance(options: {
         worker.kill();
         return;
       }
-      const latest = storage.read();
-      if (latest.attemptedAt === undefined || Date.now() - latest.attemptedAt >= 24 * 60 * 60 * 1000) {
-        storage.write({ ...latest, attemptedAt: Date.now() });
-      }
+      recordUnstartedAttempt();
       publish({ phase: "error", message: "Archived thread status could not be verified. Nothing was removed; PwrAgent will try again later." });
       finish();
     }
@@ -194,7 +218,7 @@ export async function runStartupStorageMaintenance(options: {
       return;
     }
     view.show();
-    if (policy.automatic) void start();
+    if (automatic) void start();
     await done;
   } catch (error) {
     if (!finished) {

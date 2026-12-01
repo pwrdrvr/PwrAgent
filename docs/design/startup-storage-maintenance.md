@@ -70,6 +70,16 @@ listing. The UI therefore explicitly describes the first-confirmation rule.
 
 ## Work and disk bounds
 
+Existing Antigravity rollouts have a one-time, automatic pass through this
+worker, independent of the database size, daily database check, and history
+removal preference. It streams a replacement beside each rollout, preserving
+the transcript and keeping the same visible diff windows as an ordinary read.
+It replaces a file only when it shrank and kept the same identity and version
+since the read began. The final swap serializes with app runtime registration
+and defers behind another live instance. A later startup can resume after
+cancellation or limited disk space. Unreadable or malformed records keep their
+original files, and archive snapshots are kept in place.
+
 `storage-maintenance-worker.ts` runs in an Electron utility process. Each delete
 transaction touches one thread and one artifact family, with at most 128 indexed
 candidate rows and 256 KiB of logical content plus a fixed row allowance. This

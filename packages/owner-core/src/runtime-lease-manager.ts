@@ -243,7 +243,7 @@ export class RuntimeLeaseManager {
     });
   }
 
-  private ensureInstanceRecorded(): void {
+  ensureInstanceRecorded(): void {
     if (this.instanceRecorded) {
       return;
     }
