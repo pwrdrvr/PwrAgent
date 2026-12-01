@@ -9779,6 +9779,51 @@ export class DesktopBackendRegistry {
     return pinnedRank;
   }
 
+  private async isUnpinnedEmptyForCreation(
+    directory: CreatedThreadDirectoryVisibility,
+    created: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<boolean> {
+    const now = Date.now();
+    const localRootsByBackend = new Map<AppServerBackendKind, CreatedThreadVisibilityRow[]>();
+    let hasPin = false;
+    for (const row of directory.rowsByThreadKey.values()) {
+      if (row.parentKey) continue;
+      if (row.remote) {
+        if (row.pinned) hasPin = true;
+        else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
+        continue;
+      }
+      // The provider can list the new root before creation finishes.
+      if (row.backend === created.backend && row.threadId === created.threadId) continue;
+      const roots = localRootsByBackend.get(row.backend);
+      if (roots) roots.push(row);
+      else localRootsByBackend.set(row.backend, [row]);
+    }
+
+    // Membership comes from the last complete directory read. A placement
+    // edit can commit before that index refreshes, so read local overlays at
+    // acceptance. In particular, an absent snooze on a saved overlay is awake.
+    const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
+    const batchSize = 100;
+    for (const [backend, roots] of localRootsByBackend) {
+      for (let offset = 0; offset < roots.length; offset += batchSize) {
+        const batch = roots.slice(offset, offset + batchSize);
+        const overlays = await readOverlays.call(this.overlayStore, { backend, threadIds: batch.map((row) => row.threadId) });
+        for (const row of batch) {
+          const overlay = overlays[row.threadId];
+          if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+          if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) {
+            hasPin = true;
+            continue;
+          }
+          const placement = overlay ?? row;
+          if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
+        }
+      }
+    }
+    return hasPin;
+  }
+
   private async finalizeCreatedThreadVisibility(params: {
     backend: AppServerBackendKind;
     directoryKey?: string;
@@ -9797,20 +9842,7 @@ export class DesktopBackendRegistry {
       // complete navigation inventory or an old scan is still in flight.
       const overlay = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
       const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
-      if (!collapsed) {
-        if (!directory?.hasPinnedTopLevelThread) return {};
-        // Unpinned has no disclosure when its only other roots are in Settled
-        // or Snoozed. Check snoozes at acceptance because they can expire
-        // without a storage write. A refresh may already include this creation.
-        const now = Date.now();
-        for (const row of directory.rowsByThreadKey.values()) {
-          if (!row.parentKey && !row.pinned
-            && row.settledAt === undefined && !isThreadSnoozed(row, now)
-            && (row.remote || row.backend !== params.backend || row.threadId !== params.threadId)) {
-            return {};
-          }
-        }
-      }
+      if (!collapsed && !directory?.hasPinnedTopLevelThread) return {};
 
       // A sub-thread renders inside its group, so what has to be visible is the
       // group, not the child. Pinning the child instead would put a `pinnedRank`
@@ -9825,11 +9857,14 @@ export class DesktopBackendRegistry {
         const indexed = directory ? this.resolveCreatedThreadVisibilityAncestor({ ...parent, directory }) : undefined;
         const ancestor = indexed ?? await this.resolveUnindexedCreatedThreadParent(parent, directoryKey, checkoutGroups);
         if (!ancestor) return {};
-        if (ancestor !== "outside") return await this.revealCreatedThreadGroup({ ancestor, directoryKey });
+        if (ancestor !== "outside") {
+          return collapsed ? await this.revealCreatedThreadGroup({ ancestor, directoryKey }) : {};
+        }
       }
 
       // No ancestor this directory renders — the new thread is a top-level row
-      // here, so it is the row that needs the pin.
+      // here. A hidden, empty Unpinned section acts as folded for roots only.
+      if (!collapsed && (!directory || !await this.isUnpinnedEmptyForCreation(directory, params))) return {};
       const pinnedRank = await this.prependCreatedThreadPin(params);
       return pinnedRank ? { pinnedRank } : {};
     } catch (error) {
