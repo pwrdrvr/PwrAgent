@@ -385,6 +385,13 @@ async function createStartUxHarness(options: {
     setTodos: (next: ThreadTodo[]) => {
       todos = [...next];
     },
+    syncTodos: async () => {
+      await controller.handleThreadTodosChanged({
+        backend: "codex",
+        threadId: "thread-manager",
+        at: ++clock,
+      });
+    },
   };
 }
 
@@ -1308,5 +1315,421 @@ describe("messaging todo navigator start_thread UX regressions", () => {
     expect(nav2Pin?.message_id).not.toBe(nav1MessageId);
     expect(nav2Pin?.message_id).not.toBe(100);
     await adapter.stop();
+  });
+
+  it("rolls back starting state if immediate feedback throws or binding is revoked before launch", async () => {
+    const todoA = makeStartTodo({ id: "todo-rollback", title: "Rollback check" });
+    let failNextList = false;
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA],
+      listThreadTodosImpl: async (req, todos) => {
+        if (failNextList) {
+          failNextList = false;
+          throw new Error("transient RPC list timeout");
+        }
+        return {
+          todos: todos.filter((todo) => !req.status || req.status === "all" || todo.status === req.status),
+        };
+      },
+    });
+
+    await harness.syncTodos();
+    // Inject a transient list failure during presentImmediateStartFeedback (second list call).
+    const originalList = harness.backend.listThreadTodos!;
+    let callCount = 0;
+    harness.backend.listThreadTodos = vi.fn(async (req) => {
+      callCount += 1;
+      if (callCount === 2) {
+        failNextList = true;
+      }
+      return await originalList(req);
+    });
+
+    // First click fails during immediate feedback; card must NOT be wedged in starting state.
+    await expect(
+      harness.controller.handleInboundEvent(
+        makeCallbackEvent({
+          actionId: "todo:dispatch:start_thread",
+          value: { todoId: todoA.id },
+        }),
+      ),
+    ).rejects.toThrow("transient RPC list timeout");
+    expect(harness.runActionCalls).toHaveLength(0);
+
+    // Next click succeeds cleanly because starting state was rolled back.
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+    expect(harness.runActionCalls).toHaveLength(1);
+    expect(harness.runActionCalls[0]!.id).toBe(todoA.id);
+
+    // Second scenario: binding revoked mid-dispatch before presentImmediateStartFeedback enters renderLock.
+    const todoRevoke = makeStartTodo({ id: "todo-revoke-before-launch", title: "Revoked launch" });
+    const harness2 = await createStartUxHarness({
+      initialTodos: [todoRevoke],
+    });
+    await harness2.syncTodos();
+    const originalList2 = harness2.backend.listThreadTodos!;
+    let revokeOnFirstCall = true;
+    harness2.backend.listThreadTodos = vi.fn(async (req) => {
+      const result = await originalList2(req);
+      if (revokeOnFirstCall) {
+        revokeOnFirstCall = false;
+        await harness2.store.revokeBinding({
+          bindingId: harness2.binding.id,
+          revokedAt: 99_999,
+        });
+      }
+      return result;
+    });
+
+    await harness2.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoRevoke.id },
+      }),
+    );
+    await messagingModules(harness2.controller).todos.waitForInFlightDispatches();
+    expect(harness2.runActionCalls).toHaveLength(0);
+  });
+
+  it("handles rejections inside fire-and-forget background start launches without unhandled rejections", async () => {
+    const todoA = makeStartTodo({ id: "todo-bg-reject", title: "Offline remote start" });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let offline = false;
+      const harness = await createStartUxHarness({
+        initialTodos: [todoA],
+        listThreadTodosImpl: async (req, todos) => {
+          if (offline) {
+            throw new Error("remote owner offline");
+          }
+          return {
+            todos: todos.filter((todo) => !req.status || req.status === "all" || todo.status === req.status),
+          };
+        },
+        runThreadTodoAction: async () => {
+          offline = true;
+          throw new Error("Cannot start thread while blocking items remain");
+        },
+        onDeliver: async (intent, defaultDeliver) => {
+          if (intent.kind === "error") {
+            throw new Error("telegram gateway unavailable");
+          }
+          return await defaultDeliver();
+        },
+      });
+
+      await harness.syncTodos();
+      await harness.controller.handleInboundEvent(
+        makeCallbackEvent({
+          actionId: "todo:dispatch:start_thread",
+          value: { todoId: todoA.id },
+        }),
+      );
+      await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+      // Give Node a macrotask tick to surface any unhandledRejection.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("preserves starting-card draft overrides across Prev, Next, and Refresh navigation clicks", async () => {
+    const todoA = makeStartTodo({ id: "todo-draft-a", title: "Draft Card A" });
+    const todoB = makeStartTodo({ id: "todo-draft-b", title: "Draft Card B" });
+    const todoC = makeStartTodo({ id: "todo-draft-c", title: "Draft Card C" });
+    const launchA = createDeferred<{ todo: ThreadTodo }>();
+    let attempt = 0;
+
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA, todoB, todoC],
+      runThreadTodoAction: async (req, todos) => {
+        attempt += 1;
+        if (attempt === 1) {
+          return await launchA.promise;
+        }
+        const found = todos.find((todo) => todo.id === req.id)!;
+        found.status = "done";
+        found.error = undefined;
+        found.result = "Started thread";
+        found.startedThread = { backend: "codex", threadId: "thread-draft-retry" };
+        return { todo: { ...found } };
+      },
+    });
+
+    await harness.syncTodos();
+    // Override card A's workMode to "local" before starting.
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:config:set-work-mode",
+        value: { todoId: todoA.id, workMode: "local" },
+      }),
+    );
+
+    // Start A -> navigator advances to B while A is starting.
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(1);
+    expect(harness.runActionCalls[0]!.workMode).toBe("local");
+
+    // Navigate Next -> C, Prev -> B, Refresh -> B while A is still starting.
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({ actionId: "todo:next", value: { todoId: todoB.id } }),
+    );
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({ actionId: "todo:prev", value: { todoId: todoC.id } }),
+    );
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({ actionId: "todo:refresh", value: { todoId: todoB.id } }),
+    );
+
+    // Fail A's launch -> A returns with its preserved workMode: "local" draft intact!
+    todoA.error = "Worktree setup failed";
+    launchA.resolve({ todo: { ...todoA } });
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+
+    expect(harness.runActionCalls).toHaveLength(2);
+    expect(harness.runActionCalls[1]!.workMode).toBe("local");
+  });
+
+  it("does not report a started thread when unknown-outcome reconciliation finds a manual done todo without startedThread", async () => {
+    const todoA = makeStartTodo({ id: "todo-manual-done", title: "Manual done card" });
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA],
+      runThreadTodoAction: async (_req, todos) => {
+        const found = todos.find((todo) => todo.id === todoA.id)!;
+        // Someone clicked Mark Done on desktop without starting a thread.
+        found.status = "done";
+        found.startedThread = undefined;
+        found.result = undefined;
+        throw new Error("This to-do is already resolved.");
+      },
+    });
+
+    await harness.syncTodos();
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+
+    const confirmations = harness.delivered.filter(
+      (intent) => intent.kind === "confirmation" && intent.title.includes(todoA.title),
+    );
+    expect(confirmations).toHaveLength(0);
+    expect(
+      harness.auditRecords.some((record) => String(record.summary ?? "").includes("Started thread")),
+    ).toBe(false);
+  });
+
+  it("retires the navigator in starting mode when remaining pending cards clear while another launch is in flight", async () => {
+    const todoA = makeStartTodo({ id: "todo-in-flight", title: "Slow Card A" });
+    const todoB = makeStartTodo({ id: "todo-dismissed-elsewhere", title: "Pending Card B" });
+    const launchA = createDeferred<{ todo: ThreadTodo }>();
+
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA, todoB],
+      runThreadTodoAction: async () => await launchA.promise,
+    });
+
+    await harness.syncTodos();
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(1);
+
+    // Card B is dismissed elsewhere while A is still starting -> actionable hits 0.
+    const markDelivered = harness.delivered.length;
+    todoB.status = "dismissed";
+    await harness.syncTodos();
+
+    const retireEdits = harness.delivered
+      .slice(markDelivered)
+      .filter((intent) => intent.kind === "status" && intent.delivery?.mode === "update");
+    expect(retireEdits).toHaveLength(1);
+    expect(retireEdits[0]!.kind === "status" ? retireEdits[0]!.text : "").toContain(
+      "Starting thread: Slow Card A",
+    );
+    expect(retireEdits[0]!.kind === "status" ? retireEdits[0]!.text : "").not.toContain(
+      "all open to-dos resolved",
+    );
+
+    todoA.status = "done";
+    todoA.startedThread = { backend: "codex", threadId: "thread-in-flight-done" };
+    launchA.resolve({ todo: { ...todoA } });
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+  });
+
+  it("dequeues a pending unpin when retry throws a permanent unpin error", async () => {
+    const todoA = makeStartTodo({ id: "todo-perm-unpin", title: "Permanent unpin retry" });
+    const todoB = makeStartTodo({ id: "todo-next-sync", title: "Second card" });
+    let unpinAttempts = 0;
+
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA],
+      onDeliver: async (intent, defaultDeliver) => {
+        if (intent.kind === "dismiss" && intent.delivery?.unpin) {
+          unpinAttempts += 1;
+          if (unpinAttempts === 1) {
+            return {
+              channel: "telegram",
+              deliveredAt: 20_000,
+              outcome: "failed",
+              errorMessage: "temporary timeout",
+            };
+          }
+          throw new Error("Bad Request: message to unpin not found");
+        }
+        return await defaultDeliver();
+      },
+    });
+
+    await harness.syncTodos();
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+    // 1st attempt failed transiently (queued); completion sync retried and threw permanent error (must dequeue!).
+    const attemptsAfterPermanentError = unpinAttempts;
+    expect(attemptsAfterPermanentError).toBe(2);
+
+    // Subsequent syncs must NOT keep retrying the permanently-gone message.
+    harness.setTodos([todoA, todoB]);
+    await harness.syncTodos();
+    await harness.syncTodos();
+    expect(unpinAttempts).toBe(attemptsAfterPermanentError);
+  });
+
+  it("clears launch and pending-unpin state on revocation and skips post-revocation launch writes", async () => {
+    const todoA = makeStartTodo({ id: "todo-revoked-inflight", title: "In-flight revoked card" });
+    const launchA = createDeferred<{ todo: ThreadTodo }>();
+    let failUnpin = true;
+
+    const harness = await createStartUxHarness({
+      initialTodos: [todoA],
+      runThreadTodoAction: async () => await launchA.promise,
+      onDeliver: async (intent, defaultDeliver) => {
+        if (intent.kind === "dismiss" && intent.delivery?.unpin && failUnpin) {
+          return {
+            channel: "telegram",
+            deliveredAt: 20_000,
+            outcome: "failed",
+            errorMessage: "transient network hiccup",
+          };
+        }
+        return await defaultDeliver();
+      },
+    });
+
+    await harness.syncTodos();
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todoA.id },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(1);
+
+    // Retire & revoke the binding while launchA is still in flight.
+    await messagingModules(harness.controller).todos.retireBindingTodo(harness.binding);
+    await harness.store.revokeBinding({
+      bindingId: harness.binding.id,
+      revokedAt: 55_000,
+    });
+    failUnpin = false;
+    const deliveredAtRevoke = harness.delivered.length;
+
+    // Now the in-flight launch fails -> must NOT deliver stale errors or re-populate launch state.
+    launchA.reject(new Error("remote connection dropped"));
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
+    expect(harness.delivered.slice(deliveredAtRevoke)).toHaveLength(0);
+  });
+
+  it("deduplicates concurrent starting summary lines by todoId rather than title", async () => {
+    const todo1 = makeStartTodo({ id: "todo-dup-1", title: "Run tests" });
+    const todo2 = makeStartTodo({ id: "todo-dup-2", title: "Run tests" });
+    const todo3 = makeStartTodo({ id: "todo-dup-3", title: "Inspect coverage" });
+    const launch1 = createDeferred<{ todo: ThreadTodo }>();
+    const launch2 = createDeferred<{ todo: ThreadTodo }>();
+
+    const harness = await createStartUxHarness({
+      initialTodos: [todo1, todo2, todo3],
+      runThreadTodoAction: async (req) =>
+        req.id === todo1.id ? await launch1.promise : await launch2.promise,
+    });
+
+    await harness.syncTodos();
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todo1.id },
+      }),
+    );
+
+    const beforeSecondStart = harness.delivered.length;
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: todo2.id },
+      }),
+    );
+
+    const secondStartUpdate = harness.delivered
+      .slice(beforeSecondStart)
+      .find((intent) => intent.kind === "status");
+    expect(secondStartUpdate?.kind).toBe("status");
+    const text = secondStartUpdate?.kind === "status" ? secondStartUpdate.text : "";
+    expect(text).toContain("Starting thread: Run tests");
+    expect(text).toContain("To-do 1 of 1 pending (2 starting)");
+    expect(text).toContain("Starting: Run tests");
+
+    // Also verify zero-pending starting retirement preserves duplicate-title "Also starting:".
+    const beforeDismissThird = harness.delivered.length;
+    todo3.status = "dismissed";
+    await harness.syncTodos();
+    const zeroPendingText = harness.delivered
+      .slice(beforeDismissThird)
+      .find((intent) => intent.kind === "status" && intent.delivery?.mode === "update");
+    expect(zeroPendingText?.kind === "status" ? zeroPendingText.text : "").toContain(
+      "Also starting: Run tests",
+    );
+
+    todo1.status = "done";
+    todo1.startedThread = { backend: "codex", threadId: "thread-dup-1" };
+    todo2.status = "done";
+    todo2.startedThread = { backend: "codex", threadId: "thread-dup-2" };
+    launch1.resolve({ todo: { ...todo1 } });
+    launch2.resolve({ todo: { ...todo2 } });
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
   });
 });

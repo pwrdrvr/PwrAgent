@@ -242,8 +242,9 @@ export function stepTodoNavigator(
   state: MessagingTodoNavigatorState,
   openTodos: readonly ThreadTodo[],
   direction: "prev" | "next",
+  preservedDraftIds?: ReadonlySet<string>,
 ): MessagingTodoNavigatorState {
-  const reconciled = reconcileTodoNavigatorSelection(state, openTodos);
+  const reconciled = reconcileTodoNavigatorSelection(state, openTodos, preservedDraftIds);
   if (openTodos.length === 0) {
     return reconciled;
   }
@@ -262,8 +263,9 @@ export function selectTodoInNavigator(
   state: MessagingTodoNavigatorState,
   openTodos: readonly ThreadTodo[],
   todoId: string,
+  preservedDraftIds?: ReadonlySet<string>,
 ): MessagingTodoNavigatorState {
-  const reconciled = reconcileTodoNavigatorSelection(state, openTodos);
+  const reconciled = reconcileTodoNavigatorSelection(state, openTodos, preservedDraftIds);
   const index = openTodos.findIndex((todo) => todo.id === todoId);
   if (index === -1) {
     return reconciled;
@@ -470,6 +472,7 @@ export function buildTodoNavigatorIntent(params: {
   draft?: MessagingTodoDraftConfig;
   launchState?: MessagingTodoLaunchRecord;
   startingLaunches?: readonly MessagingTodoLaunchRecord[];
+  justStartedTodoId?: string;
   justStartedTitle?: string;
   recentCompleted?: readonly MessagingTodoCompletedLaunchSummary[];
   destinationBackendSummary?: BackendSummary;
@@ -562,9 +565,11 @@ export function buildTodoNavigatorIntent(params: {
       : `To-do ${index + 1} of ${total} · ${todoActionKindLabel(todo.action)}`,
   );
   if (startingCount > 0) {
-    const otherStarting = params.justStartedTitle
-      ? startingLaunches.filter((entry) => entry.title !== params.justStartedTitle)
-      : startingLaunches;
+    const otherStarting = params.justStartedTodoId
+      ? startingLaunches.filter((entry) => entry.todoId !== params.justStartedTodoId)
+      : params.justStartedTitle
+        ? startingLaunches.filter((entry) => entry.title !== params.justStartedTitle)
+        : startingLaunches;
     if (otherStarting.length > 0) {
       const shown = otherStarting.slice(0, 3).map((entry) => truncateTodoText(entry.title, 60));
       const overflow = otherStarting.length > shown.length
@@ -1297,7 +1302,7 @@ export function buildTodoStartingText(params: {
 }): string {
   const lines = [`Starting thread: ${params.startedTitle}`];
   const others = (params.otherStartingTitles ?? []).filter(
-    (title) => title.trim().length > 0 && title !== params.startedTitle,
+    (title) => title.trim().length > 0,
   );
   if (others.length > 0) {
     const shown = others.slice(0, 3).map((title) => truncateTodoText(title, 60));
