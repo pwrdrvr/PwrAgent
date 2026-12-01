@@ -55,6 +55,8 @@ export function ComposerMenuCascade(props: {
   menuLabel: string;
   /** Closes the menu this row is in. */
   closeMenu: () => void;
+  /** The row cannot open its submenu. */
+  disabled?: boolean;
   children: (close: () => void) => ReactNode;
 }) {
   const ownerId = useContext(ComposerMenuOwnerContext);
@@ -154,6 +156,12 @@ export function ComposerMenuCascade(props: {
       event.preventDefault();
       closeFlyout();
       rowRef.current?.focus();
+    } else if (event.key === "Tab") {
+      // Back on the row, inside the menu, before the menu's own window
+      // listener sees this Tab: it then closes the whole menu and Tab moves
+      // on from its trigger, as Tab does anywhere else in the menu.
+      rowRef.current?.focus();
+      closeFlyout();
     }
   };
 
@@ -166,7 +174,7 @@ export function ComposerMenuCascade(props: {
       className="composer-menu-cascade"
       onMouseEnter={() => {
         cancelClose();
-        setOpen(true);
+        if (!props.disabled) setOpen(true);
       }}
       onMouseLeave={scheduleClose}
     >
@@ -176,6 +184,7 @@ export function ComposerMenuCascade(props: {
         aria-expanded={open}
         aria-haspopup="menu"
         className="composer-dropdown__option composer-menu-cascade__row"
+        disabled={props.disabled}
         role="menuitem"
         type="button"
         onClick={openWithFocus}

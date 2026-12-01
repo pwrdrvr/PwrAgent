@@ -389,6 +389,68 @@ describe("composer controls layout", () => {
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
+  it("closes ⋮ and its submenu on Tab, as Tab does anywhere in ⋮", async () => {
+    installRowLayout(377);
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ pickFileFromDisk: vi.fn(), runCodexEnvironmentAction: vi.fn(), setCodexThreadEnvironment: vi.fn() }}
+        disabled={false}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+      />,
+    );
+    await settleFold();
+    const setup = container.querySelector(".composer__setup") as HTMLElement;
+    const trigger = within(setup).getByRole("button", { name: "Thread options" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Thread options" });
+    const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
+    act(() => row.focus());
+    fireEvent.keyDown(row, { key: "ArrowRight" });
+    const submenu = await screen.findByRole("menu", { name: "Environment and commands" });
+    await waitFor(() => expect(submenu).toContainElement(document.activeElement as HTMLElement));
+
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("keeps the folded Environment submenu shut while the environment is switching", async () => {
+    installRowLayout(377);
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ pickFileFromDisk: vi.fn(), runCodexEnvironmentAction: vi.fn(), setCodexThreadEnvironment: vi.fn() }}
+        disabled={false}
+        environmentSetup={{
+          key: "progress:thread:codex:thread-env:1",
+          phase: "setup",
+          status: "running",
+          environmentId: "demo",
+          environmentName: "Demo",
+          command: "pnpm install",
+          startedAt: 1,
+        }}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+      />,
+    );
+    await settleFold();
+    const setup = container.querySelector(".composer__setup") as HTMLElement;
+    fireEvent.click(within(setup).getByRole("button", { name: "Thread options" }));
+    const menu = screen.getByRole("menu", { name: "Thread options" });
+    // The split's menu button is disabled while busy; folded, its row is too,
+    // so a second switch cannot start before this one lands.
+    const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
+    expect(row).toBeDisabled();
+    fireEvent.mouseEnter(row);
+    fireEvent.click(row);
+    expect(screen.queryByRole("menu", { name: "Environment and commands" })).toBeNull();
+  });
+
   it.each(["toolbar", "overflow", "cleared"] as const)("shows only confirmed actions on the first commit of a revisit (%s)", async (scenario) => {
     // This row has no access control or attach: model 150 + Where 28 + ⋮ 28
     // + the Send group 90, with three 4px gaps, is 308. The Run split

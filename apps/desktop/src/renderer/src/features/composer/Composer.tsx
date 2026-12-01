@@ -16086,6 +16086,9 @@ function useComposerController(props: ComposerProps) {
         ] : []),
         <ComposerMenuCascade
           closeMenu={close}
+          // As the split's menu button: the environment being replaced owns
+          // these commands, and a second switch must wait for this one.
+          disabled={folded.busy}
           key="environment"
           leading={<span aria-hidden="true" className="composer-dropdown__check" />}
           label={(
