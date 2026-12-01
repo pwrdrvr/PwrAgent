@@ -33130,7 +33130,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   width: 14px;
   height: 14px;
   border: 1.5px solid var(--border-strong);
-  border-radius: 999px;
+  border-radius: 7px;
   box-sizing: border-box;
 }
 

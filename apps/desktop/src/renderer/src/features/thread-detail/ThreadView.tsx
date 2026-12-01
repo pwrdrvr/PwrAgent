@@ -3277,6 +3277,7 @@ export function ThreadView(props: ThreadViewProps) {
                   <ThreadStartupSteps
                     stages={props.pendingLaunchpadCreation.startup.stages}
                     backend={composerLaunchpad.backend}
+                    ownerClockOffsetMs={props.pendingLaunchpadCreation.ownerClockOffsetMs}
                     cancelling={props.pendingLaunchpadCreation.cancelling || props.pendingLaunchpadCreation.startup.phase === "cancelling"}
                   />
                 ) : null}

@@ -54,7 +54,9 @@ export class LaunchpadCreationOperation {
 
   /** A worktree or provider step; setup steps follow `setupProgress`. */
   stage(id: ThreadStartupStageId, change: ThreadStartupStageChange = "begin"): void {
-    if (this.status.finishedAt) return;
+    // Once cancelled, the running step ends as cancelled when the start does,
+    // even if its work finished meanwhile.
+    if (this.status.finishedAt || (this.controller.signal.aborted && change !== "begin")) return;
     this.update({ stages: changeThreadStartupStage(this.status.stages ?? [], id, change, Date.now()) });
   }
 
@@ -136,7 +138,10 @@ export class LaunchpadCreationOperations {
         operation.controller.abort();
       }
     }
-    return { operation: operation ? structuredClone(operation.status) : undefined, cancellationAccepted };
+    return {
+      operation: operation ? { ...structuredClone(operation.status), observedAt: Date.now() } : undefined,
+      cancellationAccepted,
+    };
   }
 
   run(

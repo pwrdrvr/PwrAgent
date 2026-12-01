@@ -1369,6 +1369,11 @@ export type LaunchpadCreationStatus = {
   cancellable: boolean;
   /** The steps begun so far, in order. Owners that predate this field omit it. */
   stages?: ThreadStartupStage[];
+  /**
+   * The owner's clock when this status was read. A viewer measures its clock
+   * against it to count a running step's time on the owner's clock.
+   */
+  observedAt?: number;
   setupProgress?: CodexEnvironmentSetupProgressEvent;
   threadId?: string;
   result?: MaterializeDirectoryLaunchpadResponse;

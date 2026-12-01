@@ -3238,6 +3238,8 @@ export type PendingLaunchpadCreation = {
   submittedAt: number;
   target?: FederationTarget;
   startup?: LaunchpadCreationStatus;
+  /** This machine's clock minus the owner's, measured when `startup` arrived. */
+  ownerClockOffsetMs?: number;
   cancelling?: boolean;
   cancelError?: string;
   connectionLost?: boolean;
@@ -9221,6 +9223,7 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.observedAt !== undefined ? { ownerClockOffsetMs: Date.now() - startup.observedAt } : {}),
               ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
                 startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
               ) } : {}),

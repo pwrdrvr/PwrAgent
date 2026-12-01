@@ -52,6 +52,8 @@ export function ThreadStartupSteps(props: {
   backend: AppServerBackendKind;
   /** Cancellation was requested and the running step is stopping. */
   cancelling?: boolean;
+  /** This machine's clock minus the owner's; a remote owner's clock can differ. */
+  ownerClockOffsetMs?: number;
 }) {
   // A skipped step is a worktree request that fell back to the checkout.
   const stages = props.stages.filter((stage) => stage.outcome !== "skipped");
@@ -70,7 +72,7 @@ export function ThreadStartupSteps(props: {
       {stages.map((stage) => {
         const state = stepState(stage);
         const duration = stage.endedAt === undefined
-          ? formatRunningDurationMs(Math.max(0, now - stage.startedAt))
+          ? formatRunningDurationMs(Math.max(0, now - (props.ownerClockOffsetMs ?? 0) - stage.startedAt))
           : formatStepDurationMs(stage.endedAt - stage.startedAt);
         return (
           <li

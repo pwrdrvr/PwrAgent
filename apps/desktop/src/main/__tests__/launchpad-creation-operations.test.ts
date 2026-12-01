@@ -63,6 +63,25 @@ describe("launchpad creation operations", () => {
     expect(stages?.every((stage) => stage.endedAt !== undefined)).toBe(true);
   });
 
+  it("ends a worktree step as cancelled when Git finishes after the cancel, and stamps each read with the owner clock", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const checkedOut = Promise.withResolvers<void>();
+    const run = operations.run(request, undefined, async (operation) => {
+      operation.stage("worktree");
+      await checkedOut.promise;
+      operation.stage("worktree", "end");
+      operation.check();
+      return result;
+    });
+    const before = Date.now();
+    const cancel = operations.manage({ operationId: request.operationId, action: "cancel" });
+    expect(cancel.operation?.observedAt).toBeGreaterThanOrEqual(before);
+    checkedOut.resolve();
+    await expect(run).rejects.toBeInstanceOf(LaunchpadCreationCancelledError);
+    const stages = operations.manage({ operationId: request.operationId, action: "read" }).operation?.stages;
+    expect(stages?.map(({ id, outcome }) => [id, outcome])).toEqual([["worktree", "cancelled"]]);
+  });
+
   it("ends the running step when the start completes, and skips a worktree step that fell back", async () => {
     const operations = new LaunchpadCreationOperations();
     await operations.run(request, undefined, async (operation) => {

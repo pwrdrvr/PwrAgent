@@ -10,8 +10,7 @@ export type ThreadStartupStageChange = "begin" | "end" | "fail" | "skip";
  * The steps after one change. Every result keeps these rules:
  * - each step appears at most once, in the order it began;
  * - at most one step is running, and it is the last one;
- * - no step ends before it began.
- *
+ * - no step ends before it began;
  * - every change that does something raises `threadStartupStagesProgress`.
  *
  * `begin` ends the running step and starts `id`; a step already begun is left
