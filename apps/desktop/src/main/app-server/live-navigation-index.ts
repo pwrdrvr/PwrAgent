@@ -396,9 +396,13 @@ export class LiveNavigationIndex {
     return this.snapshot!;
   }
 
+  /** Checks the published snapshot and in-memory reconciliation state. */
+  isSettledSnapshot(index: NavigationQueryIndex): boolean {
+    return this.snapshot === index && !this.disposed && !this.pending && !this.reconciling && !this.changes.size && !this.gaps.size;
+  }
+
   isCurrent(index: NavigationQueryIndex): boolean {
-    return !this.disposed && !this.pending && !this.reconciling && !this.changes.size && !this.gaps.size
-      && this.version === this.source.version() && this.snapshot === index && !this.hasExpiredSnooze(Date.now());
+    return this.isSettledSnapshot(index) && this.version === this.source.version() && !this.hasExpiredSnooze(Date.now());
   }
 
   attachments(ref: NavigationIdentity) {
