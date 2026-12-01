@@ -786,6 +786,7 @@ import {
 import {
   appendQuestionnaireAnswerImages,
   MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+  validateQuestionnaireAnswers,
 } from "./questionnaire-answer-images";
 import {
   PdfAttachmentStore,
@@ -1434,7 +1435,7 @@ export class DesktopBackendRegistry {
     withMutation: (identity, work) => this.withThreadLifecycleMutation(identity, work),
     assertUnlocked: ({ backend, threadId }) => this.assertThreadNotLocked(backend, threadId),
     wake: (identity) => this.threadArchiveCoordinator.ensureCheckoutAwake(identity),
-    admitCheckout: (identity) => this.threadWorkspaceService.admitTurnCheckout(identity),
+    admitCheckout: (identity, cwd) => this.threadWorkspaceService.admitTurnCheckout(identity, cwd),
   });
   private readonly pendingClaudeCompactions = new Set<string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
@@ -15463,7 +15464,13 @@ export class DesktopBackendRegistry {
           reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
           fastMode: overlay?.fastMode,
         });
-        return await client.compactThread({ threadId: params.threadId, ...settings });
+        const compact = client.compactThread.bind(client);
+        // Compaction runs a turn in the thread's checkout, so it waits while
+        // a Git action in another thread sharing that checkout holds it.
+        return await this.threadStarts.admit(
+          { backend: "codex", threadId: params.threadId },
+          async () => await compact({ threadId: params.threadId, ...settings }),
+        );
       });
       // The adapter's compact:<threadId> is a placeholder. Prefer the real
       // turn ID captured from turn/started (or an early terminal notification).
@@ -18256,6 +18263,9 @@ export class DesktopBackendRegistry {
     notification: AppServerPendingRequestNotification,
   ): Promise<SubmitServerRequestRequest["response"]> {
     if (!params.answerImages?.length) {
+      if (notification.method === "item/tool/requestUserInput") {
+        validateQuestionnaireAnswers(notification as AppServerToolRequestUserInputNotification, params.response);
+      }
       return params.response;
     }
     if (notification.method !== "item/tool/requestUserInput") {

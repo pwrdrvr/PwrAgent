@@ -753,6 +753,7 @@ describe("SubAgentMonitorService task monitor lifecycle", () => {
           canStartThreadTurnImmediately: () => false,
           dropStartingTurnOrigin: () => {},
           getClient: () => ({ interruptTurn: interrupt, startTurn: turnStart }) as never,
+          threadStarts: { admit: async <T>(_identity: unknown, start: () => Promise<T>) => await start() },
           interruptTurn: interrupt as never,
           liveProfileRuntimeInstanceIds: () => ["runtime-fixture"],
           persistStartingTurnOrigin: async () => {},

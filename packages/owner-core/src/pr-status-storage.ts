@@ -88,7 +88,11 @@ export interface PrAutoDispatchStorage {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<ThreadOverlayState | undefined>;
-  hasDispatchedPrAutoFixFingerprint(params: { prKey: string; fingerprint: string }): Promise<boolean>;
+  hasDispatchedOrCancelledPrAutoFixFingerprint(params: {
+    prKey: string;
+    fingerprint: string;
+    includeCancelled: boolean;
+  }): Promise<boolean>;
   scheduleThreadPrAutoDispatch(params: {
     backend: AppServerBackendKind;
     threadId: string;

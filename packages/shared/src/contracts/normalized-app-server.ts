@@ -2357,6 +2357,8 @@ export type AppServerToolRequestUserInputQuestion = {
   isOther: boolean;
   isSecret: boolean;
   options: AppServerToolRequestUserInputOption[] | null;
+  /** The form uses the same field for a choice and an Other answer. */
+  otherAnswerExclusive?: true;
   /**
    * The operator may pick any number of `options`. Codex never sets it; ACP
    * forms, Grok's ask_user_question, and Claude's AskUserQuestion can. A
@@ -2371,6 +2373,8 @@ export type AppServerToolRequestUserInputQuestion = {
  */
 export type AppServerToolRequestUserInputAnswer = {
   answers: string[];
+  /** For an exclusive Other answer, these strings are literal text even if one matches an option label. */
+  kind?: "text";
 };
 
 export type AppServerToolRequestUserInputResponse = {

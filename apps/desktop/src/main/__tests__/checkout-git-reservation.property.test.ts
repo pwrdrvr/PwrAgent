@@ -1,3 +1,5 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,9 +12,11 @@ import {
   ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR,
   withDirectTurnStart,
 } from "../app-server/backend-registry-runtime-helpers";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { ThreadWorkspaceService } from "../app-server/thread-workspace-service";
 import { checkWorktreeDirectory } from "../app-server/worktree-directory-probe";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { registryContextStandIn } from "./helpers/registry-context-stand-in";
 
 vi.mock("../app-server/worktree-directory-probe", () => ({ checkWorktreeDirectory: vi.fn() }));
@@ -50,6 +54,13 @@ vi.mock("../app-server/linked-directory-identity", async (importOriginal) => ({
  * Checkout reserves the linked worktree while archiving it or releasing its
  * missing record. Recreating a missing worktree reserves its recorded path.
  * The model drives the real move entry points and pauses their Git writes.
+ *
+ * A `review` stands in for the starts that keep their own reservation and
+ * call the provider directly (a native review, a compaction): it takes the
+ * thread's Codex start reservation, which reads as an active turn, then
+ * passes ThreadTurnStartLifecycle.admit. A `worker` is a new review or
+ * sub-agent thread the owner has no record of, started in a thread's folder
+ * and admitted with that folder.
  */
 
 const SPELLINGS = {
@@ -77,6 +88,8 @@ type Command =
   | { kind: "finishGit"; expected?: GitWrite }
   | { kind: "send"; thread: ThreadName }
   | { kind: "start"; thread: ThreadName }
+  | { kind: "review"; thread: ThreadName }
+  | { kind: "worker"; thread: ThreadName }
   | { kind: "settle"; thread: ThreadName }
   | { kind: "gitInit" }
   | { kind: "tick" };
@@ -101,6 +114,8 @@ type Scenario = {
 };
 
 const BUSY_TURN = "Wait for the current turn to finish, then try again.";
+/** The model provider's refusal of a second turn in a thread. */
+const ACTIVE_TURN = "thread has an active turn";
 const BUSY_CHECKOUT = "Another thread is using this checkout. Wait for it to finish, then try again.";
 const WORKTREE_EXISTS_AGAIN = "This thread's worktree folder exists again. Reopen the thread to continue.";
 const MOVING = "This thread is moving workspaces.";
@@ -114,6 +129,8 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   fc.constant({ kind: "finishGit" as const }),
   fc.record({ kind: fc.constant("send" as const), thread }),
   fc.record({ kind: fc.constant("start" as const), thread }),
+  fc.record({ kind: fc.constant("review" as const), thread }),
+  fc.record({ kind: fc.constant("worker" as const), thread }),
   fc.record({ kind: fc.constant("settle" as const), thread }),
   fc.constant({ kind: "gitInit" as const }),
   fc.constant({ kind: "tick" as const }),
@@ -142,9 +159,14 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     target === "/w/repo" || (target === "/w/linked" && linkedWorktreePresent) ? "available" : "missing");
   /** Each thread's folder; a finished move changes it. */
   const folders: Record<ThreadName, Folder> = { ...generated };
+  /** Each worker's folder, its thread's when it started. */
+  const workerFolders = new Map<string, Folder>();
   /** The checkout a thread's folder belongs to now. */
-  const checkoutOf = (name: string) => checkoutFor(folders[name as ThreadName], initialized);
+  const checkoutOf = (name: string) =>
+    checkoutFor(folders[name as ThreadName] ?? workerFolders.get(name)!, initialized);
+  /** The owner's record of a thread; it has none of a worker. */
   const summary = (threadId: string) => {
+    if (!THREADS.includes(threadId as ThreadName)) return undefined;
     const folder = folders[threadId as ThreadName];
     return {
       id: threadId, source: "codex", projectKey: folder,
@@ -155,6 +177,10 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
   };
   /** Turns running, by thread. */
   const running = new Map<string, { turnId: string }>();
+  /** Threads holding a Codex start reservation, which reads as an active turn. */
+  const reserved = new Set<string>();
+  const active = (threadId: string) => running.has(threadId) || reserved.has(threadId);
+  let workers = 0;
   /**
    * Git actions and moves writing Git, oldest first, with the checkouts each
    * writes. A Git action's checkout is its thread's, read when it is checked.
@@ -188,7 +214,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
   };
   const beginTurn = (threadId: string) => {
     // A provider runs one turn per thread and refuses a second start.
-    if (running.has(threadId)) throw new Error("thread has an active turn");
+    if (running.has(threadId)) throw new Error(ACTIVE_TURN);
     const checkout = checkoutOf(threadId);
     const git = heldIn(checkout);
     if (git) violations.push(`turn in ${threadId} ran while ${git.kind} for ${git.thread} held ${checkout}`);
@@ -203,11 +229,11 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     withMutation: async (_identity, work) => await work(),
     assertUnlocked: async () => {},
     wake: async () => {},
-    admitCheckout: async (identity) => await service.admitTurnCheckout(identity),
+    admitCheckout: async (identity, cwd) => await service.admitTurnCheckout(identity, cwd),
   });
   const queue = new ThreadTurnQueue({
     // As wired in backend-registry-wiring.ts.
-    isThreadActive: (identity) => running.has(identity.threadId)
+    isThreadActive: (identity) => active(identity.threadId)
       || service.threadHasBlockingWorkspaceMove(identity)
       || service.threadCheckoutReserved(identity),
     startTurn: async (entry) => await lifecycle.run(entry, async () => {
@@ -248,7 +274,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
       threadTurnQueue: queue,
       assertThreadNotLocked: async () => {},
       assertThreadNotHandingOff: () => {},
-      threadHasActiveTurn: (threadId: string) => running.has(threadId),
+      threadHasActiveTurn: (threadId: string) => active(threadId),
       pendingStartedThreads: new Map(),
       getCachedThreadSummary: ({ threadId }: { threadId: string }) => summary(threadId),
       threadInfoStore: {
@@ -491,8 +517,24 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         const queueHasClaimedDispatch = queue.hasDispatchInFlight(identity);
         void track(withDirectTurnStart(queue, identity, () => lifecycle.run(identity, async () => {
           if (queueHasClaimedDispatch) violations.push(`${step.thread}'s direct start reached the provider during queued dispatch`);
+          // A turn start refuses while another start holds the reservation.
+          if (reserved.has(step.thread)) throw new Error(ACTIVE_TURN);
           return beginTurn(step.thread);
         })), step.thread);
+      } else if (step.kind === "review") {
+        // As the call sites do: refuse while the thread is active, reserve,
+        // then admit around the provider call. The reservation ends with it.
+        // A review beside its own thread's queued send is outside this oracle.
+        const identity = { backend: "codex" as const, threadId: step.thread };
+        if (active(step.thread) || moving.has(step.thread)
+          || queue.hasDispatchInFlight(identity) || queue.getQueuedEntries(identity).length > 0) continue;
+        reserved.add(step.thread);
+        void track(lifecycle.admit(identity, async () => beginTurn(step.thread))
+          .finally(() => reserved.delete(step.thread)), step.thread);
+      } else if (step.kind === "worker") {
+        const worker = `${step.thread}-worker-${++workers}`;
+        workerFolders.set(worker, folders[step.thread]);
+        void track(lifecycle.admit({ backend: "codex", threadId: worker }, async () => beginTurn(worker), folders[step.thread]), worker);
       } else if (step.kind === "gitInit") {
         // A Git action keys its reservation when it starts; the model does
         // not move a checkout under one that is in flight.
@@ -611,6 +653,40 @@ describe("checkout-wide Git reservation", () => {
   it("finds an unlisted busy thread's checkout before a Git action runs", async () => {
     await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, unlisted: ["b"], commands: [
       { kind: "send", thread: "b" }, { kind: "git", thread: "a" },
+    ] });
+  });
+
+  // Thread a's review, which takes its own start reservation and calls the
+  // provider directly, started while a's own commit held the checkout.
+  it("holds a review start until the Git action in its checkout ends", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, commands: [
+      { kind: "git", thread: "a" }, { kind: "review", thread: "a" },
+    ] });
+  });
+
+  // A review worker the owner has no record of started in b's folder while
+  // a committed there; its start named that folder.
+  it("holds a new worker thread's start until a Git action in its folder's checkout ends", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo/sub", c: "/w/linked" }, commands: [
+      { kind: "git", thread: "a" }, { kind: "worker", thread: "b" },
+    ] });
+  });
+
+  // A worker's turn ran in a's folder; the owner has no record of the
+  // worker, so a's commit found no checkout for it and ran during its turn.
+  it("finds a running worker's checkout from the folder its start named", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, commands: [
+      { kind: "worker", thread: "a" }, { kind: "git", thread: "a" },
+    ] });
+  });
+
+  // c's queued send waits at admission for a's commit. Settling c's turn
+  // dispatched it, and the replay must not wait for that dispatch in line:
+  // only a later command finishes a's commit.
+  it("settles a turn whose queued send waits for another thread's Git action", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/linked", c: "/w/repo" }, commands: [
+      { kind: "worker", thread: "b" }, { kind: "start", thread: "c" }, { kind: "send", thread: "c" },
+      { kind: "git", thread: "a" },
     ] });
   });
 
@@ -771,5 +847,97 @@ describe("checkout-wide Git reservation", () => {
     await fc.assert(fc.asyncProperty(scenario, replay), {
       numRuns: Number(process.env.MBT_RUNS ?? 5),
     });
+  });
+});
+
+/*
+ * The same rule through the real registry for the turn starts that do not
+ * pass ThreadTurnStartLifecycle.run: a native Codex review and a Codex
+ * compaction. Each holds its own Codex start reservation and calls the
+ * provider directly, so before checkout admission covered them they started
+ * in thread b while thread a's Git action held the checkout they share.
+ */
+type DirectStart = "review" | "compact";
+
+async function replayDirectStart(kind: DirectStart): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-checkout-admission-"));
+  const repo = path.join(root, "repo");
+  await mkdir(path.join(repo, ".git"), { recursive: true });
+  const codexClient = new MockBackendClient({
+    initializeResult: { methods: ["thread/read", "thread/resume", "thread/compact/start", "review/start"] },
+  });
+  const registry = createDesktopBackendRegistry({
+    codexClient,
+    overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+    pdfToolMcpServer: null,
+    agentToolMcpServer: null,
+    threadTitleGenerationService: null,
+  });
+  let holder: string | undefined;
+  const violations: string[] = [];
+  const started: string[] = [];
+  const provider = (threadId: string) => {
+    if (holder) violations.push(`${kind} in ${threadId} reached the provider while ${holder}'s Git action held the checkout`);
+    started.push(threadId);
+  };
+  vi.spyOn(codexClient, "startReview").mockImplementation(async (params) => {
+    provider(params.threadId);
+    return { threadId: params.threadId, reviewThreadId: params.threadId, turnId: "review-turn" };
+  });
+  vi.spyOn(codexClient, "compactThread").mockImplementation(async (params) => {
+    provider(params.threadId);
+    return { threadId: params.threadId, turnId: "compact-turn", itemId: "compact-item" };
+  });
+  try {
+    vi.spyOn(codexClient, "startThread")
+      .mockResolvedValueOnce({ threadId: "a" })
+      .mockResolvedValueOnce({ threadId: "b" });
+    for (const _ of ["a", "b"]) await registry.startThread({ backend: "codex", cwd: repo, executionMode: "default" });
+
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const git = registryModules(registry).threadWorkspaceService.withIdleThreadCheckout(
+      { backend: "codex", threadId: "a" },
+      async () => {
+        holder = "a";
+        entered.resolve();
+        await finish.promise;
+        holder = undefined;
+        return { ok: true as const };
+      },
+    );
+    const outcome = await Promise.race([entered.promise.then(() => undefined), git]);
+    expect(outcome, "a's Git action is admitted on a quiet checkout").toBeUndefined();
+
+    const start = kind === "review"
+      ? registry.startReview({ backend: "codex", threadId: "b", target: { type: "uncommittedChanges" } })
+      : registry.compactThread({ backend: "codex", threadId: "b" });
+    // Review preparation reads the checkout in a subprocess. Wait until the
+    // start reaches the provider or waits at checkout admission, where it
+    // counts as a pending start.
+    const { threadStarts } = registry as unknown as { threadStarts: ThreadTurnStartLifecycle };
+    await vi.waitFor(() => {
+      if (!started.length && !threadStarts.hasPending({ backend: "codex", threadId: "b" })) throw new Error(`${kind} has not reached admission`);
+    }, { timeout: 4_000, interval: 5 });
+    await flush();
+    finish.resolve();
+    await git;
+    await start;
+    expect({ violations, started }).toEqual({ violations: [], started: ["b"] });
+  } finally {
+    await registry.close?.();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+describe("checkout admission for starts outside the turn lifecycle", () => {
+  // Thread b's native review started while thread a committed in the same folder.
+  it("holds another thread's native review until a Git action in its checkout ends", async () => {
+    await replayDirectStart("review");
+  });
+
+  // Thread b's compaction started while thread a committed in the same folder.
+  it("holds another thread's compaction until a Git action in its checkout ends", async () => {
+    await replayDirectStart("compact");
   });
 });

@@ -196,6 +196,7 @@ export interface ThreadWorkspaceServiceDependencies {
 
 const THREAD_GIT_BUSY_MESSAGE = "Wait for the current turn to finish, then try again.";
 const THREAD_GIT_CHECKOUT_BUSY_MESSAGE = "Another thread is using this checkout. Wait for it to finish, then try again.";
+const ADMITTED_TURN_PRUNE_MINIMUM = 64;
 // Target path probes complete in separate filesystem callbacks. Allow a
 // brief collection window once per batch, never once per active checkout.
 const RECOVERY_CHECKOUT_SCAN_WINDOW_MS = 5;
@@ -367,9 +368,12 @@ export class ThreadWorkspaceService {
   private readonly threadCheckouts = new Map<string, string>();
   /**
    * Threads that have started a turn through admission, so a Git action can
-   * find the ones still starting or running. Pruned once idle.
+   * find the ones still starting or running, with the folder a start named
+   * for a thread the owner has no record of. Pruned once idle.
    */
-  private readonly admittedTurnThreads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+  private readonly admittedTurnThreads = new Map<string, { backend: AppServerBackendKind; threadId: string; cwd?: string }>();
+  /** Admitted threads past which an admission prunes idle ones; review and worker threads are new each time. */
+  private admittedTurnPruneAt = ADMITTED_TURN_PRUNE_MINIMUM;
   /** Turn starts waiting for a Git action to release their checkout, by thread key. */
   private readonly checkoutWaiters = new Map<string, number>();
 
@@ -647,9 +651,19 @@ export class ThreadWorkspaceService {
    * middle of a start. A thread neither started nor listed by this process
    * starts without waiting.
    */
-  async admitTurnCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<void> {
+  async admitTurnCheckout(identity: { backend: AppServerBackendKind; threadId: string }, cwd?: string): Promise<void> {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
-    this.admittedTurnThreads.set(key, { backend: identity.backend, threadId: identity.threadId });
+    if (this.admittedTurnThreads.size >= this.admittedTurnPruneAt) {
+      for (const [threadKey, admitted] of this.admittedTurnThreads) {
+        if (!this.threadTurnBusy(admitted)) this.admittedTurnThreads.delete(threadKey);
+      }
+      this.admittedTurnPruneAt = Math.max(ADMITTED_TURN_PRUNE_MINIMUM, this.admittedTurnThreads.size * 2);
+    }
+    const previous = this.admittedTurnThreads.get(key);
+    this.admittedTurnThreads.set(key, {
+      backend: identity.backend, threadId: identity.threadId,
+      ...(cwd?.trim() || previous?.cwd ? { cwd: cwd?.trim() || previous?.cwd } : {}),
+    });
     if (this.checkoutReservations.size === 0) return;
     const checkout = await this.knownThreadCheckout(identity);
     if (checkout === undefined) return;
@@ -684,6 +698,9 @@ export class ThreadWorkspaceService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    // A review or worker thread this owner started has no record of its own
+    // here; its start named the folder it runs in.
+    cwd ??= this.admittedTurnThreads.get(key)?.cwd;
     if (!cwd) {
       this.threadCheckouts.delete(key);
       return undefined;
@@ -711,10 +728,7 @@ export class ThreadWorkspaceService {
     }
     for (const [threadKey, identity] of candidates) {
       if (threadKey === ignore) continue;
-      const busy = host.threadHasActiveTurn(identity.threadId, identity.backend)
-        || host.threadStarts.hasPending(identity)
-        || host.threadTurnQueue.hasDispatchInFlight(identity);
-      if (!busy) {
+      if (!this.threadTurnBusy(identity)) {
         this.admittedTurnThreads.delete(threadKey);
         continue;
       }
@@ -726,6 +740,13 @@ export class ThreadWorkspaceService {
       if (await this.busyThreadCheckout(identity, resolveCheckout) === checkout) return threadKey;
     }
     return undefined;
+  }
+
+  private threadTurnBusy(identity: { backend: AppServerBackendKind; threadId: string }): boolean {
+    const host = this.host();
+    return host.threadHasActiveTurn(identity.threadId, identity.backend)
+      || host.threadStarts.hasPending(identity)
+      || host.threadTurnQueue.hasDispatchInFlight(identity);
   }
 
   /**

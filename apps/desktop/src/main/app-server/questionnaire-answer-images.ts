@@ -1,7 +1,9 @@
 import type {
   AppServerToolRequestUserInputNotification,
+  AppServerToolRequestUserInputQuestion,
   AppServerToolRequestUserInputResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { questionnaireAnswerStrings, validateExclusiveQuestionnaireAnswer } from "../questionnaire-answer";
 
 /** At most this many screenshots ride on one questionnaire submission. */
 export const MAX_QUESTIONNAIRE_ANSWER_IMAGES = 10;
@@ -10,6 +12,26 @@ export type OwnedQuestionnaireAnswerImage = {
   questionId: string;
   path: string;
 };
+
+export function validateQuestionnaireAnswers(
+  notification: AppServerToolRequestUserInputNotification,
+  response: Record<string, unknown>,
+  screenshotQuestions?: ReadonlySet<string>,
+): void {
+  const { answers } = response as Partial<AppServerToolRequestUserInputResponse>;
+  if (!answers || typeof answers !== "object" || !Array.isArray(notification.params.questions)) return;
+  for (const question of notification.params.questions) {
+    if (!question.otherAnswerExclusive || !Object.hasOwn(answers, question.id)) continue;
+    const answer = answers[question.id];
+    const labels = new Set(question.options?.map((option) => option.label.trim()));
+    validateExclusiveQuestionnaireAnswer(
+      answer,
+      questionnaireAnswerStrings(answer),
+      (value) => labels.has(value),
+      screenshotQuestions?.has(question.id),
+    );
+  }
+}
 
 /**
  * Add the operator's screenshots to the answers they belong to. The answer
@@ -27,6 +49,7 @@ export function appendQuestionnaireAnswerImages(
   const answers: AppServerToolRequestUserInputResponse["answers"] = {
     ...(current.answers && typeof current.answers === "object" ? current.answers : {}),
   };
+  validateQuestionnaireAnswers(notification, response, new Set(images.map((image) => image.questionId)));
   if (images.length === 0) {
     return { ...current, answers };
   }
@@ -36,8 +59,13 @@ export function appendQuestionnaireAnswerImages(
     );
   }
 
-  const paths = new Map<string, string[]>();
+  const byQuestion = new Map<string, { question: AppServerToolRequestUserInputQuestion; paths: string[] }>();
   for (const image of images) {
+    const group = byQuestion.get(image.questionId);
+    if (group) {
+      group.paths.push(image.path);
+      continue;
+    }
     const question = notification.params.questions.find(
       (candidate) => candidate.id === image.questionId,
     );
@@ -46,27 +74,30 @@ export function appendQuestionnaireAnswerImages(
     if (!question || question.isOther !== true) {
       throw new Error("Screenshots can only be attached to an Other answer.");
     }
-    const list = paths.get(image.questionId) ?? [];
-    list.push(image.path);
-    paths.set(image.questionId, list);
+    byQuestion.set(image.questionId, { question, paths: [image.path] });
   }
 
-  for (const [questionId, questionPaths] of paths) {
+  for (const [questionId, { question, paths }] of byQuestion) {
     const existing = Object.prototype.hasOwnProperty.call(answers, questionId)
       ? answers[questionId]?.answers ?? []
       : [];
-    const entry = [
-      questionPaths.length === 1
-        ? "Attached screenshot (open the file to view it):"
-        : "Attached screenshots (open each file to view it):",
-      ...questionPaths,
-    ].join("\n");
+    const labels = new Set(question.options?.map((option) => option.label.trim()));
+    const heading = paths.length === 1
+      ? "Attached screenshot (open the file to view it)"
+      : "Attached screenshots (open each file to view it)";
+    const fileList = paths.join("\n");
+    let entry = `${heading}:\n${fileList}`;
+    // A provider can supply arbitrary option labels. Keep this entry free text
+    // even if one of those labels is identical to the generated entry.
+    for (let number = 2; !question.otherAnswerExclusive && labels.has(entry.trim()); number += 1) {
+      entry = `${heading} (${number}):\n${fileList}`;
+    }
     // defineProperty, not assignment: a `__proto__` question id must stay an
     // own key of the answers.
     Object.defineProperty(answers, questionId, {
       configurable: true,
       enumerable: true,
-      value: { answers: [...existing, entry] },
+      value: { answers: [...existing, entry], ...(question.otherAnswerExclusive ? { kind: "text" } : {}) },
       writable: true,
     });
   }

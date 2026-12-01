@@ -7,6 +7,7 @@ import { buildPendingRequestResponse, type PendingRequestAction } from "@pwragen
 import type { DesktopApi } from "../../lib/desktop-api";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { readRendererFederationTarget } from "../../lib/federation-window";
+import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import {
   buildMcpElicitationResponse,
   type McpApprovalPersistence,
@@ -93,7 +94,8 @@ export function usePendingRequestControls({
       });
       clearPendingRequest(requestId, nextStatus);
     } catch (error) {
-      setError({ request, message: error instanceof Error ? error.message : String(error) });
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      setError({ request, message: cleanComposerErrorMessage(rawMessage) || rawMessage });
     } finally {
       setPendingRequestBusy(false);
     }

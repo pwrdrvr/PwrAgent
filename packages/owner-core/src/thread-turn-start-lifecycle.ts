@@ -33,9 +33,10 @@ export interface ThreadTurnStartHost {
   /**
    * Waits while a Git action holds the thread's checkout, which another
    * thread sharing that checkout may run. Runs last, so nothing else yields
-   * between it and the start.
+   * between it and the start. `cwd` names the folder a start runs in when
+   * the owner has no record of the thread, such as a new review worker.
    */
-  admitCheckout?(identity: TurnStartIdentity): Promise<void>;
+  admitCheckout?(identity: TurnStartIdentity, cwd?: string): Promise<void>;
 }
 
 export interface CodexTurnStartPreparationHost<Context> {
@@ -166,18 +167,38 @@ export class ThreadTurnStartLifecycle {
 
   async run<T>(identity: TurnStartIdentity, start: () => Promise<T>): Promise<T> {
     this.host.assertAvailable(identity);
-    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     // Intent must be visible before mutation admission yields to an archive
     // or workspace move. Concurrent and nested starts each own their count.
+    return await this.counted(identity, async () => await this.host.withMutation(identity, async () => {
+      // A lock can land while admission waits. Read it at the mutation site.
+      await this.host.assertUnlocked(identity);
+      await this.host.wake(identity);
+      await this.host.admitCheckout?.(identity);
+      return await start();
+    }));
+  }
+
+  /**
+   * Admits a turn start that keeps its own lock, mutation and reservation
+   * rules (a review, a compaction, a sub-agent or automation worker) against
+   * its checkout, as `run` admits a turn: it waits while a Git action holds
+   * the checkout, and counts as pending until `start` settles, so a Git
+   * action refuses while the provider call is in flight. Callers place it
+   * after their own reservation and around the provider call. `cwd` names
+   * the folder the turn runs in when the owner has no record of the thread.
+   */
+  async admit<T>(identity: TurnStartIdentity, start: () => Promise<T>, cwd?: string): Promise<T> {
+    return await this.counted(identity, async () => {
+      await this.host.admitCheckout?.(identity, cwd);
+      return await start();
+    });
+  }
+
+  private async counted<T>(identity: TurnStartIdentity, work: () => Promise<T>): Promise<T> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
     this.pending.set(key, (this.pending.get(key) ?? 0) + 1);
     try {
-      return await this.host.withMutation(identity, async () => {
-        // A lock can land while admission waits. Read it at the mutation site.
-        await this.host.assertUnlocked(identity);
-        await this.host.wake(identity);
-        await this.host.admitCheckout?.(identity);
-        return await start();
-      });
+      return await work();
     } finally {
       const remaining = (this.pending.get(key) ?? 1) - 1;
       if (remaining) this.pending.set(key, remaining);
