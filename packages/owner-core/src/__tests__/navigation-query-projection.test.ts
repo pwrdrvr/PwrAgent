@@ -176,7 +176,7 @@ describe("navigation query projection", () => {
       threads, workspaceRoots: [root], overlayByThreadKey: {}, previousKnownThreadKeys: [],
     });
     const geometry = projectNavigationQuery({ index, request: request({ kind: "star-map-geometry" }) });
-    expect(geometry.directories).toMatchObject([{ key, kind: "workspace", label: "Workspaces", counts: { total: 2 } }]);
+    expect(geometry.directories).toMatchObject([{ key, kind: "workspace", label: "Scratch", counts: { total: 2 } }]);
     const cards = projectNavigationQuery({ index, request: request({ kind: "star-map", projectKey: key, filters: {} }) });
     expect(cards.entries.map(({ row }) => row.id).sort()).toEqual(["a1b2c3", "d4e5f6"]);
   });

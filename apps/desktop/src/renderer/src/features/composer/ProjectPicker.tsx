@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactEle
 import { createPortal } from "react-dom";
 import { FolderIcon, SearchIcon } from "../../icons";
 import {
+  formatDirectoryDisplayLabel,
   SCRATCH_THREAD_PICKER_LABEL,
   SCRATCH_WORKSPACE_LABEL,
 } from "../../lib/scratch-workspace-labels";
@@ -74,7 +75,7 @@ const RECENTS_LIMIT = 10;
 const POPOVER_WIDTH = 440;
 
 function formatLabel(directory: NavigationDirectorySummary): string {
-  return directory.label || (directory.path ? tildifyPath(directory.path) : directory.key);
+  return formatDirectoryDisplayLabel(directory) || (directory.path ? tildifyPath(directory.path) : directory.key);
 }
 
 function formatPath(directory: NavigationDirectorySummary): string {

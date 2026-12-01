@@ -26,6 +26,7 @@ import { JUMP_MAX_RESULTS, useThreadJumpSearch } from "./useThreadJumpSearch";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 
 /** Provider history can include foreign paths without a federation owner. */
 function foreignProjectPlatform(path: string | undefined, platform: string | undefined): string | undefined {
@@ -161,20 +162,22 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
       && projectSearch.state.request.query.filter === projectFilter) {
       for (const directory of projectSearch.state.page?.directories ?? []) candidates.set(directory.key, directory);
     }
+    const displayLabel = (directory: NavigationDirectoryView): string =>
+      formatDirectoryDisplayLabel(directory) ?? directory.label;
     const rank = (directory: NavigationDirectoryView): number => {
-      const names = [directory.label, directory.path?.split(/[\\/]/).filter(Boolean).at(-1) ?? ""].map((name) => name.toLowerCase());
+      const names = [displayLabel(directory), directory.path?.split(/[\\/]/).filter(Boolean).at(-1) ?? ""].map((name) => name.toLowerCase());
       return names.includes(query) ? 0 : names.some((name) => name.startsWith(query)) ? 1 : 2;
     };
     return [...candidates.values()].filter((directory) =>
       (directory.kind === "directory" || directory.kind === "workspace")
       && directory.localAvailability !== "unconfigured"
       && !isSubthreadLaunchpadKey(directory.key)
-      && (!query || [directory.label, directory.path].some((text) => textMatchesJumpQuery(text, query))))
+      && (!query || [displayLabel(directory), directory.path].some((text) => textMatchesJumpQuery(text, query))))
       .sort((left, right) =>
         (ownerInstanceId ? 0 : Number(Boolean(foreignProjectPlatform(left.path, platform)))
           - Number(Boolean(foreignProjectPlatform(right.path, platform))))
         || rank(left) - rank(right)
-        || left.label.localeCompare(right.label))
+        || displayLabel(left).localeCompare(displayLabel(right)))
       .slice(0, JUMP_MAX_RESULTS)
       // A foreign-platform path keeps its place behind every local project,
       // so it never leads, however exactly it is named.
@@ -428,7 +431,9 @@ export function SidebarSearchPopup(props: SidebarSearchPopupProps): ReactElement
         title={directory.path}
       >
         <FolderIcon size={14} aria-hidden />
-        <span className="jump-palette__row-title">{directory.label}</span>
+        <span className="jump-palette__row-title">
+          {formatDirectoryDisplayLabel(directory) ?? directory.label}
+        </span>
         {ownerInstanceId ? (
           <InstanceChip instanceId={ownerInstanceId}
             label={readRendererFederationLabel() ?? ownerInstanceId} />

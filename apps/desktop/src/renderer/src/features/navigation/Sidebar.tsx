@@ -33,6 +33,7 @@ import {
 import { defaultOpenPullRequest } from "./ThreadRow";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { formatBackendLabel } from "../../lib/backend-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import type { IntegratedTerminalPaneRemote } from "../../lib/useIntegratedTerminals";
 import { threadTerminalRequest } from "../../lib/thread-terminal-request";
@@ -889,7 +890,7 @@ function federationProjectDirectory(
 ): FederationProjectDirectory {
   return {
     kind: directory.kind,
-    label: directory.label,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
     ...(directory.path !== undefined ? { path: directory.path } : {}),
     ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
     ...(directory.repositoryKey !== undefined
@@ -1748,7 +1749,7 @@ function SidebarContent(props: SidebarProps) {
     const federationViewer = isFederationViewerWindow();
     return [...pinned, ...unpinned].map((directory) => ({
       key: directory.key,
-      label: directory.label,
+      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       containsSelection:
         indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
         || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
@@ -2786,7 +2787,7 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryTargetMenu({
       requestedPosition: position,
       directoryKey: directory.key,
-      directoryLabel: directory.label,
+      directoryLabel: formatDirectoryDisplayLabel(directory) ?? directory.label,
       directory: federationProjectDirectory(directory),
     });
   });
@@ -5864,7 +5865,11 @@ function SidebarContent(props: SidebarProps) {
                     type="button"
                     onClick={() => {
                       setDirectoryContextMenu(undefined);
-                      revealProjectPath(directoryMenuPath, directoryContextMenu.directory.label);
+                      revealProjectPath(
+                        directoryMenuPath,
+                        formatDirectoryDisplayLabel(directoryContextMenu.directory)
+                          ?? directoryContextMenu.directory.label,
+                      );
                     }}
                   >
                     {revealInFileManagerLabel(props.platform)}
@@ -6058,7 +6063,7 @@ function SidebarContent(props: SidebarProps) {
                 : undefined}
               repositorySuggestions={projectRemoteRepositories(directory)}
               projectDetail={directory.repositoryKey ?? directory.path}
-              projectLabel={directory.label}
+              projectLabel={formatDirectoryDisplayLabel(directory) ?? directory.label}
               returnFocus={forgeAutomationDialog.returnFocus ?? directoryContextMenuOpenerRef}
               onCancel={() => setForgeAutomationDialog(undefined)}
               onSubmit={async (automation) => {
@@ -6076,7 +6081,10 @@ function SidebarContent(props: SidebarProps) {
 
         {resumeForgeDialog ? (
           <ResumeForgeAutomationDialog
-            projectLabel={resumeForgeDialog.directory.label}
+            projectLabel={
+              formatDirectoryDisplayLabel(resumeForgeDialog.directory)
+                ?? resumeForgeDialog.directory.label
+            }
             returnFocus={directoryContextMenuOpenerRef}
             wakeups={resumeForgeDialog.wakeups}
             onCancel={() => setResumeForgeDialog(undefined)}

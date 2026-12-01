@@ -102,7 +102,31 @@ describe("ProjectPicker", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toHaveTextContent("PwrSnap");
     expect(rows[1]).toHaveTextContent("PwrAgent");
-    expect(rows[2]).toHaveTextContent("Workspaces");
+    expect(rows[2]).toHaveTextContent("Scratch");
+  });
+
+  it("canonicalizes legacy Workspaces summaries to Scratch in trigger, list, and search", () => {
+    render(
+      <ProjectPicker
+        directories={[dirA, workspace]}
+        value={workspace}
+        onSelect={() => undefined}
+        onPickFromDisk={() => undefined}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Project: Scratch" });
+    expect(trigger).toHaveTextContent("Scratch");
+    fireEvent.click(trigger);
+
+    const search = screen.getByPlaceholderText("Find a directory");
+    fireEvent.change(search, { target: { value: "Scratch" } });
+
+    const list = screen.getByRole("listbox", { name: /tracked directories/i });
+    const rows = within(list).getAllByRole("option");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("Scratch");
+    expect(rows[0]).not.toHaveTextContent("Workspaces");
   });
 
   it("collapses the home directory to ~ in row paths", () => {

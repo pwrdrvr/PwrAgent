@@ -26,6 +26,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
@@ -15166,7 +15167,7 @@ function useComposerController(props: ComposerProps) {
                   <HighlightedAutocompleteLabel
                     label={directory.kind === "instance"
                       ? directory.shortLabel ?? directory.label
-                      : directory.label}
+                      : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
                 </span>

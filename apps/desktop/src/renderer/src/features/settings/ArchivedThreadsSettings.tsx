@@ -13,7 +13,10 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
-import { findConfiguredScratchProjectsRoot } from "@pwragent/shared/directory-navigation";
+import {
+  findConfiguredScratchProjectsRoot,
+  SCRATCH_WORKSPACE_LABEL,
+} from "@pwragent/shared/directory-navigation";
 import {
   type AppServerBackendKind,
   type AppServerThreadSummary,
@@ -1042,7 +1045,7 @@ function resolveWorkspaceProject(
 
   return {
     key: `workspace:${activeRoot}`,
-    label: "Workspaces",
+    label: SCRATCH_WORKSPACE_LABEL,
     latestArchiveTimestamp: resolveArchiveSortTimestamp(thread),
     path: activeRoot,
   };
