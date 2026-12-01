@@ -2536,50 +2536,8 @@ export function desktopSettingsPatchToEdits(
       : { op: "deleteTableArray", path: ["git", "agent_tools", "rules"] });
   }
 
-  if (patch.applications?.editor?.preferredId !== undefined) {
-    set(["applications", "editor", "preferred_id"], patch.applications.editor.preferredId);
-  }
-  if (patch.applications?.terminal?.preferredId !== undefined) {
-    set(["applications", "terminal", "preferred_id"], patch.applications.terminal.preferredId);
-  }
-  if (patch.applications?.glab?.enabled !== undefined) {
-    set(["applications", "glab", "enabled"], patch.applications.glab.enabled);
-  }
-  if (patch.applications?.glab?.path !== undefined) {
-    set(["applications", "glab", "path"], patch.applications.glab.path);
-  }
-  if (patch.applications?.glab?.host !== undefined) {
-    set(["applications", "glab", "host"], patch.applications.glab.host);
-  }
-  if (patch.applications?.glab?.hostSelection !== undefined) {
-    set(["applications", "glab", "host_selection"], patch.applications.glab.hostSelection);
-  }
-  if (patch.applications?.glab?.allowedHosts !== undefined) {
-    set(["applications", "glab", "allowed_hosts"], normalizeForgeHostList(patch.applications.glab.allowedHosts));
-  }
-  if (patch.applications?.gh?.enabled !== undefined) {
-    set(["applications", "gh", "enabled"], patch.applications.gh.enabled);
-  }
-  if (patch.applications?.gh?.path !== undefined) {
-    set(["applications", "gh", "path"], patch.applications.gh.path);
-  }
-  if (patch.applications?.gh?.hostSelection !== undefined) {
-    set(["applications", "gh", "host_selection"], patch.applications.gh.hostSelection);
-  }
-  if (patch.applications?.gh?.allowedHosts !== undefined) {
-    set(["applications", "gh", "allowed_hosts"], normalizeForgeHostList(patch.applications.gh.allowedHosts));
-  }
-  if (patch.applications?.git?.path !== undefined) {
-    set(["applications", "git", "path"], patch.applications.git.path);
-  }
-  if (patch.applications?.git?.managed !== undefined) {
-    set(["applications", "git", "managed"], patch.applications.git.managed);
-  }
-  if (patch.applications?.git?.managedPrevious !== undefined) {
-    set(["applications", "git", "managed_previous"], patch.applications.git.managedPrevious);
-  }
-  if (patch.applications?.git?.managedBuildChannel !== undefined) {
-    set(["applications", "git", "managed_build_channel"], patch.applications.git.managedBuildChannel);
+  if (patch.applications) {
+    edits.push(...applicationsSettingsEdits(patch.applications));
   }
 
   if (patch.worktrees?.archive) {
@@ -4779,6 +4737,61 @@ function readGithubEnterpriseHostsFromTables(tables: TomlTables): DesktopGithubE
     return { value: [], source: "config", revision: "conflicting-table", error: HOST_TABLE_ERROR, repairable: false };
   }
   return readGithubEnterpriseHostsSetting(tables.git?.github_enterprise_hosts);
+}
+
+function applicationsSettingsEdits(
+  applications: NonNullable<DesktopSettingsConfigPatch["applications"]>,
+): TomlEdit[] {
+  const edits: TomlEdit[] = [];
+  const set = (path: string[], value: TomlEditScalar | readonly string[]) => {
+    edits.push({ op: "set", path, value });
+  };
+  if (applications.editor?.preferredId !== undefined) {
+    set(["applications", "editor", "preferred_id"], applications.editor.preferredId);
+  }
+  if (applications.terminal?.preferredId !== undefined) {
+    set(["applications", "terminal", "preferred_id"], applications.terminal.preferredId);
+  }
+  if (applications.glab?.enabled !== undefined) {
+    set(["applications", "glab", "enabled"], applications.glab.enabled);
+  }
+  if (applications.glab?.path !== undefined) {
+    set(["applications", "glab", "path"], applications.glab.path);
+  }
+  if (applications.glab?.host !== undefined) {
+    set(["applications", "glab", "host"], applications.glab.host);
+  }
+  if (applications.glab?.hostSelection !== undefined) {
+    set(["applications", "glab", "host_selection"], applications.glab.hostSelection);
+  }
+  if (applications.glab?.allowedHosts !== undefined) {
+    set(["applications", "glab", "allowed_hosts"], normalizeForgeHostList(applications.glab.allowedHosts));
+  }
+  if (applications.gh?.enabled !== undefined) {
+    set(["applications", "gh", "enabled"], applications.gh.enabled);
+  }
+  if (applications.gh?.path !== undefined) {
+    set(["applications", "gh", "path"], applications.gh.path);
+  }
+  if (applications.gh?.hostSelection !== undefined) {
+    set(["applications", "gh", "host_selection"], applications.gh.hostSelection);
+  }
+  if (applications.gh?.allowedHosts !== undefined) {
+    set(["applications", "gh", "allowed_hosts"], normalizeForgeHostList(applications.gh.allowedHosts));
+  }
+  if (applications.git?.path !== undefined) {
+    set(["applications", "git", "path"], applications.git.path);
+  }
+  if (applications.git?.managed !== undefined) {
+    set(["applications", "git", "managed"], applications.git.managed);
+  }
+  if (applications.git?.managedPrevious !== undefined) {
+    set(["applications", "git", "managed_previous"], applications.git.managedPrevious);
+  }
+  if (applications.git?.managedBuildChannel !== undefined) {
+    set(["applications", "git", "managed_build_channel"], applications.git.managedBuildChannel);
+  }
+  return edits;
 }
 
 function githubEnterpriseSettingsEdits(

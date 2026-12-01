@@ -434,7 +434,7 @@ describe("merge_pull_request and merge queues", () => {
       await expect(gh.mergePullRequest({ pullRequest: "https://github.com/fixture/project/pull/7", method: "squash", checkStackOrder: true }))
         .rejects.toMatchObject({ code: "stack_parent_open", message: expect.stringContaining("#6") });
       expect(takeToken).toHaveBeenCalledTimes(4);
-      expect(takeToken.mock.lastCall).toEqual(["shared"]);
+      expect(takeToken.mock.lastCall).toEqual(["shared", "github:github.com"]);
       expect(writes).toEqual([]);
     } finally {
       uninstall();
