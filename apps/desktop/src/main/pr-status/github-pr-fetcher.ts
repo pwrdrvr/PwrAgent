@@ -31,6 +31,7 @@ import { getMainLogger } from "../log";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { resolveGitHubReposForDirectory, type GitHubRepoRef } from "./git-remote";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { prMatchesSourceRepository } from "./pr-source-repository";
 import type { ThreadPullRequestMergeResult } from "./thread-pull-request-merge";
 import {
@@ -753,6 +754,7 @@ export class GithubPrFetcher {
     try {
       const refs = repos.flatMap((repo) =>
         params.branches.map((branch) => ({
+          ...(repo.host !== "github.com" ? { host: repo.host } : {}),
           owner: repo.owner,
           repo: repo.repo,
           branch,
@@ -813,6 +815,7 @@ export class GithubPrFetcher {
     }
     try {
       const refs = repos.map((repo) => ({
+        ...(repo.host !== "github.com" ? { host: repo.host } : {}),
         owner: repo.owner,
         repo: repo.repo,
         branch: params.branch,
@@ -855,7 +858,12 @@ export class GithubPrFetcher {
       return [];
     }
     try {
-      const refs = repos.map((repo) => ({ owner: repo.owner, repo: repo.repo, sha }));
+      const refs = repos.map((repo) => ({
+        ...(repo.host !== "github.com" ? { host: repo.host } : {}),
+        owner: repo.owner,
+        repo: repo.repo,
+        sha,
+      }));
       return collectAnsweredPullRequests({
         refs,
         answers: await fetchForCommits(refs),
@@ -895,7 +903,7 @@ export class GithubPrFetcher {
       return undefined;
     }
     const ref = parsePrRefFromUrl(params.url);
-    if (!ref) {
+    if (!ref || !getForgeHostRegistry().isHostEnabled("github", ref.host ?? "github.com")) {
       return undefined;
     }
     try {

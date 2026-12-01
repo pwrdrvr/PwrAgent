@@ -1577,6 +1577,12 @@ function SettingsSectionBody(props: {
         onSaveGlabEnabled={async (enabled) => {
           await props.settings.writeConfig({ applications: { glab: { enabled } } });
         }}
+        onSaveGhHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { gh: { hostSelection, allowedHosts } } });
+        }}
+        onSaveGlabHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { glab: { hostSelection, allowedHosts } } });
+        }}
         onSaveGlabHost={async (host) => {
           await props.settings.writeConfig({ applications: { glab: { host } } });
         }}
@@ -1703,6 +1709,12 @@ function SettingsSectionBody(props: {
         }}
         onSaveGlabEnabled={async (enabled) => {
           await props.settings.writeConfig({ applications: { glab: { enabled } } });
+        }}
+        onSaveGhHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { gh: { hostSelection, allowedHosts } } });
+        }}
+        onSaveGlabHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { glab: { hostSelection, allowedHosts } } });
         }}
         onSaveGlabHost={async (host) => {
           await props.settings.writeConfig({ applications: { glab: { host } } });

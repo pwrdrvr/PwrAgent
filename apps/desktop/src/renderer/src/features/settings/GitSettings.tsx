@@ -152,6 +152,8 @@ export function GitSettings(props: {
   onGlabStatusChange?: (status: GhStatus | undefined) => void;
   onSaveGhEnabled: (enabled: boolean) => Promise<void>;
   onSaveGlabEnabled: (enabled: boolean) => Promise<void>;
+  onSaveGhHostSelection?: (selection: { hostSelection: "all" | "selected"; allowedHosts: string[] }) => Promise<void>;
+  onSaveGlabHostSelection?: (selection: { hostSelection: "all" | "selected"; allowedHosts: string[] }) => Promise<void>;
   onSaveGlabHost: (host: string) => Promise<void>;
   onSaveGlabPath: (path: string) => Promise<void>;
   onSaveGhPath: (path: string) => Promise<void>;
@@ -160,17 +162,19 @@ export function GitSettings(props: {
   const forgeSections = {
     github: {
       onSaveEnabled: props.onSaveGhEnabled,
+      onSaveHostSelection: props.onSaveGhHostSelection,
       onSaveGhPath: props.onSaveGhPath,
       onStatusChange: props.onGhStatusChange,
     },
     gitlab: {
       onSaveHost: props.onSaveGlabHost,
+      onSaveHostSelection: props.onSaveGlabHostSelection,
       onSaveEnabled: props.onSaveGlabEnabled,
       onSaveGhPath: props.onSaveGlabPath,
       onStatusChange: props.onGlabStatusChange,
     },
   } satisfies Record<ForgeKind, Pick<ComponentProps<typeof GhToolSection>,
-    "onSaveHost" | "onSaveEnabled" | "onSaveGhPath" | "onStatusChange">>;
+    "onSaveHost" | "onSaveHostSelection" | "onSaveEnabled" | "onSaveGhPath" | "onStatusChange">>;
   const previews = useNavigationSettingsPreview(props.desktopApi);
   const backgroundPrPolling =
     props.snapshot.git?.backgroundPrPolling ??

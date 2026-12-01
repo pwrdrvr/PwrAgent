@@ -690,6 +690,7 @@ import type {
   SetDefaultDesktopPwrAgentProfileResponse,
   StartDesktopCodexAuthProfileLoginRequest,
   StartDesktopCodexAuthProfileLoginResponse,
+  ForgeHostDiscoverySnapshot,
   GithubEnterpriseDiscovery,
   WriteDesktopSettingsConfigRequest,
 } from "@pwragent/shared/contracts/settings";
@@ -1786,6 +1787,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<AcknowledgeAcpAgentUpdateResponse>;
   readTokenMiserUsage?: () => Promise<DesktopTokenMiserUsage>;
   discoverGithubEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
+  discoverForgeHosts?: (request: {
+    provider: "github" | "gitlab";
+    recheck?: boolean;
+  }) => Promise<ForgeHostDiscoverySnapshot>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;

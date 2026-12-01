@@ -1,3 +1,8 @@
+import {
+  forgeHostBucketKey,
+  githubGraphqlApiUrl,
+  githubRestApiRoot,
+} from "@pwragent/shared/forge-hosts";
 import { mergeGithubEnterpriseHosts } from "@pwragent/shared/github-enterprise-hosts";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -10,7 +15,8 @@ import { ForgeReadError, repositoryUrl, type ForgeReadArgs, type ForgeReadOperat
 import { FORGE_ARTIFACT_MAX_BYTES, FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
 import { saveForgeArtifact } from "./forge-artifact-download";
 import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
-import { PrStatusTokenBucket } from "./pr-status-token-bucket";
+import { getForgeHostRegistry } from "./forge-host-registry";
+import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
 type Payload = Record<string, unknown>;
 type Artifact = { id?: number; jobId?: number; name?: string; sizeBytes?: number; expired?: boolean; expiresAt?: string; createdAt?: string; fileType?: string; url: string };
@@ -114,17 +120,26 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 }
 
 export class ForgeCiClient {
-  private readonly slots = new ForgeRequestSlots(3);
+  private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
   private readonly cooldowns = new Map<string, number>();
-  private readonly operatorMergePreflightBudget = new PrStatusTokenBucket();
+  private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
   constructor(private readonly options: {
     gitlab: Pick<GitLabPrFetcher, "readApi">;
     enabled: (provider: ForgeRepository["provider"]) => boolean;
-    takeToken: (source: ForgeRequestSource) => boolean;
+    takeToken: (source: ForgeRequestSource, bucketKey?: string) => boolean;
     read?: Read;
     fetch?: typeof fetch;
     githubToken?: (host: string) => Promise<string | null>;
   }) {}
+
+  private slotsFor(key: string): ForgeRequestSlots {
+    let slots = this.slotsByHost.get(key);
+    if (!slots) {
+      slots = new ForgeRequestSlots(3);
+      this.slotsByHost.set(key, slots);
+    }
+    return slots;
+  }
 
   async execute(
     operation: Exclude<ForgeReadOperation, "get_forge_status">,
@@ -293,16 +308,16 @@ export class ForgeCiClient {
     r: ForgeRepository, signal: AbortSignal | undefined, work: () => Promise<T>, source: ForgeRequestSource = "shared",
   ): Promise<T> {
     signal?.throwIfAborted();
-    const key = `${r.provider}:${r.host}`;
-    this.assertAvailable(r.provider, key);
+    const key = forgeHostBucketKey(r.provider, r.host);
+    this.assertAvailable(r.provider, r.host, key);
     try {
-      return await this.slots.run(signal, async () => {
-        this.assertAvailable(r.provider, key);
+      return await this.slotsFor(key).run(signal, async () => {
+        this.assertAvailable(r.provider, r.host, key);
         // GitLab's existing transport owns its own admission token.
         if (r.provider === "github") {
-          const reserved = source === "operator_merge_preflight" && this.operatorMergePreflightBudget.tryTake();
-          if (!reserved && !this.options.takeToken(source)) {
-            throw new ForgeReadError("rate_limited", "The shared forge request budget is exhausted. Retry later.");
+          const reserved = source === "operator_merge_preflight" && this.operatorMergePreflightBudgets.tryTake(key);
+          if (!reserved && !this.options.takeToken(source, key)) {
+            throw new ForgeReadError("rate_limited", "The forge request budget for this host is exhausted. Retry later.");
           }
         }
         try {
@@ -319,8 +334,11 @@ export class ForgeCiClient {
     }
   }
 
-  private assertAvailable(provider: ForgeRepository["provider"], key: string): void {
+  private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string): void {
     if (!this.options.enabled(provider)) throw new ForgeReadError("provider_disabled", `${provider} is disabled in Settings → Git.`);
+    if (!getForgeHostRegistry().isHostEnabled(provider, host)) {
+      throw new ForgeReadError("provider_disabled", `${host} is disabled in Settings → Git.`);
+    }
     const retryAt = this.cooldowns.get(key) ?? 0;
     if (retryAt > Date.now()) throw new ForgeReadError("rate_limited", `Provider cooldown is active; retry after ${new Date(retryAt).toISOString()}.`);
   }
@@ -361,8 +379,8 @@ export class ForgeCiClient {
     const fetcher = this.options.fetch ?? fetch;
     const timeout = AbortSignal.timeout(30_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const root = r.host === "github.com" ? "https://api.github.com" : `https://${r.host}/api/v3`;
-    const url = request.graphql ? (r.host === "github.com" ? "https://api.github.com/graphql" : `https://${r.host}/api/graphql`) : `${root}/${request.path}`;
+    const root = githubRestApiRoot(r.host);
+    const url = request.graphql ? githubGraphqlApiUrl(r.host) : `${root}/${request.path}`;
     const method = request.graphql ? "POST" : request.method ?? "GET";
     const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: request.accept ?? "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
     if (request.body !== undefined) headers["Content-Type"] = "application/json";
