@@ -1,15 +1,92 @@
 import "@testing-library/jest-dom/vitest";
-import { useState } from "react";
+import { useReducer, useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppNoticeStack } from "../AppNoticeStack";
 import type { AppNoticeToastNotice } from "../AppNoticeToast";
 import { buildHotCpuCaptureNotice, buildHotCpuPostCapNotice } from "../hot-cpu-profile-notice";
 import { buildSpendAlertNotice } from "../spend-alert-notice";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE } from "../app-notice-state";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("AppNoticeStack", () => {
+  it.each(["before saving", "while saving"])("isolates a same-slot warning replacement %s", async (timing) => {
+    vi.useFakeTimers();
+    const save = Promise.withResolvers<boolean>();
+    const onSuppress = vi.fn((_id: string) => save.promise);
+    const warning = (message: string) => ({
+      type: "codex-stream-event" as const,
+      threadLabel: "Warning fixture thread",
+      notification: { method: "warning", params: { threadId: "thread-1", turnId: "turn-1", message } },
+    });
+    function Stack() {
+      const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+      return <>
+        <button onClick={() => dispatch(warning("Original warning"))}>Original</button>
+        <button onClick={() => dispatch(warning("Replacement warning"))}>Replacement</button>
+        <AppNoticeStack
+          durableNotices={state.durable}
+          onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
+          transientNotices={state.transient.map((notice) => ({
+            notice,
+            onDismiss: () => dispatch({ type: "dismiss-notice", notice }),
+          }))}
+          onSuppressCodexWarning={onSuppress}
+        />
+      </>;
+    }
+    render(<Stack />);
+    fireEvent.click(screen.getByRole("button", { name: "Original" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Don't show again" }));
+    const warningId = screen.getByRole("status").getAttribute("data-notice-id");
+    const saving = timing === "while saving";
+    act(() => vi.advanceTimersByTime(saving ? 9_000 : 8_000));
+    fireEvent.click(screen.getByRole("button", { name: "Replacement" }));
+    await act(async () => save.resolve(true));
+
+    expect(screen.getByRole("status")).toHaveAttribute("data-notice-id", warningId);
+    expect(screen.getByText("Replacement warning")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Don't show again" })).not.toBeChecked();
+    act(() => vi.advanceTimersByTime(8_999));
+    expect(screen.getByText("Replacement warning")).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.queryByText("Replacement warning")).not.toBeInTheDocument();
+    expect(onSuppress.mock.calls).toEqual(saving ? [[JSON.stringify(["Original warning", "", "", "", ""])]] : []);
+  });
+
+  it("starts both suppression writes when checked warnings expire together", async () => {
+    vi.useFakeTimers();
+    const firstSave = Promise.withResolvers<boolean>();
+    const secondSave = Promise.withResolvers<boolean>();
+    const onSuppress = vi.fn((id: string) => id === "first" ? firstSave.promise : secondSave.promise);
+    const dismissFirst = vi.fn();
+    const dismissSecond = vi.fn();
+    render(<AppNoticeStack
+      durableNotices={[]}
+      onDismissDurable={vi.fn()}
+      transientNotices={[
+        { notice: { id: "first", title: "Codex warning", message: "First", warningSuppressionId: "first" }, onDismiss: dismissFirst },
+        { notice: { id: "second", title: "Codex warning", message: "Second", warningSuppressionId: "second" }, onDismiss: dismissSecond },
+      ]}
+      onSuppressCodexWarning={onSuppress}
+    />);
+    for (const checkbox of screen.getAllByRole("checkbox", { name: "Don't show again" })) fireEvent.click(checkbox);
+    act(() => vi.advanceTimersByTime(9_000));
+    expect(onSuppress.mock.calls).toEqual([["first"], ["second"]]);
+    expect(dismissFirst).not.toHaveBeenCalled();
+    expect(dismissSecond).not.toHaveBeenCalled();
+
+    await act(async () => secondSave.resolve(true));
+    expect(dismissFirst).not.toHaveBeenCalled();
+    expect(dismissSecond).toHaveBeenCalledOnce();
+    await act(async () => firstSave.resolve(true));
+    expect(dismissFirst).toHaveBeenCalledOnce();
+  });
+
   it("keeps a focused Rearm button on its original process until focus leaves the notice", () => {
     const rearmMain = vi.fn();
     const rearmRenderer = vi.fn();

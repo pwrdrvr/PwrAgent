@@ -169,7 +169,9 @@ export function AppNoticeToast(props: {
   onSuppressSkillQuestionsWarning?: () => Promise<boolean>;
   onSuppressCodexWarning?: (id: string) => Promise<boolean>;
 }) {
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [keyboardFocused, setKeyboardFocused] = useState(false);
+  const pointerInitiated = useRef(false);
   // Closing or expiring the toast applies the current checkbox choice.
   const [suppressOnDismiss, setSuppressOnDismiss] = useState(false);
   const [suppressionSaving, setSuppressionSaving] = useState(false);
@@ -192,10 +194,13 @@ export function AppNoticeToast(props: {
   const noticePresent = props.notice !== undefined;
   const autoDismiss = props.notice?.autoDismiss !== false;
   // Every reason the timer is stopped also holds the bar where it is.
-  const countdownHeld = paused || suppressionSaving || suppressionError;
+  const countdownHeld = hovered || keyboardFocused || suppressionSaving || suppressionError;
   const warningSuppressionId = props.notice?.warningSuppressionId;
+  const skillQuestionsWarning = props.notice?.skillQuestionsWarning;
+  // Stream warnings can replace each other in the same thread/turn slot.
+  const countdownKey = JSON.stringify([noticeId, warningSuppressionId, skillQuestionsWarning, autoDismissMs]);
   const onSuppressCodexWarning = props.onSuppressCodexWarning;
-  const suppressWarning = props.notice?.skillQuestionsWarning
+  const suppressWarning = skillQuestionsWarning
     ? props.onSuppressSkillQuestionsWarning
     : warningSuppressionId && onSuppressCodexWarning
       ? () => onSuppressCodexWarning(warningSuppressionId)
@@ -227,21 +232,26 @@ export function AppNoticeToast(props: {
   });
 
   useEffect(() => {
+    // A new card can appear under a stationary pointer.
+    const card = cardRef.current;
+    setHovered(card?.matches(":hover") ?? false);
+    setKeyboardFocused(card?.querySelector(":focus-visible") != null);
+  }, [noticePresent]);
+
+  useEffect(() => {
     if (timeoutRef.current) {
       window.clearTimeout(timeoutRef.current);
       timeoutRef.current = undefined;
     }
     remainingRef.current = autoDismissMs;
-    // The card can stay mounted as one notice replaces another, with the
-    // pointer or focus still on it; the new countdown holds until they leave.
     const card = cardRef.current;
-    setPaused(card !== null
-      && (card.matches(":hover") || card.contains(card.ownerDocument.activeElement)));
+    // A replacement can remove the focused control without a blur event.
+    if (!card?.contains(card.ownerDocument.activeElement)) setKeyboardFocused(false);
     pendingSuppression.current = undefined;
     setSuppressOnDismiss(false);
     setSuppressionSaving(false);
     setSuppressionError(false);
-  }, [autoDismissMs, props.notice?.id]);
+  }, [autoDismissMs, countdownKey]);
 
   useEffect(() => {
     if (!noticePresent || !autoDismiss) {
@@ -270,7 +280,7 @@ export function AppNoticeToast(props: {
         remainingRef.current - (Date.now() - startedAt),
       );
     };
-  }, [autoDismiss, autoDismissMs, countdownHeld, noticeId, noticePresent]);
+  }, [autoDismiss, autoDismissMs, countdownHeld, countdownKey, noticePresent]);
 
   if (!props.notice) {
     return null;
@@ -329,12 +339,23 @@ export function AppNoticeToast(props: {
       data-tone={props.notice.tone ?? "neutral"}
       role="status"
       aria-live="polite"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      // Clicking the checkbox can leave it focused after the pointer exits.
+      // Only keyboard focus holds the countdown independently of hover.
+      onPointerDownCapture={() => {
+        pointerInitiated.current = true;
+        setKeyboardFocused(false);
+      }}
+      onFocus={(event) => setKeyboardFocused(!pointerInitiated.current || event.target.matches(":focus-visible"))}
+      onKeyDownCapture={() => {
+        pointerInitiated.current = false;
+        setKeyboardFocused(true);
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
-          setPaused(false);
+          pointerInitiated.current = false;
+          setKeyboardFocused(false);
           props.onFocusLeave?.();
         }
       }}
@@ -533,7 +554,7 @@ export function AppNoticeToast(props: {
       {autoDismiss ? (
         <span
           // A new notice in this slot, or a new countdown length, drains a new bar.
-          key={`${noticeId}:${autoDismissMs}`}
+          key={countdownKey}
           className="app-notice-toast__timer"
           aria-hidden="true"
           data-paused={countdownHeld ? "true" : undefined}

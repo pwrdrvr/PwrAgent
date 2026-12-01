@@ -1780,10 +1780,7 @@ function DesktopAppShell(props: {
   // The config banner and the thread warning toast save into one list.
   const suppressCodexWarning = (id: string): Promise<boolean> => writeConfig({
     experimental: {
-      codexConfigWarningsDismissed: [...new Set([
-        ...(codexConfigWarningsDismissedRef.current ?? []),
-        id,
-      ])],
+      addCodexConfigWarningDismissal: id,
     },
   });
   const interactiveSvgSkipNotice =
@@ -5263,7 +5260,7 @@ function DesktopAppShell(props: {
               },
               ...appNotices.transient.map((notice) => ({
                 notice,
-                onDismiss: () => dismissAppNotice(notice.id),
+                onDismiss: () => dispatchAppNotice({ type: "dismiss-notice", notice }),
               })),
             ]}
           >

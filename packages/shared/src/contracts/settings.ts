@@ -2095,6 +2095,8 @@ export type DesktopSettingsConfigPatch = {
     codexDefaultModeRequestUserInput?: boolean;
     codexSkillQuestionsWarningDismissed?: boolean;
     codexConfigWarningsDismissed?: string[];
+    /** Add one dismissal to the saved list at the write boundary. */
+    addCodexConfigWarningDismissal?: string;
     /** Legacy round-trip field; per-review runMode now selects the engine. */
     managedReview?: boolean;
   };

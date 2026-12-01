@@ -701,6 +701,36 @@ describe("AppNoticeToast", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["focus", "hover"])("keeps a checked warning paused while %s remains", async (remaining) => {
+    vi.useFakeTimers();
+    const onDismiss = vi.fn();
+    const onSuppressCodexWarning = vi.fn(async () => true);
+    render(<AppNoticeToast
+      notice={{ ...notice, warningSuppressionId: "warning-id" }}
+      onDismiss={onDismiss}
+      onSuppressCodexWarning={onSuppressCodexWarning}
+    />);
+    const toast = screen.getByRole("status");
+    const checkbox = screen.getByRole("checkbox", { name: "Don't show again" });
+    act(() => checkbox.focus());
+    fireEvent.mouseEnter(toast);
+    fireEvent.click(checkbox);
+
+    const leaveHover = () => fireEvent.mouseLeave(toast);
+    const leaveFocus = () => act(() => checkbox.blur());
+    if (remaining === "focus") leaveHover();
+    else leaveFocus();
+    await act(async () => vi.advanceTimersByTimeAsync(9_000));
+    expect(onSuppressCodexWarning).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    if (remaining === "focus") leaveFocus();
+    else leaveHover();
+    await act(async () => vi.advanceTimersByTimeAsync(9_000));
+    expect(onSuppressCodexWarning).toHaveBeenCalledWith("warning-id");
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   it("starts a hover-paused countdown when repair progress flips to success", () => {
     vi.useFakeTimers();
     const onDismiss = vi.fn();
