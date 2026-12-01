@@ -193,6 +193,7 @@ async function replayBackend(commands: BackendCmd[]): Promise<{ discoverCalls: n
         const selected = cmd.model;
         const expectedWindow: "1m" | "standard" =
           !selected || selected === "default" || selected === "custom-gateway-route"
+            || (selected === "opus" && !hasCatalogBeforeTurn)
             ? defaultWindow
             : /\[1m\]$/i.test(selected)
               ? "1m"
@@ -342,8 +343,16 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       wireModel: "opus[1m]",
       contextWindow: "1m",
     });
-    // Bare alias "opus" must resolve to standard (200k) even before discovery finishes.
+    // Bare alias "opus" without a discovered catalog inherits defaultContextWindow;
+    // once the discovered picker pairs it with "opus[1m]", it resolves to standard (200k).
     expect(resolveClaudeWireModel("opus", { defaultContextWindow: "1m" })).toEqual({
+      wireModel: "opus",
+      contextWindow: "1m",
+    });
+    expect(resolveClaudeWireModel("opus", {
+      pickerModelIds: new Set(["opus", "opus[1m]"]),
+      defaultContextWindow: "1m",
+    })).toEqual({
       wireModel: "opus",
       contextWindow: "standard",
     });

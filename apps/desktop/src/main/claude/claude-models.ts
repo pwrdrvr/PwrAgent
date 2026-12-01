@@ -589,7 +589,6 @@ function withResolvedVersion(model: ModelInfo): ModelInfo {
 const ONE_MILLION = /\[1m\]$/i;
 const CONTEXT_LABEL_SUFFIX = /\s*\(1M context\)\s*$/i;
 const ALREADY_ONE_MILLION_LABEL = /(?:\(1m\s+context\)|\b1m)\s*$/i;
-const BARE_1M_CAPABLE_ALIASES = new Set(["opus", "sonnet", "fable"]);
 const STANDARD_CONTEXT_WINDOW = 200_000;
 const ONE_MILLION_CONTEXT_WINDOW = 1_000_000;
 const GATEWAY_PRIMARY_FAMILIES = ["opus", "fable", "sonnet", "haiku"];
@@ -653,8 +652,8 @@ export function supportsClaude1mContext(model: Pick<ModelInfo, "value" | "resolv
  * - `X[1m]` always runs with 1M enabled; native-1M models send their base wire
  *   ID (`X`) unless the SDK catalog literally advertised `X[1m]`.
  * - `X` runs at 200k (`standard`) when it has a paired `X[1m]` choice or is a
- *   known 1M-capable model (including bare `opus`/`sonnet`/`fable` aliases
- *   before discovery); unknown/custom models keep the default window.
+ *   known versioned 1M-capable model; bare aliases without a discovered pair
+ *   and unknown/custom models keep the default window.
  */
 export function resolveClaudeWireModel(
   modelId: string | undefined,
@@ -694,8 +693,7 @@ export function resolveClaudeWireModel(
   const lower = modelId.toLowerCase();
   const hasPaired1m = options.pickerModelIds
     ? options.pickerModelIds.has(`${modelId}[1m]`) || options.pickerModelIds.has(`${lower}[1m]`)
-    : BARE_1M_CAPABLE_ALIASES.has(lower)
-      || supportsClaude1mContext({ value: modelId, displayName: modelId, description: "" });
+    : supportsClaude1mContext({ value: modelId, displayName: modelId, description: "" });
   return {
     wireModel: modelId,
     contextWindow: hasPaired1m ? "standard" : defaultWindow,
