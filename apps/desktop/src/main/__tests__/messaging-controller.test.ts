@@ -9378,10 +9378,10 @@ describe("MessagingController", () => {
     ).toEqual([
       expect.objectContaining({
         id: "browse:select-project",
-        label: "1. Workspaces Scratchpad (3)",
+        label: "1. Scratch (3)",
         value: {
           directoryKey: "workspace:/Users/test/.pwragent/profiles/default/projects",
-          label: "Workspaces Scratchpad",
+          label: "Scratch",
           path: "/Users/test/.pwragent/profiles/default/projects",
         },
       }),
@@ -9428,7 +9428,7 @@ describe("MessagingController", () => {
       buildCallbackEvent({
         actionId: "browse:select-project",
         value: {
-          label: "Workspaces Scratchpad",
+          label: "Scratch",
           path: "/Users/test/.pwragent/profiles/dev/projects",
         },
       }),
@@ -9444,7 +9444,7 @@ describe("MessagingController", () => {
         launchpad: expect.objectContaining({
           directoryKey: "workspace:/Users/test/.pwragent/profiles/dev/projects",
           directoryKind: "workspace",
-          directoryLabel: "Workspaces",
+          directoryLabel: "Scratch",
           directoryPath: "/Users/test/.pwragent/profiles/dev/projects",
         }),
       }),

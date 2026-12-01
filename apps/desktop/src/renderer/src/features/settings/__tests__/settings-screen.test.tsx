@@ -3976,7 +3976,7 @@ describe("SettingsScreen", () => {
     );
 
     const workspacesGroup = (await screen.findByRole("heading", {
-      name: "Workspaces",
+      name: "Scratch",
     })).closest("section")!;
     expect(within(workspacesGroup).getByText("2")).toBeInTheDocument();
     expect(within(workspacesGroup).getByText("lions roar")).toBeInTheDocument();

@@ -1056,7 +1056,7 @@ command = "pnpm grok"
 
     expect(workspace.launchpad).toMatchObject({
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       prompt: "Late directory-less update",
     });

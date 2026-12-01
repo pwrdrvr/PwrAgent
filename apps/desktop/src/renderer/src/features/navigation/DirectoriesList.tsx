@@ -1494,8 +1494,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     // while that peer can take the change.
     const forgeAutomationMenuAvailable = !directoryUnconfigured
       || props.placeholderOffersDirectoryContextMenu?.(directory) === true;
+    const directoryDisplayLabel = formatDirectoryDisplayLabel(directory) ?? directory.label;
     const directorySummaryLabel = [
-      directory.label,
+      directoryDisplayLabel,
       directoryUnconfigured ? "not configured on this instance" : undefined,
       forgeActivityPaused ? "forge activity paused" : undefined,
       activeThreadCount > 0 ? activeThreadLabel : undefined,
@@ -1902,8 +1903,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         ? formatSnoozeWakeTime(nextSnoozeWakeAt, props.snoozeClockNow ?? Date.now())
         : undefined;
       const ariaLabel = wakeLabel
-        ? `${collapsed ? "Show" : "Hide"} ${section} threads for ${directory.label}, next wake ${wakeLabel}`
-        : `${collapsed ? "Show" : "Hide"} ${section} threads for ${directory.label}`;
+        ? `${collapsed ? "Show" : "Hide"} ${section} threads for ${directoryDisplayLabel}, next wake ${wakeLabel}`
+        : `${collapsed ? "Show" : "Hide"} ${section} threads for ${directoryDisplayLabel}`;
       const openArchiveSettledMenu = settled && !directoryUnconfigured ? props.onOpenArchiveSettledMenu : undefined;
       const handleDividerPointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
         directoryDividerBarPressRef.current =
@@ -2012,7 +2013,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 className="directory-row__thread-divider-action"
                 aria-haspopup="menu"
                 aria-expanded={props.openArchiveSettledMenuDirectoryKey === directory.key}
-                aria-label={`Archive Settled in ${directory.label}`}
+                aria-label={`Archive Settled in ${directoryDisplayLabel}`}
                 onClick={(event) => {
                   event.stopPropagation();
                   const rect = event.currentTarget.getBoundingClientRect();
@@ -2210,7 +2211,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               ) : null}
               <span className="directory-row__title-wrap">
                 <span className="thread-row__title directory-row__title">
-                  {formatDirectoryDisplayLabel(directory) ?? directory.label}
+                  {directoryDisplayLabel}
                 </span>
               </span>
             </span>
@@ -2269,7 +2270,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             // says so in it.
             <span className="directory-row__launchpad-cluster">
               <button
-                aria-label={`Start a new thread in ${directory.label} on another machine`}
+                aria-label={`Start a new thread in ${directoryDisplayLabel} on another machine`}
                 aria-haspopup="menu"
                 aria-expanded={
                   props.openFederationTargetMenuDirectoryKey === directory.key
@@ -2290,7 +2291,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               }`}
             >
               <button
-                aria-label={`Open new thread launchpad for ${directory.label}`}
+                aria-label={`Open new thread launchpad for ${directoryDisplayLabel}`}
                 className={`directory-row__launchpad-button${
                   hasPendingLaunchpadState(directory) ? " has-draft" : ""
                 }`}
@@ -2307,7 +2308,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                   // own project of the same name (or its Workspaces, from the
                   // Workspaces row), and a machine without that project says
                   // so instead of quietly starting the thread in Workspaces.
-                  aria-label={`Start a new thread in ${directory.label} on another machine`}
+                  aria-label={`Start a new thread in ${directoryDisplayLabel} on another machine`}
                   aria-haspopup="menu"
                   aria-expanded={
                     props.openFederationTargetMenuDirectoryKey === directory.key
@@ -2337,7 +2338,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       settledSectionDrawn ? " directory-row__threads--settled" : ""
                     }`}
                     role="list"
-                    aria-label={`Threads in ${directory.label}`}
+                    aria-label={`Threads in ${directoryDisplayLabel}`}
                   >
                     {directoryPinnedThreads.map((thread, pinnedIndex) => {
 	                      const threadKey = threadSummaryIdentityKey(thread);
@@ -2358,7 +2359,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                                 // target below; see its comment. It grows to
                                 // hold the slot only while a drag is live.
                                 <KeepAtTopSlot
-                                  label={`Keep thread at top of pinned threads for ${directory.label}`}
+                                  label={`Keep thread at top of pinned threads for ${directoryDisplayLabel}`}
                                 />
                               ) : null}
                               {pinnedIndex === startingPinnedIndex ? renderStartingRootThreads("pinned") : null}
@@ -2434,7 +2435,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                         role="listitem"
                       >
                         <div
-                          aria-label={`Pin thread after pinned threads for ${directory.label}`}
+                          aria-label={`Pin thread after pinned threads for ${directoryDisplayLabel}`}
                           aria-hidden="true"
                           className="directory-row__pin-drop-slot"
                           role="separator"

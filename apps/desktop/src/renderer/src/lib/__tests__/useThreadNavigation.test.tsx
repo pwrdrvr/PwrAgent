@@ -9049,7 +9049,7 @@ describe("useThreadNavigation", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:/Users/test/.pwragent/projects",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: "/Users/test/.pwragent/projects",
       preferredBackend: undefined,
     });
@@ -9666,7 +9666,7 @@ describe("useThreadNavigation", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: workspaceKey,
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: "/Users/test/.pwragent/projects",
       preferredBackend: undefined,
     });
@@ -9914,7 +9914,7 @@ describe("useThreadNavigation", () => {
     expect(ensureDirectoryLaunchpad).toHaveBeenCalledWith({
       directoryKey: "workspace:/Users/test/.pwragent/projects",
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: "/Users/test/.pwragent/projects",
       preferredBackend: undefined,
     });

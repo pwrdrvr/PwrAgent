@@ -10788,7 +10788,7 @@ describe("Sidebar directory pinning", () => {
       onRemoveDirectory: vi.fn(),
     });
 
-    fireEvent.contextMenu(getDirectorySummary(/Workspace/i));
+    fireEvent.contextMenu(getDirectorySummary(/Scratch/i));
 
     expect(
       await screen.findByRole("menuitem", { name: "Pin Directory" }),
@@ -11462,6 +11462,27 @@ describe("Sidebar directory pinning", () => {
       expect(within(card).getByText(projectBDirectory.path!)).toBeInTheDocument();
     });
 
+    it("renders Scratch consistently across the project index lane, directory header, and hover card even for legacy Workspaces rows", async () => {
+      const legacyWorkspaceDirectory: NavigationDirectorySummary = {
+        key: "workspace:/Users/dev/.pwragent/projects",
+        kind: "workspace",
+        label: "Workspaces",
+        path: "/Users/dev/.pwragent/projects",
+        threadKeys: [],
+        needsAttentionCount: 0,
+      };
+      renderSidebar([projectADirectory, legacyWorkspaceDirectory], { projectIndex: true });
+      const laneButton = screen.getByRole("button", { name: "Jump to Scratch" });
+      expect(laneButton).toHaveTextContent("Scratch");
+      expect(screen.queryByRole("button", { name: "Jump to Workspaces" })).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Open new thread launchpad for Scratch" }),
+      ).toBeInTheDocument();
+      const card = await openCard(laneButton);
+      expect(within(card).getByText("Scratch")).toBeInTheDocument();
+      expect(within(card).queryByText("Workspaces")).not.toBeInTheDocument();
+    });
+
     it("opens a lane name's card beside the lane, and a header's beside the sidebar", () => {
       // Both used to open past the sidebar, so a lane name's card landed over
       // the transcript, the thread list's width away from the name.
@@ -11709,7 +11730,7 @@ describe("Sidebar directory pinning", () => {
       onReorderDirectoryPins: async () => undefined,
     });
 
-    const workspaceSummary = getDirectorySummary(/Workspace/i);
+    const workspaceSummary = getDirectorySummary(/Scratch/i);
     fireEvent.contextMenu(workspaceSummary);
 
     const pinItem = await screen.findByRole("menuitem", {
@@ -12164,7 +12185,7 @@ describe("Sidebar directory pinning", () => {
         onSetDirectoryPin: async () => undefined,
         onSetProjectForgeAutomation: vi.fn(async () => undefined),
       });
-      fireEvent.contextMenu(getDirectorySummary(/Workspace/i));
+      fireEvent.contextMenu(getDirectorySummary(/Scratch/i));
       expect(await screen.findByRole("menuitem", { name: "Pin Directory" })).toBeInTheDocument();
       expect(screen.queryByRole("menuitemcheckbox", { name: "Pause Forge Activity" })).not.toBeInTheDocument();
       expect(screen.getByRole("menu")).not.toHaveClass("thread-context-menu--check-column");

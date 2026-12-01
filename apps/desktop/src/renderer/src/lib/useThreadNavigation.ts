@@ -807,7 +807,7 @@ function resolveCreateThreadTargetDirectory(args: {
         return {
           directoryKey: threadDirectory.key,
           directoryKind: threadDirectory.kind,
-          directoryLabel: threadDirectory.label,
+          directoryLabel: formatDirectoryDisplayLabel(threadDirectory) ?? threadDirectory.label,
           directoryPath: threadDirectory.path,
           gitStatus: threadDirectory.gitStatus,
         };
@@ -819,7 +819,7 @@ function resolveCreateThreadTargetDirectory(args: {
   return {
     directoryKey: workspaceDirectory?.key ?? ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
     directoryKind: "workspace",
-    directoryLabel: workspaceDirectory?.label ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
+    directoryLabel: formatDirectoryDisplayLabel(workspaceDirectory) ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
     directoryPath: workspaceDirectory?.path,
     gitStatus: workspaceDirectory?.gitStatus,
   };
