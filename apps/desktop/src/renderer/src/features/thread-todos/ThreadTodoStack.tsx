@@ -61,7 +61,7 @@ export type ThreadTodoStackProps = {
   todos: ThreadTodo[];
   view: ThreadTodosView;
   threadRunning?: boolean;
-  onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+  onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
   reviewSetup?: ThreadTodoReviewSetup;
   /**
    * Sends a handoff's prompt, or the given one, to this thread as a reply.

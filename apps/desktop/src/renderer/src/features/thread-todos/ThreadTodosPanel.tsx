@@ -111,7 +111,7 @@ export type ThreadTodosPanelProps = {
   projectKey?: string;
   /** Owner of the selected project; absent for this instance. */
   projectOwner?: FederationRemoteTarget;
-  onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+  onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
   reviewSetup?: ThreadTodoReviewSetup;
   onDoHere?: (
     todo: ThreadTodo,
