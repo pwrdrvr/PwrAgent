@@ -85,17 +85,66 @@ export function isTurnRecoveryBannerVisible(
   );
 }
 
+const GLOBAL_RATE_LIMIT_IDS = new Set([
+  "five_hour",
+  "seven_day",
+  "seven_day_oauth_apps",
+  "seven_day_overage_included",
+  "overage",
+  "codex",
+  "default",
+  "primary",
+  "secondary",
+  "individual",
+]);
+
+function extractModelScopeToken(limit: BackendRateLimitSummary): string | undefined {
+  const id = limit.limitId?.trim().toLowerCase();
+  if (!id || GLOBAL_RATE_LIMIT_IDS.has(id)) return undefined;
+  if (id.startsWith("model_scoped:")) {
+    const scoped = id.slice("model_scoped:".length).trim();
+    return scoped || undefined;
+  }
+  const sevenDayModel = /^seven_day_([a-z0-9._-]+)$/.exec(id);
+  if (sevenDayModel?.[1]) {
+    return sevenDayModel[1];
+  }
+  // Treat explicit model slugs / provider model families as model-scoped.
+  if (
+    /(?:opus|sonnet|haiku|claude|gpt|codex_|grok|gemini|o1|o3|o4)/i.test(id)
+  ) {
+    return id;
+  }
+  return undefined;
+}
+
+function isWindowDepleted(limit: BackendRateLimitSummary): boolean {
+  return (
+    (typeof limit.usedPercent === "number" && limit.usedPercent >= 99.5)
+    || (typeof limit.remaining === "number" && limit.remaining <= 0)
+  );
+}
+
 /**
- * Picks the earliest relevant future rate-limit reset timestamp from a backend's
- * protocol-reported rate-limit windows. Prefers exhausted windows (`usedPercent >= 100`)
- * and model-scoped matches when a model id is supplied.
+ * Picks the blocking rate-limit reset timestamp from a backend's protocol-
+ * reported rate-limit windows:
+ * - Excludes model-scoped windows belonging to a different model when `model` is known.
+ * - When one or more applicable windows are depleted (`usedPercent >= 99.5` or
+ *   `remaining <= 0`), returns the **latest** reset among them (`Math.max`) so
+ *   continuation waits until every blocking window has reset.
+ * - When no applicable window is depleted, returns `undefined` if
+ *   `requireDepleted` is set (preventing post-reset refreshes from pushing an
+ *   armed continuation into the next fresh window), or falls back to the
+ *   earliest applicable reset during initial failure classification.
  */
 export function selectUsageLimitResetAt(params: {
   rateLimits?: readonly BackendRateLimitSummary[];
   now: number;
   model?: string;
+  /** When true, ignore non-depleted windows (used for live post-failure refreshes). */
+  requireDepleted?: boolean;
 }): number | undefined {
-  const { rateLimits, now, model } = params;
+  const { rateLimits, now, model, requireDepleted = false } = params;
   if (!rateLimits || rateLimits.length === 0 || !Number.isFinite(now)) {
     return undefined;
   }
@@ -112,20 +161,41 @@ export function selectUsageLimitResetAt(params: {
   if (candidates.length === 0) return undefined;
 
   const modelLower = model?.trim().toLowerCase();
-  const matchesModel = (limit: BackendRateLimitSummary): boolean =>
+  const matchesModelScope = (scopeToken: string): boolean =>
     Boolean(
       modelLower
-      && [limit.limitId, limit.limitName, limit.name].some((field) =>
-        field?.toLowerCase().includes(modelLower),
-      ),
+      && (modelLower.includes(scopeToken) || scopeToken.includes(modelLower)),
     );
 
-  // Prefer depleted windows first (they are the ones actually blocking turns).
-  const depleted = candidates.filter(
-    (limit) => typeof limit.usedPercent === "number" && limit.usedPercent >= 99.5,
-  );
-  const pool = depleted.length > 0 ? depleted : candidates;
-  const modelSpecific = modelLower ? pool.filter(matchesModel) : [];
-  const preferred = modelSpecific.length > 0 ? modelSpecific : pool;
+  // Exclude windows explicitly scoped to a different model; keep global windows
+  // and windows matching this thread's model.
+  const applicable = modelLower
+    ? candidates.filter((limit) => {
+        const scopeToken = extractModelScopeToken(limit);
+        return scopeToken === undefined || matchesModelScope(scopeToken);
+      })
+    : candidates;
+  if (applicable.length === 0) return undefined;
+
+  const depleted = applicable.filter(isWindowDepleted);
+  if (depleted.length > 0) {
+    // Wait until ALL depleted blocking windows have reset.
+    return Math.max(...depleted.map((limit) => limit.resetAt!));
+  }
+  if (requireDepleted) {
+    return undefined;
+  }
+
+  const modelSpecific = modelLower
+    ? applicable.filter((limit) => {
+        const scopeToken = extractModelScopeToken(limit);
+        if (scopeToken !== undefined) return matchesModelScope(scopeToken);
+        return [limit.limitId, limit.limitName, limit.name].some((field) => {
+          const lower = field?.trim().toLowerCase();
+          return Boolean(lower && (lower.includes(modelLower) || modelLower.includes(lower)));
+        });
+      })
+    : [];
+  const preferred = modelSpecific.length > 0 ? modelSpecific : applicable;
   return Math.min(...preferred.map((limit) => limit.resetAt!));
 }

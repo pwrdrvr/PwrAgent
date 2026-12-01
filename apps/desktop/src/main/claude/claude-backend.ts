@@ -2437,7 +2437,7 @@ export class ClaudeBackend {
           if (turn) {
             const info = message.rate_limit_info as { status?: unknown; resetsAt?: unknown } | undefined;
             if (info?.status === "rejected" && typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt)) {
-              turn.rateLimitResetAt = info.resetsAt * 1000;
+              turn.rateLimitResetAt = Math.max(turn.rateLimitResetAt ?? 0, info.resetsAt * 1000);
             }
           }
           if (this.mergeRateLimits(streamLimits, false)) {

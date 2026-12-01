@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { selectUsageLimitResetAt } from "@pwragent/shared/turn-recovery";
 import {
   classifyTurnFailure,
   parseRetryAfterDurationMs,
@@ -222,5 +223,65 @@ describe("classifyTurnFailure", () => {
     expect(parseRetryAfterDurationMs("Try again in 45 seconds.")).toBe(45_000);
     expect(parseRetryAfterDurationMs("Retry after 2m 10s")).toBe(130_000);
     expect(parseRetryAfterDurationMs("No duration here")).toBeUndefined();
+  });
+
+  it("classifies huge error bodies via bounded head+tail scan without missing trailing reasons", () => {
+    const hugeBody = `<html><body>${"x".repeat(160_000)} 502 Bad Gateway</body></html>`;
+    const result = classifyTurnFailure({
+      backend: "codex",
+      message: hugeBody,
+      now: NOW,
+    });
+    expect(result.kind).toBe("transient-error");
+  });
+
+  it("selects the latest blocking reset across multiple depleted windows and respects model scoping", () => {
+    // Both 5-hour and 7-day windows at 100%: must wait until the later (7-day) window resets.
+    expect(
+      selectUsageLimitResetAt({
+        now: NOW,
+        rateLimits: [
+          { name: "5-hour limit", limitId: "five_hour", usedPercent: 100, resetAt: NOW + 3_600_000 },
+          { name: "Weekly limit", limitId: "seven_day", usedPercent: 100, resetAt: NOW + 3 * 86_400_000 },
+        ],
+      }),
+    ).toBe(NOW + 3 * 86_400_000);
+
+    // Claude seven_day_sonnet matches claude-sonnet-4-6, while seven_day_opus is excluded for Sonnet.
+    expect(
+      selectUsageLimitResetAt({
+        now: NOW,
+        model: "claude-sonnet-4-6",
+        requireDepleted: true,
+        rateLimits: [
+          { name: "Weekly Opus limit", limitId: "seven_day_opus", usedPercent: 100, resetAt: NOW + 4 * 3_600_000 },
+          { name: "Weekly Sonnet limit", limitId: "seven_day_sonnet", usedPercent: 10, resetAt: NOW + 3_600_000 },
+        ],
+      }),
+    ).toBeUndefined();
+
+    expect(
+      selectUsageLimitResetAt({
+        now: NOW,
+        model: "claude-sonnet-4-6",
+        requireDepleted: true,
+        rateLimits: [
+          { name: "5-hour limit", limitId: "five_hour", usedPercent: 50, resetAt: NOW + 3_600_000 },
+          { name: "Weekly Sonnet limit", limitId: "seven_day_sonnet", usedPercent: 100, resetAt: NOW + 2 * 86_400_000 },
+        ],
+      }),
+    ).toBe(NOW + 2 * 86_400_000);
+
+    // Post-reset non-depleted windows must return undefined when requireDepleted is set.
+    expect(
+      selectUsageLimitResetAt({
+        now: NOW,
+        requireDepleted: true,
+        rateLimits: [
+          { name: "5-hour limit", limitId: "five_hour", usedPercent: 0, resetAt: NOW + 5 * 3_600_000 },
+          { name: "Weekly limit", limitId: "seven_day", usedPercent: 40, resetAt: NOW + 3 * 86_400_000 },
+        ],
+      }),
+    ).toBeUndefined();
   });
 });

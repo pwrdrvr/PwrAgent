@@ -152,6 +152,10 @@ const DURATION_UNITS_MS: Record<string, number> = {
   seconds: 1_000,
 };
 
+const MAX_CLASSIFIER_SCAN_CHARS = 4_096;
+const HEAD_CLASSIFIER_SCAN_CHARS = 3_072;
+const TAIL_CLASSIFIER_SCAN_CHARS = 1_024;
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -159,18 +163,29 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
+ * Bounds message-heuristic regex scanning to O(1) characters so huge HTML error
+ * pages or stack dumps cannot cause multi-millisecond scans on turn failures,
+ * while preserving both the opening error headline and any trailing reason.
+ */
+function boundedScanText(message: string): string {
+  if (message.length <= MAX_CLASSIFIER_SCAN_CHARS) return message;
+  return `${message.slice(0, HEAD_CLASSIFIER_SCAN_CHARS)}\n${message.slice(-TAIL_CLASSIFIER_SCAN_CHARS)}`;
+}
+
+/**
  * Extracts a retry-after duration from common provider text phrasing such as
  * `"Resets in 1h 23m."`, `"Try again in 45 seconds"`, or `"retry after 30s"`.
  */
 export function parseRetryAfterDurationMs(message: string): number | undefined {
+  const sample = boundedScanText(message);
   const match =
-    /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in))\s+((?:\d+\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])\s*)+)/i.exec(
-      message,
+    /(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in))\s+((?:\d{1,6}\s*(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])\s*){1,6})/i.exec(
+      sample,
     );
   if (!match?.[1]) return undefined;
   let totalMs = 0;
   for (const [, amountRaw, unitRaw] of match[1].matchAll(
-    /(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])/gi,
+    /(\d{1,6})\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[dhms])/gi,
   )) {
     const unitMs = DURATION_UNITS_MS[unitRaw!.toLowerCase()];
     if (!unitMs) continue;
@@ -366,24 +381,25 @@ export function classifyTurnFailure(
     }
   }
 
-  // 6. Non-retryable message heuristics BEFORE retryable heuristics.
+  // 7. Non-retryable message heuristics BEFORE retryable heuristics.
+  const scanText = boundedScanText(message);
   for (const pattern of NON_RETRYABLE_MESSAGE_PATTERNS) {
-    if (pattern.test(message)) {
+    if (pattern.test(scanText)) {
       return { kind: "non-retryable", message };
     }
   }
 
-  // 7. Rate-limit message heuristics.
+  // 8. Rate-limit message heuristics.
   for (const pattern of RATE_LIMIT_MESSAGE_PATTERNS) {
-    if (pattern.test(message)) {
+    if (pattern.test(scanText)) {
       return resolveRateLimitResult(input, "Provider rate limit reached");
     }
   }
 
-  // 8. Transient error message heuristics.
+  // 9. Transient error message heuristics.
   for (const pattern of TRANSIENT_MESSAGE_PATTERNS) {
-    if (pattern.test(message)) {
-      const retryAfterMs = input.retryAfterMs ?? parseRetryAfterDurationMs(message);
+    if (pattern.test(scanText)) {
+      const retryAfterMs = input.retryAfterMs ?? parseRetryAfterDurationMs(scanText);
       return {
         kind: "transient-error",
         message,
@@ -393,6 +409,6 @@ export function classifyTurnFailure(
     }
   }
 
-  // 9. Fail-safe default: unknown errors are not auto-retried.
+  // 10. Fail-safe default: unknown errors are not auto-retried.
   return { kind: "non-retryable", message };
 }

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TurnRecoveryBanner,
   formatTurnRecoveryCountdown,
+  nextTurnRecoveryCountdownDelayMs,
 } from "../TurnRecoveryBanner";
 
 afterEach(() => {
@@ -157,5 +158,94 @@ describe("TurnRecoveryBanner", () => {
     expect(formatTurnRecoveryCountdown(872_000)).toBe("14m 32s");
     expect(formatTurnRecoveryCountdown(3_900_000)).toBe("1h 05m");
     expect(formatTurnRecoveryCountdown(7_200_000)).toBe("2h");
+  });
+
+  it("keeps actionError visible when Retry now rejects across a dispatching -> armed status bounce", async () => {
+    let rejectAction!: (error: Error) => void;
+    const onAction = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAction = reject;
+        }),
+    );
+
+    const armedStatus = {
+      threadId: "t1",
+      phase: "armed" as const,
+      mode: "rate-limit" as const,
+      attempt: 1,
+      maxAttempts: 3,
+      resetAt: NOW + 60_000,
+      scheduledAt: NOW + 75_000,
+    };
+
+    const { rerender } = render(
+      <TurnRecoveryBanner canControl now={() => NOW} status={armedStatus} onAction={onAction} />,
+    );
+
+    fireEvent.click(screen.getByTestId("turn-recovery-retry-now"));
+    // Main broadcasts dispatching while the IPC request is in flight.
+    rerender(
+      <TurnRecoveryBanner
+        canControl
+        now={() => NOW}
+        status={{ ...armedStatus, phase: "dispatching" }}
+        onAction={onAction}
+      />,
+    );
+
+    // IPC rejects first, then the restored armed broadcast lands right after.
+    rejectAction(new Error("Model unavailable"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toBe("Model unavailable");
+    });
+
+    rerender(
+      <TurnRecoveryBanner
+        canControl
+        now={() => NOW}
+        status={{ ...armedStatus, scheduledAt: NOW + 80_000 }}
+        onAction={onAction}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Model unavailable");
+  });
+
+  it("stops countdown timers at 0s and ticks on minute boundaries above 1 hour", () => {
+    expect(nextTurnRecoveryCountdownDelayMs(0)).toBeUndefined();
+    expect(nextTurnRecoveryCountdownDelayMs(-5_000)).toBeUndefined();
+    expect(nextTurnRecoveryCountdownDelayMs(45_000)).toBe(1_000);
+    expect(nextTurnRecoveryCountdownDelayMs(3_600_000)).toBe(1_000);
+    expect(nextTurnRecoveryCountdownDelayMs(7_200_000)).toBe(60_000);
+    expect(nextTurnRecoveryCountdownDelayMs(3_615_000)).toBe(15_000);
+
+    vi.useFakeTimers();
+    try {
+      let currentNow = NOW;
+      render(
+        <TurnRecoveryBanner
+          canControl
+          now={() => currentNow}
+          status={{
+            threadId: "t-expiry",
+            phase: "offered",
+            mode: "rate-limit",
+            attempt: 1,
+            maxAttempts: 3,
+            resetAt: NOW + 2_000,
+          }}
+          onAction={vi.fn()}
+        />,
+      );
+      expect(vi.getTimerCount()).toBe(1);
+
+      currentNow = NOW + 2_000;
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

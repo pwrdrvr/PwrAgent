@@ -1,9 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   isTurnRecoveryBannerVisible,
   type AppServerThreadTurnRecoveryStatus,
   type ThreadTurnRecoveryAction,
 } from "@pwragent/shared/turn-recovery";
+
+const ONE_HOUR_MS = 3_600_000;
+const ONE_MINUTE_MS = 60_000;
+
+/**
+ * Returns the delay until the countdown text can next change, or `undefined`
+ * once the countdown has reached `0s`. Above 1 hour (where only hours and
+ * minutes are rendered), ticks on minute boundaries instead of every second.
+ */
+export function nextTurnRecoveryCountdownDelayMs(remainingMs: number): number | undefined {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return undefined;
+  if (remainingMs <= ONE_HOUR_MS) return 1_000;
+  const remainderWithinMinuteMs = remainingMs % ONE_MINUTE_MS;
+  const toNextMinuteMs = remainderWithinMinuteMs === 0 ? ONE_MINUTE_MS : remainderWithinMinuteMs;
+  const toSecondsBoundaryMs = remainingMs - ONE_HOUR_MS;
+  return Math.max(1_000, Math.min(toNextMinuteMs, toSecondsBoundaryMs));
+}
 
 const resetTimeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: "numeric",
@@ -64,18 +81,35 @@ export function TurnRecoveryBanner(props: TurnRecoveryBannerProps) {
         : undefined
     : undefined;
 
+  const activeThreadIdRef = useRef<string | undefined>(status?.threadId);
+  activeThreadIdRef.current = status?.threadId;
+
   useEffect(() => {
     setActionError(undefined);
     setPendingAction(undefined);
-  }, [status?.phase, status?.mode, status?.attempt, status?.scheduledAt]);
+  }, [status?.threadId, visible]);
+
+  useEffect(() => {
+    setActionError(undefined);
+  }, [status?.mode, status?.attempt]);
 
   useEffect(() => {
     if (!visible || targetTimestamp === undefined) return;
-    setTickNow(readNow());
-    const interval = window.setInterval(() => {
-      setTickNow(readNow());
-    }, 1_000);
-    return () => window.clearInterval(interval);
+    let cancelled = false;
+    let timerId: number | undefined;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const now = readNow();
+      setTickNow(now);
+      const delayMs = nextTurnRecoveryCountdownDelayMs(targetTimestamp - now);
+      if (delayMs === undefined) return;
+      timerId = window.setTimeout(scheduleNext, delayMs);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
   }, [visible, targetTimestamp, readNow]);
 
   if (!visible) return null;
@@ -147,14 +181,19 @@ export function TurnRecoveryBanner(props: TurnRecoveryBannerProps) {
 
   const runAction = async (action: ThreadTurnRecoveryAction) => {
     if (!props.onAction || pendingAction) return;
+    const callThreadId = status.threadId;
     setPendingAction(action);
     setActionError(undefined);
     try {
       await props.onAction(action);
     } catch (error: unknown) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      if (activeThreadIdRef.current === callThreadId) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setPendingAction(undefined);
+      if (activeThreadIdRef.current === callThreadId) {
+        setPendingAction(undefined);
+      }
     }
   };
 

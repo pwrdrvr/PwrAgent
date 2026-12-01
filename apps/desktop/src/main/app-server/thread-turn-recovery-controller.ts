@@ -85,6 +85,8 @@ type ThreadEntry = {
   scheduledFor?: number;
   published?: string;
   lastModel?: string;
+  modelResolved?: boolean;
+  pendingRateLimitRefresh?: boolean;
 };
 
 type Notification<M extends AppServerNotification["method"]> = Extract<AppServerNotification, { method: M }>;
@@ -156,11 +158,16 @@ export class ThreadTurnRecoveryController {
     );
   }
 
-  /** Applies patched settings changes to any currently armed threads. */
+  /** Applies patched settings changes to any currently armed threads affected by the patch. */
   observeSettingsChanged(patch?: Partial<DesktopTurnRecoverySettings>): void {
     if (this.disposed) return;
     const effective = patch ?? this.readSettings();
     for (const entry of this.threads.values()) {
+      const affected =
+        entry.state.phase === "armed"
+        && ((entry.state.mode === "transient-error" && effective.transientErrorAutoRetry === false)
+          || (entry.state.mode === "rate-limit" && effective.rateLimitAutoContinue === false));
+      if (!affected) continue;
       this.enqueueKnown(entry.backend, entry.threadId, (target) =>
         this.apply(target, { kind: "policy-updated", policy: effective }),
       );
@@ -191,9 +198,13 @@ export class ThreadTurnRecoveryController {
         case "arm": {
           const context = await this.safeContext(entry);
           const dispatched = await this.apply(entry, { kind: "arm", now, context });
+          if (dispatched?.error) {
+            controlError = dispatched.error;
+            return;
+          }
           result = {
             status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
-            ...(dispatched && !dispatched.error
+            ...(dispatched
               ? { dispatched: true, ...(dispatched.turnId ? { turnId: dispatched.turnId } : {}) }
               : {}),
           };
@@ -286,6 +297,8 @@ export class ThreadTurnRecoveryController {
         const started = (notification as Notification<"turn/started">).params;
         const turnId = started.turn?.id ?? started.turnId;
         this.enqueueKnown(event.backend, threadId, async (entry) => {
+          // A new turn can run on a different model, so allow model cache refresh.
+          entry.modelResolved = false;
           const isRecoveryTurn =
             entry.state.phase === "dispatching"
             || (entry.state.streak !== undefined
@@ -350,8 +363,8 @@ export class ThreadTurnRecoveryController {
   }
 
   private observeBackendRateLimitsUpdated(backend: AppServerBackendKind): void {
-    const rateLimits = this.host.resolveBackendRateLimits(backend);
-    if (!rateLimits || rateLimits.length === 0) return;
+    const initial = this.host.resolveBackendRateLimits(backend);
+    if (!initial || initial.length === 0) return;
     for (const entry of this.threads.values()) {
       if (entry.backend !== backend) continue;
       if (
@@ -360,10 +373,30 @@ export class ThreadTurnRecoveryController {
       ) {
         continue;
       }
+      // Coalesce burst rate-limit notifications per thread so E events across T
+      // threads execute O(T) refreshes instead of O(E × T) stale lookups.
+      if (entry.pendingRateLimitRefresh) continue;
+      entry.pendingRateLimitRefresh = true;
       this.enqueueKnown(entry.backend, entry.threadId, async (target) => {
+        target.pendingRateLimitRefresh = false;
+        if (
+          (target.state.phase !== "armed" && target.state.phase !== "offered")
+          || target.state.mode !== "rate-limit"
+        ) {
+          return;
+        }
+        const rateLimits = this.host.resolveBackendRateLimits(target.backend);
+        if (!rateLimits || rateLimits.length === 0) return;
         const now = this.now();
-        const model = target.lastModel ?? await this.safeResolveModel(target);
-        const resetAt = selectUsageLimitResetAt({ rateLimits, now, model });
+        const model = await this.safeResolveModel(target);
+        // Only refresh from actually depleted windows so a post-reset snapshot
+        // (`usedPercent: 0%` with a new +5h window) never pushes an armed thread back.
+        const resetAt = selectUsageLimitResetAt({
+          rateLimits,
+          now,
+          model,
+          requireDepleted: true,
+        });
         if (resetAt === undefined) return;
         // Only update when we lacked a resetAt or the newly reported reset moved earlier/later meaningfully.
         if (target.state.resetAt !== undefined && Math.abs(target.state.resetAt - resetAt) < 5_000) {
@@ -467,9 +500,11 @@ export class ThreadTurnRecoveryController {
   }
 
   private async safeResolveModel(entry: ThreadEntry): Promise<string | undefined> {
+    if (entry.modelResolved) return entry.lastModel;
     try {
       const model = await this.host.resolveThreadModel(entry);
-      if (model) entry.lastModel = model;
+      entry.lastModel = model;
+      entry.modelResolved = true;
       return model;
     } catch {
       return entry.lastModel;
@@ -556,6 +591,7 @@ export class ThreadTurnRecoveryController {
         return command.manual ? { error: error.message } : undefined;
       }
       const reason = error instanceof Error ? error.message : String(error);
+      const operatorInitiated = command.manual || entry.state.priorPhase !== undefined;
       this.host.log.warn("turn-recovery dispatch refused", {
         backend: entry.backend,
         threadId: entry.threadId,
@@ -564,7 +600,7 @@ export class ThreadTurnRecoveryController {
         error: reason,
       });
       await this.apply(entry, { kind: "dispatch-refused", now: this.now(), reason });
-      return command.manual ? { error: reason } : undefined;
+      return operatorInitiated ? { error: reason } : undefined;
     }
   }
 

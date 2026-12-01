@@ -150,8 +150,10 @@ export type TurnRecoveryState = {
   lastDispatchedAt?: number;
   lastFailedTurnId?: string;
   manualDispatch?: boolean;
-  /** Phase before a manual `retry-now` dispatch, restored if dispatch is refused or busy. */
+  /** Phase before an operator-initiated dispatch (`retry-now` or immediate `arm`), restored if refused or busy. */
   priorPhase?: "offered" | "armed" | "exhausted";
+  /** Consecutive busy/deferred retries without an explicit retry-after, used for bounded backoff. */
+  deferredCount?: number;
   /** Preserved while an accepted automatic recovery turn is running. */
   streak?: TurnRecoveryStreak;
 };
@@ -443,18 +445,34 @@ function maxEpisodeAttempts(policy: TurnRecoveryPolicy): number {
   return policy.rateLimitMaxAttempts + policy.transientMaxAttempts;
 }
 
+const MAX_DEFERRED_BACKOFF_MS = 30_000;
+
+function computeDeferredBackoffMs(
+  deferredCount: number,
+  policy: TurnRecoveryPolicy,
+): number {
+  const exponent = Math.min(Math.max(0, deferredCount - 1), 3);
+  const ceiling = Math.min(
+    Math.max(policy.deferredRetryMs, MAX_DEFERRED_BACKOFF_MS),
+    policy.rateLimitMaxWaitMs,
+  );
+  return Math.min(policy.deferredRetryMs * Math.pow(2, exponent), ceiling);
+}
+
 function dispatchCommand(
   state: TurnRecoveryState,
   now: number,
   manual: boolean,
+  priorPhaseOverride?: "offered" | "armed" | "exhausted",
 ): TurnRecoveryStep {
   if (!state.mode) return { state: INITIAL_TURN_RECOVERY_STATE };
   const attempt = state.attempt ?? 1;
   const maxAttempts = state.maxAttempts ?? 1;
   const priorPhase =
-    manual && (state.phase === "offered" || state.phase === "armed" || state.phase === "exhausted")
+    priorPhaseOverride
+    ?? (manual && (state.phase === "offered" || state.phase === "armed" || state.phase === "exhausted")
       ? state.phase
-      : undefined;
+      : undefined);
   return {
     state: {
       ...state,
@@ -556,9 +574,10 @@ export function stepTurnRecovery(
         armedAt: input.now,
         scheduledAt,
         waitDurationMs: Math.max(0, scheduledAt - input.now),
+        deferredCount: undefined,
       };
       if (!input.context.turnRunning && !input.context.hasQueuedWork && input.now >= scheduledAt) {
-        return dispatchCommand(armedState, input.now, false);
+        return dispatchCommand(armedState, input.now, false, "offered");
       }
       return { state: armedState };
     }
@@ -614,12 +633,14 @@ export function stepTurnRecovery(
       if (!state.mode) {
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
-      const deferMs =
+      const hasExplicitRetryAfter =
         input.retryAfterMs !== undefined
         && Number.isFinite(input.retryAfterMs)
-        && input.retryAfterMs > 0
-          ? Math.min(Math.ceil(input.retryAfterMs), policy.rateLimitMaxWaitMs)
-          : policy.deferredRetryMs;
+        && input.retryAfterMs > 0;
+      const nextDeferredCount = hasExplicitRetryAfter ? 0 : (state.deferredCount ?? 0) + 1;
+      const deferMs = hasExplicitRetryAfter
+        ? Math.min(Math.ceil(input.retryAfterMs!), policy.rateLimitMaxWaitMs)
+        : computeDeferredBackoffMs(nextDeferredCount, policy);
       if (state.manualDispatch) {
         const restoredPhase = state.priorPhase ?? "offered";
         const needsRebump =
@@ -634,29 +655,36 @@ export function stepTurnRecovery(
             manualDispatch: undefined,
             priorPhase: undefined,
             ...(needsRebump
-              ? { armedAt: input.now, scheduledAt, waitDurationMs: deferMs }
+              ? {
+                  armedAt: input.now,
+                  scheduledAt,
+                  waitDurationMs: deferMs,
+                  deferredCount: nextDeferredCount || undefined,
+                }
               : {}),
           },
         };
       }
       if (!Number.isFinite(input.now)) {
-        return { state: { ...state, phase: "armed" } };
+        return { state: { ...state, phase: "armed", priorPhase: undefined } };
       }
       const scheduledAt = Math.max(state.scheduledAt ?? input.now, input.now + deferMs);
       return {
         state: {
           ...state,
           phase: "armed",
+          priorPhase: undefined,
           armedAt: input.now,
           scheduledAt,
           waitDurationMs: Math.max(0, scheduledAt - input.now),
+          deferredCount: nextDeferredCount || undefined,
         },
       };
     }
 
     case "dispatch-refused": {
       if (state.phase !== "dispatching") return { state };
-      if (state.manualDispatch && state.mode) {
+      if ((state.manualDispatch || state.priorPhase !== undefined) && state.mode) {
         const restoredPhase = state.priorPhase ?? "offered";
         const hasNow = input.now !== undefined && Number.isFinite(input.now);
         const needsRebump =
@@ -707,6 +735,7 @@ export function stepTurnRecovery(
           armedAt: input.now,
           scheduledAt: schedule.scheduledAt,
           waitDurationMs: schedule.waitDurationMs,
+          deferredCount: undefined,
           ...(schedule.resetAt !== undefined ? { resetAt: schedule.resetAt } : {}),
         },
       };
@@ -756,14 +785,17 @@ export function stepTurnRecovery(
 
       if (input.context.turnRunning || input.context.hasQueuedWork) {
         if (input.now >= scheduledAt) {
-          // Advance past `now` so the controller never enters a 0 ms busy-spin loop.
-          const deferredAt = input.now + policy.deferredRetryMs;
+          // Advance past `now` with bounded backoff so the controller never enters a 0 ms busy-spin loop.
+          const nextDeferredCount = (current.deferredCount ?? 0) + 1;
+          const deferMs = computeDeferredBackoffMs(nextDeferredCount, policy);
+          const deferredAt = input.now + deferMs;
           return {
             state: {
               ...current,
               armedAt: input.now,
               scheduledAt: deferredAt,
-              waitDurationMs: policy.deferredRetryMs,
+              waitDurationMs: deferMs,
+              deferredCount: nextDeferredCount,
             },
           };
         }

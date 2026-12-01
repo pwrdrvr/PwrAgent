@@ -571,4 +571,148 @@ describe("ThreadTurnRecoveryController", () => {
 
     h.controller.dispose();
   });
+
+  it("never pushes an armed rate-limit continuation out when post-reset rate limits report 0% used", async () => {
+    const startNow = 1_700_000_000_000;
+    const rateLimits: Partial<Record<AppServerBackendKind, BackendRateLimitSummary[]>> = {
+      claude: [
+        { name: "5-hour limit", limitId: "five_hour", usedPercent: 100, resetAt: startNow + 60_000 },
+        { name: "Weekly limit", limitId: "seven_day", usedPercent: 40, resetAt: startNow + 3 * 86_400_000 },
+      ],
+    };
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: true, transientErrorAutoRetry: true },
+      rateLimits,
+    });
+
+    await h.emit({
+      backend: "claude",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-reset-fresh",
+          turnId: "t1",
+          turn: { id: "t1", status: "failed", error: { message: "You've hit your limit" } },
+        },
+      },
+    });
+    const armedBefore = h.controller.readStatus("claude", "t-reset-fresh");
+    expect(armedBefore?.phase).toBe("armed");
+    expect(armedBefore?.scheduledAt).toBeDefined();
+
+    // Window resets during the buffer before timer fires: provider emits 0% used + new 5h reset.
+    const afterResetNow = h.getNow() + 61_000;
+    h.setNow(afterResetNow);
+    rateLimits.claude = [
+      { name: "5-hour limit", limitId: "five_hour", usedPercent: 0, resetAt: afterResetNow + 5 * 3_600_000 },
+      { name: "Weekly limit", limitId: "seven_day", usedPercent: 40, resetAt: afterResetNow + 3 * 86_400_000 },
+    ];
+    await h.emit({
+      backend: "claude",
+      notification: { method: "account/rateLimits/updated", params: { rateLimits: rateLimits.claude } },
+    });
+
+    const armedAfter = h.controller.readStatus("claude", "t-reset-fresh");
+    expect(armedAfter?.phase).toBe("armed");
+    expect(armedAfter?.scheduledAt).toBe(armedBefore?.scheduledAt);
+    h.controller.dispose();
+  });
+
+  it("coalesces burst rate-limit updates to O(T) work instead of O(T x E) fanout", async () => {
+    const now = 1_700_000_000_000;
+    let rateLimits: BackendRateLimitSummary[] = [];
+    let modelLookups = 0;
+    let publishes = 0;
+    let listener: ((event: AgentEvent) => void | Promise<void>) | undefined;
+
+    const controller = new ThreadTurnRecoveryController({
+      onEvent: (fn) => {
+        listener = fn;
+        return () => undefined;
+      },
+      resolveSettings: () => ({ rateLimitAutoContinue: false, transientErrorAutoRetry: true }),
+      resolveBackendRateLimits: () => rateLimits,
+      resolveThreadModel: async () => {
+        modelLookups += 1;
+        return undefined;
+      },
+      resolveThreadContext: async () => ({ turnRunning: false }),
+      dispatchRecovery: async () => ({ status: "started", turnId: "t-rec" }),
+      publish: async () => {
+        publishes += 1;
+      },
+      log: { info: () => undefined, warn: () => undefined },
+      now: () => now,
+      random: () => 0.5,
+    });
+    controller.start();
+
+    const threadCount = 20;
+    for (let i = 0; i < threadCount; i++) {
+      listener?.({
+        backend: "claude",
+        notification: {
+          method: "turn/failed",
+          params: {
+            threadId: `th-${i}`,
+            turnId: "t1",
+            turn: { id: "t1", status: "failed", error: { message: "You've hit your limit" } },
+          },
+        },
+      });
+    }
+    await controller.idle();
+    modelLookups = 0;
+    publishes = 0;
+
+    // Burst 40 depleted rate-limit updates synchronously across 20 rate-limited threads.
+    for (let e = 0; e < 40; e++) {
+      rateLimits = [
+        { name: "5-hour limit", limitId: "five_hour", usedPercent: 100, resetAt: now + 3_600_000 + e * 10_000 },
+      ];
+      listener?.({
+        backend: "claude",
+        notification: { method: "account/rateLimits/updated", params: { rateLimits } },
+      });
+    }
+    await controller.idle();
+
+    expect(modelLookups).toBe(0);
+    expect(publishes).toBeLessThanOrEqual(threadCount);
+    controller.dispose();
+  });
+
+  it("propagates refusal errors and keeps banner offered when arming past reset fails immediately", async () => {
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: false, transientErrorAutoRetry: true },
+      dispatchImpl: async () => {
+        throw new Error("Automation disabled by provider policy");
+      },
+    });
+
+    await h.emit({
+      backend: "claude",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-arm-refuse",
+          turnId: "t1",
+          turn: {
+            id: "t1",
+            status: "failed",
+            error: { message: "Rate limit", rateLimitResetAt: h.getNow() + 30_000 },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("claude", "t-arm-refuse")?.phase).toBe("offered");
+
+    // Advance past scheduled reset so clicking Auto-continue dispatches immediately.
+    h.setNow(h.getNow() + 120_000);
+    await expect(
+      h.controller.control({ backend: "claude", threadId: "t-arm-refuse", action: "arm" }),
+    ).rejects.toThrow("Automation disabled by provider policy");
+    expect(h.controller.readStatus("claude", "t-arm-refuse")?.phase).toBe("offered");
+    h.controller.dispose();
+  });
 });

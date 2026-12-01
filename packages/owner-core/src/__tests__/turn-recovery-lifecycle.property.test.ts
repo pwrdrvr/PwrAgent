@@ -766,4 +766,66 @@ describe("turn-recovery-lifecycle properties", () => {
     });
     expect(deferred.state.phase).toBe("offered");
   });
+
+  it("backs off consecutive busy deferrals (5s -> 10s -> 20s -> 30s) and restores offered on immediate arm refusal", () => {
+    let now = 1_700_000_000_000;
+    let state = stepTurnRecovery(
+      INITIAL_TURN_RECOVERY_STATE,
+      {
+        kind: "turn-failed",
+        failure: { kind: "transient-error", message: "503" },
+        turnId: "t1",
+        now,
+        jitter: 0,
+        context: { turnRunning: false },
+      },
+      { transientBaseDelayMs: 2_000, deferredRetryMs: 5_000 },
+    ).state;
+
+    // Simulate 10 minutes of sustained busy holds (e.g., provider concurrency cap full).
+    const delays: number[] = [];
+    const end = now + 10 * 60_000;
+    while (state.phase === "armed" && state.scheduledAt !== undefined && state.scheduledAt <= end) {
+      now = state.scheduledAt;
+      const tick = stepTurnRecovery(
+        state,
+        { kind: "tick", now, context: { turnRunning: false, hasQueuedWork: true } },
+        { deferredRetryMs: 5_000 },
+      );
+      state = tick.state;
+      delays.push((state.scheduledAt ?? now) - now);
+    }
+    expect(delays.slice(0, 5)).toEqual([5_000, 10_000, 20_000, 30_000, 30_000]);
+    // Bounded backoff keeps 10 minutes of busy holds to <= 25 wakeups (vs 120 at fixed 5s).
+    expect(delays.length).toBeLessThanOrEqual(25);
+
+    // Operator clicking arm after reset has passed restores offered if dispatch is refused.
+    const t0 = 1_700_000_000_000;
+    const offered = stepTurnRecovery(
+      INITIAL_TURN_RECOVERY_STATE,
+      {
+        kind: "turn-failed",
+        failure: { kind: "rate-limit", message: "429", resetAt: t0 + 30_000 },
+        turnId: "t2",
+        now: t0,
+        jitter: 0,
+        context: { turnRunning: false },
+      },
+      { rateLimitAutoContinue: false },
+    ).state;
+    const armedNow = stepTurnRecovery(
+      offered,
+      { kind: "arm", now: t0 + 120_000, context: { turnRunning: false } },
+      { rateLimitAutoContinue: false },
+    );
+    expect(armedNow.state.phase).toBe("dispatching");
+    expect(armedNow.command?.kind).toBe("dispatch-recovery");
+
+    const afterRefused = stepTurnRecovery(armedNow.state, {
+      kind: "dispatch-refused",
+      now: t0 + 120_100,
+      reason: "Automation blocked by policy",
+    });
+    expect(afterRefused.state.phase).toBe("offered");
+  });
 });

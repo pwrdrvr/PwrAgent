@@ -8297,13 +8297,19 @@ export function useThreadSessionState(params: {
       }
       if (event.notification.method === "thread/turnRecovery/updated") {
         const turnRecovery = event.notification.params as AppServerThreadTurnRecoveryStatus;
+        const nextRecovery = turnRecovery.phase === "idle" ? undefined : turnRecovery;
         const previous = liveTurnRecoveryVersionsRef.current.get(targetThreadKey) ?? 0;
         liveTurnRecoveryVersionsRef.current.set(targetThreadKey, previous + 1);
-        updateSession(targetThreadKey, (current) => ({
-          ...current,
-          turnRecovery: turnRecovery.phase === "idle" ? undefined : turnRecovery,
-          lastTouchedAt: Date.now(),
-        }));
+        updateSession(targetThreadKey, (current) => {
+          if (current.turnRecovery === undefined && nextRecovery === undefined) {
+            return current;
+          }
+          return {
+            ...current,
+            turnRecovery: nextRecovery,
+            lastTouchedAt: Date.now(),
+          };
+        });
         return;
       }
       // A local thread can run without any window opening it. Keep its
