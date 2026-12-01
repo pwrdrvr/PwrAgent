@@ -57218,7 +57218,7 @@ button.stepped-bar__tick:focus-visible {
   white-space: normal;
 }
 
-.access-picker__panel--above-workspace,
+.access-picker__panel--launchpad,
 .access-picker__panel--below {
   overflow-y: auto;
   overscroll-behavior: contain;

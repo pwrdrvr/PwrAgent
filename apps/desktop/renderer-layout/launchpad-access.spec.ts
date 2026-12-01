@@ -47,3 +47,68 @@ test("the Full Access description leaves the launchpad workspace controls clicka
   await page.getByRole("option", { name: "Example environment" }).click();
   await expect(workspace.getByRole("button", { name: "Environment: Example environment" })).toBeVisible();
 });
+
+for (const { height, side } of [{ height: 426, side: "above" }, { height: 300, side: "below" }]) {
+  test(`a tall draft keeps the Access title painted ${side} the workspace at ${height}px`, async ({ page }) => {
+    await page.setViewportSize({ width: 640, height });
+    await page.goto("/pickers.html?fixture=launchpad&draft=tall");
+    await page.getByRole("button", { name: /^Access: / }).click();
+    const panel = page.getByRole("dialog", { name: "Access" });
+    const geometry = await panel.evaluate((element) => {
+      const clip = element.closest(".thread-view__layout")!.getBoundingClientRect();
+      const workspace = element.closest(".composer__box")!
+        .querySelector(".composer__launchpad-bar")!.getBoundingClientRect();
+      const title = element.querySelector(".access-picker__title")!;
+      const heading = title.getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      return {
+        withinClip: bounds.top >= clip.top && bounds.bottom <= clip.bottom,
+        side: bounds.bottom <= workspace.top ? "above" : bounds.top >= workspace.bottom ? "below" : "overlap",
+        titlePainted: title.contains(document.elementFromPoint(
+          heading.left + heading.width / 2,
+          heading.top + heading.height / 2,
+        )),
+        scrollTop: element.scrollTop,
+        bounds: { top: bounds.top, bottom: bounds.bottom, clipTop: clip.top, workspaceTop: workspace.top },
+      };
+    });
+    expect(geometry).toMatchObject({ withinClip: true, side, titlePainted: true, scrollTop: 0 });
+    await page.getByRole("button", { name: /^Environment: / }).click({ trial: true });
+  });
+}
+
+test("keyboard confirmation restores visible slider focus without scrolling the thread", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 375 });
+  await page.goto("/pickers.html?fixture=launchpad&draft=tall");
+  await page.getByRole("button", { name: /^Access: / }).click();
+  const panel = page.getByRole("dialog", { name: "Access" });
+  const slider = panel.getByRole("slider");
+  const allow = panel.getByRole("button", { name: "Allow Full Access" });
+  const cancel = panel.getByRole("button", { name: "Cancel" });
+  await expect(slider).toBeFocused();
+  const threadScroll = () => page.locator(".thread-view").evaluate((thread) => thread.scrollTop);
+  const initialThreadScroll = await threadScroll();
+
+  for (const action of [cancel, allow]) {
+    await page.keyboard.press("End");
+    await page.keyboard.press("Tab");
+    await expect(allow).toBeFocused();
+    if (action === cancel) await page.keyboard.press("Tab");
+    await expect(action).toBeFocused();
+    expect(await panel.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await page.keyboard.press("Enter");
+    await expect(slider).toBeFocused();
+    const visibleInPanel = await slider.evaluate((element) => {
+      const panel = element.closest<HTMLElement>(".access-picker__panel")!;
+      const top = panel.getBoundingClientRect().top + panel.clientTop;
+      const bounds = element.getBoundingClientRect();
+      return bounds.top - 4 >= top && bounds.bottom + 4 <= top + panel.clientHeight
+        && element.contains(document.elementFromPoint(
+          bounds.left + bounds.width / 2,
+          bounds.top + bounds.height / 2,
+        ));
+    });
+    expect(visibleInPanel).toBe(true);
+    expect(await threadScroll()).toBe(initialThreadScroll);
+  }
+});

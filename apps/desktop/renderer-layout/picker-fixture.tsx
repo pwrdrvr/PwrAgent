@@ -10,6 +10,7 @@ import {
 } from "../src/renderer/src/features/composer/BranchPicker";
 import { Composer, ReviewBranchPicker } from "../src/renderer/src/features/composer/Composer";
 import { ReactionPicker } from "../src/renderer/src/features/navigation/ReactionPicker";
+import { ThreadPlaceholderHeader } from "../src/renderer/src/features/thread-detail/ThreadPlaceholderHeader";
 
 // Real branch names in the shapes that resized the panel: one long enough to
 // set its width, short ones that do not, and remote-tracking twins.
@@ -67,7 +68,7 @@ const codex: BackendSummary = {
   ],
 };
 
-function LaunchpadFixture() {
+function LaunchpadFixture({ tallDraft }: { tallDraft: boolean }) {
   const [launchpad, setLaunchpad] = useState<NavigationLaunchpadDraft>({
     directoryKey: "directory:/example/project",
     directoryKind: "directory",
@@ -76,7 +77,7 @@ function LaunchpadFixture() {
     backend: "codex",
     executionMode: "default",
     workMode: "local",
-    prompt: "",
+    prompt: tallDraft ? "Draft paragraph.\n\n".repeat(20).trimEnd() : "",
     createdAt: 1,
     updatedAt: 1,
     codexEnvironmentOptions: [{
@@ -87,15 +88,22 @@ function LaunchpadFixture() {
     }],
   });
   return (
-    <main className="thread-view__launchpad-composer" style={{ margin: "auto auto 0", width: "min(680px, 100%)" }}>
-      <Composer
-        backends={[codex]}
-        launchpad={launchpad}
-        fullAccessRiskWarningDismissed={false}
-        onUpdateLaunchpad={async (_key, patch) => setLaunchpad((current) => ({ ...current, ...patch }))}
-        skills={[]}
-      />
-    </main>
+    <section className="thread-view thread-view--launchpad" style={{ height: "100vh" }}>
+      <ThreadPlaceholderHeader backend="codex" projectLabel="Example project" title="New thread" />
+      <div className="thread-view__layout">
+        <div className="thread-view__primary">
+          <main className="thread-view__launchpad-composer">
+            <Composer
+              backends={[codex]}
+              launchpad={launchpad}
+              fullAccessRiskWarningDismissed={false}
+              onUpdateLaunchpad={async (_key, patch) => setLaunchpad((current) => ({ ...current, ...patch }))}
+              skills={[]}
+            />
+          </main>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -171,9 +179,7 @@ document.documentElement.dataset.theme = "dark";
 const root = createRoot(document.getElementById("root")!);
 flushSync(() => root.render(
   params.get("fixture") === "launchpad" ? (
-    <div className="thread-view--launchpad" style={{ display: "flex", minHeight: "100vh", background: "var(--bg-app)" }}>
-      <LaunchpadFixture />
-    </div>
+    <LaunchpadFixture tallDraft={params.get("draft") === "tall"} />
   ) : <Fixture />,
 ));
 document.body.dataset.fixtureReady = "true";
