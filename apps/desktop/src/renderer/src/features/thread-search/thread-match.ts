@@ -51,7 +51,7 @@ export function prMatchToSearchResult(
   return {
     backend: thread.source,
     threadId: thread.id,
-    identityKey: buildThreadIdentityKey(thread.source, thread.id),
+    identityKey: navigationThreadIdentityKey(thread),
     title: thread.title,
     ...(thread.projectKey ? { projectKey: thread.projectKey } : {}),
     ...(thread.createdAt !== undefined ? { createdAt: thread.createdAt } : {}),
@@ -60,6 +60,15 @@ export function prMatchToSearchResult(
     source: thread.source,
     ...(thread.gitBranch ? { gitBranch: thread.gitBranch } : {}),
     ...(thread.model ? { model: thread.model } : {}),
+    ...(thread.federation
+      ? {
+          federation: {
+            ref: thread.federation.ref,
+            instanceLabel: thread.federation.instanceLabel,
+            ...(thread.federation.peerStatus ? { peerStatus: thread.federation.peerStatus } : {}),
+          },
+        }
+      : {}),
     score: 1,
     confidence: "high",
     matchReasons: [{ kind: "pr_number_match", value: `#${prNumber}` }],

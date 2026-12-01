@@ -313,6 +313,7 @@ import {
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
   hashReferenceAnchorKey,
+  isHashReferencePeerSearchOption,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -15246,6 +15247,7 @@ function useComposerController(props: ComposerProps) {
             <HashReferencePickerHeader
               numericOrder={hashNumericOrder}
               onChangeNumericOrder={setHashNumericOrder}
+              onDismiss={() => dismissAutocomplete(true)}
             />
           ) : null}
           <div
@@ -15257,8 +15259,8 @@ function useComposerController(props: ComposerProps) {
           {filteredHashReferenceOptions.map((option, index) => {
             const key = hashReferenceOptionKeys[index];
             const showRemoteDivider =
-              option.remote
-              && !filteredHashReferenceOptions[index - 1]?.remote;
+              isHashReferencePeerSearchOption(option)
+              && !isHashReferencePeerSearchOption(filteredHashReferenceOptions[index - 1]);
             if (option.kind === "thread") {
               const thread = option.thread;
               const threadLabel = formatHashReferenceThreadLabel(thread);

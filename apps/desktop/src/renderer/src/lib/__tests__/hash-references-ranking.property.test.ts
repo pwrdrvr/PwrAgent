@@ -12,6 +12,7 @@ import {
   findHashReferenceTrigger,
   hashReferenceOptionKey,
   hashReferenceThreadIdentity,
+  isHashReferencePeerSearchOption,
 } from "../hash-references";
 import {
   getHashReferencePreferencesSnapshot,
@@ -109,6 +110,17 @@ describe("hash-references identity, determinism, and numeric-order properties", 
           if (currentThread) {
             expect(keys).not.toContain(`thread:${hashReferenceThreadIdentity(currentThread)}`);
           }
+          // Peer-search rows form one contiguous trailing section so "Other instances"
+          // renders at most once, even when the active thread itself is remote.
+          let dividerTransitions = 0;
+          let inPeerSection = false;
+          for (const option of options) {
+            const peer = isHashReferencePeerSearchOption(option);
+            if (peer && !inPeerSection) dividerTransitions += 1;
+            if (!peer) expect(inPeerSection).toBe(false);
+            inPeerSection = peer;
+          }
+          expect(dividerTransitions).toBeLessThanOrEqual(1);
         },
       ),
     );

@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { resetHashReferencePreferencesForTests } from "../../../lib/hash-reference-preferences";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
@@ -170,5 +171,93 @@ describe("Composer numeric # reference order toggle", () => {
     const secondListbox = screen.getByRole("listbox", { name: "Threads and pull requests" });
     expect(within(secondListbox).getAllByRole("option")[0]).toHaveTextContent("#Implement #12345");
     expect(screen.getByRole("button", { name: "Threads" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("keeps numeric # toggle buttons keyboard-focusable and dismisses on Escape", async () => {
+    const pr123 = makePr(123);
+    const current = makeThread("current", "Current");
+    const prThread = makeThread("pr-thread", "Implement #123", { prs: [pr123] });
+    const threads = [current, prThread];
+    renderComposer({
+      desktopApi: {
+        onAgentEvent: () => () => undefined,
+        getNavigationQueryPage: async (request) => navigationQueryFixture(request, { threads }),
+      },
+      skills: [],
+      thread: current,
+      threads,
+    });
+    await flushReactUpdates();
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    await act(async () => {
+      fireEvent.change(textbox, { target: { value: "See #123" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    const prsButton = screen.getByRole("button", { name: "PRs/MRs" });
+    const threadsButton = screen.getByRole("button", { name: "Threads" });
+    expect(prsButton).not.toHaveAttribute("tabindex", "-1");
+    expect(threadsButton).not.toHaveAttribute("tabindex", "-1");
+
+    await act(async () => {
+      threadsButton.focus();
+    });
+    expect(threadsButton).toHaveFocus();
+
+    await act(async () => {
+      fireEvent.keyDown(threadsButton, { key: "Escape" });
+    });
+    expect(screen.queryByRole("listbox", { name: "Threads and pull requests" })).toBeNull();
+  });
+
+  it("renders at most one Other instances divider when composing in a remote thread with attached PRs", async () => {
+    const exactPr = makePr(123, "PwrAgent");
+    const subPr = makePr(1234, "PwrAgent");
+    const localPr = makePr(123, "PwrSnap");
+    const remoteCurrent = makeThread("remote-cur", "Remote active", {
+      prs: [exactPr, subPr],
+      federation: {
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer-a", threadId: "remote-cur" }),
+        instanceLabel: "Studio Mac",
+        peerStatus: "connected",
+        capabilities: [],
+      },
+    });
+    const localMatch = makeThread("local-match", "Local #123", { prs: [localPr] });
+    const peerMatch = makeThread("peer-match", "Peer #123", {
+      prs: [makePr(123, "PeerRepo")],
+      federation: {
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer-b", threadId: "peer-match" }),
+        instanceLabel: "Mini",
+        peerStatus: "connected",
+        capabilities: [],
+      },
+    });
+    const threads = [localMatch];
+    renderComposer({
+      desktopApi: {
+        onAgentEvent: () => () => undefined,
+        getNavigationQueryPage: async (request) => navigationQueryFixture(request, { threads }),
+        jumpSearchRemoteThreads: async () => ({ results: [peerMatch] }),
+      },
+      skills: [],
+      thread: remoteCurrent,
+      threads,
+    });
+    await flushReactUpdates();
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    await act(async () => {
+      fireEvent.change(textbox, { target: { value: "Check #123" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 260));
+    });
+
+    const listbox = screen.getByRole("listbox", { name: "Threads and pull requests" });
+    expect(within(listbox).getAllByText("Other instances")).toHaveLength(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Threads" }));
+    });
+    expect(within(listbox).getAllByText("Other instances")).toHaveLength(1);
   });
 });

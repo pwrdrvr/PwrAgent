@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadSearchResponse, ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
 import {
@@ -120,6 +121,37 @@ describe("mergePrNumberMatches", () => {
       "pr_number_match",
       "summary_match",
     ]);
+  });
+
+  it("preserves federation metadata and federated identityKey for synthesized remote PR results", () => {
+    const ref = buildFederatedThreadRef({
+      backend: "codex",
+      instanceId: "peer-studio",
+      threadId: "shared-id",
+    });
+    const local = thread({ id: "shared-id", source: "codex", title: "Local PR 779", prs: [pr(779)] });
+    const remote = thread({
+      id: "shared-id",
+      source: "codex",
+      title: "Remote PR 779",
+      prs: [pr(779)],
+      federation: {
+        ref,
+        instanceLabel: "Studio Mac",
+        peerStatus: "connected",
+        capabilities: [],
+      },
+    });
+    const merged = mergePrNumberMatches(response(), "#779", [local, remote]);
+    expect(merged.results).toHaveLength(2);
+    expect(merged.results[0]?.identityKey).toBe("codex:shared-id");
+    expect(merged.results[0]?.federation).toBeUndefined();
+    expect(merged.results[1]?.identityKey).toBe(federatedThreadIdentityKey(ref));
+    expect(merged.results[1]?.federation).toEqual({
+      ref,
+      instanceLabel: "Studio Mac",
+      peerStatus: "connected",
+    });
   });
 });
 

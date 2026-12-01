@@ -378,9 +378,21 @@ export type HashReferenceOption =
     }
   | {
       kind: "pull-request";
+      /** True when this PR comes from the active thread's own attachments rather than a peer search. */
+      attached?: boolean;
       pullRequest: PrSummary;
       remote: boolean;
     };
+
+/**
+ * True when a `#` popover row belongs in the trailing "Other instances"
+ * peer-search section rather than the active thread / local section.
+ */
+export function isHashReferencePeerSearchOption(
+  option: HashReferenceOption | undefined,
+): boolean {
+  return Boolean(option?.remote && !(option.kind === "pull-request" && option.attached));
+}
 
 /**
  * Assemble the `#` popover's rows from the local thread population and
@@ -480,8 +492,13 @@ export function buildHashReferenceOptions(params: {
   );
 
   const selectedRemote = selectedThread?.federation?.ref.target.scope === "remote";
-  const toPrOption = (pullRequest: PrSummary, remote: boolean): HashReferenceOption => ({
+  const toPrOption = (
+    pullRequest: PrSummary,
+    remote: boolean,
+    attached = false,
+  ): HashReferenceOption => ({
     kind: "pull-request",
+    ...(attached ? { attached: true } : {}),
     pullRequest,
     remote,
   });
@@ -499,10 +516,10 @@ export function buildHashReferenceOptions(params: {
 
   const attachedExactPrs = attachedPullRequests
     .filter((pr) => pr.number === canonicalNumber)
-    .map((pr) => toPrOption(pr, selectedRemote));
+    .map((pr) => toPrOption(pr, selectedRemote, true));
   const attachedSubstringPrs = attachedPullRequests
     .filter((pr) => pr.number !== canonicalNumber)
-    .map((pr) => toPrOption(pr, selectedRemote));
+    .map((pr) => toPrOption(pr, selectedRemote, true));
   const localExactPrs = localCandidates.pullRequests
     .filter((pr) => pr.number === canonicalNumber)
     .map((pr) => toPrOption(pr, false));

@@ -1069,6 +1069,10 @@ export function useComposerMentions(params: {
         <HashReferencePickerHeader
           numericOrder={hashNumericOrder}
           onChangeNumericOrder={setHashNumericOrder}
+          onDismiss={() => {
+            setDismissedKey(dismissKey);
+            inputRef.current?.focus();
+          }}
         />
       ) : null}
       {kind === "skills" && optionCount === 0 ? (
