@@ -371,14 +371,14 @@ jobs:
       - name: Restore cached model request benchmark runtimes
         id: model-runtimes-cache
         if: steps.model-runtime-path.outcome == 'success'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ steps.model-runtime-path.outputs.directory }}
           key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16-1.5.20
 
       - name: Restore dependency-cruiser content cache
         if: steps.lint-toolchain.outcome == 'success'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .local/ci/depcruise-cache
           key: depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.7.0.patch') }}-${{ github.sha }}
