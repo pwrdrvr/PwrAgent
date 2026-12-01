@@ -173,20 +173,20 @@ function installPointerTracking(): void {
 }
 
 /**
- * Whether the pointer still rests on `target` where it is laid out now: it was
- * last over the target, and the target's current box still contains that
- * point. A target that moved out from under a stationary pointer no longer
- * has it, whatever hover event the browser has yet to send.
+ * Read the target's current rectangle if the pointer was last over the
+ * target and the rectangle still contains that point. A target can move
+ * out from under a stationary pointer before the browser sends a hover event.
  */
-function pointerRestsOn(target: HTMLElement): boolean {
+function readPointerRestingRect(target: HTMLElement): DOMRect | undefined {
   if (!lastPointer || !(lastPointer.over instanceof Node) || !target.contains(lastPointer.over)) {
-    return false;
+    return undefined;
   }
   const { x, y } = lastPointer.point;
-  const box = target.getBoundingClientRect();
-  return box.width > 0 && box.height > 0
-    && x >= box.left && x < box.left + box.width
-    && y >= box.top && y < box.top + box.height;
+  const rect = target.getBoundingClientRect();
+  const containsPointer = rect.width > 0 && rect.height > 0
+    && x >= rect.left && x < rect.left + rect.width
+    && y >= rect.top && y < rect.top + rect.height;
+  return containsPointer ? rect : undefined;
 }
 
 /** An `overflow` value that clips descendants. jsdom reports "" for unset. */
@@ -739,26 +739,12 @@ export function useViewportTooltip(options: {
   );
 
   /**
-   * Whether an enterable card's trigger still holds the operator: keyboard
-   * focus is on it, or the pointer rests on it where it now sits. The card is
-   * still about that trigger, so it follows it rather than closing — a
-   * keyboard user reading a chip's card loses nothing to a reflow above it.
-   */
-  const triggerHoldsOperator = useCallback((target: HTMLElement): boolean => {
-    if (!interactiveRef.current || !target.isConnected) return false;
-    if (!target.contains(document.activeElement) && !pointerRestsOn(target)) return false;
-    // A trigger scrolled out of its lane has nothing left to follow.
-    return anchorOnScreen(target, target.getBoundingClientRect());
-  }, []);
-
-  /**
    * Re-anchor to where the trigger sits now. The new rectangle is the
    * baseline the observers compare against, and the placement pass reads the
    * state's copy; the old position stays until it re-measures, so the card
    * moves rather than blinking.
    */
-  const followAnchor = useCallback((target: HTMLElement): void => {
-    const rect = target.getBoundingClientRect();
+  const followAnchor = useCallback((target: HTMLElement, rect: DOMRect): void => {
     // A scroll that left the trigger in place needs no new placement, and a
     // state write would rebuild every anchor observer once per scroll frame.
     const remembered = targetRectRef.current;
@@ -791,12 +777,19 @@ export function useViewportTooltip(options: {
       return;
     }
     const target = targetRef.current;
-    if (target && triggerHoldsOperator(target)) {
-      followAnchor(target);
-      return;
+    if (interactiveRef.current && target?.isConnected) {
+      // A focused or hovered trigger keeps its card while the trigger is
+      // still visible. Use the same live box for that check and re-anchoring.
+      const rect = target.contains(document.activeElement)
+        ? target.getBoundingClientRect()
+        : readPointerRestingRect(target);
+      if (rect && anchorOnScreen(target, rect)) {
+        followAnchor(target, rect);
+        return;
+      }
     }
     hide();
-  }, [cardHoldsOperator, followAnchor, hide, triggerHoldsOperator]);
+  }, [cardHoldsOperator, followAnchor, hide]);
 
   const rememberTarget = useCallback((target: HTMLElement): DOMRect | undefined => {
     if (!target.isConnected) {
