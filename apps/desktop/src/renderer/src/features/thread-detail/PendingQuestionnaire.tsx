@@ -1,6 +1,7 @@
 import {
   type ClipboardEvent,
   type DragEvent,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -28,6 +29,7 @@ import {
   goToPreviousQuestion,
   MAX_QUESTIONNAIRE_IMAGES,
   questionnaireImageCapacity,
+  questionnaireOptionsBlockedByScreenshots,
   questionnaireQuestionImages,
   removeQuestionnaireImage,
   toggleQuestionnaireOption,
@@ -125,6 +127,7 @@ export function resizeFreeformTextarea(element: HTMLTextAreaElement | null): voi
 }
 
 export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
+  const screenshotChoiceHintId = useId();
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
@@ -161,6 +164,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const canMoveNext = canAdvanceQuestionnaire(props.state) && !preparingImages;
   const canSubmit = canSubmitQuestionnaire(props.state) && !preparingImages;
   const questionImages = questionnaireQuestionImages(props.state);
+  const optionsBlockedByScreenshots = questionnaireOptionsBlockedByScreenshots(props.state);
   const sendsOnChoice = isLastQuestion && !question.multiSelect;
 
   const change = (
@@ -284,6 +288,11 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
 
       {question.options.length > 0 ? (
         <div className="transcript-questionnaire__options">
+          {optionsBlockedByScreenshots ? (
+            <p className="transcript-questionnaire__hint" id={screenshotChoiceHintId}>
+              Remove the screenshots to choose an option.
+            </p>
+          ) : null}
           {question.options.map((option) => {
             const selected = answer?.kind === "multi"
               ? answer.optionKeys.includes(option.key)
@@ -296,9 +305,9 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                 }`}
                 type="button"
                 aria-pressed={selected}
-                // A choice on the last question sends the answer at once, so
-                // it waits for a screenshot still preparing, as Submit does.
-                disabled={props.busy || (sendsOnChoice && preparingImages)}
+                aria-describedby={optionsBlockedByScreenshots ? screenshotChoiceHintId : undefined}
+                disabled={props.busy || optionsBlockedByScreenshots
+                  || (question.otherAnswerExclusive && preparingHere) || (sendsOnChoice && preparingImages)}
                 onClick={() => {
                   // A multi-select answer is done only when the operator
                   // says so, so a choice never moves on by itself.
@@ -308,7 +317,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                   }
                   if (isLastQuestion) {
                     const answered = answerQuestionnaireOption(props.state, option.key);
-                    void props.onSubmit(answered);
+                    if (answered !== props.state) void props.onSubmit(answered);
                     return;
                   }
 

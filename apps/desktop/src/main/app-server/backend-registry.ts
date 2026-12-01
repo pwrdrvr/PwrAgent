@@ -786,6 +786,7 @@ import {
 import {
   appendQuestionnaireAnswerImages,
   MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+  validateQuestionnaireAnswers,
 } from "./questionnaire-answer-images";
 import {
   PdfAttachmentStore,
@@ -18262,6 +18263,9 @@ export class DesktopBackendRegistry {
     notification: AppServerPendingRequestNotification,
   ): Promise<SubmitServerRequestRequest["response"]> {
     if (!params.answerImages?.length) {
+      if (notification.method === "item/tool/requestUserInput") {
+        validateQuestionnaireAnswers(notification as AppServerToolRequestUserInputNotification, params.response);
+      }
       return params.response;
     }
     if (notification.method !== "item/tool/requestUserInput") {
