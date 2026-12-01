@@ -217,6 +217,8 @@ type OpenStepsConfirmation = {
   /** The confirming button: what goes ahead. */
   label: string;
   startNewThread?: boolean;
+  /** Handler that must stay present for this confirmation to remain valid. */
+  requiresHandler?: "do_here" | "start_review";
   proceed: () => void;
 };
 
@@ -802,13 +804,20 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   const blocking = threadTodoBlockingItems(todo);
   const openSteps = blocking.length;
   const openStepsText = `${openSteps} ${threadTodoItemNoun(blocking)} still open.`;
+  const confirmationHandlerWithdrawn =
+    (confirmingSteps?.requiresHandler === "do_here" && !props.onDoHere)
+    || (confirmingSteps?.requiresHandler === "start_review" && !props.onStartReview);
   // Ticking the last step while the question is up answers it: the card
-  // goes back to its buttons instead of asking about "0 steps".
-  const stepsConfirmation = openSteps > 0 ? confirmingSteps : undefined;
+  // goes back to its buttons instead of asking about "0 steps". Likewise,
+  // locking the thread withdraws same-thread handlers so a stale confirmation
+  // cannot invoke them.
+  const stepsConfirmation = openSteps > 0 && !confirmationHandlerWithdrawn
+    ? confirmingSteps
+    : undefined;
   const confirmationRequiresUpdate = stepsConfirmation?.startNewThread === true && !canStartFromMessage;
   useEffect(() => {
-    if (openSteps === 0) setConfirmingSteps(undefined);
-  }, [openSteps]);
+    if (openSteps === 0 || confirmationHandlerWithdrawn) setConfirmingSteps(undefined);
+  }, [openSteps, confirmationHandlerWithdrawn]);
 
   // The click that asked unmounts with the buttons it sat among, so focus
   // moves to Cancel; when the question goes away and took focus with it,
@@ -1052,7 +1061,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
               className="button button--primary thread-todo-card__button"
               disabled={!props.onStartReview}
               onClick={() => completeCard(
-                { question: "Start the review anyway?", label: "Start review" },
+                { question: "Start the review anyway?", label: "Start review", requiresHandler: "start_review" },
                 (allowOpenItems) => props.onStartReview?.(todo, resolveOptions(allowOpenItems)),
               )}
             >
@@ -1177,7 +1186,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         }
         const doHere = props.onDoHere;
         const runHere = doHere ? () => completeCard(
-          { question: "Send it here anyway?", label: "Do it here" },
+          { question: "Send it here anyway?", label: "Do it here", requiresHandler: "do_here" },
           (allowOpenItems) => void doHere(todo, resolveOptions(allowOpenItems)),
         ) : undefined;
         if (runHere && !targetsOwnThread) {

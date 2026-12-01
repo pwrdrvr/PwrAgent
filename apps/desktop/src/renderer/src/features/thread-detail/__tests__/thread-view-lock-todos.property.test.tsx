@@ -350,4 +350,72 @@ describe("ThreadView lock + to-do card invariants", () => {
       { numRuns: 5 },
     );
   });
+
+  // Pinned counterexample 5: an inline open-steps confirmation opened while
+  // unlocked for "Do it here" or "Start review" must clear as soon as the
+  // thread locks, and stay cleared if the thread later unlocks.
+  it("clears an open-steps Do it here confirmation when the thread locks", () => {
+    const todoWithStep: ThreadTodo = {
+      ...makeTodo("send_message_self", "todo-open-step-here"),
+      items: [{ id: "step-1", text: "Confirm deploy", checked: false, prerequisite: true }],
+    };
+    const runSpy = vi.fn(async (entry: ThreadTodo) => entry);
+    const makeProps = (locked: boolean): Omit<ThreadViewProps, "terminals"> => ({
+      ...baseProps,
+      composerDisabled: locked,
+      selectedThread: makeThread(locked),
+      onSetThreadLock: async () => undefined,
+      threadTodos: makeTodosView([todoWithStep], runSpy),
+    });
+
+    const view = render(<ThreadView {...makeProps(false)} />);
+    const stack = view.container.querySelector<HTMLElement>(".thread-todo-stack")!;
+    const inStack = within(stack);
+
+    fireEvent.click(inStack.getByRole("button", { name: "Do it here" }));
+    expect(inStack.getByText(/Send it here anyway\?/i)).toBeInTheDocument();
+
+    // Lock the thread before the operator confirms.
+    view.rerender(<ThreadView {...makeProps(true)} />);
+    expect(inStack.queryByText(/Send it here anyway\?/i)).toBeNull();
+    expect(inStack.queryByRole("button", { name: "Do it here" })).toBeNull();
+    expect(inStack.getByRole("button", { name: "Send request" })).toBeDisabled();
+
+    // Unlocking later must not resurrect the cancelled confirmation.
+    view.rerender(<ThreadView {...makeProps(false)} />);
+    expect(inStack.queryByText(/Send it here anyway\?/i)).toBeNull();
+    expect(inStack.getByRole("button", { name: "Do it here" })).toBeEnabled();
+  });
+
+  it("clears an open-steps Start review confirmation when the thread locks", () => {
+    const todoWithStep: ThreadTodo = {
+      ...makeTodo("start_review", "todo-open-step-review"),
+      items: [{ id: "step-1", text: "Push latest commit", checked: false }],
+    };
+    const runSpy = vi.fn(async (entry: ThreadTodo) => entry);
+    const makeProps = (locked: boolean): Omit<ThreadViewProps, "terminals"> => ({
+      ...baseProps,
+      composerDisabled: locked,
+      selectedThread: makeThread(locked),
+      onSetThreadLock: async () => undefined,
+      threadTodos: makeTodosView([todoWithStep], runSpy),
+    });
+
+    const view = render(<ThreadView {...makeProps(false)} />);
+    const stack = view.container.querySelector<HTMLElement>(".thread-todo-stack")!;
+    const inStack = within(stack);
+
+    fireEvent.click(inStack.getByRole("button", { name: "Start review" }));
+    expect(inStack.getByText(/Start the review anyway\?/i)).toBeInTheDocument();
+
+    // Lock the thread before the operator confirms.
+    view.rerender(<ThreadView {...makeProps(true)} />);
+    expect(inStack.queryByText(/Start the review anyway\?/i)).toBeNull();
+    expect(inStack.getByRole("button", { name: "Start review" })).toBeDisabled();
+
+    // Unlocking later must not resurrect the cancelled confirmation.
+    view.rerender(<ThreadView {...makeProps(false)} />);
+    expect(inStack.queryByText(/Start the review anyway\?/i)).toBeNull();
+    expect(inStack.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
 });
