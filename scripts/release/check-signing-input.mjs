@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, posix, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as vm from "node:vm";
 
@@ -98,14 +98,33 @@ export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
   const manifest = resolve(sourceRoot, stage, "package.json");
   readFileSync(manifest);
   const require = createRequire(manifest);
-  for (const module of runtimeModules) {
-    try {
-      require(module);
-    } catch (error) {
-      throw new Error(
-        `${platform} signing input cannot load ${module} from the staged toolchain: ${error.message}`,
-      );
+  const root = realpathSync(sourceRoot);
+  // Node also searches ancestor node_modules and NODE_PATH. Keep the check
+  // inside the archive for both the entry points and their startup dependencies.
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const result = nextResolve(specifier, context);
+      if (result.url.startsWith("node:")) return result;
+      const target = realpathSync(fileURLToPath(result.url));
+      const fromRoot = relative(root, target);
+      if (fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) {
+        throw new Error(`${specifier} resolves outside the signing input: ${target}`);
+      }
+      return result;
+    },
+  });
+  try {
+    for (const module of runtimeModules) {
+      try {
+        require(module);
+      } catch (error) {
+        throw new Error(
+          `${platform} signing input cannot load ${module} from the staged toolchain: ${error.message}`,
+        );
+      }
     }
+  } finally {
+    hooks.deregister();
   }
   if (platform.startsWith("macos-")) {
     const pnpmStore = resolve(sourceRoot, "node_modules/.pnpm");
