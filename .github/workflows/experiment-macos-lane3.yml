@@ -1,0 +1,68 @@
+name: Experiment macOS unit lane 3
+on:
+  push:
+    branches: [experiment/macos-lane3-paired]
+permissions:
+  contents: read
+jobs:
+  paired:
+    name: ${{ matrix.pair }} / ${{ matrix.order }}
+    runs-on: macos-26
+    timeout-minutes: 42
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [first, second]
+        order: [baseline-first, merge-first]
+    steps:
+      - name: Turn off Spotlight indexing
+        continue-on-error: true
+        timeout-minutes: 2
+        run: sudo mdutil -a -i off
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pin both Git objects
+        id: commits
+        shell: bash
+        env:
+          PAIR: ${{ matrix.pair }}
+        run: |
+          if [[ "$PAIR" == first ]]; then
+            baseline=b552b9d57e39a7f1efb8e4007f80abd9a7fe8d32
+            merge=88cde44c57a8e7414d6372379972b477cc0844e4
+          else
+            baseline=9af8fec13f675a46c9d82aa13d032e368c625851
+            merge=5ead32b7153dfd994b2088e22d07f6bb53787085
+          fi
+          cp .github/experiments/macos-lane3/run.sh "$RUNNER_TEMP/macos-lane3.sh"
+          git fetch --no-tags origin "$baseline" "$merge"
+          test "$(git rev-parse "$merge^1")" = "$baseline"
+          git diff --stat "$baseline" "$merge"
+          git diff --quiet "$baseline" "$merge" -- pnpm-lock.yaml package.json pnpm-workspace.yaml .npmrc
+          git switch --detach "$baseline"
+          echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        timeout-minutes: 10
+        with:
+          node-version: "24.22.3"
+          cache-electron: "true"
+      - name: Select an Xcode with actool 26
+        id: xcode
+        uses: ./.github/actions/select-xcode-for-actool
+      - name: Run both checkouts on this runner
+        shell: bash
+        env:
+          BASELINE: ${{ steps.commits.outputs.baseline }}
+          MERGE: ${{ steps.commits.outputs.merge }}
+          ORDER: ${{ matrix.order }}
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+          PWRAGENT_REQUIRE_ACTOOL: "1"
+        run: bash "$RUNNER_TEMP/macos-lane3.sh"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lane3-${{ matrix.pair }}-${{ matrix.order }}
+          path: ${{ runner.temp }}/macos-lane3/
+          retention-days: 7
