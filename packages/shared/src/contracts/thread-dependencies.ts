@@ -8,7 +8,7 @@ export const THREAD_DEPENDENCIES_CHANNEL = "thread:dependencies";
  * only when the prerequisite thread, the operator, or an agent marks it done.
  */
 export const THREAD_DEPENDENCY_CONDITIONS = [
-  "turn_completed", "pr_attached", "ci_passed", "pr_merged", "marked_done", "compaction_completed", "ci_run", "local_file", "resource_checkout",
+  "turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "marked_done", "compaction_completed", "ci_run", "local_file", "resource_checkout",
   "merge_build",
 ] as const;
 
@@ -217,6 +217,7 @@ export const THREAD_DEPENDENCY_CONDITION_PHRASES: Readonly<Record<(typeof THREAD
   pr_attached: "has a reviewable PR",
   ci_passed: "passes CI",
   pr_merged: "is merged",
+  pr_terminal: "has a PR that merged or closed",
   marked_done: "is marked done",
   compaction_completed: "finishes compaction",
   ci_run: "reaches an approval gate, has a failed job, or finishes",
@@ -448,6 +449,15 @@ export type ManageThreadDependenciesResponse = {
   mergeHolds?: ThreadDependency[];
 };
 
+/** One parent's reassessment on a report or the same local child's PR ending. */
+export function isChildReportOrTerminalPrWait({ mode, conditions }: Pick<ThreadDependency, "mode" | "conditions">): boolean {
+  if (mode !== "any" || conditions.length !== 2) return false;
+  const report = conditions.find((condition) => condition.when === "marked_done");
+  const pr = conditions.find((condition) => condition.when === "pr_terminal");
+  return Boolean(report && pr && !report.target && !pr.target && report.subject === undefined
+    && report.backend === pr.backend && report.threadId === pr.threadId);
+}
+
 /** The first `marked_done` prerequisite still open, or the requested one. */
 export function threadDependencyMarkDoneIndex(dependency: Pick<ThreadDependency, "conditions" | "evidence">, requested?: number): number | undefined {
   const open = (index: number) => dependency.conditions[index]?.when === "marked_done"
@@ -468,6 +478,7 @@ export const INITIAL_THREAD_DEPENDENCY_CONDITIONS = [
   "pr_attached",
   "ci_passed",
   "pr_merged",
+  "pr_terminal",
   "merge_build",
   "marked_done",
   "ci_run",

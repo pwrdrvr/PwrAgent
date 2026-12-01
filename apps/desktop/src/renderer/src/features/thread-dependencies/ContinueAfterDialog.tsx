@@ -14,6 +14,7 @@ import {
   THREAD_DEPENDENCY_MAX_STEPS,
   THREAD_DEPENDENCY_STEP_MAX_LENGTH,
   THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH,
+  isChildReportOrTerminalPrWait,
   summarizeThreadDependencyCiRun,
   summarizeThreadDependencyMergeBuild,
   threadDependencyConditionName,
@@ -57,6 +58,7 @@ const CONDITIONS: readonly { value: When; label: string }[] = [
   { value: "pr_attached", label: "Has a reviewable PR" },
   { value: "ci_passed", label: "Passes CI" },
   { value: "pr_merged", label: "Is merged" },
+  { value: "pr_terminal", label: "Its PR merges or closes" },
   { value: "merge_build", label: "Merges and its merge build finishes" },
   { value: "marked_done", label: "Is marked done" },
 ];
@@ -65,6 +67,7 @@ const DEPENDENT_PHRASES: Record<When, string> = {
   pr_attached: "until it has a reviewable PR",
   ci_passed: "until it passes CI",
   pr_merged: "until it is merged",
+  pr_terminal: "until its PR merges or closes",
   marked_done: "until it is marked done",
   compaction_completed: "after its compaction finishes",
   // A CI run and a file marker name no prerequisite thread.
@@ -254,7 +257,7 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
   const waitsOnCi = rows.some((row) => row.when === "ci_passed");
   const waitsForDone = rows.some((row) => row.when === "marked_done");
   const recoversCompaction = rows[0]?.when === "compaction_completed";
-  const holdMerge = holdMergeChoice ?? waitsForDone;
+  const holdMerge = holdMergeChoice ?? (waitsForDone && !isChildReportOrTerminalPrWait({ mode, conditions: rows }));
   const reminds = deliver === "operator";
   const steps = reminds ? parseReminderSteps(continuation) : [];
   const stepsTooLong = steps.length > THREAD_DEPENDENCY_MAX_STEPS
@@ -492,6 +495,17 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
                     ) : (
                       <p className="thread-dependencies__hint">Its PR can be attached later.</p>
                     )}
+                    {row.when === "pr_terminal" && rows.length === 1 ? (
+                      <button
+                        className="context-list__action"
+                        disabled={busy}
+                        type="button"
+                        onClick={() => {
+                          setRows([row, { ...row, key: `${row.key}:done`, when: "marked_done", prUrl: "" }]);
+                          setMode("any");
+                        }}
+                      >Also wake when marked done</button>
+                    ) : null}
                   </div>
                 ))}
                 {rows.length > 1 ? (
@@ -696,7 +710,8 @@ export function ContinueAfterDialog({ thread, desktopApi, localInstanceId, retur
                         <span aria-hidden="true" className="thread-dependencies__mark thread-dependencies__mark--waiting" />
                         <span className="thread-dependencies__condition-head">
                           <DependencyThreadLink backend={dependent.backend} instanceId={dependentInstance} threadId={dependent.threadId} onNavigate={onClose} />
-                          {own ? <span className="thread-dependencies__when">{DEPENDENT_PHRASES[own.when]}</span> : null}
+                          {own ? <span className="thread-dependencies__when">{isChildReportOrTerminalPrWait(dependent)
+                            ? "until it is marked done or its PR merges or closes" : DEPENDENT_PHRASES[own.when]}</span> : null}
                         </span>
                         {wait ? (
                           <span className="context-list__actions">

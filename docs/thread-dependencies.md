@@ -145,6 +145,13 @@ an optional note. A finished turn, idle state, archive, or disconnection
 never marks it done. A peer's thread can only be `marked_done`; turn and PR
 milestones stay on the waiting thread's own instance.
 
+When supervising a local child investigation, register `mode: "any"` with
+`marked_done` and `pr_terminal` on that child. Ask the parent to read the
+child's report and verify outstanding work. One registration admits one
+reassessment whether the child reports first or its PR ends first. A strict
+sign-off stays on a separate `marked_done` wait, with its own merge hold if
+required.
+
 `holdMerge: true` refuses merging the waiting thread's PRs, and any PR
 attached to it, while the wait is waiting or ready. Merge cards and the
 `merge_pull_request` tool both check it just before the provider write.
@@ -305,6 +312,7 @@ idle consumer, because it starts no turn.
 | `pr_attached` | A reviewable primary-workspace PR exists. Drafts remain pending. |
 | `ci_passed` | Fresh status for the current head reports passing checks with no checks still running, no conflict, and no draft. A merge alone does not prove CI passed. |
 | `pr_merged` | The selected PR merged. Closure without merging reports failure. |
+| `pr_terminal` | The selected primary-workspace PR merged or closed without merging. Either event satisfies the condition and its evidence identifies which occurred. The observation survives a reopen while delivery waits. |
 | `marked_done` | Someone sent `mark_done` for this condition. Nothing else satisfies it. |
 | `ci_run` | The run reached a milestone in `ciRun.on`: `approval_gate`, `job_failed` or `finished` (all three when omitted). A finished run always ends the wait. See below. |
 | `merge_build` | The PR merged and every check on its merge commit, on the branch it merged into, finished. Any failed check fails it. May name the waiting thread itself. See [Merge builds](#merge-builds). |

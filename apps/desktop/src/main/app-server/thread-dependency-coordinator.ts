@@ -18,6 +18,7 @@ import type {
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import {
+  isChildReportOrTerminalPrWait,
   isRepairableDependencyFailure,
   isThreadDependencyLocalThreadCondition,
   THREAD_DEPENDENCY_CONDITIONS,
@@ -379,6 +380,7 @@ export class ThreadDependencyCoordinator {
       throw new Error("conditionIndex must be a prerequisite's position, from 0.");
     }
     const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
+    if (supervisoryWaitAlreadySatisfied(item, request.conditionIndex)) return;
     if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active.");
     const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
     if (index === undefined) throw new Error("This wait has no prerequisite left to mark done.");
@@ -391,7 +393,10 @@ export class ThreadDependencyCoordinator {
         ? item.evidence.map((entry) => JSON.stringify(entry.condition) === key ? marked : entry)
         : [...item.evidence, marked],
     });
-    if (!saved) throw new Error("This wait changed while it was being marked done. Try again.");
+    if (!saved) {
+      if (supervisoryWaitAlreadySatisfied(this.options.store.get(request.backend, request.threadId, request.dependencyId), request.conditionIndex)) return;
+      throw new Error("This wait changed while it was being marked done. Try again.");
+    }
     await this.evaluate(saved);
   }
 
@@ -769,7 +774,7 @@ export class ThreadDependencyCoordinator {
       for (const item of this.options.store.active()) {
         if (item.status === "ready" && item.conditions.some((condition) => condition.ciRun)) {
           await this.evaluate(item);
-        } else if (item.conditions.some((condition) => ["pr_attached", "ci_passed", "pr_merged", "merge_build"].includes(condition.when))
+        } else if (item.conditions.some(isPrDependencyCondition)
           && (!observed || item.conditions.some((condition) => named(condition.prUrl))
             || item.evidence.some((entry) => named(entry.prUrl)))) await this.evaluate(item);
       }
@@ -845,6 +850,11 @@ export class ThreadDependencyCoordinator {
       }
       if (condition.when === "ci_run") {
         evidence.push(evaluateCiRunCondition(condition, condition.ciRun ? this.ciRuns.get(condition.ciRun.url) : undefined, previous, this.now()));
+        continue;
+      }
+      // A close is an event: reopening the PR while delivery is held cannot erase it.
+      if (condition.when === "pr_terminal" && previous?.state === "satisfied") {
+        evidence.push(previous);
         continue;
       }
       // A merge build that reported is final: the wait is one-shot.
@@ -1119,6 +1129,14 @@ class LostDependencyClaim extends Error {}
 /** The slowest steady check cadence: an unchanged check is announced no more often. */
 const CI_RUN_ANNOUNCE_MS = 120_000;
 
+/** The same child's report can race its PR event, including across owners sharing the store. */
+function supervisoryWaitAlreadySatisfied(item: ThreadDependency | undefined, requestedIndex?: number): boolean {
+  return Boolean(item && item.status !== "cancelled" && item.status !== "dismissed"
+    && isChildReportOrTerminalPrWait(item)
+    && (requestedIndex === undefined || item.conditions[requestedIndex]?.when === "marked_done")
+    && item.evidence.some((entry) => entry.state === "satisfied"));
+}
+
 function isPendingResourceCheckout(item: ThreadDependency): boolean {
   return (item.status === "waiting" || item.status === "ready") && item.conditions[0]?.resourceCheckout !== undefined;
 }
@@ -1294,6 +1312,12 @@ export function supersedesRegistration(existing: ThreadDependency, candidate: Th
   return later;
 }
 
+/** A prerequisite that waits on a PR, so it needs background PR polling. */
+export function isPrDependencyCondition(condition: Pick<ThreadDependencyCondition, "when">): boolean {
+  return condition.when === "pr_attached" || condition.when === "ci_passed"
+    || condition.when === "pr_merged" || condition.when === "pr_terminal" || condition.when === "merge_build";
+}
+
 export function evaluateCondition(condition: ThreadDependencyCondition, snapshot: DependencyThreadSnapshot, now: number, turn?: AppServerThreadTurnMetadata,
   canonicalizePrUrl: (url: string) => string = (url) => url): ThreadDependencyEvidence {
   const result = (state: ThreadDependencyEvidence["state"], reason: string, pr?: PrSummary): ThreadDependencyEvidence => ({
@@ -1314,7 +1338,11 @@ export function evaluateCondition(condition: ThreadDependencyCondition, snapshot
   if (condition.when === "ci_passed" && !merged
     && (!pr.headSha || now - fetchedAt > CURRENT_STATUS_MAX_AGE_MS || fetchedAt > now)) return result("waiting", "Waiting for fresh CI status for the current head", pr);
   if (condition.headSha && pr.headSha !== condition.headSha) return result("failed", "The pinned PR head was superseded", pr);
-  if (pr.lifecycleState === "closed" || pr.state === "closed") return result("failed", "PR closed without merging", pr);
+  if (condition.when === "pr_terminal" && merged) return result("satisfied", "PR merged", pr);
+  if (pr.lifecycleState === "closed" || pr.state === "closed") {
+    return result(condition.when === "pr_terminal" ? "satisfied" : "failed", "PR closed without merging", pr);
+  }
+  if (condition.when === "pr_terminal") return result("waiting", "Waiting for PR to merge or close", pr);
   if (condition.when === "pr_attached") {
     return result(pr.reviewState === "draft" || pr.state === "draft" ? "waiting" : "satisfied", pr.reviewState === "draft" || pr.state === "draft" ? "PR is still a draft" : "Reviewable PR attached", pr);
   }
@@ -1382,6 +1410,7 @@ const MET_PHRASES: Record<ThreadDependencyCondition["when"], string> = {
   pr_attached: "has a reviewable PR",
   ci_passed: "passed CI",
   pr_merged: "merged",
+  pr_terminal: "merged or closed",
   marked_done: "done",
   compaction_completed: "finished compaction",
   ci_run: "reached its milestone",
@@ -1426,7 +1455,7 @@ export function buildDependencyTodo(item: ThreadDependency): DependencyTodoCard 
   const summary = shown.length > 2
     ? `${shown.length} prerequisites ${success ? "met" : "failed"}`
     : shown.map((entry) => success
-      ? entry.condition.ciRun || entry.condition.when === "merge_build" ? `${prerequisiteLabel(entry)}: ${entry.reason}` : `${prerequisiteLabel(entry)} ${MET_PHRASES[entry.condition.when]}`
+      ? entry.condition.ciRun || entry.condition.when === "merge_build" || entry.condition.when === "pr_terminal" ? `${prerequisiteLabel(entry)}: ${entry.reason}` : `${prerequisiteLabel(entry)} ${MET_PHRASES[entry.condition.when]}`
       : `${prerequisiteLabel(entry)} failed: ${entry.reason}`).join(success ? " and " : "; ");
   const continuation = item.continuation?.trim();
   // With steps, the title names the first and the card lists them all.

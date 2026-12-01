@@ -385,6 +385,24 @@ describe("Continue After dialog", () => {
     }));
   });
 
+  it("registers one reassessment for a child report or its PR ending", async () => {
+    const manage = vi.fn(async (_request: ManageThreadDependenciesRequest) => ({ dependencies: [] }));
+    renderDialog(searchingApi(manage, [target]));
+    await pick("Foundation");
+    chooseSelectOption(screen.getByRole("combobox", { name: "Continue when Foundation" }), "Its PR merges or closes");
+    fireEvent.click(screen.getByRole("button", { name: "Also wake when marked done" }));
+    fireEvent.change(instructions(), { target: { value: "Review the child report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({
+      action: "create", backend: "codex", threadId: "waiting", mode: "any", onFailure: "wait",
+      conditions: [
+        { backend: "codex", threadId: "foundation", when: "pr_terminal", title: "Foundation" },
+        { backend: "codex", threadId: "foundation", when: "marked_done", title: "Foundation" },
+      ],
+      continuation: "Review the child report",
+    }));
+  });
+
   it("leaves merging alone when the operator unticks the hold", async () => {
     const manage = vi.fn(async (_request: ManageThreadDependenciesRequest) => ({ dependencies: [] }));
     renderDialog(searchingApi(manage, [target]));
