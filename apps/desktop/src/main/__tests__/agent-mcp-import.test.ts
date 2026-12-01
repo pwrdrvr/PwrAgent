@@ -1,0 +1,561 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { McpConnectionRecord } from "@pwragent/shared/contracts/mcp-connections";
+import {
+  buildAgentMcpConfigSources,
+  parseMcpServersToml,
+  resolveAgentMcpCopyRequest,
+  scanAgentMcpConfigs,
+} from "../mcp-connections/agent-mcp-import";
+import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
+import { McpStdioSecretVault, type McpStdioSecretSettings } from "../mcp-connections/mcp-stdio-secret-vault";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "pwragent-agent-mcp-import-"): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function createMemorySecretSettings(): McpStdioSecretSettings {
+  let stored: string | undefined;
+  return {
+    resolveMcpStdioConnectionSecrets: async () => stored,
+    saveMcpStdioConnectionSecrets: async (value: string) => {
+      stored = value;
+    },
+    clearMcpStdioConnectionSecrets: async () => {
+      stored = undefined;
+    },
+  };
+}
+
+describe("agent-mcp-import", () => {
+  it("discovers servers across Claude Code, Codex, Cursor, Gemini, Grok, and VS Code while strictly redacting all secrets", async () => {
+    const homeDir = await makeTempDir("pwragent-import-home-");
+    const projectDir = await makeTempDir("pwragent-import-project-");
+    const codexHome = path.join(homeDir, ".codex");
+
+    const claudeSecret = ["ghp", "claudeSuperSecretToken987654321"].join("_");
+    const codexSecret = ["sk", "ant", "codexSuperSecretToken123456"].join("-");
+    const cursorSecret = ["lin", "api", "cursorSecretToken555555555"].join("_");
+    const geminiSecret = ["xoxb", "1234567890", "geminiSecretToken"].join("-");
+    const ipcToken = "ipc-local-session-secret-token-777";
+
+    // Write external CLI configs (including unrelated auth/token fields that must never leak)
+    const claudePath = path.join(homeDir, ".claude.json");
+    const claudeRaw = JSON.stringify({
+      oauthAccount: { accessToken: "MUST_NEVER_BE_READ_OAUTH_TOKEN" },
+      mcpServers: {
+        github: {
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-github"],
+          env: {
+            GITHUB_TOKEN: claudeSecret,
+            LOG_LEVEL: "info",
+          },
+        },
+      },
+    }, null, 2);
+    await writeFile(claudePath, claudeRaw, "utf8");
+
+    await mkdir(codexHome, { recursive: true });
+    const codexConfigPath = path.join(codexHome, "config.toml");
+    const codexRaw = [
+      'model = "gpt-5.4"',
+      "",
+      "[mcp_servers.context7]",
+      'command = "npx"',
+      'args = ["-y", "@upstash/context7-mcp"]',
+      "",
+      "[mcp_servers.context7.env]",
+      `UPSTASH_API_KEY = "${codexSecret}"`,
+      'REGION = "us-east"',
+      "",
+      '[mcp_servers."my.remote"]',
+      'url = "https://mcp.example.com/mcp"',
+      "",
+    ].join("\n");
+    await writeFile(codexConfigPath, codexRaw, "utf8");
+
+    // Place a decoy Codex auth file with 0o000 permissions — scanner must never touch it.
+    const decoyAuth = path.join(codexHome, "auth.json");
+    await writeFile(decoyAuth, '{"token":"DO_NOT_OPEN"}', "utf8");
+    if (process.platform !== "win32") await chmod(decoyAuth, 0o000);
+
+    await mkdir(path.join(homeDir, ".cursor"), { recursive: true });
+    const cursorPath = path.join(homeDir, ".cursor", "mcp.json");
+    const cursorRaw = JSON.stringify({
+      mcpServers: {
+        linear: {
+          url: "unix:///tmp/linear-local.sock/mcp",
+          headers: {
+            Authorization: `Bearer ${ipcToken}`,
+            "X-Client": "cursor",
+          },
+        },
+        sentry: {
+          command: "uvx",
+          args: ["mcp-server-sentry"],
+          env: { SENTRY_AUTH_TOKEN: cursorSecret },
+        },
+      },
+    });
+    await writeFile(cursorPath, cursorRaw, "utf8");
+
+    await mkdir(path.join(homeDir, ".gemini"), { recursive: true });
+    const geminiPath = path.join(homeDir, ".gemini", "settings.json");
+    await writeFile(
+      geminiPath,
+      JSON.stringify({
+        mcpServers: {
+          slack: {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-slack"],
+            env: { SLACK_BOT_TOKEN: geminiSecret },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    await mkdir(path.join(projectDir, ".vscode"), { recursive: true });
+    const vscodePath = path.join(projectDir, ".vscode", "mcp.json");
+    const vscodeRaw = JSON.stringify({
+      servers: {
+        postgres: {
+          command: "npx",
+          args: ["-y", "@modelcontextprotocol/server-postgres"],
+          env: { PGPASSWORD: "YOUR_PASSWORD" },
+        },
+      },
+    });
+    await writeFile(vscodePath, vscodeRaw, "utf8");
+
+    // Lock files read-only on POSIX to prove zero writes happen
+    if (process.platform !== "win32") {
+      await chmod(claudePath, 0o444);
+      await chmod(codexConfigPath, 0o444);
+      await chmod(cursorPath, 0o444);
+      await chmod(vscodePath, 0o444);
+    }
+
+    const result = await scanAgentMcpConfigs({
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+      projectDirectories: [projectDir],
+      existingConnections: [],
+    });
+
+    // Strict redaction: NONE of the secret values or decoy auth values may appear anywhere in the IPC response.
+    const serialized = JSON.stringify(result);
+    for (const forbidden of [
+      claudeSecret,
+      codexSecret,
+      cursorSecret,
+      geminiSecret,
+      ipcToken,
+      "MUST_NEVER_BE_READ_OAUTH_TOKEN",
+      "DO_NOT_OPEN",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    expect(result.candidates).toHaveLength(7);
+    const byName = new Map(result.candidates.map((c) => [`${c.sourceId}:${c.serverName}`, c]));
+
+    const claudeGithub = byName.get("claude_code:github");
+    expect(claudeGithub).toMatchObject({
+      kind: "stdio",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-github"],
+      secretCount: 1,
+      hasPlaceholders: false,
+      canDirectImport: true,
+      conflict: "none",
+    });
+    expect(claudeGithub?.env).toEqual([
+      { name: "GITHUB_TOKEN", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "LOG_LEVEL", secret: false, value: "info", hasValue: true, placeholder: false },
+    ]);
+
+    const codexContext7 = byName.get("codex:context7");
+    expect(codexContext7).toMatchObject({
+      kind: "stdio",
+      command: "npx",
+      args: ["-y", "@upstash/context7-mcp"],
+      secretCount: 1,
+      canDirectImport: true,
+    });
+    expect(codexContext7?.env).toEqual([
+      { name: "UPSTASH_API_KEY", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "REGION", secret: false, value: "us-east", hasValue: true, placeholder: false },
+    ]);
+
+    const cursorLinear = byName.get("cursor:linear");
+    expect(cursorLinear).toMatchObject({
+      kind: "remote",
+      transport: "ipc",
+      serverUrl: "unix:///tmp/linear-local.sock/mcp",
+      secretCount: 1,
+      canDirectImport: true,
+    });
+
+    const vscodePg = byName.get("vscode:postgres");
+    expect(vscodePg).toMatchObject({
+      scope: "project",
+      hasPlaceholders: true,
+      secretCount: 1,
+    });
+
+    // Main-process copy transfers real secrets directly into McpStdioSecretVault while config.toml stays secret-free.
+    const copyReq = await resolveAgentMcpCopyRequest(claudeGithub!.importId, {
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+      projectDirectories: [projectDir],
+    });
+    expect(copyReq.stdio).toBeDefined();
+    const secretEntry = copyReq.stdio?.env.find((e) => e.name === "GITHUB_TOKEN");
+    expect(secretEntry).toEqual({ name: "GITHUB_TOKEN", secret: true, value: claudeSecret });
+
+    // Persist into real McpConnectionRegistry + McpStdioSecretVault and prove zero secret leakage into config.toml
+    const pwrConfigDir = await makeTempDir("pwragent-config-");
+    const pwrConfigPath = path.join(pwrConfigDir, "config.toml");
+    const registry = new McpConnectionRegistry({ configPath: pwrConfigPath });
+    const vault = new McpStdioSecretVault({ settings: createMemorySecretSettings() });
+
+    const created = registry.createStdio({
+      displayName: copyReq.displayName,
+      launch: {
+        command: "/usr/local/bin/npx",
+        args: copyReq.stdio!.args,
+        env: copyReq.stdio!.env.map((e) =>
+          e.secret ? { name: e.name, secret: true } : { name: e.name, secret: false, value: e.value ?? "" },
+        ),
+      },
+    });
+    await vault.write(created.id, { GITHUB_TOKEN: claudeSecret });
+
+    const writtenToml = await readFile(pwrConfigPath, "utf8");
+    expect(writtenToml).not.toContain(claudeSecret);
+    expect(writtenToml).toContain("GITHUB_TOKEN");
+    expect(await vault.read(created.id)).toEqual({ GITHUB_TOKEN: claudeSecret });
+
+    // Verify IPC bearer token is transferred on main-process copy for IPC URLs
+    const ipcCopyReq = await resolveAgentMcpCopyRequest(cursorLinear!.importId, {
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+      projectDirectories: [projectDir],
+    });
+    expect(ipcCopyReq).toEqual({
+      displayName: "linear",
+      serverUrl: "unix:///tmp/linear-local.sock/mcp",
+      ipcBearerToken: ipcToken,
+    });
+
+    // Verify external files are byte-for-byte untouched
+    expect(await readFile(claudePath, "utf8")).toBe(claudeRaw);
+    expect(await readFile(codexConfigPath, "utf8")).toBe(codexRaw);
+    expect(await readFile(cursorPath, "utf8")).toBe(cursorRaw);
+    expect(await readFile(vscodePath, "utf8")).toBe(vscodeRaw);
+
+    if (process.platform !== "win32") await chmod(decoyAuth, 0o600);
+  });
+
+  it("detects exact duplicates and name collisions against existing PwrAgent connections", async () => {
+    const homeDir = await makeTempDir("pwragent-import-collisions-");
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          linear: { url: "https://mcp.linear.app/mcp" },
+          filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"] },
+          custom: { url: "https://other.example.com/mcp" },
+        },
+      }),
+      "utf8",
+    );
+
+    const existing: McpConnectionRecord[] = [
+      {
+        id: "linear",
+        displayName: "Linear",
+        serverUrl: "https://mcp.linear.app/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "files",
+        displayName: "Files",
+        serverUrl: "stdio:files",
+        authMode: "none",
+        kind: "stdio",
+        stdio: {
+          command: "/opt/homebrew/bin/npx",
+          args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+          env: [],
+        },
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "custom",
+        displayName: "Custom",
+        serverUrl: "https://existing.example.com/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const result = await scanAgentMcpConfigs({
+      homeDir,
+      env: {},
+      platform: "darwin",
+      existingConnections: existing,
+    });
+
+    const byName = new Map(result.candidates.map((c) => [c.serverName, c]));
+    expect(byName.get("linear")).toMatchObject({
+      conflict: "duplicate",
+      existingConnectionId: "linear",
+      existingConnectionName: "Linear",
+      canDirectImport: false,
+    });
+    expect(byName.get("filesystem")).toMatchObject({
+      conflict: "duplicate",
+      existingConnectionId: "files",
+      existingConnectionName: "Files",
+      canDirectImport: false,
+    });
+    expect(byName.get("custom")).toMatchObject({
+      conflict: "name_collision",
+      existingConnectionId: "custom",
+      suggestedName: "custom (Claude Code)",
+      canDirectImport: true,
+    });
+  });
+
+  it("handles malformed and missing external files gracefully without blocking valid sources", async () => {
+    const homeDir = await makeTempDir("pwragent-import-malformed-");
+    await writeFile(path.join(homeDir, ".claude.json"), "{ invalid json !!!", "utf8");
+    await mkdir(path.join(homeDir, ".cursor"), { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { ok: { url: "https://mcp.ok.example/mcp" } } }),
+      "utf8",
+    );
+
+    const result = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "darwin" });
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0]?.serverName).toBe("ok");
+    expect(result.warnings.some((w) => w.includes(".claude.json"))).toBe(true);
+  });
+
+  it("parses Codex TOML mcp_servers tables including inline tables, quoted keys, and multiline arrays", () => {
+    const toml = [
+      "[auth]",
+      'token = "ignored-section"',
+      "",
+      "[mcp_servers.fetch]",
+      'command = "uvx"',
+      "args = [",
+      '  "mcp-server-fetch",',
+      '  "--user-agent=test",',
+      "]",
+      'env = { API_KEY = "sk-1234567890abcdef", DEBUG = "true" }',
+      "",
+      '[mcp_servers."dotted.name"]',
+      'url = "https://mcp.example.com/sse"',
+      "enabled = false",
+      "",
+      '[mcp_servers."dotted.name".http_headers]',
+      '"X-Api-Key" = "secret-val"',
+    ].join("\n");
+
+    const parsed = parseMcpServersToml(toml);
+    expect(Object.keys(parsed)).toEqual(["fetch", "dotted.name"]);
+    expect(parsed.fetch).toMatchObject({
+      command: "uvx",
+      args: ["mcp-server-fetch", "--user-agent=test"],
+      env: { API_KEY: "sk-1234567890abcdef", DEBUG: "true" },
+    });
+    expect(parsed["dotted.name"]).toMatchObject({
+      url: "https://mcp.example.com/sse",
+      enabled: false,
+      http_headers: { "X-Api-Key": "secret-val" },
+    });
+  });
+
+  it("never includes auth, credential, or foreign session/database files in allowlisted config sources", () => {
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      const sources = buildAgentMcpConfigSources({
+        homeDir: "/Users/operator",
+        env: { CODEX_HOME: "/Users/operator/.codex", APPDATA: "C:\\Users\\operator\\AppData\\Roaming" },
+        platform,
+        projectDirectories: ["/Users/operator/work/repo"],
+      });
+      for (const source of sources) {
+        expect(source.configPath).not.toMatch(/auth\.json|credentials|oauth|sessions|history|rollout|\.db$|sqlite|\.jsonl$/i);
+      }
+    }
+  });
+
+  it("counts only IPC bearer tokens (not discarded HTTP headers) in remote secretCount", async () => {
+    const homeDir = await makeTempDir("pwragent-import-remote-secrets-");
+    const httpBearer = ["sk", "live", "discardedHttpHeader123456"].join("-");
+    const ipcBearer = "ipc-only-vault-token-999";
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          remoteHttps: {
+            url: "https://mcp.example.com/mcp",
+            headers: { Authorization: `Bearer ${httpBearer}` },
+          },
+          localIpc: {
+            url: "unix:///tmp/local.sock/mcp",
+            headers: { Authorization: `Bearer ${ipcBearer}` },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "darwin" });
+    expect(JSON.stringify(scan)).not.toContain(httpBearer);
+    expect(JSON.stringify(scan)).not.toContain(ipcBearer);
+
+    const byName = new Map(scan.candidates.map((c) => [c.serverName, c]));
+    expect(byName.get("remoteHttps")?.secretCount).toBe(0);
+    expect(byName.get("localIpc")?.secretCount).toBe(1);
+  });
+
+  it("parses Codex TOML dotted keys (env.KEY, http_headers.KEY) and surfaces env_vars/env_http_headers warnings", async () => {
+    const homeDir = await makeTempDir("pwragent-import-toml-dotted-");
+    const codexHome = path.join(homeDir, ".codex");
+    await mkdir(codexHome, { recursive: true });
+    const secret = ["ghp", "codexDottedEnvSecret123456"].join("_");
+    const authVal = "Bearer codex-dotted-header-secret";
+
+    await writeFile(
+      path.join(codexHome, "config.toml"),
+      [
+        "[mcp_servers.dotted_stdio]",
+        'command = "npx"',
+        'args = ["-y", "@org/dotted"]',
+        `env.GITHUB_TOKEN = "${secret}"`,
+        'env.LOG_LEVEL = "debug"',
+        'env_vars = ["AWS_PROFILE"]',
+        "",
+        "[mcp_servers.dotted_remote]",
+        'url = "https://mcp.example.com/mcp"',
+        `http_headers.Authorization = "${authVal}"`,
+        "",
+        "[mcp_servers.dotted_remote.env_http_headers]",
+        '"X-Api-Key" = "MY_API_KEY"',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: { CODEX_HOME: codexHome }, platform: "darwin" });
+    expect(JSON.stringify(scan)).not.toContain(secret);
+    expect(JSON.stringify(scan)).not.toContain(authVal);
+
+    const byName = new Map(scan.candidates.map((c) => [c.serverName, c]));
+    const stdio = byName.get("dotted_stdio");
+    expect(stdio?.secretCount).toBe(1);
+    expect(stdio?.env).toEqual([
+      { name: "GITHUB_TOKEN", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "LOG_LEVEL", secret: false, value: "debug", hasValue: true, placeholder: false },
+    ]);
+    expect(stdio?.warnings.some((w) => /env_vars.*AWS_PROFILE/.test(w))).toBe(true);
+
+    const remote = byName.get("dotted_remote");
+    expect(remote?.secretCount).toBe(0);
+    expect(remote?.headers).toEqual([
+      { name: "Authorization", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+    ]);
+    expect(remote?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
+
+    const copyReq = await resolveAgentMcpCopyRequest(stdio!.importId, {
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+    });
+    expect(copyReq.stdio?.env.find((e) => e.name === "GITHUB_TOKEN")).toEqual({
+      name: "GITHUB_TOKEN",
+      secret: true,
+      value: secret,
+    });
+  });
+
+  it("rejects copying duplicate remote or stdio servers in resolveAgentMcpCopyRequest", async () => {
+    const homeDir = await makeTempDir("pwragent-import-dup-guard-");
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          linear: { url: "https://mcp.linear.app/mcp" },
+          fetch: { command: "uvx", args: ["mcp-server-fetch"] },
+        },
+      }),
+      "utf8",
+    );
+
+    const existing: McpConnectionRecord[] = [
+      {
+        id: "linear",
+        displayName: "Linear",
+        serverUrl: "https://mcp.linear.app/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "fetch",
+        displayName: "Fetch",
+        serverUrl: "stdio:fetch",
+        authMode: "none",
+        kind: "stdio",
+        stdio: { command: "/opt/homebrew/bin/uvx", args: ["mcp-server-fetch"], env: [] },
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "darwin", existingConnections: existing });
+    for (const candidate of scan.candidates) {
+      await expect(
+        resolveAgentMcpCopyRequest(candidate.importId, {
+          homeDir,
+          env: {},
+          platform: "darwin",
+          existingConnections: existing,
+        }),
+      ).rejects.toThrow(/already configured in PwrAgent/i);
+    }
+  });
+});

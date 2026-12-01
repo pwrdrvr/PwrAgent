@@ -10,6 +10,7 @@ import {
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type {
+  AgentMcpImportCandidate,
   McpConnectionSetupState,
   McpConnectionStatus,
   McpConnectionToolApproval,
@@ -19,6 +20,7 @@ import type {
   PwrGitConnectionStatus,
   TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
+import type { ParsedMcpConnectionDraft } from "@pwragent/shared/mcp-paste-parser";
 import type {
   InspectGithubMcpSetupResponse,
   TestGithubMcpConnectionResponse,
@@ -55,12 +57,20 @@ import {
   LocalCommandWhereItRuns,
   emptyLocalCommandDraft,
   localCommandDraftFromCommandLine,
+  localCommandDraftFromImportPreview,
   localCommandDraftFromLaunch,
+  localCommandDraftFromParsedStdio,
   localCommandDraftReady,
   localCommandLaunchInput,
   localCommandTestAllowsAddAnyway,
   type LocalCommandDraft,
 } from "./LocalCommandConnectionForm";
+import {
+  McpQuickPasteZone,
+  type QuickPasteBatchItem,
+  type QuickPasteBatchResult,
+} from "./McpQuickPasteZone";
+import { AgentMcpImportView } from "./AgentMcpImportView";
 import {
   countMcpServerHealth,
   describeManagedMcpConnectionTools,
@@ -145,9 +155,10 @@ type ConnectionAddKind = "remote" | "local";
 
 /**
  * Which page of the plugin store is open: the catalog of known servers,
- * GitHub's or Sandboxer's setup, or the custom-server form.
+ * GitHub's or Sandboxer's setup, the custom-server form, or read-only agent
+ * CLI import.
  */
-type PluginStoreView = "catalog" | "github" | "sandboxer" | "custom";
+type PluginStoreView = "catalog" | "github" | "sandboxer" | "custom" | "import";
 
 /** One line on what each PwrSuite app gives an agent, for its suggestion and tile. */
 const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
@@ -1358,7 +1369,7 @@ export function PluginsSettings(props: {
   useEffect(() => {
     if (storeView === undefined || storeView === "github") return;
     pluginStoreDialogRef.current
-      ?.querySelector<HTMLElement>(".plugin-store__body button:not(:disabled), .plugin-store__body input")
+      ?.querySelector<HTMLElement>(".plugin-store__body textarea, .plugin-store__body button:not(:disabled), .plugin-store__body input")
       ?.focus();
   }, [pluginStoreDialogRef, storeView]);
 
@@ -1952,6 +1963,109 @@ export function PluginsSettings(props: {
     />
   );
 
+  const applyQuickPasteDraft = (draft: ParsedMcpConnectionDraft) => {
+    setConnectionNotice(undefined);
+    setConnectionName(draft.suggestedName);
+    if (draft.kind === "remote") {
+      setConnectionAddKind("remote");
+      setConnectionUrl(draft.serverUrl);
+      setIpcBearerToken(draft.ipcBearerToken ?? "");
+      setProbe(undefined);
+    } else {
+      setConnectionAddKind("local");
+      setLocalDraft(localCommandDraftFromParsedStdio(draft));
+      setLocalTest(undefined);
+    }
+  };
+
+  const batchCreatePastedDrafts = async (
+    items: QuickPasteBatchItem[],
+  ): Promise<QuickPasteBatchResult> => {
+    const createApi = props.desktopApi?.createMcpConnection;
+    if (!createApi || connectionPendingRef.current) {
+      return {
+        added: [],
+        addedIndices: [],
+        failed: items.map(({ index, draft }) => ({
+          index,
+          name: draft.suggestedName,
+          error: !createApi
+            ? "Adding MCP connections is unavailable in this build."
+            : "Another connection change is already in progress.",
+        })),
+      };
+    }
+    setConnectionPending({ kind: "create" });
+    const added: string[] = [];
+    const addedIndices: number[] = [];
+    const failed: Array<{ index: number; name: string; error: string }> = [];
+    try {
+      for (const { index, draft } of items) {
+        try {
+          if (draft.kind === "remote") {
+            await createApi({
+              displayName: draft.suggestedName,
+              serverUrl: draft.serverUrl,
+              ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
+            });
+          } else {
+            await createApi({
+              displayName: draft.suggestedName,
+              stdio: {
+                command: draft.command,
+                args: draft.args,
+                ...(draft.cwd ? { cwd: draft.cwd } : {}),
+                env: draft.env.map((entry) => ({
+                  name: entry.name,
+                  secret: entry.secret,
+                  value: entry.value,
+                })),
+              },
+            });
+          }
+          added.push(draft.suggestedName);
+          addedIndices.push(index);
+        } catch (error) {
+          failed.push({
+            index,
+            name: draft.suggestedName,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (added.length > 0) {
+        await loadConnections();
+        setConnectionNotice({
+          kind: "success",
+          text: added.length === 1
+            ? `${added[0]} was added.`
+            : `Added ${added.length} MCP connections: ${added.join(", ")}.`,
+        });
+      }
+      return { added, addedIndices, failed };
+    } finally {
+      setConnectionPending(undefined);
+    }
+  };
+
+  const openCustomFromImportCandidate = (candidate: AgentMcpImportCandidate) => {
+    setConnectionNotice(undefined);
+    setConnectionName(candidate.suggestedName);
+    if (candidate.kind === "remote") {
+      setConnectionAddKind("remote");
+      setConnectionUrl(candidate.serverUrl ?? "");
+      setIpcBearerToken("");
+      setProbe(undefined);
+    } else {
+      setConnectionAddKind("local");
+      setLocalDraft(localCommandDraftFromImportPreview(candidate));
+      setLocalTest(undefined);
+    }
+    setStoreView("custom");
+  };
+
+  const agentImportAvailable = Boolean(props.desktopApi?.scanAgentMcpConfigs);
+
   const githubAvailable = Boolean(props.desktopApi?.testGithubMcpConnection);
   const githubConnections = connections.filter((connection) => connection.kind === "github");
   const connectionOrder = orderManagedMcpConnections(connections);
@@ -2202,14 +2316,26 @@ export function PluginsSettings(props: {
                   : `${installedConnections.length} connections`}
               </span>
             )}
-            <button
-              className="button button--secondary settings-mcp-bar__action"
-              disabled={Boolean(connectionPending)}
-              type="button"
-              onClick={() => openPluginStore()}
-            >
-              Plugin store
-            </button>
+            <div className="settings-mcp-bar__actions">
+              {agentImportAvailable ? (
+                <button
+                  className="button button--ghost"
+                  disabled={Boolean(connectionPending)}
+                  type="button"
+                  onClick={() => openPluginStore("import")}
+                >
+                  Import from Agent CLIs
+                </button>
+              ) : null}
+              <button
+                className="button button--secondary settings-mcp-bar__action"
+                disabled={Boolean(connectionPending)}
+                type="button"
+                onClick={() => openPluginStore()}
+              >
+                Plugin store
+              </button>
+            </div>
           </div>
           {connectionsLoading ? (
             <p className="settings-empty">Loading connections...</p>
@@ -2468,7 +2594,9 @@ export function PluginsSettings(props: {
                   ? "GitHub"
                   : storeView === "sandboxer"
                     ? "Sandboxer"
-                    : storeView === "custom" ? "Custom server" : "Plugin store"}
+                    : storeView === "import"
+                      ? "Import from Agent CLIs"
+                      : storeView === "custom" ? "Custom server" : "Plugin store"}
               </h2>
               <button
                 className="button button--ghost plugin-store__close"
@@ -2494,6 +2622,22 @@ export function PluginsSettings(props: {
                     {renderConnectionRow(sandboxerConnection, { sandboxerSetupOpen: true })}
                   </div>
                 ) : null
+              ) : storeView === "import" ? (
+                <AgentMcpImportView
+                  desktopApi={props.desktopApi}
+                  disabled={Boolean(connectionPending)}
+                  onCopied={async (connection) => {
+                    await loadConnections();
+                    setConnectionNotice({
+                      kind: "success",
+                      text: `${connection.displayName} was copied into PwrAgent.`,
+                    });
+                  }}
+                  onOpenBlankCustom={() => setStoreView("custom")}
+                  onOpenCustom={openCustomFromImportCandidate}
+                  onOpenGithub={(name) => openGithubSetup(name ?? "")}
+                  onShowExisting={revealConnection}
+                />
               ) : storeView === "custom" ? (
               <form
                 aria-labelledby={storeTitleId}
@@ -2508,6 +2652,12 @@ export function PluginsSettings(props: {
                   void createConnection();
                 }}
               >
+                <McpQuickPasteZone
+                  disabled={Boolean(connectionPending)}
+                  onApplyDraft={applyQuickPasteDraft}
+                  onBatchAdd={props.desktopApi?.createMcpConnection ? batchCreatePastedDrafts : undefined}
+                  onOpenGithub={githubAvailable ? (name) => openGithubSetup(name ?? "") : undefined}
+                />
                 <SegmentedControl<ConnectionAddKind>
                   disabled={Boolean(connectionPending)}
                   label="Server type"
@@ -2840,6 +2990,16 @@ export function PluginsSettings(props: {
                     description={STORE_TILE_TEXT.custom.description}
                     name="Custom server"
                   >
+                    {agentImportAvailable ? (
+                      <button
+                        className="button button--ghost"
+                        disabled={Boolean(connectionPending)}
+                        type="button"
+                        onClick={() => setStoreView("import")}
+                      >
+                        Import from CLIs
+                      </button>
+                    ) : null}
                     <button
                       className="button button--secondary"
                       disabled={Boolean(connectionPending)}
