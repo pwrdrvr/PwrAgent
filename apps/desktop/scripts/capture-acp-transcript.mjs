@@ -21,6 +21,7 @@
 // Output is raw protocol. It is rewritten for the operator's home directory
 // and the capture cwd, but read it before committing it as a fixture — an
 // agent can echo anything it read into a transcript.
+import { readAcpClientInfo } from "../src/main/acp/acp-client-info.ts";
 import { spawn } from "node:child_process";
 import os from "node:os";
 
@@ -235,7 +236,7 @@ try {
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
     },
-    clientInfo: { name: "pwragent", title: "PwrAgent", version: "0.0.0" },
+    clientInfo: readAcpClientInfo(),
   });
   const session = await send("session/new", {
     cwd: CWD,

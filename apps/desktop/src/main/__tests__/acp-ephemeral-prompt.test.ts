@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { getOwnerHostServices } from "../owner-host";
+import { describe, expect, it, vi } from "vitest";
 import type { AcpJsonRpcTransport } from "../acp/acp-client";
 import {
   AcpEphemeralPromptError,
@@ -107,6 +108,18 @@ const request: AcpEphemeralPromptRequest = {
 };
 
 describe("ACP ephemeral prompt", () => {
+  it("reports the owner version for an ephemeral session", async () => {
+    const version = "93.7.1-beta.4+ephemeral";
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+    using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(version);
+    const agent = new ScriptedAgent();
+    await runAcpEphemeralPrompt(agent, request);
+    expect(agent.calls[0]).toMatchObject({
+      method: "initialize",
+      params: { protocolVersion: 1, clientInfo: { name: "pwragent", title: "PwrAgent", version } },
+    });
+  });
+
   it("selects the model and effort, answers, and closes and deletes the session", async () => {
     const agent = new ScriptedAgent();
 

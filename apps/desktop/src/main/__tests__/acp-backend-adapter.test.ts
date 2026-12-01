@@ -1,3 +1,4 @@
+import { getOwnerHostServices } from "../owner-host";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -1120,6 +1121,41 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it.each([
+    ["93.7.1-rc.2+fixture", "93.7.1-rc.2+fixture"],
+    ["", "0.0.0"],
+  ])("reports the owner version %j on ACP negotiation and fallback", async (hostVersion, version) => {
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(Boolean(hostVersion));
+    const host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(hostVersion);
+    const transport = new class extends FakeAcpAgentTransport {
+      override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        const result = await super.request(method, params);
+        if (method === "initialize" && params?.protocolVersion === 2) throw new Error("Unsupported protocol version 2");
+        return result;
+      }
+    }();
+    const adapter = createTestAcpBackendAdapter({
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [], createAcpTransport: () => transport,
+      emit: async () => {}, handleServerRequest: async () => ({}),
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      launchDescriptor: { backendId: "acp:gemini", registryId: "gemini", distributionKind: "local", command: "fixture", args: [], env: {} },
+    });
+    try {
+      await adapter.getClient("acp:gemini");
+      const info = { name: "pwragent", title: "PwrAgent", version };
+      expect(transport.requests.filter(({ method }) => method === "initialize").map(({ params }) => params)).toMatchObject([
+        { protocolVersion: 2, clientInfo: info, info },
+        { protocolVersion: 1, clientInfo: info },
+      ]);
+    } finally {
+      host.mockRestore();
+      await adapter.close();
+    }
+  });
+
   it("recovers managed fallback for old records with automatic selection provenance", async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom("override", "path", "fallback", undefined),
