@@ -208,6 +208,7 @@ describe("agent-mcp-import", () => {
       kind: "remote",
       transport: "ipc",
       serverUrl: "unix:///tmp/linear-local.sock/mcp",
+      secretCount: 1,
       canDirectImport: true,
     });
 
@@ -416,6 +417,145 @@ describe("agent-mcp-import", () => {
       for (const source of sources) {
         expect(source.configPath).not.toMatch(/auth\.json|credentials|oauth|sessions|history|rollout|\.db$|sqlite|\.jsonl$/i);
       }
+    }
+  });
+
+  it("counts only IPC bearer tokens (not discarded HTTP headers) in remote secretCount", async () => {
+    const homeDir = await makeTempDir("pwragent-import-remote-secrets-");
+    const httpBearer = ["sk", "live", "discardedHttpHeader123456"].join("-");
+    const ipcBearer = "ipc-only-vault-token-999";
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          remoteHttps: {
+            url: "https://mcp.example.com/mcp",
+            headers: { Authorization: `Bearer ${httpBearer}` },
+          },
+          localIpc: {
+            url: "unix:///tmp/local.sock/mcp",
+            headers: { Authorization: `Bearer ${ipcBearer}` },
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "darwin" });
+    expect(JSON.stringify(scan)).not.toContain(httpBearer);
+    expect(JSON.stringify(scan)).not.toContain(ipcBearer);
+
+    const byName = new Map(scan.candidates.map((c) => [c.serverName, c]));
+    expect(byName.get("remoteHttps")?.secretCount).toBe(0);
+    expect(byName.get("localIpc")?.secretCount).toBe(1);
+  });
+
+  it("parses Codex TOML dotted keys (env.KEY, http_headers.KEY) and surfaces env_vars/env_http_headers warnings", async () => {
+    const homeDir = await makeTempDir("pwragent-import-toml-dotted-");
+    const codexHome = path.join(homeDir, ".codex");
+    await mkdir(codexHome, { recursive: true });
+    const secret = ["ghp", "codexDottedEnvSecret123456"].join("_");
+    const authVal = "Bearer codex-dotted-header-secret";
+
+    await writeFile(
+      path.join(codexHome, "config.toml"),
+      [
+        "[mcp_servers.dotted_stdio]",
+        'command = "npx"',
+        'args = ["-y", "@org/dotted"]',
+        `env.GITHUB_TOKEN = "${secret}"`,
+        'env.LOG_LEVEL = "debug"',
+        'env_vars = ["AWS_PROFILE"]',
+        "",
+        "[mcp_servers.dotted_remote]",
+        'url = "https://mcp.example.com/mcp"',
+        `http_headers.Authorization = "${authVal}"`,
+        "",
+        "[mcp_servers.dotted_remote.env_http_headers]",
+        '"X-Api-Key" = "MY_API_KEY"',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: { CODEX_HOME: codexHome }, platform: "darwin" });
+    expect(JSON.stringify(scan)).not.toContain(secret);
+    expect(JSON.stringify(scan)).not.toContain(authVal);
+
+    const byName = new Map(scan.candidates.map((c) => [c.serverName, c]));
+    const stdio = byName.get("dotted_stdio");
+    expect(stdio?.secretCount).toBe(1);
+    expect(stdio?.env).toEqual([
+      { name: "GITHUB_TOKEN", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+      { name: "LOG_LEVEL", secret: false, value: "debug", hasValue: true, placeholder: false },
+    ]);
+    expect(stdio?.warnings.some((w) => /env_vars.*AWS_PROFILE/.test(w))).toBe(true);
+
+    const remote = byName.get("dotted_remote");
+    expect(remote?.secretCount).toBe(0);
+    expect(remote?.headers).toEqual([
+      { name: "Authorization", secret: true, hasValue: true, placeholder: false, maskedHint: "••••" },
+    ]);
+    expect(remote?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
+
+    const copyReq = await resolveAgentMcpCopyRequest(stdio!.importId, {
+      homeDir,
+      env: { CODEX_HOME: codexHome },
+      platform: "darwin",
+    });
+    expect(copyReq.stdio?.env.find((e) => e.name === "GITHUB_TOKEN")).toEqual({
+      name: "GITHUB_TOKEN",
+      secret: true,
+      value: secret,
+    });
+  });
+
+  it("rejects copying duplicate remote or stdio servers in resolveAgentMcpCopyRequest", async () => {
+    const homeDir = await makeTempDir("pwragent-import-dup-guard-");
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          linear: { url: "https://mcp.linear.app/mcp" },
+          fetch: { command: "uvx", args: ["mcp-server-fetch"] },
+        },
+      }),
+      "utf8",
+    );
+
+    const existing: McpConnectionRecord[] = [
+      {
+        id: "linear",
+        displayName: "Linear",
+        serverUrl: "https://mcp.linear.app/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "fetch",
+        displayName: "Fetch",
+        serverUrl: "stdio:fetch",
+        authMode: "none",
+        kind: "stdio",
+        stdio: { command: "/opt/homebrew/bin/uvx", args: ["mcp-server-fetch"], env: [] },
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const scan = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "darwin", existingConnections: existing });
+    for (const candidate of scan.candidates) {
+      await expect(
+        resolveAgentMcpCopyRequest(candidate.importId, {
+          homeDir,
+          env: {},
+          platform: "darwin",
+          existingConnections: existing,
+        }),
+      ).rejects.toThrow(/already configured in PwrAgent/i);
     }
   });
 });

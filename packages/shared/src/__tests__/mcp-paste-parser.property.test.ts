@@ -220,4 +220,74 @@ describe("mcp-paste-parser properties", () => {
       ),
     );
   });
+
+  it("never falls back to stdio or leaks secrets when JSONC begins with line or block comments", () => {
+    fc.assert(
+      fc.property(
+        fc.stringMatching(/^[A-Za-z0-9 _.-]{0,30}$/),
+        fc.constantFrom("line", "block"),
+        TOKEN_BODY_ARB,
+        (comment, style, body) => {
+          const secret = `ghp_${body}`;
+          const prefix = style === "line" ? `// ${comment}\n` : `/* ${comment} */\n`;
+          const input = `${prefix}{ "mcpServers": { "svc": { "command": "npx", "args": ["-y", "demo"], "env": { "GITHUB_TOKEN": "${secret}" } } } }`;
+          const result = parseMcpPaste(input);
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          expect(result.format).toBe("json_single");
+          const draft = result.drafts[0];
+          expect(draft?.kind).toBe("stdio");
+          if (draft?.kind !== "stdio") return;
+          expect(draft.args.join(" ")).not.toContain(secret);
+          expect(draft.env.find((e) => e.name === "GITHUB_TOKEN")?.secret).toBe(true);
+        },
+      ),
+    );
+  });
+
+  it("never parses standalone or chained export statements as command 'export' with secret args", () => {
+    fc.assert(
+      fc.property(
+        TOKEN_BODY_ARB,
+        fc.constantFrom("standalone", "chained_with_cmd"),
+        (body, shape) => {
+          const secret = `ghp_${body}`;
+          const input =
+            shape === "standalone"
+              ? `export GITHUB_TOKEN=${secret}`
+              : `export LOG_LEVEL=debug && export GITHUB_TOKEN=${secret} && npx -y demo-mcp`;
+          const result = parseMcpPaste(input);
+          if (shape === "standalone") {
+            expect(result.ok).toBe(false);
+            return;
+          }
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          const draft = result.drafts[0];
+          expect(draft?.kind).toBe("stdio");
+          if (draft?.kind !== "stdio") return;
+          expect(draft.command).toBe("npx");
+          expect(draft.args.join(" ")).not.toContain(secret);
+          expect(draft.env.find((e) => e.name === "GITHUB_TOKEN")?.secret).toBe(true);
+        },
+      ),
+    );
+  });
+
+  it("classifies single-token executables with script or binary extensions as stdio commands", () => {
+    fc.assert(
+      fc.property(
+        fc.stringMatching(/^[a-z][a-z0-9_-]{1,14}$/),
+        fc.constantFrom("exe", "cmd", "bat", "py", "sh", "js", "mjs", "ts", "rb"),
+        (stem, ext) => {
+          const executable = `${stem}.${ext}`;
+          const result = parseMcpPaste(executable);
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          expect(result.format).toBe("stdio_command");
+          expect(result.drafts[0]?.kind).toBe("stdio");
+        },
+      ),
+    );
+  });
 });

@@ -549,6 +549,31 @@ export function suggestMcpConnectionNameFromCommand(
   return humanizeSlug(trimmedBase);
 }
 
+const EXECUTABLE_OR_SCRIPT_EXTENSIONS = new Set([
+  "app",
+  "bash",
+  "bat",
+  "bin",
+  "cjs",
+  "cmd",
+  "dll",
+  "dylib",
+  "exe",
+  "jar",
+  "js",
+  "mjs",
+  "mts",
+  "out",
+  "pl",
+  "ps1",
+  "py",
+  "rb",
+  "sh",
+  "so",
+  "ts",
+  "zsh",
+]);
+
 function normalizeUrlCandidate(raw: string): { url: string; transport: "http" | "sse" | "ipc" } | undefined {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return undefined;
@@ -557,10 +582,16 @@ function normalizeUrlCandidate(raw: string): { url: string; transport: "http" | 
   }
   let candidate = trimmed;
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
-    // Allow bare host[:port][/path] like `mcp.linear.app/mcp` or `localhost:3000/sse`
+    // Allow bare loopback host[:port][/path] like `localhost:3000/sse`,
+    // or bare domain with explicit :port or /path like `mcp.linear.app/mcp`.
+    // Requiring `:port` or `/path` prevents local executables/scripts with
+    // extensions (`mcp-server.exe`, `server.py`, `run.sh`) from being misparsed as URLs.
     if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/.*)?$/i.test(candidate)) {
       candidate = `http://${candidate}`;
-    } else if (/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d+)?(?:\/.*)?$/i.test(candidate)) {
+    } else if (/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d+(?:\/.*)?|\/.*)$/i.test(candidate)) {
+      const hostPart = candidate.split(/[/:]/, 1)[0] ?? "";
+      const lastLabel = hostPart.split(".").pop()?.toLowerCase() ?? "";
+      if (EXECUTABLE_OR_SCRIPT_EXTENSIONS.has(lastLabel)) return undefined;
       candidate = `https://${candidate}`;
     } else {
       return undefined;
@@ -748,14 +779,29 @@ export function parseMcpServerRecord(
     let args: string[] = [];
     if (Array.isArray(raw.args)) {
       args = raw.args.filter((item): item is string => typeof item === "string");
-    } else if (/\s/.test(rawCommand)) {
-      const split = splitMcpCommandLine(rawCommand);
-      if (split && split.length > 0) {
-        command = split[0]!;
-        args = split.slice(1);
+    } else if (raw.args === undefined && /\s/.test(rawCommand)) {
+      // Only split inline command strings when the leading token is a bare
+      // executable name (no path separators), preserving paths with spaces
+      // such as `C:\Program Files\...\server.exe` or `/Applications/My App/mcp`.
+      const firstSpace = rawCommand.search(/\s/);
+      const firstToken = firstSpace >= 0 ? rawCommand.slice(0, firstSpace) : rawCommand;
+      if (firstToken && !firstToken.includes("/") && !firstToken.includes("\\")) {
+        const split = splitMcpCommandLine(rawCommand);
+        if (split && split.length > 0) {
+          command = split[0]!;
+          args = split.slice(1);
+        }
       }
     }
     const env = parseEnvObject(raw.env, warnings);
+    if (Array.isArray(raw.env_vars)) {
+      const inherited = raw.env_vars.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+      if (inherited.length > 0) {
+        warnings.push(
+          `Source uses env_vars (${inherited.join(", ")}) to inherit host environment variables. PwrAgent isolates local command environments; add needed variables explicitly.`,
+        );
+      }
+    }
     const cwd = typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : undefined;
     return buildStdioDraft({
       name,
@@ -792,6 +838,14 @@ export function parseMcpServerRecord(
       warnings.push(
         `Source uses bearer_token_env_var (${raw.bearer_token_env_var.trim()}). PwrAgent network MCP connections sign in with OAuth instead.`,
       );
+    }
+    if (isPlainRecord(raw.env_http_headers)) {
+      const envHeaderNames = Object.keys(raw.env_http_headers).filter((key) => key.trim().length > 0);
+      if (envHeaderNames.length > 0) {
+        warnings.push(
+          `Source uses env_http_headers (${envHeaderNames.join(", ")}). PwrAgent network MCP connections sign in with OAuth and do not send static or environment-derived HTTP headers.`,
+        );
+      }
     }
     return buildRemoteDraft({
       name,
@@ -878,12 +932,20 @@ function extractDraftsFromJsonObject(
 
 function tryParseJsonPaste(text: string): McpPasteParseResult | undefined {
   const trimmed = text.trim();
+  const cleaned = stripJsoncCommentsAndTrailingCommas(trimmed).trim();
   const startsLikeJson =
-    trimmed.startsWith("{")
-    || /^"[^"]+"\s*:\s*\{/.test(trimmed);
-  if (!startsLikeJson) return undefined;
+    cleaned.startsWith("{")
+    || /^"[^"]+"\s*:\s*\{/.test(cleaned);
+  if (!startsLikeJson) {
+    if (!cleaned && (trimmed.startsWith("//") || trimmed.startsWith("/*"))) {
+      return {
+        ok: false,
+        error: "Paste a server URL, command, JSON config, or CLI add snippet.",
+      };
+    }
+    return undefined;
+  }
 
-  const cleaned = stripJsoncCommentsAndTrailingCommas(trimmed);
   let parsed: unknown;
   try {
     parsed = JSON.parse(cleaned);
@@ -1269,6 +1331,37 @@ function tryParseRemoteUrlPaste(text: string): McpPasteParseResult | undefined {
   };
 }
 
+/** Find the first unquoted `&&` or `;` shell separator in a command line. */
+function findUnquotedChainSeparator(line: string): { index: number; length: number } | undefined {
+  let quote: "'" | "\"" | undefined;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (quote === "\"") {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "\"") quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < line.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === ";") return { index: i, length: 1 };
+    if (ch === "&" && line[i + 1] === "&") return { index: i, length: 2 };
+  }
+  return undefined;
+}
+
 function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
   const joined = text.replace(/\\\r?\n/g, " ");
   const rawLines = joined
@@ -1284,17 +1377,22 @@ function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
   const warnings: string[] = [];
   let commandLine = "";
 
+  const consumeExportExpression = (expr: string): boolean => {
+    const tokens = splitMcpCommandLine(expr);
+    if (!tokens) return false;
+    for (const token of tokens) {
+      const parsed = parseEnvAssignmentToken(token, warnings);
+      if (parsed) upsertEnvEntry(env, parsed);
+    }
+    return true;
+  };
+
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i]!;
     const exportMatch = /^export\s+(.+)$/.exec(line);
-    if (exportMatch && i < rawLines.length - 1) {
-      const tokens = splitMcpCommandLine(exportMatch[1]!);
-      if (!tokens) {
+    if (exportMatch && !findUnquotedChainSeparator(exportMatch[1]!)) {
+      if (!consumeExportExpression(exportMatch[1]!)) {
         return { ok: false, error: "A quote in the pasted command is not closed." };
-      }
-      for (const token of tokens) {
-        const parsed = parseEnvAssignmentToken(token, warnings);
-        if (parsed) upsertEnvEntry(env, parsed);
       }
       continue;
     }
@@ -1302,22 +1400,27 @@ function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
     break;
   }
 
-  if (!commandLine) {
-    return { ok: false, error: "No command found after environment assignments." };
-  }
-
-  // Handle `export KEY=VAL && cmd ...` on a single line.
-  const chainedExport = /^export\s+(.+?)\s*(?:&&|;)\s*(.+)$/.exec(commandLine);
-  if (chainedExport) {
-    const exportTokens = splitMcpCommandLine(chainedExport[1]!);
-    if (!exportTokens) {
+  // Peel one or more chained `export KEY=VAL && ...` / `export KEY=VAL; ...` segments.
+  while (commandLine) {
+    const exportPrefix = /^export\s+(.+)$/.exec(commandLine);
+    if (!exportPrefix) break;
+    const body = exportPrefix[1]!;
+    const sep = findUnquotedChainSeparator(body);
+    if (!sep) {
+      if (!consumeExportExpression(body)) {
+        return { ok: false, error: "A quote in the pasted command is not closed." };
+      }
+      commandLine = "";
+      break;
+    }
+    if (!consumeExportExpression(body.slice(0, sep.index).trim())) {
       return { ok: false, error: "A quote in the pasted command is not closed." };
     }
-    for (const token of exportTokens) {
-      const parsed = parseEnvAssignmentToken(token, warnings);
-      if (parsed) upsertEnvEntry(env, parsed);
-    }
-    commandLine = chainedExport[2]!.trim();
+    commandLine = body.slice(sep.index + sep.length).trim();
+  }
+
+  if (!commandLine) {
+    return { ok: false, error: "No command found after environment assignments." };
   }
 
   const argv = splitMcpCommandLine(commandLine);

@@ -65,7 +65,11 @@ import {
   localCommandTestAllowsAddAnyway,
   type LocalCommandDraft,
 } from "./LocalCommandConnectionForm";
-import { McpQuickPasteZone, type QuickPasteBatchResult } from "./McpQuickPasteZone";
+import {
+  McpQuickPasteZone,
+  type QuickPasteBatchItem,
+  type QuickPasteBatchResult,
+} from "./McpQuickPasteZone";
 import { AgentMcpImportView } from "./AgentMcpImportView";
 import {
   countMcpServerHealth,
@@ -1975,61 +1979,73 @@ export function PluginsSettings(props: {
   };
 
   const batchCreatePastedDrafts = async (
-    drafts: ParsedMcpConnectionDraft[],
+    items: QuickPasteBatchItem[],
   ): Promise<QuickPasteBatchResult> => {
     const createApi = props.desktopApi?.createMcpConnection;
-    if (!createApi) {
+    if (!createApi || connectionPendingRef.current) {
       return {
         added: [],
-        failed: drafts.map((draft) => ({
+        addedIndices: [],
+        failed: items.map(({ index, draft }) => ({
+          index,
           name: draft.suggestedName,
-          error: "Adding MCP connections is unavailable in this build.",
+          error: !createApi
+            ? "Adding MCP connections is unavailable in this build."
+            : "Another connection change is already in progress.",
         })),
       };
     }
+    setConnectionPending({ kind: "create" });
     const added: string[] = [];
-    const failed: Array<{ name: string; error: string }> = [];
-    for (const draft of drafts) {
-      try {
-        if (draft.kind === "remote") {
-          await createApi({
-            displayName: draft.suggestedName,
-            serverUrl: draft.serverUrl,
-            ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
-          });
-        } else {
-          await createApi({
-            displayName: draft.suggestedName,
-            stdio: {
-              command: draft.command,
-              args: draft.args,
-              ...(draft.cwd ? { cwd: draft.cwd } : {}),
-              env: draft.env.map((entry) => ({
-                name: entry.name,
-                secret: entry.secret,
-                value: entry.value,
-              })),
-            },
+    const addedIndices: number[] = [];
+    const failed: Array<{ index: number; name: string; error: string }> = [];
+    try {
+      for (const { index, draft } of items) {
+        try {
+          if (draft.kind === "remote") {
+            await createApi({
+              displayName: draft.suggestedName,
+              serverUrl: draft.serverUrl,
+              ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
+            });
+          } else {
+            await createApi({
+              displayName: draft.suggestedName,
+              stdio: {
+                command: draft.command,
+                args: draft.args,
+                ...(draft.cwd ? { cwd: draft.cwd } : {}),
+                env: draft.env.map((entry) => ({
+                  name: entry.name,
+                  secret: entry.secret,
+                  value: entry.value,
+                })),
+              },
+            });
+          }
+          added.push(draft.suggestedName);
+          addedIndices.push(index);
+        } catch (error) {
+          failed.push({
+            index,
+            name: draft.suggestedName,
+            error: error instanceof Error ? error.message : String(error),
           });
         }
-        added.push(draft.suggestedName);
-      } catch (error) {
-        failed.push({
-          name: draft.suggestedName,
-          error: error instanceof Error ? error.message : String(error),
+      }
+      if (added.length > 0) {
+        await loadConnections();
+        setConnectionNotice({
+          kind: "success",
+          text: added.length === 1
+            ? `${added[0]} was added.`
+            : `Added ${added.length} MCP connections: ${added.join(", ")}.`,
         });
       }
+      return { added, addedIndices, failed };
+    } finally {
+      setConnectionPending(undefined);
     }
-    if (added.length > 0) {
-      await loadConnections();
-      setConnectionNotice({
-        kind: "success",
-        text: added.length === 1
-          ? `${added[0]} was added.`
-          : `Added ${added.length} MCP connections: ${added.join(", ")}.`,
-      });
-    }
-    return { added, failed };
   };
 
   const openCustomFromImportCandidate = (candidate: AgentMcpImportCandidate) => {

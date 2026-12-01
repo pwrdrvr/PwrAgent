@@ -17,16 +17,24 @@ const FORMAT_LABELS: Record<McpPasteSourceFormat, string> = {
   cli_gemini: "gemini mcp add",
 };
 
+export type QuickPasteBatchItem = {
+  index: number;
+  draft: ParsedMcpConnectionDraft;
+};
+
 export type QuickPasteBatchResult = {
   added: string[];
-  failed: Array<{ name: string; error: string }>;
+  addedIndices: number[];
+  failed: Array<{ index: number; name: string; error: string }>;
 };
 
 function draftSecretCount(draft: ParsedMcpConnectionDraft): number {
   if (draft.kind === "stdio") {
     return draft.env.filter((entry) => entry.secret).length;
   }
-  return (draft.ipcBearerToken ? 1 : 0) + draft.headers.filter((entry) => entry.secret).length;
+  // Only unix:// / pipe:// IPC bearer tokens route to PwrAgent's credential vault;
+  // static HTTP headers on network URLs are not stored or forwarded.
+  return draft.ipcBearerToken ? 1 : 0;
 }
 
 function draftHasPlaceholders(draft: ParsedMcpConnectionDraft): boolean {
@@ -44,7 +52,7 @@ function draftSummaryLine(draft: ParsedMcpConnectionDraft): string {
 export function McpQuickPasteZone(props: {
   disabled: boolean;
   onApplyDraft: (draft: ParsedMcpConnectionDraft, format: McpPasteSourceFormat) => void;
-  onBatchAdd?: (drafts: ParsedMcpConnectionDraft[]) => Promise<QuickPasteBatchResult>;
+  onBatchAdd?: (items: QuickPasteBatchItem[]) => Promise<QuickPasteBatchResult>;
   onOpenGithub?: (name?: string) => void;
 }) {
   const inputId = useId();
@@ -61,6 +69,7 @@ export function McpQuickPasteZone(props: {
     format: McpPasteSourceFormat;
     drafts: ParsedMcpConnectionDraft[];
     selected: ReadonlySet<number>;
+    added: ReadonlySet<number>;
   }>();
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchResult, setBatchResult] = useState<QuickPasteBatchResult>();
@@ -102,11 +111,12 @@ export function McpQuickPasteZone(props: {
       return;
     }
 
-    // Multi-server JSON paste: pre-select drafts without placeholders or GitHub hosted URLs.
+    // Multi-server JSON paste: pre-select drafts without placeholders, warnings, or GitHub hosted URLs.
     const defaultSelected = new Set<number>();
     result.drafts.forEach((draft, index) => {
       const blocked =
         draftHasPlaceholders(draft)
+        || draft.warnings.length > 0
         || (draft.kind === "remote" && isGithubMcpServerUrl(draft.serverUrl))
         || (draft.kind === "stdio" && draft.env.some((e) => e.secret && !e.value.trim()));
       if (!blocked) defaultSelected.add(index);
@@ -120,12 +130,13 @@ export function McpQuickPasteZone(props: {
       format: result.format,
       drafts: result.drafts,
       selected: defaultSelected,
+      added: new Set<number>(),
     });
   };
 
   const toggleMultiSelection = (index: number) => {
     setMultiDrafts((current) => {
-      if (!current) return current;
+      if (!current || current.added.has(index)) return current;
       const next = new Set(current.selected);
       if (next.has(index)) next.delete(index);
       else next.add(index);
@@ -135,12 +146,29 @@ export function McpQuickPasteZone(props: {
 
   const handleBatchAdd = async () => {
     if (!multiDrafts || !props.onBatchAdd || batchBusy) return;
-    const chosen = multiDrafts.drafts.filter((_, index) => multiDrafts.selected.has(index));
+    const chosen: QuickPasteBatchItem[] = [];
+    multiDrafts.drafts.forEach((draft, index) => {
+      if (multiDrafts.selected.has(index) && !multiDrafts.added.has(index)) {
+        chosen.push({ index, draft });
+      }
+    });
     if (chosen.length === 0) return;
     setBatchBusy(true);
     try {
       const outcome = await props.onBatchAdd(chosen);
       setBatchResult(outcome);
+      if (outcome.addedIndices.length > 0) {
+        setMultiDrafts((current) => {
+          if (!current) return current;
+          const nextAdded = new Set(current.added);
+          const nextSelected = new Set(current.selected);
+          for (const idx of outcome.addedIndices) {
+            nextAdded.add(idx);
+            nextSelected.delete(idx);
+          }
+          return { ...current, added: nextAdded, selected: nextSelected };
+        });
+      }
     } finally {
       setBatchBusy(false);
     }
@@ -261,6 +289,7 @@ export function McpQuickPasteZone(props: {
             {multiDrafts.drafts.map((draft, index) => {
               const secrets = draftSecretCount(draft);
               const placeholders = draftHasPlaceholders(draft);
+              const isAdded = multiDrafts.added.has(index);
               const checked = multiDrafts.selected.has(index);
               return (
                 <div key={`${draft.suggestedName}-${index}`} className="settings-mcp-paste__multi-row">
@@ -268,7 +297,7 @@ export function McpQuickPasteZone(props: {
                     aria-label={`Select ${draft.suggestedName}`}
                     checked={checked}
                     className="settings-mcp-paste__checkbox"
-                    disabled={disabled}
+                    disabled={disabled || isAdded}
                     type="checkbox"
                     onChange={() => toggleMultiSelection(index)}
                   />
@@ -288,10 +317,22 @@ export function McpQuickPasteZone(props: {
                           Placeholder value
                         </span>
                       ) : null}
+                      {isAdded ? (
+                        <span className="settings-pathrow__chip settings-pathrow__chip--ok">
+                          Added
+                        </span>
+                      ) : null}
                     </div>
                     <code className="settings-mcp-paste__multi-detail" title={draftSummaryLine(draft)}>
                       {draftSummaryLine(draft)}
                     </code>
+                    {draft.warnings.length > 0 ? (
+                      <ul className="settings-mcp-paste__warnings">
+                        {draft.warnings.map((warning, warningIndex) => (
+                          <li key={warningIndex}>{warning}</li>
+                        ))}
+                      </ul>
+                    ) : null}
                   </div>
                   <button
                     className="button button--ghost"
@@ -335,7 +376,7 @@ export function McpQuickPasteZone(props: {
                 </p>
               ) : null}
               {batchResult.failed.map((item) => (
-                <p key={item.name} className="settings-mcp-paste__error" role="alert">
+                <p key={`${item.name}-${item.index}`} className="settings-mcp-paste__error" role="alert">
                   {item.name}: {item.error}
                 </p>
               ))}
