@@ -2501,6 +2501,8 @@ export type AppServerPendingThreadStartReport = {
   start: AppServerPendingThreadStart;
   phase: AppServerPendingThreadStartPhase;
   createdThreadId?: string;
+  /** The steps begun so far, in order. */
+  stages?: import("./agent").ThreadStartupStage[];
   /** Latest setup state, with bounded cumulative output. */
   setupProgress?: import("./agent").CodexEnvironmentSetupProgressEvent;
   setupFailure?: import("./agent").CodexEnvironmentStartupFailure;

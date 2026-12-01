@@ -33089,11 +33089,118 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   line-height: 1.2;
 }
 
-.launchpad-pending p:last-child {
+.launchpad-pending p:last-child,
+.launchpad-pending p.launchpad-pending__timing {
   margin: 10px 0 0;
   color: var(--text-secondary);
   font-size: 14px;
   line-height: 1.45;
+}
+
+/* The full startup timing: the submitted and owner-start times, then the
+   ticking elapsed clock on a line of its own, so its changing width never
+   moves where the times wrap. A time segment wraps whole while it fits, and a
+   time never splits from its AM/PM. */
+.startup-timing {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+
+.startup-timing__times {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 0.3em;
+  max-width: 100%;
+}
+
+.startup-timing__segment {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.startup-timing time,
+.startup-timing__elapsed {
+  white-space: nowrap;
+}
+
+/* A thread start's steps: marker, label, then its time in a fixed column so
+   durations line up. Centered under the pending heading, read left to right. */
+.thread-startup-steps {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  row-gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 14px auto 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+}
+
+.thread-startup-steps__step {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.thread-startup-steps__marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 7px;
+  box-sizing: border-box;
+}
+
+.thread-startup-steps__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.thread-startup-steps__time {
+  /* Wide enough for every formatted duration ("59m 59s"), so a ticking step
+     never widens the centered list and slides it sideways. */
+  min-width: 7ch;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.thread-startup-steps__step--running .thread-startup-steps__marker {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2.5px var(--accent-soft);
+}
+
+.thread-startup-steps__step--running .thread-startup-steps__label {
+  color: var(--text-primary);
+}
+
+.thread-startup-steps__step--done .thread-startup-steps__marker {
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.thread-startup-steps__step--failed .thread-startup-steps__marker,
+.thread-startup-steps__step--failed .thread-startup-steps__label {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.thread-startup-steps__step--cancelled .thread-startup-steps__marker {
+  border-style: dashed;
 }
 
 .launchpad-pending__meta {

@@ -99,6 +99,11 @@ import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import {
+  applySetupProgressToStartupStages,
+  changeThreadStartupStage,
+  settleThreadStartupStages,
+} from "@pwragent/shared/thread-startup-stages";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -356,6 +361,7 @@ import {
   type AgentEvent,
   type AppServerCollaborationModeRequest,
   type CodexEnvironmentStartupFailure,
+  type ThreadStartupStage,
   type CodexEnvironmentSetupProgressEvent,
   type CancelQueuedTurnResponse,
   type MoveQueuedTurnRequest,
@@ -1114,6 +1120,8 @@ function logBackendLifecycleNotification(
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 /** A thread read at least this slow is logged, so a slow open can be traced. */
 const SLOW_THREAD_READ_MS = 500;
+/** A starting row's setup output refreshes at most this often. */
+const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
@@ -10016,14 +10024,26 @@ export class DesktopBackendRegistry {
     let createdThreadId: string | undefined;
     let setupProgress: CodexEnvironmentSetupProgressEvent | undefined;
     let setupFailure: CodexEnvironmentStartupFailure | undefined;
+    let stages: ThreadStartupStage[] = [];
     let delivery = Promise.resolve();
+    let ended = false;
+    // Each report carries the start's whole (bounded) setup output, so output
+    // is reported at most once per interval rather than once per chunk.
+    let outputFlush: ReturnType<typeof setTimeout> | undefined;
+    const snapshotOf = (phase: AppServerPendingThreadStartPhase): AppServerPendingThreadStartReport => ({
+      start, phase,
+      ...(createdThreadId ? { createdThreadId } : {}),
+      ...(stages.length ? { stages } : {}),
+      ...(setupProgress ? { setupProgress } : {}),
+      ...(setupFailure ? { setupFailure } : {}),
+    });
     const report = (phase: AppServerPendingThreadStartPhase): Promise<void> => {
-      const snapshot: AppServerPendingThreadStartReport = {
-        start, phase,
-        ...(createdThreadId ? { createdThreadId } : {}),
-        ...(setupProgress ? { setupProgress } : {}),
-        ...(setupFailure ? { setupFailure } : {}),
-      };
+      if (outputFlush) clearTimeout(outputFlush);
+      outputFlush = undefined;
+      if (phase === "ended") ended = true;
+      // A start that ends unlanded failed or was cancelled in its running step.
+      if (phase === "ended") stages = settleThreadStartupStages(stages, Date.now(), createdThreadId ? undefined : "failed");
+      const snapshot = snapshotOf(phase);
       if (phase === "ended") this.inFlightThreadStarts.delete(start.startId);
       else this.inFlightThreadStarts.set(start.startId, snapshot);
       // Queue delivery per start so output cannot overtake its lifecycle reports.
@@ -10040,18 +10060,38 @@ export class DesktopBackendRegistry {
     return {
       report,
       setupProgress: ({ chunk, ...event }) => {
+        if (ended) return;
         setupProgress = {
           ...event,
           directoryKey: start.startId,
           sequence: (setupProgress?.sequence ?? 0) + 1,
           output: (event.output ?? `${setupProgress?.output ?? ""}${chunk ?? ""}`).slice(-32_000),
         };
-        void report("setup");
+        stages = applySetupProgressToStartupStages(stages, event);
+        if (event.phase !== "stdout" && event.phase !== "stderr") {
+          void report("setup");
+        } else {
+          // A window opening now reads the latest output; only the
+          // notification waits.
+          this.inFlightThreadStarts.set(start.startId, snapshotOf("setup"));
+          outputFlush ??= setTimeout(() => {
+            outputFlush = undefined;
+            void report("setup");
+          }, PENDING_START_OUTPUT_REPORT_INTERVAL_MS);
+        }
+      },
+      stage: (id, change = "begin") => {
+        if (createdThreadId || ended) return;
+        const next = changeThreadStartupStage(stages, id, change, Date.now());
+        if (JSON.stringify(next) === JSON.stringify(stages)) return;
+        stages = next;
+        void report(setupProgress ? "setup" : "starting");
       },
       land: async (threadId, failure) => {
         if (createdThreadId) return;
         createdThreadId = threadId;
         setupFailure = failure;
+        stages = settleThreadStartupStages(stages, Date.now());
         await report("landed");
       },
     };
@@ -10126,6 +10166,7 @@ export class DesktopBackendRegistry {
     let resolvedLinkedDirectories = linkedDirectories;
     let effectiveWorkMode = workMode;
     if (workMode === "worktree" && request.cwd?.trim()) {
+      pending?.stage("worktree");
       const preparedWorkspace =
         await (stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
           backend,
@@ -10138,6 +10179,7 @@ export class DesktopBackendRegistry {
           ...(worktreeBase ? { worktreeBase } : {}),
         }));
       resources.setWorkspaceRollback(preparedWorkspace.rollback);
+      pending?.stage("worktree", preparedWorkspace.workMode === "worktree" ? "end" : "skip");
       cwd = preparedWorkspace.cwd;
       effectiveWorkMode = preparedWorkspace.workMode;
       resolvedLinkedDirectories =
@@ -10172,6 +10214,7 @@ export class DesktopBackendRegistry {
           });
       } catch (error) {
         if (error instanceof CodexEnvironmentStartupError) {
+          pending?.stage("setup", "fail");
           codexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -10183,6 +10226,7 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    pending?.stage("provider");
 
     const acpAgent = isAcpBackendId(backend)
       ? this.acpBackend.getInstalledAgent(backend)
@@ -10725,6 +10769,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.sourceThreadId,
     });
+    if (request.workMode === "worktree" && !request.importedWorktree) pending?.stage("worktree");
     // Imported worktrees already contain verified index and working-file state.
     // Their caller owns cleanup after retiring any partially created thread.
     const preparedWorkspace = request.importedWorktree
@@ -10753,6 +10798,7 @@ export class DesktopBackendRegistry {
       );
     }
     request.onPreparedWorkspaceRollback?.(preparedWorkspace.rollback);
+    pending?.stage("worktree", "end");
     const cwd = directoryKind === "workspace" && !preparedWorkspace.cwd
       ? await this.createScratchProjectDirectory()
       : preparedWorkspace.cwd;
@@ -10784,6 +10830,7 @@ export class DesktopBackendRegistry {
         })
       : [];
     if (backend === "claude") {
+      pending?.stage("provider");
       // Claude copies the history and forks its session at the first message.
       try {
         result = await this.withArchiveWorkspaceWrite([cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)], async () => await this.claudeBackend.forkThread({
@@ -10801,6 +10848,7 @@ export class DesktopBackendRegistry {
         throw error;
       }
     } else if (isAcpBackendId(backend)) {
+      pending?.stage("provider");
       try {
         const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
           .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
@@ -10874,6 +10922,7 @@ export class DesktopBackendRegistry {
           if (!(error instanceof CodexEnvironmentStartupError)) {
             throw error;
           }
+          pending?.stage("setup", "fail");
           forkedCodexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -10881,6 +10930,7 @@ export class DesktopBackendRegistry {
             worktreeCleanupAvailable: preparedWorkspace.workMode === "worktree",
           };
         }
+        pending?.stage("provider");
         if (sourceOverlay?.codexAgentToolsMcp) {
           agentToolsMcpRegistration = await this.registerCodexAgentToolsMcp({ tokenMiserEnabled });
         }

@@ -25,7 +25,7 @@ import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thr
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
-import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
+import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
@@ -3238,12 +3238,16 @@ export type PendingLaunchpadCreation = {
   submittedAt: number;
   target?: FederationTarget;
   startup?: LaunchpadCreationStatus;
+  /** This machine's clock minus the owner's, measured when `startup` arrived. */
+  ownerClockOffsetMs?: number;
   cancelling?: boolean;
   cancelError?: string;
   connectionLost?: boolean;
   onCancel?: () => void;
   federatedSession?: FederatedLaunchpadSession;
   setupProgress?: LaunchpadEnvironmentSetupProgress;
+  /** An owner-reported start's steps. A launchpad's own are in `startup`. */
+  stages?: ThreadStartupStage[];
   selectionKey: string;
   directoryKey: string;
   directoryLabel: string;
@@ -9219,6 +9223,7 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.observedAt !== undefined ? { ownerClockOffsetMs: Date.now() - startup.observedAt } : {}),
               ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
                 startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
               ) } : {}),
