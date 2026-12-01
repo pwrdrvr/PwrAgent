@@ -786,6 +786,9 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
     if (read.pending.epoch !== startedEpoch || read.pending.version !== version) read.pending.controller.abort();
     return;
   }
+  // Pages can render the previous owner snapshot during reconciliation or
+  // after waiting for viewer pins. Only current owner rows can start a pass.
+  if (!live.isCurrent(owner)) return;
   const controller = new AbortController();
   read.pending = { epoch: startedEpoch, version, controller };
   const isCurrent = () => getDesktopOverlayStore() === overlay

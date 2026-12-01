@@ -611,6 +611,100 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
+  it.each(["viewer projection", "provider reconciliation"] as const)("keeps stale sidebar rows from claiming a stack refresh during %s", async (blocked) => {
+    const fixture = await createRealGitSidebarFixture(1);
+    let reconciled = Promise.withResolvers<void>();
+    const enriched = Promise.withResolvers<void>();
+    const prepared = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const passes: ReturnType<StackReader["read"]>[] = [];
+    const read = StackReader.prototype.read;
+    const observe = vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
+      const result = read.apply(this, args);
+      passes.push(result);
+      return result;
+    });
+    fixture.registry.publishLocalEvent = async ({ notification }) => {
+      if (notification.method === "navigation/invalidated"
+        && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
+      if (notification.method === "navigation/sidebarEnrichment/updated") enriched.resolve();
+    };
+    const sidebar = { registry: fixture.registry, callerReason: "renderer-navigation-query", includeStacks: true };
+    const dispatch = () => new Promise<void>((resolve) => setImmediate(resolve));
+    let viewer: Promise<NavigationQueryIndex> | undefined;
+    let listing: ReturnType<DesktopBackendRegistry["listThreads"]> | undefined;
+    try {
+      const admin = git(fixture.boundWorktree, "rev-parse", "--absolute-git-dir");
+      await writeFile(path.join(admin, "config.worktree"), "[core]\n");
+      if ((await loadSidebarNavigationQueryIndex(sidebar)).coverage?.state === "checking") {
+        await reconciled.promise;
+        await loadSidebarNavigationQueryIndex(sidebar);
+      }
+      await enriched.promise;
+      expect(passes).toHaveLength(1);
+      fixture.resetCounters();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + STACK_DETAIL_REUSE_MS + 1);
+      if (blocked === "viewer projection") {
+        viewer = loadSidebarNavigationQueryIndex({
+          ...sidebar,
+          viewerPins: { source: {}, appendsPins: true, prepare: async () => {
+            prepared.resolve();
+            await release.promise;
+            return (owner) => owner;
+          } },
+        });
+        await prepared.promise;
+        fixture.setParentTitle("Current owner");
+        fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "Current owner", titleSource: "explicit" });
+        const owner = await loadSidebarNavigationQueryIndex({ ...sidebar, includeStacks: false });
+        expect(owner.threads.find(({ id }) => id === "bound-parent")?.title).toBe("Current owner");
+        release.resolve();
+        await viewer;
+      } else {
+        reconciled = Promise.withResolvers<void>();
+        const listThreads = vi.mocked(fixture.registry.listThreads);
+        const list = listThreads.getMockImplementation()!;
+        listThreads.mockImplementationOnce((...args) => {
+          listing = (async () => {
+            prepared.resolve();
+            await release.promise;
+            return await list(...args);
+          })();
+          return listing;
+        });
+        fixture.setParentTitle("Current owner");
+        fixture.emit("navigation/providerThreads/refreshed", { backend: "codex" });
+        await prepared.promise;
+        const owner = await loadSidebarNavigationQueryIndex(sidebar);
+        expect(owner.threads.find(({ id }) => id === "bound-parent")?.title).toBe("Bound stack parent");
+      }
+      await dispatch();
+      await Promise.allSettled(passes);
+      expect(fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toEqual([]);
+      expect(observe).toHaveBeenCalledTimes(1);
+
+      if (listing) {
+        release.resolve();
+        await reconciled.promise;
+      }
+      await loadSidebarNavigationQueryIndex(sidebar);
+      await dispatch();
+      expect(observe).toHaveBeenCalledTimes(2);
+      expect((await passes[1]!).stacks[0]?.layers[0]?.thread?.title).toBe("Current owner");
+    } finally {
+      release.resolve();
+      if (viewer) await Promise.allSettled([viewer]);
+      if (listing) {
+        const [outcome] = await Promise.allSettled([listing]);
+        if (outcome?.status === "fulfilled") await reconciled.promise;
+      }
+      await dispatch();
+      await Promise.allSettled(passes);
+      await dispatch();
+      await fixture.cleanup();
+    }
+  });
+
   it.each([
     { catalogCount: 2, label: "two warm catalogs" },
     { catalogCount: 16, label: "sixteen warm catalogs" },
