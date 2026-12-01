@@ -588,6 +588,8 @@ function withResolvedVersion(model: ModelInfo): ModelInfo {
 
 const ONE_MILLION = /\[1m\]$/i;
 const CONTEXT_LABEL_SUFFIX = /\s*\(1M context\)\s*$/i;
+const ALREADY_ONE_MILLION_LABEL = /(?:\(1m\s+context\)|\b1m)\s*$/i;
+const BARE_1M_CAPABLE_ALIASES = new Set(["opus", "sonnet", "fable"]);
 const STANDARD_CONTEXT_WINDOW = 200_000;
 const ONE_MILLION_CONTEXT_WINDOW = 1_000_000;
 const GATEWAY_PRIMARY_FAMILIES = ["opus", "fable", "sonnet", "haiku"];
@@ -628,7 +630,12 @@ export function isNativeClaude1mModel(modelId: string, resolvedModel?: string, d
  * or when Claude Code's own model description advertises 1M context.
  */
 export function supportsClaude1mContext(model: Pick<ModelInfo, "value" | "resolvedModel" | "displayName" | "description">): boolean {
-  if (model.value === "default" || ONE_MILLION.test(model.value) || ONE_MILLION.test(model.resolvedModel ?? "")) {
+  if (
+    model.value === "default"
+    || ONE_MILLION.test(model.value)
+    || ONE_MILLION.test(model.resolvedModel ?? "")
+    || ALREADY_ONE_MILLION_LABEL.test(model.displayName.trim())
+  ) {
     return false;
   }
   if (/\b1m\b/i.test(model.description ?? "")) return true;
@@ -646,7 +653,8 @@ export function supportsClaude1mContext(model: Pick<ModelInfo, "value" | "resolv
  * - `X[1m]` always runs with 1M enabled; native-1M models send their base wire
  *   ID (`X`) unless the SDK catalog literally advertised `X[1m]`.
  * - `X` runs at 200k (`standard`) when it has a paired `X[1m]` choice or is a
- *   known 1M-capable model; unknown/custom models keep the default window.
+ *   known 1M-capable model (including bare `opus`/`sonnet`/`fable` aliases
+ *   before discovery); unknown/custom models keep the default window.
  */
 export function resolveClaudeWireModel(
   modelId: string | undefined,
@@ -660,20 +668,60 @@ export function resolveClaudeWireModel(
   if (!modelId || modelId === "default") {
     return { wireModel: modelId, contextWindow: defaultWindow };
   }
+  const hasSdkId = (candidate: string): boolean => {
+    if (!options.sdkCatalogIds) return false;
+    if (options.sdkCatalogIds.has(candidate)) return true;
+    const lower = candidate.toLowerCase();
+    for (const entry of options.sdkCatalogIds) {
+      if (entry.toLowerCase() === lower) return true;
+    }
+    return false;
+  };
   if (ONE_MILLION.test(modelId)) {
     const baseId = modelId.replace(ONE_MILLION, "");
+    const normalized1m = `${baseId}[1m]`;
+    const sdkHas1m = hasSdkId(normalized1m);
     const useBase = options.sdkCatalogIds
-      ? !options.sdkCatalogIds.has(modelId) && (options.sdkCatalogIds.has(baseId) || isNativeClaude1mModel(baseId))
+      ? !sdkHas1m && (hasSdkId(baseId) || isNativeClaude1mModel(baseId))
       : isNativeClaude1mModel(baseId);
-    return { wireModel: useBase ? baseId : modelId, contextWindow: "1m" };
+    return { wireModel: useBase ? baseId : normalized1m, contextWindow: "1m" };
   }
+  const lower = modelId.toLowerCase();
   const hasPaired1m = options.pickerModelIds
-    ? options.pickerModelIds.has(`${modelId}[1m]`)
-    : supportsClaude1mContext({ value: modelId, displayName: modelId, description: "" });
+    ? options.pickerModelIds.has(`${modelId}[1m]`) || options.pickerModelIds.has(`${lower}[1m]`)
+    : BARE_1M_CAPABLE_ALIASES.has(lower)
+      || supportsClaude1mContext({ value: modelId, displayName: modelId, description: "" });
   return {
     wireModel: modelId,
     contextWindow: hasPaired1m ? "standard" : defaultWindow,
   };
+}
+
+/**
+ * Re-apply the operator's Default context window to an already-discovered
+ * catalog without re-running Claude Code discovery or billed gateway probes.
+ */
+export function applyClaudeDefaultContextWindow(
+  models: readonly BackendModelOption[],
+  defaultContextWindow: ClaudeContextWindowPreference,
+): BackendModelOption[] {
+  const byLowerId = new Map(models.map((option) => [option.id.toLowerCase(), option] as const));
+  let changed = false;
+  const next = models.map((option) => {
+    const is1m = ONE_MILLION.test(option.id);
+    const counterpartId = is1m
+      ? option.id.replace(ONE_MILLION, "").toLowerCase()
+      : `${option.id.toLowerCase()}[1m]`;
+    const counterpart = byLowerId.get(counterpartId);
+    if (!counterpart) return option;
+    const pairIsDefault = Boolean(option.current || counterpart.current);
+    if (!pairIsDefault) return option;
+    const shouldBeCurrent = is1m ? defaultContextWindow === "1m" : defaultContextWindow === "standard";
+    if (Boolean(option.current) === shouldBeCurrent) return option;
+    changed = true;
+    return { ...option, current: shouldBeCurrent };
+  });
+  return changed ? next : [...models];
 }
 
 type ExpandedClaudeModel = {
@@ -692,17 +740,22 @@ type ExpandedClaudeModel = {
 export function expandClaudeContextVariants(catalog: ModelInfo[]): ExpandedClaudeModel[] {
   const standardByBase = new Map<string, ModelInfo>();
   const variantByBase = new Map<string, ModelInfo>();
+  const seenValues = new Set<string>();
+  const deduped: ModelInfo[] = [];
   for (const model of catalog) {
+    const key = model.value.toLowerCase();
+    if (seenValues.has(key)) continue;
+    seenValues.add(key);
+    deduped.push(model);
     if (ONE_MILLION.test(model.value)) {
       const base = model.value.replace(ONE_MILLION, "").toLowerCase();
       if (!variantByBase.has(base)) variantByBase.set(base, model);
-    } else {
-      const base = model.value.toLowerCase();
-      if (!standardByBase.has(base)) standardByBase.set(base, model);
+    } else if (!standardByBase.has(key)) {
+      standardByBase.set(key, model);
     }
   }
   const expanded: ExpandedClaudeModel[] = [];
-  for (const model of catalog) {
+  for (const model of deduped) {
     if (ONE_MILLION.test(model.value)) {
       const base = model.value.replace(ONE_MILLION, "").toLowerCase();
       if (standardByBase.has(base)) continue;
@@ -712,7 +765,7 @@ export function expandClaudeContextVariants(catalog: ModelInfo[]): ExpandedClaud
     const base = model.value.toLowerCase();
     const explicitVariant = variantByBase.get(base);
     if (explicitVariant) {
-      const baseLabel = model.displayName.replace(CONTEXT_LABEL_SUFFIX, "");
+      const baseLabel = model.displayName.replace(CONTEXT_LABEL_SUFFIX, "").replace(/\s+1m$/i, "");
       expanded.push({ model, contextWindow: STANDARD_CONTEXT_WINDOW, has1mSibling: true });
       expanded.push({
         model: { ...explicitVariant, displayName: `${baseLabel} 1M` },
@@ -731,7 +784,7 @@ export function expandClaudeContextVariants(catalog: ModelInfo[]): ExpandedClaud
       });
       continue;
     }
-    const isAlready1m = ONE_MILLION.test(model.resolvedModel ?? "");
+    const isAlready1m = ONE_MILLION.test(model.resolvedModel ?? "") || ALREADY_ONE_MILLION_LABEL.test(model.displayName.trim());
     expanded.push({
       model,
       ...(isAlready1m ? { contextWindow: ONE_MILLION_CONTEXT_WINDOW, is1mVariant: true } : {}),

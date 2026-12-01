@@ -788,25 +788,29 @@ function toModelChoices(
   options: readonly BackendModelOption[],
   toChoice: (option: BackendModelOption) => ModelSettingsChoice,
 ): ModelSettingsChoice[] {
-  const oneMillionByBase = new Map<string, BackendModelOption>();
   const standardByBase = new Map<string, BackendModelOption>();
+  const oneMillionByBase = new Map<string, BackendModelOption>();
   for (const option of options) {
     if (ONE_MILLION_MODEL_SUFFIX.test(option.id)) {
-      oneMillionByBase.set(option.id.replace(ONE_MILLION_MODEL_SUFFIX, "").toLowerCase(), option);
+      const base = option.id.replace(ONE_MILLION_MODEL_SUFFIX, "").toLowerCase();
+      if (!oneMillionByBase.has(base)) oneMillionByBase.set(base, option);
     } else {
-      standardByBase.set(option.id.toLowerCase(), option);
+      const base = option.id.toLowerCase();
+      if (!standardByBase.has(base)) standardByBase.set(base, option);
     }
   }
+  const pairedOneMillion = new Set<BackendModelOption>();
   const choices: ModelSettingsChoice[] = [];
   for (const option of options) {
     if (ONE_MILLION_MODEL_SUFFIX.test(option.id)) {
       const base = option.id.replace(ONE_MILLION_MODEL_SUFFIX, "").toLowerCase();
-      if (standardByBase.has(base)) continue;
+      if (standardByBase.has(base) && oneMillionByBase.get(base) === option) continue;
       choices.push(toChoice(option));
       continue;
     }
     const paired1m = oneMillionByBase.get(option.id.toLowerCase());
-    if (paired1m) {
+    if (paired1m && !pairedOneMillion.has(paired1m)) {
+      pairedOneMillion.add(paired1m);
       choices.push({
         ...toChoice(option),
         contextPair: {
@@ -815,9 +819,9 @@ function toModelChoices(
           oneMillionLabel: paired1m.label ?? `${option.label ?? option.id} 1M`,
         },
       });
-      continue;
+    } else {
+      choices.push(toChoice(option));
     }
-    choices.push(toChoice(option));
   }
   return choices;
 }

@@ -56879,7 +56879,7 @@ button.composer__subthread-source-parent:hover {
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 11px;
   font-weight: 500;

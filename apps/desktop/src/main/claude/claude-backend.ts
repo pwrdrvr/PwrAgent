@@ -72,7 +72,7 @@ import {
 } from "./claude-permissions";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
-import { claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
+import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
 import {
   CLAUDE_TERMINAL_COMMANDS_SEED,
   isClaudeCompactCommandAvailable,
@@ -826,6 +826,7 @@ export class ClaudeBackend {
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
+  private pickerModelIds?: ReadonlySet<string>;
   private sdkCatalogModelIds?: ReadonlySet<string>;
   private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
@@ -1158,6 +1159,7 @@ export class ClaudeBackend {
     claudeBackendLog.info("Claude sign-in changed; reading the model catalog again", { reason });
     this.launchEpoch += 1;
     this.models = undefined;
+    this.pickerModelIds = undefined;
     this.sdkCatalogModelIds = undefined;
     this.nextModelRefreshAt = 0;
     try {
@@ -1174,14 +1176,20 @@ export class ClaudeBackend {
     if (!this.closing) await this.reportAuthStatus();
   }
 
-  /** The context window setting changed: Claude Code lists other variants. */
+  /** The Default context window setting changed: update the default row without re-probing. */
   async contextWindowChanged(): Promise<void> {
-    // Even signed out: a read already running answers for the old window.
-    this.launchEpoch += 1;
     if (this.closing || !this.installation.executable || this.installation.authStatus === "sign-in-required") return;
-    claudeBackendLog.info("Claude context window setting changed; reading the model catalog again", {
-      contextWindow: this.options.readContextWindow?.() ?? "1m",
-    });
+    const contextWindow = this.options.readContextWindow?.() ?? "1m";
+    claudeBackendLog.info("Claude default context window setting changed", { contextWindow });
+    if (this.verifiedModelEpoch === this.launchEpoch && this.models) {
+      await this.publishModels(this.models);
+      return;
+    }
+    if (this.modelDiscovery?.epoch === this.launchEpoch) {
+      await this.modelDiscovery.promise;
+      if (!this.closing && this.models) await this.publishModels(this.models);
+      return;
+    }
     this.nextModelRefreshAt = 0;
     await this.refreshModelCatalog();
   }
@@ -1195,7 +1203,7 @@ export class ClaudeBackend {
     const model = params.model ?? session.thread.model;
     const resolution = resolveClaudeWireModel(model, {
       sdkCatalogIds: this.sdkCatalogModelIds,
-      ...(this.models ? { pickerModelIds: new Set(this.models.map((option) => option.id)) } : {}),
+      pickerModelIds: this.pickerModelIds,
       defaultContextWindow: this.options.readContextWindow?.() ?? "1m",
     });
     return claudeSessionConfig(params, session, resolution);
@@ -2018,7 +2026,7 @@ export class ClaudeBackend {
       });
     }
     try {
-      if (config.wireModel !== live.config.wireModel) {
+      if (config.model !== live.config.model && config.wireModel !== live.config.wireModel) {
         await query.setModel(config.wireModel);
         live.config.wireModel = config.wireModel;
       }
@@ -2207,8 +2215,10 @@ export class ClaudeBackend {
 
   private async publishModels(models: BackendModelOption[]): Promise<void> {
     if (models.length === 0) return;
-    const changed = JSON.stringify(this.models) !== JSON.stringify(models);
-    this.models = models;
+    const projected = applyClaudeDefaultContextWindow(models, this.options.readContextWindow?.() ?? "1m");
+    const changed = JSON.stringify(this.models) !== JSON.stringify(projected);
+    this.models = projected;
+    this.pickerModelIds = new Set(projected.flatMap((option) => [option.id, option.id.toLowerCase()]));
     if (changed) await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
   }
 
