@@ -4377,7 +4377,7 @@ export class DesktopBackendRegistry {
     const acpSummaries = !policy || policy.enabledBackends.some(isAcpBackendId)
       ? await this.acpBackend.describeInstalledBackends(refreshAntigravityQuota)
       : [];
-    const summaries = [codexSummary, this.claudeBackend.summary()];
+    const summaries = [codexSummary, this.claudeBackend.summary(this.startupProviderRefreshStatus?.state === "checking")];
     const enabled = [...summaries, ...acpSummaries].filter(backend => !policy || policy.enabledBackends.includes(backend.kind))
       .map(backend => !policy ? backend : { ...backend,
         ...(backend.kind === "codex" && !this.codexOpenAiProviderEnabled ? { codexOpenAiProviderEnabled: false as const } : {}),

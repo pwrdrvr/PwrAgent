@@ -1780,6 +1780,7 @@ describe("Claude SDK backend", () => {
     const backend = f.openBackend({ ...f.backendOptions, discoverModels });
     await backend.startThread({ cwd: f.root, executionMode: "default" });
     expect(discoverModels).not.toHaveBeenCalled();
+    f.events.length = 0;
     await backend.discover();
     expect(discoverModels).toHaveBeenCalledWith({ executable: "/fixture/claude", cliVersion: "2.1.330", signal: expect.any(AbortSignal), env: {
       PATH: "/fixture", CLAUDE_CODE_REPORT_FINDINGS: "1", CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
@@ -1823,8 +1824,16 @@ describe("Claude SDK backend", () => {
       release.resolve();
       await Promise.all([discovery, close]);
     }
-    if (phase === "installation") expect(models).not.toHaveBeenCalled();
-    expect(f.events).toEqual([]);
+    if (phase === "installation") {
+      expect(models).not.toHaveBeenCalled();
+      expect(f.events).toEqual([]);
+    } else {
+      // Installation readiness was already published. Closing during the model
+      // probe must not publish its late catalog.
+      expect(f.events).toEqual([{ backend: "claude", notification: {
+        method: "backend/providerStatus/updated", params: { backend: "claude" },
+      } }]);
+    }
   });
 
   it("does not start discovery after a pending environment read resumes during close", async () => {
