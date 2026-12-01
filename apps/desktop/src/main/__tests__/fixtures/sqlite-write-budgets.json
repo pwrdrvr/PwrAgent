@@ -1,4 +1,7 @@
 {
+  "antigravity-quota-repeat-rejection": {"commits": 1, "note": "One later rejection persists new evidence. A stale clear commits nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "antigravity-catalog-reprobe": {"commits": 1, "note": "One catalog publication after overlapping drift signals. Session setup excluded.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
+  "antigravity-quota-reset": {"commits": 1, "note": "One commit clears two recovered pools. A repeated clear writes nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "archive-undo-restore-viewer-mount": {"commits": 1, "note": "Restore one missing viewer mount in one commit, with zero writes if the viewer already mounted it again.", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},
   "cancelled-pr-auto-fix-redelivery": {"commits": 0, "note": "Ten background observations of a cancelled fingerprint after owner restart commit no writes. 0 MB/day.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "antigravity-sandboxed-git-config-card": {"commits": 1, "note": "First sandboxed Git config failure for one thread and file: one to-do card (~24 KB WAL). At most once per thread and file per app run: ~0.25 MB/day at 10 affected threads/day; repeats write nothing.", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},

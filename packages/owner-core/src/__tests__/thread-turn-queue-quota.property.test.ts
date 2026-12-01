@@ -55,3 +55,22 @@ it("retains deferred admission across cancellations before provider dispatch", a
     (count, cancelled) => replayCancelledPausedEntries(count, Math.min(count, cancelled)),
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
+
+it("latches only waiting entries that draw from the exhausted pool", async () => {
+  const owner = { backend: "acp:antigravity" as const, threadId: "mixed-models" };
+  const queue = new ThreadTurnQueue({
+    isQuotaHeld: (_backend, entry) => entry.model === "gemini-4-neon",
+    startTurn: async (entry) => ({ ...entry, turnId: "turn" }),
+  });
+  const waiting = (model: string, id: string) => ({
+    ...owner, input: [{ type: "text" as const, text: "run" }], id, model, origin: "manual" as const, createdAt: 1,
+  });
+  try {
+    queue.restoreQueued([waiting("gemini-4-neon", "1"), waiting("claude-opus-5-5", "2")]);
+    await queue.holdBackendForQuota(owner.backend);
+    await queue.submit(waiting("claude-sonnet-5-5", "3"));
+    expect(queue.getQueuedEntries(owner).map(entry => Boolean(entry.manualReleaseRequired))).toEqual([true, false, false]);
+  } finally {
+    queue.close();
+  }
+});

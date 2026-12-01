@@ -323,7 +323,7 @@ export type DesktopTaskMonitorModelChoice = {
 /** Whole name segments only: "gemini-3-pro" must not pass as "mini". */
 export function isLightweightHelperModel(modelId: string): boolean {
   return /(?:^|[^a-z])(?:mini|lite|flash|haiku|small|nano|luna)(?:$|[^a-z])/iu
-    .test(modelId);
+    .test(modelId) || /^gemini-\d+(?:\.\d+)*-hydrogen$/iu.test(modelId);
 }
 
 /**
