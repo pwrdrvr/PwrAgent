@@ -5,16 +5,18 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildPullRequestStatusKey, buildThreadIdentityKey, isThreadLinkNavigationQuery, NAVIGATION_INDEX_MAX_INPUT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey, isThreadLinkNavigationQuery, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
   NAVIGATION_DIRECTORY_SET_CHANGED_METHOD,
   NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+  NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationPullRequestKeysMayMatch,
   normalizedNavigationPullRequestKey,
   navigationQueryEventRequiresRefresh,
+  readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry, type DesktopBackendRegistry } from "./backend-registry";
 import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-request-runtime";
@@ -217,11 +219,11 @@ export function navigationPullRequestProjection(options: {
   backend?: AppServerBackendScope;
 }): NavigationPullRequestProjection {
   const priority = options.kind === "star-map" ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.page;
-  const verify = (batches: PrSummary[][]) => {
+  const verify = (batches: PrSummary[][], refs?: NavigationIdentity[]) => {
     const registry = options.registry ?? getDesktopBackendRegistry();
     const demand = { signal: options.signal, priority: () => priority };
-    return Promise.all(batches.map((prs) => options.backgroundValidation
-      ? readSidebarPullRequests(registry, prs, demand)
+    return Promise.all(batches.map((prs, i) => options.backgroundValidation
+      ? readSidebarPullRequests(registry, prs, demand, refs?.[i])
       : registry.canonicalizeNavigationPullRequests(prs, demand)));
   };
   return {
@@ -233,22 +235,34 @@ export function navigationPullRequestProjection(options: {
         const registry = options.registry ?? getDesktopBackendRegistry();
         const owner = liveOwners.get(registry);
         const live = owner?.overlay === overlay ? owner.scopes.get(options.backend ?? "all")?.reference.deref() : undefined;
-        if (live) return verify(threads.map((ref) => live.attachments(ref)));
+        if (live) return verify(threads.map((ref) => live.attachments(ref)), threads);
       }
-      return verify(overlay.readNavigationPullRequests(threads));
+      return verify(overlay.readNavigationPullRequests(threads), threads);
     },
   };
 }
 
-const pendingSidebarNotifications = new WeakSet<DesktopBackendRegistry>();
+const pendingSidebarNotifications = new WeakMap<DesktopBackendRegistry, Set<string> | null>();
 
-function publishSidebarEnrichment(registry: DesktopBackendRegistry): void {
-  if (pendingSidebarNotifications.has(registry)) return;
-  pendingSidebarNotifications.add(registry);
+function addSidebarEnrichmentKeys(target: Set<string>, keys: Iterable<string>): Set<string> | null {
+  for (const key of keys) {
+    target.add(key);
+    if (target.size > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return null;
+  }
+  return target;
+}
+
+function publishSidebarEnrichment(registry: DesktopBackendRegistry, keys?: Iterable<string>): void {
+  const pending = pendingSidebarNotifications.get(registry);
+  if (pending === null) return;
+  pendingSidebarNotifications.set(registry, keys ? addSidebarEnrichmentKeys(pending ?? new Set(), keys) : null);
+  if (pending) return;
   setImmediate(() => {
+    const keys = pendingSidebarNotifications.get(registry);
     pendingSidebarNotifications.delete(registry);
+    const rows = keys ? readNavigationSidebarEnrichmentRows([...keys].map(parseThreadIdentityKey)) : undefined;
     void registry.publishLocalEvent?.({ backend: "codex", notification: {
-      method: NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, params: {},
+      method: NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, params: rows ? { sidebarEnrichmentRows: rows } : {},
     } }).catch((error: unknown) => navigationQueryLog.warn("sidebar enrichment notification failed", { error: String(error) }));
   });
 }
@@ -261,7 +275,11 @@ type SidebarPrProjection = {
   verifiedEpoch: number;
   expiresAt: number;
 };
-type SidebarPrValidation = SidebarPrProjection & { pending: boolean };
+type SidebarPrValidation = SidebarPrProjection & {
+  pending?: boolean;
+  /** Rows with a page based on this verdict, including readers of earlier cached results. */
+  dependentRows: Set<string> | null;
+};
 type SidebarPrCache = {
   validations: Map<string, SidebarPrValidation>;
   statuses: Map<string, SidebarPrProjection>;
@@ -353,7 +371,7 @@ async function readSidebarPrStatuses(registry: DesktopBackendRegistry, cache: Si
 }
 
 async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: PrSummary[],
-  demand: PrMetadataDemand): Promise<PrSummary[]> {
+  demand: PrMetadataDemand, ref?: NavigationIdentity): Promise<PrSummary[]> {
   demand.signal?.throwIfAborted();
   if (!prs.length) return [];
   const cache = sidebarPrCache(registry);
@@ -373,11 +391,17 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
       indexSidebarPrProjection(cache, oldest[1], new Set());
       cache.validations.delete(oldest[0]);
     }
-    validation = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0, pending: false };
+    validation = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0, dependentRows: new Set() };
     cache.validations.set(key, validation);
     indexSidebarPrProjection(cache, validation, new Set(prs.map(buildPullRequestStatusKey)));
   }
   const entry = validation;
+  if (entry.dependentRows) {
+    // Keep dependents across verdict expiry. A page that reused the old
+    // verdict may stay mounted without joining the next background read.
+    entry.dependentRows = ref && !ref.ownerInstanceId && ref.threadId.length <= 128
+      ? addSidebarEnrichmentKeys(entry.dependentRows, [buildThreadIdentityKey(ref.backend, ref.threadId)]) : null;
+  }
   const { epoch } = entry;
   if (entry.expiresAt > Date.now() && entry.verifiedEpoch === epoch && isDeepStrictEqual(entry.input, prs)) {
     return entry.rows;
@@ -415,7 +439,7 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
         const proof = sidebarCheckoutProof(cache, binding);
         const verified = proof ? rows.filter((pr) => proof.admitted.has(checkoutBinding(pr)))
           : await registry.canonicalizeNavigationPullRequests(rows, demand);
-        if (entry.epoch !== epoch) { publishSidebarEnrichment(registry); return; }
+        if (entry.epoch !== epoch) { publishSidebarEnrichment(registry, entry.dependentRows ?? undefined); return; }
         entry.expiresAt = proof?.expiresAt ?? Date.now() + SIDEBAR_PR_VALIDATION_REUSE_MS;
         if (!proof) {
           if (!cache.checkouts.has(binding) && cache.checkouts.size >= MAX_SIDEBAR_PR_VALIDATIONS) {
@@ -423,7 +447,9 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
           }
           cache.checkouts.set(binding, { admitted: new Set(verified.map(checkoutBinding)), expiresAt: entry.expiresAt });
         }
-        if (!isDeepStrictEqual(entry.rows.map(checkoutBinding), verified.map(checkoutBinding))) publishSidebarEnrichment(registry);
+        if (!isDeepStrictEqual(entry.rows.map(checkoutBinding), verified.map(checkoutBinding))) {
+          publishSidebarEnrichment(registry, entry.dependentRows ?? undefined);
+        }
         entry.input = prs;
         entry.rows = verified;
         entry.verifiedEpoch = epoch;
@@ -828,7 +854,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (changed.length) {
         read.rows = rows;
         live.refreshRows(changed, true);
-        publishSidebarEnrichment(registry);
+        publishSidebarEnrichment(registry, changed);
       }
     }).finally(() => {
       read.pending = undefined;

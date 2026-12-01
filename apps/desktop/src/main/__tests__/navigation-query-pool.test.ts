@@ -321,6 +321,24 @@ describe("NavigationQueryPool", () => {
     expect(pool.getBudgetUsage().retainedBytes).toBe(0);
   });
 
+  it("shares an in-flight directory index across a row enrichment publication", async () => {
+    const pool = new NavigationQueryPool();
+    const directoryIndex = { ...request, query: { kind: "directory-index" } } as const;
+    const pending = Promise.withResolvers<NavigationQueryPage>();
+    const load = vi.fn(() => pending.promise);
+    const first = pool.read({ consumerId: "initial", request: directoryIndex, load });
+    pool.invalidateQueryOwner(undefined, "metadata", "navigation/sidebarEnrichment/updated", {
+      backend: "codex", notification: { method: "navigation/sidebarEnrichment/updated", params: {} },
+    });
+    const second = pool.read({ consumerId: "after-enrichment", request: directoryIndex, load });
+    pending.resolve(page);
+    await expect(Promise.all([first, second])).resolves.toEqual([page, page]);
+    // Stack and PR chips do not change directory descriptors or counts.
+    expect(load).toHaveBeenCalledOnce();
+    pool.release("initial");
+    pool.release("after-enrichment");
+  });
+
   it("never reloads a page for its own readers while invalidations land during every load", async () => {
     const pool = new NavigationQueryPool();
     const gates: Array<(value: NavigationQueryPage) => void> = [];

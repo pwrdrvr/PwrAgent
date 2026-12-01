@@ -118,7 +118,7 @@ import {
   FEDERATION_HEALTH_CHANGED_METHOD,
   FEDERATION_SHUTDOWN_CHANGED_METHOD,
 } from "@pwragent/shared/contracts/federation";
-import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
 import { THREAD_TODO_FEED_ACKNOWLEDGED_METHOD } from "@pwragent/shared/thread-todo-feed";
 import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { projectThreadDisplayEvent } from "../app-server/thread-display-events";
@@ -1098,6 +1098,8 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
           ? { directoryKey: identity(params.directoryKey) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           ? { directoryGitRevisions: readDirectoryGitRevisions(params.directoryGitRevisions) } : {}),
+        ...(event.notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+          ? { sidebarEnrichmentRows: readNavigationSidebarEnrichmentRows(params.sidebarEnrichmentRows) } : {}),
         automationId: identity(params.automationId),
         runId: identity(params.runId),
       },

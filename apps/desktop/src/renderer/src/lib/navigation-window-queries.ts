@@ -15,6 +15,7 @@ import {
   navigationQueryEventRequiresRefresh,
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
+  readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
 import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -853,8 +854,16 @@ export class NavigationWindowQueries {
     const batch = ++this.nextDiagnosticBatch;
     const directoryScope = event ? readNavigationDirectoryScope(event.navigationDirectoryScope) : undefined;
     const notification = event?.notification;
-    const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown } | undefined;
+    const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown;
+      sidebarEnrichmentRows?: unknown } | undefined;
     const method = notification?.method === "navigation/invalidated" ? params?.sourceMethod : notification?.method;
+    const enrichmentRows = method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+      ? readNavigationSidebarEnrichmentRows(params?.sidebarEnrichmentRows) : undefined;
+    const enrichmentOwner = event?.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined;
+    const enrichment = enrichmentRows && {
+      ownerKeys: enrichmentRows.map(navigationIdentityKey),
+      viewerKeys: new Set(enrichmentRows.map((ref) => navigationIdentityKey({ ...ref, ownerInstanceId: enrichmentOwner }))),
+    };
     const workingState = method === "navigation/threadGitWorkingState/updated";
     const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
       ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
@@ -864,7 +873,8 @@ export class NavigationWindowQueries {
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
       if (owners && !owners.some((owner) => federationTargetsEqual(owner, resource.value.state.request.federationTarget))) continue;
-      const affected = event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions, activityIndex) : true;
+      const affected = enrichment ? this.sidebarEnrichmentAffectsResource(resource, enrichment, enrichmentOwner)
+        : event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions, activityIndex) : true;
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
@@ -930,6 +940,30 @@ export class NavigationWindowQueries {
       this.pendingWindowRefreshes.clear();
       this.publish();
     }
+  }
+
+  private sidebarEnrichmentAffectsResource(resource: Resource,
+    keys: { ownerKeys: readonly string[]; viewerKeys: ReadonlySet<string> }, ownerInstanceId: string | undefined): boolean {
+    const { request, page } = resource.value.state;
+    if (request.query.kind === "directory-index") return false;
+    const target = request.federationTarget;
+    const remoteOwnerPage = target?.scope === "remote";
+    if (remoteOwnerPage ? target.instanceId !== ownerInstanceId : request.inventory !== "viewer" && ownerInstanceId) return false;
+    // While membership is uncertain only the replacement snapshot can say
+    // whether a changed row will appear. The old page cannot fence it out.
+    if (resource.membershipUncertain || page?.coverage.state !== "complete") return true;
+    if (page.complete && (page.rangeStart ?? 0) === 0) {
+      return page.entries.some(({ row }) => keys.viewerKeys.has(navigationIdentityKey(row.ref)));
+    }
+    // A retained cursor still owns its off-page rows. Only a proof for the
+    // full population can exclude them on a partial or anchored page.
+    const proof = this.ownerPageProofs.get(page);
+    const dependencies = proof?.childRowDependencies ?? proof?.dependencies ?? this.metadataDependencies(page);
+    if (!dependencies) return true;
+    for (const key of remoteOwnerPage ? keys.ownerKeys : keys.viewerKeys) {
+      if (this.hasThreadDependency(dependencies, key)) return true;
+    }
+    return false;
   }
 
   private fenceBaseline(resource: Resource): void {

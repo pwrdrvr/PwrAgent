@@ -85,7 +85,7 @@ function thread(id: string, directory: number): NavigationThreadSummary {
       kind: "local", path: `/fixture/project-${directory}`, label: `project-${directory}` }] };
 }
 
-async function fixture(n: number) {
+async function fixture(n: number, pooled = false) {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const db = openInMemoryStateDb();
   const store = current.store = new SqliteOverlayStore(db);
@@ -141,7 +141,7 @@ async function fixture(n: number) {
   const snapshots = vi.spyOn(store, "updateRemoteThreadPinSnapshots");
   const materialize = vi.spyOn(store, "readNavigationQueryIndex");
   const service = initializeDesktopAppServerService();
-  const read = vi.fn((request: NavigationQueryRequest) => service.getNavigationQueryPage(request));
+  const read = vi.fn((request: NavigationQueryRequest, consumerId?: string) => service.getNavigationQueryPage(request, pooled ? consumerId : undefined));
   const requests = new Map<string, NavigationQueryRequest>();
   const base = { protocol: 2 as const, consumer: "main-sidebar" as const, inventory: "viewer" as const, pageSize: 1 };
   requests.set("index", { ...base, pageSize: 100, query: { kind: "directory-index" } });
@@ -149,9 +149,13 @@ async function fixture(n: number) {
     requests.set(`directory-${i}`, { ...base, query: { kind: "directory", directoryKey: `directory:/fixture/project-${i}` } });
     requests.set(`children-${i}`, { ...base, query: { kind: "children", parent: { backend: "codex", threadId: `root-${i}` } } });
   }
-  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const queries = new NavigationWindowQueries({
+    getNavigationQueryPage: read,
+    ...(pooled ? { releaseNavigationQuery: async (consumer: string) => getDesktopNavigationQueryPool().release(consumer) } : {}),
+  });
   const emit = (event: AgentEvent) => {
     for (const listener of [...listeners]) listener(event);
+    if (pooled) getDesktopNavigationQueryPool().invalidateQueryOwner(event.federationTarget, undefined, undefined, event);
     queries.invalidate(undefined, undefined, event);
   };
   publish = () => emit({ backend: "codex", notification: { method: "navigation/remoteThreadPins/changed", params: { instanceId: "peer" } } });
@@ -212,6 +216,46 @@ it("materializes viewer pins once per immutable owner pass, whatever the number 
         .toEqual(["codex:child-0"]);
     } finally { f.close(); }
   }), { numRuns: 25 });
+});
+
+it("refreshes only dependent sidebar pages when background checkout validation admits one PR", async () => {
+  const f = await fixture(6, true);
+  const validation = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const pr: PrSummary = {
+    number: 7, provider: "github.com", org: "fixture", repo: "repo", state: "passing",
+    lifecycleState: "open", url: "https://github.com/fixture/repo/pull/7",
+    linkedDirectoryPaths: ["/fixture/project-0"],
+  };
+  current.registry.canonicalizeNavigationPullRequests = async (prs, _demand, validateCheckout) => {
+    if (validateCheckout !== false) await validation.promise;
+    return prs;
+  };
+  const publish = current.registry.publishLocalEvent;
+  current.registry.publishLocalEvent = async (event) => {
+    await publish(event);
+    if (event.notification.method !== "navigation/sidebarEnrichment/updated") return;
+    f.emit(event);
+    published.resolve();
+  };
+  try {
+    await f.store.setThreadPullRequests({ backend: "codex", threadId: "child-0", prs: [pr], fetchedAt: 1 });
+    await f.mountVerified();
+    const children = () => f.queries.getSnapshot().resources.get("children-0")!.state.page?.entries;
+    expect(children()?.[0]?.row.prs ?? []).toEqual([]);
+    f.reset();
+    validation.resolve();
+    await published.promise;
+    await f.queries.refresh(undefined, undefined, true);
+    await until(f.idle);
+    expect(children()?.[0]?.row.prs?.map(({ number }) => number)).toEqual([7]);
+    // One attachment cannot change other projects, directory counts or another tray.
+    const reads = f.read.mock.calls.map(([request]) => request.query);
+    expect(reads.length).toBeLessThanOrEqual(2);
+    expect(reads).toContainEqual({ kind: "children", parent: { backend: "codex", threadId: "root-0" } });
+    expect(reads.every((query) => query.kind === "children" && query.parent.threadId === "root-0"
+      || query.kind === "directory" && query.directoryKey === "directory:/fixture/project-0")).toBe(true);
+  } finally { validation.resolve(); f.close(); }
 });
 
 it("admits births from a mounted owner outside the visible page and fences a newly mounting owner", async () => {

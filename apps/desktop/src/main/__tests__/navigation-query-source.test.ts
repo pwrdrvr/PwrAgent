@@ -1721,6 +1721,35 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
 });
 
+it.each([0, 1])("notifies both rows when row %i revalidates a shared checkout verdict", async (initiator) => {
+  const { registry } = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+    url: "https://github.com/fixture/project/pull/1", state: "passing", linkedDirectoryPaths: ["/fixture"] };
+  const refs = ["first", "second"].map((threadId) => ({ backend: "codex" as const, threadId }));
+  let publication = Promise.withResolvers<AgentEvent>();
+  registry.publishLocalEvent = async (event) => { publication.resolve(event); };
+  let checkoutMatches = true;
+  registry.canonicalizeNavigationPullRequests = async (rows, _demand, checkout) => checkout === false || checkoutMatches ? rows : [];
+  using attachments = vi.spyOn(mocks.store, "readNavigationPullRequests").mockReturnValue([[pr]]);
+  const now = Date.now();
+  using clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const page = navigationPullRequestProjection({ kind: "directory", registry, backgroundValidation: true });
+  expect(await page.read([refs[0]!])).toEqual([[]]);
+  await publication.promise;
+  expect(await page.read([refs[0]!])).toEqual([[pr]]);
+  expect(await page.read([refs[1]!])).toEqual([[pr]]);
+  expect(attachments).toHaveBeenCalledTimes(3);
+
+  clock.mockReturnValue(now + 60_001);
+  checkoutMatches = false;
+  publication = Promise.withResolvers<AgentEvent>();
+  expect(await page.read([refs[initiator]!])).toEqual([[pr]]);
+  // Both pages display this checkout verdict. Only the initiator reread it.
+  expect((await publication.promise).notification).toEqual({ method: "navigation/sidebarEnrichment/updated",
+    params: { sidebarEnrichmentRows: refs } });
+  expect(await page.read([refs[1 - initiator]!])).toEqual([[]]);
+});
+
 it("keeps a verified PR visible when a post-turn lookup rewrites its saved status", async () => {
   const source = createSource();
   const publish = vi.fn(async () => {});
