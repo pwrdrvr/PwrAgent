@@ -551,5 +551,103 @@ describe("mcp-paste-parser", () => {
         expect(remoteRes.drafts[0]?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
       }
     });
+
+    it("parses pasted Codex TOML [mcp_servers.*] blocks without leaking secrets into stdio args", () => {
+      const secret = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1"].join("_");
+      const toml = [
+        "[mcp_servers.github]",
+        'command = "npx"',
+        'args = ["-y", "@modelcontextprotocol/server-github"]',
+        "[mcp_servers.github.env]",
+        `GITHUB_TOKEN = "${secret}"`,
+      ].join("\n");
+      const result = parseMcpPaste(toml);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.format).toBe("toml_single");
+      const draft = result.drafts[0];
+      expect(draft?.kind).toBe("stdio");
+      if (draft?.kind !== "stdio") return;
+      expect(draft.command).toBe("npx");
+      expect(draft.args).toEqual(["-y", "@modelcontextprotocol/server-github"]);
+      expect(draft.env.find((e) => e.name === "GITHUB_TOKEN")).toMatchObject({
+        secret: true,
+        value: secret,
+      });
+    });
+
+    it("peels env wrappers and flags in both CLI add and raw stdio commands without leaking secrets", () => {
+      const secret = ["ghp", "B1c2D3e4F5g6H7i8J9k0L1"].join("_");
+      const cases = [
+        `claude mcp add github -- env GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `env -u HOME GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `env -- GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `export A=1\nB=2\nexport GITHUB_TOKEN=${secret}\nnpx -y @modelcontextprotocol/server-github`,
+        `export A=1 && export GITHUB_TOKEN=${secret}\nnpx -y @modelcontextprotocol/server-github`,
+      ];
+      for (const input of cases) {
+        const result = parseMcpPaste(input);
+        expect(result.ok).toBe(true);
+        if (!result.ok) continue;
+        const draft = result.drafts[0];
+        expect(draft?.kind).toBe("stdio");
+        if (draft?.kind !== "stdio") continue;
+        expect(draft.command).toBe("npx");
+        expect(draft.args.join(" ")).not.toContain(secret);
+        expect(draft.env.find((e) => e.name === "GITHUB_TOKEN")).toMatchObject({
+          secret: true,
+          value: secret,
+        });
+      }
+
+      const missingCmd = parseMcpPaste(`claude mcp add github -- GITHUB_TOKEN=${secret}`);
+      expect(missingCmd.ok).toBe(false);
+    });
+
+    it("moves secret docker/podman run -e KEY=VALUE flags into vaulted env entries", () => {
+      const secret = ["ghp", "C1d2E3f4G5h6I7j8K9l0M1"].join("_");
+      const result = parseMcpPaste(
+        `docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN=${secret} -e LOG_LEVEL=info ghcr.io/github/github-mcp-server`,
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const draft = result.drafts[0];
+      expect(draft?.kind).toBe("stdio");
+      if (draft?.kind !== "stdio") return;
+      expect(draft.command).toBe("docker");
+      expect(draft.args).toEqual([
+        "run",
+        "-i",
+        "--rm",
+        "-e",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "-e",
+        "LOG_LEVEL=info",
+        "ghcr.io/github/github-mcp-server",
+      ]);
+      expect(draft.env.find((e) => e.name === "GITHUB_PERSONAL_ACCESS_TOKEN")).toMatchObject({
+        secret: true,
+        value: secret,
+      });
+    });
+
+    it("rejects malformed hostnames like http://<) as remote URLs and flags <password> placeholders", () => {
+      const badUrl = parseMcpPaste("http://<)");
+      if (badUrl.ok) {
+        expect(badUrl.format).not.toBe("remote_url");
+      }
+
+      const dbUrl = parseMcpPaste("DATABASE_URL=postgres://user:<password>@localhost:5432/db npx -y mcp-postgres");
+      expect(dbUrl.ok).toBe(true);
+      if (!dbUrl.ok || dbUrl.drafts[0]?.kind !== "stdio") return;
+      expect(dbUrl.drafts[0].env[0]?.placeholder).toBe(true);
+
+      const longName = "a".repeat(95);
+      const longJson = parseMcpPaste(JSON.stringify({ mcpServers: { [longName]: { url: "https://example.com/mcp" } } }));
+      expect(longJson.ok).toBe(true);
+      if (longJson.ok) {
+        expect(longJson.drafts[0]!.suggestedName.length).toBeLessThanOrEqual(80);
+      }
+    });
   });
 });

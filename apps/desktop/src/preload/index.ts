@@ -395,6 +395,8 @@ import type {
   ScanAgentMcpConfigsResponse,
   CopyAgentMcpConfigRequest,
   CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -1312,6 +1314,7 @@ import {
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
   MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
   MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL,
   MESSAGING_APPROVE_PAIRING_CHANNEL,
   MESSAGING_CLEAR_DEFAULT_AGENT_CHANNEL,
   MESSAGING_GENERATE_PAIRING_TOKEN_CHANNEL,
@@ -1745,6 +1748,10 @@ const desktopApi = Object.freeze({
     request: CopyAgentMcpConfigRequest,
   ): Promise<CopyAgentMcpConfigResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL, request),
+  copyAgentMcpConfigs: async (
+    request: CopyAgentMcpConfigsRequest,
+  ): Promise<CopyAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL, request),
   setMcpConnectionEnabled: async (
     request: SetMcpConnectionEnabledRequest,
   ): Promise<MutateMcpConnectionResponse> =>

@@ -7,6 +7,7 @@ import {
   buildAgentMcpConfigSources,
   parseMcpServersToml,
   resolveAgentMcpCopyRequest,
+  resolveAgentMcpCopyRequests,
   scanAgentMcpConfigs,
 } from "../mcp-connections/agent-mcp-import";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
@@ -556,6 +557,167 @@ describe("agent-mcp-import", () => {
           existingConnections: existing,
         }),
       ).rejects.toThrow(/already configured in PwrAgent/i);
+    }
+  });
+
+  it("matches TOML 1.0 multiline strings, unicode escapes, [mcp_servers] dotted keys, and isolates malformed sections", () => {
+    const validToml = [
+      "[mcp_servers]",
+      'github.command = "npx"',
+      'github.args = ["-y", """@org/demo"""]',
+      'github.env.API_KEY = "\\u0061\\u0062\\u0063"',
+    ].join("\n");
+    const parsedValid = parseMcpServersToml(validToml);
+    expect(parsedValid.github).toEqual({
+      command: "npx",
+      args: ["-y", "@org/demo"],
+      env: { API_KEY: "abc" },
+    });
+
+    const partialMalformedToml = [
+      "[mcp_servers.broken]",
+      'command = "npx"',
+      'args = ["-y"',
+      "[mcp_servers.good]",
+      'command = "uvx"',
+      'args = ["mcp-server-fetch"]',
+    ].join("\n");
+    const recovered = parseMcpServersToml(partialMalformedToml);
+    expect(recovered.good).toEqual({
+      command: "uvx",
+      args: ["mcp-server-fetch"],
+    });
+  });
+
+  it("rejects platform-mismatched or malformed IPC URLs and clamps >80-char colliding names", async () => {
+    const homeDir = await makeTempDir("pwragent-import-ipc-name-");
+    const longName = "a".repeat(72);
+    await writeFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          [longName]: { url: "https://long-name.example.com/mcp" },
+          winPipe: { url: "pipe:///pipe/demo-mcp#/mcp" },
+          badIpc: { url: "unix://relative/not-abs.sock" },
+        },
+      }),
+      "utf8",
+    );
+
+    const existing: McpConnectionRecord[] = [
+      {
+        id: "existing-long",
+        displayName: longName,
+        serverUrl: "https://other-long.example.com/mcp",
+        authMode: "oauth",
+        kind: "remote",
+        enabled: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    const darwinScan = await scanAgentMcpConfigs({
+      homeDir,
+      env: {},
+      platform: "darwin",
+      existingConnections: existing,
+    });
+    const winPipeCandidate = darwinScan.candidates.find((c) => c.serverName === "winPipe");
+    const badIpcCandidate = darwinScan.candidates.find((c) => c.serverName === "badIpc");
+    const longCandidate = darwinScan.candidates.find((c) => c.serverName === longName);
+
+    expect(winPipeCandidate).toMatchObject({ canDirectImport: false, importHint: "unsupported_url" });
+    expect(badIpcCandidate).toMatchObject({ canDirectImport: false, importHint: "unsupported_url" });
+    expect(longCandidate?.canDirectImport).toBe(true);
+    expect(longCandidate!.suggestedName.length).toBeLessThanOrEqual(80);
+    expect(longCandidate!.suggestedName).not.toBe(longName);
+
+    // Same pipe:// URL is supported on Windows.
+    const winScan = await scanAgentMcpConfigs({ homeDir, env: {}, platform: "win32" });
+    expect(winScan.candidates.find((c) => c.serverName === "winPipe")?.canDirectImport).toBe(true);
+  });
+
+  it("bounds config file stats to 1 for targeted single copy and 1 scan per batch copy while deduplicating names and targets", async () => {
+    const homeDir = await makeTempDir("pwragent-import-scaling-");
+    const projDir = await makeTempDir("pwragent-import-scaling-proj-");
+    await mkdir(path.join(homeDir, ".cursor"), { recursive: true });
+
+    const claudeServers: Record<string, { url: string }> = {};
+    for (let i = 0; i < 8; i += 1) {
+      claudeServers[`svc_${i}`] = { url: `https://svc-${i}.example.com/mcp` };
+    }
+    claudeServers.shared = { url: "https://one.example.com/mcp" };
+    await writeFile(path.join(homeDir, ".claude.json"), JSON.stringify({ mcpServers: claudeServers }), "utf8");
+    await writeFile(
+      path.join(projDir, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          shared: { url: "https://two.example.com/mcp" },
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(homeDir, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          sameUpperUrl: { url: "https://ONE.EXAMPLE.COM:443/mcp" },
+        },
+      }),
+      "utf8",
+    );
+
+    const scan = await scanAgentMcpConfigs({
+      homeDir,
+      env: {},
+      platform: "darwin",
+      projectDirectories: [projDir],
+    });
+    expect(scan.candidates).toHaveLength(11);
+
+    // Targeted single copy must stat only the 1 matching allowlisted file (not all 14 files).
+    let singleStats = 0;
+    const first = scan.candidates[0]!;
+    await resolveAgentMcpCopyRequest(first.importId, {
+      homeDir,
+      env: {},
+      platform: "darwin",
+      projectDirectories: [projDir],
+      configPath: first.configPath,
+      onConfigFileStat: () => {
+        singleStats += 1;
+      },
+    });
+    expect(singleStats).toBe(1);
+
+    // Batch copy of all 11 items across 3 config files must stat only those 3 files once (not 11 * 14 = 154).
+    let batchStats = 0;
+    const batch = await resolveAgentMcpCopyRequests(
+      scan.candidates.map((c) => ({ importId: c.importId, configPath: c.configPath })),
+      {
+        homeDir,
+        env: {},
+        platform: "darwin",
+        projectDirectories: [projDir],
+        onConfigFileStat: () => {
+          batchStats += 1;
+        },
+      },
+    );
+    expect(batchStats).toBe(3);
+
+    const succeeded = batch.filter((r) => r.ok);
+    const failed = batch.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(10);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.error).toMatch(/already configured/i);
+
+    // Every resolved displayName in the batch is unique and <= 80 chars.
+    const resolvedNames = succeeded.map((r) => r.request.displayName);
+    expect(new Set(resolvedNames.map((n) => n.toLowerCase())).size).toBe(resolvedNames.length);
+    for (const name of resolvedNames) {
+      expect(name.length).toBeLessThanOrEqual(80);
     }
   });
 });

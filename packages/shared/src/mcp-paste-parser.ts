@@ -1,15 +1,22 @@
 import {
+  isCodexTomlTable,
+  parseCodexConfigToml,
+  type CodexTomlTable,
+} from "./codex-config-toml";
+import {
   MCP_STDIO_ENV_NAME_PATTERN,
   splitMcpCommandLine,
 } from "./contracts/mcp-connections";
 import { isGithubMcpServerUrl } from "./github-mcp";
-import { isMcpIpcUrl } from "./mcp-ipc-url";
+import { isMcpIpcUrl, parseMcpIpcUrl } from "./mcp-ipc-url";
 
 export type McpPasteSourceFormat =
   | "remote_url"
   | "stdio_command"
   | "json_single"
   | "json_multi"
+  | "toml_single"
+  | "toml_multi"
   | "cli_claude"
   | "cli_codex"
   | "cli_gemini";
@@ -166,9 +173,11 @@ export function isPlaceholderSecretValue(rawValue: string): boolean {
   if (!candidate) return false;
   if (PLACEHOLDER_WRAPPED_PATTERN.test(candidate)) return true;
   if (PLACEHOLDER_EXACT_PATTERN.test(candidate)) return true;
-  // Catch embedded `${ENV_VAR}` references or `<YOUR_TOKEN>` inside composite values.
+  // Catch embedded `${ENV_VAR}` references or `<YOUR_TOKEN>` / `<password>` inside composite values.
   if (/\$\{[A-Za-z0-9_.:-]+\}/.test(candidate)) return true;
-  if (/<(?:your|my|insert|replace|api|token|secret|key)[^<>]*>/i.test(candidate)) return true;
+  if (/<(?:your|my|insert|replace|api|token|secret|key|pass(?:word)?|pwd|cred(?:ential)?s?)[^<>]*>/i.test(candidate)) {
+    return true;
+  }
   return false;
 }
 
@@ -430,9 +439,59 @@ type ParsedHttpUrl = {
   hrefWithoutCredentialsAndHash: string;
 };
 
+const MAX_SUGGESTED_NAME_LENGTH = 80;
+
+function clampSuggestedName(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed) return "MCP server";
+  if (collapsed.length <= MAX_SUGGESTED_NAME_LENGTH) return collapsed;
+  return collapsed.slice(0, MAX_SUGGESTED_NAME_LENGTH).trimEnd() || "MCP server";
+}
+
+// WHATWG URL forbidden host code points (plus non-empty non-consecutive dot labels).
+const VALID_HOSTNAME_PATTERN =
+  /^[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*\.?$/i;
+
+function isValidIpv4Address(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function isValidIpv6Literal(inner: string): boolean {
+  if (!inner.includes(":") || !/^[0-9a-f:.]+$/i.test(inner)) return false;
+  const halves = inner.split("::");
+  if (halves.length > 2) return false;
+  const parseSide = (side: string, allowIpv4Tail: boolean): number | undefined => {
+    if (!side) return 0;
+    const parts = side.split(":");
+    let groups = 0;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      if (allowIpv4Tail && i === parts.length - 1 && part.includes(".")) {
+        if (!isValidIpv4Address(part)) return undefined;
+        groups += 2;
+      } else if (/^[0-9a-f]{1,4}$/i.test(part)) {
+        groups += 1;
+      } else {
+        return undefined;
+      }
+    }
+    return groups;
+  };
+  const left = parseSide(halves[0]!, halves.length === 1);
+  if (left === undefined) return false;
+  if (halves.length === 1) return left === 8;
+  const right = parseSide(halves[1]!, true);
+  if (right === undefined) return false;
+  return left + right < 8;
+}
+
 /** Hand-parsed HTTP(S) URL: `@pwragent/shared` runs without DOM or Node globals. */
 function parseHttpUrlParts(raw: string): ParsedHttpUrl | undefined {
-  const match = /^(https?):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(raw.trim());
+  const trimmed = raw.trim();
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  const match = /^(https?):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(trimmed);
   if (!match) return undefined;
   const protocol = `${match[1]!.toLowerCase()}:` as "http:" | "https:";
   const authority = match[2] ?? "";
@@ -448,6 +507,8 @@ function parseHttpUrlParts(raw: string): ParsedHttpUrl | undefined {
   if (hostPort.startsWith("[")) {
     const closeBracket = hostPort.indexOf("]");
     if (closeBracket <= 1) return undefined;
+    const inner = hostPort.slice(1, closeBracket);
+    if (!isValidIpv6Literal(inner)) return undefined;
     hostname = hostPort.slice(0, closeBracket + 1).toLowerCase();
     const rest = hostPort.slice(closeBracket + 1);
     if (rest) {
@@ -463,7 +524,15 @@ function parseHttpUrlParts(raw: string): ParsedHttpUrl | undefined {
     } else {
       hostname = hostPort.toLowerCase();
     }
-    if (!hostname || /[\s/\\@]/.test(hostname)) return undefined;
+    if (!hostname || hostname.length > 253 || !VALID_HOSTNAME_PATTERN.test(hostname)) {
+      return undefined;
+    }
+    const bareHost = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+    const lastLabel = bareHost.split(".").pop() ?? "";
+    // WHATWG URL treats a host whose final label is numeric as an IPv4 address.
+    if (/^(?:\d+|0x[0-9a-f]+)$/i.test(lastLabel) && !isValidIpv4Address(bareHost)) {
+      return undefined;
+    }
   }
 
   if (port) {
@@ -633,6 +702,15 @@ function buildRemoteDraft(input: {
     }
   } else {
     transport = "ipc";
+    try {
+      cleanUrl = parseMcpIpcUrl(cleanUrl.trim()).url;
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? error.message
+          : "Use unix:///absolute/path/server.sock#/mcp or pipe:///pipe/name#/mcp.",
+      );
+    }
     for (const header of input.headers) {
       if (header.name.toLowerCase() === "authorization" && !header.placeholder) {
         const bearer = /^Bearer\s+(.+)$/i.exec(header.value.trim());
@@ -666,7 +744,7 @@ function buildRemoteDraft(input: {
 
   return {
     kind: "remote",
-    suggestedName: input.name?.trim() || suggestMcpConnectionNameFromUrl(cleanUrl),
+    suggestedName: clampSuggestedName(input.name?.trim() || suggestMcpConnectionNameFromUrl(cleanUrl)),
     serverUrl: cleanUrl,
     transport,
     headers: input.headers,
@@ -674,6 +752,92 @@ function buildRemoteDraft(input: {
     ...(input.disabled ? { disabled: true } : {}),
     warnings,
   };
+}
+
+/**
+ * Extract secret `-e KEY=VAL` / `--env KEY=VAL` arguments from `docker run` or
+ * `podman run` into vaulted `env` entries, rewriting each flag to `-e KEY` so
+ * the container inherits the secret from PwrAgent's encrypted vault instead of
+ * storing credentials in plaintext command arguments.
+ */
+function extractContainerRunSecretEnvArgs(
+  command: string,
+  args: readonly string[],
+  env: ParsedMcpEnvEntry[],
+): string[] {
+  const baseCommand = command.trim().split(/[/\\]/).pop()?.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "") ?? "";
+  if ((baseCommand !== "docker" && baseCommand !== "podman") || args[0] !== "run") {
+    return [...args];
+  }
+  const rewritten: string[] = [args[0]!];
+  let pastOptions = false;
+  for (let i = 1; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (pastOptions) {
+      rewritten.push(token);
+      continue;
+    }
+    if (token === "--") {
+      pastOptions = true;
+      rewritten.push(token);
+      continue;
+    }
+    if ((token === "-e" || token === "--env") && i + 1 < args.length) {
+      const pair = args[i + 1]!;
+      const eq = pair.indexOf("=");
+      if (eq > 0) {
+        const key = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1);
+        if (MCP_STDIO_ENV_NAME_PATTERN.test(key)) {
+          const classified = classifyMcpEnvEntry(key, value);
+          if (classified.secret) {
+            upsertEnvEntry(env, classified);
+            rewritten.push(token, key);
+            i += 1;
+            continue;
+          }
+        }
+      }
+      rewritten.push(token, pair);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--env=")) {
+      const pair = token.slice("--env=".length);
+      const eq = pair.indexOf("=");
+      if (eq > 0) {
+        const key = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1);
+        if (MCP_STDIO_ENV_NAME_PATTERN.test(key)) {
+          const classified = classifyMcpEnvEntry(key, value);
+          if (classified.secret) {
+            upsertEnvEntry(env, classified);
+            rewritten.push(`--env=${key}`);
+            continue;
+          }
+        }
+      }
+      rewritten.push(token);
+      continue;
+    }
+    // Flags known to consume a separate value token so we don't mistake their value for the image name.
+    if (
+      (token === "-v" || token === "--volume" || token === "-p" || token === "--publish"
+        || token === "--name" || token === "--network" || token === "--mount"
+        || token === "-w" || token === "--workdir" || token === "-u" || token === "--user"
+        || token === "--env-file" || token === "--entrypoint" || token === "--platform")
+      && i + 1 < args.length
+    ) {
+      rewritten.push(token, args[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (!token.startsWith("-")) {
+      pastOptions = true;
+    }
+    rewritten.push(token);
+  }
+  return rewritten;
 }
 
 function buildStdioDraft(input: {
@@ -685,14 +849,16 @@ function buildStdioDraft(input: {
   disabled?: boolean;
   extraWarnings?: string[];
 }): ParsedMcpStdioDraft {
+  const env = [...input.env];
+  const args = extractContainerRunSecretEnvArgs(input.command, input.args, env);
   const warnings: string[] = [...(input.extraWarnings ?? [])];
-  const placeholders = input.env.filter((entry) => entry.placeholder);
+  const placeholders = env.filter((entry) => entry.placeholder);
   if (placeholders.length > 0) {
     warnings.push(
       `Replace placeholder values before starting: ${placeholders.map((entry) => entry.name).join(", ")}.`,
     );
   }
-  const emptySecrets = input.env.filter((entry) => entry.secret && entry.value.trim() === "");
+  const emptySecrets = env.filter((entry) => entry.secret && entry.value.trim() === "");
   if (emptySecrets.length > 0) {
     warnings.push(
       `Enter secret values for: ${emptySecrets.map((entry) => entry.name).join(", ")}.`,
@@ -700,11 +866,13 @@ function buildStdioDraft(input: {
   }
   return {
     kind: "stdio",
-    suggestedName: input.name?.trim() || suggestMcpConnectionNameFromCommand(input.command, input.args),
+    suggestedName: clampSuggestedName(
+      input.name?.trim() || suggestMcpConnectionNameFromCommand(input.command, args),
+    ),
     command: input.command.trim(),
-    args: [...input.args],
+    args,
     ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
-    env: input.env,
+    env,
     ...(input.disabled ? { disabled: true } : {}),
     warnings,
   };
@@ -930,6 +1098,124 @@ function extractDraftsFromJsonObject(
   return undefined;
 }
 
+function mergeTomlServerTables(
+  target: Record<string, Record<string, unknown>>,
+  incoming: CodexTomlTable,
+): void {
+  for (const [serverName, rawServer] of Object.entries(incoming)) {
+    if (serverName === "__proto__" || !isCodexTomlTable(rawServer)) continue;
+    const dest = target[serverName] ?? (Object.create(null) as Record<string, unknown>);
+    for (const [key, value] of Object.entries(rawServer)) {
+      if (key === "__proto__") continue;
+      if (
+        (key === "env" || key === "http_headers" || key === "env_http_headers")
+        && isCodexTomlTable(value)
+        && isPlainRecord(dest[key])
+      ) {
+        const mergedSub = dest[key] as Record<string, unknown>;
+        for (const [subKey, subVal] of Object.entries(value)) {
+          if (subKey !== "__proto__") mergedSub[subKey] = subVal;
+        }
+      } else {
+        dest[key] = value;
+      }
+    }
+    target[serverName] = dest;
+  }
+}
+
+/**
+ * Extract only `[mcp_servers.*]` tables from a Codex-style TOML document using
+ * PwrAgent's full TOML 1.0 parser. If unrelated sections elsewhere in the file
+ * contain syntax errors, recovers valid `[mcp_servers.*]` sections individually
+ * so one malformed block never hides or corrupts other MCP servers.
+ */
+export function extractMcpServersFromToml(source: string): Record<string, Record<string, unknown>> {
+  const servers = Object.create(null) as Record<string, Record<string, unknown>>;
+  try {
+    const parsed = parseCodexConfigToml(source);
+    if (isCodexTomlTable(parsed.mcp_servers)) {
+      mergeTomlServerTables(servers, parsed.mcp_servers);
+    }
+    return servers;
+  } catch {
+    // Fall back to section-scoped parsing when an unrelated or partial section has syntax errors.
+  }
+
+  const lines = source.replace(/^\uFEFF/u, "").split(/\r?\n/);
+  const sections: string[] = [];
+  let currentSection: string[] | undefined;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[")) {
+      if (currentSection) {
+        sections.push(currentSection.join("\n"));
+        currentSection = undefined;
+      }
+      if (!trimmed.startsWith("[[") && /^\[mcp_servers(?:\s*\]|\s*\.)/.test(trimmed)) {
+        currentSection = [line];
+      }
+      continue;
+    }
+    if (currentSection) {
+      currentSection.push(line);
+    }
+  }
+  if (currentSection) {
+    sections.push(currentSection.join("\n"));
+  }
+
+  for (const sectionText of sections) {
+    try {
+      const parsed = parseCodexConfigToml(sectionText);
+      if (isCodexTomlTable(parsed.mcp_servers)) {
+        mergeTomlServerTables(servers, parsed.mcp_servers);
+      }
+    } catch {
+      // Ignore individual malformed sections during recovery.
+    }
+  }
+
+  return servers;
+}
+
+function tryParseTomlPaste(text: string): McpPasteParseResult | undefined {
+  const lines = text.split(/\r?\n/);
+  const firstMeaningful = lines
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("#"));
+  if (!firstMeaningful || !/^\[mcp_servers(?:\s*\]|\s*\.)/.test(firstMeaningful)) {
+    return undefined;
+  }
+
+  const servers = extractMcpServersFromToml(text);
+  const drafts: ParsedMcpConnectionDraft[] = [];
+  const warnings: string[] = [];
+  for (const [serverName, rawDef] of Object.entries(servers)) {
+    const draft = parseMcpServerRecord(serverName, rawDef);
+    if (draft) {
+      drafts.push(draft);
+    } else {
+      warnings.push(`Skipped "${serverName}": missing a valid command or URL.`);
+    }
+  }
+
+  if (drafts.length === 0) {
+    return {
+      ok: false,
+      error: "Could not parse the pasted TOML MCP configuration. Check [mcp_servers.<name>] syntax.",
+    };
+  }
+
+  return {
+    ok: true,
+    format: drafts.length > 1 ? "toml_multi" : "toml_single",
+    drafts,
+    warnings,
+  };
+}
+
 function tryParseJsonPaste(text: string): McpPasteParseResult | undefined {
   const trimmed = text.trim();
   const cleaned = stripJsoncCommentsAndTrailingCommas(trimmed).trim();
@@ -1014,6 +1300,87 @@ function upsertEnvEntry(list: ParsedMcpEnvEntry[], entry: ParsedMcpEnvEntry): vo
   } else {
     list.push(entry);
   }
+}
+
+/**
+ * Peel optional `env [flags]` wrapper and leading `KEY=VALUE` assignments from
+ * an argv list, returning the remaining `[command, ...args]` or an error when
+ * no executable follows the assignments.
+ */
+function peelEnvWrapperAndAssignments(
+  tokens: readonly string[],
+  env: ParsedMcpEnvEntry[],
+): { ok: true; command: string; args: string[]; cwd?: string } | { ok: false; error: string } {
+  let index = 0;
+  let envCwd: string | undefined;
+
+  while (index < tokens.length && tokens[index] === "env") {
+    index += 1;
+    while (index < tokens.length) {
+      const flag = tokens[index]!;
+      if (flag === "--") {
+        index += 1;
+        break;
+      }
+      if (
+        flag === "-i"
+        || flag === "--ignore-environment"
+        || flag === "-0"
+        || flag === "--null"
+        || flag === "-S"
+        || flag === "--split-string"
+      ) {
+        index += 1;
+        continue;
+      }
+      if ((flag === "-u" || flag === "--unset") && index + 1 < tokens.length) {
+        index += 2;
+        continue;
+      }
+      if (flag.startsWith("--unset=")) {
+        index += 1;
+        continue;
+      }
+      if ((flag === "-C" || flag === "--chdir") && index + 1 < tokens.length) {
+        envCwd = tokens[index + 1]!;
+        index += 2;
+        continue;
+      }
+      if (flag.startsWith("--chdir=")) {
+        envCwd = flag.slice("--chdir=".length);
+        index += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  let consumedAssignment = false;
+  while (index < tokens.length) {
+    const word = tokens[index]!;
+    const equals = word.indexOf("=");
+    const envName = equals > 0 ? word.slice(0, equals) : "";
+    if (!MCP_STDIO_ENV_NAME_PATTERN.test(envName)) break;
+    upsertEnvEntry(env, classifyMcpEnvEntry(envName, word.slice(equals + 1)));
+    consumedAssignment = true;
+    index += 1;
+  }
+
+  if (index >= tokens.length) {
+    return {
+      ok: false,
+      error: consumedAssignment
+        ? "Add the command to run after the environment variable."
+        : "No command found after environment assignments.",
+    };
+  }
+
+  return {
+    ok: true,
+    command: tokens[index]!,
+    args: tokens.slice(index + 1),
+    ...(envCwd?.trim() ? { cwd: envCwd.trim() } : {}),
+  };
 }
 
 function tryParseCliAddCommand(text: string): McpPasteParseResult | undefined {
@@ -1231,15 +1598,11 @@ function tryParseCliAddCommand(text: string): McpPasteParseResult | undefined {
     };
   }
 
-  // Handle leading KEY=VAL inside the target/args portion too.
+  // Handle leading `env` wrapper and `KEY=VAL` inside the target/args portion too.
   const allTokens = [target, ...commandArgs];
-  let cmdIndex = 0;
-  for (; cmdIndex < allTokens.length - 1; cmdIndex += 1) {
-    const candidate = allTokens[cmdIndex]!;
-    const eq = candidate.indexOf("=");
-    const envName = eq > 0 ? candidate.slice(0, eq) : "";
-    if (!MCP_STDIO_ENV_NAME_PATTERN.test(envName)) break;
-    upsertEnvEntry(env, classifyMcpEnvEntry(envName, candidate.slice(eq + 1)));
+  const peeled = peelEnvWrapperAndAssignments(allTokens, env);
+  if (!peeled.ok) {
+    return peeled;
   }
 
   return {
@@ -1248,9 +1611,9 @@ function tryParseCliAddCommand(text: string): McpPasteParseResult | undefined {
     drafts: [
       buildStdioDraft({
         name,
-        command: allTokens[cmdIndex]!,
-        args: allTokens.slice(cmdIndex + 1),
-        cwd,
+        command: peeled.command,
+        args: peeled.args,
+        cwd: cwd ?? peeled.cwd,
         env,
         extraWarnings: warnings,
       }),
@@ -1387,36 +1750,54 @@ function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
     return true;
   };
 
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const line = rawLines[i]!;
-    const exportMatch = /^export\s+(.+)$/.exec(line);
-    if (exportMatch && !findUnquotedChainSeparator(exportMatch[1]!)) {
-      if (!consumeExportExpression(exportMatch[1]!)) {
-        return { ok: false, error: "A quote in the pasted command is not closed." };
-      }
-      continue;
-    }
-    commandLine = rawLines.slice(i).join(" ");
-    break;
-  }
+  const isPureAssignmentLine = (line: string): string[] | undefined => {
+    const tokens = splitMcpCommandLine(line);
+    if (!tokens || tokens.length === 0) return undefined;
+    const allAssignments = tokens.every((token) => {
+      const eq = token.indexOf("=");
+      return eq > 0 && MCP_STDIO_ENV_NAME_PATTERN.test(token.slice(0, eq));
+    });
+    return allAssignments ? tokens : undefined;
+  };
 
-  // Peel one or more chained `export KEY=VAL && ...` / `export KEY=VAL; ...` segments.
-  while (commandLine) {
-    const exportPrefix = /^export\s+(.+)$/.exec(commandLine);
-    if (!exportPrefix) break;
-    const body = exportPrefix[1]!;
-    const sep = findUnquotedChainSeparator(body);
-    if (!sep) {
-      if (!consumeExportExpression(body)) {
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let segment = rawLines[i]!;
+
+    // Peel chained `export ... && ...` / `export ...; ...` segments on this line.
+    while (segment) {
+      const exportPrefix = /^export\s+(.+)$/.exec(segment);
+      if (!exportPrefix) break;
+      const body = exportPrefix[1]!;
+      const sep = findUnquotedChainSeparator(body);
+      if (!sep) {
+        if (!consumeExportExpression(body)) {
+          return { ok: false, error: "A quote in the pasted command is not closed." };
+        }
+        segment = "";
+        break;
+      }
+      if (!consumeExportExpression(body.slice(0, sep.index).trim())) {
         return { ok: false, error: "A quote in the pasted command is not closed." };
       }
-      commandLine = "";
-      break;
+      segment = body.slice(sep.index + sep.length).trim();
     }
-    if (!consumeExportExpression(body.slice(0, sep.index).trim())) {
-      return { ok: false, error: "A quote in the pasted command is not closed." };
+
+    if (!segment) continue;
+
+    // Consume lines that consist solely of `KEY=VAL` assignments when followed by more lines.
+    if (!findUnquotedChainSeparator(segment)) {
+      const assignmentTokens = isPureAssignmentLine(segment);
+      if (assignmentTokens) {
+        for (const token of assignmentTokens) {
+          const parsed = parseEnvAssignmentToken(token, warnings);
+          if (parsed) upsertEnvEntry(env, parsed);
+        }
+        continue;
+      }
     }
-    commandLine = body.slice(sep.index + sep.length).trim();
+
+    commandLine = [segment, ...rawLines.slice(i + 1)].join(" ");
+    break;
   }
 
   if (!commandLine) {
@@ -1431,23 +1812,9 @@ function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
     return { ok: false, error: "Paste a server URL, command, JSON config, or CLI add snippet." };
   }
 
-  let index = 0;
-  // Skip optional `env` wrapper command (`env API_KEY=foo npx ...`)
-  if (argv[0] === "env" && argv.length > 1) {
-    index = 1;
-  }
-  for (; index < argv.length - 1; index += 1) {
-    const word = argv[index]!;
-    const equals = word.indexOf("=");
-    const name = equals > 0 ? word.slice(0, equals) : "";
-    if (!MCP_STDIO_ENV_NAME_PATTERN.test(name)) break;
-    upsertEnvEntry(env, classifyMcpEnvEntry(name, word.slice(equals + 1)));
-  }
-
-  const command = argv[index]!;
-  // Reject a lone `NAME=val` with no executable following it.
-  if (index === argv.length - 1 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(command)) {
-    return { ok: false, error: "Add the command to run after the environment variable." };
+  const peeled = peelEnvWrapperAndAssignments(argv, env);
+  if (!peeled.ok) {
+    return peeled;
   }
 
   return {
@@ -1455,8 +1822,9 @@ function tryParseStdioCommandPaste(text: string): McpPasteParseResult {
     format: "stdio_command",
     drafts: [
       buildStdioDraft({
-        command,
-        args: argv.slice(index + 1),
+        command: peeled.command,
+        args: peeled.args,
+        cwd: peeled.cwd,
         env,
         extraWarnings: warnings,
       }),
@@ -1473,8 +1841,9 @@ function unwrapMarkdownCodeFence(input: string): string {
 
 /**
  * Parse any common MCP server paste (remote/IPC URL, raw stdio command,
- * JSON/JSONC `mcpServers`/`servers`/single-server block, or `claude`/`codex`/`gemini mcp add`)
- * into normalized PwrAgent connection drafts with automatic secret classification.
+ * JSON/JSONC `mcpServers`/`servers`/single-server block, Codex `[mcp_servers.*]` TOML,
+ * or `claude`/`codex`/`gemini mcp add`) into normalized PwrAgent connection drafts
+ * with automatic secret classification.
  */
 export function parseMcpPaste(rawInput: string): McpPasteParseResult {
   const text = unwrapMarkdownCodeFence(rawInput);
@@ -1487,6 +1856,9 @@ export function parseMcpPaste(rawInput: string): McpPasteParseResult {
 
   const jsonResult = tryParseJsonPaste(text);
   if (jsonResult) return jsonResult;
+
+  const tomlResult = tryParseTomlPaste(text);
+  if (tomlResult) return tomlResult;
 
   const cliResult = tryParseCliAddCommand(text);
   if (cliResult) return cliResult;

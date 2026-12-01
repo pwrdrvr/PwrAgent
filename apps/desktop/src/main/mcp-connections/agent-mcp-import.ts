@@ -15,8 +15,9 @@ import type {
   ScanAgentMcpConfigsResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isGithubMcpServerUrl } from "@pwragent/shared/github-mcp";
-import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
+import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
+  extractMcpServersFromToml,
   parseMcpServerRecord,
   stripJsoncCommentsAndTrailingCommas,
   type ParsedMcpConnectionDraft,
@@ -26,6 +27,7 @@ import {
 
 /** Refuse to read unexpectedly large external config files. */
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_DISPLAY_NAME_LENGTH = 80;
 
 type ConfigFormat = "json_mcp_servers" | "json_vscode_servers" | "toml_mcp_servers";
 
@@ -35,6 +37,8 @@ type ConfigSourceSpec = {
   scope: AgentMcpImportScope;
   configPath: string;
   format: ConfigFormat;
+  /** Project root directory for resolving relative stdio `cwd` in project-scoped configs. */
+  projectDirectory?: string;
   /** When reading `~/.claude.json`, optionally inspect project-scoped mcpServers for these directories. */
   claudeProjectDirectories?: readonly string[];
 };
@@ -55,7 +59,29 @@ export type AgentMcpScannerOptions = {
   platform?: NodeJS.Platform;
   projectDirectories?: readonly string[];
   existingConnections?: readonly McpConnectionRecord[];
+  /** Optional allowlisted config path(s) to restrict file reads during targeted copy. */
+  targetConfigPaths?: readonly string[];
+  /** Optional instrumentation hook invoked once per allowlisted config file stat attempt. */
+  onConfigFileStat?: (configPath: string) => void;
 };
+
+export type AgentMcpCopyBatchItem = {
+  importId: string;
+  displayName?: string;
+  configPath?: string;
+};
+
+export type ResolvedAgentMcpCopyBatchItem =
+  | {
+      importId: string;
+      ok: true;
+      request: CreateMcpConnectionRequest;
+    }
+  | {
+      importId: string;
+      ok: false;
+      error: string;
+    };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -208,6 +234,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".mcp.json"),
         format: "json_mcp_servers",
+        projectDirectory: projectDir,
       },
       {
         sourceId: "codex",
@@ -215,6 +242,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".codex", "config.toml"),
         format: "toml_mcp_servers",
+        projectDirectory: projectDir,
       },
       {
         sourceId: "cursor",
@@ -222,6 +250,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".cursor", "mcp.json"),
         format: "json_mcp_servers",
+        projectDirectory: projectDir,
       },
       {
         sourceId: "gemini",
@@ -229,6 +258,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".gemini", "settings.json"),
         format: "json_mcp_servers",
+        projectDirectory: projectDir,
       },
       {
         sourceId: "grok",
@@ -236,6 +266,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".grok", "settings.json"),
         format: "json_mcp_servers",
+        projectDirectory: projectDir,
       },
       {
         sourceId: "vscode",
@@ -243,6 +274,7 @@ export function buildAgentMcpConfigSources(options: {
         scope: "project",
         configPath: path.join(projectDir, ".vscode", "mcp.json"),
         format: "json_vscode_servers",
+        projectDirectory: projectDir,
       },
     );
   }
@@ -250,350 +282,20 @@ export function buildAgentMcpConfigSources(options: {
   return sources;
 }
 
-function stripTomlComment(line: string): string {
-  let quote: "\"" | "'" | undefined;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "\"") {
-      if (ch === "\\" && i + 1 < line.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === "\"") quote = undefined;
-      continue;
-    }
-    if (ch === "\"" || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "#") return line.slice(0, i);
-  }
-  return line;
-}
-
-function splitTomlHeaderPath(rawHeader: string): string[] | undefined {
-  const segments: string[] = [];
-  let i = 0;
-  const text = rawHeader.trim();
-  while (i < text.length) {
-    while (i < text.length && /\s/.test(text[i]!)) i += 1;
-    if (i >= text.length) break;
-    const ch = text[i]!;
-    if (ch === "\"" || ch === "'") {
-      const quote = ch;
-      i += 1;
-      let segment = "";
-      let closed = false;
-      while (i < text.length) {
-        const current = text[i]!;
-        if (quote === "\"" && current === "\\" && i + 1 < text.length) {
-          segment += text[i + 1]!;
-          i += 2;
-          continue;
-        }
-        if (current === quote) {
-          closed = true;
-          i += 1;
-          break;
-        }
-        segment += current;
-        i += 1;
-      }
-      if (!closed) return undefined;
-      segments.push(segment);
-    } else {
-      let segment = "";
-      while (i < text.length && text[i] !== "." && !/\s/.test(text[i]!)) {
-        segment += text[i]!;
-        i += 1;
-      }
-      if (!segment) return undefined;
-      segments.push(segment);
-    }
-    while (i < text.length && /\s/.test(text[i]!)) i += 1;
-    if (i < text.length) {
-      if (text[i] !== ".") return undefined;
-      i += 1;
-    }
-  }
-  return segments.length > 0 ? segments : undefined;
-}
-
-function parseTomlQuotedString(raw: string, start: number): { value: string; next: number } | undefined {
-  const quote = raw[start];
-  if (quote !== "\"" && quote !== "'") return undefined;
-  let i = start + 1;
-  let out = "";
-  while (i < raw.length) {
-    const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") return { value: out, next: i + 1 };
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < raw.length) {
-      const esc = raw[i + 1]!;
-      if (esc === "n") out += "\n";
-      else if (esc === "r") out += "\r";
-      else if (esc === "t") out += "\t";
-      else if (esc === "\"" || esc === "\\") out += esc;
-      else out += esc;
-      i += 2;
-      continue;
-    }
-    if (ch === "\"") return { value: out, next: i + 1 };
-    out += ch;
-    i += 1;
-  }
-  return undefined;
-}
-
-function parseTomlStringArray(raw: string): string[] | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
-  const inner = trimmed.slice(1, -1);
-  const items: string[] = [];
-  let i = 0;
-  while (i < inner.length) {
-    while (i < inner.length && /[\s,]/.test(inner[i]!)) i += 1;
-    if (i >= inner.length) break;
-    const parsed = parseTomlQuotedString(inner, i);
-    if (!parsed) return undefined;
-    items.push(parsed.value);
-    i = parsed.next;
-  }
-  return items;
-}
-
-function parseTomlInlineTable(raw: string): Record<string, string> | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
-  const inner = trimmed.slice(1, -1);
-  const record = Object.create(null) as Record<string, string>;
-  let i = 0;
-  while (i < inner.length) {
-    while (i < inner.length && /[\s,]/.test(inner[i]!)) i += 1;
-    if (i >= inner.length) break;
-    let key: string;
-    if (inner[i] === "\"" || inner[i] === "'") {
-      const parsedKey = parseTomlQuotedString(inner, i);
-      if (!parsedKey) return undefined;
-      key = parsedKey.value;
-      i = parsedKey.next;
-    } else {
-      const start = i;
-      while (i < inner.length && /[A-Za-z0-9_-]/.test(inner[i]!)) i += 1;
-      key = inner.slice(start, i);
-      if (!key) return undefined;
-    }
-    while (i < inner.length && /\s/.test(inner[i]!)) i += 1;
-    if (inner[i] !== "=") return undefined;
-    i += 1;
-    while (i < inner.length && /\s/.test(inner[i]!)) i += 1;
-    if (inner[i] === "\"" || inner[i] === "'") {
-      const parsedVal = parseTomlQuotedString(inner, i);
-      if (!parsedVal) return undefined;
-      if (key !== "__proto__") record[key] = parsedVal.value;
-      i = parsedVal.next;
-    } else {
-      const start = i;
-      while (i < inner.length && inner[i] !== "," && inner[i] !== "}") i += 1;
-      const bare = inner.slice(start, i).trim();
-      if (key !== "__proto__") record[key] = bare;
-    }
-  }
-  return record;
-}
-
-function parseTomlKeyLine(line: string): { keys: string[]; rawValue: string } | undefined {
-  // Find the first unquoted `=` separating the (possibly dotted) key path from its value.
-  let quote: "\"" | "'" | undefined;
-  let eqIndex = -1;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "\"") {
-      if (ch === "\\" && i + 1 < line.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === "\"") quote = undefined;
-      continue;
-    }
-    if (ch === "\"" || ch === "'") {
-      quote = ch;
-    } else if (ch === "=") {
-      eqIndex = i;
-      break;
-    }
-  }
-  if (eqIndex <= 0) return undefined;
-  const keys = splitTomlHeaderPath(line.slice(0, eqIndex));
-  if (!keys || keys.length === 0) return undefined;
-  return { keys, rawValue: line.slice(eqIndex + 1).trim() };
-}
-
-function parseTomlValue(rawValue: string): unknown {
-  const trimmed = rawValue.trim();
-  if (!trimmed) return undefined;
-  if (trimmed === "true") return true;
-  if (trimmed === "false") return false;
-  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
-  if (trimmed.startsWith("\"") || trimmed.startsWith("'")) {
-    const parsed = parseTomlQuotedString(trimmed, 0);
-    return parsed && parsed.next === trimmed.length ? parsed.value : undefined;
-  }
-  if (trimmed.startsWith("[")) return parseTomlStringArray(trimmed);
-  if (trimmed.startsWith("{")) return parseTomlInlineTable(trimmed);
-  return undefined;
-}
-
-function hasUnbalancedBrackets(raw: string): boolean {
-  let quote: "\"" | "'" | undefined;
-  let squareDepth = 0;
-  let curlyDepth = 0;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "\"") {
-      if (ch === "\\" && i + 1 < raw.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === "\"") quote = undefined;
-      continue;
-    }
-    if (ch === "\"" || ch === "'") {
-      quote = ch;
-    } else if (ch === "[") {
-      squareDepth += 1;
-    } else if (ch === "]") {
-      squareDepth -= 1;
-    } else if (ch === "{") {
-      curlyDepth += 1;
-    } else if (ch === "}") {
-      curlyDepth -= 1;
-    }
-  }
-  return squareDepth > 0 || curlyDepth > 0;
-}
-
 /**
- * Extract only `[mcp_servers.*]` tables from a TOML config file.
- * Every other section is skipped without error so unrelated or exotic TOML
- * syntax elsewhere in the file never breaks MCP server discovery.
+ * Extract only `[mcp_servers.*]` tables from a TOML config file using
+ * PwrAgent's full TOML 1.0 parser with per-section fault isolation.
  */
 export function parseMcpServersToml(source: string): Record<string, Record<string, unknown>> {
-  const servers = Object.create(null) as Record<string, Record<string, unknown>>;
-  const lines = source.split(/\r?\n/);
-
-  let activeServer: string | undefined;
-  let activeSubTable: "env" | "http_headers" | "env_http_headers" | undefined;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const cleaned = stripTomlComment(lines[index]!).trim();
-    if (!cleaned) continue;
-
-    if (cleaned.startsWith("[")) {
-      activeServer = undefined;
-      activeSubTable = undefined;
-      if (cleaned.startsWith("[[")) continue;
-      if (!cleaned.endsWith("]")) continue;
-      const segments = splitTomlHeaderPath(cleaned.slice(1, -1));
-      if (!segments || segments[0] !== "mcp_servers") continue;
-      if (segments.length === 2 && segments[1] && segments[1] !== "__proto__") {
-        activeServer = segments[1];
-        servers[activeServer] ??= Object.create(null) as Record<string, unknown>;
-      } else if (
-        segments.length === 3
-        && segments[1]
-        && segments[1] !== "__proto__"
-        && (segments[2] === "env" || segments[2] === "http_headers" || segments[2] === "env_http_headers")
-      ) {
-        activeServer = segments[1];
-        activeSubTable = segments[2];
-        const server = (servers[activeServer] ??= Object.create(null) as Record<string, unknown>);
-        if (!isPlainRecord(server[activeSubTable])) {
-          server[activeSubTable] = Object.create(null) as Record<string, unknown>;
-        }
-      }
-      continue;
-    }
-
-    if (!activeServer) continue;
-    const assignment = parseTomlKeyLine(cleaned);
-    if (!assignment || assignment.keys.some((segment) => segment === "__proto__")) continue;
-
-    let rawValue = assignment.rawValue;
-    while (hasUnbalancedBrackets(rawValue) && index + 1 < lines.length) {
-      index += 1;
-      rawValue += " " + stripTomlComment(lines[index]!).trim();
-    }
-
-    const parsedValue = parseTomlValue(rawValue);
-    if (parsedValue === undefined) continue;
-
-    const server = servers[activeServer]!;
-    const setSubTableScalar = (
-      tableName: "env" | "http_headers" | "env_http_headers",
-      entryKey: string,
-      value: unknown,
-    ) => {
-      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return;
-      const existing = isPlainRecord(server[tableName])
-        ? (server[tableName] as Record<string, unknown>)
-        : (Object.create(null) as Record<string, unknown>);
-      existing[entryKey] = String(value);
-      server[tableName] = existing;
-    };
-
-    if (activeSubTable) {
-      if (assignment.keys.length === 1) {
-        setSubTableScalar(activeSubTable, assignment.keys[0]!, parsedValue);
-      }
-    } else if (
-      assignment.keys.length === 2
-      && (assignment.keys[0] === "env" || assignment.keys[0] === "http_headers" || assignment.keys[0] === "env_http_headers")
-    ) {
-      // Dotted keys inside `[mcp_servers.<name>]`, e.g. `env.GITHUB_TOKEN = "..."`.
-      setSubTableScalar(assignment.keys[0], assignment.keys[1]!, parsedValue);
-    } else if (assignment.keys.length === 1) {
-      const key = assignment.keys[0]!;
-      if (
-        (key === "env" || key === "http_headers" || key === "env_http_headers")
-        && isPlainRecord(parsedValue)
-      ) {
-        const existing = isPlainRecord(server[key])
-          ? (server[key] as Record<string, unknown>)
-          : (Object.create(null) as Record<string, unknown>);
-        for (const [k, v] of Object.entries(parsedValue)) {
-          if (k !== "__proto__") existing[k] = v;
-        }
-        server[key] = existing;
-      } else {
-        server[key] = parsedValue;
-      }
-    }
-  }
-
-  return servers;
+  return extractMcpServersFromToml(source);
 }
 
 /** Read-only bounded read of a single documented MCP configuration file. */
 async function readBoundedConfigFile(
   filePath: string,
+  onConfigFileStat?: (configPath: string) => void,
 ): Promise<{ status: "ok"; text: string } | { status: "missing" } | { status: "error"; warning: string }> {
+  onConfigFileStat?.(filePath);
   let info;
   try {
     info = await stat(filePath);
@@ -623,11 +325,19 @@ function extractEntriesFromConfigText(
     rawMap: Record<string, unknown>,
     scope: AgentMcpImportScope,
     keyPrefix = "",
+    baseDir?: string,
   ) => {
     for (const [serverName, rawDef] of Object.entries(rawMap)) {
       if (!isPlainRecord(rawDef)) continue;
-      const draft = parseMcpServerRecord(serverName, rawDef);
-      if (!draft) continue;
+      const parsedDraft = parseMcpServerRecord(serverName, rawDef);
+      if (!parsedDraft) continue;
+      const draft =
+        parsedDraft.kind === "stdio"
+        && parsedDraft.cwd
+        && !path.isAbsolute(parsedDraft.cwd)
+        && baseDir
+          ? { ...parsedDraft, cwd: path.resolve(baseDir, parsedDraft.cwd) }
+          : parsedDraft;
       entries.push({
         importId: stableImportId(spec.sourceId, `${spec.configPath}${keyPrefix}`, serverName),
         sourceId: spec.sourceId,
@@ -642,7 +352,7 @@ function extractEntriesFromConfigText(
 
   if (spec.format === "toml_mcp_servers") {
     const servers = parseMcpServersToml(text);
-    appendMap(servers, spec.scope);
+    appendMap(servers, spec.scope, "", spec.projectDirectory);
     return { entries };
   }
 
@@ -664,14 +374,14 @@ function extractEntriesFromConfigText(
         : isPlainRecord(parsed.mcpServers)
           ? parsed.mcpServers
           : undefined;
-    if (servers) appendMap(servers, spec.scope);
+    if (servers) appendMap(servers, spec.scope, "", spec.projectDirectory);
     return { entries };
   }
 
   if (isPlainRecord(parsed.mcpServers)) {
-    appendMap(parsed.mcpServers, spec.scope);
+    appendMap(parsed.mcpServers, spec.scope, "", spec.projectDirectory);
   } else if (isPlainRecord(parsed.servers)) {
-    appendMap(parsed.servers, spec.scope);
+    appendMap(parsed.servers, spec.scope, "", spec.projectDirectory);
   }
 
   // Claude Code stores per-project MCP servers inside ~/.claude.json under `projects[dir].mcpServers`.
@@ -679,7 +389,7 @@ function extractEntriesFromConfigText(
     for (const dir of spec.claudeProjectDirectories) {
       const projectBlock = parsed.projects[dir];
       if (isPlainRecord(projectBlock) && isPlainRecord(projectBlock.mcpServers)) {
-        appendMap(projectBlock.mcpServers, "project", `#${dir}`);
+        appendMap(projectBlock.mcpServers, "project", `#${dir}`, dir);
       }
     }
   }
@@ -717,9 +427,19 @@ function normalizeCommandBasename(command: string): string {
   return path.basename(command.trim()).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
 }
 
+function stdioTargetKey(command: string, args: readonly string[], cwd?: string): string {
+  return JSON.stringify([normalizeCommandBasename(command), args, cwd ?? ""]);
+}
+
 function normalizeUrlForComparison(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  if (isMcpIpcUrl(trimmed)) return trimmed;
+  if (isMcpIpcUrl(trimmed)) {
+    try {
+      return parseMcpIpcUrl(trimmed).url;
+    } catch {
+      return trimmed;
+    }
+  }
   try {
     return new URL(trimmed).href;
   } catch {
@@ -727,76 +447,171 @@ function normalizeUrlForComparison(rawUrl: string): string {
   }
 }
 
+function clampDisplayName(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed) return "MCP server";
+  if (collapsed.length <= MAX_DISPLAY_NAME_LENGTH) return collapsed;
+  return collapsed.slice(0, MAX_DISPLAY_NAME_LENGTH).trimEnd() || "MCP server";
+}
+
+function withBoundedSuffix(base: string, suffix: string): string {
+  const cleanBase = clampDisplayName(base);
+  const full = `${cleanBase} ${suffix}`;
+  if (full.length <= MAX_DISPLAY_NAME_LENGTH) return full;
+  const maxBaseLength = Math.max(1, MAX_DISPLAY_NAME_LENGTH - suffix.length - 1);
+  return `${cleanBase.slice(0, maxBaseLength).trimEnd()} ${suffix}`;
+}
+
+type ExistingConnectionRef = {
+  id: string;
+  displayName: string;
+};
+
+type ExistingConnectionIndex = {
+  byRemoteUrl: Map<string, ExistingConnectionRef>;
+  byStdioKey: Map<string, ExistingConnectionRef>;
+  byNameOrId: Map<string, ExistingConnectionRef>;
+};
+
+function buildExistingConnectionIndex(
+  existingConnections: readonly McpConnectionRecord[],
+): ExistingConnectionIndex {
+  const byRemoteUrl = new Map<string, ExistingConnectionRef>();
+  const byStdioKey = new Map<string, ExistingConnectionRef>();
+  const byNameOrId = new Map<string, ExistingConnectionRef>();
+
+  for (const connection of existingConnections) {
+    const ref: ExistingConnectionRef = {
+      id: connection.id,
+      displayName: connection.displayName,
+    };
+    const nameKey = connection.displayName.trim().toLowerCase();
+    if (nameKey && !byNameOrId.has(nameKey)) {
+      byNameOrId.set(nameKey, ref);
+    }
+    const idKey = connection.id.toLowerCase();
+    if (idKey && !byNameOrId.has(idKey)) {
+      byNameOrId.set(idKey, ref);
+    }
+    if (connection.kind === "stdio" && connection.stdio) {
+      const key = stdioTargetKey(
+        connection.stdio.command,
+        connection.stdio.args,
+        connection.stdio.cwd,
+      );
+      if (!byStdioKey.has(key)) {
+        byStdioKey.set(key, ref);
+      }
+    } else if (connection.kind !== "github") {
+      const urlKey = normalizeUrlForComparison(connection.serverUrl);
+      if (urlKey && !byRemoteUrl.has(urlKey)) {
+        byRemoteUrl.set(urlKey, ref);
+      }
+    }
+  }
+
+  return { byRemoteUrl, byStdioKey, byNameOrId };
+}
+
+function recordPlannedConnectionInIndex(
+  index: ExistingConnectionIndex,
+  displayName: string,
+  draft: ParsedMcpConnectionDraft,
+): void {
+  const ref: ExistingConnectionRef = {
+    id: displayName.toLowerCase(),
+    displayName,
+  };
+  index.byNameOrId.set(displayName.trim().toLowerCase(), ref);
+  if (draft.kind === "remote") {
+    index.byRemoteUrl.set(normalizeUrlForComparison(draft.serverUrl), ref);
+  } else {
+    index.byStdioKey.set(stdioTargetKey(draft.command, draft.args, draft.cwd), ref);
+  }
+}
+
+function pickUniqueSuggestedName(
+  desiredName: string,
+  sourceLabel: string,
+  index: ExistingConnectionIndex,
+): string {
+  const firstCandidate = withBoundedSuffix(desiredName, `(${sourceLabel})`);
+  if (!index.byNameOrId.has(firstCandidate.toLowerCase())) {
+    return firstCandidate;
+  }
+  for (let suffixNum = 2; suffixNum < 1000; suffixNum += 1) {
+    const candidate = withBoundedSuffix(desiredName, `(${sourceLabel} ${suffixNum})`);
+    if (!index.byNameOrId.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return firstCandidate;
+}
+
 function detectConflict(
   draft: ParsedMcpConnectionDraft,
   sourceLabel: string,
-  existingConnections: readonly McpConnectionRecord[],
+  index: ExistingConnectionIndex,
 ): {
   conflict: AgentMcpImportConflictKind;
   existingConnectionId?: string;
   existingConnectionName?: string;
   suggestedName: string;
 } {
+  const boundedDesired = clampDisplayName(draft.suggestedName);
   if (draft.kind === "remote") {
-    const normalizedUrl = normalizeUrlForComparison(draft.serverUrl);
-    const exact = existingConnections.find(
-      (connection) =>
-        connection.kind !== "stdio"
-        && connection.kind !== "github"
-        && normalizeUrlForComparison(connection.serverUrl) === normalizedUrl,
-    );
+    const exact = index.byRemoteUrl.get(normalizeUrlForComparison(draft.serverUrl));
     if (exact) {
       return {
         conflict: "duplicate",
         existingConnectionId: exact.id,
         existingConnectionName: exact.displayName,
-        suggestedName: draft.suggestedName,
+        suggestedName: boundedDesired,
       };
     }
   } else {
-    const cmdBase = normalizeCommandBasename(draft.command);
-    const exact = existingConnections.find((connection) => {
-      if (connection.kind !== "stdio" || !connection.stdio) return false;
-      if (normalizeCommandBasename(connection.stdio.command) !== cmdBase) return false;
-      if (connection.stdio.args.length !== draft.args.length) return false;
-      if (!connection.stdio.args.every((arg, i) => arg === draft.args[i])) return false;
-      return (connection.stdio.cwd ?? "") === (draft.cwd ?? "");
-    });
+    const exact = index.byStdioKey.get(stdioTargetKey(draft.command, draft.args, draft.cwd));
     if (exact) {
       return {
         conflict: "duplicate",
         existingConnectionId: exact.id,
         existingConnectionName: exact.displayName,
-        suggestedName: draft.suggestedName,
+        suggestedName: boundedDesired,
       };
     }
   }
 
-  const desiredLower = draft.suggestedName.trim().toLowerCase();
-  const nameMatch = existingConnections.find(
-    (connection) =>
-      connection.displayName.trim().toLowerCase() === desiredLower
-      || connection.id.toLowerCase() === desiredLower,
-  );
+  const nameMatch = index.byNameOrId.get(boundedDesired.toLowerCase());
   if (nameMatch) {
     return {
       conflict: "name_collision",
       existingConnectionId: nameMatch.id,
       existingConnectionName: nameMatch.displayName,
-      suggestedName: `${draft.suggestedName} (${sourceLabel})`,
+      suggestedName: pickUniqueSuggestedName(boundedDesired, sourceLabel, index),
     };
   }
 
   return {
     conflict: "none",
-    suggestedName: draft.suggestedName,
+    suggestedName: boundedDesired,
   };
 }
 
-function isSupportedPwrAgentRemoteUrl(serverUrl: string): boolean {
-  if (isMcpIpcUrl(serverUrl)) return true;
+function isSupportedPwrAgentRemoteUrl(
+  serverUrl: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const trimmed = serverUrl.trim();
+  if (isMcpIpcUrl(trimmed)) {
+    try {
+      const endpoint = parseMcpIpcUrl(trimmed);
+      return endpoint.scheme === "pipe" ? platform === "win32" : platform !== "win32";
+    } catch {
+      return false;
+    }
+  }
   try {
-    const parsed = new URL(serverUrl);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === "https:") return true;
     const loopback =
       parsed.hostname === "127.0.0.1"
@@ -810,10 +625,11 @@ function isSupportedPwrAgentRemoteUrl(serverUrl: string): boolean {
 
 function toRedactedCandidate(
   entry: DiscoveredAgentMcpEntry,
-  existingConnections: readonly McpConnectionRecord[],
+  index: ExistingConnectionIndex,
+  platform: NodeJS.Platform,
 ): AgentMcpImportCandidate {
   const { draft } = entry;
-  const conflictInfo = detectConflict(draft, entry.sourceLabel, existingConnections);
+  const conflictInfo = detectConflict(draft, entry.sourceLabel, index);
 
   if (draft.kind === "remote") {
     const headers = draft.headers.map(redactFieldPreview);
@@ -822,7 +638,7 @@ function toRedactedCandidate(
     const secretCount = draft.ipcBearerToken ? 1 : 0;
     const hasPlaceholders = headers.some((h) => h.placeholder);
     const isGithub = isGithubMcpServerUrl(draft.serverUrl);
-    const supportedUrl = isSupportedPwrAgentRemoteUrl(draft.serverUrl);
+    const supportedUrl = isSupportedPwrAgentRemoteUrl(draft.serverUrl, platform);
     const importHint: AgentMcpImportHint | undefined = isGithub
       ? "github_builtin"
       : !supportedUrl
@@ -895,14 +711,31 @@ async function scanInternal(
   sources: AgentMcpImportSourceSummary[];
   warnings: string[];
 }> {
-  const specs = buildAgentMcpConfigSources(options);
+  const allSpecs = buildAgentMcpConfigSources(options);
+  let specs = allSpecs;
+  if (options.targetConfigPaths && options.targetConfigPaths.length > 0) {
+    // Only filter down to paths that are already in the allowlisted spec list.
+    const requested = new Set(options.targetConfigPaths.map((p) => path.resolve(p)));
+    const matched = allSpecs.filter((spec) => requested.has(path.resolve(spec.configPath)));
+    const matchedPaths = new Set(matched.map((spec) => path.resolve(spec.configPath)));
+    if (matchedPaths.size === requested.size) {
+      specs = matched;
+    }
+  }
+
+  const readResults = await Promise.all(
+    specs.map(async (spec) => ({
+      spec,
+      readResult: await readBoundedConfigFile(spec.configPath, options.onConfigFileStat),
+    })),
+  );
+
   const entries: DiscoveredAgentMcpEntry[] = [];
   const sources: AgentMcpImportSourceSummary[] = [];
   const warnings: string[] = [];
   const seenImportIds = new Set<string>();
 
-  for (const spec of specs) {
-    const readResult = await readBoundedConfigFile(spec.configPath);
+  for (const { spec, readResult } of readResults) {
     if (readResult.status === "missing") {
       sources.push({
         sourceId: spec.sourceId,
@@ -959,38 +792,29 @@ export async function scanAgentMcpConfigs(
   options: AgentMcpScannerOptions = {},
 ): Promise<ScanAgentMcpConfigsResponse> {
   const existing = options.existingConnections ?? [];
+  const platform = options.platform ?? process.platform;
+  const index = buildExistingConnectionIndex(existing);
   const { entries, sources, warnings } = await scanInternal(options);
   return {
-    candidates: entries.map((entry) => toRedactedCandidate(entry, existing)),
+    candidates: entries.map((entry) => toRedactedCandidate(entry, index, platform)),
     sources,
     warnings,
   };
 }
 
-/**
- * Build a main-process `CreateMcpConnectionRequest` for a discovered server by
- * re-reading its external config strictly inside the main process. Secret env
- * values and IPC bearer tokens never cross IPC and go directly into PwrAgent's
- * encrypted vaults.
- */
-export async function resolveAgentMcpCopyRequest(
-  importId: string,
-  options: AgentMcpScannerOptions & { displayName?: string } = {},
-): Promise<CreateMcpConnectionRequest> {
-  const existing = options.existingConnections ?? [];
-  const { entries } = await scanInternal(options);
-  const match = entries.find((entry) => entry.importId === importId);
-  if (!match) {
-    throw new Error("That external MCP server could not be found. Rescan agent CLIs and try again.");
-  }
-
-  const conflictInfo = detectConflict(match.draft, match.sourceLabel, existing);
+function buildCopyCreateRequestForEntry(
+  match: DiscoveredAgentMcpEntry,
+  requestedDisplayName: string | undefined,
+  index: ExistingConnectionIndex,
+  platform: NodeJS.Platform,
+): CreateMcpConnectionRequest {
+  const conflictInfo = detectConflict(match.draft, match.sourceLabel, index);
   if (conflictInfo.conflict === "duplicate") {
     throw new Error(
       `${conflictInfo.existingConnectionName ?? match.serverName} is already configured in PwrAgent.`,
     );
   }
-  const displayName = options.displayName?.trim() || conflictInfo.suggestedName;
+  const displayName = clampDisplayName(requestedDisplayName?.trim() || conflictInfo.suggestedName);
 
   if (match.draft.kind === "remote") {
     if (isGithubMcpServerUrl(match.draft.serverUrl)) {
@@ -998,8 +822,8 @@ export async function resolveAgentMcpCopyRequest(
         "GitHub's hosted MCP server is built into PwrAgent. Use Set up GitHub in Settings → Plugins instead.",
       );
     }
-    if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl)) {
-      throw new Error("Remote MCP servers must use HTTPS (or loopback HTTP / local IPC).");
+    if (!isSupportedPwrAgentRemoteUrl(match.draft.serverUrl, platform)) {
+      throw new Error("Remote MCP servers must use HTTPS (or loopback HTTP / supported local IPC).");
     }
     return {
       displayName,
@@ -1028,4 +852,99 @@ export async function resolveAgentMcpCopyRequest(
       })),
     },
   };
+}
+
+/**
+ * Build a main-process `CreateMcpConnectionRequest` for a discovered server by
+ * re-reading its external config strictly inside the main process. Secret env
+ * values and IPC bearer tokens never cross IPC and go directly into PwrAgent's
+ * encrypted vaults.
+ */
+export async function resolveAgentMcpCopyRequest(
+  importId: string,
+  options: AgentMcpScannerOptions & { displayName?: string; configPath?: string } = {},
+): Promise<CreateMcpConnectionRequest> {
+  const existing = options.existingConnections ?? [];
+  const platform = options.platform ?? process.platform;
+  const index = buildExistingConnectionIndex(existing);
+  const targetConfigPaths = options.configPath
+    ? [options.configPath]
+    : options.targetConfigPaths;
+
+  let { entries } = await scanInternal({
+    ...options,
+    ...(targetConfigPaths ? { targetConfigPaths } : {}),
+  });
+  let match = entries.find((entry) => entry.importId === importId);
+  // If a targeted configPath hint missed (e.g., stale path), fall back once to full allowlist scan.
+  if (!match && targetConfigPaths && targetConfigPaths.length > 0) {
+    ({ entries } = await scanInternal({
+      ...options,
+      targetConfigPaths: undefined,
+    }));
+    match = entries.find((entry) => entry.importId === importId);
+  }
+  if (!match) {
+    throw new Error("That external MCP server could not be found. Rescan agent CLIs and try again.");
+  }
+  return buildCopyCreateRequestForEntry(match, options.displayName, index, platform);
+}
+
+/**
+ * Resolve a batch of discovered external CLI servers in a single read-only scan
+ * so bulk copy scales as O(F + k) instead of re-reading every config file k times,
+ * while preventing duplicate targets and duplicate display names across the batch.
+ */
+export async function resolveAgentMcpCopyRequests(
+  items: readonly AgentMcpCopyBatchItem[],
+  options: AgentMcpScannerOptions = {},
+): Promise<ResolvedAgentMcpCopyBatchItem[]> {
+  if (items.length === 0) return [];
+  const existing = options.existingConnections ?? [];
+  const platform = options.platform ?? process.platform;
+  const index = buildExistingConnectionIndex(existing);
+
+  const hintedPaths = items
+    .map((item) => item.configPath)
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  const allHaveHints = hintedPaths.length === items.length;
+  const { entries } = await scanInternal({
+    ...options,
+    ...(allHaveHints ? { targetConfigPaths: hintedPaths } : {}),
+  });
+
+  const entryById = new Map<string, DiscoveredAgentMcpEntry>();
+  for (const entry of entries) {
+    entryById.set(entry.importId, entry);
+  }
+
+  const results: ResolvedAgentMcpCopyBatchItem[] = [];
+  for (const item of items) {
+    const match = entryById.get(item.importId);
+    if (!match) {
+      results.push({
+        importId: item.importId,
+        ok: false,
+        error: "That external MCP server could not be found. Rescan agent CLIs and try again.",
+      });
+      continue;
+    }
+    try {
+      const request = buildCopyCreateRequestForEntry(match, item.displayName, index, platform);
+      recordPlannedConnectionInIndex(index, request.displayName, match.draft);
+      results.push({
+        importId: item.importId,
+        ok: true,
+        request,
+      });
+    } catch (error) {
+      results.push({
+        importId: item.importId,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  return results;
 }

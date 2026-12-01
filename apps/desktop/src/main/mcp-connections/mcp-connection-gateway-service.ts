@@ -101,6 +101,8 @@ import {
   type ScanAgentMcpConfigsRequest,
   type ScanAgentMcpConfigsResponse,
   type CopyAgentMcpConfigRequest,
+  type CopyAgentMcpConfigsRequest,
+  type CopyAgentMcpConfigsResponse,
   type UpdateMcpConnectionRequest,
   type McpConnectionRecord,
   type McpConnectionStatus,
@@ -192,6 +194,7 @@ import { createMcpIpcTransport, normalizeMcpIpcBearerToken } from "./mcp-ipc-htt
 import { probeMcpConnectionUrl } from "./mcp-connection-probe";
 import {
   resolveAgentMcpCopyRequest,
+  resolveAgentMcpCopyRequests,
   scanAgentMcpConfigs as scanExternalAgentMcpConfigs,
 } from "./agent-mcp-import";
 import {
@@ -2198,10 +2201,42 @@ export class McpConnectionGatewayService {
   ): Promise<McpConnectionStatus> {
     const createRequest = await resolveAgentMcpCopyRequest(request.importId, {
       displayName: request.displayName,
+      configPath: request.configPath,
       projectDirectories: request.projectDirectories,
       existingConnections: this.registry.list(),
     });
     return await this.createConnection(createRequest);
+  }
+
+  /**
+   * Copy multiple discovered external CLI MCP servers in a single read-only
+   * config scan, preserving unique names and skipping duplicates across CLIs.
+   */
+  async copyAgentMcpConfigs(
+    request: CopyAgentMcpConfigsRequest,
+  ): Promise<CopyAgentMcpConfigsResponse> {
+    const resolved = await resolveAgentMcpCopyRequests(request.items, {
+      projectDirectories: request.projectDirectories,
+      existingConnections: this.registry.list(),
+    });
+    const copied: CopyAgentMcpConfigsResponse["copied"] = [];
+    const failed: CopyAgentMcpConfigsResponse["failed"] = [];
+    for (const item of resolved) {
+      if (!item.ok) {
+        failed.push({ importId: item.importId, error: item.error });
+        continue;
+      }
+      try {
+        const connection = await this.createConnection(item.request);
+        copied.push({ importId: item.importId, connection });
+      } catch (error) {
+        failed.push({
+          importId: item.importId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { copied, failed };
   }
 
   /**

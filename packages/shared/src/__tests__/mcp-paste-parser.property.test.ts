@@ -290,4 +290,36 @@ describe("mcp-paste-parser properties", () => {
       ),
     );
   });
+
+  it("never leaks generated secrets into plaintext command or args across TOML, env wrappers, and docker run", () => {
+    fc.assert(
+      fc.property(
+        TOKEN_BODY_ARB,
+        fc.constantFrom("toml", "claude_env", "env_unset", "docker_run", "mixed_export"),
+        (body, shape) => {
+          const secret = ["ghp", body].join("_");
+          const input =
+            shape === "toml"
+              ? `[mcp_servers.demo]\ncommand = "npx"\nargs = ["-y", "demo"]\n[mcp_servers.demo.env]\nGITHUB_TOKEN = "${secret}"`
+              : shape === "claude_env"
+                ? `claude mcp add demo -- env GITHUB_TOKEN=${secret} npx -y demo`
+                : shape === "env_unset"
+                  ? `env -u HOME GITHUB_TOKEN=${secret} npx -y demo`
+                  : shape === "docker_run"
+                    ? `docker run -i --rm -e GITHUB_TOKEN=${secret} ghcr.io/example/demo`
+                    : `export A=1\nB=2\nexport GITHUB_TOKEN=${secret}\nnpx -y demo`;
+
+          const result = parseMcpPaste(input);
+          expect(result.ok).toBe(true);
+          if (!result.ok) return;
+          const draft = result.drafts[0];
+          expect(draft?.kind).toBe("stdio");
+          if (draft?.kind !== "stdio") return;
+          expect(draft.command).not.toContain(secret);
+          expect(draft.args.join(" ")).not.toContain(secret);
+          expect(draft.env.find((entry) => entry.name === "GITHUB_TOKEN")?.secret).toBe(true);
+        },
+      ),
+    );
+  });
 });
