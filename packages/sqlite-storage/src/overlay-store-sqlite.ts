@@ -427,6 +427,65 @@ export type PrStatusWatchRegistrationResult = {
 };
 
 /** Committed retirement changes the registry publishes through the thread-state bus. */
+type RemoteThreadPinRow = {
+  instance_id: string;
+  backend: FederatedThreadRef["backend"];
+  thread_id: string;
+  added_at: number;
+  payload: string;
+  revoked_at: number | null;
+  mount_token: string;
+};
+
+function savedRemoteThreadPin(row: RemoteThreadPinRow, includeMountToken = false): RemoteThreadPin {
+  let parsed: Pick<RemoteThreadPin, "instanceLabel" | "summary" | "pinnedVia" | "localPinnedRank"> | undefined;
+  try {
+    parsed = JSON.parse(row.payload) as typeof parsed;
+  } catch {
+    // The row still identifies the mount and can be hydrated by the next read.
+  }
+  return {
+    ref: buildFederatedThreadRef({ backend: row.backend, instanceId: row.instance_id, threadId: row.thread_id }),
+    addedAt: row.added_at,
+    ...(includeMountToken ? { mountToken: row.mount_token } : {}),
+    instanceLabel: typeof parsed?.instanceLabel === "string" && parsed.instanceLabel ? parsed.instanceLabel : row.instance_id,
+    ...(parsed?.summary && typeof parsed.summary === "object" ? { summary: parsed.summary } : {}),
+    ...(parsed?.pinnedVia === "child" || parsed?.pinnedVia === "companion" || parsed?.pinnedVia === "explicit" ? { pinnedVia: parsed.pinnedVia } : {}),
+    ...(typeof parsed?.localPinnedRank === "string" && parsed.localPinnedRank ? { localPinnedRank: parsed.localPinnedRank } : {}),
+    ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
+  };
+}
+
+type ThreadPlacement = Pick<ThreadOverlayState,
+  "pinnedRank" | "settledAt" | "snoozedAt" | "snoozedUntil"
+  | "lastSeenAt" | "lastSeenUpdatedAt" | "archiveRestoredAt" | "placementRevision">;
+
+export type ThreadPlacementChange = {
+  backend: ThreadOverlayState["backend"];
+  threadId: string;
+  before: ThreadPlacement;
+  after: ThreadPlacement;
+};
+
+function threadPlacement(state: ThreadOverlayState): ThreadPlacement {
+  const {
+    pinnedRank, settledAt, snoozedAt, snoozedUntil, lastSeenAt, lastSeenUpdatedAt,
+    archiveRestoredAt, placementRevision,
+  } = state;
+  return {
+    pinnedRank, settledAt, snoozedAt, snoozedUntil, lastSeenAt, lastSeenUpdatedAt,
+    archiveRestoredAt, placementRevision,
+  };
+}
+
+function withPlacementRevision(previous: ThreadOverlayState, next: ThreadOverlayState): ThreadOverlayState {
+  if (previous.pinnedRank !== next.pinnedRank || previous.settledAt !== next.settledAt
+    || previous.snoozedAt !== next.snoozedAt || previous.snoozedUntil !== next.snoozedUntil) {
+    return { ...next, placementRevision: randomUUID() };
+  }
+  return next;
+}
+
 export type ArchivedThreadAutomationRetirement = {
   backend: ThreadOverlayState["backend"];
   threadId: string;
@@ -6091,7 +6150,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionMode: "default" as const,
       extraLinkedDirectories: [],
     };
-    const nextState: ThreadOverlayState = {
+    const nextState = withPlacementRevision(current, {
       ...current,
       archiveTombstonedAt: params.archivedAt,
       archiveRestoredAt: params.restoredAt ?? current.archiveRestoredAt,
@@ -6100,7 +6159,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       settledAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.settledAt,
       snoozedUntil: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedUntil,
       snoozedAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedAt,
-    };
+    });
     this.putThread(threadKey, nextState);
     return nextState;
   }
@@ -6163,12 +6222,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (params.prepend && current.pinnedRank) return current;
       const pinnedRank = params.pinned === undefined ? params.pinnedRank?.trim()
         : params.pinned ? current.pinnedRank ?? buildPrependPinRank(this.readThreadPinRanks()) : undefined;
-      const nextState: ThreadOverlayState = {
+      const nextState = withPlacementRevision(current, {
         ...current,
         pinnedRank: pinnedRank || undefined,
         // A pin and Settle never hold together: pinning un-settles.
         settledAt: pinnedRank ? undefined : current.settledAt,
-      };
+      });
       this.putThread(threadKey, nextState);
       return nextState;
     }).immediate();
@@ -6185,7 +6244,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string; seenUpdatedAt?: number }[];
     settled: boolean;
     at: number;
-  }): Array<{ backend: ThreadOverlayState["backend"]; threadId: string; settledAt?: number; unpinned: boolean }> {
+    captureUndo?: boolean;
+  }): Array<{ backend: ThreadOverlayState["backend"]; threadId: string; settledAt?: number; unpinned: boolean; undo?: ThreadPlacementChange }> {
     const changed = params.threads.filter((thread) => {
       const current = this.getThread(buildThreadIdentityKey(thread.backend, thread.threadId));
       return params.settled ? current?.settledAt === undefined : current?.settledAt !== undefined;
@@ -6200,22 +6260,24 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         extraLinkedDirectories: [],
       };
       if (params.settled ? current.settledAt !== undefined : current.settledAt === undefined) return [];
-      if (!params.settled) {
-        this.putThread(threadKey, { ...current, settledAt: undefined });
-        return [{ backend: thread.backend, threadId: thread.threadId, unpinned: false }];
-      }
-      const lastSeenUpdatedAt = thread.seenUpdatedAt === undefined ? current.lastSeenUpdatedAt
-        : Math.max(thread.seenUpdatedAt, current.lastSeenUpdatedAt ?? 0);
-      this.putThread(threadKey, {
+      const next = withPlacementRevision(current, params.settled ? {
         ...current,
         settledAt: params.at,
         pinnedRank: undefined,
         snoozedUntil: undefined,
         snoozedAt: undefined,
         lastSeenAt: params.at,
-        lastSeenUpdatedAt,
-      });
-      return [{ backend: thread.backend, threadId: thread.threadId, settledAt: params.at, unpinned: Boolean(current.pinnedRank) }];
+        lastSeenUpdatedAt: thread.seenUpdatedAt === undefined ? current.lastSeenUpdatedAt
+          : Math.max(thread.seenUpdatedAt, current.lastSeenUpdatedAt ?? 0),
+      } : { ...current, settledAt: undefined });
+      this.putThread(threadKey, next);
+      const ref = { backend: thread.backend, threadId: thread.threadId };
+      return [{
+        ...ref,
+        ...(params.settled ? { settledAt: params.at } : {}),
+        unpinned: params.settled && Boolean(current.pinnedRank),
+        ...(params.captureUndo ? { undo: { ...ref, before: threadPlacement(current), after: threadPlacement(next) } } : {}),
+      }];
     })).immediate();
   }
 
@@ -6229,12 +6291,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string }[];
     snoozedUntil?: number;
     at: number;
+    captureUndo?: boolean;
   }): Array<{
     backend: ThreadOverlayState["backend"];
     threadId: string;
     snoozedUntil?: number;
     snoozedAt?: number;
     unsettled: boolean;
+    undo?: ThreadPlacementChange;
   }> {
     const snoozing = params.snoozedUntil !== undefined;
     const changed = params.threads.filter((thread) => {
@@ -6257,27 +6321,55 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         : current.snoozedUntil === undefined && current.snoozedAt === undefined) {
         return [];
       }
-      if (!snoozing) {
-        this.putThread(threadKey, {
-          ...current,
-          snoozedUntil: undefined,
-          snoozedAt: undefined,
-        });
-        return [{ backend: thread.backend, threadId: thread.threadId, unsettled: false }];
-      }
-      this.putThread(threadKey, {
+      const next = withPlacementRevision(current, {
         ...current,
         snoozedUntil: params.snoozedUntil,
-        snoozedAt: params.at,
-        settledAt: undefined,
+        snoozedAt: snoozing ? params.at : undefined,
+        settledAt: snoozing ? undefined : current.settledAt,
       });
+      this.putThread(threadKey, next);
+      const ref = { backend: thread.backend, threadId: thread.threadId };
       return [{
-        backend: thread.backend,
-        threadId: thread.threadId,
-        snoozedUntil: params.snoozedUntil,
-        snoozedAt: params.at,
-        unsettled: current.settledAt !== undefined,
+        ...ref,
+        ...(snoozing ? { snoozedUntil: next.snoozedUntil, snoozedAt: next.snoozedAt } : {}),
+        unsettled: snoozing && current.settledAt !== undefined,
+        ...(params.captureUndo ? { undo: { ...ref, before: threadPlacement(current), after: threadPlacement(next) } } : {}),
       }];
+    })).immediate();
+  }
+
+  /** Compare at the write so another window's newer placement is never overwritten. */
+  restoreThreadPlacements(changes: readonly ThreadPlacementChange[], now: number): ThreadPlacementChange[] {
+    if (!changes.length) return [];
+    return this.stateDb.raw.transaction(() => changes.flatMap((change) => {
+      const { backend, threadId, before, after } = change;
+      const key = buildThreadIdentityKey(backend, threadId);
+      const current = this.getThread(key);
+      if (!current || current.archiveTombstonedAt !== undefined
+        || current.archiveRetentionStartedAt !== undefined
+        || current.archiveRestoredAt !== after.archiveRestoredAt
+        || current.placementRevision !== after.placementRevision
+        || current.pinnedRank !== after.pinnedRank || current.settledAt !== after.settledAt
+        || current.snoozedUntil !== after.snoozedUntil || current.snoozedAt !== after.snoozedAt) return [];
+      const snoozed = before.snoozedUntil !== undefined && before.snoozedUntil > now;
+      const sameRead = current.lastSeenAt === after.lastSeenAt && current.lastSeenUpdatedAt === after.lastSeenUpdatedAt;
+      const next = {
+        ...current,
+        pinnedRank: before.pinnedRank,
+        // A successful Undo returns to the preceding decision in this chain.
+        // That keeps the preceding history entry usable after a genuine Undo.
+        placementRevision: before.placementRevision,
+        settledAt: before.settledAt,
+        snoozedUntil: snoozed ? before.snoozedUntil : undefined,
+        snoozedAt: snoozed ? before.snoozedAt : undefined,
+        lastSeenAt: sameRead ? before.lastSeenAt : current.lastSeenAt,
+        lastSeenUpdatedAt: sameRead ? before.lastSeenUpdatedAt : current.lastSeenUpdatedAt,
+      };
+      if (current.pinnedRank === next.pinnedRank && current.settledAt === next.settledAt
+        && current.snoozedUntil === next.snoozedUntil && current.snoozedAt === next.snoozedAt
+        && current.lastSeenAt === next.lastSeenAt && current.lastSeenUpdatedAt === next.lastSeenUpdatedAt) return [];
+      this.putThread(key, next);
+      return [{ backend, threadId, before: threadPlacement(current), after: threadPlacement(next) }];
     })).immediate();
   }
 
@@ -6526,7 +6618,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     ref: FederatedThreadRef;
     pinned?: boolean;
     pinnedRank?: string | null;
-  }): Promise<{ pinnedRank?: string }> {
+    expectedPinnedRank?: string | null;
+  }): Promise<{ pinnedRank?: string; applied?: boolean }> {
     if (params.pinned !== undefined
       && (typeof params.pinned !== "boolean" || params.pinnedRank != null)) {
       throw new Error("Provide either pin intent or an explicit legacy rank.");
@@ -6536,19 +6629,23 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const row = this.stateDb.raw
         .prepare(
           `SELECT payload FROM remote_thread_pins
-           WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+           WHERE instance_id = ? AND backend = ? AND thread_id = ? AND revoked_at IS NULL`,
         )
         .get(instanceId, params.ref.backend, params.ref.threadId) as
           | { payload: string }
           | undefined;
       if (!row) {
-        return {};
+        return params.expectedPinnedRank === undefined ? {} : { applied: false };
       }
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(row.payload) as Record<string, unknown>;
       } catch {
         parsed = {};
+      }
+      const currentRank = typeof parsed.localPinnedRank === "string" ? parsed.localPinnedRank : undefined;
+      if (params.expectedPinnedRank !== undefined && (currentRank ?? null) !== params.expectedPinnedRank) {
+        return { pinnedRank: currentRank, applied: false };
       }
       const pinnedRank = params.pinned === undefined ? params.pinnedRank?.trim() || undefined
         : params.pinned ? (typeof parsed.localPinnedRank === "string" && parsed.localPinnedRank
@@ -6570,7 +6667,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           params.ref.backend,
           params.ref.threadId,
         );
-      return pinnedRank === undefined ? {} : { pinnedRank };
+      const result = pinnedRank === undefined ? {} : { pinnedRank };
+      return params.expectedPinnedRank === undefined ? result : { ...result, applied: true };
     })();
   }
 
@@ -6629,6 +6727,42 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return row !== undefined;
   }
 
+  async readRemoteThreadPin(ref: FederatedThreadRef): Promise<RemoteThreadPin | undefined> {
+    const row = this.stateDb.raw.prepare(
+      `SELECT instance_id, backend, thread_id, added_at, payload, revoked_at, hex(mount_token) AS mount_token
+       FROM remote_thread_pins WHERE instance_id = ? AND backend = ? AND thread_id = ? AND revoked_at IS NULL`,
+    ).get(remotePinInstanceId(ref), ref.backend, ref.threadId) as RemoteThreadPinRow | undefined;
+    return row && savedRemoteThreadPin(row, true);
+  }
+
+  async takeRemoteThreadPin(ref: FederatedThreadRef, mountToken: string): Promise<RemoteThreadPin | undefined> {
+    const row = this.stateDb.raw.prepare(
+      `DELETE FROM remote_thread_pins WHERE instance_id = ? AND backend = ? AND thread_id = ?
+         AND revoked_at IS NULL AND mount_token = ?
+       RETURNING instance_id, backend, thread_id, added_at, payload, revoked_at`,
+    ).get(remotePinInstanceId(ref), ref.backend, ref.threadId, Buffer.from(mountToken, "hex")) as RemoteThreadPinRow | undefined;
+    return row && savedRemoteThreadPin(row);
+  }
+
+  async restoreRemoteThreadPin(pin: RemoteThreadPin): Promise<boolean> {
+    const identity = [remotePinInstanceId(pin.ref), pin.ref.backend, pin.ref.threadId];
+    return this.stateDb.raw.transaction(() => {
+      // A live replacement or a revoked row owns the key. A retry must
+      // leave it intact and avoid even a no-op write statement.
+      if (this.stateDb.raw.prepare(`SELECT 1 FROM remote_thread_pins
+        WHERE instance_id = ? AND backend = ? AND thread_id = ?`).get(...identity)) return false;
+      const payload = JSON.stringify({
+        instanceLabel: pin.instanceLabel,
+        summary: pin.summary ? stripFederationStamp(pin.summary) : undefined,
+        pinnedVia: pin.pinnedVia,
+        localPinnedRank: pin.localPinnedRank,
+      });
+      this.stateDb.raw.prepare(`INSERT INTO remote_thread_pins (instance_id, backend, thread_id, added_at, payload)
+        VALUES (?, ?, ?, ?, ?)`).run(...identity, pin.addedAt, payload);
+      return true;
+    }).immediate();
+  }
+
   async removeRemoteThreadPin(params: { ref: FederatedThreadRef; mountToken?: string }): Promise<boolean> {
     return this.deleteRemoteThreadPin(params.ref, params.mountToken);
   }
@@ -6669,57 +6803,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
              WHERE revoked_at IS NULL
              ORDER BY added_at DESC`,
       )
-      .all() as Array<{
-        instance_id: string;
-        backend: string;
-        thread_id: string;
-        added_at: number;
-        payload: string;
-        revoked_at: number | null;
-        mount_token: string;
-      }>;
-    const pins: RemoteThreadPin[] = [];
-    for (const row of rows) {
-      let parsed: {
-        instanceLabel?: unknown;
-        summary?: unknown;
-        pinnedVia?: unknown;
-        localPinnedRank?: unknown;
-      };
-      try {
-        parsed = JSON.parse(row.payload) as typeof parsed;
-      } catch {
-        // A malformed payload must not break the whole list; the row still
-        // identifies a pinned thread and can be re-hydrated on the next fetch.
-        parsed = {};
-      }
-      pins.push({
-        ref: buildFederatedThreadRef({
-          backend: row.backend as FederatedThreadRef["backend"],
-          instanceId: row.instance_id,
-          threadId: row.thread_id,
-        }),
-        addedAt: row.added_at,
-        ...(options?.includeMountTokens ? { mountToken: row.mount_token } : {}),
-        instanceLabel:
-          typeof parsed.instanceLabel === "string" && parsed.instanceLabel
-            ? parsed.instanceLabel
-            : row.instance_id,
-        ...(parsed.summary && typeof parsed.summary === "object"
-          ? { summary: parsed.summary as NavigationThreadSummary }
-          : {}),
-        ...(parsed.pinnedVia === "child"
-          || parsed.pinnedVia === "companion"
-          || parsed.pinnedVia === "explicit"
-          ? { pinnedVia: parsed.pinnedVia }
-          : {}),
-        ...(typeof parsed.localPinnedRank === "string" && parsed.localPinnedRank
-          ? { localPinnedRank: parsed.localPinnedRank }
-          : {}),
-        ...(row.revoked_at !== null ? { revokedAt: row.revoked_at } : {}),
-      });
-    }
-    return pins;
+      .all() as RemoteThreadPinRow[];
+    return rows.map((row) => savedRemoteThreadPin(row, options?.includeMountTokens));
   }
 
   /** The compact viewer projection and its membership proof share one read snapshot. */
@@ -7314,10 +7399,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         rankIndex += 1;
         const pinnedRank = moveRanks?.[threadKey] ?? String(rankIndex * 1024);
         pinnedRanks[threadKey] = pinnedRank;
-        this.putThread(threadKey, {
+        this.putThread(threadKey, withPlacementRevision(current, {
           ...current,
           pinnedRank,
-        });
+        }));
       }
     });
     write();
@@ -7375,13 +7460,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       if (parentThreadId && !parentThreadInstanceId) {
         this.assertParentIsNotDescendant(params.threadId, threadKey, buildThreadIdentityKey(parentThreadBackend!, parentThreadId));
       }
-      const nextState: ThreadOverlayState = {
+      const nextState = withPlacementRevision(current, {
         ...current,
         parentThreadId: parentThreadId || undefined,
         parentThreadBackend,
         parentThreadInstanceId,
         pinnedRank: parentThreadId ? undefined : current.pinnedRank,
-      };
+      });
       this.putThread(threadKey, nextState);
       writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(threadKey));
       // A move leaves no stale rank behind in the group the thread left.

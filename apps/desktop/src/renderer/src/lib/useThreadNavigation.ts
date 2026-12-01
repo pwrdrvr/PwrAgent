@@ -26,7 +26,7 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
@@ -287,8 +287,12 @@ export async function runSequentialArchiveBatch(
 export type ArchivedThreadRef = {
   backend: NavigationThreadSummary["source"];
   threadId: string;
-  /** Owned by a peer: this window cannot restore it. */
   remote: boolean;
+  federationTarget?: FederationTarget;
+  archivedAt?: number;
+  viewerMount?: RemoteThreadPin;
+  /** Retry the viewer mount alone once the owning instance has restored. */
+  ownerRestore?: RestoreThreadResponse;
 };
 
 export type PendingForkEnvironmentSetup = {
@@ -3651,8 +3655,8 @@ export function useThreadNavigation(
   restoreArchivedThreads: (
     threads: readonly ArchivedThreadRef[],
     reopenKey?: string,
-    /** rethrow: hand the failure back instead of the shared archive error. */
-    options?: { rethrow?: boolean },
+    /** Report failures to the calling surface when it owns retry. */
+    options?: { rethrow?: boolean; onFailure?: (thread: ArchivedThreadRef, error: unknown) => void },
   ) => Promise<RestoreThreadResponse[]>;
   archiveWorktree: (
     thread: NavigationThreadSummary,
@@ -3763,7 +3767,7 @@ export function useThreadNavigation(
     thread: NavigationThreadSummary,
     settled: boolean,
     options?: { keepError?: boolean },
-  ) => Promise<SetThreadSettledResponse | undefined>;
+  ) => Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined>;
   /**
    * Snooze or unsnooze a thread on its owner. Passing `null` clears the snooze.
    * Snooze keeps the thread's pin and restores its pinned slot on wake.
@@ -9867,6 +9871,7 @@ export function useThreadNavigation(
               // The operator selected identities, not parent relationships.
               // Group changes after confirmation cannot invalidate that list.
               ...(federationTarget ? { federationTarget } : {}),
+              ...(target.federation?.ref && federationTarget?.scope === "remote" ? { captureViewerMount: true } : {}),
             });
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
@@ -9882,8 +9887,11 @@ export function useThreadNavigation(
             backend: target.source,
             threadId: target.id,
             remote: federationTarget?.scope === "remote" || Boolean(target.federation),
+            ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+            ...(response.archivedAt !== undefined ? { archivedAt: response.archivedAt } : {}),
+            ...(response.viewerMount ? { viewerMount: response.viewerMount } : {}),
           });
-          if (target.federation?.ref && removeRemoteThreadPinRequest) {
+          if (response.viewerMount === undefined && target.federation?.ref && removeRemoteThreadPinRequest) {
             // Archiving succeeds on the owner, but viewer-owned remote pins
             // are deliberately local state. Remove that cached mount too or
             // the next refresh resurrects the archived row from its snapshot.
@@ -9984,14 +9992,14 @@ export function useThreadNavigation(
   }, [archiveThread, refresh, setSelectedItemKey]);
 
   /**
-   * Undo an archive: restore each thread this window owns (its worktrees come
-   * back with it), show its row again, and reopen `reopenKey`.
+   * Restore every member, even if one fails. Reopen the prior selection only
+   * after its own restore succeeds.
    */
   const restoreArchivedThreads = useCallback(
     async (
       threads: readonly ArchivedThreadRef[],
       reopenKey?: string,
-      options?: { rethrow?: boolean },
+      options?: { rethrow?: boolean; onFailure?: (thread: ArchivedThreadRef, error: unknown) => void },
     ): Promise<RestoreThreadResponse[]> => {
       const restoreThreadRequest = desktopApi?.restoreThread;
       if (!restoreThreadRequest) {
@@ -10001,25 +10009,47 @@ export function useThreadNavigation(
       }
       setArchiveThreadError(undefined);
       const responses: RestoreThreadResponse[] = [];
-      try {
-        for (const thread of threads) {
-          if (thread.remote) continue;
-          responses.push(await restoreThreadRequest({ backend: thread.backend, threadId: thread.threadId }));
-          updateArchivedThreadKey(buildThreadIdentityKey(thread.backend, thread.threadId), false);
+      let restoredSelection: string | undefined;
+      const failures: unknown[] = [];
+      for (const thread of threads) {
+        const { backend, threadId, federationTarget } = thread;
+        if (thread.remote && federationTarget?.scope !== "remote") continue;
+        const key = federationTarget?.scope === "remote"
+          ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
+          : buildThreadIdentityKey(backend, threadId);
+        let ownerRestore = thread.ownerRestore;
+        try {
+          ownerRestore ??= await restoreThreadRequest({
+            backend, threadId, ...(federationTarget ? { federationTarget } : {}),
+            ...(thread.archivedAt !== undefined ? { expectedArchivedAt: thread.archivedAt } : {}),
+          });
+          if (thread.viewerMount) {
+            if (!desktopApi?.addRemoteThreadPin) throw new Error("The desktop bridge cannot restore the archived viewer mount.");
+            await desktopApi.addRemoteThreadPin({ ref: thread.viewerMount.ref, restoreArchivedMount: thread.viewerMount });
+          }
+          responses.push(ownerRestore);
+          updateArchivedThreadKey(key, false);
           // The `thread/unarchived` event lifts this too; a backend that
           // does not send one would otherwise keep the row hidden.
-          suppressedArchivedThreadKeysRef.current.delete(
-            buildThreadIdentityKey(thread.backend, thread.threadId),
-          );
-          deferredArchiveRemovalsRef.current.delete(buildThreadIdentityKey(thread.backend, thread.threadId));
+          suppressedArchivedThreadKeysRef.current.delete(key);
+          deferredArchiveRemovalsRef.current.delete(key);
+          if (key === reopenKey) restoredSelection = key;
+        } catch (error) {
+          failures.push(error);
+          options?.onFailure?.(ownerRestore ? { ...thread, ownerRestore } : thread, error);
         }
-        await refresh(reopenKey, undefined, reopenKey !== undefined);
+      }
+      try {
+        await refresh(restoredSelection, undefined, restoredSelection !== undefined);
       } catch (error) {
-        // A caller that shows the failure itself (the archived card) gets it
-        // back instead of the shared archive error.
-        if (!options?.rethrow) setArchiveThreadError(error instanceof Error ? error.message : String(error));
-        await refresh();
-        if (options?.rethrow) throw error;
+        setArchiveThreadError(error instanceof Error ? error.message : String(error));
+      }
+      if (failures.length && options?.rethrow) throw failures[0];
+      if (failures.length && !options?.onFailure) {
+        const first = failures[0];
+        setArchiveThreadError(failures.length === 1
+          ? (first instanceof Error ? first.message : String(first))
+          : `Could not restore ${failures.length} threads.`);
       }
       return responses;
     },
@@ -10989,17 +11019,11 @@ export function useThreadNavigation(
       thread: NavigationThreadSummary,
       settled: boolean,
       options?: { keepError?: boolean },
-    ): Promise<SetThreadSettledResponse | undefined> => {
+    ): Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined> => {
       if (!setThreadSettledRequest) return undefined;
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
       if (!options?.keepError) publishThreadActionError("settle-thread");
       try {
-        // A peer thread pinned in the main window holds this viewer's pin.
-        // Settle files it away everywhere, so that pin goes too.
-        if (settled && thread.federation && !readRendererFederationTarget()
-          && thread.pinnedRank && setRemoteThreadLocalPinRequest) {
-          await setRemoteThreadLocalPinRequest({ ref: thread.federation.ref, pinned: false });
-        }
         const response = await setThreadSettledRequest({
           backend: thread.source,
           threadId: thread.id,
@@ -11009,9 +11033,24 @@ export function useThreadNavigation(
         });
         // The owner checks the whole tray, which this window may not have
         // loaded, so a refusal the menu could not foresee still says why.
-        if (response.refusal) publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
+        let viewerPinCleared: true | undefined;
+        if (response.refusal) {
+          publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
+        } else if (settled && response.settledAt !== undefined
+          && thread.federation && !readRendererFederationTarget()
+          && thread.pinnedRank && setRemoteThreadLocalPinRequest) {
+          // The peer accepted Settle. Only now clear this window's own pin.
+          try {
+            const cleared = await setRemoteThreadLocalPinRequest({
+              ref: thread.federation.ref, pinned: false, expectedPinnedRank: thread.pinnedRank,
+            });
+            if (cleared.applied === true) viewerPinCleared = true;
+          } catch (error) {
+            publishThreadActionError("settle-thread", error);
+          }
+        }
         invalidateNavigation();
-        return response;
+        return viewerPinCleared ? { ...response, viewerPinCleared } : response;
       } catch (error) {
         publishThreadActionError("settle-thread", error);
         return undefined;

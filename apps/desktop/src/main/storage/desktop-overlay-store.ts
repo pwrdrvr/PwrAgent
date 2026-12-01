@@ -15,6 +15,7 @@ export type {
   PrAutoDispatchCandidateChange,
   PrLookupCacheEntry,
   PrStatusCacheEntry,
+  ThreadPlacementChange,
 } from "./overlay-store-sqlite";
 
 let overlayStoreOverride: DesktopOwnerStorage | null = null;

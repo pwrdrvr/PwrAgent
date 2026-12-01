@@ -9,6 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   readSetThreadSettledRequest,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementResponse,
   readSettleDirectoryUnpinnedRequest,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
@@ -921,6 +923,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
   settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
   /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  undoThreadPlacementV1?(tokens: string[]): Promise<UndoThreadPlacementResponse>;
   setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
@@ -1700,6 +1703,13 @@ export function registerFederationBackendHandlers(params: {
       return await params.backend.settleDirectoryUnpinnedV1!(request);
     });
   }
+  if (params.backend.undoThreadPlacementV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.undoThreadPlacementV1, async (envelope) => {
+      const tokens = readUndoThreadPlacementTokens(envelope.params);
+      if (!tokens) throw new Error("Invalid thread Undo request.");
+      return await params.backend.undoThreadPlacementV1!(tokens);
+    });
+  }
   if (params.backend.setThreadSnoozeV1) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, async (envelope) => {
       const request = readSetThreadSnoozeRequest(envelope.params);
@@ -1793,6 +1803,14 @@ export function registerFederationBackendHandlers(params: {
       await params.backend.archiveThread(
         envelope.params as ArchiveThreadRequest,
       ),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
+    async (envelope) => {
+      const request = envelope.params as RestoreThreadRequest;
+      if (!Number.isFinite(request?.expectedArchivedAt)) throw new Error("Invalid archive Undo request.");
+      return await params.backend.restoreThread(request);
+    },
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.restoreThread,
@@ -2926,7 +2944,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
     return await this.rpc.request<RestoreThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.restoreThread,
+      // An older owner accepts ordinary restore but does not enforce the
+      // archive generation. Guarded Undo must never use that route.
+      method: request.expectedArchivedAt === undefined
+        ? FEDERATION_BACKEND_METHODS.restoreThread
+        : FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
       params: request,
     });
   }
@@ -2977,6 +2999,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
   ): Promise<SettleDirectoryUnpinnedResponse> {
     return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
+  }
+
+  async undoThreadPlacementV1(tokens: string[]): Promise<UndoThreadPlacementResponse> {
+    return await this.rpc.request<UndoThreadPlacementResponse>({
+      method: FEDERATION_BACKEND_METHODS.undoThreadPlacementV1,
+      params: tokens,
+    });
   }
 
   async setThreadSnoozeV1(

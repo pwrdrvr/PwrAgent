@@ -183,6 +183,15 @@ describe("buildApplicationMenuTemplate", () => {
     expect(pasteWithoutFormatting).toHaveBeenCalledOnce();
   });
 
+  it("offers thread action Undo alongside native editing Undo", () => {
+    const undoThreadAction = vi.fn();
+    const edit = submenuItems(buildTemplate(false, { actions: { undoThreadAction } }), "role:editMenu");
+    expect(edit.some(({ role }) => role === "undo")).toBe(true);
+    expect(edit.find(({ label }) => label === "Undo Thread Action")?.accelerator).toBe("CmdOrCtrl+Alt+Z");
+    click(edit, "Undo Thread Action");
+    expect(undoThreadAction).toHaveBeenCalledOnce();
+  });
+
   // The PwrSuite menu standard (v1). PwrGit and PwrSnap pin the same order
   // in their own menu tests; a change here is a change to the suite standard.
   describe("PwrSuite menu standard on macOS", () => {

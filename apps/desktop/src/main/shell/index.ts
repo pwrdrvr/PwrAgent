@@ -84,7 +84,7 @@ import {
   PWRAGENT_DOCUMENTATION_URL,
   PWRAGENT_HOMEPAGE_URL,
 } from "../../shared/app-metadata";
-import { WINDOW_OPEN_SETTINGS_CHANNEL } from "../../shared/ipc";
+import { WINDOW_OPEN_SETTINGS_CHANNEL, WINDOW_UNDO_THREAD_ACTION_CHANNEL } from "../../shared/ipc";
 import {
   disposeApplicationIpcHandlers,
   registerApplicationIpcHandlers,
@@ -1090,6 +1090,9 @@ function installApplicationMenu(): void {
         await shell.openExternal(PWRAGENT_HOMEPAGE_URL);
       },
       pasteWithoutFormatting: requestPasteWithoutFormatting,
+      undoThreadAction: () => {
+        BrowserWindow.getFocusedWindow()?.webContents.send(WINDOW_UNDO_THREAD_ACTION_CHANNEL);
+      },
       quit: () => {
         void requestQuit({ source: "menu" });
       },

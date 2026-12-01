@@ -93,6 +93,7 @@ export type SetThreadSettledResponse = {
   settledAt?: number;
   /** Settle was refused; nothing changed. */
   refusal?: ThreadSettleRefusal;
+  undoToken?: string;
 };
 
 export type SettleDirectoryUnpinnedCandidate = {
@@ -124,7 +125,24 @@ export type SettleDirectoryUnpinnedResponse = {
   skippedBusy: number;
   /** Execution only: how many threads were settled. */
   settled?: number;
+  undoToken?: string;
 };
+
+export type UndoThreadPlacementRequest = {
+  federationTarget?: FederationTarget;
+  tokens: string[];
+};
+
+export type UndoThreadPlacementResponse = {
+  restored: Array<{ backend: AppServerBackendKind; threadId: ThreadIdentifier }>;
+  skipped: number;
+};
+
+export function readUndoThreadPlacementTokens(input: unknown): string[] | undefined {
+  if (!Array.isArray(input) || input.length === 0 || input.length > SETTLE_DIRECTORY_UNPINNED_MAX_THREADS
+    || !input.every((token) => typeof token === "string" && /^[\da-f-]{36}$/.test(token))) return undefined;
+  return [...new Set<string>(input)];
+}
 
 const isBackend = (value: unknown): value is AppServerBackendKind =>
   typeof value === "string" && isAppServerBackendKind(value);
