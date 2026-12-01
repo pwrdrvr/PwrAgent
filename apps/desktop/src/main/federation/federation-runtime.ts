@@ -444,6 +444,7 @@ import {
   settleLocalDirectoryUnpinned,
 } from "../app-server/thread-settle-service";
 import { setLocalThreadSnooze } from "../app-server/thread-snooze-service";
+import { undoLocalThreadPlacement } from "../app-server/thread-placement-undo";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -847,6 +848,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "agent_notifications",
   "thread_settle_snooze",
   "thread_git_actions_v1",
+  "questionnaire_answer_images_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -8506,6 +8508,9 @@ function localBackendOperations(
     },
     async settleDirectoryUnpinnedV1(request) {
       return await settleLocalDirectoryUnpinned(request);
+    },
+    async undoThreadPlacementV1(tokens) {
+      return await undoLocalThreadPlacement(tokens);
     },
     async setThreadSnoozeV1(request) {
       return await setLocalThreadSnooze(request);

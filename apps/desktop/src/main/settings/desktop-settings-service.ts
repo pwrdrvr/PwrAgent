@@ -1803,6 +1803,10 @@ export class DesktopSettingsService {
           true,
         ),
         audioTranscriptionApiKey,
+        claudeContextWindow: {
+          value: config.models?.claude?.contextWindow ?? "1m",
+          source: config.models?.claude?.contextWindow === undefined ? "default" : "config",
+        },
         codex: {
           path: this.resolveString(config.models?.codex?.path, CODEX_COMMAND_ENV),
           profile: this.resolveConfigString(config.models?.codex?.profile),

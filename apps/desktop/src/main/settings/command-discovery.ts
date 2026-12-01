@@ -9,10 +9,15 @@ import { CommandDiscoveryLifetime } from "./command-discovery-lifetime";
 const execFile = promisify(execFileCallback);
 // Runtime forge clients also call these helpers without a Settings owner.
 // Own admitted probes here so every caller participates in application quit.
-const sharedProbeLifetime = new CommandDiscoveryLifetime();
+let sharedProbeLifetime = new CommandDiscoveryLifetime();
 
 export function closeSharedCommandDiscovery(): Promise<void> {
   return sharedProbeLifetime.close();
+}
+
+export async function resetSharedCommandDiscovery(): Promise<void> {
+  await sharedProbeLifetime.close();
+  sharedProbeLifetime = new CommandDiscoveryLifetime();
 }
 
 export type CommandDiscoveryCandidate<Source extends string> = {

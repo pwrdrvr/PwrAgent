@@ -12,6 +12,7 @@ import {
   type PendingThreadWorkspaceMoveSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { registryModules } from "../app-server/backend-registry-wiring";
+import type { RegistryTurnState } from "../app-server/registry-turn-state";
 import {
   ThreadWorkspaceService,
   type ThreadWorkspaceServiceDependencies,
@@ -36,9 +37,14 @@ function workspaceService(params: {
   host?: object | (() => object);
   providers?: { codex?: object; claude?: object; acp?: object };
   overlayStore?: object;
+  turnState?: RegistryTurnState;
   dependencies?: Partial<ThreadWorkspaceServiceDependencies>;
 } = {}): ThreadWorkspaceService {
-  const context = registryContextStandIn({ overlayStore: params.overlayStore, providers: params.providers });
+  const context = registryContextStandIn({
+    overlayStore: params.overlayStore,
+    providers: params.providers,
+    turnState: params.turnState,
+  });
   const host = params.host;
   return new ThreadWorkspaceService(context, {
     threadArchiveCoordinator: {
@@ -60,6 +66,129 @@ function internals(service: ThreadWorkspaceService) {
     runPendingThreadWorkspaceMove(workspaceMoveId: string): Promise<void>;
   };
 }
+
+describe("checkout reservation work", () => {
+  const readThread = (
+    { backend, threadId }: { backend: AppServerBackendKind; threadId: string }, cwd: string,
+  ): AppServerThreadSummary => ({
+    source: backend, id: threadId, title: threadId, titleSource: "fallback", linkedDirectories: [], projectKey: cwd,
+  });
+  const noLock = {
+    assertThreadNotLocked: async () => {},
+    assertThreadNotHandingOff: () => {},
+    pendingStartedThreads: new Map(),
+  };
+
+  async function measureRelease(historicalThreads: number, actions: number) {
+    const identity = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const summary = (thread: ReturnType<typeof identity>) => readThread(
+      thread, ["sender", "idle-sibling"].includes(thread.threadId) ? "/fixture/git-0" : `/fixture/${thread.threadId}`,
+    );
+    const started: string[] = [];
+    const queue = new ThreadTurnQueue({
+      isThreadActive: (thread) => service.threadCheckoutReserved(thread),
+      startTurn: async ({ backend, threadId }) => {
+        started.push(threadId);
+        return { backend, threadId, turnId: "turn" };
+      },
+    });
+    const service = workspaceService({
+      overlayStore: { getThreadOverlayState: async () => undefined },
+      dependencies: { resolveCheckoutIdentity: async (cwd) => cwd },
+      host: {
+        ...noLock, threadTurnQueue: queue, threadStarts: { hasPending: () => false },
+        threadHasActiveTurn: () => false, threadInfoStore: { getSummary: summary },
+        findThreadForWorkspaceHandoff: async (thread: ReturnType<typeof identity>) => summary(thread),
+      },
+    });
+    const workDone = { ok: true } as const;
+    try {
+      // Warm the checkout cache through turn admission while a different checkout is held.
+      await service.withIdleThreadCheckout(identity("warming"), async () => {
+        const ids = Array.from({ length: historicalThreads }, (_, index) => `historical-${index}`);
+        for (const id of [...ids, "sender", "idle-sibling"]) await service.admitTurnCheckout(identity(id));
+        return workDone;
+      });
+      const cache = (service as unknown as { threadCheckouts: Map<string, unknown> }).threadCheckouts;
+      const entries = cache[Symbol.iterator].bind(cache);
+      let cacheRows = 0;
+      vi.spyOn(cache, Symbol.iterator).mockImplementation(() => {
+        cacheRows += cache.size;
+        return entries();
+      });
+      const drains = vi.spyOn(queue, "scheduleThreadDrain");
+      for (let index = 0; index < actions; index += 1) {
+        const result = await service.withIdleThreadCheckout(identity(`git-${index}`), async () => {
+          if (index === 0) {
+            await expect(queue.submit({
+              ...identity("sender"), origin: "manual", input: [{ type: "text", text: "Queued during Git" }],
+            })).resolves.toMatchObject({ status: "queued" });
+            expect(started).toEqual([]);
+          }
+          return workDone;
+        });
+        expect(result).toBe(workDone);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return {
+        cacheRows,
+        siblingDrains: drains.mock.calls.map(([thread]) => thread.threadId).filter((id) => !id.startsWith("git-")),
+        started,
+      };
+    } finally {
+      queue.close();
+    }
+  }
+
+  async function measureOccupancy(activeThreads: number, sameCheckout = false) {
+    const registry = registryWithInMemoryStore(databases);
+    try {
+      const { turnState } = registryModules(registry);
+      const { threadHasActiveTurn, threadStarts, threadTurnQueue } = registry.constructionPorts();
+      const target = { backend: "codex" as const, threadId: "git" };
+      const summaries = new Map([[target.threadId, readThread(target, "/fixture/git")]]);
+      const summary = ({ threadId }: { threadId: string }) => summaries.get(threadId);
+      const resolveCheckoutIdentity = vi.fn(async (cwd: string) => cwd);
+      const service = workspaceService({
+        turnState, overlayStore: { getThreadOverlayState: async () => undefined },
+        dependencies: { resolveCheckoutIdentity },
+        host: {
+          ...noLock, threadHasActiveTurn, threadStarts, threadTurnQueue, threadInfoStore: { getSummary: summary },
+          findThreadForWorkspaceHandoff: async (thread: typeof target) => summary(thread),
+        },
+      });
+      for (let index = 0; index < activeThreads; index += 1) {
+        const thread = { backend: "acp:grok" as const, threadId: `session-${index}` };
+        summaries.set(thread.threadId, readThread(thread, sameCheckout ? "/fixture/git" : `/fixture/${thread.threadId}`));
+        turnState.registerTurn({ ...thread, turnId: sameCheckout ? "native:turn" : "turn" });
+      }
+      const readKeys = turnState.registeredTurnKeys.bind(turnState);
+      let enumeratedKeys = 0;
+      const census = vi.spyOn(turnState, "registeredTurnKeys").mockImplementation(() => {
+        const keys = readKeys();
+        enumeratedKeys += keys.length;
+        return keys;
+      });
+      const outcome = await service.withIdleThreadCheckout(target, async () => ({ ok: true as const }));
+      census.mockRestore();
+      return { outcome, enumeratedKeys, checkoutLookups: resolveCheckoutIdentity.mock.calls.length };
+    } finally {
+      await registry.close();
+    }
+  }
+
+  it("wakes only the queue blocked by the released checkout without scanning cached threads", async () => {
+    expect(await measureRelease(2, 2)).toEqual({ cacheRows: 0, siblingDrains: ["sender"], started: ["sender"] });
+  });
+
+  it("checks unrelated ACP turns without rebuilding the registered turn list", async () => {
+    expect(await measureOccupancy(4)).toEqual({ outcome: { ok: true }, enumeratedKeys: 0, checkoutLookups: 5 });
+  });
+
+  it("refuses Git when an externally observed ACP turn with a colon in its ID occupies the checkout", async () => {
+    expect((await measureOccupancy(1, true)).outcome).toMatchObject({ ok: false, reason: "busy" });
+  });
+});
 
 type BusySignal = "pendingStart" | "queueBlocked" | "queued" | "pausedQueued";
 const BUSY_SIGNALS: BusySignal[] = ["pendingStart", "queueBlocked", "queued", "pausedQueued"];

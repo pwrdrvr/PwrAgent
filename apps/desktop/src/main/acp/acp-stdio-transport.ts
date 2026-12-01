@@ -20,6 +20,7 @@ import {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
 import { getMainLogger } from "../log.js";
+import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
 import {
   isOwnedProcessTreeAlive,
@@ -180,6 +181,7 @@ type AcpStdioConnection = {
   line: AcpLineStdioTransport;
   rpc: JsonRpcConnection;
   ready: Promise<void>;
+  quotaRetryReceivers: Map<JsonRpcId, (delay: number) => void>;
   captureOutboundRequestId: <T>(
     method: string,
     onId: (id: JsonRpcId) => void,
@@ -221,6 +223,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     });
     const preservePromptHandoffs = options.launchDescriptor.backendId === "acp:antigravity";
     let responseBarrier: Promise<void> | undefined;
+    const quotaRetryReceivers = new Map<JsonRpcId, (delay: number) => void>();
     let activeOutboundCapture: { method: string; onId: (id: JsonRpcId) => void } | undefined;
     const captureOutboundRequestId = <T>(
       method: string,
@@ -242,6 +245,11 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       {
         onMessage: async (event) => {
+          if (event.direction === "inbound" && event.envelope.id != null && event.envelope.error?.code === 429) {
+            const receive = quotaRetryReceivers.get(event.envelope.id);
+            const delay = receive && readAcpRetryDelayMs(event.envelope.error.data);
+            if (delay !== undefined) receive?.(delay);
+          }
           if (
             activeOutboundCapture
             && event.direction === "outbound"
@@ -301,6 +309,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       line,
       rpc,
       ready: Promise.resolve().then(() => rpc.connect()),
+      quotaRetryReceivers,
       captureOutboundRequestId,
     };
   }
@@ -334,14 +343,16 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const { line, rpc, captureOutboundRequestId } = await this.connectToChild();
+    const { line, rpc, captureOutboundRequestId, quotaRetryReceivers } = await this.connectToChild();
     line.assertOpen();
     let requestId: JsonRpcId | undefined;
+    let retryDelay: number | undefined;
     try {
       const pending = captureOutboundRequestId(
         method,
         (id) => {
           requestId = id;
+          quotaRetryReceivers.set(id, (delay) => { retryDelay = delay; });
         },
         () => rpc.request(method, params, timeoutMs),
       );
@@ -355,7 +366,10 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       ) {
         void line.notify("$/cancel_request", { requestId }).catch(() => undefined);
       }
+      if (retryDelay !== undefined && error instanceof Error) throw new AcpQuotaRpcError(error, retryDelay);
       throw error;
+    } finally {
+      if (requestId !== undefined) quotaRetryReceivers.delete(requestId);
     }
   }
 

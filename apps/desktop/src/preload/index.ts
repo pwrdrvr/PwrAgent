@@ -1,4 +1,6 @@
 import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
   SetThreadSettledRequest,
   SetThreadSettledResponse,
   SettleDirectoryUnpinnedRequest,
@@ -367,7 +369,6 @@ import type {
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
   ListCodexHooksResponse,
-  SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -582,6 +583,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -896,6 +899,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { WindowControlAction, WindowOpenMainViewRequest } from "../shared/ipc";
+import type { SubmitServerRequestDispatchRequest } from "../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
@@ -1376,6 +1380,8 @@ import {
   NAVIGATION_SET_THREAD_JOB_MONITOR_CREATION_CHANNEL,
   NAVIGATION_SET_THREAD_PIN_CHANNEL,
   NAVIGATION_SET_THREAD_SETTLED_CHANNEL,
+  NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL,
+  WINDOW_UNDO_THREAD_ACTION_CHANNEL,
   NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL,
   NAVIGATION_SET_THREAD_SNOOZE_CHANNEL,
   NAVIGATION_SET_THREAD_REACTION_CHANNEL,
@@ -1409,6 +1415,7 @@ import {
   APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
   QUIT_BLOCKERS_READ_CHANNEL,
   QUIT_BLOCKER_REVEAL_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_DELETE_CHANNEL,
   PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL,
   PROFILES_LIST_CHANNEL,
@@ -2045,6 +2052,10 @@ const desktopApi = Object.freeze({
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ): Promise<GraduateDesktopBootstrapConfigToProfileResponse> =>
     await ipcRenderer.invoke(PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL, request),
+  activateGraduatedBootstrapProfile: async (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ): Promise<ActivateGraduatedBootstrapProfileResponse> =>
+    await ipcRenderer.invoke(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL, request),
   writeSecretsToProfile: async (
     request: WriteDesktopSecretsToProfileRequest,
   ): Promise<WriteDesktopSecretsToProfileResponse> =>
@@ -3344,7 +3355,7 @@ const desktopApi = Object.freeze({
   ): Promise<SaveCodexEnvironmentDocumentResponse> =>
     await ipcRenderer.invoke(CODEX_ENVIRONMENT_EDITOR_SAVE_CHANNEL, request),
   submitServerRequest: async (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ): Promise<SubmitServerRequestResponse> =>
     await ipcRenderer.invoke(AGENT_SUBMIT_SERVER_REQUEST_CHANNEL, request),
   trustCodexProject: async (
@@ -3468,6 +3479,8 @@ const desktopApi = Object.freeze({
     request: SetThreadPinRequest,
   ): Promise<SetThreadPinResponse> =>
     await ipcRenderer.invoke(NAVIGATION_SET_THREAD_PIN_CHANNEL, request),
+  undoThreadPlacement: async (request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL, request),
   setThreadSettled: async (
     request: SetThreadSettledRequest,
   ): Promise<SetThreadSettledResponse> =>
@@ -3945,6 +3958,11 @@ const desktopApi = Object.freeze({
     return () => {
       ipcRenderer.off(WINDOW_OPEN_SETTINGS_CHANNEL, listener);
     };
+  },
+  onUndoThreadActionRequested: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener);
+    return () => { ipcRenderer.off(WINDOW_UNDO_THREAD_ACTION_CHANNEL, listener); };
   },
   onOpenMainViewRequested: (
     callback: (view: WindowOpenMainViewRequest) => void,

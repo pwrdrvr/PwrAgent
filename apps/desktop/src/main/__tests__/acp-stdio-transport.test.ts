@@ -21,6 +21,7 @@ import {
 } from "../acp/acp-stdio-transport";
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import { AcpAgentClient, AcpSessionTransferBusyError } from "../acp/acp-client";
+import { acpQuotaDelayMs } from "../acp/acp-quota-holds";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -74,6 +75,27 @@ function createBundledToolsDirectory(): string {
 }
 
 describe("AcpStdioJsonRpcTransport", () => {
+  it("reads a 429 retry delay before JSON-RPC truncates the display error", async () => {
+    const child = new MockAcpChildProcess();
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({ backendId: "acp:gemini" }),
+      spawn: () => child as unknown as ReturnType<AcpStdioSpawn>,
+    });
+    try {
+      const pending = transport.request("session/prompt");
+      await vi.waitFor(() => expect(child.writes).toHaveLength(1));
+      const { id } = JSON.parse(child.writes[0]!);
+      child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: {
+        code: 429, message: "Quota exhausted",
+        data: { details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "600s" }], extra: "x".repeat(1600) },
+      } })}\n`);
+      const delay = await pending.then(() => undefined, (error) => acpQuotaDelayMs("acp:gemini", { error }));
+      expect(delay).toBe(600_000);
+    } finally {
+      await transport.close();
+    }
+  });
+
   it.each([false, true])("isolates a relative Antigravity executable with a worktree temp root set to %s", async (worktreeTemp) => {
     const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-owner-"));
     const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");

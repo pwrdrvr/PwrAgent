@@ -1218,7 +1218,7 @@ it.each([
   peerBusy = true;
   await act(async () => { await result.current.archiveThread(claude); });
   expect(archiveThread).toHaveBeenCalledWith({ backend: "claude", threadId: claude.id,
-    ...(owner === "remote" ? { federationTarget: archiveOwner } : { backgroundCleanup: true }) });
+    ...(owner === "remote" ? { federationTarget: archiveOwner, captureViewerMount: true } : { backgroundCleanup: true }) });
   expect(f.read.mock.calls.some(([request]) => request.federationTarget?.scope === "remote"
     && request.federationTarget.instanceId === peer.instanceId)).toBe(false);
   expect(f.read.mock.calls.some(([request]) => request.federationTarget?.scope !== "remote")).toBe(true);

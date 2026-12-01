@@ -16,6 +16,7 @@ export type PendingQuestionnaireQuestion = {
   question: string;
   options: PendingQuestionnaireOption[];
   allowFreeform: boolean;
+  otherAnswerExclusive?: true;
   /** Any number of options may be chosen, beside an Other answer. */
   multiSelect?: boolean;
   secret: boolean;
@@ -40,6 +41,22 @@ export type PendingQuestionnaireAnswer =
 
 export type PendingQuestionnairePhase = "answering" | "review" | "submitted";
 
+/**
+ * A screenshot on a question's Other answer. The answer protocol carries only
+ * text, so on submit the owner keeps the image as a file and names it in the
+ * answer. Held as a data URL so the preview needs no object URL to release.
+ */
+export type PendingQuestionnaireImage = {
+  id: string;
+  questionId: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+};
+
+/** Matches the owner's per-submission limit. */
+export const MAX_QUESTIONNAIRE_IMAGES = 10;
+
 export type PendingQuestionnaireState = {
   method: "item/tool/requestUserInput";
   requestId: string;
@@ -50,6 +67,8 @@ export type PendingQuestionnaireState = {
   currentIndex: number;
   phase: PendingQuestionnairePhase;
   answers: Array<PendingQuestionnaireAnswer | null>;
+  /** Screenshots across every question, in the order they were added. */
+  images?: PendingQuestionnaireImage[];
 };
 
 export function createQuestionnaireState(
@@ -91,6 +110,7 @@ export function createQuestionnaireState(
         question: prompt || header,
         options,
         allowFreeform,
+        ...(question.otherAnswerExclusive ? { otherAnswerExclusive: true } : {}),
         multiSelect: question.multiSelect === true && options.length > 0,
         secret: question.isSecret === true,
       };
@@ -118,7 +138,8 @@ export function answerQuestionnaireOptionAndAdvance(
   state: PendingQuestionnaireState,
   optionKey: string
 ): PendingQuestionnaireState {
-  return advanceAfterAnswer(answerQuestionnaireOption(state, optionKey));
+  const answered = answerQuestionnaireOption(state, optionKey);
+  return answered === state ? state : advanceAfterAnswer(answered);
 }
 
 export function answerQuestionnaireOption(
@@ -127,7 +148,7 @@ export function answerQuestionnaireOption(
 ): PendingQuestionnaireState {
   const question = state.questions[state.currentIndex];
   const option = question?.options.find((candidate) => candidate.key === optionKey);
-  if (!question || !option) {
+  if (!question || !option || questionnaireOptionsBlockedByScreenshots(state)) {
     return state;
   }
 
@@ -182,6 +203,65 @@ export function answerQuestionnaireText(
   });
 }
 
+export function questionnaireQuestionImages(
+  state: PendingQuestionnaireState,
+  index = state.currentIndex,
+): PendingQuestionnaireImage[] {
+  const questionId = state.questions[index]?.id;
+  return questionId === undefined
+    ? []
+    : (state.images ?? []).filter((image) => image.questionId === questionId);
+}
+
+export function questionnaireOptionsBlockedByScreenshots(state: PendingQuestionnaireState): boolean {
+  return state.questions[state.currentIndex]?.otherAnswerExclusive === true
+    && questionnaireQuestionImages(state).length > 0;
+}
+
+/** How many more screenshots the submission can take. */
+export function questionnaireImageCapacity(state: PendingQuestionnaireState): number {
+  return Math.max(0, MAX_QUESTIONNAIRE_IMAGES - (state.images?.length ?? 0));
+}
+
+/**
+ * Attach screenshots to a question's Other answer: the one they were pasted
+ * into, which need not be the one showing once they are ready. A question
+ * without an Other answer has nowhere to carry them, and images past the
+ * submission limit are not kept.
+ */
+export function addQuestionnaireImages(
+  state: PendingQuestionnaireState,
+  questionId: string,
+  images: ReadonlyArray<Omit<PendingQuestionnaireImage, "questionId">>,
+): PendingQuestionnaireState {
+  const index = state.questions.findIndex((candidate) => candidate.id === questionId);
+  const question = state.questions[index];
+  if (!question?.allowFreeform || images.length === 0) {
+    return state;
+  }
+  const existing = state.images ?? [];
+  const known = new Set(existing.map((image) => image.id));
+  const added = images
+    .filter((image) => !known.has(image.id))
+    .slice(0, questionnaireImageCapacity(state))
+    .map((image) => ({ ...image, questionId: question.id }));
+  if (added.length === 0) return state;
+  const next = { ...state, images: [...existing, ...added] };
+  if (question.otherAnswerExclusive && state.answers[index]?.kind === "option") {
+    return answerQuestionAt(next, index, null);
+  }
+  return next;
+}
+
+export function removeQuestionnaireImage(
+  state: PendingQuestionnaireState,
+  imageId: string,
+): PendingQuestionnaireState {
+  const images = state.images ?? [];
+  const next = images.filter((image) => image.id !== imageId);
+  return next.length === images.length ? state : { ...state, images: next };
+}
+
 export function goToNextQuestion(
   state: PendingQuestionnaireState
 ): PendingQuestionnaireState {
@@ -221,12 +301,18 @@ export function canAdvanceQuestionnaire(state: PendingQuestionnaireState): boole
   return (
     state.phase === "answering" &&
     state.currentIndex < state.questions.length - 1 &&
-    isAnswerComplete(state.answers[state.currentIndex])
+    isQuestionAnswered(state, state.currentIndex)
   );
 }
 
 export function canSubmitQuestionnaire(state: PendingQuestionnaireState): boolean {
-  return state.answers.every(isAnswerComplete);
+  return state.answers.every((_answer, index) => isQuestionAnswered(state, index));
+}
+
+/** A screenshot alone answers a question, as its own Other answer. */
+function isQuestionAnswered(state: PendingQuestionnaireState, index: number): boolean {
+  return isAnswerComplete(state.answers[index])
+    || questionnaireQuestionImages(state, index).length > 0;
 }
 
 export function buildQuestionnaireResponse(
@@ -234,12 +320,13 @@ export function buildQuestionnaireResponse(
 ): AppServerToolRequestUserInputResponse {
   return {
     answers: Object.fromEntries(
-      state.questions.map((question, index) => [
-        question.id,
-        {
-          answers: answerValue(state.answers[index], question),
-        },
-      ])
+      state.questions.map((question, index) => {
+        const answer = state.answers[index];
+        return [question.id, {
+          answers: answerValue(answer, question),
+          ...(question.otherAnswerExclusive && answer?.kind === "text" ? { kind: "text" } : {}),
+        }];
+      })
     ),
   };
 }
@@ -262,8 +349,16 @@ function answerCurrentQuestion(
   state: PendingQuestionnaireState,
   answer: PendingQuestionnaireAnswer
 ): PendingQuestionnaireState {
+  return answerQuestionAt(state, state.currentIndex, answer);
+}
+
+function answerQuestionAt(
+  state: PendingQuestionnaireState,
+  index: number,
+  answer: PendingQuestionnaireAnswer | null,
+): PendingQuestionnaireState {
   const answers = [...state.answers];
-  answers[state.currentIndex] = answer;
+  answers[index] = answer;
 
   return {
     ...state,

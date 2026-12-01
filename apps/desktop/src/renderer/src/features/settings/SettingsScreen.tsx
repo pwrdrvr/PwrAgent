@@ -4,7 +4,7 @@ import { FORGE_SETTINGS } from "./forge-settings";
 import type { GhStatus, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { SkillProfileDirectory } from "./CodexSkillProfilesSettings";
 import type { AcpAgentSettingsEntry, BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, ArchiveThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopHotCpuProfileStartDelayMs,
   DesktopSettingsConfigPatch,
@@ -374,6 +374,7 @@ export function SettingsScreen(props: {
     threadId: string;
   }) => void;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  onThreadArchived?: (response: ArchiveThreadResponse, title: string, onRestored: () => void) => void;
   /** Receives the screen's leave check while it is mounted, so a route that
    *  closes the overlay from outside (a menu command, a notification) asks
    *  about unsaved edits first, the same as Exit Settings does. */
@@ -1002,6 +1003,7 @@ export function SettingsScreen(props: {
                   onOpenRoute={openRoute}
                   onOpenThread={props.onOpenThread}
                   onShowNotice={props.onShowNotice}
+                  onThreadArchived={props.onThreadArchived}
                   onProfileCreateRequestHandled={props.onProfileCreateRequestHandled}
                   profileCreateRequested={props.profileCreateRequested}
                   profiles={props.profiles}
@@ -1058,6 +1060,7 @@ function SettingsSectionBody(props: {
     threadId: string;
   }) => void;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  onThreadArchived?: (response: ArchiveThreadResponse, title: string, onRestored: () => void) => void;
   onProfileCreateRequestHandled?: () => void;
   profileCreateRequested?: boolean;
   profiles?: PwrAgentProfilesState;
@@ -1542,6 +1545,7 @@ function SettingsSectionBody(props: {
         onWriteConfig={props.settings.writeConfig}
         desktopApi={props.desktopApi}
         onOpenThread={props.onOpenThread}
+        onThreadArchived={props.onThreadArchived}
       />
     );
   }
@@ -1861,6 +1865,11 @@ function SettingsSectionBody(props: {
       onAudioTranscriptionEnabledChange={async (audioTranscriptionEnabled) => {
         return await props.settings.writeConfig({
           models: { audioTranscriptionEnabled },
+        });
+      }}
+      onClaudeContextWindowChange={async (claudeContextWindow) => {
+        return await props.settings.writeConfig({
+          models: { claudeContextWindow },
         });
       }}
       onSaveCodexFastAllowed={async (allowFast) => {

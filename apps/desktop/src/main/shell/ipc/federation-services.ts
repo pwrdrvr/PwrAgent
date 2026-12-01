@@ -38,3 +38,8 @@ export function registerFederationServicesIpc(): void {
     return result;
   });
 }
+
+export function disposeFederationServicesIpc(): void {
+  ipcMain.removeHandler(FEDERATION_SERVICES_CHANNEL);
+  watchedWindows.clear();
+}

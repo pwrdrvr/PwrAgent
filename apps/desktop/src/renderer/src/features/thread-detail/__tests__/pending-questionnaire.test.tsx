@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingQuestionnaireState } from "../questionnaire";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
@@ -218,5 +218,173 @@ describe("PendingQuestionnaire", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(textarea.style.overflowY).toBe("auto");
     expect(Number.parseFloat(textarea.style.height)).toBeLessThan(120);
+  });
+
+  it("sends the Other answer on Enter and keeps Shift+Enter, Alt+Enter and IME Enter for the text", () => {
+    const onSubmit = vi.fn();
+    const state: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      answers: [{ kind: "text", value: "Eggs" }],
+    };
+    render(<PendingQuestionnaire state={state} onChange={() => undefined} onSubmit={onSubmit} />);
+    const textarea = screen.getByRole("textbox", { name: "Other answer" });
+
+    expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(textarea, { key: "Enter", altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true, keyCode: 229 })).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // A plain Enter sends, and its newline never reaches the answer.
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(state);
+  });
+
+  it("moves to the next question on Enter, and does nothing with no answer", () => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const question = buildFreeformState().questions[0]!;
+    const twoQuestions: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      questions: [question, { ...question, id: "lunch", question: "And lunch?" }],
+      answers: [null, null],
+    };
+    const { rerender } = render(
+      <PendingQuestionnaire state={twoQuestions} onChange={onChange} onSubmit={onSubmit} />,
+    );
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Other answer" }), { key: "Enter" });
+    expect(onChange).not.toHaveBeenCalled();
+
+    const answered = { ...twoQuestions, answers: [{ kind: "text" as const, value: "Toast" }, null] };
+    rerender(<PendingQuestionnaire state={answered} onChange={onChange} onSubmit={onSubmit} />);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Other answer" }), { key: "Enter" });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ currentIndex: 1 }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("attaches a pasted screenshot, which alone answers the question, and removes it", async () => {
+    let state = buildFreeformState();
+    const onSubmit = vi.fn();
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={onSubmit} />
+    );
+    const { rerender } = render(view());
+    const screenshot = new File([new Uint8Array([71, 73, 70, 56, 57, 97])], "screen.gif", { type: "image/gif" });
+
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: [screenshot], items: [], types: ["Files"], getData: () => "" },
+    });
+    await waitFor(() => expect(state.images).toHaveLength(1));
+    rerender(view());
+
+    expect(screen.getByRole("img", { name: "screen.gif" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Other answer" })).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(state);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove screen.gif" }));
+    rerender(view());
+    expect(screen.queryByRole("img", { name: "screen.gif" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
+  });
+
+  it.each(["first", "last"] as const)("requires screenshot removal before selecting an exclusive option on the %s question", async (position) => {
+    let state = buildState();
+    state.currentIndex = position === "first" ? 0 : 1;
+    if (position === "last") {
+      state.answers[0] = { kind: "option", optionKey: "B", value: "Large refactor" };
+    }
+    state.questions[state.currentIndex] = {
+      ...state.questions[state.currentIndex]!, allowFreeform: true, otherAnswerExclusive: true,
+    };
+    const onSubmit = vi.fn();
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={onSubmit} />
+    );
+    const { rerender } = render(view());
+    const choose = () => screen.getByRole("button", { name: position === "first" ? /Small patch/ : /Unit only/ });
+    const screenshots = ["screen.gif", "detail.gif"].map((name) =>
+      new File([new Uint8Array([71, 73, 70, 56, 57, 97])], name, { type: "image/gif" }),
+    );
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: screenshots, items: [], types: ["Files"], getData: () => "" },
+    });
+    expect(choose()).toBeDisabled();
+    await waitFor(() => expect(state.images).toHaveLength(2));
+    rerender(view());
+
+    expect(choose()).toBeDisabled();
+    expect(choose()).toHaveAccessibleDescription("Remove the screenshots to choose an option.");
+    fireEvent.click(choose());
+    expect(state.currentIndex).toBe(position === "first" ? 0 : 1);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove screen.gif" }));
+    rerender(view());
+    expect(choose()).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove detail.gif" }));
+    rerender(view());
+    expect(choose()).toBeEnabled();
+    fireEvent.click(choose());
+    if (position === "first") expect(state.currentIndex).toBe(1);
+    else expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
+  it("says why a screenshot cannot be attached instead of dropping it", () => {
+    const onChange = vi.fn();
+    render(
+      <PendingQuestionnaire
+        imagesUnavailableReason="Update the owner to send screenshots."
+        state={buildFreeformState()}
+        onChange={onChange}
+        onSubmit={() => undefined}
+      />,
+    );
+    const screenshot = new File([new Uint8Array([1])], "screen.png", { type: "image/png" });
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: [screenshot], items: [], types: ["Files"], getData: () => "" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Update the owner to send screenshots.");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps a screenshot error with its question and clears it when an image is removed", () => {
+    const question = buildFreeformState().questions[0]!;
+    const image = (id: string) => ({
+      id, questionId: "breakfast", name: `${id}.png`, mimeType: "image/png", dataUrl: "data:image/png;base64,AA==",
+    });
+    let state: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      questions: [question, { ...question, id: "lunch", question: "And lunch?" }],
+      answers: [{ kind: "text", value: "Toast" }, null],
+      images: Array.from({ length: 10 }, (_, index) => image(`full-${index}`)),
+    };
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={() => undefined} />
+    );
+    const { rerender } = render(view());
+    const paste = () => fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: {
+        files: [new File([new Uint8Array([1])], "one-more.png", { type: "image/png" })],
+        items: [],
+        types: ["Files"],
+        getData: () => "",
+      },
+    });
+
+    paste();
+    expect(screen.getByRole("alert")).toHaveTextContent("up to 10 screenshots");
+
+    // The limit is about question 1's paste, not the question showing next.
+    state = { ...state, currentIndex: 1 };
+    rerender(view());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    state = { ...state, currentIndex: 0 };
+    rerender(view());
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove full-0.png" }));
+    rerender(view());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(state.images).toHaveLength(9);
   });
 });

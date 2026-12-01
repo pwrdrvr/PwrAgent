@@ -24,6 +24,7 @@ import type {
 } from "./federation";
 import type {
   PrSummary,
+  RemoteThreadPin,
   NavigationIdentity,
   NavigationDirectoryGitRevisions,
   NavigationDirectoryGitStatusUpdatedNotification,
@@ -1426,6 +1427,8 @@ export type ArchiveThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   federationTarget?: FederationTarget;
+  /** Viewer-local mount recovery for sidebar archives. Never sent to the owner. */
+  captureViewerMount?: true;
   /** Return after archival; cleanup completion arrives as thread/archiveCleanup/completed. */
   backgroundCleanup?: boolean;
   /** Group archive admission revalidates the exact persisted parent before mutation. */
@@ -1438,6 +1441,8 @@ export type ArchiveThreadResponse = {
   archivedAt: number;
   cleanup: ArchiveThreadCleanupResult[];
   cleanupPending?: boolean;
+  /** The viewer mount removed for this archive, if capture was requested. */
+  viewerMount?: RemoteThreadPin | null;
   /** The archived thread's title, as cleanup read it. A viewer cannot look
    * an archived thread up among its loaded rows. */
   threadTitle?: string;
@@ -1460,9 +1465,14 @@ export type ResolveMissingCodexThreadsResponse = {
   failedThreadIds: ThreadIdentifier[];
 };
 
+export const ARCHIVE_UNDO_SUPERSEDED_MESSAGE = "This archive was already undone or the thread was archived again.";
+
 export type RestoreThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  federationTarget?: FederationTarget;
+  /** Undo may only restore the archive that created its entry. */
+  expectedArchivedAt?: number;
 };
 
 export type RestoreThreadWorktreeResult = {
@@ -2347,6 +2357,8 @@ export type AppServerToolRequestUserInputQuestion = {
   isOther: boolean;
   isSecret: boolean;
   options: AppServerToolRequestUserInputOption[] | null;
+  /** The form uses the same field for a choice and an Other answer. */
+  otherAnswerExclusive?: true;
   /**
    * The operator may pick any number of `options`. Codex never sets it; ACP
    * forms, Grok's ask_user_question, and Claude's AskUserQuestion can. A
@@ -2361,6 +2373,8 @@ export type AppServerToolRequestUserInputQuestion = {
  */
 export type AppServerToolRequestUserInputAnswer = {
   answers: string[];
+  /** For an exclusive Other answer, these strings are literal text even if one matches an option label. */
+  kind?: "text";
 };
 
 export type AppServerToolRequestUserInputResponse = {
@@ -2692,6 +2706,8 @@ export type AppServerNotification =
           durationMs?: number | null;
           error: {
             message: string;
+            /** This refusal installed a timed account hold for queued work. */
+            quotaHeldUntil?: number;
             /**
              * A way forward the client can offer.
              * `claudeSessionGone` resumes the thread in a new session.

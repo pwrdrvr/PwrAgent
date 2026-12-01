@@ -94,13 +94,12 @@ export function resolveCodexEnvironmentSelection(
 
 export async function resetLaunchpadAfterMaterialize(params: {
   defaultPrAutoDispatchEnabled: boolean;
-  defaults: NavigationLaunchpadDefaults;
+  resolveDefaults: () => Promise<NavigationLaunchpadDefaults>;
   launchpad: NavigationLaunchpadDraft;
   overlayStore: Pick<OverlayStoreLike, "getDirectoryLaunchpad" | "upsertDirectoryLaunchpad" | "resetDirectoryLaunchpad">;
-}): Promise<void> {
+}): Promise<NavigationLaunchpadDraft | undefined> {
   const {
     defaultPrAutoDispatchEnabled,
-    defaults,
     launchpad,
     overlayStore,
   } = params;
@@ -109,7 +108,7 @@ export async function resetLaunchpadAfterMaterialize(params: {
   // throughout workspace setup and after the thread is archived or removed.
   if (launchpad.registeredAt !== undefined) {
     const persisted = await overlayStore.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey });
-    await overlayStore.upsertDirectoryLaunchpad({
+    return await overlayStore.upsertDirectoryLaunchpad({
       ...(persisted ?? launchpad),
       registeredAt: launchpad.registeredAt,
       prompt: "",
@@ -126,18 +125,18 @@ export async function resetLaunchpadAfterMaterialize(params: {
       } : {}),
       updatedAt: Date.now(),
     });
-    return;
   }
+  const defaults = launchpad.codexEnvironmentId || launchpad.messagingToolUpdateMode
+    ? await params.resolveDefaults()
+    : undefined;
   await overlayStore.resetDirectoryLaunchpad({
     directoryKey: launchpad.directoryKey,
   });
 
-  if (!launchpad.codexEnvironmentId && !launchpad.messagingToolUpdateMode) {
-    return;
-  }
+  if (!defaults) return undefined;
 
   const now = Date.now();
-  await overlayStore.upsertDirectoryLaunchpad({
+  return await overlayStore.upsertDirectoryLaunchpad({
     directoryKey: launchpad.directoryKey,
     directoryKind: launchpad.directoryKind,
     directoryLabel: launchpad.directoryLabel,

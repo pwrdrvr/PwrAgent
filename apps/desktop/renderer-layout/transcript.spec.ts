@@ -226,17 +226,15 @@ test("renders collapsible bounded ACP reasoning blocks alongside split interject
   expect(scrollable).toBe(true);
 });
 
-test("reserves exact height across image grids, extreme aspects, and real canvas alpha probing", async ({ page }) => {
-  // Keep every lazy image within the viewport while measuring this fixture.
-  const height = 2000;
-  await page.setViewportSize({ ...page.viewportSize()!, height });
-  await open(page);
-  const beforeContentHeight = await page.evaluate((height) => {
-    function makePngDataUrl(width: number, height: number, transparent: boolean): string {
+// Draws a real PNG in the page, so decode, alpha probing, and aspect
+// classification run exactly as they do in the app.
+function installImageFactory() {
+  return `
+    window.__makePng = (width, height, transparent) => {
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
-      const ctx = canvas.getContext("2d")!;
+      const ctx = canvas.getContext("2d");
       if (!transparent) {
         ctx.fillStyle = "#182230";
         ctx.fillRect(0, 0, width, height);
@@ -244,19 +242,26 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
       ctx.fillStyle = "#ff8a1f";
       ctx.fillRect(Math.floor(width / 4), Math.floor(height / 4), Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2)));
       return canvas.toDataURL("image/png");
-    }
+    };
+  `;
+}
 
-    function makeSvgDataUrl(width: number, height: number, label: string): string {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#1a1f2b"/><text x="50%" y="50%" fill="#f7f3eb" font-size="24" text-anchor="middle">${label}</text></svg>`;
-      return `data:image/svg+xml;base64,${btoa(svg)}`;
-    }
+declare global {
+  interface Window {
+    __makePng: (width: number, height: number, transparent: boolean) => string;
+  }
+}
 
-    const normalUrl = makeSvgDataUrl(1200, 800, "normal");
-    const ultraTallUrl = makeSvgDataUrl(100, 9000, "tall");
-    const ultraWideUrl = makeSvgDataUrl(4000, 120, "wide");
-    const transparentPngUrl = makePngDataUrl(96, 96, true);
-    const opaquePngUrl = makePngDataUrl(96, 96, false);
-
+test("decodes portrait, landscape, tall strips, and mosaics into their reserved height with frames that hug the image", async ({ page }) => {
+  // Keep every lazy image within the viewport while measuring this fixture.
+  const height = 2400;
+  await page.setViewportSize({ ...page.viewportSize()!, height });
+  await page.addInitScript(installImageFactory());
+  await open(page);
+  const beforeContentHeight = await page.evaluate((height) => {
+    const iphone = window.__makePng(1179, 2556, false);
+    const desktop = window.__makePng(1200, 800, false);
+    const ultraTall = window.__makePng(100, 9000, false);
     window.transcriptLayout.renderEntries([
       {
         type: "message",
@@ -265,7 +270,22 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
         text: "Single detached screenshot",
         parts: [
           { type: "text", text: "Single detached screenshot" },
-          { type: "image", url: normalUrl, alt: "Single normal" },
+          { type: "image", url: desktop, alt: "Single normal" },
+        ],
+      },
+      {
+        // The 1.6.0-prerelease.2 regression: a handoff's iPhone capture.
+        type: "message",
+        id: "handoff-iphone",
+        role: "user",
+        text: "Handoff: the list clips its last row.",
+        origin: {
+          kind: "agent",
+          sourceThread: { backend: "codex", threadId: "source", title: "Polish the iOS list" },
+        },
+        parts: [
+          { type: "text", text: "Handoff: the list clips its last row." },
+          { type: "image", url: iphone, alt: "Handoff iPhone" },
         ],
       },
       {
@@ -275,47 +295,21 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
         text: "Five grid captures",
         parts: [
           { type: "text", text: "Five grid captures" },
-          { type: "image", url: normalUrl, alt: "Grid 1" },
-          { type: "image", url: normalUrl, alt: "Grid 2" },
-          { type: "image", url: normalUrl, alt: "Grid 3" },
-          { type: "image", url: normalUrl, alt: "Grid 4" },
-          { type: "image", url: normalUrl, alt: "Grid 5" },
+          ...[1, 2, 3, 4, 5].map((index) => ({
+            type: "image" as const,
+            url: index === 2 ? iphone : desktop,
+            alt: `Grid ${index}`,
+          })),
         ],
       },
       {
         type: "message",
-        id: "user-image-only",
-        role: "user",
-        text: "",
-        parts: [{ type: "image", url: opaquePngUrl, alt: "Image only opaque" }],
-      },
-      {
-        type: "message",
-        id: "assistant-extremes-and-alpha",
+        id: "assistant-tall",
         role: "assistant",
         text: "",
-        parts: [{ type: "image", url: ultraTallUrl, alt: "Ultra tall strip" }],
+        parts: [{ type: "image", url: ultraTall, alt: "Ultra tall strip" }],
       },
-      {
-        type: "message",
-        id: "assistant-wide",
-        role: "assistant",
-        text: "",
-        parts: [{ type: "image", url: ultraWideUrl, alt: "Ultra wide strip" }],
-      },
-      {
-        type: "message",
-        id: "assistant-alpha",
-        role: "assistant",
-        text: "",
-        parts: [{ type: "image", url: transparentPngUrl, alt: "Transparent PNG" }],
-      },
-      {
-        type: "message",
-        id: "anchor-tail",
-        role: "assistant",
-        text: "Tail anchor message",
-      },
+      { type: "message", id: "anchor-tail", role: "assistant", text: "Tail anchor message" },
     ], { height });
 
     return document.querySelector(".transcript-list__content")!.getBoundingClientRect().height;
@@ -325,49 +319,61 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
   const tile = (alt: string) => content.getByRole("button").filter({
     has: page.getByAltText(alt, { exact: true }),
   });
-  // The browser can finish loading an image before React commits its metadata.
   await expect.poll(() => content.locator("img").evaluateAll((images: HTMLImageElement[]) =>
     images.filter((image) => image.complete && image.naturalWidth > 0).length,
-  )).toBe(10);
+  )).toBe(8);
+  await expect(tile("Handoff iPhone")).toHaveAttribute("data-image-state", "loaded");
   await expect(tile("Ultra tall strip")).toHaveAttribute("data-aspect-class", "ultra-tall");
-  await expect(tile("Ultra wide strip")).toHaveAttribute("data-aspect-class", "ultra-wide");
-  await expect(tile("Transparent PNG")).toHaveAttribute("data-has-alpha", "true");
-  await expect(tile("Image only opaque")).toHaveAttribute("data-aspect-class", "small");
-  await expect(tile("Image only opaque")).not.toHaveAttribute("data-has-alpha");
 
   const result = await content.evaluate((content) => {
+    const rect = (element: Element) => {
+      const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
+      return { left, top, right, bottom, width, height };
+    };
     const tile = (alt: string) =>
       content.querySelector<HTMLImageElement>(`img[alt="${alt}"]`)!.closest<HTMLButtonElement>("button")!;
+    const handoff = tile("Handoff iPhone");
+    const handoffTurn = handoff.closest(".transcript-user-turn")!;
+    const bubble = handoffTurn.querySelector(":scope > article.transcript-message")!;
     const grid5 = tile("Grid 1").parentElement!;
-    const grid5Tile3 = tile("Grid 3").getBoundingClientRect();
-    const grid5Tile5 = tile("Grid 5").getBoundingClientRect();
-
     return {
       contentHeight: content.getBoundingClientRect().height,
-      singleHeight: tile("Single normal").getBoundingClientRect().height,
-      tallRect: {
-        width: tile("Ultra tall strip").getBoundingClientRect().width,
-        height: tile("Ultra tall strip").getBoundingClientRect().height,
-      },
-      wideRect: {
-        width: tile("Ultra wide strip").getBoundingClientRect().width,
-        height: tile("Ultra wide strip").getBoundingClientRect().height,
-      },
-      grid5TrailingRightAligned: Math.abs(grid5Tile5.right - grid5Tile3.right) < 1,
-      grid5TileWidth: tile("Grid 1").getBoundingClientRect().width,
-      grid5TileHeight: tile("Grid 1").getBoundingClientRect().height,
+      single: rect(tile("Single normal")),
+      handoff: rect(handoff),
+      handoffImage: rect(handoff.querySelector("img")!),
+      handoffInsideBubble: bubble.contains(handoff),
+      handoffBubble: rect(bubble),
+      tall: rect(tile("Ultra tall strip")),
+      grid5: rect(grid5),
+      grid5Tiles: [1, 2, 3, 4, 5].map((index) => rect(tile(`Grid ${index}`))),
       grid5Mode: grid5.getAttribute("data-grid-mode"),
     };
   });
 
+  // Every shape here decodes into the height reserved before load.
   expect(Math.abs(result.contentHeight - beforeContentHeight)).toBeLessThan(1);
-  expect(result.singleHeight).toBeCloseTo(240, 0);
-  expect(result.tallRect).toEqual({ width: 180, height: 240 });
-  expect(result.wideRect).toEqual({ width: 380, height: 240 });
+  expect(result.single).toMatchObject({ width: 420, height: 280 });
+  expect(result.tall).toMatchObject({ width: 100, height: 280 });
+
+  // The handoff capture sits outside its bubble, on the bubble's right edge,
+  // and the image fills its frame: no pillarbox bars.
+  expect(result.handoffInsideBubble).toBe(false);
+  expect(Math.abs(result.handoff.right - result.handoffBubble.right)).toBeLessThan(1);
+  expect(result.handoff.bottom).toBeLessThan(result.handoffBubble.top);
+  expect(result.handoff.height).toBeCloseTo(280, 0);
+  expect(result.handoff.width).toBeCloseTo(129, 0);
+  for (const edge of ["left", "top", "right", "bottom"] as const) {
+    expect(Math.abs(result.handoffImage[edge] - result.handoff[edge])).toBeLessThan(1);
+  }
+
+  // Five images: a row of three over a row of two that spans the same width.
   expect(result.grid5Mode).toBe("grid-3");
-  expect(result.grid5TileWidth).toBeCloseTo(112, 0);
-  expect(result.grid5TileHeight).toBeCloseTo(112, 0);
-  expect(result.grid5TrailingRightAligned).toBe(true);
+  const [first, , third, fourth, fifth] = result.grid5Tiles;
+  expect(first.height).toBeCloseTo(128, 0);
+  expect(fourth.height).toBeCloseTo(128, 0);
+  expect(Math.abs(fourth.left - first.left)).toBeLessThan(1);
+  expect(Math.abs(fifth.right - third.right)).toBeLessThan(1);
+  expect(result.grid5.width).toBeCloseTo(392, 0);
 });
 
 test("anchors a long active turn at turn start with a sticky header and clear keyboard focus", async ({ page }) => {
@@ -674,6 +680,83 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
   expect(shiftTabResult.isFocusVisible).toBe(true);
   expect(Math.abs(shiftTabResult.scrollTop - scrollBeforeShiftTab)).toBeLessThanOrEqual(1);
 });
+
+const settlingImages = [
+  { name: "a transparent icon", width: 64, height: 64, transparent: true, settled: 64 },
+  { name: "an opaque swatch", width: 96, height: 96, transparent: false, settled: 96 },
+  { name: "a wide terminal capture", width: 2400, height: 600, transparent: false, settled: 130 },
+];
+for (const image of settlingImages) {
+  test(`keeps the reading line still while ${image.name} above it settles shorter`, async ({ page }) => {
+    await page.addInitScript(installImageFactory());
+    await open(page);
+    await page.evaluate((image) => {
+      const filler = Array.from({ length: 6 }, (_, index) => ({
+        type: "message" as const,
+        id: `filler-${index}`,
+        role: "assistant" as const,
+        text: `Earlier context ${index + 1}.\n\nA paragraph that takes up some vertical room in the transcript.`,
+      }));
+      window.transcriptLayout.renderEntries([
+        ...filler,
+        {
+          type: "message",
+          id: "settling-image",
+          role: "assistant",
+          text: "",
+          parts: [{
+            type: "image",
+            url: window.__makePng(image.width, image.height, image.transparent),
+            alt: "Settling image",
+          }],
+        },
+        { type: "message", id: "reading-target", role: "assistant", text: "The reader is on this line." },
+        ...filler.map((entry) => ({ ...entry, id: `${entry.id}-after` })),
+      ], { height: 420 });
+    }, image);
+
+    const scroller = page.locator(".transcript-list__items");
+    const targetTop = (scroller: Element) => {
+      const target = [...scroller.querySelectorAll("article")].find((article) =>
+        article.textContent?.includes("The reader is on this line."))!;
+      return target.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    };
+    // Bring the reading target near the top while the image just above it is
+    // still pending at its reserved 280px height.
+    const baseline = await scroller.evaluate((scroller, targetTopSource) => {
+      const targetTop = new Function(`return (${targetTopSource})`)() as (element: Element) => number;
+      const tile = scroller.querySelector('img[alt="Settling image"]')!.closest("button")!;
+      if (tile.dataset.imageState !== "pending") throw new Error("image settled before the reader arrived");
+      scroller.scrollTop += targetTop(scroller) - 40;
+      scroller.dispatchEvent(new Event("scroll"));
+      return targetTop(scroller);
+    }, targetTop.toString());
+
+    const tile = page.locator(".transcript-list__content").getByRole("button").filter({
+      has: page.getByAltText("Settling image", { exact: true }),
+    });
+    await expect(tile).toHaveAttribute("data-image-state", "loaded");
+    if (image.transparent) {
+      await expect(tile).toHaveAttribute("data-has-alpha", "true");
+    } else {
+      await expect(tile).not.toHaveAttribute("data-has-alpha");
+    }
+
+    const settled = await scroller.evaluate(async (scroller, targetTopSource) => {
+      const targetTop = new Function(`return (${targetTopSource})`)() as (element: Element) => number;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        top: targetTop(scroller),
+        height: scroller.querySelector('img[alt="Settling image"]')!.closest("button")!.getBoundingClientRect().height,
+      };
+    }, targetTop.toString());
+
+    // The image did settle shorter than its reservation, and the reading
+    // anchor absorbed the change.
+    expect(settled.height).toBeCloseTo(image.settled, 0);
+    expect(Math.abs(settled.top - baseline)).toBeLessThan(1);
+  });
+}
 
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);
 if (modelRuns > 0) {

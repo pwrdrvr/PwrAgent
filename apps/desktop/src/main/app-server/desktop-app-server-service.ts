@@ -437,6 +437,9 @@ import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins, rejectNonUserDirectoryKey } from "./local-directory-pins";
 import {
   THREAD_SETTLE_FEDERATION_CAPABILITY,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementRequest,
+  type UndoThreadPlacementResponse,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
   type SettleDirectoryUnpinnedRequest,
@@ -448,6 +451,7 @@ import {
 } from "@pwragent/shared/contracts/thread-snooze";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
+import { undoLocalThreadPlacement } from "./thread-placement-undo";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
@@ -581,7 +585,6 @@ function readThreadLockNoteRequest(request: ThreadLockNoteRequest | undefined): 
   return typeof request?.note === "string" ? request.note : "";
 }
 
-const navigationQueryPool = getDesktopNavigationQueryPool();
 let nextTransientNavigationConsumer = 0;
 
 const isDevelopment = process.env.NODE_ENV !== "production";
@@ -635,6 +638,9 @@ type AppServerOverlayStoreLike = OverlayStoreLike &
     | "readThreadGitWorkingStateCache"
     | "writeThreadGitWorkingStateCacheEntry"
     | "addRemoteThreadPin"
+    | "readRemoteThreadPin"
+    | "takeRemoteThreadPin"
+    | "restoreRemoteThreadPin"
     | "hasRemoteThreadPin"
     | "listPinnedThreadOverlayRanks"
     | "removeRemoteThreadPin"
@@ -1488,7 +1494,7 @@ class DesktopAppServerService {
   >();
   private readonly directoryGitStatus = new DesktopDirectoryGitStatus({
     getNavigationQueryPage: (request, consumerId) => this.getNavigationQueryPage(request, consumerId),
-    releaseNavigationPage: (consumerId) => navigationQueryPool.release(consumerId),
+    releaseNavigationPage: (consumerId) => getDesktopNavigationQueryPool().release(consumerId),
     findDirectory: (key) => this.lastDirectoriesByKey.get(key),
     getOverlayStore: () => this.getOverlayStore(),
     readDirectoryStatusEntries: (...args) => getDesktopBackendRegistry().readDirectoryStatusEntries(...args),
@@ -1807,10 +1813,22 @@ class DesktopAppServerService {
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
     ) {
-      const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const ref = { backend: request.backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await getDesktopFederationRuntime()
         .remoteBackend(federationTarget)
         .archiveThread(remoteRequest);
+      if (!store) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can arrive at the same archive first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
     }
     const backend = request.backend ?? "codex";
     await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
@@ -1859,9 +1877,13 @@ class DesktopAppServerService {
   async restoreThread(
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
+    const { federationTarget, ...ownerRequest } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await getDesktopFederationRuntime().remoteBackend(federationTarget).restoreThread(ownerRequest);
+    }
     const backend = request.backend ?? "codex";
     const response = await getDesktopBackendRegistry().restoreThread({
-      ...request,
+      ...ownerRequest,
       backend,
     });
 
@@ -2094,7 +2116,7 @@ class DesktopAppServerService {
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
     if (consumerId) {
-      return navigationQueryPool.read({
+      return getDesktopNavigationQueryPool().read({
         consumerId,
         request,
         load: async ({ signal, deadlineAt }) => {
@@ -2335,8 +2357,9 @@ class DesktopAppServerService {
   ): Promise<NavigationLaunchpadConfigResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "launchpad", consumerId: token,
+      return await pool.readExact({ kind: "launchpad", consumerId: token,
         owner: request.federationTarget,
         identity: JSON.stringify([request.directoryKey ?? null]),
         operation: JSON.stringify([request.knownRevision ?? null]),
@@ -2347,7 +2370,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readLaunchpadConfig(request, { includeLocalAgentDraft: true });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationSelectedDetail(
@@ -2356,8 +2379,9 @@ class DesktopAppServerService {
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+      return await pool.readExact({ kind: "detail", consumerId: token,
         detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
@@ -2370,7 +2394,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readSelectedDetail(request, { signal: options.signal });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationQueueProjection(
@@ -2379,8 +2403,9 @@ class DesktopAppServerService {
   ): Promise<NavigationQueueProjection> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "queue", consumerId: token,
+      return await pool.readExact({ kind: "queue", consumerId: token,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
@@ -2392,7 +2417,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readQueueProjection(request);
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   setNavigationResumeState(state: NavigationResumeState): void {
@@ -8352,6 +8377,16 @@ class DesktopAppServerService {
     return response;
   }
 
+  async undoThreadPlacement(request: UndoThreadPlacementRequest): Promise<UndoThreadPlacementResponse> {
+    const tokens = readUndoThreadPlacementTokens(request?.tokens);
+    if (!tokens) throw new Error("Invalid thread Undo request.");
+    const { federationTarget } = request;
+    if (federationTarget && isRemoteFederationTarget(federationTarget)) {
+      return await remoteSettleOwner(federationTarget).undoThreadPlacementV1(tokens);
+    }
+    return await undoLocalThreadPlacement(tokens);
+  }
+
   /** Settle Unpinned…: preview, then settle the confirmed list, on the project's owner. */
   async settleDirectoryUnpinned(request: SettleDirectoryUnpinnedRequest): Promise<SettleDirectoryUnpinnedResponse> {
     rejectNonUserDirectoryKey(request.directoryKey);
@@ -8547,6 +8582,22 @@ class DesktopAppServerService {
     request: AddRemoteThreadPinRequest,
   ): Promise<AddRemoteThreadPinResponse> {
     const instanceId = validateRemoteThreadPinRef(request.ref);
+    if (request.restoreArchivedMount) {
+      const mount = request.restoreArchivedMount;
+      if (federatedThreadIdentityKey(mount.ref) !== federatedThreadIdentityKey(request.ref)) {
+        throw new Error("Archived viewer mount does not match the restored thread.");
+      }
+      const store = this.getOverlayStore();
+      if (await store.restoreRemoteThreadPin(mount)) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: mount.ref.backend,
+          notification: { method: "navigation/remoteThreadPins/changed", params: {
+            instanceId, threadId: mount.ref.threadId, pinned: Boolean(mount.localPinnedRank), membershipChanged: true,
+          } },
+        });
+      }
+      return { pin: await store.readRemoteThreadPin(request.ref) ?? mount };
+    }
     const instanceLabel =
       request.instanceLabel
       ?? request.summary?.federation?.instanceLabel
@@ -8674,7 +8725,7 @@ class DesktopAppServerService {
           pageSize: 1,
         }, consumer);
       } finally {
-        navigationQueryPool.release(consumer);
+        getDesktopNavigationQueryPool().release(consumer);
       }
       if (page.protocol !== 2 || page.coverage.state !== "complete" || !page.complete || page.nextCursor || page.unchanged) {
         return undefined;
@@ -8819,21 +8870,18 @@ class DesktopAppServerService {
       removed,
     });
 
-    if (removed) {
-      await getDesktopBackendRegistry().publishLocalEvent({
-        backend: request.ref.backend,
-        notification: {
-          method: "navigation/remoteThreadPins/changed",
-          params: {
-            instanceId,
-            threadId: request.ref.threadId,
-            pinned: false,
-          },
-        },
-      });
-    }
-
+    if (removed) await this.publishRemovedRemoteThreadPin(request.ref, instanceId);
     return { removed };
+  }
+
+  private async publishRemovedRemoteThreadPin(ref: FederatedThreadRef, instanceId: string): Promise<void> {
+    await getDesktopBackendRegistry().publishLocalEvent({
+      backend: ref.backend,
+      notification: {
+        method: "navigation/remoteThreadPins/changed",
+        params: { instanceId, threadId: ref.threadId, pinned: false },
+      },
+    });
   }
 
   /**
@@ -8850,7 +8898,9 @@ class DesktopAppServerService {
       ref: request.ref,
       pinned: request.pinned,
       pinnedRank: request.pinnedRank,
+      expectedPinnedRank: request.expectedPinnedRank,
     });
+    if (result.applied === false) return { ref: request.ref, ...result };
     await getDesktopBackendRegistry().publishLocalEvent({
       backend: request.ref.backend,
       notification: {
@@ -8863,7 +8913,10 @@ class DesktopAppServerService {
         },
       },
     });
-    return { ref: request.ref, pinnedRank: result.pinnedRank };
+    return {
+      ref: request.ref, pinnedRank: result.pinnedRank,
+      ...(result.applied === true ? { applied: true } : {}),
+    };
   }
 
   async jumpSearchRemoteThreads(
@@ -8875,7 +8928,7 @@ class DesktopAppServerService {
       readPage: async (query) => {
         const consumer = `jump-search:${randomUUID()}`;
         try { return await this.getNavigationQueryPage(query, consumer); }
-        finally { navigationQueryPool.release(consumer); }
+        finally { getDesktopNavigationQueryPool().release(consumer); }
       },
     });
   }
@@ -11145,6 +11198,10 @@ export function initializeDesktopAppServerService(): DesktopAppServerService {
 export function getDesktopAppServerService(): DesktopAppServerService {
   if (!appServerService) throw new Error("getDesktopAppServerService is unavailable before startOwnerServices().");
   return appServerService;
+}
+
+export function disposeDesktopAppServerService(): void {
+  appServerService = undefined as unknown as DesktopAppServerService;
 }
 
 /**

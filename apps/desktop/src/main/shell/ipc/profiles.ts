@@ -1,6 +1,8 @@
 import { ipcMain, shell } from "electron";
 import fs from "node:fs";
 import type {
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   CreateDesktopPwrAgentProfileRequest,
   CreateDesktopPwrAgentProfileResponse,
   DeleteDesktopPwrAgentProfileRequest,
@@ -22,6 +24,7 @@ import type {
   WriteDesktopSecretsToProfileResponse,
 } from "@pwragent/shared/contracts/settings";
 import {
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_CREATE_CHANNEL,
   PROFILES_DELETE_CHANNEL,
   PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL,
@@ -67,6 +70,10 @@ export { writeDesktopSecretsToProfile } from "../../settings/profile-secret-serv
 
 type ProfilesIpcHandlerOptions = {
   onProfilesChanged?: () => void;
+  activateGraduatedBootstrapProfile?: (
+    request: ActivateGraduatedBootstrapProfileRequest,
+    sender: Electron.WebContents,
+  ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
 };
 
 export function listDesktopPwrAgentProfiles(): ListDesktopPwrAgentProfilesResponse {
@@ -562,6 +569,29 @@ export function registerProfilesIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL);
+  ipcMain.handle(
+    PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+    async (
+      event,
+      request: ActivateGraduatedBootstrapProfileRequest,
+    ): Promise<ActivateGraduatedBootstrapProfileResponse> => {
+      const profile = normalizeProfileName(request.profile);
+      if (!profile) {
+        throw new Error(
+          `Profile name "${request.profile}" must contain at least one letter or number.`,
+        );
+      }
+      if (!options.activateGraduatedBootstrapProfile) {
+        return { profile, status: "not-bootstrap-mode" };
+      }
+      return await options.activateGraduatedBootstrapProfile(
+        { profile },
+        event.sender,
+      );
+    },
+  );
+
   ipcMain.removeHandler(PROFILES_WRITE_SECRETS_CHANNEL);
   ipcMain.handle(
     PROFILES_WRITE_SECRETS_CHANNEL,
@@ -579,7 +609,10 @@ export function disposeProfilesIpcHandlers(): void {
   ipcMain.removeHandler(PROFILES_CREATE_CHANNEL);
   ipcMain.removeHandler(PROFILES_SET_DEFAULT_CHANNEL);
   ipcMain.removeHandler(PROFILES_DELETE_CHANNEL);
+  ipcMain.removeHandler(PROFILES_REORDER_CHANNEL);
+  ipcMain.removeHandler(PROFILES_SET_MENU_VISIBILITY_CHANNEL);
   ipcMain.removeHandler(PROFILES_SET_CODEX_PROFILE_CHANNEL);
   ipcMain.removeHandler(PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL);
+  ipcMain.removeHandler(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(PROFILES_WRITE_SECRETS_CHANNEL);
 }

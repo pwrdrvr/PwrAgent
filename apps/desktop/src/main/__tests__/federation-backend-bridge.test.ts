@@ -41,6 +41,48 @@ import { FEDERATION_MAX_FRAME_BYTES } from "../federation/federation-transport";
 import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
 
 describe("federation backend bridge", () => {
+  it("never sends guarded Archive Undo through a peer's legacy restore", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+      sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+    const restoreThread = vi.fn(async () => ({ backend: "codex", threadId: "a", restoredAt: 20 }));
+    router.registerHandler(FEDERATION_BACKEND_METHODS.restoreThread, restoreThread);
+    const client = new FederationRemoteBackendClient(rpc);
+    const ref = { backend: "codex" as const, threadId: "a" };
+    await expect(client.restoreThread({ ...ref, expectedArchivedAt: 10 })).rejects.toThrow();
+    expect(restoreThread).not.toHaveBeenCalled();
+
+    const guarded = vi.fn(restoreThread);
+    const upgradedRouter = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const upgradedRpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void upgradedRouter.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    upgradedRouter.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+      sendEnvelope: (envelope) => { upgradedRpc.receiveEnvelope(envelope); } });
+    registerFederationBackendHandlers({ router: upgradedRouter, backend: { restoreThread: guarded } as unknown as FederationBackendOperations });
+    await expect(new FederationRemoteBackendClient(upgradedRpc).restoreThread({ ...ref, expectedArchivedAt: 10 }))
+      .resolves.toMatchObject({ restoredAt: 20 });
+    expect(guarded).toHaveBeenCalledExactlyOnceWith({ ...ref, expectedArchivedAt: 10 });
+  });
+
+  it("validates and forwards one batch of placement Undo tokens to its owner", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    router.registerConnection({ peerId: "viewer", capabilities: ["thread_navigation"],
+      sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+    const receipt = "00000000-0000-4000-8000-000000000001";
+    const undoThreadPlacementV1 = vi.fn(async () => ({ restored: [{ backend: "codex", threadId: "a" }], skipped: 0 }));
+    registerFederationBackendHandlers({ router, backend: { undoThreadPlacementV1 } as unknown as FederationBackendOperations });
+    const client = new FederationRemoteBackendClient(rpc);
+    await expect(client.undoThreadPlacementV1(["invalid"])).rejects.toThrow();
+    await expect(client.undoThreadPlacementV1([receipt, receipt])).resolves.toEqual({
+      restored: [{ backend: "codex", threadId: "a" }], skipped: 0,
+    });
+    expect(undoThreadPlacementV1).toHaveBeenCalledExactlyOnceWith([receipt]);
+  });
+
   it("passes the viewer's PR merge deadline from the envelope to the owner", async () => {
     const now = Date.now();
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES, now: () => now });
@@ -1114,6 +1156,143 @@ describe("federation backend bridge", () => {
       method: FEDERATION_BACKEND_METHODS.starMapIntake, params: intake,
     } });
     expect(starMapIntake).toHaveBeenCalledExactlyOnceWith(intake, "federation");
+  });
+
+  it("sends answer screenshots as blobs and resolves them only through the owner's resolver", async () => {
+    const request = vi.fn(async () => ({
+      backend: "claude",
+      threadId: "thread-1",
+      requestId: "input-1",
+    }));
+    const prepare = vi.fn(async (input: readonly AppServerTurnInputItem[]) =>
+      input.map((_item, index) => ({ type: "federationBlob" as const, transferId: `blob-${index}` })),
+    );
+    const client = new FederationRemoteBackendClient(
+      { request } as unknown as FederationRpcEndpoint,
+      (response) => response,
+      prepare,
+    );
+    const image = {
+      type: "localImage" as const,
+      name: "screen.png",
+      path: "/sender/staged/screen.png",
+    };
+    const answer = {
+      backend: "claude" as const,
+      threadId: "thread-1",
+      requestId: "input-1",
+      response: { answers: { scope: { answers: ["Look at this"] } } },
+    };
+
+    await client.submitServerRequest({ ...answer, answerImages: [{ questionId: "scope", image }] });
+    await client.submitServerRequest(answer);
+
+    expect(request).toHaveBeenNthCalledWith(1, {
+      method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+      params: {
+        ...answer,
+        answerImages: [{ questionId: "scope", image: { type: "federationBlob", transferId: "blob-0" } }],
+      },
+    });
+    // An answer without screenshots keeps the shape older owners already take.
+    expect(request).toHaveBeenNthCalledWith(2, {
+      method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+      params: answer,
+    });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(request.mock.calls)).not.toContain(image.path);
+
+    const resolved: number[] = [];
+    const submitServerRequest = vi.fn(async (params: { requestId: string }) => ({
+      backend: "claude",
+      threadId: "thread-1",
+      requestId: params.requestId,
+    }));
+    const replies: FederationProtocolEnvelope[] = [];
+    const router = new FederationRouter({
+      localInstanceId: "owner_one",
+      methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES,
+    });
+    router.registerConnection({
+      peerId: "viewer_one",
+      capabilities: ["pending_request_control"],
+      sendEnvelope: (envelope) => replies.push(envelope),
+    });
+    registerFederationBackendHandlers({
+      router,
+      backend: { submitServerRequest } as unknown as FederationBackendOperations,
+      resolveTurnInput: async (input) => {
+        resolved.push(input.length);
+        if (input.some((item) => item.type !== "federationBlob")) {
+          throw new Error("Peer paths are forbidden.");
+        }
+        return input.map(() => ({
+          type: "localImage" as const,
+          name: "screen.png",
+          path: "/receiver/staged/screen.png",
+        }));
+      },
+    });
+    const envelope = (id: string, params: unknown) => ({
+      id,
+      kind: "request" as const,
+      method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+      params,
+      protocolVersion: 1,
+      sourceInstanceId: "viewer_one",
+      targetInstanceId: "owner_one",
+      createdAt: 1_000,
+    });
+
+    await router.routeEnvelope({
+      sourcePeerId: "viewer_one",
+      envelope: envelope("answer-with-blob", {
+        ...answer,
+        answerImages: [{ questionId: "scope", image: { type: "federationBlob", transferId: "blob-0" } }],
+      }),
+    });
+    await router.routeEnvelope({
+      sourcePeerId: "viewer_one",
+      envelope: envelope("answer-with-path", {
+        ...answer,
+        requestId: "input-2",
+        answerImages: [{ questionId: "scope", image: { type: "localImage", path: "/peer/controlled/secret.png" } }],
+      }),
+    });
+
+    expect(submitServerRequest).toHaveBeenCalledExactlyOnceWith({
+      ...answer,
+      answerImages: [{
+        questionId: "scope",
+        image: { type: "localImage", name: "screen.png", path: "/receiver/staged/screen.png" },
+      }],
+    });
+    expect(replies).toContainEqual(expect.objectContaining({
+      kind: "error",
+      requestId: "answer-with-path",
+    }));
+
+    // More screenshots than an answer takes are refused before any blob is
+    // fetched.
+    const submitCalls = submitServerRequest.mock.calls.length;
+    const resolveCalls = resolved.length;
+    await router.routeEnvelope({
+      sourcePeerId: "viewer_one",
+      envelope: envelope("answer-over-limit", {
+        ...answer,
+        requestId: "input-3",
+        answerImages: Array.from({ length: 11 }, (_, index) => ({
+          questionId: "scope",
+          image: { type: "federationBlob", transferId: `blob-${index}` },
+        })),
+      }),
+    });
+    expect(replies).toContainEqual(expect.objectContaining({
+      kind: "error",
+      requestId: "answer-over-limit",
+    }));
+    expect(resolved).toHaveLength(resolveCalls);
+    expect(submitServerRequest.mock.calls).toHaveLength(submitCalls);
   });
 
   it("negotiates launchpad metadata separately from environment actions", () => {

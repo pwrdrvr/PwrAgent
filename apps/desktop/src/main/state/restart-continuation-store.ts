@@ -7,7 +7,7 @@ import {
   type AppServerThreadMessageOrigin,
   type AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadTurnQueueEntry } from "@pwragent/owner-core/thread-turn-queue";
+import { QUOTA_HOLD_REASON, type ThreadTurnQueueEntry } from "@pwragent/owner-core/thread-turn-queue";
 import { scheduledActionIdFromTurnQueueEntry } from "@pwragent/owner-core/scheduled-thread-action-storage";
 import { storageProcessAlive } from "./storage-maintenance";
 
@@ -210,9 +210,10 @@ export class RestartContinuationStore {
     ).get(id, continuation.backend, continuation.threadId) as { status: string; error_message: string | null } | undefined;
     if (action?.status === "queued") return false;
     if (action?.status !== "held") return true;
-    // Older checkpoints collapsed explicit pause and lock hold into one
-    // flag. Recover those lock holds from the scheduled action as before.
+    // Older checkpoints represented a held action as a paused queue row.
+    // The scheduler still owns that hold when Retry admits it again.
     return continuation.ownsScheduledTurn !== true
-      && action.error_message !== null && isThreadLockRefusal(action.error_message);
+      && action.error_message !== null
+      && (action.error_message === QUOTA_HOLD_REASON || isThreadLockRefusal(action.error_message));
   }
 }

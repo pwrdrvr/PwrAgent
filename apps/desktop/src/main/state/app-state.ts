@@ -223,6 +223,10 @@ export function getAppScheduledThreadActionStore(): ScheduledThreadActionStore {
   return scheduledThreadActionStore;
 }
 
+export function markProfileRendererReady(): void {
+  profileRuntimeHeartbeat?.markRendererReady();
+}
+
 /**
  * Shutdown has released the runtime: stop profile bookkeeping. The
  * heartbeat marker stays until `disposeAppState` removes it at

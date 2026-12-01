@@ -1,4 +1,6 @@
 import type {
+  UndoThreadPlacementRequest,
+  UndoThreadPlacementResponse,
   SetThreadSettledRequest,
   SetThreadSettledResponse,
   SettleDirectoryUnpinnedRequest,
@@ -340,7 +342,6 @@ import type {
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
   ListCodexHooksResponse,
-  SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -669,6 +670,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -853,6 +856,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-state";
+import type { SubmitServerRequestDispatchRequest } from "../../../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../../../shared/star-map-intake";
 import type { RuntimeIdentity } from "../../../shared/runtime-identity";
 import type { WindowPointerSnapshot } from "../../../shared/window-pointer";
@@ -1126,6 +1130,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   graduateBootstrapConfigToProfile?: (
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ) => Promise<GraduateDesktopBootstrapConfigToProfileResponse>;
+  /** Transition the running bootstrap process in-place into the graduated
+   *  real profile (tearing down `.bootstrap/`, opening the profile's state and
+   *  services, and reloading the main window), avoiding a second Electron
+   *  process and keeping `pnpm dev` alive. */
+  activateGraduatedBootstrapProfile?: (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
   /** Write secrets directly to a specific profile's keychain. The
    *  wizard uses this on Finish to graduate in-memory secret values
    *  (messaging tokens and related credentials) to the operator's chosen
@@ -1691,7 +1702,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: SaveCodexEnvironmentDocumentRequest,
   ) => Promise<SaveCodexEnvironmentDocumentResponse>;
   submitServerRequest?: (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ) => Promise<SubmitServerRequestResponse>;
   trustCodexProject?: (
     request: TrustCodexProjectRequest,
@@ -2011,6 +2022,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setThreadPin?: (
     request: SetThreadPinRequest
   ) => Promise<SetThreadPinResponse>;
+  undoThreadPlacement?: (request: UndoThreadPlacementRequest) => Promise<UndoThreadPlacementResponse>;
   setThreadSettled?: (
     request: SetThreadSettledRequest,
   ) => Promise<SetThreadSettledResponse>;
@@ -2479,6 +2491,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
    * Main → renderer push: fires from View → Search Threads and View →
    * Automations, naming the screen to show.
    */
+  onUndoThreadActionRequested?: (callback: () => void) => () => void;
   onOpenMainViewRequested?: (
     callback: (view: WindowOpenMainViewRequest) => void,
   ) => () => void;

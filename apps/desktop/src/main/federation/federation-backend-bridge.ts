@@ -9,6 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
   readSetThreadSettledRequest,
+  readUndoThreadPlacementTokens,
+  type UndoThreadPlacementResponse,
   readSettleDirectoryUnpinnedRequest,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
@@ -118,6 +120,7 @@ import type {
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
 import { conditionalThreadRead } from "../app-server/conditional-thread-read";
+import { MAX_QUESTIONNAIRE_ANSWER_IMAGES } from "../app-server/questionnaire-answer-images";
 import {
   validateArchivedThreadLookup,
   type FederationArchivedThreadLookupRequest,
@@ -489,6 +492,47 @@ type FederationWireStarMapIntakeRequest =
   Omit<FederationStarMapIntakeRequest, "attachments"> & {
     attachments?: FederationWireTurnInputItem[];
   };
+
+type FederationWireSubmitServerRequestRequest =
+  Omit<SubmitServerRequestRequest, "answerImages"> & {
+    answerImages?: Array<{
+      questionId: string;
+      image: FederationWireTurnInputItem;
+    }>;
+  };
+
+/**
+ * Resolve a viewer's answer screenshots into owner-local images. Only blobs
+ * the viewer uploaded resolve; a raw owner path from a peer is refused.
+ */
+async function resolveFederationAnswerImages(
+  resolver: ResolveIncomingFederationTurnInput | undefined,
+  wireImages: FederationWireSubmitServerRequestRequest["answerImages"],
+  sourceInstanceId: FederationInstanceId,
+): Promise<SubmitServerRequestRequest["answerImages"]> {
+  if (!wireImages) return undefined;
+  if (!Array.isArray(wireImages)) {
+    throw new Error("Invalid answer images.");
+  }
+  // Refuse before fetching: every blob named here would be downloaded.
+  if (wireImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+    throw new Error(
+      `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+    );
+  }
+  const images = await resolveFederationTurnInput(
+    resolver,
+    wireImages.map((entry) => entry.image),
+    sourceInstanceId,
+  );
+  return wireImages.map((entry, index) => {
+    const image = images[index];
+    if (typeof entry.questionId !== "string" || image?.type !== "localImage") {
+      throw new Error("Answer images must resolve to staged local images.");
+    }
+    return { questionId: entry.questionId, image };
+  });
+}
 
 type FederationWireControlActiveTurnRequest =
   Omit<ControlActiveTurnRequest, "input"> & {
@@ -879,6 +923,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
   settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
   /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  undoThreadPlacementV1?(tokens: string[]): Promise<UndoThreadPlacementResponse>;
   setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
@@ -1658,6 +1703,13 @@ export function registerFederationBackendHandlers(params: {
       return await params.backend.settleDirectoryUnpinnedV1!(request);
     });
   }
+  if (params.backend.undoThreadPlacementV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.undoThreadPlacementV1, async (envelope) => {
+      const tokens = readUndoThreadPlacementTokens(envelope.params);
+      if (!tokens) throw new Error("Invalid thread Undo request.");
+      return await params.backend.undoThreadPlacementV1!(tokens);
+    });
+  }
   if (params.backend.setThreadSnoozeV1) {
     params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, async (envelope) => {
       const request = readSetThreadSnoozeRequest(envelope.params);
@@ -1751,6 +1803,14 @@ export function registerFederationBackendHandlers(params: {
       await params.backend.archiveThread(
         envelope.params as ArchiveThreadRequest,
       ),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
+    async (envelope) => {
+      const request = envelope.params as RestoreThreadRequest;
+      if (!Number.isFinite(request?.expectedArchivedAt)) throw new Error("Invalid archive Undo request.");
+      return await params.backend.restoreThread(request);
+    },
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.restoreThread,
@@ -2207,10 +2267,21 @@ export function registerFederationBackendHandlers(params: {
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.submitServerRequest,
-    async (envelope) =>
-      await params.backend.submitServerRequest(
-        envelope.params as SubmitServerRequestRequest,
-      ),
+    async (envelope) => {
+      const {
+        answerImages: wireAnswerImages,
+        ...request
+      } = envelope.params as FederationWireSubmitServerRequestRequest;
+      const answerImages = await resolveFederationAnswerImages(
+        params.resolveTurnInput,
+        wireAnswerImages,
+        envelope.sourceInstanceId,
+      );
+      return await params.backend.submitServerRequest({
+        ...request,
+        ...(answerImages ? { answerImages } : {}),
+      });
+    },
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
@@ -2873,7 +2944,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
     return await this.rpc.request<RestoreThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.restoreThread,
+      // An older owner accepts ordinary restore but does not enforce the
+      // archive generation. Guarded Undo must never use that route.
+      method: request.expectedArchivedAt === undefined
+        ? FEDERATION_BACKEND_METHODS.restoreThread
+        : FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
       params: request,
     });
   }
@@ -2924,6 +2999,13 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
   ): Promise<SettleDirectoryUnpinnedResponse> {
     return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
+  }
+
+  async undoThreadPlacementV1(tokens: string[]): Promise<UndoThreadPlacementResponse> {
+    return await this.rpc.request<UndoThreadPlacementResponse>({
+      method: FEDERATION_BACKEND_METHODS.undoThreadPlacementV1,
+      params: tokens,
+    });
   }
 
   async setThreadSnoozeV1(
@@ -3759,9 +3841,34 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse> {
+    const { answerImages, ...rest } = request;
+    if (!answerImages?.length) {
+      return await this.rpc.request<SubmitServerRequestResponse>({
+        method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+        params: rest,
+      });
+    }
+    // Owner-local paths mean nothing on the owner, so the screenshots travel
+    // as uploaded blobs, as a turn's images do.
+    if (!this.prepareTurnInput) {
+      throw new Error("Screenshots cannot be sent to this instance.");
+    }
+    const images = await this.prepareTurnInput(
+      answerImages.map((entry) => entry.image),
+    );
+    const wireAnswerImages = answerImages.flatMap((entry, index) => {
+      const image = images[index];
+      return image ? [{ questionId: entry.questionId, image }] : [];
+    });
+    if (wireAnswerImages.length !== answerImages.length) {
+      throw new Error("Screenshots could not be uploaded.");
+    }
     return await this.rpc.request<SubmitServerRequestResponse>({
       method: FEDERATION_BACKEND_METHODS.submitServerRequest,
-      params: request,
+      params: {
+        ...rest,
+        answerImages: wireAnswerImages,
+      } satisfies FederationWireSubmitServerRequestRequest,
     });
   }
 

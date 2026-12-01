@@ -68,6 +68,8 @@ async function replay(commands: readonly Command[]): Promise<void> {
       pendingEnvs.push({ gate });
       return gate.promise;
     }),
+    // A finished sign-in reads the new account's model catalog.
+    discoverModels: vi.fn(async () => []),
     signInWithClaudeCode: vi.fn(async (_executable, _env, signal) => {
       const id = ++nextCliId;
       spawnedAttempts.push({

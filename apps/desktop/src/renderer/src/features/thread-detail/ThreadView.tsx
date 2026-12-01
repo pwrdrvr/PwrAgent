@@ -14,7 +14,7 @@ import {
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
@@ -108,7 +108,9 @@ import {
   agentEventMatchesThread,
   federationTargetsEqual,
   threadSummaryIdentityKey,
+  threadSupportsFederationCapability,
 } from "../../lib/federated-thread-events";
+import { QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE } from "../../../../shared/questionnaire-answer-images";
 import { ThreadTodoStack } from "../thread-todos/ThreadTodoStack";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { useQueuedReviewTodoIds } from "../thread-todos/queued-review-todos";
@@ -3068,7 +3070,7 @@ export function ThreadView(props: ThreadViewProps) {
         scheduledFor,
       );
     } catch (error) {
-      if (error instanceof LaunchpadStartupCancelledError || error instanceof LaunchpadSkillProfilePersistenceError) {
+      if (error instanceof LaunchpadStartupCancelledError || error instanceof LaunchpadFirstTurnError) {
         setLaunchpadMaterializing(false);
         setLaunchpadSubmittedInput([]);
         setLaunchpadMaterializeError(undefined);
@@ -3274,7 +3276,7 @@ export function ThreadView(props: ThreadViewProps) {
                     ? `Running the ${
                         selectedLaunchpadCodexEnvironment?.name ?? "environment"
                       } setup first. The transcript will appear here when the thread is ready.`
-                    : "Your prompt was sent. The transcript will appear here when the thread is ready."}
+                    : "Your prompt is pending while the thread starts."}
                 </p>
               </div>
             </section>
@@ -3633,6 +3635,12 @@ export function ThreadView(props: ThreadViewProps) {
               pendingMcpInteraction={props.pendingMcpInteraction}
               pendingRequest={props.pendingRequest}
               pendingUserInput={props.pendingUserInput}
+              pendingUserInputImagesUnavailableReason={
+                selectedThread
+                && !threadSupportsFederationCapability(selectedThread, "questionnaire_answer_images_v1")
+                  ? QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE
+                  : undefined
+              }
               pendingStatusText={props.pendingStatusText}
               agentCommandsStatus={props.agentCommandsStatus}
               onShowAgentCommands={showAgentCommands}

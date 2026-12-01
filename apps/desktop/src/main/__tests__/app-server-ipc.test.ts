@@ -1208,7 +1208,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({
     getPrAutoDispatchBudgetStatus,
     peekPrAutoDispatchBudgetStatus: (...args: Parameters<typeof getPrAutoDispatchBudgetStatus>) => getPrAutoDispatchBudgetStatus(...args),
     resumePrAutoDispatchBudget,
-    hasDispatchedPrAutoFixFingerprint: async () => false,
+    hasDispatchedOrCancelledPrAutoFixFingerprint: async () => false,
     scheduleThreadPrAutoDispatch,
     beginThreadPrAutoDispatch,
     refundThreadPrAutoDispatch,

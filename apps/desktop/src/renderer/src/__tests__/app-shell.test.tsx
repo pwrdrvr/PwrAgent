@@ -3908,12 +3908,14 @@ describe("App", () => {
   }, 10_000);
 
   it("creates and sends on a new Grok thread", async () => {
+    const agentEventListeners = new Set<(event: AgentEvent) => void>();
     let resolveMaterializeLaunchpad: (() => void) | undefined;
     const materializeDirectoryLaunchpad = vi.fn(
       () =>
         new Promise<{
           backend: "acp:grok";
           threadId: string;
+          turnId: string;
           executionMode: "default";
           workMode: "local";
         }>((resolve) => {
@@ -3921,6 +3923,7 @@ describe("App", () => {
             resolve({
               backend: "acp:grok" as const,
               threadId: "thread-2",
+              turnId: "turn-1",
               executionMode: "default" as const,
               workMode: "local" as const,
             });
@@ -4066,7 +4069,7 @@ describe("App", () => {
             backend: "all",
             fetchedAt: Date.now(),
             unchanged: false,
-            inboxThreadKeys: ["grok:thread-2"],
+            inboxThreadKeys: ["acp:grok:thread-2"],
             directories: [],
             launchpadDefaults: {
               backend: "acp:grok",
@@ -4114,7 +4117,10 @@ describe("App", () => {
           threadId,
           seenAt: Date.now()
         }),
-        onAgentEvent: () => () => undefined,
+        onAgentEvent: (listener: (event: AgentEvent) => void) => {
+          agentEventListeners.add(listener);
+          return () => agentEventListeners.delete(listener);
+        },
         onWindowFocus: () => () => undefined,
         readThread: async ({
           backend,
@@ -4241,6 +4247,9 @@ describe("App", () => {
     expect(
       await screen.findByRole("region", { name: "Preparing transcript" })
     ).toBeInTheDocument();
+    // The owner still holds the materialization response. A visible prompt
+    // must remain pending until the backend has accepted the first turn.
+    expect(screen.getByRole("region", { name: "Preparing transcript" })).toHaveTextContent("Your prompt is pending");
     const followUpComposer = screen.getByRole("textbox", { name: "New thread" });
     expect(followUpComposer).toBe(newThreadComposer);
     expect(followUpComposer).toHaveAttribute("contenteditable", "true");
@@ -4283,6 +4292,17 @@ describe("App", () => {
       );
     });
 
+    await act(async () => {
+      for (const listener of agentEventListeners) {
+        listener({
+          backend: "acp:grok",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: "thread-2", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } },
+          },
+        });
+      }
+    });
     pasteComposerText(
       await screen.findByLabelText("Reply"),
       "Can you check the plugin sdk boundary?",

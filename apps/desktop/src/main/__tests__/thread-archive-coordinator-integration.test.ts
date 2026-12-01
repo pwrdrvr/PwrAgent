@@ -1194,6 +1194,8 @@ describe("DesktopBackendRegistry", () => {
       expect(observations[0]?.archiveRestoredAt).toEqual(expect.any(Number));
       await overlayStore.observeArchivedThreads([identity], Date.now() + 1);
       expect((await overlayStore.getThreadOverlayState(identity))?.archiveRetentionStartedAt).toEqual(expect.any(Number));
+      await expect(registry.restoreThread({ ...identity, expectedArchivedAt: 1000 }))
+        .rejects.toThrow("This archive was already undone or the thread was archived again.");
     } finally {
       unsubscribe();
       await registry.close();

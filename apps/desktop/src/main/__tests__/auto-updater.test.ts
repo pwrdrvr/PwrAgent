@@ -1972,6 +1972,34 @@ describe("auto updater", () => {
     expect(markUpdateInstallInProgressMock).not.toHaveBeenCalled();
   });
 
+  it("rebinds the updates config-store subscription on bootstrap graduation", async () => {
+    const updater = await importAutoUpdater();
+    const unsubscribeBootstrap = vi.fn();
+    const unsubscribeGraduated = vi.fn();
+    let graduatedListener: (() => void) | undefined;
+    subscribeConfigStoreMock
+      .mockImplementationOnce(() => unsubscribeBootstrap)
+      .mockImplementationOnce((_keys, listener) => {
+        graduatedListener = listener;
+        return unsubscribeGraduated;
+      });
+
+    updater.initAutoUpdater();
+    expect(subscribeConfigStoreMock).toHaveBeenCalledTimes(1);
+    expect(unsubscribeBootstrap).not.toHaveBeenCalled();
+
+    updater.rebindAutoUpdaterConfigStoreSubscription();
+    expect(unsubscribeBootstrap).toHaveBeenCalledTimes(1);
+    expect(subscribeConfigStoreMock).toHaveBeenCalledTimes(2);
+    expect(graduatedListener).toBeTypeOf("function");
+
+    checkForUpdatesMock.mockClear();
+    resolveUpdateChannelMock.mockReturnValue("prerelease");
+    expect(checkForUpdatesMock).not.toHaveBeenCalled();
+    graduatedListener?.();
+    await vi.waitFor(() => expect(checkForUpdatesMock).toHaveBeenCalled());
+  });
+
   it("serves renderer release reads from the main-process cache", async () => {
     const updater = await importAutoUpdater();
 

@@ -338,6 +338,11 @@ export function getExistingRuntimeMessagingLeaseCoordinator():
   return coordinator;
 }
 
+export function disposeRuntimeMessagingLeaseCoordinator(): void {
+  coordinator?.shutdownSync();
+  coordinator = null;
+}
+
 export function setRuntimeMessagingLeaseCoordinatorForTests(
   next: RuntimeMessagingLeaseCoordinator | null,
 ): void {

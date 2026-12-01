@@ -19,6 +19,7 @@ import {
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { findModelOption } from "@pwragent/shared/model-menu";
 import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
@@ -79,9 +80,9 @@ import type { NavigationDirectoryView as NavigationDirectorySummary } from "../.
 import {
   beginLaunchpadComposition,
   getLaunchpadComposerDestination,
-  notifyLaunchpadAttachmentHandoff,
+  notifyLaunchpadDraftHandoff,
   resolveLaunchpadComposerScope,
-  subscribeLaunchpadAttachmentHandoffs,
+  subscribeLaunchpadDraftHandoffs,
 } from "./launchpad-composer-handoff";
 import {
   buildLaunchpadComposerScopeKey,
@@ -253,7 +254,7 @@ import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
@@ -5206,6 +5207,23 @@ function useComposerController(props: ComposerProps) {
     saveComposerDraftSnapshot(scopeKey, snapshot);
     return true;
   };
+  const restoreFailedLaunchpadDraft = (error: unknown, source: string, snapshot: ComposerDraftSnapshot): void => {
+    if (error instanceof LaunchpadFirstTurnError) {
+      // The submitting editor may have unmounted. Recover into the created
+      // thread and let its current editor pick up a newly restored draft.
+      const target = error.composerScopeKey;
+      if (hasComposerDraftContent(draftStore.get(target))) {
+        draftStore.pushDraft(target, snapshot);
+      } else {
+        draftStore.set(target, snapshot);
+        notifyLaunchpadDraftHandoff(draftStore, target);
+      }
+    } else if (draftStore.hasDraftContent(source)) {
+      draftStore.pushDraft(source, snapshot);
+    } else {
+      restoreSubmittedComposerDraftInScope(source, snapshot);
+    }
+  };
   const clearRecoveredComposerDraft = (): void => {
     recoveryCycleRef.current = undefined;
     recoveringDraftRef.current = true;
@@ -5737,6 +5755,16 @@ function useComposerController(props: ComposerProps) {
     turnFailureAcknowledgements.reportQueueFailure(failureScope, message);
     setSendError(message);
   };
+  const reportedQueueRepliesRef = useRef(new Set<string>());
+  const reportAcceptedReply = useCallback((thread: NavigationThreadSummary, queueEntryId?: string): void => {
+    if (queueEntryId) {
+      const reported = reportedQueueRepliesRef.current;
+      if (reported.has(queueEntryId)) return;
+      reported.add(queueEntryId);
+      if (reported.size > 128) reported.delete(reported.values().next().value!);
+    }
+    props.onUserRepliedToThread?.(thread);
+  }, [props.onUserRepliedToThread]);
   const releaseHeldQueuedTurn = async (
     queued: QueuedTurnDraft,
     scopeKey = composerScopeKey,
@@ -5768,7 +5796,7 @@ function useComposerController(props: ComposerProps) {
           }
         }
         if (props.thread) {
-          props.onUserRepliedToThread?.(props.thread);
+          reportAcceptedReply(props.thread, queued.queueEntryId);
         }
         if (!response.turnId || !terminalTurnKeysRef.current.has(`${composerScopeKey}:${response.turnId}`)) {
           props.onPendingStatusChange?.("Thinking");
@@ -6630,11 +6658,13 @@ function useComposerController(props: ComposerProps) {
     reviewConfig?.target,
   ]);
 
-  useEffect(() => subscribeLaunchpadAttachmentHandoffs(draftStore, (scopeKey) => {
+  useLayoutEffect(() => subscribeLaunchpadDraftHandoffs(draftStore, (scopeKey) => {
     if (activeComposerScopeKeyRef.current !== scopeKey) return;
     const saved = draftStore.get(scopeKey);
     if (!saved) return;
     latestDraftSnapshotRef.current = { scopeKey, snapshot: saved };
+    setRewoundPromptScope(saved.rewoundPrompt ? scopeKey : undefined);
+    rewoundPromptShownRef.current = Boolean(saved.rewoundPrompt);
     setDraft(saved.draft);
     setEditorDocument(saved.editorDocument);
     setSkillTokens(saved.skillTokens);
@@ -7139,6 +7169,7 @@ function useComposerController(props: ComposerProps) {
               displayText?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
+              origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
               paused?: unknown;
@@ -7291,6 +7322,9 @@ function useComposerController(props: ComposerProps) {
                 candidate.queueEntryId === turnQueueRecord.queueEntryId,
             );
           if (queued) {
+            if (turnQueueRecord.status === "started" && turnQueueRecord.origin === "manual") {
+              reportAcceptedReply(thread, turnQueueRecord.queueEntryId);
+            }
             removeQueuedTurnInScope(queueScopeKey, queued);
           }
         }
@@ -7491,6 +7525,7 @@ function useComposerController(props: ComposerProps) {
     props.thread,
     pendingSteer,
     queuedTurn,
+    reportAcceptedReply,
   ]);
 
   useEffect(() => {
@@ -7633,15 +7668,11 @@ function useComposerController(props: ComposerProps) {
         );
         setReviewConfig(undefined);
       } catch (error) {
-        if (!draftStore.get(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         restoreQueuedTurnIfClaimed(options?.queued, options?.queueClaimed);
         releaseQueuedTurnScopeLockIfClaimed(options?.queued, options?.queueClaimed);
-        if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+        if (!(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -8710,7 +8741,7 @@ function useComposerController(props: ComposerProps) {
       // the await would clear the thread out of the Attention work queue even
       // when the send threw — a message that never left, on a lens whose whole
       // purpose is to not lose work silently.
-      props.onUserRepliedToThread?.(props.thread);
+      if (response.queueStatus !== "queued") reportAcceptedReply(props.thread, response.queueEntryId);
       if (response.queueStatus === "queued") {
         if (optimisticMessageId) {
           props.removeOptimisticMessage?.(optimisticMessageId);
@@ -8734,9 +8765,6 @@ function useComposerController(props: ComposerProps) {
                 : {}),
             }),
           );
-          if (submittedScopeIsVisible()) {
-            updateSending(false);
-          }
         } else {
           enqueueQueuedTurn({
             ...(queued ?? {
@@ -8749,6 +8777,7 @@ function useComposerController(props: ComposerProps) {
             queueEntryId,
           });
         }
+        if (submittedScopeIsVisible()) updateSending(false);
       } else {
         if (backendQueueSubmission) {
           removeQueuedTurnInScope(
@@ -9399,12 +9428,8 @@ function useComposerController(props: ComposerProps) {
         setPlanModeEnabled(false);
       }
     } catch (error) {
-      if (!draftStore.get(submittedScopeKey)) {
-        restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-      } else {
-        draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-      }
-      if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+      restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
+      if (!(error instanceof LaunchpadFirstTurnError)) {
         setSendError(error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -9612,7 +9637,8 @@ function useComposerController(props: ComposerProps) {
       // Steering is a reply too, and like the send path this only counts once
       // the backend has taken it — a throw below must leave the thread in the
       // Attention queue.
-      if (response.disposition !== "held") {
+      if (response.disposition === "steered" || response.disposition === "started"
+        || (response.disposition === "queued" && !response.queueEntryId)) {
         props.onUserRepliedToThread?.(props.thread);
       }
       if (response.disposition === "queued") {
@@ -10489,18 +10515,11 @@ function useComposerController(props: ComposerProps) {
           setPlanModeEnabled(false);
         }
       } catch (error) {
-        // Never overwrite a follow-up typed while creation was in flight.
-        // The composer may be showing the starting thread's own scope when
-        // this fails; the restore still belongs to the directory's draft.
-        if (!draftStore.hasDraftContent(submittedScopeKey)) {
-          restoreSubmittedComposerDraftInScope(submittedScopeKey, submittedSnapshot);
-        } else {
-          draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
-        }
+        restoreFailedLaunchpadDraft(error, submittedScopeKey, submittedSnapshot);
         props.onPendingStatusChange?.(undefined);
         if (!launchpadMaterializingRef.current
           && !(error instanceof LaunchpadStartupCancelledError)
-          && !(error instanceof LaunchpadSkillProfilePersistenceError)) {
+          && !(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -11316,7 +11335,7 @@ function useComposerController(props: ComposerProps) {
         };
         saveComposerDraftSnapshot(targetScopeKey, nextSnapshot);
         persistLaunchpadDraftSnapshot(targetScopeKey, nextSnapshot);
-        notifyLaunchpadAttachmentHandoff(draftStore, targetScopeKey);
+        notifyLaunchpadDraftHandoff(draftStore, targetScopeKey);
         return;
       }
 
@@ -12040,7 +12059,7 @@ function useComposerController(props: ComposerProps) {
       ? `This thread runs on ${threadProviderLabel}. To use another provider, hand it off to a new thread.`
       : undefined;
     const selectedModelOption: BackendModelOption | undefined =
-      modelOptions.find((option) => option.id === currentSettings?.model) ??
+      findModelOption(modelOptions, currentSettings?.model) ??
       (currentSettings?.model
         ? { id: currentSettings.model, label: currentSettings.model }
         : getDefaultModelOption(modelBackend));
@@ -13625,6 +13644,11 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
+    const quotaHoldLabel = backend?.quotaHeldUntil === undefined
+      ? undefined
+      : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+        })}`;
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -13874,6 +13898,8 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
+        const heldForQuota = Boolean(quotaHoldLabel && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired));
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
@@ -13886,6 +13912,8 @@ function useComposerController(props: ComposerProps) {
           ? "Waiting for scheduled first message"
           : queued.steerWhenReady
           ? "Steer when ready"
+          : heldForQuota
+          ? quotaHoldLabel
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason
@@ -13936,7 +13964,7 @@ function useComposerController(props: ComposerProps) {
                 ? index === 0
                   ? "Paused queued message"
                   : `Paused queued message ${index + 1}`
-                : queued.manualReleaseRequired
+                : queued.manualReleaseRequired || heldForQuota
                 ? index === 0
                   ? "Held queued message"
                   : `Held queued message ${index + 1}`
@@ -14013,6 +14041,7 @@ function useComposerController(props: ComposerProps) {
                   disabled={
                     props.disabled
                     || sending
+                    || heldForQuota
                     || (Boolean(activeTurnId) && Boolean(queued.scheduledActionId))
                     || (!queued.queueEntryId && !queued.scheduledActionId)
                   }

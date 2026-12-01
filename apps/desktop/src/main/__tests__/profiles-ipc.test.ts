@@ -16,6 +16,8 @@ import {
 import { SECRET_STORAGE_DISABLED_ENV } from "../settings/desktop-secret-store";
 import { readProfileConfigFile } from "../settings/config-store/profile-config-file";
 import {
+  APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_REORDER_CHANNEL,
   PROFILES_SET_DEFAULT_CHANNEL,
   PROFILES_SET_MENU_VISIBILITY_CHANNEL,
@@ -934,5 +936,74 @@ describe("profile IPC helpers", () => {
       "dev",
       "scratch",
     ]);
+  });
+
+  it("dispatches in-process bootstrap graduation through PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL", async () => {
+    const { registerProfilesIpcHandlers } = await import("../shell/ipc/profiles");
+    const activateGraduatedBootstrapProfile = vi.fn(async ({ profile }: { profile: string }) => ({
+      profile,
+      status: "activated" as const,
+    }));
+    const sender = { id: 42 } as unknown as Electron.WebContents;
+
+    registerProfilesIpcHandlers({ activateGraduatedBootstrapProfile });
+    const handler = ipcMainHandleMock.mock.calls.find(
+      ([channel]) => channel === PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
+    )?.[1] as
+      | ((event: { sender: Electron.WebContents }, request: { profile: string }) => Promise<unknown>)
+      | undefined;
+    if (!handler) {
+      throw new Error("activate-graduated-bootstrap handler was not registered");
+    }
+
+    await expect(handler({ sender }, { profile: "My Work" })).resolves.toEqual({
+      profile: "my-work",
+      status: "activated",
+    });
+    expect(activateGraduatedBootstrapProfile).toHaveBeenCalledWith(
+      { profile: "my-work" },
+      sender,
+    );
+  });
+
+  it("waitForProfileAlive waits for rendererReadyAt when requested and resolves immediately once stamped", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    ensureNamedProfileExists("work", { env });
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    const heartbeat = startProfileRuntimeHeartbeat("work", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { registerBootInfoIpcHandlers } = await import("../shell/ipc/boot-info");
+      registerBootInfoIpcHandlers();
+      const handler = ipcMainHandleMock.mock.calls.find(
+        ([channel]) => channel === APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
+      )?.[1] as
+        | ((
+            event: unknown,
+            request: { profile: string; timeoutMs?: number; waitForRendererReady?: boolean },
+          ) => Promise<{ profile: string; alive: boolean; rendererReady?: boolean; waitedMs: number }>)
+        | undefined;
+      if (!handler) {
+        throw new Error("wait-for-profile-alive handler was not registered");
+      }
+
+      const waitPromise = handler(
+        {},
+        { profile: "work", timeoutMs: 5_000, waitForRendererReady: true },
+      );
+      setTimeout(() => heartbeat.markRendererReady(), 80);
+
+      const response = await waitPromise;
+      expect(response.profile).toBe("work");
+      expect(response.alive).toBe(true);
+      expect(response.rendererReady).toBe(true);
+      expect(response.waitedMs).toBeLessThan(1_500);
+    } finally {
+      heartbeat.stop();
+    }
   });
 });

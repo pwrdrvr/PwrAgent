@@ -1277,4 +1277,175 @@ describe("ACP image storage and session/load replay integration", () => {
       stateDb.close();
     }
   });
+
+  it("does not reload an idle-closed session deleted while its local history is read", async () => {
+    const stateDb = openInMemoryStateDb();
+    const sessionStore = new AcpSessionStore(stateDb);
+    const store = new AcpRolloutStore(path.join(testRoot, "rollouts-idle-delete"));
+    const sessionId = "idle-reopen-delete";
+    let now = 1_795_600_000_000;
+    store.appendUpdate({
+      backendId: "acp:grok",
+      sessionId,
+      receivedAt: now,
+      update: { kind: "pwragent_user_prompt", prompt: "Describe this", turnId: "turn-1" },
+    });
+    sessionStore.upsertSession({
+      backendId: "acp:grok",
+      sessionId,
+      title: "Idle reopen delete",
+      cwd: testRoot,
+      executionMode: "default",
+      status: "idle",
+      hasConversationHistory: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Grok deletes through its own RPC; the idle-closed reopen is shared.
+    // Hold the cold open inside its rollout read, where the event loop runs.
+    let holdRead: PromiseWithResolvers<void> | undefined;
+    const readStarted = Promise.withResolvers<void>();
+    const rolloutStore = {
+      appendUpdate: store.appendUpdate.bind(store),
+      readUpdates: store.readUpdates.bind(store),
+      readUpdatesAsync: async (params: Parameters<AcpRolloutStore["readUpdatesAsync"]>[0]) => {
+        if (holdRead) {
+          readStarted.resolve();
+          await holdRead.promise;
+        }
+        return await store.readUpdatesAsync(params);
+      },
+    };
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, session: { close: true } },
+      },
+    });
+    const methods: string[] = [];
+    const baseRequest = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      methods.push(method);
+      if (method === "session/close" || method === "session/load" || method.endsWith("delete")) return {};
+      return await baseRequest(method, params, timeoutMs);
+    };
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      store: sessionStore,
+      rolloutStore,
+      transport,
+      now: () => now,
+    });
+    try {
+      await client.initialize();
+      const metadata = sessionStore.getSession("acp:grok", sessionId)!;
+      await client.ensureSession(metadata, { suppressTranscriptReplay: true });
+      now += 600_000;
+      await expect(client.closeIdleSessions({ idleMs: 60_000 })).resolves.toEqual([sessionId]);
+
+      holdRead = Promise.withResolvers<void>();
+      const loading = client.loadSession(metadata);
+      await readStarted.promise;
+      await expect(client.deleteSession(sessionId)).resolves.toBe(true);
+      methods.length = 0;
+      holdRead.resolve();
+      await loading;
+
+      expect(methods).not.toContain("session/load");
+    } finally {
+      await client.dispose();
+      stateDb.close();
+    }
+  });
+
+  it("replays an idle-closed session once when two opens overlap its local history read", async () => {
+    const stateDb = openInMemoryStateDb();
+    const sessionStore = new AcpSessionStore(stateDb);
+    const store = new AcpRolloutStore(path.join(testRoot, "rollouts-idle-overlap"));
+    const sessionId = "idle-reopen-overlap";
+    let now = 1_795_600_000_000;
+    store.appendUpdate({
+      backendId: "acp:antigravity",
+      sessionId,
+      receivedAt: now,
+      update: { kind: "pwragent_user_prompt", prompt: "Describe this", turnId: "turn-1" },
+    });
+    sessionStore.upsertSession({
+      backendId: "acp:antigravity",
+      sessionId,
+      title: "Idle reopen overlap",
+      cwd: testRoot,
+      executionMode: "default",
+      status: "idle",
+      hasConversationHistory: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    let holdRead: PromiseWithResolvers<void> | undefined;
+    const rolloutStore = {
+      appendUpdate: store.appendUpdate.bind(store),
+      readUpdates: store.readUpdates.bind(store),
+      readUpdatesAsync: async (params: Parameters<AcpRolloutStore["readUpdatesAsync"]>[0]) => {
+        await holdRead?.promise;
+        return await store.readUpdatesAsync(params);
+      },
+    };
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, session: { close: true } } },
+    });
+    let loadCalls = 0;
+    const baseRequest = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method === "session/close") return {};
+      if (method === "session/load") {
+        loadCalls += 1;
+        const replayTs = 1_795_700_000_000;
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "Describe this" },
+          timestamp: replayTs,
+        });
+        await Promise.resolve();
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "It is a chart." },
+          timestamp: replayTs + 500,
+        });
+        return {};
+      }
+      return await baseRequest(method, params, timeoutMs);
+    };
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      store: sessionStore,
+      rolloutStore,
+      transport,
+      now: () => now,
+    });
+    try {
+      await client.initialize();
+      const metadata = sessionStore.getSession("acp:antigravity", sessionId)!;
+      await client.ensureSession(metadata, { suppressTranscriptReplay: true });
+      now += 600_000;
+      await expect(client.closeIdleSessions({ idleMs: 60_000 })).resolves.toEqual([sessionId]);
+      loadCalls = 0;
+
+      holdRead = Promise.withResolvers<void>();
+      const first = client.loadSession(metadata);
+      const second = client.loadSession(metadata);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      holdRead.resolve();
+
+      for (const replay of await Promise.all([first, second])) {
+        expect(replay.messages.map((message) => [message.role, message.text])).toEqual([
+          ["user", "Describe this"],
+          ["assistant", "It is a chart."],
+        ]);
+      }
+      expect(loadCalls).toBe(1);
+    } finally {
+      await client.dispose();
+      stateDb.close();
+    }
+  });
 });

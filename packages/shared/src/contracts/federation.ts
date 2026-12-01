@@ -202,6 +202,13 @@ export const FEDERATION_CAPABILITIES = [
    * `THREAD_GIT_ACTIONS_CAPABILITY`.
    */
   "thread_git_actions_v1",
+  /**
+   * The owner accepts `answerImages` on `backend.submitServerRequest`: it
+   * resolves each staged blob, keeps it as a thread-owned file, and appends
+   * the path to that question's answers. A viewer offers no screenshots on
+   * an older owner's questions, which would drop them silently.
+   */
+  "questionnaire_answer_images_v1",
 ] as const;
 
 export const FEDERATION_SHUTDOWN_METHOD = "federation/shutdown";

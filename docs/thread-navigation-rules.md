@@ -244,6 +244,13 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     selected sub-threads carried by a selected ancestor's tray) alongside how
     many busy threads stay. Only the selection's first request clears the
     last settle notice, so a refusal stays shown while the rest settle.
+  - Settle, Unsettle, Snooze, and Wake offer Undo after the owner records a
+    change. One selection or project action gets one entry. Undo restores
+    the previous pin, settlement, and still-live snooze only while the owner
+    still has the resulting placement, and preserves any newer read
+    watermark. A project Undo applies only to threads the owner changed.
+    The toast and **Edit → Undo Thread Action** use the same window history.
+    A focused text field keeps its editing Undo.
   - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
     Without both, a peer's rows offer no Settle and its projects draw no
     Settled section. Requests are new `backend.setThreadSettledV1` and
@@ -360,5 +367,7 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Do not report a reply when the operator only attempts it.
 - Call `onUserRepliedToThread` only after `startTurn` or `steerTurn` resolves.
 - Apply the same rule when `useQueuedTurnRelease` sends a queued turn.
+- When a queued dispatch is in flight, refuse a direct start on the same thread.
+- While a direct start is in progress, hold newly dispatchable sends in the queue.
 - If the send fails, keep the thread in Attention.
 - Early reporting would remove a thread for a message that never left the machine.
