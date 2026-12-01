@@ -2,8 +2,8 @@
 // every concurrent filesystem operation in that process.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import fs from "node:fs";
-import { chmod, link, lstat, mkdir, readFile, readlink, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, link, lstat, mkdir, readFile, readlink, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
 import * as tar from "tar";
@@ -60,23 +60,25 @@ assert.equal(headers.get("directory"), 0o2755);
 const open = fs.open;
 const makeDirectory = fs.mkdir;
 const requestedModes: number[] = [];
-fs.open = Object.assign((...args: unknown[]) => {
+fs.open = (...args) => {
   if (typeof args[0] === "string" && args[0].startsWith(`${destination}${path.sep}`) && typeof args[2] === "number") {
     requestedModes.push(args[2]);
   }
-  return Reflect.apply(open, fs, args);
-}, open);
-fs.mkdir = Object.assign((...args: unknown[]) => {
+  return open(...args);
+};
+fs.mkdir = Object.assign((...args: Parameters<typeof makeDirectory>) => {
   if (typeof args[0] === "string" && args[0].startsWith(`${destination}${path.sep}`) && typeof args[1] === "number") {
     requestedModes.push(args[1]);
   }
   return Reflect.apply(makeDirectory, fs, args);
 }, makeDirectory);
+syncBuiltinESMExports();
 try {
   await importWorkspaceArchive(destination, staging, archive);
 } finally {
   fs.open = open;
   fs.mkdir = makeDirectory;
+  syncBuiltinESMExports();
 }
 assert.ok(requestedModes.includes(0o755), "Observed executable creation mode");
 assert.ok(requestedModes.includes(0o644), "Observed regular file creation mode");
