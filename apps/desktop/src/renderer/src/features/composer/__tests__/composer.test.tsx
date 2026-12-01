@@ -19,6 +19,8 @@ import {
 } from "../../../test/access-picker";
 import * as composerMentionSources from "../useComposerMentionSources";
 import { buildThreadComposerScopeKey } from "../useComposerDraftStore";
+import { buildLaunchpadComposerScopeKey, buildStartingLaunchpadComposerScopeKey } from "../launchpad-composer-scope";
+import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client";
 import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
@@ -1165,6 +1167,37 @@ describe("Composer", () => {
       { type: "text", text: "Read [@notes](/repo/notes.txt)" },
     ]));
     expect(screen.getByLabelText("New thread")).toHaveValue("Keep this follow-up");
+  });
+
+  it.each(["", "Follow-up"])("recovers a refused first prompt in Reply with follow-up %j", async (followUp) => {
+    const { result: { current: store } } = renderHook(useComposerDraftStore);
+    const launchpad = createRetargetingLaunchpad(retargetingPwrSnap, "First message");
+    const thread: NavigationThreadSummary = {
+      id: "materialized", source: "codex", title: "First message", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: true },
+    };
+    const source = buildLaunchpadComposerScopeKey(launchpad.directoryKey);
+    const starting = buildStartingLaunchpadComposerScopeKey("starting-1", launchpad.directoryKey);
+    const target = buildThreadComposerScopeKey(thread.source, thread.id);
+    const response = createDeferred<void>();
+    const onMaterializeLaunchpad = vi.fn(() => response.promise);
+    const props = { backends: [backendSummary("codex")], draftStore: store, skills: [] };
+    const view = render(<Composer {...props} directory={retargetingPwrSnap}
+      launchpad={launchpad} onMaterializeLaunchpad={onMaterializeLaunchpad} />);
+    await clickButton("Start thread");
+    expect(onMaterializeLaunchpad).toHaveBeenCalledOnce();
+    view.rerender(<Composer {...props} directory={retargetingPwrSnap} launchpad={launchpad}
+      launchpadComposerScopeKey={starting} launchpadMaterializing />);
+    if (followUp) fireEvent.change(screen.getByLabelText("New thread"), { target: { value: followUp } });
+    act(() => handoffLaunchpadComposer(store, starting, thread));
+    view.rerender(<Composer {...props} thread={thread} />);
+    await act(async () => { response.reject(new LaunchpadFirstTurnError("First turn refused", target)); });
+    expect(screen.getByLabelText("Reply")).toHaveValue(followUp || "First message");
+    expect(store.get(target)?.draft).toBe(followUp || "First message");
+    expect(store.popDraft(target)?.draft).toBe(followUp ? "First message" : undefined);
+    expect(store.getDraftScopeKeys()).toEqual([target]);
+    expect(store.get(source)).toBeUndefined();
+    expect(store.get(starting)).toBeUndefined();
   });
 
   it("keeps the focused editor when its launchpad becomes the thread", async () => {

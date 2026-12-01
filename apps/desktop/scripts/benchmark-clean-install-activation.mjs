@@ -429,6 +429,7 @@ async function runPwrAgentReadyProvider() {
   try {
     const t0 = performance.now();
     app = await electron.launch({
+      executablePath: pwragentElectronBinary,
       args: [desktopRoot, `--user-data-dir=${userDataDir}`, "--use-mock-keychain"],
       cwd: desktopRoot,
       env: { ...env, PWRAGENT_E2E_MAIN_PROCESS_TIMING: "1" },
@@ -486,9 +487,9 @@ async function runPwrAgentReadyProvider() {
     const t1PromptFrameMs = await measurePromptFrame(page, ".launchpad-submitted-message, .transcript-message--user", "Read README.md in the current directory");
     await page.getByRole("textbox", { name: "Reply" }).waitFor({ state: "visible", timeout: 30_000 });
     const t1ReplyVisibleMs = Math.round(performance.now() - t1SendStart);
-    const t1Phases = await readSendPhases(app);
     const t1Turn = await waitForTranscriptToken(page, "BENCH-ALPHA-742");
     const t1EndToEndMs = Math.round(performance.now() - t1SendStart);
+    const t1Phases = await readSendPhases(app);
 
     // Thread 2 in an isolated Git worktree
     await launchpadBtn.click({ force: true });
@@ -503,9 +504,9 @@ async function runPwrAgentReadyProvider() {
     const t2PromptFrameMs = await measurePromptFrame(page, ".launchpad-submitted-message, .transcript-message--user", "Read src/math.ts in the current directory");
     await page.getByRole("textbox", { name: "Reply" }).waitFor({ state: "visible", timeout: 30_000 });
     const t2ReplyVisibleMs = Math.round(performance.now() - t2SendStart);
-    const t2Phases = await readSendPhases(app);
     const t2Turn = await waitForTranscriptToken(page, "sumPair");
     const t2EndToEndMs = Math.round(performance.now() - t2SendStart);
+    const t2Phases = await readSendPhases(app);
 
     const worktreeCount = countWorktrees(repoDir);
     if (worktreeCount !== 2) throw new Error(`Expected two worktrees, found ${worktreeCount}`);

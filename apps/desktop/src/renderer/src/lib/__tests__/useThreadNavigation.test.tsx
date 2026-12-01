@@ -1,3 +1,4 @@
+import { buildThreadComposerScopeKey } from "../../features/composer/useComposerDraftStore";
 import { navigationQueryFixture } from "../../test/navigation-query-fixture";
 import { threadSummaryIdentityKey } from "../federated-thread-events";
 import "@testing-library/jest-dom/vitest";
@@ -7287,7 +7288,7 @@ describe("useThreadNavigation", () => {
 
     await act(async () => {
       const launch = result.current.materializeDirectoryLaunchpad(directoryKey, input);
-      await expect(launch).rejects.toThrow(message);
+      await expect(launch).rejects.toMatchObject({ message, composerScopeKey: buildThreadComposerScopeKey("codex", threadId) });
     });
 
     expect(markThreadSeen).not.toHaveBeenCalledWith(expect.objectContaining({ threadId }));

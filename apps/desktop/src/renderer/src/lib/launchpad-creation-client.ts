@@ -6,7 +6,11 @@ import type {
 import type { DesktopApi } from "./desktop-api";
 
 export class LaunchpadStartupCancelledError extends Error {}
-export class LaunchpadFirstTurnError extends Error {}
+export class LaunchpadFirstTurnError extends Error {
+  constructor(message: string, readonly composerScopeKey: string) {
+    super(message);
+  }
+}
 
 /** Keep the RPC unlimited; snapshots recover dropped notifications/responses. */
 export async function materializeObservableLaunchpad(params: {

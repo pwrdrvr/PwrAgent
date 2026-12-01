@@ -16,77 +16,65 @@ describe("launchpad creation operations", () => {
     await expect(operations.run(request, "other", work)).resolves.toEqual(result);
   });
 
-  it("deduplicates creation and recovers its final response after a reconnect", async () => {
+  it.each([
+    { name: "accepted", response: { ...result, turnId: "accepted-turn" } },
+    { name: "refused", response: { ...result, turnStartFailure: { phase: "turn" as const, message: "provider refused" } } },
+  ])("retains the created thread and its $name first turn for duplicates and reconnects", async ({ response }) => {
     const operations = new LaunchpadCreationOperations();
-    let finish!: () => void;
-    const gate = new Promise<void>((resolve) => { finish = resolve; });
-    const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
-      await gate;
+    const dispatch = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    const work = vi.fn((operation: LaunchpadCreationOperation) => {
       operation.commit();
-      return result;
+      return dispatch.promise;
     });
     const first = operations.run(request, "viewer", work);
-    const second = operations.run(request, "viewer", work);
-    expect(first).toBe(second);
-    finish();
-    await first;
-    const snapshot = operations.manage({ operationId: request.operationId, action: "read" }, "viewer");
-    expect(snapshot.operation).toMatchObject({ phase: "completed", result, submittedAt: 1_000 });
+    const duplicate = operations.run(request, "viewer", work);
+    expect(first).toBe(duplicate);
+    const read = () => operations.manage({ operationId: request.operationId, action: "read" }, "viewer").operation;
+    expect(read()).toMatchObject({ phase: "dispatching", cancellable: false });
+    expect(read()?.result).toBeUndefined();
+    dispatch.resolve(response);
+    await expect(Promise.all([first, duplicate])).resolves.toEqual([response, response]);
+    expect(read()).toMatchObject({ phase: "completed", submittedAt: 1_000 });
+    expect(read()?.result).toEqual(response);
     expect(work).toHaveBeenCalledOnce();
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }, "viewer").cancellationAccepted).toBe(false);
   });
 
-  it.each(["accept", "refuse", "cancel"] as const)(
-    "exposes one terminal result for duplicate submits when the backend will %s",
-    async (outcome) => {
-      const operations = new LaunchpadCreationOperations();
-      const ready = Promise.withResolvers<void>();
-      const backend = Promise.withResolvers<void>();
-      const dispatch = vi.fn(() => backend.promise);
-      const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
-        await ready.promise;
-        operation.commit();
-        await dispatch();
-        return { ...result, turnId: "accepted" };
-      });
-      const first = operations.run(request, undefined, work);
-      const duplicate = operations.run(request, undefined, work);
-      const settled = Promise.allSettled([first, duplicate]);
-      const status = () => operations.manage({ operationId: request.operationId, action: "read" }).operation;
-      expect(status()?.result).toBeUndefined();
-      if (outcome === "cancel") operations.manage({ operationId: request.operationId, action: "cancel" });
-      ready.resolve();
-      await Promise.resolve();
-      if (outcome !== "cancel") {
-        expect(status()).toMatchObject({ phase: "dispatching", cancellable: false });
-        expect(status()?.result).toBeUndefined();
-      }
-      if (outcome === "refuse") backend.reject(new Error("provider refused"));
-      else backend.resolve();
-      const results = await settled;
-      expect(work).toHaveBeenCalledOnce();
-      expect(dispatch).toHaveBeenCalledTimes(outcome === "cancel" ? 0 : 1);
-      expect(results[0]).toEqual(results[1]);
-      expect(status()?.phase).toBe({ accept: "completed", refuse: "failed", cancel: "cancelled" }[outcome]);
-      expect(status()?.result?.turnId).toBe(outcome === "accept" ? "accepted" : undefined);
-    },
-  );
+  it("shares a creation error without publishing a created thread", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const creation = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();
+    const work = vi.fn(() => creation.promise);
+    const first = operations.run(request, undefined, work);
+    const duplicate = operations.run(request, undefined, work);
+    const error = new Error("thread creation failed");
+    creation.reject(error);
+    await expect(Promise.allSettled([first, duplicate])).resolves.toEqual([
+      { status: "rejected", reason: error }, { status: "rejected", reason: error },
+    ]);
+    const snapshot = operations.manage({ operationId: request.operationId, action: "read" }).operation;
+    expect(snapshot?.phase).toBe("failed");
+    expect(snapshot?.result).toBeUndefined();
+    expect(work).toHaveBeenCalledOnce();
+  });
 
   it("cancels before the dispatch gate but refuses cancellation after it", async () => {
     const operations = new LaunchpadCreationOperations();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const turn = vi.fn();
-    const running = operations.run(request, undefined, async (operation) => {
+    const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
       await gate;
       operation.commit();
       turn();
       return result;
     });
+    const running = operations.run(request, undefined, work);
+    expect(operations.run(request, undefined, work)).toBe(running);
     const rejected = expect(running).rejects.toBeInstanceOf(LaunchpadCreationCancelledError);
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }).cancellationAccepted).toBe(true);
     release();
     await rejected;
     expect(turn).not.toHaveBeenCalled();
+    expect(operations.manage({ operationId: request.operationId, action: "read" }).operation?.phase).toBe("cancelled");
   });
 });

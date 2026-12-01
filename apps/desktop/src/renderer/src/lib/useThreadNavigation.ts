@@ -43,7 +43,7 @@ import { readNavigationArchiveGroup, type NavigationArchiveMember } from "./navi
 import { useNavigationLaunchpadConfiguration } from "./useNavigationLaunchpadConfiguration";
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { isLensCollectionId, projectDisclosedNavigationParents } from "./navigation-window-demand";
-import type { ComposerDraftStore } from "../features/composer/useComposerDraftStore";
+import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
   buildLaunchpadComposerScopeKey,
@@ -9550,7 +9550,8 @@ export function useThreadNavigation(
         const firstTurnFailure = skillProfileFailure ?? response.turnStartFailure;
         if (firstTurnFailure) {
           // Keep the created thread selected and return the unsent draft to its composer.
-          throw new LaunchpadFirstTurnError(firstTurnFailure.message);
+          throw new LaunchpadFirstTurnError(firstTurnFailure.message,
+            buildThreadComposerScopeKey(response.backend, response.threadId, federationTarget));
         }
       } finally {
         const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
