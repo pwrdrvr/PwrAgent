@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { BackendSummary, StartupProviderRefreshStatus } from "@pwragent/shared/contracts/backend";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -45,6 +45,7 @@ export function usePostOnboardingLaunchpad(params: {
   navigation: PostOnboardingLaunchpadNavigation;
   backendSummaries: {
     backends: BackendSummary[];
+    startupProviderRefreshState?: StartupProviderRefreshStatus["state"];
     error?: string;
     loaded: boolean;
   };
@@ -224,6 +225,21 @@ export function usePostOnboardingLaunchpad(params: {
       return;
     }
 
+    // Only auto-open while the window is still on its startup view.
+    const canOpenLanding = !navigation.selectedThreadKey && mainView === "thread";
+    if (canOpenLanding && startupBackend.kind !== "codex") {
+      // Codex can still become the preferred backend. Claude can already
+      // serve restored threads, but the startup refresh can still replace
+      // its fallback model aliases with the gateway's catalog.
+      const codexPending = backendSummaries.backends.some((backend) =>
+        backend.kind === "codex" && backend.discoveryPending,
+      );
+      if (codexPending
+        || (startupBackend.kind === "claude" && backendSummaries.startupProviderRefreshState === "checking")) {
+        return;
+      }
+    }
+
     // A provider that showed up late clears the notice it caused.
     dismissAppNotice(NO_STARTUP_BACKEND_NOTICE_ID);
     setNoAgentLanding(null);
@@ -232,7 +248,7 @@ export function usePostOnboardingLaunchpad(params: {
     // notice sends operators into Settings to fix exactly this, so a provider
     // appearing while they are mid-edit there must not navigate away from the
     // pane that repaired it.
-    if (navigation.selectedThreadKey || mainView !== "thread") {
+    if (!canOpenLanding) {
       return;
     }
     const landingDirectory = selectStartupLandingDirectory(navigation.directories);
@@ -245,6 +261,7 @@ export function usePostOnboardingLaunchpad(params: {
     backendSummaries.backends,
     backendSummaries.error,
     backendSummaries.loaded,
+    backendSummaries.startupProviderRefreshState,
     desktopApi,
     dismissAppNotice,
     hasAnyThreads,

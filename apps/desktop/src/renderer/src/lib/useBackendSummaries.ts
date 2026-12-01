@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { BackendSummary, StartupProviderRefreshStatus } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "./desktop-api";
 import { federationTargetsEqual } from "./federated-thread-events";
 
 type BackendSummaryData = {
   backends: BackendSummary[];
+  startupProviderRefreshState?: StartupProviderRefreshStatus["state"];
   error?: string;
   loaded: boolean;
+};
+
+type BackendSummarySnapshot = BackendSummaryData & {
+  source?: FederationTarget;
+  backendsJson?: string;
 };
 
 type BackendSummaryState = BackendSummaryData & {
@@ -68,9 +74,14 @@ export function useBackendSummaries(
   const enabled = options.enabled ?? true;
   const federationTarget = options.federationTarget;
   const suspended = options.suspended ?? false;
-  const [state, setState] = useState<BackendSummaryData & { source?: FederationTarget }>(PENDING_SUMMARIES);
+  const [state, setState] = useState<BackendSummarySnapshot>(PENDING_SUMMARIES);
   const stateRef = useRef(state);
-  stateRef.current = state;
+  // Keep the latest accepted snapshot available to overlapping reads even
+  // while React batches their renders.
+  const setSnapshot = useCallback((next: BackendSummarySnapshot) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
   const requestContext = useRef({ enabled, suspended, federationTarget });
   requestContext.current = { enabled, suspended, federationTarget };
   const quotaRequests = useRef(new Set<string | undefined>());
@@ -80,15 +91,13 @@ export function useBackendSummaries(
   // resolve in either order. Each response says when main assembled it, and
   // only a newer one replaces what is shown, so a value never steps back.
   const appliedRef = useRef<{ source: FederationTarget | undefined; fetchedAt: number } | undefined>(undefined);
-  // The shown list as JSON, kept so each response is serialized only once.
-  const shownJsonRef = useRef<string | undefined>(undefined);
 
   const readSummaries = useCallback(async (
     refreshRateLimits = false,
     refreshAntigravityQuota = false,
   ): Promise<BackendSummary[]> => {
     if (!enabled) {
-      setState({ ...PENDING_SUMMARIES, source: federationTarget });
+      setSnapshot({ ...PENDING_SUMMARIES, source: federationTarget });
       return [];
     }
 
@@ -99,7 +108,7 @@ export function useBackendSummaries(
     }
 
     if (!desktopApi?.listBackends) {
-      setState({
+      setSnapshot({
         backends: [],
         error: undefined,
         loaded: true,
@@ -135,26 +144,29 @@ export function useBackendSummaries(
       if (typeof response.fetchedAt === "number") {
         appliedRef.current = { source: federationTarget, fetchedAt: response.fetchedAt };
       }
-      // Most refreshes find nothing new. Keep the same objects so nothing
-      // that reads them renders again.
+      // Reuse identical backend rows when only the refresh state changed.
+      // The fingerprint and the rows belong to the same accepted snapshot.
       const current = stateRef.current;
-      const responseJson = JSON.stringify(response.backends);
-      if (
+      const backendsJson = JSON.stringify(response.backends);
+      const sameBackends =
         current.loaded
         && current.error === undefined
-        && sameSource
-        && shownJsonRef.current === responseJson
-      ) {
+        && federationTargetsEqual(current.source, federationTarget)
+        && current.backendsJson === backendsJson;
+      const startupProviderRefreshState = response.providerRefresh?.state;
+      if (sameBackends && current.startupProviderRefreshState === startupProviderRefreshState) {
         return current.backends;
       }
-      shownJsonRef.current = responseJson;
-      setState({
-        backends: response.backends,
+      const backends = sameBackends ? current.backends : response.backends;
+      setSnapshot({
+        backends,
+        backendsJson,
+        startupProviderRefreshState,
         error: undefined,
         loaded: true,
         source: federationTarget,
       });
-      return response.backends;
+      return backends;
     } catch (error) {
       // Failures have no assembly timestamp. Keep a snapshot from this owner
       // if it was accepted while this read was pending.
@@ -163,15 +175,18 @@ export function useBackendSummaries(
         && federationTargetsEqual(applied.source, federationTarget))) {
         return cachedBackends();
       }
-      setState({
+      setSnapshot({
         backends: refreshRateLimits || refreshAntigravityQuota ? cachedBackends() : [],
+        startupProviderRefreshState: federationTargetsEqual(stateRef.current.source, federationTarget)
+          ? stateRef.current.startupProviderRefreshState
+          : undefined,
         error: error instanceof Error ? error.message : String(error),
         loaded: true,
         source: federationTarget,
       });
       return [];
     }
-  }, [desktopApi, enabled, federationTarget, suspended]);
+  }, [desktopApi, enabled, federationTarget, setSnapshot, suspended]);
 
   const refresh = useCallback(() => readSummaries(), [readSummaries]);
   const refreshRateLimits = useCallback(
@@ -290,6 +305,7 @@ export function useBackendSummaries(
   const shown = federationTargetsEqual(state.source, federationTarget) ? state : PENDING_SUMMARIES;
   return {
     backends: shown.backends,
+    startupProviderRefreshState: shown.startupProviderRefreshState,
     error: shown.error,
     loaded: shown.loaded,
     refreshRateLimits,
