@@ -78,6 +78,27 @@ export type MessagingTodoDraftConfig = {
   fullAccessConfirmedByActorId?: string;
 };
 
+export type MessagingTodoLaunchStatus = "starting" | "failed" | "unknown";
+
+export type MessagingTodoLaunchRecord = {
+  todoId: string;
+  title: string;
+  status: MessagingTodoLaunchStatus;
+  operationId: string;
+  startedAt: number;
+  actorId: string;
+  error?: string;
+  reconciledOpen?: boolean;
+  todoSnapshot?: ThreadTodo;
+};
+
+export type MessagingTodoCompletedLaunchSummary = {
+  todoId: string;
+  title: string;
+  startedThreadLabel?: string;
+  completedAt: number;
+};
+
 export type MessagingTodoNavigatorState = {
   selectedTodoId?: string;
   selectedIndex: number;
@@ -128,24 +149,61 @@ export function createEmptyTodoNavigatorState(): MessagingTodoNavigatorState {
 }
 
 /**
+ * Filter open to-dos to those currently actionable in the navigator. Cards with
+ * an active in-flight `starting` launch are excluded so pending counts and
+ * pagination advance immediately while startup runs in the background. Cards
+ * in `failed` or `unknown` state stay actionable for retry or reconciliation.
+ */
+export function filterActionableTodos(
+  openTodos: readonly ThreadTodo[],
+  launchesByTodoId?: ReadonlyMap<string, MessagingTodoLaunchRecord>,
+): ThreadTodo[] {
+  if (!launchesByTodoId || launchesByTodoId.size === 0) {
+    return [...openTodos];
+  }
+  return openTodos.filter(
+    (todo) => launchesByTodoId.get(todo.id)?.status !== "starting",
+  );
+}
+
+export function startingLaunchesList(
+  launchesByTodoId?: ReadonlyMap<string, MessagingTodoLaunchRecord>,
+): MessagingTodoLaunchRecord[] {
+  if (!launchesByTodoId || launchesByTodoId.size === 0) {
+    return [];
+  }
+  const starting: MessagingTodoLaunchRecord[] = [];
+  for (const launch of launchesByTodoId.values()) {
+    if (launch.status === "starting") {
+      starting.push(launch);
+    }
+  }
+  return starting.sort((a, b) => a.startedAt - b.startedAt);
+}
+
+/**
  * Reconcile the navigator's selected card and draft map against a fresh list
- * of open to-dos for the bound thread. Keeps the operator's currently viewed
- * card stable across concurrent additions/updates/removals of other cards.
+ * of actionable open to-dos for the bound thread. Keeps the operator's currently
+ * viewed card stable across concurrent additions/updates/removals of other cards.
  */
 export function reconcileTodoNavigatorSelection(
   state: MessagingTodoNavigatorState,
   openTodos: readonly ThreadTodo[],
+  preservedDraftIds?: ReadonlySet<string>,
 ): MessagingTodoNavigatorState {
-  if (openTodos.length === 0) {
-    return createEmptyTodoNavigatorState();
-  }
-
   const openIds = new Set(openTodos.map((todo) => todo.id));
   const draftsByTodoId: Record<string, MessagingTodoDraftConfig> = {};
   for (const [todoId, draft] of Object.entries(state.draftsByTodoId)) {
-    if (openIds.has(todoId)) {
+    if (openIds.has(todoId) || preservedDraftIds?.has(todoId)) {
       draftsByTodoId[todoId] = draft;
     }
+  }
+
+  if (openTodos.length === 0) {
+    return {
+      ...createEmptyTodoNavigatorState(),
+      draftsByTodoId,
+    };
   }
 
   if (state.selectedTodoId) {
@@ -184,8 +242,9 @@ export function stepTodoNavigator(
   state: MessagingTodoNavigatorState,
   openTodos: readonly ThreadTodo[],
   direction: "prev" | "next",
+  preservedDraftIds?: ReadonlySet<string>,
 ): MessagingTodoNavigatorState {
-  const reconciled = reconcileTodoNavigatorSelection(state, openTodos);
+  const reconciled = reconcileTodoNavigatorSelection(state, openTodos, preservedDraftIds);
   if (openTodos.length === 0) {
     return reconciled;
   }
@@ -204,8 +263,9 @@ export function selectTodoInNavigator(
   state: MessagingTodoNavigatorState,
   openTodos: readonly ThreadTodo[],
   todoId: string,
+  preservedDraftIds?: ReadonlySet<string>,
 ): MessagingTodoNavigatorState {
-  const reconciled = reconcileTodoNavigatorSelection(state, openTodos);
+  const reconciled = reconcileTodoNavigatorSelection(state, openTodos, preservedDraftIds);
   const index = openTodos.findIndex((todo) => todo.id === todoId);
   if (index === -1) {
     return reconciled;
@@ -410,6 +470,11 @@ export function buildTodoNavigatorIntent(params: {
   index: number;
   total: number;
   draft?: MessagingTodoDraftConfig;
+  launchState?: MessagingTodoLaunchRecord;
+  startingLaunches?: readonly MessagingTodoLaunchRecord[];
+  justStartedTodoId?: string;
+  justStartedTitle?: string;
+  recentCompleted?: readonly MessagingTodoCompletedLaunchSummary[];
   destinationBackendSummary?: BackendSummary;
   availableBackends?: readonly BackendSummary[];
   machineTargets?: readonly MessagingTodoMachineTarget[];
@@ -419,7 +484,7 @@ export function buildTodoNavigatorIntent(params: {
   capabilityProfile?: MessagingCapabilityProfile;
   createdAt: number;
 }): MessagingStatusIntent {
-  const { todo, index, total, binding } = params;
+  const { todo, index, total, binding, launchState } = params;
   const blocking = threadTodoBlockingItems(todo);
   const ownerInstanceId = binding.federatedThread?.target.scope === "remote"
     ? binding.federatedThread.target.instanceId
@@ -488,10 +553,38 @@ export function buildTodoNavigatorIntent(params: {
     || Boolean(ownerInstanceId)
     || Boolean(startConfig?.otherMachine);
 
-  const lines: string[] = [
-    `To-do ${index + 1} of ${total} · ${todoActionKindLabel(todo.action)}`,
-    todo.title,
-  ];
+  const startingLaunches = params.startingLaunches ?? [];
+  const startingCount = startingLaunches.length;
+  const lines: string[] = [];
+  if (params.justStartedTitle) {
+    lines.push(`Starting thread: ${params.justStartedTitle}`);
+  }
+  lines.push(
+    startingCount > 0
+      ? `To-do ${index + 1} of ${total} pending (${startingCount} starting) · ${todoActionKindLabel(todo.action)}`
+      : `To-do ${index + 1} of ${total} · ${todoActionKindLabel(todo.action)}`,
+  );
+  if (startingCount > 0) {
+    const otherStarting = params.justStartedTodoId
+      ? startingLaunches.filter((entry) => entry.todoId !== params.justStartedTodoId)
+      : params.justStartedTitle
+        ? startingLaunches.filter((entry) => entry.title !== params.justStartedTitle)
+        : startingLaunches;
+    if (otherStarting.length > 0) {
+      const shown = otherStarting.slice(0, 3).map((entry) => truncateTodoText(entry.title, 60));
+      const overflow = otherStarting.length > shown.length
+        ? ` (+${otherStarting.length - shown.length} more)`
+        : "";
+      lines.push(`Starting: ${shown.join(", ")}${overflow}`);
+    }
+  }
+  if (params.recentCompleted && params.recentCompleted.length > 0) {
+    for (const completed of params.recentCompleted.slice(-2)) {
+      const suffix = completed.startedThreadLabel ? ` (${completed.startedThreadLabel})` : "";
+      lines.push(`Started: ${truncateTodoText(completed.title, 60)}${suffix}`);
+    }
+  }
+  lines.push(todo.title);
   if (todo.detail?.trim()) {
     lines.push(truncateTodoText(todo.detail.trim(), TODO_DETAIL_MAX_LENGTH));
   }
@@ -553,8 +646,21 @@ export function buildTodoNavigatorIntent(params: {
       }.`,
     );
   }
-  if (todo.error) {
-    lines.push(`Last error: ${truncateTodoText(todo.error, 200)}`);
+  if (launchState?.status === "unknown") {
+    lines.push(
+      `Start outcome unknown: ${truncateTodoText(
+        launchState.error ?? "Could not confirm whether the thread started.",
+        200,
+      )}`,
+    );
+    lines.push("Check status before retrying to avoid creating a duplicate thread.");
+  } else {
+    const errorText = todo.error ?? (launchState?.status === "failed" ? launchState.error : undefined);
+    if (errorText) {
+      lines.push(`Last error: ${truncateTodoText(errorText, 200)}`);
+    } else if (launchState?.reconciledOpen) {
+      lines.push("Status checked: no started thread recorded. Safe to retry.");
+    }
   }
 
   const actions = buildTodoNavigatorActions({
@@ -562,6 +668,7 @@ export function buildTodoNavigatorIntent(params: {
     index,
     total,
     blockingCount: blocking.length,
+    launchState,
     startConfig,
     providerDisplayLabel,
     effectiveSpeed,
@@ -583,6 +690,7 @@ export function buildTodoNavigatorIntent(params: {
     delivery: canEditInPlace
       ? {
           mode: binding.todoSurface ? "update" : "present",
+          ...(binding.todoSurface ? { replaceMarkup: true } : {}),
           fallback: "present_new",
           pin: binding.pinnedTodoSurface ? undefined : true,
         }
@@ -602,6 +710,7 @@ function buildTodoNavigatorActions(params: {
   index: number;
   total: number;
   blockingCount: number;
+  launchState?: MessagingTodoLaunchRecord;
   startConfig?: MessagingResolvedTodoStartConfig;
   providerDisplayLabel?: string;
   effectiveSpeed?: CodexSpeed;
@@ -613,14 +722,24 @@ function buildTodoNavigatorActions(params: {
   mergeMethods?: ThreadTodoMergeMethodPreferences;
   capabilityProfile?: MessagingCapabilityProfile;
 }): MessagingSurfaceAction[] {
-  const { todo, index, total, startConfig } = params;
+  const { todo, index, total, startConfig, launchState } = params;
   const baseValue = { todoId: todo.id };
   const actions: MessagingSurfaceAction[] = [];
+  const isUnknownOutcome = launchState?.status === "unknown";
 
-  // Primary dispatch / completion action (highest priority). Omit while blocked
+  // Primary dispatch / completion / reconcile action (highest priority). Omit while blocked
   // so no provider silently filters out a disabled action after it consumes a slot.
-  if (todo.action && params.blockingCount === 0) {
-    const primary = primaryDispatchAction(todo, params.mergeMethods);
+  if (isUnknownOutcome && todo.action?.type === "start_thread") {
+    actions.push({
+      id: "todo:reconcile:start_thread",
+      label: "Check status",
+      style: "primary",
+      fallbackText: "check status",
+      priority: 1,
+      value: baseValue,
+    });
+  } else if (todo.action && params.blockingCount === 0) {
+    const primary = primaryDispatchAction(todo, params.mergeMethods, launchState);
     actions.push({
       ...primary,
       style: "primary",
@@ -671,8 +790,8 @@ function buildTodoNavigatorActions(params: {
     value: baseValue,
   });
 
-  // Pre-dispatch configuration controls for start_thread cards.
-  if (startConfig) {
+  // Pre-dispatch configuration controls for start_thread cards (omitted while outcome is unknown).
+  if (startConfig && !isUnknownOutcome) {
     actions.push({
       id: "todo:config:model",
       label: "Model",
@@ -765,18 +884,25 @@ function buildTodoNavigatorActions(params: {
 function primaryDispatchAction(
   todo: ThreadTodo,
   mergeMethods?: ThreadTodoMergeMethodPreferences,
+  launchState?: MessagingTodoLaunchRecord,
 ): { id: string; label: string; fallbackText: string } {
   const action = todo.action;
   if (!action) {
     return { id: "todo:done", label: "Mark done", fallbackText: "done" };
   }
   switch (action.type) {
-    case "start_thread":
+    case "start_thread": {
+      const isRetry = Boolean(
+        todo.error
+        || launchState?.status === "failed"
+        || launchState?.reconciledOpen,
+      );
       return {
         id: "todo:dispatch:start_thread",
-        label: "Start thread",
-        fallbackText: "start",
+        label: isRetry ? "Retry start" : "Start thread",
+        fallbackText: isRetry ? "retry" : "start",
       };
+    }
     case "send_message":
       return {
         id: "todo:dispatch:send_message",
@@ -1170,11 +1296,62 @@ export function buildTodoFullAccessConfirmIntent(params: {
   };
 }
 
+export function buildTodoStartingText(params: {
+  startedTitle: string;
+  otherStartingTitles?: readonly string[];
+}): string {
+  const lines = [`Starting thread: ${params.startedTitle}`];
+  const others = (params.otherStartingTitles ?? []).filter(
+    (title) => title.trim().length > 0,
+  );
+  if (others.length > 0) {
+    const shown = others.slice(0, 3).map((title) => truncateTodoText(title, 60));
+    const overflow = others.length > shown.length
+      ? ` (+${others.length - shown.length} more)`
+      : "";
+    lines.push(`Also starting: ${shown.join(", ")}${overflow}`);
+  }
+  return lines.join("\n");
+}
+
+export function buildTodoStartingIntent(params: {
+  id: string;
+  binding: MessagingBindingRecord;
+  createdAt: number;
+  text: string;
+  mode: "update" | "present";
+  targetSurface?: MessagingBindingRecord["todoSurface"];
+}): MessagingStatusIntent {
+  return {
+    id: params.id,
+    kind: "status",
+    bindingId: params.binding.id,
+    createdAt: params.createdAt,
+    delivery: params.mode === "update"
+      ? {
+          mode: "update",
+          replaceMarkup: true,
+          fallback: "fail",
+        }
+      : {
+          mode: "present",
+          fallback: "present_new",
+        },
+    targetSurface: params.mode === "update"
+      ? (params.targetSurface ?? params.binding.todoSurface ?? params.binding.pinnedTodoSurface)
+      : undefined,
+    status: "working",
+    text: params.text,
+    actions: [],
+  };
+}
+
 export function buildTodoRetiredIntent(params: {
   id: string;
   binding: MessagingBindingRecord;
   createdAt: number;
   text?: string;
+  targetSurface?: MessagingBindingRecord["todoSurface"];
 }): MessagingStatusIntent {
   return {
     id: params.id,
@@ -1186,7 +1363,7 @@ export function buildTodoRetiredIntent(params: {
       replaceMarkup: true,
       fallback: "fail",
     },
-    targetSurface: params.binding.todoSurface ?? params.binding.pinnedTodoSurface,
+    targetSurface: params.targetSurface ?? params.binding.todoSurface ?? params.binding.pinnedTodoSurface,
     status: "idle",
     text: params.text ?? "To-dos: all open to-dos resolved.",
     actions: [],
