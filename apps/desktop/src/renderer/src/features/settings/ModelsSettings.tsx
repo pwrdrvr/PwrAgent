@@ -83,13 +83,16 @@ import {
   CodexSetupChecklist,
 } from "./HarnessSetupPanels";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
-import type { AntigravityComplianceUpdate } from "./AntigravitySetup";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
-import type { ProviderAutomationPolicyTable } from "@pwragent/shared/provider-automation-policy";
+import type {
+  ProviderAutomationGlobalDefaultMode,
+  ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import {
+  AgentDispatchDefaultsSettings,
   ProviderAutomationPolicySettings,
   type ProviderAutomationPolicyExtensionRenderer,
 } from "./ProviderAutomationPolicySettings";
@@ -229,15 +232,15 @@ export function ModelsSettings(props: {
   onSaveUsageAccountGroups?: (groups: Record<string, string>) => Promise<unknown>;
   /** Persist a provider screen's Auto-compaction rules (every saved rule). */
   onSaveAutoCompaction?: (rules: DesktopAutoCompactionRule[]) => Promise<boolean>;
+  /** Persist the global default Agent dispatch policy. */
+  onSaveProviderAutomationDefault?: (
+    mode: ProviderAutomationGlobalDefaultMode,
+  ) => Promise<boolean>;
   /** Persist the per-provider automated invocation policy table. */
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
   ) => Promise<boolean>;
-  /** Persist Antigravity's automated-invocation attestation and override state. */
-  onSaveAntigravityCompliance?: (
-    update: AntigravityComplianceUpdate,
-  ) => Promise<boolean>;
-  /** Optional provider-specific automation policy extension slot (used by PWR-271). */
+  /** Optional provider-specific automation policy extension slot. */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
@@ -926,6 +929,7 @@ export function ModelsSettings(props: {
           <ProviderAutomationPolicySettings
             backendId="claude"
             providerLabel="Claude"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
             policies={props.snapshot.models.providerAutomationPolicies ?? {}}
             status={props.snapshot.models.providerAutomationStatus?.claude}
             saving={props.saving}
@@ -996,6 +1000,7 @@ export function ModelsSettings(props: {
           <ProviderAutomationPolicySettings
             backendId="codex"
             providerLabel="Codex"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
             policies={props.snapshot.models.providerAutomationPolicies ?? {}}
             status={props.snapshot.models.providerAutomationStatus?.codex}
             saving={props.saving}
@@ -1066,7 +1071,6 @@ export function ModelsSettings(props: {
           saving={props.saving}
           snapshot={props.snapshot}
           onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
-          onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
           renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
@@ -1140,6 +1144,18 @@ export function ModelsSettings(props: {
         onSaveMigrations={props.onSaveProviderThreadMigrations}
         onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
       />
+
+      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
+        <AgentDispatchDefaultsSettings
+          globalDefault={props.snapshot.models.providerAutomationDefault}
+          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+          statuses={props.snapshot.models.providerAutomationStatus}
+          saving={props.saving}
+          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
+          onSavePolicies={props.onSaveProviderAutomationPolicies}
+          onOpenProvider={props.onFocusChange}
+        />
+      ) : null}
 
       <HelperModelSettings
         backends={backends}

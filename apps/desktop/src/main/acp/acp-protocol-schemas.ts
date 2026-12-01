@@ -1,3 +1,5 @@
+import { readAcpClientInfo } from "./acp-client-info.js";
+
 export const ACP_PROTOCOL_VERSION_V1 = 1;
 export const ACP_PROTOCOL_VERSION_V2 = 2;
 
@@ -764,11 +766,7 @@ export function buildAcpInitializeParams(
   options: AcpInitializeClientOptions = {},
 ): Record<string, unknown> {
   const version = options.protocolVersion ?? ACP_PROTOCOL_VERSION_V2;
-  const info = options.clientInfo ?? {
-    name: "pwragent",
-    title: "PwrAgent",
-    version: "0.0.0",
-  };
+  const info = options.clientInfo ?? readAcpClientInfo();
   const elicitation: Record<string, unknown> = {
     ...(options.elicitationForm !== false ? { form: {} } : {}),
     ...(options.elicitationUrl === true ? { url: {} } : {}),

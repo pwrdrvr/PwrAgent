@@ -2,6 +2,7 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { devNull } from "node:os";
 import path from "node:path";
+import { readAcpClientInfo } from "./acp-client-info.js";
 import { ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS } from "@pwragent/shared/antigravity-billing";
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
@@ -292,7 +293,7 @@ export class AntigravitySignIn {
     try {
       signal.throwIfAborted();
       const initialized = await Promise.race([
-        transport.request("initialize", { protocolVersion: 1 }),
+        transport.request("initialize", { protocolVersion: 1, clientInfo: readAcpClientInfo() }),
         pipeFailure.promise,
       ]);
       if ((initialized as { protocolVersion?: unknown } | null)?.protocolVersion !== 1) {

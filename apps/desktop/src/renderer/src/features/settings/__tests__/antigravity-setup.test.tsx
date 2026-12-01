@@ -1,11 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ANTIGRAVITY_ATTESTATION_CHECKLIST } from "@pwragent/shared/antigravity-billing";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../../../shared/antigravity-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { AntigravitySetup, type AntigravityComplianceUpdate } from "../AntigravitySetup";
+import { AntigravitySetup } from "../AntigravitySetup";
 
 const command = `/Users/contrived/.pwragent/agents/antigravity/versions/1.5.15-${"a".repeat(128)}/agy`;
 
@@ -50,6 +49,25 @@ function setupApi(latestVersion = "1.5.16") {
 
 describe("Antigravity Runtime row", () => {
   afterEach(cleanup);
+  it.each(["consumer_oauth", "unknown"] as const)("does not derive an automation warning from %s billing metadata", async (billingMode) => {
+    const desktopApi = setupApi();
+    desktopApi.antigravitySetup.mockResolvedValueOnce({
+      ok: true,
+      runtime: { status: "installed", runtime: { command, version: "1.5.15" } },
+      billing: { billingMode, source: "none" },
+    });
+    render(
+      <AntigravitySetup
+        desktopApi={desktopApi}
+        entry={entry()}
+        onChanged={vi.fn()}
+      >{null}</AntigravitySetup>,
+    );
+    await screen.findByRole("button", { name: "Update to 1.5.16" });
+    expect(screen.queryByText(/Consumer Google plans restrict automated handoffs/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/restricted by default/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Disable.*restriction/ })).not.toBeInTheDocument();
+  });
   it("checks Google when the page opens and offers the newer release as the primary action", async () => {
     const desktopApi = setupApi();
     const onChanged = vi.fn();
@@ -107,198 +125,17 @@ describe("Antigravity Runtime row", () => {
   });
 });
 
-describe("Antigravity billing & API-rate attestation UI (PWR-271)", () => {
+describe("Antigravity supported harness terms", () => {
   afterEach(cleanup);
 
-  it("requires all three attestation checkboxes before saving disabled state and supports on-demand billing refresh", async () => {
-    const desktopApi = setupApi("1.5.15");
-    desktopApi.antigravitySetup.mockImplementation(async (request: AntigravitySetupRequest) => {
-      const runtime = { status: "installed" as const, runtime: { command, version: "1.5.15" } };
-      if (request.action === "read") {
-        return {
-          ok: true,
-          runtime,
-          billing: {
-            billingMode: "unknown",
-            source: "none",
-            detail: "Antigravity billing mode has not been verified.",
-            canRefresh: true,
-          },
-        };
-      }
-      if (request.action === "refresh-billing-mode") {
-        return {
-          ok: true,
-          billing: {
-            billingMode: "consumer_oauth",
-            source: "cli_probe",
-            detectedAt: Date.now(),
-            detail: "Antigravity CLI reported consumer plan quota windows.",
-            canRefresh: true,
-          },
-        };
-      }
-      if (request.action === "check-update") {
-        return { ok: true, runtime, release: { latestVersion: "1.5.15", checkedAt: Date.now() } };
-      }
-      return { ok: true };
-    });
-
-    const onSaveCompliance = vi.fn(async (_update: AntigravityComplianceUpdate) => true);
-    render(
-      <AntigravitySetup
-        desktopApi={desktopApi}
-        entry={entry()}
-        onChanged={vi.fn()}
-        onSaveAntigravityCompliance={onSaveCompliance}
-      >
-        {null}
-      </AntigravitySetup>,
-    );
-
-    expect(await screen.findByText(/Billing mode unknown · restricted by default/)).toBeInTheDocument();
-    // Never auto-probes billing mode on mount.
+  it("keeps account, privacy, enterprise, usage cost, and third-party model limitations visible", async () => {
+    const desktopApi = setupApi();
+    render(<AntigravitySetup desktopApi={desktopApi} entry={entry()} onChanged={vi.fn()}>{null}</AntigravitySetup>);
+    await screen.findByRole("button", { name: "Update to 1.5.16" });
+    expect(screen.getByText(/Google permits the unmodified Antigravity harness/)).toBeInTheDocument();
+    expect(screen.getByText(/Interactions may be reviewed/)).toBeInTheDocument();
+    expect(screen.getByText(/Enterprise and Workspace access/)).toHaveTextContent(/charges still apply/);
+    expect(screen.getByText(/Reusing its credentials outside that runtime/)).toBeInTheDocument();
     expect(desktopApi.antigravitySetup).not.toHaveBeenCalledWith({ action: "refresh-billing-mode" });
-
-    // On-demand refresh triggers CLI probe.
-    fireEvent.click(screen.getByRole("button", { name: "Refresh billing mode" }));
-    expect(await screen.findByText(/Consumer Google OAuth plan/)).toBeInTheDocument();
-    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "refresh-billing-mode" });
-
-    // Open attestation gate and verify save stays disabled until all 3 boxes are checked.
-    fireEvent.click(screen.getByRole("button", { name: "Disable restriction…" }));
-    const saveButton = screen.getByRole("button", { name: "Disable restriction" });
-    expect(saveButton).toBeDisabled();
-
-    const checkboxes = screen.getAllByRole("checkbox");
-    expect(checkboxes).toHaveLength(ANTIGRAVITY_ATTESTATION_CHECKLIST.length);
-    fireEvent.click(checkboxes[0]!);
-    expect(saveButton).toBeDisabled();
-    fireEvent.click(checkboxes[1]!);
-    expect(saveButton).toBeDisabled();
-    fireEvent.click(checkboxes[2]!);
-    expect(saveButton).toBeEnabled();
-
-    fireEvent.click(saveButton);
-    await waitFor(() => expect(onSaveCompliance).toHaveBeenCalledOnce());
-    const payload = onSaveCompliance.mock.calls[0]![0];
-    expect(payload.automationRestrictionDisabled).toBe(true);
-    expect(payload.apiBillingAttestation?.policyVersion).toBe(1);
-    expect(payload.apiBillingAttestation?.acknowledgedAt).toBe(
-      payload.apiBillingAttestation?.confirmedAt,
-    );
-    expect(payload.policies?.["acp:antigravity"]?.mode).toBe("allow");
-  });
-
-  it("keeps showing the persistent warning with timestamps, Confirm still accurate, and Re-enable restriction while disabled", async () => {
-    const desktopApi = setupApi("1.5.15");
-    const onSaveCompliance = vi.fn(async (_update: AntigravityComplianceUpdate) => true);
-    const attestation = {
-      acknowledgedAt: "2026-11-28T09:15:00.000Z",
-      confirmedAt: "2026-11-29T14:30:00.000Z",
-      policyVersion: 1,
-    };
-
-    render(
-      <AntigravitySetup
-        desktopApi={desktopApi}
-        entry={entry()}
-        onChanged={vi.fn()}
-        automationRestrictionDisabled
-        apiBillingAttestation={attestation}
-        billingStatus={{ billingMode: "unknown", source: "none", canRefresh: true }}
-        providerAutomationPolicies={{
-          "acp:antigravity": {
-            provider: "acp:antigravity",
-            mode: "allow",
-            attestation,
-          },
-        }}
-        onSaveAntigravityCompliance={onSaveCompliance}
-      >
-        {null}
-      </AntigravitySetup>,
-    );
-
-    expect(
-      screen.getByText(/Automated handoffs and sub-agents are enabled under your API-rate billing confirmation/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/Agreed:/)).toBeInTheDocument();
-    expect(screen.getByText(/Last confirmed:/)).toBeInTheDocument();
-
-    // Confirm still accurate preserves acknowledgedAt and updates confirmedAt.
-    fireEvent.click(screen.getByRole("button", { name: "Confirm still accurate" }));
-    await waitFor(() => expect(onSaveCompliance).toHaveBeenCalledTimes(1));
-    const confirmedUpdate = onSaveCompliance.mock.calls[0]![0];
-    expect(confirmedUpdate.automationRestrictionDisabled).toBe(true);
-    expect(confirmedUpdate.apiBillingAttestation?.acknowledgedAt).toBe(attestation.acknowledgedAt);
-    expect(Date.parse(confirmedUpdate.apiBillingAttestation!.confirmedAt)).toBeGreaterThan(
-      Date.parse(attestation.confirmedAt),
-    );
-
-    // Re-enable restriction clears attestation and removes allow override.
-    fireEvent.click(screen.getByRole("button", { name: "Re-enable restriction" }));
-    await waitFor(() => expect(onSaveCompliance).toHaveBeenCalledTimes(2));
-    const reEnabledUpdate = onSaveCompliance.mock.calls[1]![0];
-    expect(reEnabledUpdate.automationRestrictionDisabled).toBe(false);
-    expect(reEnabledUpdate.apiBillingAttestation).toBeNull();
-    expect(reEnabledUpdate.policies?.["acp:antigravity"]).toBeUndefined();
-  });
-
-  it("clears stale local refresh state when the Settings snapshot invalidates billing mode back to unknown", async () => {
-    const desktopApi = setupApi("1.5.15");
-    desktopApi.antigravitySetup.mockImplementation(async (request: AntigravitySetupRequest) => {
-      const runtime = { status: "installed" as const, runtime: { command, version: "1.5.15" } };
-      if (request.action === "read") return { ok: true, runtime };
-      if (request.action === "check-update") {
-        return { ok: true, runtime, release: { latestVersion: "1.5.15", checkedAt: Date.now() } };
-      }
-      if (request.action === "refresh-billing-mode") {
-        return {
-          ok: true,
-          billing: {
-            billingMode: "api_billing",
-            source: "cli_probe",
-            detectedAt: Date.now(),
-            canRefresh: true,
-          },
-        };
-      }
-      return { ok: true };
-    });
-
-    const initialSnapshotStatus = {
-      billingMode: "unknown" as const,
-      source: "none" as const,
-      canRefresh: true,
-    };
-    const { rerender } = render(
-      <AntigravitySetup
-        desktopApi={desktopApi}
-        entry={entry()}
-        onChanged={vi.fn()}
-        billingStatus={initialSnapshotStatus}
-        onSaveAntigravityCompliance={vi.fn(async () => true)}
-      >
-        {null}
-      </AntigravitySetup>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: "Refresh billing mode" }));
-    expect(await screen.findByText(/API-rate billing confirmed/)).toBeInTheDocument();
-
-    // Snapshot updates after CLI path invalidation with `detectedAt: undefined`.
-    rerender(
-      <AntigravitySetup
-        desktopApi={desktopApi}
-        entry={entry()}
-        onChanged={vi.fn()}
-        billingStatus={{ billingMode: "unknown", source: "none", canRefresh: true }}
-        onSaveAntigravityCompliance={vi.fn(async () => true)}
-      >
-        {null}
-      </AntigravitySetup>,
-    );
-    expect(screen.getByText(/Billing mode unknown · restricted by default/)).toBeInTheDocument();
   });
 });

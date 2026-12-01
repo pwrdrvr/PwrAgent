@@ -312,7 +312,7 @@ export class AntigravityBillingDetector {
     return {
       billingMode: "unknown",
       source: "none",
-      detail: "Antigravity billing mode has not been verified as API-rate billing. Automated invocations stay restricted by default.",
+      detail: "Antigravity billing mode has not been verified.",
       ...(context?.canRefresh !== undefined ? { canRefresh: context.canRefresh } : {}),
     };
   }
@@ -337,7 +337,7 @@ export class AntigravityBillingDetector {
       billingMode: "consumer_oauth",
       source: "sign_in",
       detectedAt: this.now(),
-      detail: "Signed in with Google OAuth in PwrAgent. Automated invocations require direct operator dispatch.",
+      detail: "Signed in with Google OAuth through the official Antigravity runtime.",
       ...(detectedEnvVars.length > 0 ? { detectedEnvVars } : {}),
       canRefresh: true,
     };
@@ -608,8 +608,8 @@ export class AntigravityBillingDetector {
               source: probeLaunch ? "cli_probe" : "none",
               detectedAt: this.now(),
               detail: probeLaunch
-                ? "Antigravity did not report an API-rate billing plan. Automated invocations stay restricted by default."
-                : "Antigravity is not installed or active. Automated invocations stay restricted by default.",
+                ? "Antigravity did not report a billing mode."
+                : "Antigravity is not installed or active.",
               canRefresh,
             };
       return this.commitProbeResult(

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   AppServerBackendKind,
   AppServerReviewTarget,
@@ -51,6 +52,28 @@ export function mapHandoffGroupingModeToTodoPlacement(
   return groupingMode === "none" ? "top_level" : "sub_thread";
 }
 
+/**
+ * Builds a deterministic open-card key for redirected agent orchestration calls
+ * so retried or redelivered `handoff_task`, `send_message_to_thread`, and
+ * `steer_thread` calls update the same open To-do card instead of duplicating
+ * cards on the raising thread.
+ */
+export function buildRedirectTodoDedupeKey(params: {
+  operation: "handoff_task" | "send_message_to_thread" | "steer_thread";
+  turnId?: string;
+  callId?: string;
+  requestId?: string;
+}): string | undefined {
+  const token =
+    params.requestId?.trim()
+    || (params.callId?.trim()
+      ? `${params.turnId?.trim() ?? ""}\u0000${params.callId.trim()}`
+      : "");
+  if (!token) return undefined;
+  const digest = createHash("sha256").update(token).digest("hex").slice(0, 24);
+  return `redirect:${params.operation}:${digest}`;
+}
+
 export function buildHandoffTaskRedirectTodoInput(params: {
   args: HandoffTaskToolArgs;
   targetBackend: AppServerBackendKind;
@@ -60,6 +83,7 @@ export function buildHandoffTaskRedirectTodoInput(params: {
   executionMode?: ThreadExecutionMode;
   continueAfter?: InitialThreadContinueAfter;
   reason: string;
+  dedupeKey?: string;
   crossProject?: boolean;
   includeProject?: boolean;
 }): AddThreadTodoInput {
@@ -89,6 +113,7 @@ export function buildHandoffTaskRedirectTodoInput(params: {
   return {
     title: cardTitle,
     detail,
+    ...(params.dedupeKey ? { key: params.dedupeKey } : {}),
     ...(params.includeProject !== false && cwd ? { project: cwd } : {}),
     action: {
       type: "start_thread",
@@ -112,6 +137,7 @@ export function buildSendMessageRedirectTodoInput(params: {
   target: ThreadTodoMessageTarget;
   prompt: string;
   reason: string;
+  dedupeKey?: string;
 }): AddThreadTodoInput {
   const providerLabel = providerAutomationDisplayName(params.target.backend);
   const targetLabel =
@@ -125,6 +151,7 @@ export function buildSendMessageRedirectTodoInput(params: {
   return {
     title,
     detail,
+    ...(params.dedupeKey ? { key: params.dedupeKey } : {}),
     action: {
       type: "send_message",
       prompt: clampText(params.prompt, THREAD_TODO_PROMPT_MAX_LENGTH),

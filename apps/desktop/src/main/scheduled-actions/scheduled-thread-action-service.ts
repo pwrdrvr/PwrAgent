@@ -285,9 +285,14 @@ export class ScheduledThreadActionService {
     if (request.scheduledFor > now + AGENT_FOLLOW_UP_MAX_DELAY_MS) {
       throw new AgentFollowUpRefusal("invalid_arguments", "A follow-up fires within a year. Ask the operator for an automation for a longer or recurring schedule.");
     }
+    // Match fire-time policy evaluation (`callerOrigin: "automation"`): routing
+    // handoffs/cross-thread messages to To-do cards must not hard-forbid a
+    // thread from scheduling its own follow-up, whereas strict background
+    // lockdown (`require_human_dispatch`) or a restricting provider rule blocks
+    // both scheduling and execution.
     const followUpPolicy = evaluateDesktopProviderAutomationPolicy({
       provider: request.backend,
-      callerOrigin: "agent",
+      callerOrigin: "automation",
     });
     if (followUpPolicy.decision === "require_human_dispatch") {
       const reason =

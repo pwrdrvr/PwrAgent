@@ -9,10 +9,15 @@ import type {
   PwrAgentThreadOrchestrationResponse,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import {
+  PROVIDER_AUTOMATION_GLOBAL_DEFAULT,
+  PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES,
   PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   resolveDurableFederationCallerOrigin,
   type DesktopProviderAutomationPolicyEntry,
+  type ProviderAutomationGlobalDefaultMode,
+  type ProviderAutomationPolicyMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
@@ -54,9 +59,13 @@ type ConfigPolicyCommand =
   | {
       kind: "set";
       provider: AppServerBackendKind;
-      mode: "inherit_policy" | "require_human_dispatch" | "allow";
+      mode: ProviderAutomationPolicyMode;
       attested: boolean;
       policyVersion: number;
+    }
+  | {
+      kind: "set_global_default";
+      mode: ProviderAutomationGlobalDefaultMode;
     }
   | { kind: "clear_all" };
 
@@ -64,13 +73,20 @@ const configPolicyCommandArb: fc.Arbitrary<ConfigPolicyCommand> = fc.oneof(
   fc.record({
     kind: fc.constant("set" as const),
     provider: fc.constantFrom(...PROVIDERS),
-    mode: fc.constantFrom(
-      "inherit_policy" as const,
-      "require_human_dispatch" as const,
-      "allow" as const,
+    mode: fc.constantFrom<ProviderAutomationPolicyMode>(
+      "inherit_policy",
+      "require_human_for_agent_dispatch",
+      "require_human_dispatch",
+      "allow",
     ),
     attested: fc.boolean(),
     policyVersion: fc.constantFrom(1, 2),
+  }),
+  fc.record({
+    kind: fc.constant("set_global_default" as const),
+    mode: fc.constantFrom<ProviderAutomationGlobalDefaultMode>(
+      ...PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES,
+    ),
   }),
   fc.constant({ kind: "clear_all" as const }),
 );
@@ -86,57 +102,66 @@ function replayTomlPolicySequence(commands: readonly ConfigPolicyCommand[]): voi
       "utf8",
     );
     let expected: ProviderAutomationPolicyTable = {};
+    let expectedDefault: ProviderAutomationGlobalDefaultMode =
+      PROVIDER_AUTOMATION_GLOBAL_DEFAULT;
 
     for (const [step, cmd] of commands.entries()) {
-      const next: Record<string, DesktopProviderAutomationPolicyEntry> =
-        cmd.kind === "clear_all" ? {} : { ...expected };
-      if (cmd.kind === "set") {
-        // PWR-271 enforces API-rate attestation for acp:antigravity `allow`
-        // mode and strips attestation when acp:antigravity leaves `allow`.
-        const requiresAntigravityAttestation =
-          cmd.provider === "acp:antigravity" && cmd.mode === "allow" && !cmd.attested;
-        if (requiresAntigravityAttestation) {
+      if (cmd.kind === "set_global_default") {
+        expectedDefault = normalizeProviderAutomationGlobalDefault(cmd.mode);
+        applyDesktopSettingsPatch(configPath, {
+          models: { providerAutomationDefault: cmd.mode },
+        });
+      } else {
+        const next: Record<string, DesktopProviderAutomationPolicyEntry> =
+          cmd.kind === "clear_all" ? {} : { ...expected };
+        if (cmd.kind === "set") {
+          // Preserve legacy Antigravity metadata cleanup, without requiring an
+          // API-billing attestation for supported harness invocation.
+          const effectiveAttested =
+            cmd.provider === "acp:antigravity" && cmd.mode !== "allow"
+              ? false
+              : cmd.attested;
           next[cmd.provider] = {
             provider: cmd.provider,
             mode: cmd.mode,
+            ...(effectiveAttested
+              ? {
+                  attestation: {
+                    acknowledgedAt: `2026-11-29T10:00:0${cmd.policyVersion}.000Z`,
+                    confirmedAt: `2026-11-29T11:00:0${cmd.policyVersion}.000Z`,
+                    policyVersion: cmd.policyVersion,
+                  },
+                }
+              : {}),
           };
-          expect(() =>
-            applyDesktopSettingsPatch(configPath, {
-              models: { providerAutomationPolicies: next },
-            }),
-          ).toThrow(/Confirm API-rate billing/i);
-          continue;
         }
-        const effectiveAttested =
-          cmd.provider === "acp:antigravity" && cmd.mode !== "allow"
-            ? false
-            : cmd.attested;
-        next[cmd.provider] = {
-          provider: cmd.provider,
-          mode: cmd.mode,
-          ...(effectiveAttested
-            ? {
-                attestation: {
-                  acknowledgedAt: `2026-11-29T10:00:0${cmd.policyVersion}.000Z`,
-                  confirmedAt: `2026-11-29T11:00:0${cmd.policyVersion}.000Z`,
-                  policyVersion: cmd.policyVersion,
-                },
-              }
-            : {}),
-        };
+        expected = normalizeProviderAutomationPolicies(next);
+        applyDesktopSettingsPatch(configPath, {
+          models: { providerAutomationPolicies: next },
+        });
       }
-      expected = normalizeProviderAutomationPolicies(next);
-      applyDesktopSettingsPatch(configPath, {
-        models: { providerAutomationPolicies: next },
-      });
       const rawToml = fs.readFileSync(configPath, "utf8");
       const parsed = parseDesktopSettingsToml(rawToml, configPath);
       const actual = normalizeProviderAutomationPolicies(
         parsed.models?.providerAutomationPolicies,
       );
-      expect({ step, hasComment: rawToml.includes(headerComment), actual }).toEqual({
+      const actualDefault = normalizeProviderAutomationGlobalDefault(
+        parsed.models?.providerAutomationDefault,
+      );
+      const hasDefaultKeyInToml = rawToml.includes("provider_automation_default");
+      expect({
+        step,
+        hasComment: rawToml.includes(headerComment),
+        hasSiblingKey: parsed.models?.audioTranscriptionEnabled === true,
+        hasDefaultKeyInToml,
+        actualDefault,
+        actual,
+      }).toEqual({
         step,
         hasComment: true,
+        hasSiblingKey: true,
+        hasDefaultKeyInToml: expectedDefault !== PROVIDER_AUTOMATION_GLOBAL_DEFAULT,
+        actualDefault: expectedDefault,
         actual: expected,
       });
     }
@@ -165,6 +190,90 @@ describe("PWR-270 model-based bug hunt & scaling audit", () => {
         policyVersion: 1,
       },
     ]);
+  });
+
+  it("allows an unattested Antigravity override followed by clearing policies", () => {
+    replayTomlPolicySequence([
+      { kind: "set", provider: "acp:antigravity", mode: "allow", attested: false, policyVersion: 1 },
+      { kind: "clear_all" },
+    ]);
+  });
+
+  // Pinned counterexample: Antigravity switching from attested allow to
+  // require_human_for_agent_dispatch must preserve the mode while stripping
+  // stale attestation metadata, and global default round-trips cleanly.
+  it("preserves require_human_for_agent_dispatch on Antigravity and omits default allow in TOML", () => {
+    replayTomlPolicySequence([
+      { kind: "set_global_default", mode: "require_human_for_agent_dispatch" },
+      { kind: "set", provider: "acp:antigravity", mode: "allow", attested: true, policyVersion: 1 },
+      { kind: "set", provider: "acp:antigravity", mode: "require_human_for_agent_dispatch", attested: true, policyVersion: 1 },
+      { kind: "set_global_default", mode: "allow" },
+    ]);
+  });
+
+  // Pinned counterexample: conflicting legacy automation_restriction_disabled = true
+  // + mode = "require_human_for_agent_dispatch" fails closed (never resolves to allow),
+  // and malformed provider_automation_default falls back without dropping sibling keys.
+  it("fails closed on conflicting Antigravity legacy flags with require_human_for_agent_dispatch and ignores malformed global defaults", () => {
+    const parsedConflict = parseDesktopSettingsToml(
+      [
+        "[models]",
+        'provider_automation_default = "not_a_real_mode"',
+        "audio_transcription_enabled = false",
+        "",
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "require_human_for_agent_dispatch"',
+        'attestation_acknowledged_at = "2026-11-30T10:00:00.000Z"',
+        'attestation_confirmed_at = "2026-11-30T11:00:00.000Z"',
+        "attestation_policy_version = 1",
+        "",
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = true",
+      ].join("\n"),
+      "/tmp/conflict-config.toml",
+    );
+    expect(parsedConflict.models?.providerAutomationDefault).toBeUndefined();
+    expect(parsedConflict.models?.audioTranscriptionEnabled).toBe(false);
+    expect(parsedConflict.models?.providerAutomationPolicies?.["acp:antigravity"]).toEqual({
+      provider: "acp:antigravity",
+      mode: "require_human_for_agent_dispatch",
+    });
+  });
+
+  // Pinned regression: legacy acpAgents.antigravity patches without
+  // models.providerAutomationPolicies must preserve an existing
+  // require_human_for_agent_dispatch row instead of reverting it to inherit_policy.
+  it("preserves require_human_for_agent_dispatch when patching legacy acpAgents.antigravity fields", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-4911-legacy-patch-"));
+    const configPath = path.join(tempDir, "config.toml");
+    try {
+      applyDesktopSettingsPatch(configPath, {
+        models: {
+          providerAutomationPolicies: {
+            "acp:antigravity": {
+              provider: "acp:antigravity",
+              mode: "require_human_for_agent_dispatch",
+            },
+          },
+        },
+      });
+      applyDesktopSettingsPatch(configPath, {
+        acpAgents: {
+          antigravity: {
+            automationRestrictionDisabled: false,
+            apiBillingAttestation: null,
+          },
+        },
+      });
+      const parsed = parseDesktopSettingsToml(fs.readFileSync(configPath, "utf8"), configPath);
+      expect(parsed.models?.providerAutomationPolicies?.["acp:antigravity"]).toEqual({
+        provider: "acp:antigravity",
+        mode: "require_human_for_agent_dispatch",
+      });
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("matches the normalized policy oracle across arbitrary TOML edit sequences", () => {

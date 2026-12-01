@@ -1899,7 +1899,6 @@ export function registerSettingsIpcHandlers(
       getAntigravityBillingDetector().recordOAuthSignIn({
         commandIdentity: verifiedCommand,
       });
-      await getService(service).reLockAntigravityAutomationRestriction();
     },
     onVerifiedSignIn: () => getDesktopBackendRegistry().confirmAntigravitySignIn(),
     // The same predicate that keeps the Grok vendor check out of E2E captures.
