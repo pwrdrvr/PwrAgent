@@ -250,7 +250,7 @@ export type ThreadTurnQueueOptions = {
    */
   isDispatchHeld?: (entry: ThreadTurnQueueDispatchCandidate) => boolean;
   /** Provider quota requires an explicit retry of work held during the cooldown. */
-  isQuotaHeld?: (backend: AppServerBackendKind) => boolean;
+  isQuotaHeld?: (backend: AppServerBackendKind, entry: ThreadTurnQueueDispatchCandidate) => boolean;
   /** Prepare a delivery, or return a permanent refusal, before start/steer or batching. */
   prepareDispatch?: (entry: ThreadTurnQueueEntry) => ThreadTurnQueueEntry | string;
   /** A restored delivery may need a fresh budget slot. Recheck it before batching. */
@@ -287,6 +287,7 @@ export type ThreadTurnQueueDispatchCandidate = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   id?: string;
+  model?: string;
   restartContinuation?: true;
 };
 
@@ -686,7 +687,7 @@ export class ThreadTurnQueue {
       const key = this.keyFor(input);
       const fifo = this.fifoFor(key);
       const queue = fifo.entries;
-      const holdReason = this.holdReasonFor(key);
+      const holdReason = this.joiningHoldReason(key, input);
       const entry: ThreadTurnQueueEntry = {
         ...input,
         id: input.id ?? `thread-turn:${randomUUID()}`,
@@ -802,7 +803,7 @@ export class ThreadTurnQueue {
 
     let positionAfterDeferral: number | undefined;
     let heldWaitState: ProviderConcurrencyWaitState | undefined;
-    if (this.canStartImmediately({ backend: entry.backend, threadId: entry.threadId })) {
+    if (this.canStartImmediately(entry)) {
       const slot = this.tryAcquireConcurrencySlot(entry, key);
       if (slot.admitted) {
         const starting = this.startEntry(entry);
@@ -823,7 +824,7 @@ export class ThreadTurnQueue {
       }
     }
     const fifo = this.fifoFor(key);
-    const holdReason = this.holdReasonFor(key);
+    const holdReason = this.joiningHoldReason(key, entry);
     const baseQueued = this.holdForQuota(key, holdReason && !entry.manualReleaseRequired
       ? { ...entry, manualReleaseRequired: true, holdReason }
       : entry, positionAfterDeferral !== undefined);
@@ -990,6 +991,7 @@ export class ThreadTurnQueue {
     if (!this.canStartImmediately({
       backend: entry.backend,
       threadId: entry.threadId,
+      model: entry.model,
       bypassWaitingQueue: options?.bypassWaitingQueue,
       ignoreDispatchSuspensionCount: options?.ignoreDispatchSuspensionCount,
     })) {
@@ -1021,6 +1023,7 @@ export class ThreadTurnQueue {
   canStartImmediately(params: {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
+    model?: string;
     bypassWaitingQueue?: boolean;
     ignoreDispatchSuspensionCount?: number;
   }): boolean {
@@ -1033,7 +1036,7 @@ export class ThreadTurnQueue {
       !this.heldQueues.has(key) &&
       (params.bypassWaitingQueue === true || !hasWaitingEntry(this.queuedEntries.get(key)?.entries ?? [])) &&
       !(this.options.isThreadActive?.(params) ?? false) &&
-      !this.isDispatchHeld({ backend: params.backend, threadId: params.threadId })
+      !this.isDispatchHeld({ backend: params.backend, threadId: params.threadId, model: params.model })
     );
   }
 
@@ -1418,7 +1421,6 @@ export class ThreadTurnQueue {
       const queue = this.queuedEntries.get(key)?.entries ?? [];
       const kept = new Set<string>();
       const updatedEntries: ThreadTurnQueueEntry[] = [];
-      const quotaHeld = this.options.isQuotaHeld?.(params.backend);
       let ahead: string | undefined;
       for (let index = 0; index < queue.length; index += 1) {
         const current = queue[index];
@@ -1428,7 +1430,9 @@ export class ThreadTurnQueue {
           kept.add(ahead);
           continue;
         }
-        const updated: ThreadTurnQueueEntry = ahead
+        const quotaHeld = this.isQuotaHeld(current);
+        const inherit = ahead && (ahead !== QUOTA_HOLD_REASON || current.backend !== "acp:antigravity" || quotaHeld);
+        const updated: ThreadTurnQueueEntry = inherit
           ? { ...current, holdReason: ahead }
           : { ...current, manualReleaseRequired: undefined, holdReason: undefined };
         const next = quotaHeld && !updated.paused ? quotaHeldEntry(updated) : updated;
@@ -1554,7 +1558,7 @@ export class ThreadTurnQueue {
     if (
       this.closed
       || found.entry.manualReleaseRequired
-      || this.options.isQuotaHeld?.(found.entry.backend)
+      || this.isQuotaHeld(found.entry)
       || this.hasActiveReviewAutoFix(found.entry)
       || this.isDispatchHeld(found.entry)
       || this.admissions.has(found.key)
@@ -1750,7 +1754,7 @@ export class ThreadTurnQueue {
     // A held head waits for its release. Entries ahead of every hold, which
     // an unlock released, still start.
     if (!head || head.manualReleaseRequired) return "none";
-    if (this.options.isQuotaHeld?.(head.backend)) {
+    if (this.isQuotaHeld(head)) {
       await this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true });
       return "none";
     }
@@ -1929,7 +1933,7 @@ export class ThreadTurnQueue {
       this.restoreMembers(key, members, previousId);
       if (error instanceof ThreadTurnQueueDispatchDeferred) {
         this.options.onDispatchNotSent?.(members);
-        await this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true });
+        await this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true, deferred: new Set(members.map(member => member.id)) });
         return "none";
       }
       const normalized = error instanceof Error ? error : new Error(String(error));
@@ -1974,8 +1978,12 @@ export class ThreadTurnQueue {
     return { admitted: false, acquired: false, waitState: result.waitState };
   }
 
+  private isQuotaHeld(entry: ThreadTurnQueueDispatchCandidate): boolean {
+    return this.options.isQuotaHeld?.(entry.backend, entry) ?? false;
+  }
+
   private isDispatchHeld(entry: ThreadTurnQueueDispatchCandidate): boolean {
-    return Boolean(this.options.isQuotaHeld?.(entry.backend) || this.options.isDispatchHeld?.(entry));
+    return Boolean(this.isQuotaHeld(entry) || this.options.isDispatchHeld?.(entry));
   }
 
   private emitAdmission(entry: ThreadTurnQueueEntry, position: number): Promise<void> {
@@ -1989,7 +1997,7 @@ export class ThreadTurnQueue {
     entry: ThreadTurnQueueEntry,
     forced = false,
   ): ThreadTurnQueueEntry {
-    if (entry.paused || (!forced && !this.options.isQuotaHeld?.(entry.backend))) return entry;
+    if (entry.paused || (!forced && !this.isQuotaHeld(entry))) return entry;
     if (this.holdReasonFor(key) !== QUOTA_HOLD_REASON) this.addHoldReason(key, QUOTA_HOLD_REASON);
     return quotaHeldEntry(entry);
   }
@@ -2204,7 +2212,7 @@ export class ThreadTurnQueue {
   private async holdQueue(
     key: string,
     reason: string,
-    options: { keepHeld?: boolean; skipPaused?: boolean } = {},
+    options: { keepHeld?: boolean; skipPaused?: boolean; deferred?: ReadonlySet<string> } = {},
   ): Promise<void> {
     const queue = this.queuedEntries.get(key)?.entries;
     if (!queue?.length) return;
@@ -2212,6 +2220,8 @@ export class ThreadTurnQueue {
     for (let index = 0; index < queue.length; index += 1) {
       const current = queue[index];
       if (!current) continue;
+      if (reason === QUOTA_HOLD_REASON && this.options.isQuotaHeld
+        && !this.isQuotaHeld(current) && !options.deferred?.has(current.id)) continue;
       if ((options.keepHeld && current.manualReleaseRequired) || (options.skipPaused && current.paused)
         || current.holdReason === QUOTA_HOLD_REASON) continue;
       this.options.providerConcurrency?.cancelWait(current.id);
@@ -2281,6 +2291,12 @@ export class ThreadTurnQueue {
     return this.heldQueues.get(key)?.reasons.at(-1);
   }
 
+  private joiningHoldReason(key: string, entry: ThreadTurnQueueDispatchCandidate): string | undefined {
+    const reasons = this.heldQueues.get(key)?.reasons;
+    return reasons?.findLast(reason => reason !== QUOTA_HOLD_REASON || entry.backend !== "acp:antigravity"
+      || !this.options.isQuotaHeld || this.isQuotaHeld(entry));
+  }
+
   private addHoldReason(key: string, reason: string): void {
     const reasons = (this.heldQueues.get(key)?.reasons ?? []).filter((current) => current !== reason);
     this.holdRevision += 1;
@@ -2299,7 +2315,7 @@ export class ThreadTurnQueue {
 
   /** Holds an entry joining a held FIFO, keeping a reason it already has. */
   private heldByQueue(key: string, entry: ThreadTurnQueueEntry): ThreadTurnQueueEntry {
-    const reason = this.holdReasonFor(key);
+    const reason = this.joiningHoldReason(key, entry);
     if (!reason) return entry;
     return { ...entry, manualReleaseRequired: true, holdReason: entry.holdReason ?? reason };
   }

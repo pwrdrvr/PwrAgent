@@ -1,3 +1,4 @@
+import { McpToolReauthorized } from "./mcp-connection-rpc-client";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import type { CallToolResult, ElicitRequestParams, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
@@ -65,7 +66,7 @@ export type McpGatewayToolServiceOptions = {
    * approving the invocation never answers the server's own form. Absent,
    * forms and links fail closed.
    */
-  elicit?: (request: ElicitRequestParams, invocation: McpGatewayInvocation, context: AgentToolCallContext, signal: AbortSignal) => Promise<unknown>;
+  elicit?: (request: ElicitRequestParams, source: Pick<McpGatewayInvocation, "serverName">, context: AgentToolCallContext, signal: AbortSignal) => Promise<unknown>;
 };
 
 /** Exact schemas are indivisible, so a result that would pass this drops a tool instead. */
@@ -229,6 +230,7 @@ export class McpGatewayToolService {
             await this.requireSelected(connectionId, context, signal);
             const listed = await this.options.connections.requestGatewayToolOperation({
               connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal, deadlineAt,
+              onSignInRequired: this.signInElicitation(connectionId, context, signal),
               // A skill is a resource, so only a backend with a resource reader asks.
               ...(resourceTools || readsContext ? { skills: true } : {}),
               ...(readsContext ? { contextOnToolListError: true } : {}),
@@ -418,43 +420,70 @@ export class McpGatewayToolService {
     // The call's own cap starts after approval, which can take up to one
     // idle timeout, so the outer cap allows for it.
     return await this.run(context, MCP_CONNECTION_TOOL_TIMEOUT_MS, async (signal, _deadlineAt, extend) => {
-      await this.requireSelected(args.connectionId, context, signal);
-      const tools = await this.options.connections.requestGatewayToolOperation({
-        connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal,
-      }) as McpGatewayTool[];
-      const tool = tools.find((entry) => entry.toolName === args.toolName);
-      if (!tool || tool.schemaRevision !== args.schemaRevision) throw new Error("The tool schema or authorization changed. Search again.");
-      if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is not permitted for the calling thread.");
-      await validateGatewayArguments(tool.definition, args.arguments);
-      await this.requireSelected(args.connectionId, context, signal);
-      const source: McpGatewaySource = {
-        connectionId: tool.connectionId, serverName: tool.serverName,
-        toolName: tool.toolName, schemaRevision: tool.schemaRevision,
-      };
-      const invocation = { ...source, arguments: args.arguments };
-      const approval = tool.consentRevision
-        ? await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools), tool.consentRevision)
-        : await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools));
-      if (!approval) throw new Error("The MCP tool invocation was not approved.");
-      await this.requireSelected(args.connectionId, context, signal);
-      if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is no longer permitted for the calling thread.");
-      // The owner lists and validates again, preventing schema/auth changes while
-      // approval was pending from executing a different operation under that grant.
-      const elicit = this.options.elicit;
-      const result = await this.options.connections.requestGatewayToolOperation({
-        connectionId: args.connectionId, scopeKey: this.scopeKey(context),
-        operation: "gateway/tools/call", invocation, signal,
-        onProgress: (progress) => {
-          extend();
-          context.reportMcpProgress?.(progress);
-        },
-        // The thread's card shows forms and links alike.
-        ...(elicit ? { elicitUrl: true, elicit: async (request: ElicitRequestParams, formSignal: AbortSignal) =>
-          await elicit(request, invocation, context, AbortSignal.any([signal, formSignal])) } : {}),
-      }) as CallToolResult;
-      if (typeof approval === "object") await approval.onInvoked();
-      return { source, result };
+      try {
+        return await this.callWithApproval(args, context, signal, extend, args.schemaRevision);
+      } catch (error) {
+        if (!(error instanceof McpToolReauthorized)) throw error;
+        return await this.callWithApproval(args, context, signal, extend, error.revision);
+      }
     }, MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS + MCP_CONNECTION_TOOL_TIMEOUT_MS + MCP_DISCOVERY_RESPONSE_GRACE_MS);
+  }
+
+  private async callWithApproval(
+    args: McpGatewayCallArgs,
+    context: AgentToolCallContext,
+    signal: AbortSignal,
+    extend: () => void,
+    revision: string,
+  ): Promise<{ source: McpGatewaySource; result: CallToolResult }> {
+    await this.requireSelected(args.connectionId, context, signal);
+    const tools = await this.options.connections.requestGatewayToolOperation({
+      connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", preparingCall: true, signal,
+      onSignInRequired: this.signInElicitation(args.connectionId, context, signal),
+    }) as McpGatewayTool[];
+    const tool = tools.find((entry) => entry.toolName === args.toolName);
+    if (!tool || !revision || (tool.schemaRevision !== revision && tool.priorSchemaRevision !== revision)) {
+      throw new Error("The tool schema or authorization changed. Search again.");
+    }
+    if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is not permitted for the calling thread.");
+    await validateGatewayArguments(tool.definition, args.arguments);
+    await this.requireSelected(args.connectionId, context, signal);
+    const source: McpGatewaySource = {
+      connectionId: tool.connectionId, serverName: tool.serverName,
+      toolName: tool.toolName, schemaRevision: tool.schemaRevision,
+    };
+    const invocation = { ...source, arguments: args.arguments };
+    const approval = tool.consentRevision
+      ? await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools), tool.consentRevision)
+      : await this.options.approve(invocation, context, signal, tool.definition.annotations, gatewayCatalogRevision(tools));
+    if (!approval) throw new Error("The MCP tool invocation was not approved.");
+    await this.requireSelected(args.connectionId, context, signal);
+    if (this.options.toolAllowed?.(tool, context) === false) throw new Error("This MCP tool is no longer permitted for the calling thread.");
+    // The owner lists and validates again, preventing schema/auth changes while
+    // approval was pending from executing a different operation under that grant.
+    const elicit = this.options.elicit;
+    const result = await this.options.connections.requestGatewayToolOperation({
+      connectionId: args.connectionId, scopeKey: this.scopeKey(context),
+      operation: "gateway/tools/call", invocation, signal,
+      onProgress: (progress) => {
+        extend();
+        context.reportMcpProgress?.(progress);
+      },
+      // The thread's card shows forms and links alike.
+      ...(elicit ? { elicitUrl: true, elicit: async (request: ElicitRequestParams, formSignal: AbortSignal) =>
+        await elicit(request, invocation, context, AbortSignal.any([signal, formSignal])) } : {}),
+    }) as CallToolResult;
+    if (typeof approval === "object") await approval.onInvoked();
+    return { source, result };
+  }
+
+  /** Discovery may show the owner's sign-in prompt. Upstream forms remain
+   * restricted to an approved tool call by the owner's elicitation router. */
+  private signInElicitation(connectionId: string, context: AgentToolCallContext, signal: AbortSignal) {
+    const elicit = this.options.elicit;
+    if (!elicit) return undefined;
+    return async (request: ElicitRequestParams, formSignal: AbortSignal) =>
+      await elicit(request, { serverName: connectionId }, context, AbortSignal.any([signal, formSignal]));
   }
 
   private scopeKey(context: AgentToolCallContext): string {

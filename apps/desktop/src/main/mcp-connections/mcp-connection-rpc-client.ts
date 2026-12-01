@@ -10,9 +10,17 @@ import { ELICITATION_WIRE_OPT_IN, URL_ELICITATION_WIRE_OPT_IN, type ElicitationR
 import { mcpTypes } from "./mcp-sdk.js";
 
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+/** Only the owner broker can issue this receipt. Upstream JSON-RPC errors
+ * and tool results are nested payloads and cannot set its wire field. */
+export class McpToolReauthorized extends Error {
+  constructor(readonly revision: string) {
+    super("Sign-in completed. Check the tool and its approval again.");
+  }
+}
+
 type RpcResponse =
   | { ok: true; result: unknown }
-  | { ok: false; error: string; code?: number; data?: unknown };
+  | { ok: false; error: string; code?: number; data?: unknown; reauthorizedRevision?: string };
 
 export type McpBridgeEvent = { method: string; params?: Record<string, unknown> };
 
@@ -217,6 +225,10 @@ export class ConnectionRpcClient {
           return;
         }
         if (!message.ok) {
+          if (typeof message.reauthorizedRevision === "string") {
+            finish(new McpToolReauthorized(message.reauthorizedRevision));
+            return;
+          }
           finish(typeof message.code === "number"
             ? new McpError(message.code, message.error, message.data)
             : new Error(message.error));

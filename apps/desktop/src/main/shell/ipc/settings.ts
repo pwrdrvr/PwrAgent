@@ -1,4 +1,7 @@
+import { isForgeKind } from "@pwragent/shared/forge-product";
 import { discoverGithubEnterpriseAccounts } from "../../pr-status/github-enterprise-auth";
+import { getForgeHostRegistry } from "../../pr-status/forge-host-registry";
+import { clearGitHubRemoteCache } from "../../pr-status/git-remote";
 import { addAbortListener } from "node:events";
 import { codexAuthState } from "../../codex-auth-state";
 import { claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable } from "../../claude/claude-executable";
@@ -125,6 +128,7 @@ import {
   SETTINGS_PICK_GIT_COMMAND_CHANNEL,
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
@@ -2028,6 +2032,15 @@ export function registerSettingsIpcHandlers(
     await discoverGithubEnterpriseAccounts(getService(service).resolveGhCommandPreference()),
   );
 
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
+    async (_event, request?: { provider?: unknown; recheck?: unknown }) => {
+      const provider = isForgeKind(request?.provider) ? request.provider : "github";
+      return await getForgeHostRegistry().discover(provider, { force: request?.recheck === true });
+    },
+  );
+
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.handle(
     SETTINGS_READ_CHANNEL,
@@ -2133,6 +2146,14 @@ export function registerSettingsIpcHandlers(
         await options?.onConfigPatchWritten?.(request.patch);
       }
       invalidateAcpRefreshCacheAfterWrite(request.patch);
+      if (
+        request.patch.applications?.gh?.hostSelection !== undefined
+        || request.patch.applications?.gh?.allowedHosts !== undefined
+        || request.patch.applications?.glab?.hostSelection !== undefined
+        || request.patch.applications?.glab?.allowedHosts !== undefined
+      ) {
+        clearGitHubRemoteCache();
+      }
       if (service && messagingPatchTouchesRuntime(request.patch)) {
         await applyLatestMessagingRuntimeConfig(activeService);
       }
@@ -2912,6 +2933,7 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL);
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);

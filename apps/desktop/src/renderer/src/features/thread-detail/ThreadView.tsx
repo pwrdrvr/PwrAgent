@@ -221,6 +221,7 @@ import {
 } from "./thread-rewind";
 import { LiveWorkRail } from "./LiveWorkRail";
 import {
+  codexMcpSignInHint,
   McpInventoryPanel,
   type McpInventoryPanelRequest,
 } from "./McpInventoryPanel";
@@ -929,6 +930,7 @@ export type ThreadViewProps = {
    * that needs authorization, or that an operator turned off for every
    * thread, cannot be repaired from the panel itself.
    */
+  onOpenMcpImport?: () => void;
   /** Opens Settings → Plugins, at one connection's row when it is named. */
   onOpenPluginSettings?: (connectionId?: string) => void;
   /** The profile's Settings, for the Decisions tab's provider setup. */
@@ -1687,6 +1689,7 @@ export function ThreadView(props: ThreadViewProps) {
   const [mcpInventoryRequest, setMcpInventoryRequest] =
     useState<McpInventoryPanelRequest>();
   const mcpInventoryRequestSequence = useRef(0);
+  const mcpSignInCheck = useRef<{ key: string; names: Set<string> } | undefined>(undefined);
   useEffect(() => {
     setMcpInventoryRequest(undefined);
   }, [selectedThreadKey]);
@@ -2704,6 +2707,27 @@ export function ThreadView(props: ThreadViewProps) {
         return;
       }
 
+      const hint = selectedThread.source === "codex" ? codexMcpSignInHint(event.notification) : undefined;
+      if (hint && selectedThreadKey && props.desktopApi?.listThreadMcpServers) {
+        const key = selectedThreadKey;
+        if (mcpSignInCheck.current?.key === key) {
+          mcpSignInCheck.current.names.add(hint);
+        } else {
+          const pending = { key, names: new Set([hint]) };
+          mcpSignInCheck.current = pending;
+          const target = selectedThread.federation?.ref.target ?? readRendererFederationTarget();
+          void props.desktopApi.listThreadMcpServers({
+            backend: "codex", threadId: selectedThread.id, federationTarget: target, detail: "toolsAndAuthOnly",
+          }).then(({ servers }) => {
+            if (mcpSignInCheck.current !== pending || selectedThreadKeyRef.current !== key) return;
+            if (servers.some((server) => pending.names.has(server.name) && server.authStatus === "notLoggedIn")) {
+              setMcpInventoryRequest({ requestId: ++mcpInventoryRequestSequence.current, detail: "toolsAndAuthOnly", servers });
+            }
+          }).catch(() => undefined).finally(() => {
+            if (mcpSignInCheck.current === pending) mcpSignInCheck.current = undefined;
+          });
+        }
+      }
       if (
         event.notification.method === "mcpServer/startupStatus/updated"
         || event.notification.method === "mcpServer/oauthLogin/completed"
@@ -3043,6 +3067,7 @@ export function ThreadView(props: ThreadViewProps) {
     deferLiveTranscriptEntry,
     liveNotificationTurnId,
     selectedThread,
+    selectedThreadKey,
     updatePendingProtocolActivityEntries,
   ]);
 
@@ -3734,6 +3759,11 @@ export function ThreadView(props: ThreadViewProps) {
             <McpInventoryPanel
               desktopApi={props.desktopApi}
               onDismiss={() => setMcpInventoryRequest(undefined)}
+              key={selectedThreadKey}
+              onOpenImport={props.onOpenMcpImport}
+              onRetry={() => selectedThreadKeyRef.current === selectedThreadKey
+                ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
+                : Promise.resolve(false)}
               request={mcpInventoryRequest}
               thread={selectedThread}
             />

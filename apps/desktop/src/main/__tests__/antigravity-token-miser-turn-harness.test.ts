@@ -614,12 +614,13 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
   });
 
   it("property: parallel retrievals on under-cap outputs in one ACP context snapshot charge retrievalRequestCachedTokens once", async () => {
+    let runIndex = 0;
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1_000, max: 500_000 }),
         fc.integer({ min: 1, max: 6 }),
         async (usedTokens, retrievalCount) => {
-          const threadId = `prop-thread-${usedTokens}-${retrievalCount}`;
+          const threadId = `prop-thread-${++runIndex}-${usedTokens}-${retrievalCount}`;
           const gate = await tokenMiserStore.store({
             backend: "acp:antigravity",
             threadId,
@@ -653,6 +654,132 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
       ),
       { numRuns: 5 },
     );
+  });
+
+  it("regression (seed -550227163): isolates repeated [1001, 1] inputs across threads while deduplicating same-thread ACP snapshots within a turn", async () => {
+    // Replays the exact 4-case sequence from fast-check seed -550227163 (failure path 3)
+    // where [1001, 1] repeats on the 1st and 4th runs.
+    const seededRuns: ReadonlyArray<readonly [number, number]> = [
+      [1_001, 1],
+      [1_016, 2],
+      [1_014, 3],
+      [1_001, 1],
+    ];
+    for (const [index, [usedTokens, retrievalCount]] of seededRuns.entries()) {
+      const threadId = `regression-thread-${index + 1}-${usedTokens}-${retrievalCount}`;
+      const gate = await tokenMiserStore.store({
+        backend: "acp:antigravity",
+        threadId,
+        turnId: "turn-reg",
+        toolUseId: `tool-reg-${index + 1}`,
+        toolName: "run_command",
+        output: "z".repeat(8_000),
+        baselineCharacters: 8_000,
+        baselineParentTokenCap: estimateTokenCount(10_240),
+        replacementCharacters: 1_200,
+        summary: { summary: "Seeded regression gate.", usefulDetails: [] },
+      });
+      tokenMiserStore.recordParentContextTokens({
+        backend: "acp:antigravity",
+        threadId,
+        usedTokens,
+      });
+      for (let i = 0; i < retrievalCount; i++) {
+        await tokenMiserStore.confirmDirectRetrieval({
+          objectId: gate.objectId,
+          threadId,
+          backend: "acp:antigravity",
+          bytes: 120,
+          kind: "source",
+        });
+      }
+      const meta = (await tokenMiserStore.readMetadata(gate.objectId))!;
+      expect(meta.retrievalRequestCachedTokens).toBe(usedTokens);
+      expect(meta.retrievedCharacters).toBe(120 * retrievalCount);
+    }
+
+    // Product accounting invariant: on the SAME thread and turn, duplicate context-window
+    // snapshots at 1001 tokens charge only once across parallel retrievals on distinct gates,
+    // and starting a new turn resets the snapshot so the next turn charges again.
+    const sharedThreadId = "regression-shared-thread-1001";
+    tokenMiserStore.startTurn(sharedThreadId, "turn-1", "acp:antigravity");
+    const firstGate = await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      turnId: "turn-1",
+      toolUseId: "tool-shared-1",
+      toolName: "run_command",
+      output: "z".repeat(8_000),
+      baselineCharacters: 8_000,
+      baselineParentTokenCap: estimateTokenCount(10_240),
+      replacementCharacters: 1_200,
+      summary: { summary: "First shared-thread gate.", usefulDetails: [] },
+    });
+    const secondGate = await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      turnId: "turn-1",
+      toolUseId: "tool-shared-2",
+      toolName: "run_command",
+      output: "z".repeat(8_000),
+      baselineCharacters: 8_000,
+      baselineParentTokenCap: estimateTokenCount(10_240),
+      replacementCharacters: 1_200,
+      summary: { summary: "Second shared-thread gate.", usefulDetails: [] },
+    });
+    tokenMiserStore.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      usedTokens: 1_001,
+    });
+    await tokenMiserStore.confirmDirectRetrieval({
+      objectId: firstGate.objectId,
+      threadId: sharedThreadId,
+      backend: "acp:antigravity",
+      bytes: 120,
+      kind: "source",
+    });
+    tokenMiserStore.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      usedTokens: 1_001,
+    });
+    await tokenMiserStore.confirmDirectRetrieval({
+      objectId: secondGate.objectId,
+      threadId: sharedThreadId,
+      backend: "acp:antigravity",
+      bytes: 120,
+      kind: "source",
+    });
+    expect((await tokenMiserStore.readMetadata(firstGate.objectId))?.retrievalRequestCachedTokens).toBe(1_001);
+    expect((await tokenMiserStore.readMetadata(secondGate.objectId))?.retrievalRequestCachedTokens).toBeUndefined();
+
+    tokenMiserStore.startTurn(sharedThreadId, "turn-2", "acp:antigravity");
+    const nextTurnGate = await tokenMiserStore.store({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      turnId: "turn-2",
+      toolUseId: "tool-shared-3",
+      toolName: "run_command",
+      output: "z".repeat(8_000),
+      baselineCharacters: 8_000,
+      baselineParentTokenCap: estimateTokenCount(10_240),
+      replacementCharacters: 1_200,
+      summary: { summary: "Next-turn shared-thread gate.", usefulDetails: [] },
+    });
+    tokenMiserStore.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      usedTokens: 1_001,
+    });
+    await tokenMiserStore.confirmDirectRetrieval({
+      objectId: nextTurnGate.objectId,
+      threadId: sharedThreadId,
+      backend: "acp:antigravity",
+      bytes: 120,
+      kind: "source",
+    });
+    expect((await tokenMiserStore.readMetadata(nextTurnGate.objectId))?.retrievalRequestCachedTokens).toBe(1_001);
   });
 
   it.skipIf(process.platform === "win32")(

@@ -129,6 +129,11 @@ export function getOwnerHostServices(): OwnerHostServices {
   return host;
 }
 
+/** Standalone protocol tools can run before an owner supplies application metadata. */
+export function getOwnerApplication(): OwnerHostServices["application"] | undefined {
+  return host?.application;
+}
+
 export const applicationHost: OwnerHostServices["application"] = {
   getVersion: () => getOwnerHostServices().application.getVersion(),
   get isPackaged() { return getOwnerHostServices().application.isPackaged; },

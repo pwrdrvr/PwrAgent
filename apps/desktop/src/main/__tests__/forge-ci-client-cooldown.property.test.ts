@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
+import { ForgeHostRegistry, setForgeHostRegistryForTesting } from "../pr-status/forge-host-registry";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
 
@@ -17,7 +18,10 @@ import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
  * The oracle is the cooldown deadline computed from the responses the fake
  * GitHub returned, not read from the client.
  */
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  setForgeHostRegistryForTesting(undefined);
+  vi.restoreAllMocks();
+});
 
 const REPO: ForgeRepository = { provider: "github", host: "github.com", owner: "example", repo: "project" };
 const START = Date.parse("2026-11-11T12:00:00Z");
@@ -95,6 +99,7 @@ describe("Forge CI client cooldown (model)", () => {
     const controller = new AbortController();
     const cancelled = client.requestGithub(REPO, { path: "cancelled" }, controller.signal);
     const cooled = client.requestGithub(REPO, { path: "cooled" });
+    // Another host uses its own request slots and is not blocked by github.com.
     const otherHost = client.requestGithub({ ...REPO, host: "ghe.example.com" }, { path: "other" });
     const cancelledCheck = expect(cancelled).rejects.toMatchObject({ code: "cancelled" });
     const cooledCheck = expect(cooled).rejects.toMatchObject({
@@ -104,13 +109,37 @@ describe("Forge CI client cooldown (model)", () => {
     const firstCheck = expect(first).rejects.toMatchObject({ code: "rate_limited" });
 
     controller.abort();
-    expect(takeToken).toHaveBeenCalledTimes(3);
+    await otherCheck;
+    expect(takeToken).toHaveBeenCalledTimes(4);
     rateLimited.resolve(new Response(null, { status: 429 }));
-    await Promise.all([firstCheck, cancelledCheck, cooledCheck, otherCheck]);
+    await Promise.all([firstCheck, cancelledCheck, cooledCheck]);
     expect(paths).toEqual(["first", "held", "held", "other"]);
     expect(takeToken).toHaveBeenCalledTimes(4);
     holds.resolve();
     await Promise.all(held);
+  });
+
+  it("enforces per-host enablement before admitting CI requests", async () => {
+    const registry = new ForgeHostRegistry({
+      readSelection: () => ({ mode: "selected", allowedHosts: ["github.com"] }),
+      readExtraKnownHosts: () => [],
+    });
+    setForgeHostRegistryForTesting(registry);
+    const fetcher = vi.fn(async () => Response.json({}));
+    const client = new ForgeCiClient({
+      fetch: fetcher as unknown as typeof fetch,
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+    });
+    await expect(
+      client.requestGithub({ ...REPO, host: "github.shuttercorp.net" }, { path: "repos/a/b" }),
+    ).rejects.toMatchObject({ code: "provider_disabled" });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    await expect(client.requestGithub(REPO, { path: "repos/a/b" })).resolves.toEqual({});
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("can start a GitLab read as soon as the local budget permits it", async () => {

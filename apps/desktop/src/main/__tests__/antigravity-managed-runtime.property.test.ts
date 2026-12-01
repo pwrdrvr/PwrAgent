@@ -1,3 +1,4 @@
+import { getOwnerHostServices } from "../owner-host";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -320,13 +321,13 @@ describe.skipIf(process.platform === "win32")("managed Antigravity activation", 
     await withRuntimeRoot(async (directory) => {
       const archive = await makeArchive(directory);
       const version = "1.5.14";
+      const hostVersion = "93.7.1+validator";
+      using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+      using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(hostVersion);
       const request = vi.spyOn(AcpStdioJsonRpcTransport.prototype, "request").mockImplementation(async (method, params) => {
         expect(method).toBe("initialize");
         expect(params?.protocolVersion).toBe(1);
-        const info = params?.clientInfo as { name?: string; version?: string } | undefined;
-        if (info && (typeof info.name !== "string" || typeof info.version !== "string")) {
-          throw new Error("ACP error -32602: invalid client implementation information");
-        }
+        expect(params?.clientInfo).toEqual({ name: "pwragent", title: "PwrAgent", version: hostVersion });
         return { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version } };
       });
       try {

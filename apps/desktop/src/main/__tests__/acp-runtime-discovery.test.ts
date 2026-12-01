@@ -1,5 +1,7 @@
+import { getOwnerHostServices } from "../owner-host";
 import { describe, expect, it, vi } from "vitest";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import type { AcpJsonRpcTransport } from "../acp/acp-client";
 import {
   discoverAcpRuntimeCapabilities,
@@ -8,6 +10,16 @@ import {
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 
 describe("discoverAcpRuntimeCapabilities", () => {
+  it("reports the owner version during capability discovery", async () => {
+    const version = "93.7.1-beta.3+discovery";
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+    using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(version);
+    const transport = new FakeAcpAgentTransport();
+    await discoverAcpRuntimeCapabilities(buildKimiAgent(), { cwd: "/repo", transportFactory: () => transport });
+    const info = { name: "pwragent", title: "PwrAgent", version };
+    expect(transport.requests[0]).toMatchObject({ method: "initialize", params: { protocolVersion: 2, clientInfo: info, info } });
+  });
+
   it("discovers dynamic per-model thinking levels and restores the original model", async () => {
     let selectedModel = "kimi-code/kimi-for-coding";
     const request = vi.fn(
