@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   copyFile,
   mkdir,
   mkdtemp,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -320,7 +322,11 @@ describe("retaining a managed startup selection", () => {
         requirePlatformSignature: true, verifyPlatformSignature, verifyMacosCodeModeHostEntitlements,
         probeVersion: vi.fn(versionProbe(version)) };
       if (scenario === "valid") {
+        // A POSIX host repairs execute bits. A Windows host validating this
+        // macOS fixture must leave the file's read-only attribute alone.
+        await chmod(command, 0o444);
         await retainManagedCodexCommand(command, options);
+        expect((await stat(command)).mode & 0o777).toBe(process.platform === "win32" ? 0o444 : 0o755);
         expect(options.probeVersion).toHaveBeenCalledTimes(3);
         await retainManagedCodexCommand(command, options);
         expect(options.probeVersion).toHaveBeenCalledTimes(3);
