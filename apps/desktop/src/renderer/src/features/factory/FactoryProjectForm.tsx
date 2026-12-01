@@ -40,6 +40,12 @@ export function FactoryProjectBar(props: {
           const project = props.projects.find((candidate) => candidate.key === directory.key);
           if (project) props.onSelect(project);
         }} />
+      {props.adding ? (
+        <button type="button" className="button button--secondary" disabled={props.adding.busy} onClick={props.adding.add}>
+          {props.adding.busy ? "Adding…" : "Add project…"}
+        </button>
+      ) : null}
+      {props.adding?.error ? <span className="factory-warning" role="alert">{props.adding.error}</span> : null}
       {origin ? (
         <span className="factory-origin">
           {props.confirmed ? `${props.confirmed.owner}/${props.confirmed.name}` : `${origin.owner}/${origin.repository}`}

@@ -63,11 +63,13 @@ export async function seedFactoryBoard(homeRoot: string) {
 }
 
 /** Opens Factory from View, then picks Aster from the picker a first run opens with. */
-export async function openFactoryBoard(app: { window: Page; electronApp: ElectronApplication }) {
-  await expect(app.window.getByRole("button", { name: /^Open PwrAgent profile menu:/ })).toBeVisible();
-  const nextWindow = app.electronApp.waitForEvent("window");
-  await clickApplicationMenuItem(app.electronApp, "View", "Factory");
-  const factory = await nextWindow;
+export async function openFactoryBoard(app: { window: Page; electronApp: ElectronApplication }, entry: "menu" | "sidebar" = "menu") {
+  const sidebarButton = app.window.getByRole("button", { name: "Open Factory", exact: true });
+  if (entry === "sidebar") await expect(sidebarButton).toBeVisible();
+  const [factory] = await Promise.all([
+    app.electronApp.waitForEvent("window", { timeout: 10_000 }),
+    entry === "sidebar" ? sidebarButton.click({ timeout: 5_000 }) : clickApplicationMenuItem(app.electronApp, "View", "Factory"),
+  ]);
   await expect(factory).toHaveURL(/#factory$/);
   await expect(factory.getByRole("heading", { name: "Factory board" })).toBeVisible();
   const picker = factory.getByRole("dialog", { name: "Project picker", exact: true });

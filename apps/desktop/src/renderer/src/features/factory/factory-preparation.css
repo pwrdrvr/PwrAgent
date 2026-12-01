@@ -1,0 +1,26 @@
+.factory-preparation {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.factory-preparation fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.factory-preparation-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding-block: 5px;
+}
+.factory-preparation-pr { flex: 1 1 240px; overflow-wrap: anywhere; }
+.factory-preparation-pr .factory-context { padding-inline-start: 22px; }
+.factory-preparation-item .settings-input { flex: 1 1 180px; min-width: 0; }
+
+.factory-preparation-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sidebar-preparation-dialog {
+  max-height: 80vh;
+  overflow: auto;
+}

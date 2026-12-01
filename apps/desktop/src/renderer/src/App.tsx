@@ -4613,6 +4613,7 @@ function DesktopAppShell(props: {
           <Sidebar
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
+            onOpenFactory={desktopApi?.openFactoryWindow}
             footerStatus={(
               <CodexUpdatePill
                 desktopApi={desktopApi}

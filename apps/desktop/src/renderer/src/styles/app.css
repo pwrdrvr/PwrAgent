@@ -5810,6 +5810,8 @@ textarea,
   line-height: 1;
 }
 
+.runtime-identity__factory { flex: 0 0 auto; }
+
 .runtime-identity__button:hover,
 .runtime-identity__button:focus-visible {
   border-color: var(--accent-border);
@@ -10962,6 +10964,18 @@ button.stack-display__thread,
   margin-left: -1px;
   background: var(--text-primary);
   opacity: 0.72;
+}
+
+.thread-factory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-block: 4px;
+}
+.thread-factory-actions [role="alert"],
+.thread-factory-actions [role="status"] {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
 }
 
 .sidebar-thread-card__footer {

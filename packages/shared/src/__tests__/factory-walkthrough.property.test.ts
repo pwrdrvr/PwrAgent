@@ -156,3 +156,18 @@ describe("factory-walkthrough properties", () => {
     );
   });
 });
+
+it("requires both cleared review and finished passing checks for a final merge decision", () => {
+  for (const checksPassed of [true, false]) {
+    for (const reviewApproved of [true, false]) {
+      for (const checksPending of [true, false]) {
+        const queue = classifyWalkthroughQueue({
+          key: "pr:7", lane: "Waiting", prNumber: 7, prLifecycle: "open",
+          checksPassed, checksPending, reviewApproved, mergeableState: "clean",
+        });
+        expect({ checksPassed, reviewApproved, checksPending, ready: queue === "ready_to_merge" })
+          .toEqual({ checksPassed, reviewApproved, checksPending, ready: checksPassed && reviewApproved && !checksPending });
+      }
+    }
+  }
+});

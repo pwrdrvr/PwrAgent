@@ -147,6 +147,19 @@ function makeProjection(pullRequests: FactoryProjectPullRequest[]): FactoryProje
 }
 
 describe("Factory Kanban column classification", () => {
+  it("requires review and passing checks before calling an open PR in the Land stage ready", () => {
+    fc.assert(fc.property(intakeRunArb, (run) => {
+      const pr: FactoryProjectPullRequest = {
+        number: 7, title: "Candidate", url: "https://github.com/northwind-labs/Aster/pull/7",
+        firstParty: true, lifecycle: "open", draft: false, revision: { headOid: HEAD, baseOid: BASE },
+      };
+      const row = factoryRows(makeProjection([pr]), undefined, new Map())[0]!;
+      const landing = { ...row, run: { ...run, stage: "land", status: "active", activeRole: "Land" } } as const;
+      expect(factoryKanbanColumn(landing)).toBe("Checks & Review");
+      expect(factoryKanbanColumn({ ...landing, pr: { ...pr, activity: { checks: "passed", review: "approved" } } })).toBe("Ready to land");
+    }), { numRuns: 5 });
+  });
+
   it("assigns every row to exactly one deterministic column, keeps partition exact, and keeps track blocked invariant", () => {
     fc.assert(fc.property(
       fc.uniqueArray(fc.integer({ min: 1, max: 30 }), { maxLength: 6 }).chain((nums) =>
@@ -252,7 +265,7 @@ describe("Factory Kanban column classification", () => {
         const greenRow = rows.find((row) => row.pr?.number === 11)!;
 
         expect(factoryKanbanColumn(draftRow)).toBe("Draft / Building");
-        expect(factoryKanbanColumn(greenRow)).toBe("Ready to land");
+        expect(factoryKanbanColumn(greenRow)).toBe(readySignal === "approved" || readySignal === "settled" ? "Ready to land" : "Checks & Review");
         expect(factoryKanbanColumn(draftRow)).not.toBe(factoryKanbanColumn(greenRow));
       },
     ), { numRuns: 30 });

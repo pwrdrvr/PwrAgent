@@ -605,8 +605,8 @@ it("adds a project from the first run and opens the board on it", async () => {
   expect(prRow(2)).toBeVisible();
 });
 
-it("opens on the project last read here and reads its origin's pull requests without a form", async () => {
-  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2, "directory:/example/cedar": 1 }));
+it.each([1, 120])("reopens the last project after %i minutes and refreshes a morning-old inventory", async (minutes) => {
+  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: Date.now() - minutes * 60_000, "directory:/example/cedar": 1 }));
   const read = vi.fn(async () => list(3));
   const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar", origin: { owner: "o", repository: "Cedar" } };
   vi.stubGlobal("pwragent", { listFactoryProjects: async () => [cedar, aster], readFactoryProject: read, openFactoryThread: vi.fn() });
@@ -618,7 +618,7 @@ it("opens on the project last read here and reads its origin's pull requests wit
   expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
   expect(prRow(3)).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined, ...(minutes === 120 ? { refresh: true } : {}) });
   expect(screen.getByText(`${repo.owner}/${repo.name}`)).toBeVisible();
   expect(screen.queryByRole("textbox", { name: /Repository/ })).toBeNull();
 });
@@ -865,6 +865,12 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   expect(screen.getByRole("heading", { name: "Autopilot policy & observe ledger" })).toBeVisible();
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
+  const browser = vi.spyOn(window, "open").mockReturnValue(null);
+  await click(screen.getByRole("button", { name: "Edit policy on GitHub" }));
+  expect(browser).toHaveBeenCalledWith("https://github.com/northwind-labs/Aster/edit/main/.pwragent/factory.toml", "_blank", "noopener,noreferrer");
+  await click(screen.getByRole("button", { name: "Back to board" }));
+  await click(screen.getByRole("button", { name: "Set up semi-auto" }));
+  expect(screen.getByRole("heading", { name: "Set up semi-auto" })).toBeVisible();
 });
 
 it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Settle, message + review timing, Squash merge, and client auto-merge", async () => {
@@ -1358,4 +1364,137 @@ it("omits snoozed indicator on active Autopilot runs and does not mislabel exter
   const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
   expect(snoozedToggle).not.toHaveTextContent(/intake$/i);
   expect(snoozedToggle).not.toHaveTextContent(/\b1 intake\b/i);
+});
+
+it("hands off ten selected PRs once each and retries only the failed delivery", async () => {
+  const inventory = list(11);
+  for (const pr of inventory.pullRequests) {
+    pr.localState = {
+      threads: [{ threadRef: `pwragent://thread/t${pr.number}?backend=codex`, running: false, snoozed: false, settled: false }],
+      agentRunning: false, snoozed: false, settled: false,
+    };
+  }
+  inventory.pullRequests[10]!.localState = undefined;
+  let fail = true;
+  const submit = vi.fn(async ({ threadId }: { threadId: string }) => {
+    if (fail && threadId === "t2") throw new Error("Owner offline");
+    return { queueStatus: "queued" };
+  });
+  const read = vi.fn(async () => inventory);
+  const open = vi.fn(async () => {});
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], openFactoryThread: open,
+    readFactoryProject: read, submitThreadReply: submit, listThreadTodos: async () => ({ todos: [
+      { id: "prepared", backend: "codex", threadId: "t2", title: "Decide on cancellation",
+        action: { type: "merge_pull_request", pullRequest: inventory.pullRequests[1]!.url },
+        sourceProject: { key: "directory:/worktree", path: "/worktree" } },
+      { id: "routed", backend: "codex", threadId: "t2", title: "Approval for another project", targetProject: { key: "elsewhere" } },
+    ] }),
+  });
+  const view = render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByText("Prepare pull requests"));
+  await click(screen.getByRole("button", { name: "Select eligible" }));
+  fireEvent.change(screen.getByLabelText("Feedback for #2"), { target: { value: "Cover cancellation" } });
+  fireEvent.change(screen.getByLabelText("Feedback for #8"), { target: { value: "Verify migration rollback" } });
+  await click(screen.getByRole("button", { name: "Prepare 10 for final merge" }));
+  await screen.findByText("Owner offline");
+  expect(submit).toHaveBeenCalledTimes(10);
+  expect(submit.mock.calls[1]?.[0]).toMatchObject({ threadId: "t2", input: [{ text: expect.stringContaining("Cover cancellation") }] });
+  expect(submit.mock.calls[7]?.[0]).toMatchObject({ threadId: "t8", input: [{ text: expect.stringContaining("Verify migration rollback") }] });
+  fail = false;
+  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(11));
+  expect(submit.mock.calls[10]?.[0].threadId).toBe("t2");
+  expect(read).toHaveBeenCalledTimes(1);
+  view.unmount();
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("button", { name: "Project to-dos" }));
+  const history = within(screen.getByRole("region", { name: "Recent handoffs" }));
+  expect(history.getAllByRole("button")).toHaveLength(10);
+  expect(await screen.findByText("Decide on cancellation")).toBeVisible();
+  expect(screen.queryByText("Approval for another project")).toBeNull();
+  await click(history.getByRole("button", { name: "Open thread for #2 · Improve cache 2" }));
+  expect(open).toHaveBeenCalledWith("pwragent://thread/t2?backend=codex");
+});
+
+it("refreshes the project inventory once on returning after hours away", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(observedAt);
+  const { read } = depot(10);
+  await load();
+  act(() => { window.dispatchEvent(new Event("blur")); });
+  clock.mockReturnValue(observedAt + 2 * 60 * 60_000);
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(read.mock.calls.filter(([request]) => request.refresh)).toEqual([[{
+    projectKey, repository: repo.name, candidate: undefined, refresh: true,
+  }]]);
+});
+
+it("keeps a partially delivered brief on the same planning thread and reads decisions for the selected project", async () => {
+  const start = vi.fn(async () => ({ backend: "codex", threadId: "planned", turnStartFailure: { message: "Busy owner" } }));
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "started" });
+  const todos = vi.fn(async () => ({ todos: [
+    { id: "ours", title: "Review cancellation spec", sourceProject: aster, backend: "codex", threadId: "planned" },
+    { id: "theirs", title: "Other project approval", sourceProject: { key: "elsewhere" } },
+  ] }));
+  const open = vi.fn(async () => {});
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], openFactoryThread: open,
+    readFactoryProject: async () => list(0), listThreadTodos: todos,
+    getNavigationLaunchpadConfig: async () => ({ defaults: { backend: "codex", executionMode: "default" } }),
+    materializeDirectoryLaunchpad: start, submitThreadReply: submit,
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(screen.getByRole("button", { name: "Start a project brief" }));
+  fireEvent.change(screen.getByRole("textbox", { name: /What should Aster deliver/ }), { target: { value: "Support cancellation" } });
+  await click(screen.getByRole("button", { name: "Draft specification" }));
+  expect(await screen.findByText("Busy owner")).toBeVisible();
+  await click(screen.getByRole("button", { name: "Draft specification" }));
+  expect(screen.getByText("Brief delivered to the planning thread.")).toBeVisible();
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ directoryKey: expect.not.stringMatching(/^directory:/), launchpad: expect.objectContaining({ directoryPath: aster.path, directoryKey: projectKey }) }));
+  expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "planned", input: [
+    { type: "text", text: expect.stringContaining("Support cancellation") },
+  ] }));
+  expect(todos).not.toHaveBeenCalled();
+  await click(screen.getByRole("button", { name: "Project to-dos" }));
+  expect(await screen.findByText("Review cancellation spec")).toBeVisible();
+  expect(screen.queryByText("Other project approval")).toBeNull();
+  await click(screen.getByRole("button", { name: "Open thread" }));
+  expect(open).toHaveBeenCalledWith("pwragent://thread/planned?backend=codex");
+});
+
+it("starts unlinked PRs in separate worktrees without replacing the project composer draft", async () => {
+  const config = vi.fn(async () => ({ defaults: { backend: "codex", executionMode: "default" } }));
+  const start = vi.fn(async () => ({ backend: "codex", threadId: "prepared" }));
+  const inventory = list(4);
+  inventory.pullRequests[3]!.firstParty = false;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], openFactoryThread: vi.fn(), submitThreadReply: vi.fn(),
+    readFactoryProject: async () => inventory, getNavigationLaunchpadConfig: config, materializeDirectoryLaunchpad: start,
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Select eligible" }));
+  await click(screen.getByRole("button", { name: "Prepare 3 for final merge" }));
+  expect(config).toHaveBeenCalledOnce();
+  expect(start).toHaveBeenCalledTimes(3);
+  for (const pr of inventory.pullRequests.slice(0, 3)) {
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      directoryKey: expect.stringMatching(/^factory:/), requiredWorkMode: "worktree", worktreeBase: "default_branch",
+      launchpad: expect.objectContaining({ directoryKey: projectKey, directoryPath: aster.path, workMode: "worktree" }),
+      input: [{ type: "text", text: expect.stringContaining(pr.url) }],
+    }));
+  }
+  expect(await screen.findAllByText("Started in new worktree")).toHaveLength(3);
+  inventory.pullRequests[0]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/prepared?backend=codex", running: true, snoozed: false, settled: false }],
+    agentRunning: true, settled: false, snoozed: false,
+  };
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
+  expect(screen.getAllByText("Started in new worktree")).toHaveLength(3);
+  expect(screen.getByRole("button", { name: "Select eligible" })).toBeDisabled();
 });

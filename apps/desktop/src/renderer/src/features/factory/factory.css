@@ -1695,3 +1695,15 @@
     padding-inline: 14px;
   }
 }
+
+.factory-task-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 8px;
+}
+.factory-task-bar:empty { display: none; }
+.factory-task-bar [aria-expanded="true"] { outline: 1px solid var(--accent); }
+.factory-queue .factory-scope { padding: 6px 0; }
+.factory-decision-list { padding-inline-start: 20px; }
+.factory-decision-list li { padding-bottom: 8px; overflow-wrap: anywhere; }

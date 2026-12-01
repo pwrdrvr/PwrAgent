@@ -377,6 +377,8 @@ function useRevealListChange<Args extends unknown[], Result>(
 
 import type { NavigationDirectoryDisclosure } from "../../lib/useNavigationDirectoryDisclosure";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { sidebarPreparationItems, SidebarPreparationDialog } from "../factory/SidebarPreparationDialog";
+import { FactorySidebarButton } from "../factory/FactorySidebarButton";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 import { ProjectCheckoutsDialog } from "./ProjectCheckoutsDialog";
 import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
@@ -389,6 +391,7 @@ type SidebarProps = {
   mastheadNotificationsControl?: ReactNode;
   /** A small status at the rail's foot, such as a Codex update; renders nothing while idle. */
   footerStatus?: ReactNode;
+  onOpenFactory?: () => Promise<void>;
   directoryDisclosure?: NavigationDirectoryDisclosure;
   /** True while a full-window layer (Settings, Automations) covers it. */
   inert?: boolean;
@@ -1305,6 +1308,8 @@ function SidebarContent(props: SidebarProps) {
   useEffect(() => {
     setRenamingRow(undefined);
   }, [props.browseMode]);
+  const [prepareItems, setPrepareItems] = useState<ReturnType<typeof sidebarPreparationItems>>();
+  const submitPreparation = getDesktopApi()?.submitThreadReply;
   const [lockDialog, setLockDialog] = useState<{
     thread: NavigationThreadSummary;
     mode: "lock" | "edit";
@@ -4420,9 +4425,9 @@ function SidebarContent(props: SidebarProps) {
           </div>
         ) : null}
 
-        {!federationLabel && props.activeProfile ? (
+        {!federationLabel && (props.activeProfile || props.onOpenFactory) ? (
           <div className="runtime-identity" aria-label="PwrAgent profile">
-            <ProfileIdentityButton
+            {props.activeProfile ? <ProfileIdentityButton
               buttonRef={profileMenuTriggerRef}
               hasMenu={Boolean(props.profiles?.length)}
               label={profileLabel ?? `profile:${props.activeProfile}`}
@@ -4439,7 +4444,8 @@ function SidebarContent(props: SidebarProps) {
                 setDirectoryTargetMenu(undefined);
                 setProfileMenuOpen((open) => !open);
               }}
-            />
+            /> : null}
+            {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
             {profileMenuVisible && props.profiles ? (
               <div
                 ref={profileMenuRef}
@@ -4852,6 +4858,17 @@ function SidebarContent(props: SidebarProps) {
               props.onThreadPlacementUndo?.(settled ? "settle" : "unsettle", undo);
             });
           };
+          const candidates = contextMenu && !federationTarget && submitPreparation
+            ? sidebarPreparationItems(contextMenuIsBulk ? contextMenuThreads : [contextMenu.thread], contextMenu.pullRequest?.url)
+            : [];
+          const prepareAction = candidates.length ? (
+            <div key="prepare-prs" className="thread-context-menu__section">
+              <button type="button" role="menuitem" onClick={() => {
+                setContextMenu(undefined);
+                setPrepareItems(candidates);
+              }}>Prepare for final merge…</button>
+            </div>
+          ) : null;
           return (
             contextMenu ? (
               <div
@@ -4874,6 +4891,7 @@ function SidebarContent(props: SidebarProps) {
               >
                 {contextMenuIsBulk ? (
                   joinMenuSections([
+                    prepareAction,
                     bulkRemovableRemotePins.length > 0 ? (
                         <div key="remote-pins" className="thread-context-menu__section">
                           <button
@@ -5050,6 +5068,7 @@ function SidebarContent(props: SidebarProps) {
                   ])
                 ) : (
                   joinMenuSections([
+                    prepareAction,
                     contextMenu.openIn?.targets.length ? (
                       <ThreadOpenInMenuItems
                         key="open-in"
@@ -5640,6 +5659,11 @@ function SidebarContent(props: SidebarProps) {
             ) : null
           );
         })()}
+
+        {prepareItems && submitPreparation ? (
+          <SidebarPreparationDialog items={prepareItems} submit={submitPreparation}
+            returnFocus={contextMenuOpenerRef} onClose={() => setPrepareItems(undefined)} />
+        ) : null}
 
         {mergingPullRequest && pullRequestMerge ? (
           <MergePullRequestDialog

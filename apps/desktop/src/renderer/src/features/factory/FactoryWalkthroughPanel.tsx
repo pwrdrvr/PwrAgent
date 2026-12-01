@@ -39,6 +39,7 @@ export function FactoryWalkthroughPanel(props: {
   actionError?: string;
   onSelectQueue: (queueId: FactoryWalkthroughQueueId) => void;
   onBack: () => void;
+  onSetupSemiAuto?: () => void;
   onPass: (rowKey: string) => void;
   onResetPassed: () => void;
   onOpenThread: (threadRef: string) => void;
@@ -90,6 +91,9 @@ export function FactoryWalkthroughPanel(props: {
           <p className="factory-context">{meta.description}</p>
         </div>
         <div className="factory-actions">
+          {props.onSetupSemiAuto ? (
+            <button className="button button--secondary" type="button" onClick={props.onSetupSemiAuto}>Set up semi-auto</button>
+          ) : null}
           {props.partition.passedKeys.length > 0 ? (
             <button className="button button--secondary" type="button" onClick={props.onResetPassed} disabled={props.busy}>
               Reset passed ({props.partition.passedKeys.length})

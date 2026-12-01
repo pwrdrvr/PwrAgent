@@ -1451,3 +1451,55 @@ describe("sidebar hover cards, modeled", () => {
     });
   });
 });
+
+it("reads Factory evidence only on demand and sends preparation to the thread on the card", async () => {
+  const read = vi.fn().mockResolvedValueOnce({ repository: { owner: "acme", name: "orbit", id: "R1" } })
+    .mockResolvedValueOnce({
+      pullRequests: [],
+      selected: { kind: "observed", evidence: {
+        revisionState: "current", revision: { headOid: "abc1234" }, ci: "pending", receipts: [], pullRequest: {},
+      } },
+    });
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "queued" });
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+  renderSidebar({ threads: [thread("factory-thread", { homeProject: { directoryKey: "dir1" }, prs: [pr(7)] })] });
+  const shown = hoverOpen("factory-thread");
+  expect(read).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ projectKey: "dir1", selection: expect.objectContaining({ repositoryId: "R1", number: 7 }) }));
+  expect(shown).toHaveTextContent("Head abc1234 · Checks pending");
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  expect(submit).toHaveBeenCalledWith({ backend: "codex", threadId: "factory-thread", input: [
+    { type: "text", text: expect.stringContaining("https://github.com/acme/orbit/pull/7") },
+  ] });
+  expect(shown).toHaveTextContent("Queued in thread");
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Request review & risk assessment" })); });
+  expect(submit).toHaveBeenLastCalledWith({ backend: "codex", threadId: "factory-thread", input: [
+    { type: "text", text: expect.stringContaining("Keep this pass read-only") },
+  ] });
+  expect(shown).toHaveTextContent("Assessment · Queued in thread");
+});
+
+it("prepares the sidebar selection with its own feedback and excludes legacy fork attachments", async () => {
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "queued" });
+  Object.assign(window, { pwragent: { submitThreadReply: submit } });
+  renderSidebar({
+    selectedItemKey: "codex:a",
+    threads: [thread("a", { prs: [pr(7)] }), thread("b", { prs: [pr(8), { ...pr(9), org: "external-fork" }] }),
+      thread("c", { prs: [pr(10)] })],
+  });
+  const open = (id: string) => row(id).querySelector<HTMLElement>(".thread-row__open")!;
+  fireEvent.click(open("b"), { metaKey: true, ctrlKey: true });
+  fireEvent.contextMenu(open("a"));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Prepare for final merge/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "Prepare for final merge" }));
+  expect(dialog.getAllByRole("checkbox")).toHaveLength(2);
+  fireEvent.change(dialog.getByLabelText("Feedback for #8"), { target: { value: "Cover the migration" } });
+  await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Prepare 2 for final merge" })); });
+  expect(submit.mock.calls.map(([request]) => request.threadId).sort()).toEqual(["a", "b"]);
+  for (const [request] of submit.mock.calls) {
+    expect(request.input[0].text.includes("Cover the migration")).toBe(request.threadId === "b");
+  }
+  expect(dialog.getAllByText("Queued in thread")).toHaveLength(2);
+});

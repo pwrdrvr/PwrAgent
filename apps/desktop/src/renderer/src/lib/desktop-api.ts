@@ -1603,6 +1603,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openFactoryWindow?: () => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
