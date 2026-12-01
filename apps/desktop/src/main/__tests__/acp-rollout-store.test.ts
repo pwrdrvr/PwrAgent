@@ -24,6 +24,33 @@ describe("AcpRolloutStore", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  it("shares overlapping archive reads and reloads same-size replacements from another store", async () => {
+    const store = new AcpRolloutStore(tempDir);
+    const writer = new AcpRolloutStore(tempDir);
+    const params = { backendId: "acp:antigravity" as const, sessionId: "archive", archivedAt: 1000 };
+    const original = { ...store.readReplay(params), lastUserMessage: "one" };
+    const replacement = { ...original, lastUserMessage: "two" };
+    await writer.writeArchiveReplay({ ...params, replay: original });
+
+    const readFile = vi.spyOn(fs.promises, "readFile");
+    try {
+      expect(await Promise.all([store.readArchiveReplay(params), store.readArchiveReplay(params)]))
+        .toEqual([original, original]);
+      expect(readFile).toHaveBeenCalledTimes(1);
+      await writer.writeArchiveReplay({ ...params, replay: replacement });
+      expect(await store.readArchiveReplay(params)).toEqual(replacement);
+      expect(readFile).toHaveBeenCalledTimes(2);
+      await writer.deleteArchiveReplay(params);
+      expect(await store.readArchiveReplay(params)).toBeUndefined();
+      expect(readFile).toHaveBeenCalledTimes(2);
+      await writer.writeArchiveReplay({ ...params, replay: original });
+      expect(await store.readArchiveReplay(params)).toEqual(original);
+      expect(readFile).toHaveBeenCalledTimes(3);
+    } finally {
+      readFile.mockRestore();
+    }
+  });
+
   it("permanently removes only the selected PwrAgent transcript, including buffered updates", () => {
     const store = new AcpRolloutStore(tempDir);
     for (const sessionId of ["expired", "retained"]) {

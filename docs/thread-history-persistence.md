@@ -15,6 +15,13 @@ sqlite payload columns.
 - ACP providers that support `session/load` should restore history from the ACP
   provider process. Desktop should cache only the session metadata needed to
   locate and resume that provider-owned session.
+- Antigravity 1.5.19 replays its own history in a fresh ACP process, including
+  completed edit diffs, without per-message timestamps. New rollouts for this
+  build retain local prompt inputs and times, turn lifecycle, and client-owned
+  terminal output. Cold opens combine those records with the native replay.
+  Unknown builds, hidden helpers and sessions without a faithful reload
+  keep the fallback policy. Archiving provider-backed history takes an offline
+  snapshot before releasing the checkout.
 - If an ACP provider cannot return history itself and PwrAgent must persist a
   fallback transcript, that fallback must use append-only JSONL rollout files,
   not sqlite.
@@ -22,7 +29,7 @@ sqlite payload columns.
   Qwen) have each stored diff cut to its changed lines and three lines of
   context, with `_meta.pwragentWindowStartLine` naming the line both texts
   start on. Rollouts written before this keep whole files; they are cut the
-  same way in memory when read and never rewritten. An older build reading a
+  same way in memory when read. An older build reading a
   cut diff shows the right lines numbered from 1.
 - The Claude SDK backend keeps its desktop history in append-only JSONL under
   the active profile's `state/claude/`. This is the fallback copy described
@@ -204,6 +211,20 @@ An ACP fallback may use a narrowly scoped desktop-local append-only JSONL store
 for providers that do not implement usable history loading. Keep any such API
 provider-neutral and preserve append-only writes, provider continuity metadata,
 replay reconstruction, and path-specific errors for malformed rollout files.
+
+### Preparing a compact Antigravity rollout copy
+
+Run `pnpm --filter @pwragent/desktop exec tsx scripts/compact-antigravity-rollouts.ts <acp_antigravity directory> <new output directory>` to prepare a separate tree. Use absolute paths. It preserves visible diffs and archive snapshots and reports bytes before and after.
+
+With `--verify-with <agy executable>`, the command also loads each eligible
+session through a fresh Antigravity ACP process using its session metadata from
+the adjacent PwrAgent state database. Use this option with the profile and
+its Antigravity sessions stopped. The command removes provider-owned records
+from the output only when the ordinary PwrAgent replay path reproduces the
+visible conversation, tools, and attachments. Missing checkouts, incompatible
+replay, and unavailable provider history keep their compact local fallback.
+The command leaves the source tree untouched. Install a verified output tree
+only on a quiescent profile with a build that supports these records.
 
 ## Cross-thread correspondence
 

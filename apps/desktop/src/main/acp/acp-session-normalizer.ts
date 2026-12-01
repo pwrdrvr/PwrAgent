@@ -22,7 +22,7 @@ import {
   formatWebSearchLabel,
 } from "@pwragent/shared/command-action-labels";
 import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
-import { ACP_WORKSPACE_HISTORY_URI } from "./acp-workspace-history.js";
+import { ACP_WORKSPACE_HISTORY_URI, mergeAcpSyntheticHistory } from "./acp-workspace-history.js";
 import {
   MANAGED_REVIEW_CONTEXT_CLOSE_MARKER,
   MANAGED_REVIEW_CONTEXT_OPEN_MARKER,
@@ -107,6 +107,12 @@ export type AcpReplayPromptIdentity = {
   turnId: string;
   steerMessageId?: string;
   attachmentParts?: AppServerThreadMessagePart[];
+  recordedParts?: AppServerThreadMessagePart[];
+};
+
+export type AcpReplayTurnOutcome = {
+  status: "completed" | "interrupted" | "failed";
+  completedAt: number;
 };
 
 export function normalizeAcpReplayPromptText(text: string): string {
@@ -716,6 +722,9 @@ export class AcpSessionReplayNormalizer {
     indexesByDigest: Map<string, number[]>;
     attachmentIndexesByDigest: Map<string, number[]>;
     nextAttachmentFrom: Int32Array;
+    nextUnrejectedPromptFrom: Int32Array;
+    useLocalTimestamps: boolean;
+    localPromptAt?: number;
   };
   /** Filename from a preceding synthetic image-annotation chunk, for a following image chunk. */
   private pendingUserImageAlt?: string;
@@ -751,18 +760,28 @@ export class AcpSessionReplayNormalizer {
     this.fileEditOptions = { ...this.fileEditOptions, cwd };
   }
 
-  beginProviderPromptReplay(prompts: AcpReplayPromptIdentity[]): void {
+  beginProviderPromptReplay(
+    prompts: AcpReplayPromptIdentity[],
+    useLocalTimestamps = false,
+    outcomes?: ReadonlyMap<string, AcpReplayTurnOutcome>,
+  ): void {
     const indexesByDigest = new Map<string, number[]>();
     const attachmentIndexesByDigest = new Map<string, number[]>();
     const nextAttachmentFrom = new Int32Array(prompts.length + 1);
+    const nextUnrejectedPromptFrom = new Int32Array(prompts.length + 1);
     let nextAttachment = prompts.length;
+    let nextUnrejected = prompts.length;
     for (let index = prompts.length - 1; index >= 0; index -= 1) {
-      if (prompts[index]!.attachmentParts?.length) {
+      const prompt = prompts[index]!;
+      if (prompt.attachmentParts?.length) {
         nextAttachment = index;
       }
+      if (outcomes?.get(prompt.turnId)?.status !== "failed") nextUnrejected = index;
       nextAttachmentFrom[index] = nextAttachment;
+      nextUnrejectedPromptFrom[index] = nextUnrejected;
     }
     nextAttachmentFrom[prompts.length] = prompts.length;
+    nextUnrejectedPromptFrom[prompts.length] = prompts.length;
     for (let index = 0; index < prompts.length; index += 1) {
       const prompt = prompts[index]!;
       const bucket = indexesByDigest.get(prompt.textDigest);
@@ -788,6 +807,8 @@ export class AcpSessionReplayNormalizer {
       indexesByDigest,
       attachmentIndexesByDigest,
       nextAttachmentFrom,
+      nextUnrejectedPromptFrom,
+      useLocalTimestamps,
     };
     this.pendingUserImageAlt = undefined;
     this.pendingUserImageAlts = [];
@@ -798,6 +819,7 @@ export class AcpSessionReplayNormalizer {
   }
 
   endProviderPromptReplay(completedAt: number | undefined): void {
+    completedAt ??= this.providerPromptReplay?.localPromptAt;
     this.providerPromptReplay = undefined;
     this.pendingUserImageAlt = undefined;
     this.pendingUserImageAlts = [];
@@ -810,6 +832,48 @@ export class AcpSessionReplayNormalizer {
     }
     if (this.currentTurnId && completedAt !== undefined) {
       this.recordTurnFinished(this.currentTurnId, completedAt);
+    }
+  }
+
+  mergeLocalAntigravityHistory(
+    local: AppServerThreadReplay,
+    outcomes: ReadonlyMap<string, AcpReplayTurnOutcome>,
+  ): void {
+    const replay = this.replay();
+    const localIds = new Set(local.entries.map(({ id }) => id));
+    const unmatchedUserPrompts = new Map<string, number>();
+    const assistantTurns = new Set<string>();
+    for (const entry of replay.entries) {
+      if (entry.type !== "message") continue;
+      if (entry.role === "assistant" && entry.turn?.id) assistantTurns.add(entry.turn.id);
+      if (entry.role === "user" && !localIds.has(entry.id)) {
+        const digest = acpReplayPromptTextDigest(entry.text);
+        unmatchedUserPrompts.set(digest, (unmatchedUserPrompts.get(digest) ?? 0) + 1);
+      }
+    }
+    const entries = local.entries.filter((entry) => {
+      if (entry.type !== "message") return true;
+      if (entry.role === "assistant") return !entry.turn?.id || !assistantTurns.has(entry.turn.id);
+      if (this.messageIndexes.has(entry.id)) return false;
+      if (entry.turn?.id && outcomes.get(entry.turn.id)?.status === "failed") return true;
+      const digest = acpReplayPromptTextDigest(entry.text);
+      const matches = unmatchedUserPrompts.get(digest) ?? 0;
+      if (matches === 0) return true;
+      unmatchedUserPrompts.set(digest, matches - 1);
+      return false;
+    });
+    const kept = new Set(entries.map(({ id }) => id));
+    const merged = mergeAcpSyntheticHistory(replay, {
+      ...local,
+      entries,
+      messages: local.messages.filter(({ id }) => kept.has(id)),
+    });
+    this.entries = merged.entries;
+    this.messages = merged.messages;
+    this.rebuildEntryIndexes();
+    this.rebuildMessageIndexes();
+    for (const [turnId, { status, completedAt }] of outcomes) {
+      this.completeTurnEntries(turnId, status, completedAt);
     }
   }
 
@@ -1105,7 +1169,10 @@ export class AcpSessionReplayNormalizer {
     this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
     const createdAt =
-      readAcpUpdateTimestamp(update.update) ?? update.receivedAt ?? Date.now();
+      readAcpUpdateTimestamp(update.update)
+      ?? (kind === "user_message_chunk" ? undefined : this.providerPromptReplay?.localPromptAt)
+      ?? update.receivedAt
+      ?? Date.now();
     if (this.openRetry && isAcpModelProgressUpdate(kind, update.update)) {
       // Any output after a retry means the model answered.
       this.settleOpenRetry("completed");
@@ -1611,12 +1678,20 @@ export class AcpSessionReplayNormalizer {
     }
     const combinedText = `${lastEntry.text}\n${text}`;
     const combinedDigest = acpReplayPromptTextDigest(combinedText);
+    const useLocalTimestamp = replay.useLocalTimestamps && readAcpUpdateTimestamp(update.update) === undefined;
+    if (useLocalTimestamp) {
+      if (replay.localPromptAt !== undefined) return false;
+      const index = this.findUntimestampedPrompt(combinedDigest);
+      if (index === undefined) return false;
+      const prompt = replay.prompts[index]!;
+      const id = prompt.steerMessageId ?? "user:" + prompt.turnId;
+      if (!this.rekeyLastReplayUserMessage(lastEntry, id)) return false;
+      this.bindProviderPrompt(update.sessionId, createdAt, combinedText, index, true);
+      return true;
+    }
     const startIndex = Math.min(replay.nextIndex, replay.attachmentNextIndex);
     const matchingIndexes = replay.indexesByDigest.get(combinedDigest);
-    const matchesCombined =
-      matchingIndexes !== undefined
-      && matchingIndexes[matchingIndexes.length - 1]! >= startIndex;
-    if (!matchesCombined) {
+    if (!matchingIndexes || matchingIndexes[matchingIndexes.length - 1]! < startIndex) {
       return false;
     }
     const messageIndex = this.messageIndexes.get(lastEntry.id);
@@ -1637,8 +1712,27 @@ export class AcpSessionReplayNormalizer {
     if (unnamedAttachments?.length) {
       this.attachPartsToUserMessage(lastEntry.id, unnamedAttachments);
     }
-    void update;
-    void createdAt;
+    return true;
+  }
+
+  /** Rekey the provisional split prompt in place. It is the tail of both
+   * arrays, so completing many split prompts never rebuilds history indexes. */
+  private rekeyLastReplayUserMessage(entry: AppServerThreadMessageEntry, id: string): boolean {
+    if (entry.id === id) return true;
+    const oldId = entry.id;
+    const messageIndex = this.messages.length - 1;
+    const entryIndex = this.entries.length - 1;
+    const message = this.messages[messageIndex];
+    if (message?.id !== oldId || this.messageIndexes.has(id) || this.entryIndexes.has(id)
+      || this.entryIndexes.get(oldId) !== entryIndex) return false;
+    this.messageIndexes.delete(oldId);
+    this.entryIndexes.delete(oldId);
+    this.typedEntryIndexes.delete("message:" + oldId);
+    this.messageIndexes.set(id, messageIndex);
+    this.entryIndexes.set(id, entryIndex);
+    this.typedEntryIndexes.set("message:" + id, entryIndex);
+    message.id = id;
+    entry.id = id;
     return true;
   }
 
@@ -1970,9 +2064,20 @@ export class AcpSessionReplayNormalizer {
   private applyProviderPromptIdentity(update: AcpSessionUpdate, createdAt: number, text: string): boolean {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
-    if (!replay || (!timestamped && !this.options.workspaceSessionId)) return false;
+    if (!replay) return false;
+    const useLocalTimestamp = !timestamped && replay.useLocalTimestamps;
+    if (!timestamped && !useLocalTimestamp && !this.options.workspaceSessionId) return false;
     const isInterjection = isAcpInterjectionUpdate(update.update);
     const textDigest = acpReplayPromptTextDigest(text);
+    if (useLocalTimestamp) {
+      const index = this.findUntimestampedPrompt(textDigest);
+      if (index === undefined) {
+        replay.localPromptAt = undefined;
+        return false;
+      }
+      this.bindProviderPrompt(update.sessionId, createdAt, text, index, true);
+      return true;
+    }
     // The same host timestamps both streams. Allow for dispatch/receipt and
     // timestamp rounding, and consume each matching occurrence in wire order.
     const timestampSlopMs = 1_000;
@@ -2006,29 +2111,54 @@ export class AcpSessionReplayNormalizer {
     if (matchIndex === -1) return false;
     const identity = replay.prompts[matchIndex]!;
     replay.nextIndex = matchIndex + 1;
-    if (!this.options.workspaceSessionId && !replay.steeredTurns.has(identity.turnId)) return false;
+    if (!replay.useLocalTimestamps && !this.options.workspaceSessionId && !replay.steeredTurns.has(identity.turnId)) return false;
+    this.bindProviderPrompt(update.sessionId, timestamped ? createdAt : identity.receivedAt, text, matchIndex, false);
+    return true;
+  }
+
+  private findUntimestampedPrompt(digest: string): number | undefined {
+    const replay = this.providerPromptReplay!;
+    const indexes = replay.indexesByDigest.get(digest);
+    if (!indexes) return undefined;
+    const bucketIndex = lowerBound(indexes, replay.nextIndex);
+    const index = indexes[bucketIndex];
+    const boundary = replay.nextUnrejectedPromptFrom[replay.nextIndex]!;
+    // Failed prompts may be absent from native replay. Never skip an ordinary
+    // prompt, which could still be waiting for the rest of its text blocks.
+    if (index === undefined || index > boundary) return undefined;
+    if (index < boundary && (indexes[bucketIndex + 1] ?? Infinity) <= boundary) return undefined;
+    const identity = replay.prompts[index]!;
+    if (identity.steerMessageId && identity.turnId !== this.currentTurnId) return undefined;
+    return index;
+  }
+
+  private bindProviderPrompt(sessionId: string, createdAt: number, text: string, matchIndex: number, useLocalTimestamp: boolean): void {
+    const replay = this.providerPromptReplay!;
+    const identity = replay.prompts[matchIndex]!;
+    replay.nextIndex = matchIndex + 1;
     if (matchIndex >= replay.attachmentNextIndex) {
       replay.attachmentNextIndex = matchIndex + 1;
     }
-    const parts = identity.attachmentParts?.length
-      ? [{ type: "text" as const, text }, ...identity.attachmentParts]
-      : undefined;
+    const parts = (replay.useLocalTimestamps ? identity.recordedParts : undefined)
+      ?? (identity.attachmentParts?.length ? [{ type: "text" as const, text }, ...identity.attachmentParts] : undefined);
     const params = {
-      sessionId: update.sessionId,
+      sessionId,
       prompt: text,
       ...(parts ? { parts } : {}),
       turnId: identity.turnId,
-      receivedAt: timestamped ? createdAt : identity.receivedAt,
+      receivedAt: useLocalTimestamp ? identity.receivedAt : createdAt,
     };
     if (identity.steerMessageId) {
       this.recordSteeredUserPrompt({ ...params, messageId: identity.steerMessageId });
       this.recordOverlayImageParts(identity.steerMessageId, identity.attachmentParts);
     } else {
-      if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, createdAt);
+      if (this.currentTurnId) {
+        this.recordTurnFinished(this.currentTurnId, replay.localPromptAt ?? createdAt);
+      }
       this.recordUserPrompt(params);
       this.recordOverlayImageParts(`user:${identity.turnId}`, identity.attachmentParts);
     }
-    return true;
+    replay.localPromptAt = useLocalTimestamp ? identity.receivedAt : undefined;
   }
 
   private applyAgentThoughtChunk(update: AcpSessionUpdate, createdAt: number): void {
@@ -3556,7 +3686,7 @@ function readMessageParts(
   return readAcpMessageParts(record, "parts");
 }
 
-function readRecordedAcpPrompt(record: Record<string, unknown>): {
+export function readRecordedAcpPrompt(record: Record<string, unknown>): {
   prompt: string;
   parts?: AppServerThreadMessagePart[];
 } {

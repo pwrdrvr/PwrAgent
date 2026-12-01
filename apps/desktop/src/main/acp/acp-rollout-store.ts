@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { acpDiffContentIsWholeFile, compactAcpWholeFileDiffContent } from "./acp-file-edit.js";
 import {
@@ -50,6 +51,8 @@ type ChunkBuffer = {
 
 const CHUNK_FLUSH_TEXT_LENGTH = 2_048;
 const PWRAGENT_SYNTHETIC_UPDATE_META_KEY = "pwragentSynthetic";
+export const ACP_CLIENT_TERMINAL_SNAPSHOT = "pwragentClientTerminalSnapshot";
+const ANTIGRAVITY_PROVIDER_HISTORY = "pwragentAntigravityProviderHistory";
 const LEGACY_BACKEND_PATH_PREFIX = "acp_3A";
 const COLLISION_SAFE_CURRENT_BACKEND_PATH_SUFFIX = "__current";
 
@@ -65,6 +68,44 @@ export function isPwrAgentSyntheticAcpUpdate(
   );
 }
 
+export function usesAntigravityProviderHistory(update: Record<string, unknown>): boolean {
+  return update[ANTIGRAVITY_PROVIDER_HISTORY] === true
+    || readKind(update) === "pwragent_antigravity_prompt_identity";
+}
+
+export function isAcpClientTerminalSnapshot(record: Pick<AcpRolloutRecord, "clientTerminalSnapshot" | "update">): boolean {
+  return record.clientTerminalSnapshot === true || record.update[ACP_CLIENT_TERMINAL_SNAPSHOT] === true;
+}
+
+/** The CLI owns these ACP frames. Keep the original local input, lifecycle,
+ * and synthetic updates. Client terminal snapshots are retained independently. */
+export function retainAntigravityHistoryUpdate(update: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (isPwrAgentSyntheticAcpUpdate(update)) return update;
+  switch (readKind(update)) {
+    case "user_message_chunk":
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "tool_call":
+    case "tool_call_update":
+    case "plan":
+    case "file":
+    case "terminal":
+      return undefined;
+    case "pwragent_user_prompt":
+    case "pwragent_steered_user_prompt":
+      return { ...update, [ANTIGRAVITY_PROVIDER_HISTORY]: true };
+    case "turn_finished": {
+      if (update.stopReason === "cancelled") return update;
+      const { outputText: _outputText, output_text: _outputTextLegacy, ...metadata } = update;
+      return typeof _outputText === "string" && _outputText.length > 0
+        ? { ...metadata, pwragentHadAssistantOutput: true }
+        : metadata;
+    }
+    default:
+      return update;
+  }
+}
+
 type RolloutStat = {
   ino: bigint;
   size: bigint;
@@ -76,7 +117,13 @@ type CachedRolloutRecords = RolloutStat & {
   records: AcpRolloutRecord[];
 };
 
+type CachedArchiveReplay = RolloutStat & {
+  replay: Promise<AppServerThreadReplay | undefined>;
+};
+
 const MAX_CACHED_ROLLOUT_SESSIONS = 32;
+const MAX_CACHED_ARCHIVE_REPLAYS = 4;
+const ARCHIVE_REPLAY_CACHE_BYTES = 32n * 1024n * 1024n;
 
 /**
  * Bytes `readUpdatesAsync` reads per step. The event loop runs between steps,
@@ -89,8 +136,90 @@ export class AcpRolloutStore {
   private readonly lastFingerprintsBySession = new Map<string, Map<string, string>>();
   private readonly knownRolloutPaths = new Set<string>();
   private readonly recordCache = new Map<string, CachedRolloutRecords>();
+  private readonly archiveReplayCache = new Map<string, CachedArchiveReplay>();
 
   constructor(private readonly rootDir: string) {}
+
+  async writeArchiveReplay(params: {
+    backendId: AcpBackendId;
+    sessionId: string;
+    archivedAt: number;
+    replay: AppServerThreadReplay;
+  }): Promise<void> {
+    const file = this.archiveReplayPath(params);
+    const temporary = file + "." + randomUUID() + ".tmp";
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    try {
+      await fs.promises.writeFile(temporary, JSON.stringify(params.replay), { flag: "wx", mode: 0o600, flush: true });
+      await fs.promises.rename(temporary, file);
+      this.archiveReplayCache.delete(file);
+    } finally {
+      await fs.promises.rm(temporary, { force: true });
+    }
+  }
+
+  async readArchiveReplay(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): Promise<AppServerThreadReplay | undefined> {
+    const file = this.archiveReplayPath(params);
+    const stat = await fs.promises.stat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!stat) {
+      this.archiveReplayCache.delete(file);
+      return undefined;
+    }
+
+    const cached = this.archiveReplayCache.get(file);
+    this.archiveReplayCache.delete(file);
+    if (cached && sameRolloutStat(cached, stat)) {
+      this.archiveReplayCache.set(file, cached);
+      return cached.replay;
+    }
+
+    // Archive snapshots are immutable for a given file version. Sharing the
+    // parsed replay also lets transcript pagination reuse its entry index.
+    const replay = fs.promises.readFile(file, "utf8")
+      .then((data) => JSON.parse(data) as AppServerThreadReplay)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (this.archiveReplayCache.get(file)?.replay === replay) this.archiveReplayCache.delete(file);
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+    const { ino, size, mtimeNs, ctimeNs } = stat;
+    this.archiveReplayCache.set(file, { ino, size, mtimeNs, ctimeNs, replay });
+    this.trimArchiveReplayCache();
+    return replay;
+  }
+
+  async hasArchiveReplay(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): Promise<boolean> {
+    return await fs.promises.stat(this.archiveReplayPath(params)).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+  }
+
+  async deleteArchiveReplay(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): Promise<void> {
+    const file = this.archiveReplayPath(params);
+    await fs.promises.rm(file, { force: true });
+    this.archiveReplayCache.delete(file);
+  }
+
+  private archiveReplayPath(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): string {
+    return path.join(path.dirname(this.rolloutPath(params.backendId, params.sessionId)), "archive-" + params.archivedAt + ".json");
+  }
+
+  private trimArchiveReplayCache(): void {
+    let bytes = 0n;
+    for (const { size } of this.archiveReplayCache.values()) bytes += size;
+    for (const [file, { size }] of this.archiveReplayCache) {
+      // Even a large archive can be paged without reparsing it. Retain it
+      // alone when it exceeds the shared budget.
+      const count = this.archiveReplayCache.size;
+      if (count <= MAX_CACHED_ARCHIVE_REPLAYS && (count <= 1 || bytes <= ARCHIVE_REPLAY_CACHE_BYTES)) break;
+      this.archiveReplayCache.delete(file);
+      bytes -= size;
+    }
+  }
 
   appendUpdate(params: AcpRolloutStoreAppendParams): void {
     if (!shouldPersistUpdate(params.update)) {
@@ -213,7 +342,7 @@ export class AcpRolloutStore {
       if (previous && isPwrAgentSyntheticAcpUpdate(record.update)) continue;
       // A client snapshot supplements a tool row in this rollout segment.
       // Alone it cannot stand in for missing provider history.
-      if (record.clientTerminalSnapshot === true) {
+      if (isAcpClientTerminalSnapshot(record)) {
         const toolCallId = readAcpToolCallId(record.update);
         if (!toolCallId || !normalizer.hasToolActivity(toolCallId)) continue;
       }
@@ -329,7 +458,7 @@ export class AcpRolloutStore {
     const record: AcpRolloutRecord = {
       type: "update",
       receivedAt: params.receivedAt,
-      update: compactPersistedUpdate(params.backendId, sanitizePersistedUpdate(params.update)),
+      update: compactAcpRolloutUpdate(params.backendId, sanitizePersistedUpdate(params.update)),
       ...(params.clientTerminalSnapshot ? { clientTerminalSnapshot: true } : {}),
     };
     const line = `${JSON.stringify(record)}\n`;
@@ -389,7 +518,11 @@ export class AcpRolloutStore {
     const rolloutPath = this.rolloutPath(backendId, sessionId);
     this.knownRolloutPaths.delete(rolloutPath);
     this.recordCache.delete(rolloutPath);
-    fs.rmSync(path.dirname(rolloutPath), { recursive: true, force: true });
+    const directory = path.dirname(rolloutPath);
+    fs.rmSync(directory, { recursive: true, force: true });
+    for (const file of this.archiveReplayCache.keys()) {
+      if (path.dirname(file) === directory) this.archiveReplayCache.delete(file);
+    }
   }
 
   private setCachedRecords(rolloutPath: string, entry: CachedRolloutRecords): void {
@@ -527,7 +660,7 @@ function sanitizePersistedUpdate(
  * and their context. Rollouts written before this keep whole files and are
  * cut the same way when read; the file itself is never rewritten.
  */
-function compactPersistedUpdate(
+export function compactAcpRolloutUpdate(
   backendId: AcpBackendId,
   update: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -766,7 +899,7 @@ function pushRolloutLine(
   if (!isRolloutRecord(parsed)) {
     return;
   }
-  const update = compactPersistedUpdate(backendId, parsed.update);
+  const update = compactAcpRolloutUpdate(backendId, parsed.update);
   records.push(update === parsed.update ? parsed : { ...parsed, update });
 }
 

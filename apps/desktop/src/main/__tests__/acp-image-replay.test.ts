@@ -1,14 +1,18 @@
+import fs from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { inputToAcpPrompt } from "../app-server/acp-backend-adapter";
+import { AcpBackendAdapter, inputToAcpPrompt } from "../app-server/acp-backend-adapter";
+import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
 import { threadAssetRoot } from "../app-server/thread-assets";
 import { ownThreadInputAttachments } from "../app-server/turn-input-attachment-files";
 import { AcpAgentClient } from "../acp/acp-client";
-import { AcpRolloutStore } from "../acp/acp-rollout-store";
-import { acpReplayPromptTextDigest } from "../acp/acp-session-normalizer";
+import { sameAcpVisibleHistory } from "../acp/acp-history-parity";
+import { ACP_CLIENT_TERMINAL_SNAPSHOT, AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
+import { verifyAntigravityRolloutReplay } from "../../../scripts/antigravity-rollout-replay";
+import { AcpSessionReplayNormalizer, acpReplayPromptTextDigest } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -29,6 +33,273 @@ afterEach(async () => {
 });
 
 describe("ACP image storage and session/load replay integration", () => {
+  it("keeps archive parity after serializing completed tool details", () => {
+    const normalizer = new AcpSessionReplayNormalizer();
+    for (const [sessionUpdate, status] of [["tool_call", "in_progress"], ["tool_call_update", "completed"]]) {
+      normalizer.apply({
+        sessionId: "archive",
+        receivedAt: 1_795_600_000_020,
+        update: { sessionUpdate, status, kind: "execute", title: "Build", toolCallId: "build", command: "pnpm build" },
+      });
+    }
+    const replay = normalizer.replay();
+    expect(sameAcpVisibleHistory(JSON.parse(JSON.stringify(replay)), replay)).toBe(true);
+  });
+
+  it("stops checking tool payloads after the first visible archive mismatch", () => {
+    const normalizer = new AcpSessionReplayNormalizer();
+    normalizer.recordUserPrompt({ sessionId: "archive", turnId: "turn", prompt: "Original", receivedAt: 1000 });
+    normalizer.apply({
+      sessionId: "archive", receivedAt: 1001,
+      update: { sessionUpdate: "tool_call", kind: "execute", title: "Build", toolCallId: "build", command: "pnpm build" },
+    });
+    const replay = normalizer.replay();
+    const candidate = structuredClone(replay);
+    const prompt = candidate.entries[0];
+    if (prompt?.type !== "message") throw new Error("Expected archive prompt");
+    prompt.text = "Different";
+    const tool = candidate.entries[1];
+    if (tool?.type !== "activity" || !tool.details?.[0]) throw new Error("Expected archive tool detail");
+    const detail = tool.details[0];
+    const label = detail.label;
+    const readPayload = vi.fn(() => label);
+    Object.defineProperty(detail, "label", { get: readPayload });
+
+    expect(sameAcpVisibleHistory(replay, candidate)).toBe(false);
+    expect(readPayload).not.toHaveBeenCalled();
+  });
+
+  it.each(["parts", "outcome", "split", "omitted", "mixed rollout"] as const)("keeps durable prompt history when replay echoes %s", async (variant) => {
+    const sessionId = "durable-prompt";
+    const started = 1_795_600_000_000;
+    const parts = [{ type: "text" as const, text: "First\nSecond" }];
+    const records: AcpRolloutRecord[] = [];
+    const save = (receivedAt: number, update: Record<string, unknown>) =>
+      records.push({ type: "update", receivedAt, update });
+    if (variant === "omitted") {
+      save(started - 200, { kind: "pwragent_user_prompt", turnId: "rejected", prompt: "Rejected before replay" });
+      save(started - 100, { kind: "pwragent_turn_failed", turnId: "rejected", error: "Rejected" });
+    }
+    const legacyTool = {
+      sessionUpdate: "tool_call", toolCallId: "legacy", kind: "execute", title: "Legacy tool",
+    };
+    if (variant === "mixed rollout") save(started - 100, legacyTool);
+    save(started, {
+      kind: "pwragent_user_prompt", turnId: "recorded", pwragentAntigravityProviderHistory: true,
+      prompt: parts[0]!.text, parts,
+    });
+    save(started + 300, {
+      kind: "turn_finished", turnId: "recorded", ...(variant === "outcome" ? { stopReason: "cancelled" } : {}),
+    });
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    const request = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method !== "session/load") return await request(method, params, timeoutMs);
+      for (const text of variant === "split" ? ["First", "Second"] : [parts[0]!.text]) {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      }
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Reply" },
+      });
+      return {};
+    };
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const metadata = {
+      backendId: "acp:antigravity" as const, sessionId, cwd: testRoot, title: "Prompt replay",
+      executionMode: "default" as const, status: "idle" as const, createdAt: started,
+      updatedAt: started + 300, hasConversationHistory: true as const,
+    };
+    store.upsertSession(metadata);
+    const client = new AcpAgentClient({
+      backendId: metadata.backendId, store, transport,
+      rolloutStore: { appendUpdate() {}, readUpdates: () => records },
+    });
+    const apply = vi.spyOn(AcpSessionReplayNormalizer.prototype, "apply");
+    try {
+      await client.initialize();
+      const replay = await client.loadSession(metadata);
+      if (variant !== "mixed rollout") {
+        const retainedUpdates = new Set(records.map(({ update }) => update));
+        expect(apply.mock.calls.filter(([{ update }]) => retainedUpdates.has(update))).toHaveLength(records.length);
+      }
+      const user = replay.messages.find(({ text }) => text === parts[0]!.text);
+      const reply = replay.entries.find((entry) => entry.type === "message" && entry.role === "assistant");
+      switch (variant) {
+        case "mixed rollout":
+          expect(replay.entries.filter(({ type }) => type === "activity")).toEqual([]);
+          expect(reply?.turn?.id).toBe("recorded");
+          break;
+        case "parts": expect(user?.parts).toEqual(parts); break;
+        case "outcome":
+          expect(reply?.turn).toMatchObject({
+            id: "recorded", status: "interrupted", startedAt: started, completedAt: started + 300, durationMs: 300,
+          });
+          break;
+        case "split":
+          expect(reply?.turn?.id).toBe("recorded");
+          expect(user?.id).toBe("user:recorded");
+          break;
+        case "omitted":
+          expect(replay.messages.map(({ text }) => text)).toEqual(["Rejected before replay", "First\nSecond", "Reply"]);
+          expect(reply?.turn?.id).toBe("recorded");
+          expect(user?.createdAt).toBe(started);
+          break;
+      }
+    } finally {
+      apply.mockRestore();
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it.each(["1.5.19", "1.5.20"])("stores only local history for the captured Antigravity build (%s)", async (version) => {
+    const stateDb = openInMemoryStateDb();
+    const store = new AcpSessionStore(stateDb);
+    const rolloutStore = new AcpRolloutStore(path.join(testRoot, "retention"));
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { name: "antigravity", version },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const request = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method === "session/prompt" || method === "session/load") {
+        if (method === "session/load") {
+          transport.emitSessionUpdate("session-1", {
+            sessionUpdate: "user_message_chunk", content: { type: "text", text: "Local prompt" },
+          });
+        }
+        transport.emitSessionUpdate("session-1", {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Provider reply" },
+        });
+        return method === "session/prompt" ? { stopReason: "end_turn" } : {};
+      }
+      return await request(method, params, timeoutMs);
+    };
+    const makeClient = () => new AcpAgentClient({ backendId: "acp:antigravity", transport, store, rolloutStore });
+    const first = makeClient();
+    try {
+      await first.initialize();
+      const session = await first.startSession({ cwd: testRoot, executionMode: "default" });
+      await first.prompt({ sessionId: session.sessionId, prompt: "Local prompt" });
+      const updates = rolloutStore.readUpdates(session);
+      expect(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(version !== "1.5.19");
+      expect(updates.some(({ update }) => update.kind === "pwragent_user_prompt")).toBe(true);
+      await first.dispose();
+      const cold = makeClient();
+      try {
+        await cold.initialize();
+        const replay = await cold.loadSession(store.getSession("acp:antigravity", session.sessionId)!);
+        expect(replay.messages.map(({ text }) => text)).toEqual(["Local prompt", "Provider reply"]);
+        if (version === "1.5.19") {
+          const makeAdapter = () => new AcpBackendAdapter({
+            acpRolloutStore: rolloutStore, acpSessionStore: store,
+            captureStores: [], discoverLocalAcpAgents: async () => [],
+            emit: async () => {}, handleServerRequest: async () => ({}),
+          });
+          const adapter = makeAdapter();
+          const archivedAt = 1_795_601_000_000;
+          const metadata = store.getSession("acp:antigravity", session.sessionId)!;
+          const read = vi.spyOn(adapter, "readReplay").mockResolvedValue({
+            ...replay, entries: replay.entries.filter((entry) => entry.type !== "message" || entry.role !== "assistant"),
+          });
+          try {
+            await expect(adapter.saveAntigravityArchiveReplay(metadata, archivedAt)).rejects.toThrow("history is incomplete");
+            read.mockResolvedValue(replay);
+            await expect(adapter.saveAntigravityArchiveReplay(metadata, archivedAt)).resolves.toBe(true);
+          } finally {
+            await adapter.close();
+          }
+          store.upsertSession({ ...metadata, archivedAt });
+          const restarted = makeAdapter();
+          const readFileSpy = vi.spyOn(fs.promises, "readFile");
+          try {
+            const openArchive = () => restarted.readReplay("acp:antigravity", session.sessionId);
+            const archived = await openArchive();
+            const page = pageNormalizedReplay(archived, { limit: 1 });
+            const reopened = await openArchive();
+            expect(page.messages.map(({ text }) => text)).toEqual(["Local prompt", "Provider reply"]);
+            expect(reopened.entries).toBe(archived.entries);
+            expect(readFileSpy.mock.calls.filter(([file]) => path.basename(String(file)) === `archive-${archivedAt}.json`))
+              .toHaveLength(1);
+          } finally {
+            readFileSpy.mockRestore();
+            await restarted.close();
+          }
+        }
+      } finally {
+        await cold.dispose();
+      }
+    } finally {
+      await first.dispose();
+      stateDb.close();
+    }
+  });
+
+  it.each(["same", "changed", "missing", "reordered synthetic", "client terminal"] as const)("removes a legacy body only when cold replay is equivalent (%s)", async (variant) => {
+    const sessionId = "legacy-cutover";
+    const started = 1_795_600_000_000;
+    const records: AcpRolloutRecord[] = [
+      { type: "update", receivedAt: started, update: { kind: "pwragent_user_prompt", turnId: "turn-1", prompt: "Local prompt" } },
+      { type: "update", receivedAt: started + 100, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Original reply" } } },
+      { type: "update", receivedAt: started + 200, update: { kind: "turn_finished", turnId: "turn-1" } },
+    ];
+    const tool = {
+      sessionUpdate: "tool_call", toolCallId: "terminal", kind: "execute", title: "Run printf",
+      command: "printf 'client output'", status: "completed",
+    };
+    const snapshot: AcpRolloutRecord = {
+      type: "update", receivedAt: started + 80, clientTerminalSnapshot: true,
+      update: { ...tool, sessionUpdate: "tool_call_update", output: "client output", exitCode: 0 },
+    };
+    if (variant === "client terminal") {
+      records.splice(1, 0, { type: "update", receivedAt: started + 50, update: tool }, snapshot);
+    }
+    if (variant === "reordered synthetic") {
+      records.splice(1, 0, { type: "update", receivedAt: started + 50, update: {
+        sessionUpdate: "agent_message_chunk", messageId: "monitor-result",
+        content: { type: "text", text: "Monitor completed" }, _meta: { pwragentSynthetic: true },
+      } });
+    }
+    const makeTransport = () => {
+      const transport = new FakeAcpAgentTransport({
+        initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      });
+      const request = transport.request.bind(transport);
+      transport.request = async (method, params, timeoutMs) => {
+        if (method === "session/load") {
+          transport.emitSessionUpdate(sessionId, {
+            sessionUpdate: "user_message_chunk", content: { type: "text", text: "Local prompt" },
+          });
+          if (variant === "client terminal") transport.emitSessionUpdate(sessionId, tool);
+          if (variant !== "missing") {
+            transport.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: variant === "changed" ? "Changed reply" : "Original reply" },
+            });
+          }
+          return {};
+        }
+        return await request(method, params, timeoutMs);
+      };
+      return transport;
+    };
+    const candidate = await verifyAntigravityRolloutReplay(records, {
+      backendId: "acp:antigravity", sessionId, cwd: testRoot, title: "Legacy",
+      executionMode: "default", status: "idle", createdAt: started, updatedAt: started + 200,
+    }, makeTransport);
+    expect(candidate?.map(({ update, clientTerminalSnapshot }) => clientTerminalSnapshot ? "terminal snapshot" : update.kind)).toEqual(
+      variant === "client terminal" ? ["pwragent_user_prompt", "terminal snapshot", "turn_finished"]
+        : variant === "same" ? ["pwragent_user_prompt", "turn_finished"] : undefined,
+    );
+    if (variant === "client terminal") expect(candidate?.[1]).toEqual(snapshot);
+  });
+
   it("stores ACP pasted PNG images as thread-owned local files instead of base64 in replay parts", async () => {
     const owner = { backend: "acp:antigravity" as const, threadId: "thread-no-b64" };
     const pngBytes = Buffer.concat([PNG_HEADER, Buffer.from("fake-png-payload")]);
@@ -649,12 +920,13 @@ describe("ACP image storage and session/load replay integration", () => {
     }
   });
 
-  it("does not drop post-verified image turns when a subsequent session/load omits timestamps", async () => {
+  it.each(["load", "resume"] as const)("keeps post-verified image turns and times across a cold %s", async (open) => {
     const stateDb = openInMemoryStateDb();
     const sessionStore = new AcpSessionStore(stateDb);
     const rolloutStore = new AcpRolloutStore(path.join(testRoot, "rollouts-post-verified-untimed"));
     const sessionId = "post-verified-untimed";
     const imageUrl = "pwragent-image://file/%2Ftmp%2Fturn2.png";
+    const secondPrompt = open === "resume" ? "Second\nturn" : "Second turn";
 
     // Turn 1 recorded before verified replay (complete idle rollout).
     rolloutStore.appendUpdate({
@@ -686,8 +958,23 @@ describe("ACP image storage and session/load replay integration", () => {
       update: {
         kind: "pwragent_antigravity_prompt_identity",
         turnId: "turn-2",
-        textDigest: acpReplayPromptTextDigest("Second turn"),
+        textDigest: acpReplayPromptTextDigest(secondPrompt),
         attachmentParts: [{ type: "image", alt: "turn2.png", url: imageUrl }],
+      },
+    });
+    rolloutStore.appendUpdate({
+      backendId: "acp:antigravity",
+      sessionId,
+      receivedAt: 1_795_600_100_100,
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "client-terminal",
+        kind: "execute",
+        title: "Show terminal",
+        command: "printf replay",
+        output: "Retained terminal output",
+        exitCode: 0,
+        [ACP_CLIENT_TERMINAL_SNAPSHOT]: true,
       },
     });
     sessionStore.upsertSession({
@@ -706,6 +993,7 @@ describe("ACP image storage and session/load replay integration", () => {
       initialize: {
         protocolVersion: 1,
         agentCapabilities: { loadSession: true },
+        sessionCapabilities: { resume: {} },
       },
     });
     const baseRequest = transport.request.bind(transport);
@@ -720,13 +1008,22 @@ describe("ACP image storage and session/load replay integration", () => {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "First reply" },
         });
-        transport.emitSessionUpdate(sessionId, {
-          sessionUpdate: "user_message_chunk",
-          content: { type: "text", text: "Second turn" },
-        });
+        for (const text of secondPrompt.split("\n")) {
+          transport.emitSessionUpdate(sessionId, {
+            sessionUpdate: "user_message_chunk",
+            content: { type: "text", text },
+          });
+        }
         transport.emitSessionUpdate(sessionId, {
           sessionUpdate: "user_message_chunk",
           content: { type: "text", text: "[Local image: turn2.png]" },
+        });
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "client-terminal",
+          kind: "execute",
+          title: "Show terminal",
+          status: "completed",
         });
         transport.emitSessionUpdate(sessionId, {
           sessionUpdate: "agent_message_chunk",
@@ -745,13 +1042,22 @@ describe("ACP image storage and session/load replay integration", () => {
     });
     try {
       await client.initialize();
-      const replay = await client.loadSession(sessionStore.getSession("acp:antigravity", sessionId)!);
+      const metadata = sessionStore.getSession("acp:antigravity", sessionId)!;
+      if (open === "resume") {
+        await client.resumeSession(metadata);
+      } else {
+        await client.loadSession(metadata);
+      }
+      const replay = client.readReplay(sessionId);
       const userMessages = replay.messages.filter((m) => m.role === "user");
-      expect(userMessages.map((m) => m.text)).toEqual(["First turn", "Second turn"]);
+      expect(userMessages.map((m) => m.text)).toEqual(["First turn", secondPrompt]);
+      expect(userMessages.map((m) => m.createdAt)).toEqual([1_795_600_000_000, 1_795_600_100_000]);
       expect(userMessages[1]?.parts).toEqual([
-        { type: "text", text: "Second turn" },
+        { type: "text", text: secondPrompt },
         { type: "image", alt: "turn2.png", url: imageUrl },
       ]);
+      expect(replay.messages.filter(({ role }) => role === "assistant").map(({ text }) => text)).toEqual(["First reply", "Second reply"]);
+      expect(JSON.stringify(replay.entries)).toContain("Retained terminal output");
     } finally {
       await client.dispose();
       stateDb.close();
