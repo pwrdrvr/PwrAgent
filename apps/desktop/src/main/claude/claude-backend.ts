@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import type {
   getSessionInfo, getSessionMessages, getSubagentMessages, query, AccountInfo, McpServerStatus, Options, Query, SDKMessage,
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
@@ -796,13 +797,14 @@ export class ClaudeBackend {
    * relaunched it registered the thread's MCP grants again, sharing them.
    */
   private readonly carriedReleases = new Map<string, (() => void)[]>();
-  private installation: ClaudeInstallation = { authStatus: "unknown", message: CLAUDE_SETUP_INSTRUCTIONS };
+  private installation: ClaudeInstallation = { authStatus: "unknown" };
+  private installationCheckFinished = false;
   private authSequence = 0;
   private authObservation = { sequence: 0, expired: false };
   private signInOperation?: Promise<void>;
   private signInController?: AbortController;
   private gatewaySignIn?: ClaudeGatewaySignInSession;
-  private discovery?: { models: boolean; promise: Promise<void> };
+  private discovery?: { installation: Promise<void>; models?: Promise<void> };
   private modelDiscovery?: { epoch: number; promise: Promise<void> };
   /**
    * Bumped when the sign-in or the context window setting changes. A model
@@ -852,33 +854,48 @@ export class ClaudeBackend {
 
   async discover(options: { models?: boolean } = {}): Promise<void> {
     if (this.closing) return;
-    const models = options.models !== false;
-    const inFlight = this.discovery;
-    // An installation-only check cannot answer a request for the model catalog.
-    if (inFlight && (inFlight.models || !models)) return await inFlight.promise;
-    if (inFlight) await inFlight.promise.catch(() => {});
-    if (this.closing) return;
-    const discovery = {
-      models,
-      promise: (async () => {
-        const env = await this.launchEnvironment();
-        if (this.closing) return;
-        this.installation = await this.ownDiscoveryOperation(
-          (this.options.inspectInstallation ?? inspectClaudeInstallation)({ env, signal: this.discoveryController.signal }),
-        );
-        if (this.closing) return;
-        if (models && this.installation.executable && this.installation.authStatus !== "sign-in-required") {
-          await this.refreshModelCatalog();
-        }
-        if (claudeHasNoPlanLimits(this.installation)) {
-          this.clearRateLimits();
-        } else {
-          await this.loadRateLimits();
-        }
-      })(),
-    };
-    this.discovery = discovery;
-    try { await discovery.promise; } finally { if (this.discovery === discovery) this.discovery = undefined; }
+    const discovery = this.discovery ??= { installation: this.discoverInstallation() };
+    if (options.models === false) return await discovery.installation;
+    // A catalog request can extend an installation-only check. All callers
+    // share the same version and auth probes.
+    discovery.models ??= discovery.installation.then(async () => {
+      if (this.available()) await this.refreshModelCatalog();
+    }).finally(() => { this.discovery = undefined; });
+    await discovery.models;
+  }
+
+  private async discoverInstallation(): Promise<void> {
+    const previous = this.installation;
+    const wasChecked = this.installationCheckFinished;
+    try {
+      const env = await this.launchEnvironment();
+      if (this.closing) return;
+      const installation = await this.ownDiscoveryOperation(
+        (this.options.inspectInstallation ?? inspectClaudeInstallation)({ env, signal: this.discoveryController.signal }),
+      );
+      if (this.closing) return;
+      this.installation = installation;
+      if (claudeHasNoPlanLimits(installation)) {
+        this.clearRateLimits();
+      } else {
+        await this.loadRateLimits();
+      }
+    } finally {
+      if (!this.closing) {
+        this.installationCheckFinished = true;
+        // Availability is useful before a gateway answers model discovery.
+        if (!wasChecked || !isDeepStrictEqual(previous, this.installation)) await this.reportAuthStatus();
+      }
+      if (this.discovery && !this.discovery.models) this.discovery = undefined;
+    }
+  }
+
+  private async waitForDiscovery(): Promise<void> {
+    const discovery = this.discovery;
+    if (!discovery) return;
+    await discovery.installation.catch(() => {});
+    // A catalog request may have joined while the installation was being checked.
+    await discovery.models?.catch(() => {});
   }
 
   /**
@@ -906,13 +923,19 @@ export class ClaudeBackend {
     return undefined;
   }
 
-  summary(): BackendSummary {
+  summary(startupPending = false): BackendSummary {
     const available = this.available();
+    const hasInstallationResult = Boolean(this.installation.executable || this.installation.message);
+    const discoveryPending = !hasInstallationResult && !this.installationCheckFinished
+      && (startupPending || this.discovery !== undefined);
     return {
       kind: "claude", source: "builtin", label: "Claude", available,
-      claude: this.authObservation.expired && this.installation.executable
-        ? { ...this.installation, authStatus: "session-expired", authMethod: undefined }
-        : { ...this.installation },
+      ...(discoveryPending ? { discoveryPending: true } : {}),
+      ...(hasInstallationResult ? {
+        claude: this.authObservation.expired && this.installation.executable
+          ? { ...this.installation, authStatus: "session-expired", authMethod: undefined }
+          : { ...this.installation },
+      } : {}),
       rateLimits: this.shownRateLimits(),
       unavailableReason: available ? undefined : this.installation.message,
       methods: [],
@@ -994,7 +1017,7 @@ export class ClaudeBackend {
     // Older turns may still report results for the credentials this login replaced.
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     // A probe started before login finished can still report the old account.
-    await this.discovery?.promise.catch(() => {});
+    await this.waitForDiscovery();
     throwIfCancelled();
     // A new sign-in can serve other models: read its catalog now, not at
     // the first turn.
@@ -1073,7 +1096,7 @@ export class ClaudeBackend {
       if (this.closing) return;
       // Older turns may still report results for the credentials this sign-in replaced.
       this.authObservation = { sequence: ++this.authSequence, expired: false };
-      await this.discovery?.promise.catch(() => {});
+      await this.waitForDiscovery();
       // The gateway serves its own models; read them before the next pick.
       await this.discoverAfterSignInChange("gateway sign-in");
     }).catch((error: unknown) => claudeBackendLog.warn("Could not refresh Claude after gateway sign-in", error));
@@ -1098,7 +1121,7 @@ export class ClaudeBackend {
     if (forget) await writeClaudeGatewaySetting((this.options.claudeSettingsPath ?? claudeUserSettingsPath)(env), undefined);
     if (this.closing) return;
     this.authObservation = { sequence: ++this.authSequence, expired: false };
-    await this.discovery?.promise.catch(() => {});
+    await this.waitForDiscovery();
     await this.discoverAfterSignInChange("gateway sign-out");
   }
 
