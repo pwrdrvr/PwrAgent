@@ -7814,19 +7814,19 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.publishArchivedThreadAutomationRetirements(retired);
   }
 
-  async archiveThread(
+  archiveThread(
     request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
   ): Promise<ArchiveThreadResponse> {
     const backend = request.backend ?? "codex";
-    try {
-      return await this.threadArchiveCoordinator.archiveThread(request);
-    } finally {
-      this.providerConcurrencyScheduler.releaseSlot(
+    const result = this.threadArchiveCoordinator.archiveThread(request);
+    void result.finally(() => {
+      this.providerConcurrencyScheduler?.releaseSlot(
         backend,
         buildThreadIdentityKey(backend, request.threadId),
         "archived",
       );
-    }
+    }).catch(() => undefined);
+    return result;
   }
 
   getProviderConcurrencyScheduler(): ProviderConcurrencyScheduler {
@@ -16686,7 +16686,7 @@ export class DesktopBackendRegistry {
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
       const concurrencyWait =
-        this.providerConcurrencyScheduler.waitStateForEntry(entry.id)
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
         ?? entry.concurrencyWait;
       yield {
         queueEntryId: entry.id,
@@ -16715,7 +16715,7 @@ export class DesktopBackendRegistry {
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
       const concurrencyWait =
-        this.providerConcurrencyScheduler.waitStateForEntry(entry.id)
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
         ?? entry.concurrencyWait;
       queue.push({
         queueEntryId: entry.id,

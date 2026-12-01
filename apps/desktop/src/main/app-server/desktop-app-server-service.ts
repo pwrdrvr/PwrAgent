@@ -10077,9 +10077,10 @@ class DesktopAppServerService {
       this.prAutoDispatchCoordinator = new PrAutoDispatchCoordinator({
         store: this.getOverlayStore(),
         registry,
-        providerConcurrency: registry.getProviderConcurrencyScheduler(),
-        onProviderConcurrencyAdmitted: (listener) =>
-          registry.onProviderConcurrencyAdmitted(listener),
+        providerConcurrency: registry.getProviderConcurrencyScheduler?.(),
+        onProviderConcurrencyAdmitted: registry.onProviderConcurrencyAdmitted
+          ? (listener) => registry.onProviderConcurrencyAdmitted(listener)
+          : undefined,
         isBackgroundPollingEnabled: () => this.isPrAutoDispatchAvailable(),
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
         onActivity: (event) => this.prActivity.record(event),
