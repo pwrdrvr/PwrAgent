@@ -68,4 +68,31 @@ describe("bounded navigation jump search", () => {
     expect(result.incomplete).toBe(true);
     expect(result.notes?.join(" ")).toContain("mismatched search identity");
   });
+
+  it("produces deterministic ordering regardless of peer completion race on equal timestamps", async () => {
+    const runOrder = async (first: "alpha" | "beta") => {
+      const gates: Record<string, () => void> = {};
+      const pending = searchNavigationOwners({
+        request: { query: "Navigation", limit: 8 },
+        owners: [owner("alpha"), owner("beta")],
+        readPage: (request) => new Promise((resolve) => {
+          const id = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : "";
+          gates[id] = () => {
+            void page(request).then((response) => {
+              response.entries[0]!.row.updatedAt = 1_000;
+              resolve(response);
+            });
+          };
+        }),
+      });
+      const second = first === "alpha" ? "beta" : "alpha";
+      gates[first]!();
+      await Promise.resolve();
+      gates[second]!();
+      const result = await pending;
+      return result.results.map((row) => row.id);
+    };
+
+    expect(await runOrder("alpha")).toEqual(await runOrder("beta"));
+  });
 });

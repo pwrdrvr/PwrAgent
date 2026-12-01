@@ -951,9 +951,9 @@ describe("SidebarSearchPopup", () => {
     render(
       <SidebarSearchPopup
         threads={[
-          localThread({ id: "one", title: "First fix" }),
-          localThread({ id: "two", title: "Second fix" }),
-          localThread({ id: "three", title: "Third fix" }),
+          localThread({ id: "one", title: "First fix", updatedAt: 3_000 }),
+          localThread({ id: "two", title: "Second fix", updatedAt: 2_000 }),
+          localThread({ id: "three", title: "Third fix", updatedAt: 1_000 }),
         ]}
         onJumpToThread={onJumpToThread}
         onClose={vi.fn()}
@@ -1507,5 +1507,96 @@ describe("SidebarSearchPopup search all", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("drops non-matching remote rows from an earlier query before Enter can open them", async () => {
+    const remote123 = { ...remoteThread({ threadId: "r-123", title: "Remote PR 123" }), prs: [pr(123)] };
+    jumpSearchRemoteThreads
+      .mockResolvedValueOnce({ results: [remote123] })
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const onJumpRemote = vi.fn();
+    render(
+      <SidebarSearchPopup
+        threads={[]}
+        onJumpToThread={vi.fn()}
+        onJumpToRemoteThread={onJumpRemote}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "#123" } });
+    await settleRemoteSearch();
+    expect(screen.getByText("Remote PR 123")).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "#99999" } });
+    expect(screen.queryByText("Remote PR 123")).not.toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onJumpRemote).not.toHaveBeenCalled();
+  });
+
+  it("excludes archived and subagent rows in immediate filtering and matches owner recency/exact-PR ranking", async () => {
+    const archived = localThread({ id: "arch", title: "Archived #12345", archivedAt: 1_000, prs: [pr(12345)] });
+    const subagent = localThread({
+      id: "sub",
+      title: "Subagent #12345",
+      codexNativeSubAgent: { parentThreadId: "p1", role: "worker" } as NavigationThreadSummary["codexNativeSubAgent"],
+      prs: [pr(12345)],
+    });
+    const olderExact = localThread({ id: "old", title: "Older exact", updatedAt: 100, prs: [pr(12345)] });
+    const newerExact = localThread({ id: "new", title: "Newer exact", updatedAt: 500, prs: [pr(12345)] });
+    const staleOwnerSub = localThread({ id: "owner-sub", title: "Mentions 123450", updatedAt: 900, prs: [pr(123450)] });
+    getNavigationQueryPage.mockResolvedValue(recentPage([staleOwnerSub]));
+
+    render(
+      <SidebarSearchPopup
+        threads={[archived, subagent, olderExact, newerExact]}
+        onJumpToThread={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "#12345" } });
+    expect(resultTitles()).toEqual(["Newer exact", "Older exact"]);
+
+    await settleRemoteSearch();
+    expect(resultTitles()).toEqual(["Newer exact", "Older exact", "Mentions 123450"]);
+  });
+
+  it("forgets a disappeared picked row so a later reappearance does not teleport highlight", async () => {
+    const a = localThread({ id: "a", title: "Match A", updatedAt: 300, prs: [pr(123)] });
+    const b = localThread({ id: "b", title: "Match B", updatedAt: 200, prs: [pr(123)] });
+    const c = localThread({ id: "c", title: "Match C", updatedAt: 100, prs: [pr(123)] });
+    let resolveOwner!: (page: NavigationQueryPage) => void;
+    getNavigationQueryPage.mockImplementation(() => new Promise((resolve) => { resolveOwner = resolve; }));
+
+    const { rerender } = render(
+      <SidebarSearchPopup
+        threads={[a, b]}
+        onJumpToThread={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "#123" } });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match B");
+
+    rerender(
+      <SidebarSearchPopup
+        threads={[a, c]}
+        onJumpToThread={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match C");
+
+    await settleRemoteSearch();
+    await act(async () => {
+      resolveOwner(recentPage([a, c, b]));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("Match C");
   });
 });

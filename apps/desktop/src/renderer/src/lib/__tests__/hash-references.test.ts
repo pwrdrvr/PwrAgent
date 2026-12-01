@@ -191,8 +191,8 @@ describe("filterHashReferenceCandidates", () => {
 
     expect(candidates.threads.map((candidate) => candidate.id)).toEqual([
       "first",
-      "second",
       "other",
+      "second",
     ]);
     expect(candidates.pullRequests.map((candidate) => candidate.url)).toEqual([
       "https://github.com/pwrdrvr/PwrAgent/pull/123",
