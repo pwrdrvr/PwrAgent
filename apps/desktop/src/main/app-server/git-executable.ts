@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
-import { sidebarCheckoutLaunchBudget, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
+import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
 import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
@@ -39,6 +39,7 @@ type GitCommandOptions = {
   purpose?: GitSubprocessPurpose;
   stackCheckoutSource?: StackCheckoutSource;
   stackCheckoutOperation?: StackCheckoutOperation;
+  checkoutPathClass?: CheckoutPathClass;
   sidebarObservation?: SidebarCheckoutObservation;
   checkDemand?: () => void;
   checkoutWaitChanged?: (waiting: boolean) => void;
@@ -54,6 +55,7 @@ export async function runGitCommand(
   if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
     return await sidebarCheckoutLaunchBudget.run(
       options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation, options.checkoutWaitChanged,
+      { cwd, pathClass: options.checkoutPathClass ?? "unclassified" },
     );
   }
   return await launch();

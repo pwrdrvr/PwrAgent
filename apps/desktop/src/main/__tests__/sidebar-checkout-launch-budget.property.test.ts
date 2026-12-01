@@ -3,6 +3,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { runGitCommand } from "../app-server/git-executable";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { SidebarCheckoutLaunchBudget, sidebarCheckoutLaunchBudget } from "../git-info/sidebar-checkout-launch-budget";
+import * as metadata from "../pr-status/pr-metadata-process";
+import { StackReadObservation } from "../stacks/stack-reader";
+import { STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
 import { runPrMetadataGit, runPrMetadataProcess, SharedPrMetadataRead } from "../pr-status/pr-metadata-process";
 
 afterEach(() => {
@@ -38,7 +41,7 @@ it("protects the actual launch boundary across callers and leaves process slots 
     expect.soft(start.mock.calls.map(([, , , source]) => source)).toEqual(["sidebar", "sidebar", "selected-detail"]);
     expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       source: "sidebar", startedByOperation: { discovery: 1, verification: 1 }, waitingFor: "discovery",
-      observations: 2, observation: 1, backend: "all",
+      startedObservations: 2, waitingObservation: 1, waitingBackend: "all",
     }));
   } finally {
     controller.abort();
@@ -80,6 +83,72 @@ it("checks the current owner after async resolution for status Git without charg
   expect(checkGitDemand).toHaveBeenCalledOnce();
   expect(starts).not.toHaveBeenCalled();
   expect(budget).not.toHaveBeenCalled();
+});
+
+it("identifies the reservation holder when a different observation waits before any target starts", async () => {
+  const warn = vi.fn();
+  const budget = new SidebarCheckoutLaunchBudget(2, 2_000, () => 0, warn);
+  const release = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const holder = { id: 7, backend: "codex" } as const;
+  const reserved = [1, 2].map(() => budget.run("roster-recheck", undefined, () => release.promise, holder,
+    undefined, { cwd: "/private/checkout", pathClass: "root" }));
+  const blocked = budget.run("verification", controller.signal, async () => {}, { id: 8, backend: "all" });
+  try {
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      waitingObservation: 8, waitingBackend: "all", waiting: 1, reserved: 2, windowStarts: 0,
+      busiest: { observation: 7, backend: "codex", operation: "roster-recheck", pathClass: "root", starts: 0, reserved: 2, distinctCwds: 1 },
+    }));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("/private/checkout");
+  } finally {
+    controller.abort();
+    release.resolve();
+    await Promise.allSettled([...reserved, blocked]);
+  }
+});
+
+it("reports sustained launches from one observation even when Git is slower than the circuit window", async () => {
+  let now = 0;
+  const warn = vi.fn();
+  const budget = new SidebarCheckoutLaunchBudget(2, 2_000, () => now, warn);
+  const owner = { id: 9, backend: "all" } as const;
+  for (let i = 0; i < 6; i++) {
+    await budget.run(i % 2 ? "verification" : "discovery", undefined, async started => started(), owner,
+      undefined, { cwd: "/private/checkout", pathClass: "subdirectory" });
+    now += 2_001;
+  }
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    reason: "observation-volume", observation: 9, backend: "all", observationStarts: 3, sinceFirstStartMs: 4_002, distinctCwdsAtLeast: 1,
+    byOperation: { discovery: 2, verification: 1 }, byPathClass: { subdirectory: 3 },
+  }));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain("/private/checkout");
+});
+
+it.each(["roster config", "checkout relationship"] as const)("bounds %s rechecks once the projection must retry", async kind => {
+  const observation = new StackReadObservation({}, { source: "sidebar" });
+  const size = 4 * STACK_CHECKOUT_SCAN_LIMITS.concurrency;
+  const checkouts = Array.from({ length: size }, (_, i) => ({ cwd: String(i), root: String(i), commonDir: String(i) }));
+  const members = new Map(checkouts.map(seed => [seed, {
+    gitDir: seed.commonDir,
+    roster: { seed, configVersion: "obsolete", roots: new Set([seed.root]), remoteCandidates: [] },
+  }]));
+  if (kind === "roster config") vi.spyOn(observation, "rosterMember").mockImplementation(checkout => members.get(checkout));
+  const hold = Promise.withResolvers<void>();
+  const config = vi.spyOn(metadata, "runPrMetadataGit").mockImplementation(async () => {
+    await hold.promise;
+    return { stdout: "changed", stderr: "" };
+  });
+  const result = kind === "roster config" ? observation.rostersStillMatch([...checkouts, ...checkouts])
+    : observation.checkoutsStillMatch(checkouts);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect.soft(config.mock.calls.length).toBeLessThanOrEqual(STACK_CHECKOUT_SCAN_LIMITS.concurrency);
+  } finally {
+    hold.resolve();
+  }
+  expect(await result).toBe(false);
+  expect(config.mock.calls.length).toBeLessThanOrEqual(STACK_CHECKOUT_SCAN_LIMITS.concurrency);
+  expect(config).toHaveBeenCalled();
 });
 
 it("charges delayed spawns at launch and returns an unused reservation on failure", async () => {

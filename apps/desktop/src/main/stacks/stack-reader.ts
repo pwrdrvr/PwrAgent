@@ -14,7 +14,7 @@ import { stackAutomationGates } from "@pwragent/shared/stacks/stack-automation";
 import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { PR_METADATA_PRIORITY, runPrMetadataFileProbe, runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { createStoredAttachmentObservation, type PrAttachmentDemand } from "../pr-status/pr-detection";
-import type { SidebarCheckoutObservation, StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
+import type { CheckoutPathClass, SidebarCheckoutObservation, StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { createStackCheckoutHints, STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
 import { githubForgeStackCatalog, githubForgeStackLayerHealth, githubForgeStacksIn, readGithubForgeStack } from "./github-forge-stacks";
 
@@ -124,14 +124,15 @@ let nextSidebarObservation = 0;
 
 async function git(
   cwd: string, args: string[], demand?: PrMetadataDemand,
-  mode: "status" | "local-graph" | { origin: CheckoutOrigin; operation: StackCheckoutOperation } = "status",
+  mode: "status" | "local-graph" | { origin: CheckoutOrigin; operation: StackCheckoutOperation; pathClass?: CheckoutPathClass } = "status",
 ): Promise<string> {
   return (await runPrMetadataGit(cwd, args, {
     timeout: 3_000, signal: demand?.signal, purpose: typeof mode === "object" ? "stack-checkout" : "stack-status",
     ownProcessTree: demand?.signal !== undefined,
     ...(typeof mode === "object" && {
       env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" },
-      stackCheckoutSource: mode.origin.source, stackCheckoutOperation: mode.operation, sidebarObservation: mode.origin.sidebarObservation,
+      stackCheckoutSource: mode.origin.source, stackCheckoutOperation: mode.operation,
+      checkoutPathClass: mode.pathClass, sidebarObservation: mode.origin.sidebarObservation,
     }),
     ...(mode === "local-graph" && { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }),
   }, demand)).stdout;
@@ -181,7 +182,7 @@ function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolea
 
 async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand, origin: CheckoutOrigin,
   operation: "roster-config" | "roster-recheck" = "roster-config"): Promise<string> {
-  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, { origin, operation });
+  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, { origin, operation, pathClass: "root" });
 }
 
 function effectiveConfigVersion(config: string): string {
@@ -204,11 +205,20 @@ async function stackJournalInFlight(commonDir: string): Promise<boolean> {
   return observed.some(Boolean);
 }
 
+// Classify only from an existing checkout witness or Git result. An alias
+// outside the known root cannot be classified from its spelling alone.
+function checkoutPathClass(cwd: string | undefined, root: string): CheckoutPathClass {
+  if (!cwd) return "unclassified";
+  const relative = path.relative(root, cwd);
+  if (!relative) return "root";
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep) ? "unclassified" : "subdirectory";
+}
+
 async function locateCheckout(cwd: string, origin: CheckoutOrigin, demand: PrMetadataDemand,
-  operation: StackCheckoutOperation = "discovery"): Promise<CheckoutLookup> {
+  operation: StackCheckoutOperation = "discovery", pathClass?: CheckoutPathClass): Promise<CheckoutLookup> {
   try {
     const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
-    const stdout = await git(cwd, args, demand, { origin, operation });
+    const stdout = await git(cwd, args, demand, { origin, operation, pathClass });
     const fields = (process.platform === "win32" ? stdout.replace(/\r\n/g, "\n") : stdout).replace(/\n$/, "").split("\n");
     if (fields.length !== 2 || !fields[0] || !fields[1]) return "unavailable";
     const [root, commonDir] = await Promise.all([realpath(fields[0]), realpath(fields[1])]);
@@ -225,6 +235,26 @@ async function locateCheckout(cwd: string, origin: CheckoutOrigin, demand: PrMet
         .test(failure.stderr ?? "")) return undefined;
     return "unavailable";
   }
+}
+
+async function inventoryStillMatches<T>(entries: Iterable<T>, signal: AbortSignal | undefined, check: (entry: T) => Promise<boolean>) {
+  let current = true;
+  function* remaining() {
+    for (const entry of entries) {
+      if (!current || signal?.aborted) return;
+      yield entry;
+    }
+  }
+  const checks = new IterableMapper(remaining(), async entry => {
+    const matches = await check(entry);
+    if (!matches) current = false;
+    return matches;
+  }, STACK_CHECKOUT_SCAN_LIMITS);
+  for await (const _ of checks) {
+    // Drain checks already in flight before retrying with a fresh observation.
+  }
+  signal?.throwIfAborted();
+  return current;
 }
 
 /** Directory hints and live reads shared within one stack request. */
@@ -277,11 +307,11 @@ export class StackReadObservation {
     return true;
   }
 
-  checkoutLookup(cwd: string, demand = this.demand): Promise<CheckoutLookup> {
+  checkoutLookup(cwd: string, demand = this.demand, pathClass?: CheckoutPathClass): Promise<CheckoutLookup> {
     this.demand.signal?.throwIfAborted();
     let read = this.checkouts.get(cwd);
     if (!read) {
-      read = locateCheckout(cwd, this, demand);
+      read = locateCheckout(cwd, this, demand, "discovery", pathClass);
       this.checkouts.set(cwd, read);
     }
     return read;
@@ -297,7 +327,7 @@ export class StackReadObservation {
 
   async checkoutsStillMatch(checkouts: Iterable<Checkout>): Promise<boolean> {
     const hints = createStackCheckoutHints(this.inventoryDemand);
-    const matches = new IterableMapper(checkouts, async (checkout) => {
+    return await inventoryStillMatches(checkouts, this.demand.signal, async (checkout) => {
       const { cwd, root, commonDir } = checkout;
       const before = this.checkoutWitnesses.get(checkout);
       if (before && (await hints.checkoutIdentity(cwd))?.version === before) return true;
@@ -305,13 +335,9 @@ export class StackReadObservation {
       // A live Git lookup could return the same root and common dir even
       // after this member acquired config that invalidates its attachment proof.
       if (this.rosterByCheckout.has(checkout)) return false;
-      const current = await locateCheckout(cwd, this, this.inventoryDemand, "verification");
+      const current = await locateCheckout(cwd, this, this.inventoryDemand, "verification", checkoutPathClass(cwd, root));
       return Boolean(current && current !== "unavailable" && current.root === root && current.commonDir === commonDir);
-    }, STACK_CHECKOUT_SCAN_LIMITS);
-    let unchanged = true;
-    for await (const matchesCheckout of matches) unchanged &&= matchesCheckout;
-    this.demand.signal?.throwIfAborted();
-    return unchanged;
+    });
   }
 
   projectionCheckout(checkout: Checkout): Checkout {
@@ -335,12 +361,10 @@ export class StackReadObservation {
       const member = this.rosterMember(checkout);
       if (member) rosters.add(member.roster);
     }
-    const matches = await Promise.all([...rosters].map(async ({ seed, configVersion }) => {
+    return await inventoryStillMatches(rosters, this.demand.signal, async ({ seed, configVersion }) => {
       const config = await readEffectiveConfig(seed.root, this.inventoryDemand, this, "roster-recheck").catch(() => undefined);
       return config !== undefined && effectiveConfigVersion(config) === configVersion;
-    }));
-    this.demand.signal?.throwIfAborted();
-    return matches.every(Boolean);
+    });
   }
 
   async registeredCheckout(cwd: string, before: CheckoutIdentity, ready?: WorktreeRoster): Promise<Checkout | undefined> {
@@ -371,7 +395,7 @@ export class StackReadObservation {
 
   private async readRegisteredWorktrees(cwd: string, before: CheckoutIdentity): Promise<WorktreeRoster | undefined> {
     const demand = this.inventoryDemand;
-    const seed = this.checkoutLookup(cwd, demand);
+    const seed = this.checkoutLookup(cwd, demand, checkoutPathClass(before.physicalDirectory, before.root));
     const checkout = await seed;
     if (!checkout || checkout === "unavailable" || checkout.root !== before.root || checkout.commonDir !== before.commonDir) return undefined;
     let roster: WorktreeRoster | undefined;
@@ -380,7 +404,7 @@ export class StackReadObservation {
       // conditional directives even when their target is disabled at the seed.
       const config = await readEffectiveConfig(checkout.root, demand, this);
       if (!configCanVaryAcrossWorktrees(config, before.commonDir)) {
-        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list" });
+        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { origin: this, operation: "roster-list", pathClass: "root" });
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
           (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
           .map(({ path }) => path));
@@ -1475,12 +1499,13 @@ export class StackReader {
       if (corroborated) remember(checkout);
       return { cwd, checkout, corroborated };
     };
+    const pathClass = before ? checkoutPathClass(before.physicalDirectory, before.root) : "unclassified";
     if (!version || observation.hasCheckoutLookup(cwd)) {
-      const result = await read(inventoryDemand, () => observation.checkoutLookup(cwd, inventoryDemand));
+      const result = await read(inventoryDemand, () => observation.checkoutLookup(cwd, inventoryDemand, pathClass));
       return recordWitness(result.checkout, result.corroborated);
     }
     const result = await this.sharedInventoryCheckout(key, version, observation,
-      (demand) => read(demand, () => locateCheckout(cwd, observation, demand), createStackCheckoutHints(demand)));
+      (demand) => read(demand, () => locateCheckout(cwd, observation, demand, "discovery", pathClass), createStackCheckoutHints(demand)));
     const { checkout } = result;
     if (result.cwd === cwd) return recordWitness(checkout, result.corroborated);
     // Another spelling can use only positive evidence for its verified
