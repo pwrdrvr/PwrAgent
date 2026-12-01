@@ -1,4 +1,5 @@
 import { execFile as execFileCallback, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
@@ -40,6 +41,7 @@ type GitCommandOptions = {
   stackCheckoutOperation?: StackCheckoutOperation;
   sidebarObservation?: SidebarCheckoutObservation;
   checkDemand?: () => void;
+  checkoutWaitChanged?: (waiting: boolean) => void;
 };
 
 export async function runGitCommand(
@@ -50,7 +52,9 @@ export async function runGitCommand(
     return schedule ? schedule(run) : run();
   };
   if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
-    return await sidebarCheckoutLaunchBudget.run(options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation);
+    return await sidebarCheckoutLaunchBudget.run(
+      options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation, options.checkoutWaitChanged,
+    );
   }
   return await launch();
 }
@@ -90,7 +94,8 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
   let failed = true;
   try {
     if (options.ownProcessTree) {
-      const execution = runOwnedGitProcess({
+      const result = await runOwnedGitProcess({
+        started,
         launch,
         cwd: childCwd,
         windowsJob: windowsJobLaunch,
@@ -99,8 +104,6 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
         signal: options.signal,
         timeout: options.timeout ?? 120_000,
       });
-      started?.();
-      const result = await execution;
       failed = false;
       return result;
     }
@@ -141,6 +144,7 @@ async function launchGitCommand(cwd: string, args: string[], options: GitCommand
  * execFile's error shape.
  */
 async function runOwnedGitProcess(params: {
+  started?: () => void;
   launch: { command: string; args: string[]; env: NodeJS.ProcessEnv };
   cwd: string;
   windowsJob?: ReturnType<typeof wrapCommandInWindowsJob>;
@@ -197,6 +201,13 @@ async function runOwnedGitProcess(params: {
     const timedOut = (message: string) => stop(Object.assign(new Error(message), {
       killed: true, code: null, signal: "SIGTERM", cmd,
     }));
+    // A Job owns its reservation through wrapper startup. Its ready marker
+    // survives a target that exits between polls.
+    let started = params.started;
+    const targetStarted = () => {
+      started?.();
+      started = undefined;
+    };
     const startCommandTimeout = () => {
       timer = setTimeout(() => timedOut(`Command failed: ${cmd}`), params.timeout);
     };
@@ -205,10 +216,14 @@ async function runOwnedGitProcess(params: {
     if (windowsJob) {
       readyPoll = startWindowsJobReadyPoll({
         launch: windowsJob,
-        onReady: startCommandTimeout,
+        onReady: () => {
+          targetStarted();
+          startCommandTimeout();
+        },
         onTimeout: (timeout) => timedOut(formatWindowsJobStartupTimeout(timeout)),
       });
     } else {
+      child.once("spawn", targetStarted);
       startCommandTimeout();
     }
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -244,6 +259,11 @@ async function runOwnedGitProcess(params: {
       reject(error);
     });
     child.once("close", (code, exitSignal) => {
+      // A wrapper killed between ResumeThread and writing the marker leaves
+      // no reliable start time. Charge at close unless it confirmed cleanup
+      // without readiness (e.g. it fenced the still-suspended target).
+      if (started && windowsJob && child.pid
+        && (existsSync(windowsJob.readyFilePath) || !windowsJobCleanupVerified(windowsJob))) targetStarted();
       finish();
       void (async () => {
         await termination;

@@ -47,13 +47,13 @@ it("protects the actual launch boundary across callers and leaves process slots 
   }
 });
 
-it("keeps a shared checkout alive for its remaining current owner", async () => {
+it.each(["stack-checkout", "stack-status"] as const)("keeps shared %s Git alive for its remaining current owner", async purpose => {
   const stale = new AbortController();
   const resolving = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const starts = vi.spyOn(gitSubprocessDiagnostics, "startGit");
   const read = new SharedPrMetadataRead(demand => runPrMetadataGit(process.cwd(), ["--version"], {
-    purpose: "stack-checkout", stackCheckoutSource: "sidebar", signal: demand.signal,
+    purpose, stackCheckoutSource: purpose === "stack-checkout" ? "sidebar" : undefined, signal: demand.signal,
     beforeSpawn: () => { resolving.resolve(); return release.promise; },
   }, demand));
   const readers = Promise.allSettled([
@@ -66,6 +66,20 @@ it("keeps a shared checkout alive for its remaining current owner", async () => 
   expect(old).toEqual({ status: "rejected", reason: stale.signal.reason });
   expect(current).toMatchObject({ status: "fulfilled", value: { stdout: expect.stringContaining("git version") } });
   expect(starts).toHaveBeenCalledTimes(1);
+});
+
+it("checks the current owner after async resolution for status Git without charging checkout capacity", async () => {
+  const budget = vi.spyOn(sidebarCheckoutLaunchBudget, "run");
+  const starts = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+  const owner = new AbortController();
+  const checkGitDemand = vi.fn(() => owner.abort());
+  const command = runPrMetadataGit(process.cwd(), ["--version"], {
+    purpose: "stack-status", beforeSpawn: async () => { await Promise.resolve(); },
+  }, { signal: owner.signal, checkGitDemand });
+  expect((await Promise.allSettled([command]))[0]).toEqual({ status: "rejected", reason: owner.signal.reason });
+  expect(checkGitDemand).toHaveBeenCalledOnce();
+  expect(starts).not.toHaveBeenCalled();
+  expect(budget).not.toHaveBeenCalled();
 });
 
 it("charges delayed spawns at launch and returns an unused reservation on failure", async () => {

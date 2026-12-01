@@ -255,6 +255,7 @@ export class StackReadObservation {
     this.inventoryDemand = {
       signal: demand.signal,
       checkGitDemand: demand.checkGitDemand,
+      checkoutWaitChanged: demand.checkoutWaitChanged,
       priority: () => Math.min(demand.priority?.() ?? PR_METADATA_PRIORITY.background, PR_METADATA_PRIORITY.page),
     };
     this.source = source;
@@ -1325,11 +1326,32 @@ export class StackReader {
   }
 
   private async sharedInventoryCheckout(
-    cwd: string, version: string, demand: PrMetadataDemand, load: (demand: PrMetadataDemand) => Promise<InventoryCheckoutResult>,
+    cwd: string, version: string, observation: StackReadObservation, load: (demand: PrMetadataDemand) => Promise<InventoryCheckoutResult>,
   ): Promise<InventoryCheckoutResult> {
+    const demand = observation.inventoryDemand;
     demand.signal?.throwIfAborted();
-    const key = JSON.stringify([cwd, version]);
+    let key = JSON.stringify([cwd, version]);
+    const detailKey = "selected:" + key;
+    const detail = this.pendingInventoryCheckouts.get(detailKey);
+    if (detail && !detail.signal.aborted) return await detail.read(demand);
     let pending = this.pendingInventoryCheckouts.get(key);
+    if (pending && !pending.signal.aborted && observation.source === "selected-detail") {
+      // Join an admitted lookup normally. If it queues for sidebar capacity
+      // (including after we join), leave that read to its remaining owners.
+      const bypass = new AbortController();
+      try {
+        return await pending.read({
+          ...demand,
+          signal: demand.signal ? AbortSignal.any([demand.signal, bypass.signal]) : bypass.signal,
+          checkoutWaitChanged: waiting => { if (waiting) bypass.abort(); },
+        });
+      } catch (error) {
+        if (error !== bypass.signal.reason || !bypass.signal.aborted) throw error;
+        demand.signal?.throwIfAborted();
+      }
+      key = detailKey;
+      pending = this.pendingInventoryCheckouts.get(key);
+    }
     if (!pending || pending.signal.aborted) {
       const read = new SharedPrMetadataRead(async (sharedDemand) => {
         try {
@@ -1457,7 +1479,7 @@ export class StackReader {
       const result = await read(inventoryDemand, () => observation.checkoutLookup(cwd, inventoryDemand));
       return recordWitness(result.checkout, result.corroborated);
     }
-    const result = await this.sharedInventoryCheckout(key, version, inventoryDemand,
+    const result = await this.sharedInventoryCheckout(key, version, observation,
       (demand) => read(demand, () => locateCheckout(cwd, observation, demand), createStackCheckoutHints(demand)));
     const { checkout } = result;
     if (result.cwd === cwd) return recordWitness(checkout, result.corroborated);

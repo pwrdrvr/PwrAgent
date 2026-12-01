@@ -31,7 +31,7 @@ export class SidebarCheckoutLaunchBudget {
 
   async run<T>(
     operation: StackCheckoutOperation, signal: AbortSignal | undefined, launch: (started: () => void) => Promise<T>,
-    observation?: SidebarCheckoutObservation,
+    observation?: SidebarCheckoutObservation, checkoutWaitChanged?: (waiting: boolean) => void,
   ): Promise<T> {
     signal?.throwIfAborted();
     const ready = Promise.withResolvers<void>();
@@ -45,10 +45,13 @@ export class SidebarCheckoutLaunchBudget {
     this.waiting.add(waiter);
     signal?.addEventListener("abort", abort, { once: true });
     this.drain();
+    const waiting = this.waiting.has(waiter);
+    if (waiting) checkoutWaitChanged?.(true);
     try {
       await ready.promise;
     } finally {
       signal?.removeEventListener("abort", abort);
+      if (waiting) checkoutWaitChanged?.(false);
     }
 
     let reserved = true;
