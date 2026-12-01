@@ -143,6 +143,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     ordinary pins and never above a kept pin.
   - A new root thread in a project with **Unpinned** collapsed is
     auto-pinned using the saved fold, even while navigation is loading.
+    A project with pins and no roots in **Unpinned** also auto-pins new roots.
+    The empty section is hidden and treated as folded, including when its
+    former roots are in **Settled** or **Snoozed**.
     Allocate the rank against the saved local and peer pins in the same
     transaction as the pin. Keep any pin the operator already gave the row.
   - Cross tiers only explicitly: the **Keep at Top** check item in the

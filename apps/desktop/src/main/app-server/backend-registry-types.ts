@@ -77,6 +77,7 @@ import {
   type SetThreadPinResponse,
   type NavigationDirectoryGitStatus,
   type NavigationDirectorySummary,
+  type NavigationThreadSummary,
   type NavigationLaunchpadDefaults,
   type DetachThreadPullRequestRequest,
   type DetachThreadPullRequestResponse,
@@ -1164,7 +1165,7 @@ export type ThreadListCacheHit = {
  * needs: how to reach its top-level ancestor, whether that ancestor renders,
  * and how to address it for a pin.
  */
-export type CreatedThreadVisibilityRow = {
+export type CreatedThreadVisibilityRow = Pick<NavigationThreadSummary, "settledAt" | "snoozedUntil"> & {
   backend: AppServerBackendKind;
   /** Absent once the walk reaches a row this directory renders top-level. */
   parentKey?: string;

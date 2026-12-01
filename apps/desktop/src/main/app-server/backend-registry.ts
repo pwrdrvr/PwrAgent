@@ -446,6 +446,7 @@ import { classifyDirectory, navigationPathIdentity, orderByHomePreference } from
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -3862,6 +3863,8 @@ export class DesktopBackendRegistry {
         ...(nestedHere ? { parentKey } : {}),
         pinned: Boolean(thread.pinnedRank),
         remote: Boolean(thread.federation?.ref),
+        settledAt: thread.settledAt,
+        snoozedUntil: thread.snoozedUntil,
         subthreadsCollapsed: thread.subthreadsCollapsed === true,
         threadId: thread.id,
       });
@@ -9796,11 +9799,13 @@ export class DesktopBackendRegistry {
       const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
       if (!collapsed) {
         if (!directory?.hasPinnedTopLevelThread) return {};
-        // With only pins left, Unpinned has no disclosure to close.
-        // Treat that empty section as closed too. A refresh may already include
-        // this creation; it must not count as pre-existing unpinned overflow.
+        // Unpinned has no disclosure when its only other roots are in Settled
+        // or Snoozed. Check snoozes at acceptance because they can expire
+        // without a storage write. A refresh may already include this creation.
+        const now = Date.now();
         for (const row of directory.rowsByThreadKey.values()) {
           if (!row.parentKey && !row.pinned
+            && row.settledAt === undefined && !isThreadSnoozed(row, now)
             && (row.remote || row.backend !== params.backend || row.threadId !== params.threadId)) {
             return {};
           }
