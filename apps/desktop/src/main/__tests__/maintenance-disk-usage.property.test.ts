@@ -41,12 +41,13 @@ describe.skipIf(process.platform !== "win32")("Windows maintenance allocation OS
   const signal = () => new AbortController().signal;
   const options = { helperPath: inject("nativeHelperFixtures").maintenanceAllocation!.relay };
   const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+  const powershell = path.join(system, "WindowsPowerShell/v1.0/powershell.exe");
 
   async function queryAllocations(root: string, paths: string[]): Promise<number[]> {
     const manifest = path.join(root, "oracle.json");
     await writeFile(manifest, JSON.stringify(paths));
     const oracle = fileURLToPath(new URL("./fixtures/windows-allocation-oracle.ps1", import.meta.url));
-    const { stdout } = await execute(path.join(system, "WindowsPowerShell/v1.0/powershell.exe"),
+    const { stdout } = await execute(powershell,
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", oracle, "-Manifest", manifest],
       { timeout: 30_000, maxBuffer: 8192, windowsHide: true });
     const allocations = JSON.parse(stdout.trim()) as number[];
@@ -55,16 +56,36 @@ describe.skipIf(process.platform !== "win32")("Windows maintenance allocation OS
     return allocations;
   }
 
+  async function createCompressedFixture(payload: Buffer) {
+    const failures: string[] = [];
+    for (const parent of new Set([os.tmpdir(), process.env.LOCALAPPDATA ?? os.homedir()])) {
+      let root: string | undefined;
+      try {
+        root = await mkdtemp(path.join(parent, "maintenance-compression-"));
+        const file = path.join(root, "compressed");
+        await writeFile(file, payload);
+        const compact = await execute(path.join(system, "compact.exe"), ["/C", file]);
+        // compact can succeed without setting the compressed attribute on ReFS.
+        const { stdout } = await execute(powershell, [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "(Get-Item -LiteralPath ./compressed -ErrorAction Stop).Attributes.HasFlag([IO.FileAttributes]::Compressed)",
+        ], { cwd: root });
+        if (stdout.trim() === "True") return { root, file };
+        failures.push(`${parent}: compressed attribute unset after compact /C: ${compact.stdout.trim()}`);
+      } catch (error) {
+        failures.push(`${parent}: ${error}`);
+      }
+      if (root) await rm(root, { recursive: true, force: true });
+    }
+    throw new Error(`Could not create a compressed fixture:\n${failures.join("\n")}`);
+  }
+
   it("matches native allocation for an NTFS-compressed file", async () => {
-    // Hosted Windows runners put TEMP on ReFS. The user profile is on the NTFS system volume.
-    const root = await mkdtemp(path.join(process.env.LOCALAPPDATA ?? os.homedir(), "maintenance-compression-"));
+    const payload = Buffer.alloc(256 * 1024, 42);
+    const { root, file } = await createCompressedFixture(payload);
     try {
-      const file = path.join(root, "compressed");
-      const payload = Buffer.alloc(256 * 1024, 42);
-      await writeFile(file, payload);
-      const { stdout } = await execute(path.join(system, "compact.exe"), ["/C", file]);
       const [allocatedBytes] = await queryAllocations(root, [file]);
-      expect(allocatedBytes, stdout).toBeLessThan(payload.length);
+      expect(allocatedBytes, file).toBeLessThan(payload.length);
       expect(await measureMaintenanceAllocation(file, signal(), options)).toEqual({ allocatedBytes });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
