@@ -6,6 +6,9 @@ permissions:
   contents: read
 jobs:
   compare:
+    strategy:
+      matrix:
+        sample: [1, 2, 3]
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -20,6 +23,22 @@ jobs:
       - name: Identify volumes
         shell: pwsh
         run: Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter,FileSystem,AllocationUnitSize
+      - name: Create a disposable ReFS comparison volume
+        if: matrix.sample == 1
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP "proof-repro.vhd"
+          if ((Test-Path X:\) -or (Test-Path $path)) { throw "Expected unused scratch paths" }
+          @("create vdisk file=`"$path`" maximum=2048 type=expandable", "select vdisk file=`"$path`"", "attach vdisk", "create partition primary", "format fs=refs quick label=ProofRepro", "assign letter=X") | diskpart
+          if ((Get-Volume -DriveLetter X).FileSystem -ne "ReFS") { throw "Scratch volume unavailable" }
+          New-Item X:\fixture -ItemType Directory
+      - name: Check the original test file
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 apps/desktop/src/main/__tests__/codex-managed-runtime.test.ts || echo "Original run failed ($?)"
       - name: Instrument the pinned validator
         shell: python
         run: |
@@ -71,7 +90,8 @@ jobs:
         run: |
           $file = "apps/desktop/src/main/__tests__/codex-managed-runtime.test.ts"
           $cases = "validates the cached bundle before retaining it: valid|downloads, verifies, installs, and reuses a fresh cached bundle|verifies installation before trusting the cached runtime: (valid|development install)"
-          $volumes = @($env:RUNNER_TEMP, "$env:LOCALAPPDATA\Temp") | Select-Object -Unique
+          $volumes = @($env:RUNNER_TEMP)
+          if (Test-Path X:\fixture) { $volumes += "X:\fixture" }
           foreach ($volume in $volumes) {
             $env:TEMP = $volume
             $env:TMP = $volume
