@@ -4679,6 +4679,10 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories:
         params.enrichDirectories ?? shouldEnrichThreadDirectories(params.callerReason),
+      // The To-do result can use an existing same-ID archive observation.
+      // A new archive scan cannot contribute to the current active read.
+      cacheOnlyArchivedMetadata: params.callerReason === "thread-todo-owners" && !params.archived
+        && !params.skipArchivedMetadataRefresh && (params.backend === undefined || params.backend === "codex"),
     };
     // A new inventory replaces the previous observation of the same query.
     // Point callers share provider rows, and keep retained hits separate from them.
@@ -4705,8 +4709,12 @@ export class DesktopBackendRegistry {
     const cached = this.findReusableThreadListCache(normalizedParams, cacheKey, now);
     const cachedState = cached && this.threadListCache.get(cached.cacheKey);
     const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
+    // Incomplete bulk To-do results enter the complete-inventory retry. The
+    // retry has its own cache and can reuse the newer successful observation.
+    const needsCurrentCodex = nativeOnly || (normalizedParams.cacheOnlyArchivedMetadata
+      && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
     if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
-      && (!nativeOnly || (cachedState.observationSequence ?? 0) >= latestCodex)) {
+      && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
       listingDiagnostics.link("registry", cached.pending ? "coalesced" : "cache-hit", cached.value, {
         caller: normalizedParams.callerReason,
         provider: normalizedParams.backend === "codex" ? "codex" : normalizedParams.backend ? "acp" : "all",
@@ -4727,7 +4735,17 @@ export class DesktopBackendRegistry {
         source: cached.source,
         threadCount: cached.threadCount,
       });
-      return select(await cached.value, cachedState);
+      const threads = await cached.value;
+      if (cachedState.cacheOnlyArchivedMetadata && !normalizedParams.cacheOnlyArchivedMetadata
+        && !this.closed && this.threadListCache.get(cached.cacheKey) === cachedState
+        && !this.isIncompleteThreadList(threads)) {
+        const scheduled = this.codexClient.scheduleArchivedThreadMetadataRefresh?.(normalizedParams.filter, {
+          callerReason: normalizedParams.callerReason ?? "thread-list",
+          ownerId: this.threadListCacheOwnerId,
+        });
+        if (scheduled) cachedState.cacheOnlyArchivedMetadata = false;
+      }
+      return select(threads, cachedState);
     }
 
     const startedAt = Date.now();
@@ -4749,6 +4767,7 @@ export class DesktopBackendRegistry {
     const pendingState: ThreadListCacheState = {
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
+      cacheOnlyArchivedMetadata: normalizedParams.cacheOnlyArchivedMetadata,
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -5571,7 +5590,7 @@ export class DesktopBackendRegistry {
   }
 
   private async readThreadList(
-    params: RegistryThreadListParams & { enrichDirectories: boolean },
+    params: RegistryThreadListParams & { enrichDirectories: boolean; cacheOnlyArchivedMetadata?: boolean },
     displayMetadataObservationSequence: number,
     cache: { cacheKey: string; pendingState: ThreadListCacheState; nativeOnly: boolean },
   ): Promise<AppServerThreadSummary[]> {
@@ -5605,7 +5624,9 @@ export class DesktopBackendRegistry {
       const sibling = canShareProviderRead
         ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
         : undefined;
-      const providerRead = sibling?.providerRead ?? {
+      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.cacheOnlyArchivedMetadata
+        ? sibling?.providerRead : undefined;
+      const providerRead = reusableRead ?? {
         observationSequence: displayMetadataObservationSequence,
         result: this.readProviderThreadList(params.backend, params, diagnostics, displayMetadataObservationSequence),
       };
@@ -5708,6 +5729,7 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     diagnostics: { callerReason: ThreadListCallerReason; ownerId: string },
     observationSequence: number,
@@ -5729,6 +5751,7 @@ export class DesktopBackendRegistry {
         limit: params.limit,
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
+        ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
       }, diagnostics);
       const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
@@ -5885,7 +5908,8 @@ export class DesktopBackendRegistry {
     if (this.closed) return [];
     if (!this.savedStartupThreadMetadataHydrated) this.confirmRetainedNativeOwners(savedCodex);
     // A completed live listing can contribute threads created by this owner
-    // during startup. Pending starts cover local creation before that listing.
+    // during startup, including a completed To-do read. Pending starts cover
+    // local creation before that listing.
     const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
     const cached = this.threadListCache.get(key);
     const liveCodex = cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
@@ -20254,11 +20278,14 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     cacheKey: string,
     now: number,
   ): ThreadListCacheHit | undefined {
     if (params.forceRefresh === true) {
+      // An explicit refresh must fence a pending cache-only observation.
+      if (!params.cacheOnlyArchivedMetadata && this.threadListCache.get(cacheKey)?.cacheOnlyArchivedMetadata) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
@@ -20393,6 +20420,7 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    cacheOnlyArchivedMetadata?: boolean;
   } = {}, diagnostics?: {
     callerReason?: string;
     ownerId?: string;

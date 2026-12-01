@@ -54,6 +54,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readCodexHome: "primary",
   trustProject: "primary",
   invalidateThreadListings: "all",
+  scheduleArchivedThreadMetadataRefresh: "primary",
   listThreads: "primary",
   listNativeSubAgentThreads: "primary",
   listThreadsForMigration: "primary",
