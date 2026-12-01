@@ -2096,10 +2096,77 @@ describe("Composer", () => {
         }));
         await Promise.resolve();
       });
-      expect(screen.getByRole("tooltip")).toHaveStyle({
-        left: "408px",
-        maxWidth: "300px",
+      const tooltip = screen.getByRole("tooltip");
+      expect(tooltip).toHaveStyle({ left: "408px" });
+      // The bounds narrow the stylesheet's own cap through a custom property;
+      // an inline max-width would replace that cap with the whole row's width.
+      expect(tooltip.style.maxWidth).toBe("");
+      expect(tooltip.style.getPropertyValue("--viewport-tooltip-bounds-width")).toBe("300px");
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("shows a thread option's tooltip beside the menu, clear of every row", async () => {
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    const menuBox = box(300, 600, 300, 460);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return menuBox;
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, 304, 328);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
       });
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      await act(async () => {
+        fireEvent.focus(screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }));
+        await Promise.resolve();
+      });
+
+      const tooltip = screen.getByRole("tooltip");
+      const left = Number.parseFloat(tooltip.style.left);
+      const top = Number.parseFloat(tooltip.style.top);
+      // Beside the menu (there is room on the right), level with the row.
+      const overlapsMenu = left < menuBox.right && left + 320 > menuBox.left
+        && top < menuBox.bottom && top + 60 > menuBox.top;
+      expect(overlapsMenu).toBe(false);
+      expect(left).toBe(menuBox.right + 10);
+      expect(top).toBe(304);
     } finally {
       cleanup();
       bounds.mockRestore();

@@ -2342,6 +2342,12 @@ function ComposerThreadOptionsMenu(props: {
     className: "viewport-tooltip",
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row's tooltip sits beside the whole menu, level with the row. Above or
+  // below the row it covered the neighbouring rows the pointer was heading for.
+  const getMenuTooltipAnchorRect = useCallback((target: HTMLElement) => {
+    const menu = target.closest<HTMLElement>(".composer-thread-options__menu") ?? target;
+    return menu.getBoundingClientRect();
+  }, []);
   const {
     tooltipId: menuTooltipId,
     show: showMenuTooltip,
@@ -2351,6 +2357,8 @@ function ComposerThreadOptionsMenu(props: {
     tooltipNode: menuTooltipNode,
   } = useViewportTooltip({
     className: "viewport-tooltip",
+    placement: "beside",
+    getAnchorRect: getMenuTooltipAnchorRect,
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
   const agentThreadChangeDisabled =

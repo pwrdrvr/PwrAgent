@@ -98,7 +98,9 @@ describe("ComposerDropdown tooltip", () => {
     act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS));
     const tooltip = screen.getByRole("tooltip");
     expect(container.contains(tooltip)).toBe(false);
-    expect(tooltip).toHaveStyle({ left: "408px", maxWidth: "300px" });
+    expect(tooltip).toHaveStyle({ left: "408px" });
+    expect(tooltip.style.maxWidth).toBe("");
+    expect(tooltip.style.getPropertyValue("--viewport-tooltip-bounds-width")).toBe("300px");
 
     fireEvent.click(button);
     expect(screen.getByRole("listbox")).toBeVisible();

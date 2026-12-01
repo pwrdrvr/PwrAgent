@@ -7,6 +7,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type FocusEvent as ReactFocusEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
@@ -23,6 +24,12 @@ import { anchoredTooltipPosition, TOOLTIP_GAP, tooltipBridgeRect } from "./toolt
 import { HOVER_TRANSITION_GRACE_MS } from "./useHoverTransitionGrace";
 
 const VIEWPORT_PADDING = 12;
+/**
+ * The width `getHorizontalBounds` leaves a tooltip, as a custom property the
+ * tooltip's class folds into its own `max-width` (`.viewport-tooltip` in
+ * app.css). A class that sets its own `max-width` must read it too.
+ */
+export const TOOLTIP_BOUNDS_WIDTH_PROPERTY = "--viewport-tooltip-bounds-width";
 /** Where a pointer-anchored tooltip sits relative to the cursor's hotspot:
  *  right of the arrow and below its tail, as a native cursor tooltip does. */
 const POINTER_OFFSET_X = 12;
@@ -1212,19 +1219,24 @@ export function useViewportTooltip(options: {
             onClick={interactive ? stopReactPropagation : undefined}
             onDoubleClick={interactive ? stopReactPropagation : undefined}
             onContextMenu={interactive ? stopReactPropagation : undefined}
+            // The bounds narrow the class's own cap; they never replace it. An
+            // inline `max-width` here would override the stylesheet's, and a
+            // tooltip bounded by the whole composer row ran ~1800px wide.
             style={{
               position: "fixed",
               pointerEvents: interactive ? "auto" : undefined,
               left: state.left,
-              maxWidth: state.horizontalBounds
-                ? Math.max(
-                    0,
-                    state.horizontalBounds.right - state.horizontalBounds.left,
-                  )
-                : undefined,
+              ...(state.horizontalBounds
+                ? {
+                    [TOOLTIP_BOUNDS_WIDTH_PROPERTY]: `${Math.max(
+                      0,
+                      state.horizontalBounds.right - state.horizontalBounds.left,
+                    )}px`,
+                  }
+                : {}),
               top: state.top,
               visibility: state.left === undefined ? "hidden" : undefined,
-            }}
+            } as CSSProperties}
           >
             {typeof state.content === "string"
               ? <PathWrappingText text={state.content} />
