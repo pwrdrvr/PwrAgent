@@ -6,9 +6,6 @@ permissions:
   contents: read
 jobs:
   compare:
-    strategy:
-      matrix:
-        sample: [1, 2, 3]
     runs-on: windows-latest
     timeout-minutes: 12
     steps:
@@ -24,7 +21,6 @@ jobs:
         shell: pwsh
         run: Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter,FileSystem,AllocationUnitSize
       - name: Create a disposable ReFS comparison volume
-        if: matrix.sample == 1
         shell: pwsh
         run: |
           $path = Join-Path $env:RUNNER_TEMP "proof-repro.vhd"
@@ -32,74 +28,22 @@ jobs:
           @("create vdisk file=`"$path`" maximum=2048 type=expandable", "select vdisk file=`"$path`"", "attach vdisk", "create partition primary", "format fs=refs quick label=ProofRepro", "assign letter=X") | diskpart
           if ((Get-Volume -DriveLetter X).FileSystem -ne "ReFS") { throw "Scratch volume unavailable" }
           New-Item X:\fixture -ItemType Directory
-      - name: Check the original test file
-        shell: bash
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: |
-          pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 apps/desktop/src/main/__tests__/codex-managed-runtime.test.ts || echo "Original run failed ($?)"
-      - name: Instrument the pinned validator
-        shell: python
-        run: |
-          from pathlib import Path
-          p = Path("apps/desktop/src/main/codex-managed-runtime.ts")
-          s = p.read_text()
-          def edit(a,b):
-              global s
-              assert s.count(a) == 1, a
-              s = s.replace(a,b)
-          edit('  const executablePaths = executableNames.map', '''
-            const snap = async (file: string) => {
-              const s = await stat(file, { bigint: true });
-              return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs, s.mode].map(String);
-            };
-            const changes = (lhs: string[], rhs: string[]) => Object.fromEntries(
-              ["dev", "ino", "size", "mtimeNs", "ctimeNs", "mode"].flatMap((key, i) =>
-                lhs[i] === rhs[i] ? [] : [[key, [lhs[i], rhs[i]]]]),
-            );
-            const report = (event: string, value: unknown) => console.log("PROOFTRACE", event, JSON.stringify(value));
-            const executablePaths = executableNames.map''')
-          edit('        await chmod(command, 0o755);', '''
-                  const before = await snap(command);
-                  if (!process.env.PROOFTRACE_OMIT_CHMOD) await chmod(command, 0o755);
-                  const after = await snap(command);
-                  report("chmod", { file: path.basename(command), mode: before[5], diff: changes(before, after) });''')
-          edit('readFile(validationPath, "utf8").catch(() => undefined)', '''
-              readFile(validationPath, "utf8").catch((error) => {
-                report("readError", error.code);
-                return undefined;
-              })''')
-          edit('  const reusedVersions = cachedFingerprint === fingerprint;', '''
-            const reusedVersions = cachedFingerprint === fingerprint;
-            const old = cachedFingerprint ? JSON.parse(cachedFingerprint) : undefined;
-            const fresh = JSON.parse(fingerprint);
-            report("validate", { name: path.basename(directory), validation: options.validation, platform: options.platform,
-              reusedVersions, persisted: old ?? null, fresh,
-              diffs: old && fresh.files.map(([name, ...row]: string[], i: number) =>
-                [name, changes(old.files[i].slice(1), row)]),
-            });''')
-          edit('      await rename(temporaryPath, validationPath);\n    } catch {', '''
-                await rename(temporaryPath, validationPath);
-                report("published", (await readFile(validationPath, "utf8")) === fingerprint);
-              } catch (error) {
-                report("writeError", String(error));''')
-          p.write_text(s)
-      - name: Compare the four cases on the runner and system temp volumes
+      - name: Verify the regression on the original validator and the fix on both volumes
         shell: pwsh
         run: |
+          $source = "apps/desktop/src/main/codex-managed-runtime.ts"
           $file = "apps/desktop/src/main/__tests__/codex-managed-runtime.test.ts"
-          $cases = "validates the cached bundle before retaining it: valid|downloads, verifies, installs, and reuses a fresh cached bundle|verifies installation before trusting the cached runtime: (valid|development install)"
-          $volumes = @($env:RUNNER_TEMP)
-          if (Test-Path X:\fixture) { $volumes += "X:\fixture" }
-          foreach ($volume in $volumes) {
+          $old = "5d50de6f883e4e0cd08d4b76af11033ae72bce14"
+          $new = git rev-parse HEAD
+          foreach ($volume in @($env:RUNNER_TEMP, "X:\fixture")) {
             $env:TEMP = $volume
             $env:TMP = $volume
-            foreach ($control in @($false, $true)) {
-              if ($control) { $env:PROOFTRACE_OMIT_CHMOD = "1" } else { Remove-Item Env:PROOFTRACE_OMIT_CHMOD -ErrorAction SilentlyContinue }
-              Write-Host "PROOFCASE temp=$volume omit-chmod=$control"
-              pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 $file -t $cases
-              Write-Host "PROOFRESULT exit=$LASTEXITCODE"
-            }
+            git restore --source=$old -- $source
+            Write-Host "Baseline on $volume"
+            pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 $file
+            if ($LASTEXITCODE -ne 1) { throw "Expected the pre-fix regression assertion to fail" }
+            git restore --source=$new -- $source
+            Write-Host "Fix on $volume"
+            pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 $file
+            if ($LASTEXITCODE -ne 0) { throw "Fixed validator failed" }
           }
-          exit 0

@@ -1509,7 +1509,9 @@ async function validateExtractedBundle(
   const executablePaths = executableNames.map((entry) =>
     path.join(directory, entry),
   );
-  if (options.platform !== "win32") {
+  // Windows cannot set POSIX execute bits. On ReFS even a redundant chmod
+  // advances ctime and invalidates the saved version proof.
+  if (options.platform !== "win32" && process.platform !== "win32") {
     await Promise.all(executablePaths.map(async (command) => {
       if (((await stat(command)).mode & 0o7777) !== 0o755) {
         await chmod(command, 0o755);
