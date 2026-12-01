@@ -100,6 +100,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
     if (servesNewest) available.add("claude-opus-5-5");
     let current: string | undefined;
     let override: Parameters<Query["applyFlagSettings"]>[0]["modelPicker"];
+    const initialCatalog = vi.fn();
     const setModel = vi.fn(async (id: string) => {
       // Adding candidates to modelPicker first can bypass server validation.
       expect(override?.options.some((option) => option.model === id)).toBe(false);
@@ -109,6 +110,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
     const options = await discoverClaudeModels({
       executable: "/fixture/claude",
       env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+      onInitialGatewayModels: initialCatalog,
       query: ({ options }) => ({
         accountInfo: async () => ({ apiProvider: "gateway" }),
         supportedModels: async () => {
@@ -137,8 +139,8 @@ describe("Claude model discovery under a gateway sign-in", () => {
     if (!servesNewest) {
       expect(catalogLog.info).toHaveBeenCalledWith("Claude gateway primary Opus diagnostic", expect.objectContaining({
         sdkProvider: "gateway", presentationReason: "automatic",
-        reportedModelsEndpoint: "GET https://gateway.example.test/api/v1/models?limit=1000",
-        expectedValidationEndpoint: "POST https://gateway.example.test/api/v1/messages",
+        configuredGatewayUrl: "https://gateway.example.test/api", observedModelsRoute: "/v1/models",
+        expectedValidationRequest: "POST /v1/messages",
         primary: ["Opus 5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"],
       }));
       expect(catalogLog.info).toHaveBeenCalledWith("Claude gateway model switch results", expect.objectContaining({
@@ -150,6 +152,8 @@ describe("Claude model discovery under a gateway sign-in", () => {
     } else {
       expect(catalogLog.info).not.toHaveBeenCalledWith("Claude gateway primary Opus diagnostic", expect.anything());
     }
+    expect(initialCatalog).toHaveBeenCalledTimes(1);
+    expect(initialCatalog.mock.invocationCallOrder[0]).toBeLessThan(setModel.mock.invocationCallOrder[0]);
   });
 
   it.each([
@@ -162,6 +166,84 @@ describe("Claude model discovery under a gateway sign-in", () => {
       query: () => ({ supportedModels: async () => [model("opus", label)], close: vi.fn() } as unknown as Query),
     });
     expect(catalogLog.info.mock.calls.some(([message]) => message === "Claude gateway primary Opus diagnostic")).toBe(expected);
+  });
+
+  it.each([
+    ["claude-opus-5-5", undefined, "Company reasoning", false],
+    ["claude-opus-4-7", undefined, "Opus 5.5", true],
+    ["opus", "claude-opus-5-10[1m]", "Company reasoning", false],
+    ["opus", "claude-opus-4-7", "Opus 5.5", true],
+    ["claude-sonnet-5-5", undefined, "Opus 5.5", true],
+  ] as const)("uses primary ID %s and resolution %s before the curated label %s", async (id, resolvedModel, label, expected) => {
+    catalogLog.info.mockClear();
+    await discoverClaudeModels({
+      executable: "/fixture/claude", env: {}, context: { authMethod: "gateway" },
+      query: () => ({ supportedModels: async () => [model(id, label, { resolvedModel })], close: vi.fn() } as unknown as Query),
+    });
+    expect(catalogLog.info.mock.calls.some(([message]) => message === "Claude gateway primary Opus diagnostic")).toBe(expected);
+  });
+
+  it.each(["dated only", "both IDs", "reported dated ID"] as const)("keeps one runnable wire ID for a release with %s", async (mode) => {
+    const alias = "claude-sonnet-4-5";
+    const dated = "claude-sonnet-4-5-20250929";
+    const catalog = mode === "reported dated ID" ? [...builtIn, model(dated, "Sonnet 4.5")] : builtIn;
+    let selected: string | undefined;
+    let override: ModelInfo[] | undefined;
+    const setModel = vi.fn(async (id: string) => {
+      if (id !== dated && !(mode === "both IDs" && id === alias)) throw new Error("model not served");
+      selected = id;
+    });
+    const picker = await discoverClaudeModels({
+      executable: "/fixture/claude", context: { authMethod: "gateway" },
+      env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+      query: ({ options }) => ({
+        supportedModels: async () => { await writeFile(options!.debugFile!, GATEWAY_LOG); return catalog; },
+        applyFlagSettings: async ({ modelPicker }: Parameters<Query["applyFlagSettings"]>[0]) => {
+          override = modelPicker?.options.map(({ model: id, label }) => model(id, label ?? id));
+        },
+        reinitialize: async () => ({ models: selected ? [model(selected, selected)] : override ?? catalog }),
+        setModel, close: vi.fn(),
+      } as unknown as Query),
+    });
+    expect(picker.filter((row) => row.label === "Sonnet 4.5").map((row) => row.id)).toEqual([mode === "both IDs" ? alias : dated]);
+    expect(setModel.mock.calls.flat().filter((id) => id === alias || id === dated))
+      .toEqual(mode === "dated only" ? [alias, dated] : mode === "both IDs" ? [alias] : []);
+  });
+
+  it("returns the initial and confirmed models before the discovery deadline after slow initialization", async () => {
+    vi.useFakeTimers();
+    const stalled = Promise.withResolvers<void>();
+    let override: ModelInfo[] | undefined;
+    let selected: string | undefined;
+    try {
+      const discovery = discoverClaudeModels({
+        executable: "/fixture/claude", context: { authMethod: "gateway" },
+        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+        query: ({ options }) => ({
+          supportedModels: async () => {
+            await vi.advanceTimersByTimeAsync(20_000);
+            await writeFile(options!.debugFile!, GATEWAY_LOG);
+            return builtIn;
+          },
+          applyFlagSettings: async ({ modelPicker }: Parameters<Query["applyFlagSettings"]>[0]) => {
+            override = modelPicker?.options.map(({ model: id, label }) => model(id, label ?? id));
+          },
+          reinitialize: async () => ({ models: selected ? [model(selected, selected)] : override ?? builtIn }),
+          setModel: async (id: string) => {
+            if (!selected) { selected = id; return; }
+            stalled.resolve();
+            await new Promise<void>(() => {});
+          },
+          close: vi.fn(),
+        } as unknown as Query),
+      });
+      const result = discovery.then((rows) => rows.map((row) => row.id), (error: Error) => error.message);
+      await stalled.promise;
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(await result).toEqual(["claude-opus-5-5", "sonnet", "opus"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // A CLI without model validation can contribute only its original catalog.

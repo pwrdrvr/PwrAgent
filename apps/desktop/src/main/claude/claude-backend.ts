@@ -816,6 +816,7 @@ export class ClaudeBackend {
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
+  private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
   // entry's account is `claudeAccountKey`; its plan is the subscription
   // Claude reports (`max`, `pro`).
@@ -852,7 +853,7 @@ export class ClaudeBackend {
     });
   }
 
-  async discover(options: { models?: boolean } = {}): Promise<void> {
+  async discover(options: { models?: boolean | "background-gateway" } = {}): Promise<void> {
     if (this.closing) return;
     const discovery = this.discovery ??= { installation: this.discoverInstallation() };
     if (options.models === false) return await discovery.installation;
@@ -861,6 +862,17 @@ export class ClaudeBackend {
     discovery.models ??= discovery.installation.then(async () => {
       if (this.available()) await this.refreshModelCatalog();
     }).finally(() => { this.discovery = undefined; });
+    if (options.models === "background-gateway") {
+      // Keep the full operation joinable by Settings and sign-in. Only startup
+      // inventory can return after the gateway installation has been checked.
+      void discovery.models.catch((error: unknown) => {
+        if (!this.closing && this.installation.authMethod === "gateway") {
+          claudeBackendLog.warn("Background Claude gateway model discovery failed", { error: String(error) });
+        }
+      });
+      await discovery.installation;
+      if (this.installation.authMethod === "gateway") return;
+    }
     await discovery.models;
   }
 
@@ -2192,6 +2204,15 @@ export class ClaudeBackend {
         const models = await this.ownDiscoveryOperation(
           (this.options.discoverModels ?? discoverClaudeModels)({
             executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
+            ...(this.installation.authMethod === "gateway" && this.verifiedModelEpoch !== epoch ? {
+              onInitialGatewayModels: (initial: BackendModelOption[]) => {
+                if (this.closing || this.launchEpoch !== epoch) return;
+                // A status listener may close the backend, which drains this query.
+                void this.publishModels(initial).catch((error: unknown) => {
+                  claudeBackendLog.warn("Could not publish initial Claude gateway models", { error: String(error) });
+                });
+              },
+            } : {}),
             context: {
               authMethod: this.installation.authMethod ?? "unknown",
               ...(this.installation.authMethod === "gateway" && this.installation.gatewayUrl
@@ -2206,6 +2227,7 @@ export class ClaudeBackend {
           claudeBackendLog.info("Dropped a Claude model catalog read before the sign-in or context window changed");
           return;
         }
+        if (models.length) this.verifiedModelEpoch = epoch;
         this.nextModelRefreshAt = Date.now() + 60_000;
         await this.publishModels(models);
       })().finally(() => { if (this.modelDiscovery === discovery) this.modelDiscovery = undefined; }),
@@ -2218,8 +2240,8 @@ export class ClaudeBackend {
     if (this.closing) return;
     // Gateway discovery can validate missing models with one-token requests.
     // Startup, sign-in and Check again refresh it; ordinary turns reuse it.
-    if (this.installation.authMethod === "gateway" && this.models?.length) return;
-    if (Date.now() < this.nextModelRefreshAt) return;
+    if (this.installation.authMethod === "gateway" && this.verifiedModelEpoch === this.launchEpoch) return;
+    if (this.modelDiscovery?.epoch === this.launchEpoch || Date.now() < this.nextModelRefreshAt) return;
     // A new turn can recover missing/stale metadata, but never spawns more
     // than one global probe per minute or waits for it to consume the stream.
     this.nextModelRefreshAt = Date.now() + 60_000;

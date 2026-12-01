@@ -85,9 +85,16 @@ never calls the gateway itself.
   2.1.330 validates the switch with a gateway Messages request capped at one
   output token. After an accepted switch, `reinitialize().models` supplies
   the selected row and its effort levels. Older releases use the same check.
-  A failed switch adds no row. A 45-second budget retains completed checks.
+  If a release alias fails, discovery tries the dated ID from the Messages
+  SDK when available. The picker retains the exact ID that worked. Validation
+  gets up to 45 seconds within the overall discovery deadline and returns
+  the SDK catalog plus all releases confirmed by then.
   The gateway may bill these checks. Startup, sign-in, a context-window change
-  and an explicit model refresh run discovery. Ordinary turns reuse the catalog.
+  and an explicit model refresh run discovery. Startup publishes the thread
+  inventory independently of gateway validation. The initial SDK lineup is
+  available while checks run, then the picker receives the verified choices.
+  Ordinary turns reuse a catalog verified for the current sign-in and context
+  window and can retry a failed settings refresh.
 - The automatic gateway picker leads with the newest reported Opus, Fable,
   Sonnet and Haiku versions. Older versions and other routes stay selectable
   under Other Models. Curated lineups keep Claude Code's labels, placement
@@ -106,8 +113,9 @@ never calls the gateway itself.
   available under Other Models.
 - If a gateway has no primary Opus 5.5 or later, find **Claude gateway
   primary Opus diagnostic** at Info in Help → Logs. It records the active
-  SDK provider, the reason for the lineup, the bootstrap model-list endpoint
-  when the CLI reported a fetch, and the expected endpoint for model switches.
+  SDK provider, the reason for the lineup, the configured gateway URL, the
+  model-list route reported by the CLI, and the expected model-switch route.
+  The bootstrap log omits the origin contacted by the saved sign-in.
   The following lines give IDs, display names and alias resolutions from
   `supportedModels` and the fresh initialization, final picker placement,
   and each attempted switch's result or CLI error. A switch can be rejected

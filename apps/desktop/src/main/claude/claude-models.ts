@@ -132,6 +132,8 @@ export async function discoverClaudeModels(params: {
   signal?: AbortSignal;
   query?: typeof query;
   context?: ClaudeDiscoveryContext;
+  /** Publish the automatic SDK lineup while the gateway checks missing releases. */
+  onInitialGatewayModels?: (models: BackendModelOption[]) => void;
   /** How long to wait for Claude Code's start-up model fetch. */
   bootstrapWait?: { limitMs: number; quietMs: number; pollMs: number };
 }): Promise<BackendModelOption[]> {
@@ -140,14 +142,15 @@ export async function discoverClaudeModels(params: {
   // Claude Code reads the variable as a flag: only 1, true, yes and on turn it on.
   const gatewayDiscoveryOn = ["1", "true", "yes", "on"].includes(gatewayDiscovery?.trim().toLowerCase() ?? "");
   const gateway = context?.authMethod === "gateway";
+  const deadline = Date.now() + (gateway && gatewayDiscoveryOn ? 60_000 : 25_000);
   claudeModelLog.info("Claude model discovery started", {
     cliVersion: params.cliVersion,
     authMethod: context?.authMethod ?? "unknown",
     ...(context?.gatewayUrl ? {
-      gatewayUrl: context.gatewayUrl,
+      configuredGatewayUrl: context.gatewayUrl,
       // Claude Code, not PwrAgent, sends this request with its gateway token.
-      gatewayModelsRequest: gatewayDiscoveryOn
-        ? `GET ${context.gatewayUrl.replace(/\/+$/, "")}/v1/models?limit=1000`
+      expectedModelsRequest: gatewayDiscoveryOn
+        ? "GET /v1/models?limit=1000"
         : gatewayDiscovery === undefined
           ? "off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY is not set)"
           : `off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=${gatewayDiscovery})`,
@@ -163,8 +166,9 @@ export async function discoverClaudeModels(params: {
   let gatewayPresentation: ClaudeGatewayPresentation | undefined = gateway ? "sdk-order" : undefined;
   const trace: GatewayModelTrace = { reason: "initialization incomplete", checks: [] };
   let picker: BackendModelOption[] = [];
+  let models: ModelInfo[] = [];
   try {
-    const models = await readClaudeMetadata({
+    models = await readClaudeMetadata({
       ...params,
       // This catalog feeds every project. Project/local availableModels settings
       // belong to actual turns and must not restrict the global model picker.
@@ -202,10 +206,15 @@ export async function discoverClaudeModels(params: {
         trace.reason = await gatewayLineupReason(session, catalog, env, gatewayDiscoveryOn, bootstrap.log);
         if (trace.reason !== "automatic" || params.signal?.aborted) return catalog;
         gatewayPresentation = "grouped";
-        return await checkMissingGatewayModels(session, catalog, trace, params.signal);
+        if (params.onInitialGatewayModels) {
+          params.onInitialGatewayModels(claudeModelOptions(catalog, {
+            source: "gateway-bootstrap", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome, gatewayPresentation,
+          }));
+        }
+        return await checkMissingGatewayModels(session, catalog, trace, deadline, params.signal);
       },
       timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
-      timeoutMs: gateway && gatewayDiscoveryOn ? 60_000 : 25_000,
+      deadline,
     });
     if (models.length === 0) throw new Error("Claude returned no available models.");
     picker = claudeModelOptions(models, {
@@ -227,7 +236,7 @@ export async function discoverClaudeModels(params: {
     const log = bootstrap.log || await readText(debugFile);
     const lines = claudeBootstrapLogLines(log);
     const customOptionCount = GATEWAY_CUSTOM_OPTION_COUNT.exec(log)?.[1];
-    if (gateway && !params.signal?.aborted && !picker.some(isPrimaryOpus55OrNewer)) {
+    if (gateway && !params.signal?.aborted && !hasPrimaryOpus55OrNewer(picker, models)) {
       logMissingGatewayOpus(trace, picker, context?.gatewayUrl, log, bootstrap.outcome);
     }
     claudeModelLog.info("Claude Code start-up model fetch", {
@@ -243,23 +252,26 @@ export async function discoverClaudeModels(params: {
   }
 }
 
-function isPrimaryOpus55OrNewer(option: BackendModelOption): boolean {
-  if (option.other) return false;
-  const parsed = familyVersion(option.label ?? option.id);
-  return parsed?.family === "opus" && (parsed.version[0] > 5 || (parsed.version[0] === 5 && parsed.version[1] >= 5));
+function hasPrimaryOpus55OrNewer(picker: BackendModelOption[], catalog: ModelInfo[]): boolean {
+  const resolved = new Map(catalog.map((model) => [model.value, model.resolvedModel]));
+  return picker.some((option) => {
+    if (option.other) return false;
+    const id = MODEL_ID.exec(option.id) ?? MODEL_ID.exec(resolved.get(option.id) ?? "");
+    const release = id ? { family: id[1].toLowerCase(), version: [Number(id[2]), Number(id[3] ?? 0)] }
+      : familyVersion(option.label ?? "");
+    return release?.family === "opus" && (release.version[0] > 5 || (release.version[0] === 5 && release.version[1] >= 5));
+  });
 }
 
 function logMissingGatewayOpus(trace: GatewayModelTrace, picker: BackendModelOption[], gatewayUrl: string | undefined,
   log: string, bootstrap: ClaudeBootstrapOutcome): void {
-  const base = gatewayUrl?.replace(/\/+$/, "") ?? "<gateway>";
   // setModel can also refuse a model locally. Only the bootstrap reports its
   // actual HTTP fetch. The model switch's HTTP path is from the CLI protocol.
   claudeModelLog.info("Claude gateway primary Opus diagnostic", {
     sdkProvider: trace.sdkProvider ?? "unknown", presentationReason: trace.reason, bootstrap, refreshError: trace.refreshError,
-    gatewayUrlSource: gatewayUrl ? "Claude Code user settings" : "unknown",
-    reportedModelsEndpoint: /\[Bootstrap\] Gateway \/v1\/models/.test(log)
-      ? `GET ${base}/v1/models?limit=1000` : "no fetch reported by CLI",
-    ...(trace.checks.length ? { expectedValidationEndpoint: `POST ${base}/v1/messages` } : {}),
+    configuredGatewayUrl: gatewayUrl,
+    observedModelsRoute: /\[Bootstrap\] Gateway \/v1\/models/.test(log) ? "/v1/models" : "no fetch reported by CLI",
+    ...(trace.checks.length ? { expectedValidationRequest: "POST /v1/messages" } : {}),
     primary: picker.filter((row) => !row.other).map((row) => row.label),
     pickerCount: picker.length, otherCount: picker.filter((row) => row.other).length,
   });
@@ -308,34 +320,42 @@ function gatewayDiagnosticError(error: unknown): string {
 }
 
 // The interactive bootstrap drops recognized non-Fable IDs. The Messages
-// SDK names the public releases in its Model union. A new undated release in
+// SDK names the public releases in its Model union. A new release or dated ID in
 // these families makes this table fail typecheck until discovery covers it.
 type GatewayFamily = "opus" | "sonnet" | "haiku";
-type GatewayRelease = Extract<SDKAssistantMessage["message"]["model"],
-  `claude-${GatewayFamily}-${number}` | `claude-${GatewayFamily}-${number}-${number}`>;
+type GatewayRelease = Extract<SDKAssistantMessage["message"]["model"], `claude-${GatewayFamily}-${string}`>;
 const GATEWAY_RELEASES = {
   "claude-opus-5-5": true, "claude-haiku-5-5": true, "claude-sonnet-5-5": true,
   "claude-opus-5": true, "claude-opus-4-8": true, "claude-opus-4-7": true,
   "claude-opus-4-6": true, "claude-sonnet-5": true, "claude-sonnet-4-6": true,
-  "claude-haiku-4-5": true, "claude-sonnet-4-5": true, "claude-opus-4-5": true,
+  "claude-haiku-4-5": true, "claude-haiku-4-5-20251001": true,
+  "claude-sonnet-4-5": true, "claude-sonnet-4-5-20250929": true,
+  "claude-opus-4-5": true, "claude-opus-4-5-20251101": true,
 } satisfies Record<GatewayRelease, true>;
 
 /** Let the signed-in CLI validate each missing wire ID before using its selected row. */
-async function checkMissingGatewayModels(session: Query, catalog: ModelInfo[], trace: GatewayModelTrace, signal?: AbortSignal): Promise<ModelInfo[]> {
+async function checkMissingGatewayModels(
+  session: Query, catalog: ModelInfo[], trace: GatewayModelTrace, deadline: number, signal?: AbortSignal,
+): Promise<ModelInfo[]> {
   if (typeof session.setModel !== "function") {
     trace.reason = "SDK setModel unavailable";
     return catalog;
   }
+  const releaseOf = (id: string) => id.replace(ONE_MILLION, "").replace(/-\d{8}$/, "");
   const represented = new Set(catalog.filter((model) => model.value !== "default")
     .flatMap((model) => [model.value, model.resolvedModel ?? model.value])
-    .map((id) => id.replace(ONE_MILLION, "").replace(/-\d{8}$/, "")));
-  const missing = Object.keys(GATEWAY_RELEASES).filter((id) => !represented.has(id));
+    .map(releaseOf));
+  const missing = Object.keys(GATEWAY_RELEASES).filter((id) => !represented.has(releaseOf(id)));
+  // Leave time to return confirmed rows before the metadata session is closed.
+  const validationDeadline = Math.min(Date.now() + 45_000, deadline - 1_000);
   const verified: ModelInfo[] = [];
   let stopped = false;
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const check = async () => {
     for (const id of missing) {
+      if (Date.now() >= validationDeadline) { timedOut = true; return; }
+      if (represented.has(releaseOf(id))) continue;
       if (stopped || signal?.aborted) return;
       const check: GatewayModelCheck = { id, result: "awaiting setModel" };
       trace.checks.push(check);
@@ -350,6 +370,7 @@ async function checkMissingGatewayModels(session: Query, catalog: ModelInfo[], t
         const selected = models.find((row) => row.value === id);
         if (selected) {
           verified.push(selected);
+          represented.add(releaseOf(id));
           check.result = "confirmed";
           check.name = selected.displayName;
           check.resolved = selected.resolvedModel;
@@ -365,10 +386,8 @@ async function checkMissingGatewayModels(session: Query, catalog: ModelInfo[], t
     }
   };
   try {
-    // Leave room in the overall metadata deadline for bootstrap and shutdown.
-    // A slow gateway still yields the SDK catalog and completed model checks.
     await Promise.race([check(), new Promise<void>((resolve) => {
-      timer = setTimeout(() => { timedOut = true; resolve(); }, 45_000);
+      timer = setTimeout(() => { timedOut = true; resolve(); }, Math.max(0, validationDeadline - Date.now()));
     })]);
   } finally {
     stopped = true;
@@ -455,6 +474,7 @@ export async function readClaudeMetadata<T>(params: {
   query?: typeof query;
   read: (session: Query) => Promise<T>;
   timeoutMessage: string;
+  deadline?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Claude Code writes its debug log here. */
@@ -509,7 +529,7 @@ export async function readClaudeMetadata<T>(params: {
       timer = setTimeout(() => {
         controller.abort();
         reject(new Error(params.timeoutMessage));
-      }, params.timeoutMs ?? 15_000);
+      }, params.deadline === undefined ? params.timeoutMs ?? 15_000 : Math.max(0, params.deadline - Date.now()));
     });
     return await Promise.race([params.read(session), timeout, cancelled]);
   } finally {
@@ -585,7 +605,7 @@ export function mergeClaudeContextVariants(catalog: ModelInfo[]): ModelInfo[] {
 
 /** Keep curated lineups intact and group the newest versions in automatic catalogs. */
 export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
-  source: "discovery" | "session";
+  source: "discovery" | "gateway-bootstrap" | "session";
   cliVersion?: string;
   bootstrap?: ClaudeBootstrapOutcome;
   gatewayPresentation?: ClaudeGatewayPresentation;

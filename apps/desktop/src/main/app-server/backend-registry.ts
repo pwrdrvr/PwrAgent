@@ -5983,7 +5983,7 @@ export class DesktopBackendRegistry {
       const results = await Promise.allSettled([
         this.refreshCodexProviderAtStartup(permit),
         this.refreshAcpProviderThreadsAtStartup(permit),
-        this.claudeBackend.discover().then(async () => ({
+        this.claudeBackend.discover({ models: "background-gateway" }).then(async () => ({
           backends: ["claude" as const],
           threads: await this.listThreads({ backend: "claude", forceRefresh: true }),
         })),

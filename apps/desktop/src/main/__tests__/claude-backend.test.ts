@@ -1819,6 +1819,44 @@ describe("Claude SDK backend", () => {
     }
   });
 
+  it.each(["succeeded", "failed", "failed during a turn"])("reads the current gateway window after a settings refresh %s", async (outcome) => {
+    const f = await fixture();
+    let window: "1m" | "standard" = "1m";
+    const discoverModels = vi.fn(async ({ env }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
+      { id: env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "claude-opus-5-5" : "claude-opus-5-5[1m]" },
+    ]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, readContextWindow: () => window,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    const models = () => backend.summary().launchpadOptions?.models?.map(({ id }) => id);
+    await backend.discover();
+    expect(models()).toEqual(["claude-opus-5-5[1m]"]);
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = async () => {
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+    };
+    window = "standard";
+    if (outcome === "succeeded") {
+      await backend.contextWindowChanged();
+    } else {
+      const refresh = Promise.withResolvers<never>();
+      discoverModels.mockImplementationOnce(() => refresh.promise);
+      const failed = expect(backend.contextWindowChanged()).rejects.toThrow("gateway offline");
+      try {
+        if (outcome === "failed during a turn") await turn();
+      } finally {
+        // Let the backend drain even if the overlapping turn fails.
+        refresh.reject(new Error("gateway offline"));
+        await failed;
+      }
+    }
+    await turn();
+    await vi.waitFor(() => expect(models()).toEqual(["claude-opus-5-5"]));
+    expect(discoverModels).toHaveBeenCalledTimes(outcome === "succeeded" ? 2 : 3);
+  });
+
   it.each(["installation", "models"])("drains pending %s discovery before close", async (phase) => {
     const f = await fixture();
     const entered = Promise.withResolvers<void>();

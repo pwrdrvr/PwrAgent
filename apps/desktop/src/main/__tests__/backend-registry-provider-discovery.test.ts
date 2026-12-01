@@ -2193,6 +2193,45 @@ describe("DesktopBackendRegistry", () => {
     },
   );
 
+  it("publishes the startup inventory and initial Claude choices while gateway validation is pending", async () => {
+    const checking = createDeferred<void>();
+    const verified = createDeferred<void>();
+    const initial = [{ id: "opus", label: "Opus 4.7" }];
+    const latest = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { ...initial[0], other: true }];
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([]),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+        discoverModels: async ({ onInitialGatewayModels }) => {
+          onInitialGatewayModels?.(initial);
+          checking.resolve();
+          await verified.promise;
+          return latest;
+        },
+      },
+    });
+    const inventory = vi.fn();
+    const models = async () => (await registry.listBackends({ includeUnavailable: true })).backends
+      .find(({ kind }) => kind === "claude")?.launchpadOptions?.models;
+    registry.onEvent((event) => {
+      if (event.notification.method === "navigation/providerThreads/refreshed") inventory();
+    });
+    const startup = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    try {
+      await checking.promise;
+      await vi.waitFor(() => expect(inventory).toHaveBeenCalledOnce());
+      expect(await models()).toEqual(initial);
+      verified.resolve();
+      await vi.waitFor(async () => expect(await models()).toEqual(latest));
+      expect(inventory).toHaveBeenCalledOnce();
+    } finally {
+      verified.resolve();
+      await startup;
+      await registry.close();
+    }
+  });
+
   it("marks the durable Codex summary pending while startup discovery runs", async () => {
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({}),
