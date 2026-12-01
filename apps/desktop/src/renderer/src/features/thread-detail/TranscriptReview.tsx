@@ -30,6 +30,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { isPendingEntryId } from "../../lib/pending-entry-id";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
+import { matchReviewFindingItems } from "./review-finding-items";
 import { ReviewProvenance } from "./ReviewProvenance";
 import {
   formatFindingProvenance,
@@ -279,6 +280,11 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   );
   const output = content?.output;
   const findings = useMemo(() => content?.findings ?? [], [content]);
+  const trackedItems = tracking.review?.items;
+  const findingItems = useMemo(
+    () => trackedItems ? matchReviewFindingItems(findings, trackedItems) : [],
+    [findings, trackedItems],
+  );
   const findingCount = output?.findings.length;
   const displayText = props.entry.displayText;
   const summary = failure
@@ -428,10 +434,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       {findings.length > 0 ? (
         <ol className="transcript-review__findings">
           {findings.map((finding, index) => {
-            // Tracked findings are recorded from this same list, in order.
-            // Only their state is read from the record; what a finding says
-            // is always rendered from the transcript entry.
-            const item = tracking.review?.items[index];
+            const item = findingItems[index];
             const range = finding.code_location.line_range;
             const absoluteFilePath = normalizePath(finding.code_location.absolute_file_path);
             const displayPath = formatPath(absoluteFilePath, props.directoryPaths);

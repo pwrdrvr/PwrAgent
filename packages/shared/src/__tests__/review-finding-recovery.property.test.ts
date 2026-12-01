@@ -58,3 +58,46 @@ it("parses each verified row once during recovery", () => {
     parse.mockRestore();
   }
 });
+
+it("keeps a complete quoted clean report inside a native plain finding", () => {
+  const example = '{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Example only."}';
+  const review = "Found a regression.\n\nReview comments:\n- [P1] Reject invalid reports — /repo/a.ts:70\n  For example:\n" + example;
+  const result = readReviewContent({ review });
+  expect(result.output).toBeUndefined();
+  expect(result.findings.map((item) => item.title)).toEqual(["Reject invalid reports"]);
+  expect(result.findings[0]?.body).toContain(example);
+});
+
+it("retains a valid finding with an explicitly null priority", () => {
+  const row = { ...JSON.parse(finding("Unranked")), priority: null };
+  const review = JSON.stringify({ findings: [row], overall_correctness: "patch is incorrect", overall_explanation: "Fix it." });
+  const result = readReviewContent({ review });
+  expect(result.output?.findings).toHaveLength(1);
+  expect(result.findings[0]).not.toHaveProperty("priority");
+});
+
+it("recovers a sibling after an invalid escape in a closed string", () => {
+  const broken = finding("Damaged").replace("Body with", String.raw`Body with \q`);
+  const result = readReviewContent({ review: '{"findings":[' + broken + "," + finding("Keep") + "]}" });
+  expect(result.partialTitle).toBe("Partial review · 1 validated finding, 1 damaged finding");
+  expect(result.findings.map((item) => item.title)).toEqual(["Keep"]);
+});
+
+it("starts recovery at the narrated report after a code fragment containing braces", () => {
+  const result = readReviewContent({ review: 'I examined return {}.\n{"findings":['
+    + finding("Damaged").replace('"start":70', '"start":7 + 63') + "," + finding("Keep") + "]}" });
+  expect(result.findings.map((item) => item.title)).toEqual(["Keep"]);
+  expect(result.partialTitle).toContain("1 damaged finding");
+});
+
+it("validates recovered locations on the file owner's platform", () => {
+  const paths = ["/repo/file", "C:\\repo\\file", "\\\\server\\share\\file", "src/main.ts", "C:file", "\\file"];
+  const rows = paths.map((path, i) => {
+    const row = JSON.parse(finding(`Issue ${i}`));
+    row.code_location.absolute_file_path = path;
+    return JSON.stringify(row);
+  });
+  const result = readReviewContent({ review: '{"findings":[' + rows.join(",") + ",{}]}" });
+  expect(result.findings.map((row) => row.code_location.absolute_file_path)).toEqual(paths.slice(0, 3));
+  expect(result.explanation).toContain("Invalid line location");
+});

@@ -1,4 +1,5 @@
 import { createScanner, type JSONScanner } from "jsonc-parser";
+import { isAbsolutePath } from "./path-display";
 import type { AppServerReviewFinding } from "./contracts/normalized-app-server";
 
 type Cursor = { text: string; scanner: JSONScanner };
@@ -7,8 +8,19 @@ type Cursor = { text: string; scanner: JSONScanner };
 // escaped quotes) as single tokens, so braces in a finding body are just text.
 function next(cursor: Cursor): string {
   cursor.scanner.scan();
-  if (!cursor.scanner.getTokenLength() || cursor.scanner.getTokenError()) return "";
-  return cursor.text.charAt(cursor.scanner.getTokenOffset());
+  const { scanner, text } = cursor;
+  const start = scanner.getTokenOffset();
+  if (!scanner.getTokenLength()) return "";
+  const token = text.charAt(start);
+  if (!scanner.getTokenError()) return token;
+  // JSON.parse rejects a malformed scalar later. Keep scanning only when
+  // the token's end is known; an escaped quote at EOF does not close a string.
+  if (/[-0-9]/.test(token)) return token;
+  const end = scanner.getPosition() - 1;
+  if (token !== '"' || end <= start || text[end] !== '"') return "";
+  let i = end - 1;
+  while (text[i] === "\\") i--;
+  return (end - 1 - i) % 2 === 0 ? token : "";
 }
 
 /** Consume one value up to its actual closing delimiter, without inventing one. */
@@ -32,9 +44,9 @@ function member(text: string, name: string): Cursor | undefined {
   const cursor = { text, scanner: createScanner(text, true) };
   if (next(cursor) !== "{") return undefined;
   while (next(cursor) === '"') {
-    const key = cursor.scanner.getTokenValue();
+    const matches = !cursor.scanner.getTokenError() && cursor.scanner.getTokenValue() === name;
     if (next(cursor) !== ":") return undefined;
-    if (key === name) return cursor;
+    if (matches) return cursor;
     if (!endOfValue(cursor, next(cursor)) || next(cursor) !== ",") break;
   }
   return undefined;
@@ -63,9 +75,7 @@ export function recoverReviewFindings(
   text: string,
   validate: (value: unknown) => AppServerReviewFinding | undefined,
 ): { title: string; explanation: string; findings: AppServerReviewFinding[] } | undefined {
-  const start = text.indexOf("{");
-  if (start < 0) return undefined;
-  const cursor = member(text.slice(start), "findings");
+  const cursor = member(text, "findings");
   if (!cursor || next(cursor) !== "[") return undefined;
   const findings: AppServerReviewFinding[] = [];
   const evidence: string[] = [];
@@ -104,7 +114,8 @@ export function recoverReviewFindings(
 
 export function validReviewLocation(value: unknown): value is AppServerReviewFinding["code_location"] {
   if (!value || typeof value !== "object" || !("absolute_file_path" in value)
-    || typeof value.absolute_file_path !== "string" || !value.absolute_file_path.trim()
+    || typeof value.absolute_file_path !== "string" || value.absolute_file_path !== value.absolute_file_path.trimStart()
+    || !isAbsolutePath(value.absolute_file_path)
     || !("line_range" in value)) return false;
   const range = value.line_range;
   return !!range && typeof range === "object" && "start" in range && "end" in range

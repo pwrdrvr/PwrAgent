@@ -14,19 +14,15 @@ import type {
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import {
   THREAD_REVIEW_ITEM_STATUSES,
+  THREAD_REVIEW_TEXT_LIMITS,
+  reviewTextExcerpt,
   normalizeThreadReviewItemStatus,
 } from "@pwragent/shared/contracts/thread-reviews";
 import { buildLegacyEncodedThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReviewStorage } from "@pwragent/owner-core/thread-review-storage";
 import { isReviewResultEntry, looksLikeReviewJson, normalizeReviewCategory, readReviewContent, reviewEntryFailure } from "../../shared/review-output";
 
-/**
- * A review is a work-queue record, not a transcript copy: it keeps enough of
- * each finding to show the card and hand the work to an agent after the
- * transcript has scrolled away. These caps hold that copy to excerpts. See
- * "Tracked review findings" in docs/thread-history-persistence.md.
- */
-export const THREAD_REVIEW_TEXT_LIMITS = { title: 300, summary: 1_000, body: 4_000 } as const;
+export { THREAD_REVIEW_TEXT_LIMITS };
 /** Findings one review may track. */
 export const THREAD_REVIEW_MAX_FINDINGS = 200;
 /** Rows one list returns, as the to-do store caps the cards it is merged with. */
@@ -41,10 +37,6 @@ export const REPORTED_NO_CHANGE_NOTE = "Declined automatically: the code review 
 export const REPORTED_SKIPPED_NOTE = "Declined automatically: the code review reported it `skipped`, real but not applied.";
 /** A review's note once nothing in it is open. */
 export const ALL_FINDINGS_SETTLED_NOTE = "Every finding is addressed, declined, or deferred.";
-
-function excerpt(text: string, limit: number): string {
-  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
-}
 
 /** A review's id: its source key, scoped to the thread that owns it. */
 function reviewId(identity: ThreadReviewIdentity, sourceKey: string): string {
@@ -164,15 +156,15 @@ export class ThreadReviewService {
       const context = input.context ?? existing?.context;
       const review: ThreadReview = {
         backend: identity.backend, threadId: identity.threadId, origin,
-        id, sourceKey: input.sourceKey, title: excerpt(input.title, THREAD_REVIEW_TEXT_LIMITS.title),
+        id, sourceKey: input.sourceKey, title: reviewTextExcerpt(input.title, THREAD_REVIEW_TEXT_LIMITS.title),
         ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
-        ...(input.summary ? { summary: excerpt(input.summary, THREAD_REVIEW_TEXT_LIMITS.summary) } : {}),
+        ...(input.summary ? { summary: reviewTextExcerpt(input.summary, THREAD_REVIEW_TEXT_LIMITS.summary) } : {}),
         ...(context ? { context } : {}),
         status: input.clean && input.items.length === 0 ? "handled" : "open",
         items: input.items.map((item) => ({
           ...item,
-          title: excerpt(item.title, THREAD_REVIEW_TEXT_LIMITS.title),
-          ...(item.body === undefined ? {} : { body: excerpt(item.body, THREAD_REVIEW_TEXT_LIMITS.body) }),
+          title: reviewTextExcerpt(item.title, THREAD_REVIEW_TEXT_LIMITS.title),
+          ...(item.body === undefined ? {} : { body: reviewTextExcerpt(item.body, THREAD_REVIEW_TEXT_LIMITS.body) }),
           id: randomUUID(), status: "open", createdAt, updatedAt: createdAt,
         })),
         createdAt, updatedAt: existing ? now : createdAt,

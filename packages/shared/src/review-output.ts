@@ -110,7 +110,7 @@ function readReviewFinding(value: unknown): AppServerReviewFinding | undefined {
     || typeof finding.body !== "string"
     || typeof finding.confidence_score !== "number" || !Number.isFinite(finding.confidence_score)
     || finding.confidence_score < 0 || finding.confidence_score > 1
-    || (finding.priority !== undefined && (typeof finding.priority !== "number"
+    || (finding.priority != null && (typeof finding.priority !== "number"
       || !Number.isInteger(finding.priority) || finding.priority < 0 || finding.priority > 3))
     || !validReviewLocation(finding.code_location)) return undefined;
   const category = normalizeReviewCategory(finding.category);
@@ -127,10 +127,12 @@ export function parseReviewOutputText(
   text: string | undefined,
   options?: { exactVerdict?: boolean },
 ): AppServerReviewOutput | undefined {
-  if (!text?.trim()) {
-    return undefined;
-  }
-  const record = readReviewArtifactObject(text.trim());
+  const envelope = text && reviewEnvelope(text);
+  return envelope ? parseReviewEnvelope(envelope.text, options) : undefined;
+}
+
+function parseReviewEnvelope(text: string, options?: { exactVerdict?: boolean }): AppServerReviewOutput | undefined {
+  const record = readReviewArtifactObject(text);
   if (!record) {
     return undefined;
   }
@@ -329,7 +331,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-const PLAIN_REVIEW_COMMENTS = /\n\s*(?:Full\s+)?Review comments?:\s*\n/i;
+const PLAIN_REVIEW_COMMENTS = /(?:^|\n)[ \t]*(?:Full[ \t]+)?Review comments?:[ \t]*\r?\n/i;
 
 export function parsePlainReview(review: string): {
   explanation: string;
@@ -429,9 +431,10 @@ export function readReviewContent(entry: {
   explanation: string;
   findings: AppServerReviewFinding[];
 } {
-  const output = entry.output ?? parseReviewOutputText(entry.review);
-  if (!output && looksLikeReviewJson(entry.review)) {
-    const partial = recoverReviewFindings(entry.review, readReviewFinding);
+  const envelope = entry.output ? undefined : reviewEnvelope(entry.review);
+  const output = entry.output ?? (envelope && parseReviewEnvelope(envelope.text));
+  if (!output && envelope?.structured) {
+    const partial = recoverReviewFindings(envelope.text, readReviewFinding);
     return partial
       ? { invalid: false, partialTitle: partial.title, explanation: partial.explanation,
           findings: partial.findings.map(withoutRedundantPriorityTag) }
@@ -448,13 +451,21 @@ export function readReviewContent(entry: {
 
 export const INVALID_REVIEW_JSON_MESSAGE = "Could not parse the review JSON. Run the review again.";
 
+/** Both parsers must start at the same object. A native finding can quote a
+ * complete report in its body without granting that example a verdict. */
+function reviewEnvelope(text: string): { text: string; structured: boolean } | undefined {
+  const prefix = /^\s*(?:```json\b\s*|```\s*(?=\{)|(?=\{))/i.exec(text);
+  if (prefix) return { text: text.slice(prefix[0].length), structured: true };
+  const report = /(?:^|\n)[ \t]*\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/.exec(text);
+  const start = report ? text.indexOf("{", report.index) : text.indexOf("{");
+  if (start < 0 || PLAIN_REVIEW_COMMENTS.test(text.slice(0, start))) return undefined;
+  // Existing providers also embed valid JSON directly after their narration.
+  return { text: text.slice(start), structured: Boolean(report) };
+}
+
 /** Also recognizes the review envelope in a clipped summary from older builds. */
 export function looksLikeReviewJson(text: string): boolean {
-  if (/^\s*(?:\{|```json\b|```\s*\{)/i.test(text)) return true;
-  const envelope = /(?:^|\n)[ \t]*\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/.exec(text);
-  // Narration can precede a report. A JSON sample inside a native plain-text
-  // finding belongs to that finding's body.
-  return envelope !== null && !PLAIN_REVIEW_COMMENTS.test(text.slice(0, envelope.index));
+  return reviewEnvelope(text)?.structured === true;
 }
 
 export function reviewEntryFindings(entry: Pick<AppServerThreadReviewEntry, "review" | "reviewer" | "output">): AppServerReviewFinding[] {

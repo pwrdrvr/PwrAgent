@@ -113,7 +113,7 @@ function formatSeparators(value: string, separator: "/" | "\\"): string {
   return separator === "\\" ? value.replace(/\//g, "\\") : value;
 }
 
-function isAbsolutePath(value: string): boolean {
+export function isAbsolutePath(value: string): boolean {
   const trimmed = value.trim();
   return trimmed.startsWith("/") || isWindowsFilesystemPath(trimmed);
 }

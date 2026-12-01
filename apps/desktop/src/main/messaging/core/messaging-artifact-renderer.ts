@@ -232,8 +232,12 @@ export function artifactFromPlanEntry(plan: AppServerThreadPlanEntry): Messaging
 }
 
 export function artifactFromReviewEntry(review: AppServerThreadReviewEntry): MessagingArtifact {
-  if (!review.output && looksLikeReviewJson(review.review)) {
+  if (looksLikeReviewJson(review.review)) {
     const content = readReviewContent(review);
+    if (content.output) {
+      return { kind: "review", title: "Review artifact", summary: review.displayText,
+        markdown: renderReviewMarkdown({ ...review, review: content.output.overall_explanation, output: content.output }) };
+    }
     if (content.invalid) {
       return { kind: "review", title: "Review failed", summary: INVALID_REVIEW_JSON_MESSAGE,
         markdown: `# Review failed\n\n${INVALID_REVIEW_JSON_MESSAGE}` };
