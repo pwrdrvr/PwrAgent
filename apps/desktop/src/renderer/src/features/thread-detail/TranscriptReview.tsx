@@ -17,10 +17,11 @@ import {
   reviewFindingPullRequests,
 } from "../../../../shared/pull-request-review";
 import {
+  INVALID_REVIEW_JSON_MESSAGE,
   isReviewResultEntry,
   parsePlainReview,
+  readReviewContent,
   reviewEntryFailure,
-  reviewEntryFindings,
   reviewFindingTag,
 } from "../../../../shared/review-output";
 import { formatBackendLabel } from "../../lib/backend-label";
@@ -210,7 +211,21 @@ function ReviewVerdictBadge(props: {
 }
 
 export function TranscriptReview(props: TranscriptReviewProps) {
-  const failure = reviewEntryFailure(props.entry);
+  const { review, reviewer, output: suppliedOutput } = props.entry;
+  const lifecycleFailure = reviewEntryFailure(props.entry);
+  const resultEntry = isReviewResultEntry(props.entry);
+  const content = useMemo(
+    () => {
+      if (lifecycleFailure) return undefined;
+      if (resultEntry || suppliedOutput) return readReviewContent({ review, reviewer, output: suppliedOutput });
+      // Historical display-text entries may carry plain review comments. The
+      // same field also labels starts whose instructions can include example JSON.
+      return { ...parsePlainReview(review), output: undefined, invalid: false, partialTitle: undefined };
+    },
+    [resultEntry, lifecycleFailure, review, reviewer, suppliedOutput],
+  );
+  const invalid = content?.invalid;
+  const failure = lifecycleFailure ?? (invalid ? "failed" : undefined);
   // Pending text's links are relative to its author. Review operations
   // belong to the parent thread's owner.
   const linkSource = props.threadLinkSource;
@@ -223,7 +238,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         ...(reviewTarget?.scope === "remote" ? { federationTarget: reviewTarget } : {}),
       }
     : undefined;
-  const trackable = !failure && !isPendingEntryId(props.entry.id) && isReviewResultEntry(props.entry);
+  const trackable = !failure && (!content?.partialTitle || content.findings.length > 0) && !isPendingEntryId(props.entry.id) && resultEntry;
   const tracking = useTrackedReview(trackable ? reviewThread : undefined, { sourceKey: props.entry.id });
   // A review still running: the owner says whether it will auto-fix.
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
@@ -262,42 +277,29 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     },
     [editorApplication, props.desktopApi]
   );
-  const output = failure ? undefined : props.entry.output;
-  const plainReview = useMemo(
-    () => (output ? undefined : parsePlainReview(props.entry.review)),
-    [output, props.entry.review],
-  );
-  // One array feeds the rows and both copy buttons, so the tag is dropped once
-  // for all three. Review tracking records the same list, in the same order.
-  const findings = useMemo(
-    () => failure ? [] : reviewEntryFindings({
-      output,
-      review: props.entry.review,
-      reviewer: props.entry.reviewer,
-    }),
-    [failure, output, props.entry.review, props.entry.reviewer],
-  );
+  const output = content?.output;
+  const findings = useMemo(() => content?.findings ?? [], [content]);
   const findingCount = output?.findings.length;
   const displayText = props.entry.displayText;
   const summary = failure
     ? failure === "stopped" ? "Review stopped" : failure === "failed" ? "Review failed" : "Review did not complete"
-    : (displayText && pullRequestReviewPromptUrl(displayText)
+    : content?.partialTitle ?? (displayText && pullRequestReviewPromptUrl(displayText)
       ? normalizeReviewDisplayText(displayText)
       : displayText) ??
     (findingCount === undefined
       ? "Code review"
       : `${findingCount} review ${findingCount === 1 ? "finding" : "findings"}`);
   const body = failure
-    ? "Run the review again and let it finish to get a result."
+    ? invalid ? INVALID_REVIEW_JSON_MESSAGE
+      : "Run the review again and let it finish to get a result."
     : output?.overall_explanation ??
     (shouldHideReviewBody(summary, props.entry.review)
       ? ""
-      : plainReview?.explanation ?? props.entry.review);
+      : content?.explanation ?? props.entry.review);
   const verdict = formatVerdict(
     output?.overall_correctness,
     output?.overall_confidence_score,
   );
-  const reviewer = props.entry.reviewer;
   const context = props.entry.context;
   const createdAt = props.entry.createdAt;
   const clipboardModel = useMemo<ReviewClipboardModel>(

@@ -1,3 +1,4 @@
+import { partialReviewText } from "../../shared/__tests__/fixtures/partial-review";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -391,6 +392,19 @@ describe("persistent thread reviews", () => {
     });
     expect(writes.commits).toBe(1);
     expectSqliteWriteBudget({ scenario: "thread-review-tracking-start", note: "One profile tracking boundary; 100 service starts and reads. No repeated initialization or idle commits.", writes });
+  });
+
+  it("recovers an untouched automatic empty card once from the complete replay", async () => {
+    const review = partialReviewText(["First", "Damaged", "Last"], 1);
+    const old = service.record(THREAD, { sourceKey: "incident", title: "Code review", summary: review.slice(0, 80) + "…", items: [] }, "automatic");
+    const entry = { type: "review" as const, id: old.sourceKey, createdAt: old.createdAt, review };
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let i = 0; i < 100; i++) service.importEntry(THREAD, entry);
+    });
+    const [recovered] = service.list();
+    expect(recovered).toMatchObject({ id: old.id, createdAt: old.createdAt, status: "open" });
+    expect(recovered?.items.map((item) => item.title)).toEqual(["First", "Last"]);
+    expectSqliteWriteBudget({ scenario: "thread-review-partial-recovery", note: "One legacy empty review recovered from its full artifact plus 99 replays. One repair per affected review.", writes });
   });
 
   it("budgets explicit enrollment of a legacy record once without rewriting it on repeats", async () => {

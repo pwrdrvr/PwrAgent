@@ -1,3 +1,4 @@
+import { recoverReviewFindings, validReviewLocation } from "./review-finding-recovery";
 import type {
   AppServerReviewOutput,
   AppServerReviewFinding,
@@ -103,6 +104,25 @@ export function normalizeReviewConfidenceScore(
     : undefined;
 }
 
+function readReviewFinding(value: unknown): AppServerReviewFinding | undefined {
+  const finding = asRecord(value);
+  if (!finding || typeof finding.title !== "string" || !finding.title.trim()
+    || typeof finding.body !== "string"
+    || typeof finding.confidence_score !== "number" || !Number.isFinite(finding.confidence_score)
+    || finding.confidence_score < 0 || finding.confidence_score > 1
+    || (finding.priority !== undefined && (typeof finding.priority !== "number"
+      || !Number.isInteger(finding.priority) || finding.priority < 0 || finding.priority > 3))
+    || !validReviewLocation(finding.code_location)) return undefined;
+  const category = normalizeReviewCategory(finding.category);
+  return {
+    title: finding.title, body: finding.body, confidence_score: finding.confidence_score,
+    ...(typeof finding.priority === "number" ? { priority: finding.priority } : {}),
+    ...(category ? { category } : {}),
+    code_location: { absolute_file_path: finding.code_location.absolute_file_path,
+      line_range: { start: finding.code_location.line_range.start, end: finding.code_location.line_range.end } },
+  };
+}
+
 export function parseReviewOutputText(
   text: string | undefined,
   options?: { exactVerdict?: boolean },
@@ -126,48 +146,15 @@ export function parseReviewOutputText(
   const confidenceScore = normalizeReviewConfidenceScore(
     record.overall_confidence_score,
   );
-  const findings = record.findings.flatMap(
-    (value): AppServerReviewOutput["findings"] => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return [];
-      }
-      const finding = value as Record<string, unknown>;
-      const location = asRecord(finding.code_location);
-      const lineRange = asRecord(location?.line_range);
-      if (
-        typeof finding.title !== "string"
-        || typeof finding.body !== "string"
-        || typeof finding.confidence_score !== "number"
-        || typeof location?.absolute_file_path !== "string"
-        || typeof lineRange?.start !== "number"
-        || typeof lineRange?.end !== "number"
-      ) {
-        return [];
-      }
-      return [{
-        title: finding.title,
-        body: finding.body,
-        confidence_score: finding.confidence_score,
-        ...(typeof finding.priority === "number"
-          ? { priority: finding.priority }
-          : {}),
-        ...(normalizeReviewCategory(finding.category)
-          ? { category: normalizeReviewCategory(finding.category) }
-          : {}),
-        code_location: {
-          absolute_file_path: location.absolute_file_path,
-          line_range: {
-            start: lineRange.start,
-            end: lineRange.end,
-          },
-        },
-      }];
-    },
-  );
+  const findings: AppServerReviewFinding[] = [];
+  for (const value of record.findings) {
+    const finding = readReviewFinding(value);
+    if (!finding) return undefined;
+    findings.push(finding);
+  }
 
   if (options?.exactVerdict && ((record.overall_correctness !== "patch is correct"
-    && record.overall_correctness !== "patch is incorrect") || !record.overall_explanation.trim()
-    || findings.length !== record.findings.length)) return undefined;
+    && record.overall_correctness !== "patch is incorrect") || !record.overall_explanation.trim())) return undefined;
 
   return {
     findings,
@@ -193,21 +180,13 @@ export function parseReviewOutputText(
 function readReviewArtifactObject(
   text: string,
 ): Record<string, unknown> | undefined {
-  for (const candidate of [unwrapJsonFence(text), extractJsonObject(text)]) {
-    if (!candidate) {
-      continue;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(candidate);
-    } catch {
-      continue;
-    }
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
+  const candidate = extractJsonObject(text);
+  if (!candidate) return undefined;
+  try {
+    return asRecord(JSON.parse(candidate));
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
 /**
@@ -338,11 +317,6 @@ export function formatReviewOutputText(
   return lines.join("\n");
 }
 
-function unwrapJsonFence(value: string): string {
-  const match = value.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  return match?.[1]?.trim() ?? value;
-}
-
 function extractJsonObject(value: string): string {
   const start = value.indexOf("{");
   const end = value.lastIndexOf("}");
@@ -355,13 +329,13 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+const PLAIN_REVIEW_COMMENTS = /\n\s*(?:Full\s+)?Review comments?:\s*\n/i;
+
 export function parsePlainReview(review: string): {
   explanation: string;
   findings: AppServerReviewFinding[];
 } {
-  const [rawExplanation, rawComments] = review.split(
-    /\n\s*(?:Full\s+)?Review comments?:\s*\n/i
-  );
+  const [rawExplanation, rawComments] = review.split(PLAIN_REVIEW_COMMENTS);
   if (!rawComments) {
     return {
       explanation: review,
@@ -441,19 +415,48 @@ function withLegacyClaudeCategory(
 }
 
 /**
- * A review entry's findings in display order, without a title's redundant
- * priority tag. The transcript renders these and review tracking records them,
- * so a tracked finding's index names the same row in both.
+ * Resolve the artifact once for tracking and presentation. Only prose reviews
+ * use the plain-text fallback. An unreadable structured report has no verdict.
  */
-export function reviewEntryFindings(entry: {
+export function readReviewContent(entry: {
   output?: AppServerReviewOutput;
   review: string;
   reviewer?: { backend: string };
-}): AppServerReviewFinding[] {
+}): {
+  output?: AppServerReviewOutput;
+  invalid: boolean;
+  partialTitle?: string;
+  explanation: string;
+  findings: AppServerReviewFinding[];
+} {
   const output = entry.output ?? parseReviewOutputText(entry.review);
-  const findings = output?.findings.map(withoutRedundantPriorityTag)
-    ?? parsePlainReview(entry.review).findings;
-  return entry.reviewer?.backend === "claude"
-    ? findings.map(withLegacyClaudeCategory)
-    : findings;
+  if (!output && looksLikeReviewJson(entry.review)) {
+    const partial = recoverReviewFindings(entry.review, readReviewFinding);
+    return partial
+      ? { invalid: false, partialTitle: partial.title, explanation: partial.explanation,
+          findings: partial.findings.map(withoutRedundantPriorityTag) }
+      : { invalid: true, explanation: "", findings: [] };
+  }
+  const { explanation, findings } = output
+    ? { explanation: output.overall_explanation, findings: output.findings.map(withoutRedundantPriorityTag) }
+    : parsePlainReview(entry.review);
+  return {
+    output, invalid: false, explanation,
+    findings: entry.reviewer?.backend === "claude" ? findings.map(withLegacyClaudeCategory) : findings,
+  };
+}
+
+export const INVALID_REVIEW_JSON_MESSAGE = "Could not parse the review JSON. Run the review again.";
+
+/** Also recognizes the review envelope in a clipped summary from older builds. */
+export function looksLikeReviewJson(text: string): boolean {
+  if (/^\s*(?:\{|```json\b|```\s*\{)/i.test(text)) return true;
+  const envelope = /(?:^|\n)[ \t]*\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/.exec(text);
+  // Narration can precede a report. A JSON sample inside a native plain-text
+  // finding belongs to that finding's body.
+  return envelope !== null && !PLAIN_REVIEW_COMMENTS.test(text.slice(0, envelope.index));
+}
+
+export function reviewEntryFindings(entry: Pick<AppServerThreadReviewEntry, "review" | "reviewer" | "output">): AppServerReviewFinding[] {
+  return readReviewContent(entry).findings;
 }

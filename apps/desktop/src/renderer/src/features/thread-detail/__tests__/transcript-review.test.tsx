@@ -15,6 +15,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { TranscriptReview } from "../TranscriptReview";
+import { partialReviewText } from "../../../../../shared/__tests__/fixtures/partial-review";
 import { pullRequestReviewPrompt, pullRequestReviewUrl } from "../../../../../shared/__tests__/fixtures/pull-request-review";
 
 afterEach(() => {
@@ -22,6 +23,37 @@ afterEach(() => {
 });
 
 describe("TranscriptReview", () => {
+  it("reports a failed review when the native exit contains invalid JSON", () => {
+    const { container } = render(<TranscriptReview entry={{
+      type: "review", id: "exit", review: '{"findings":[{"start":482 + 12000}]}',
+      turn: { id: "turn", status: "completed" },
+    }} />);
+    expect(screen.getByText("Review failed")).toBeInTheDocument();
+    expect(container).toHaveTextContent(/could not parse/i);
+    expect(container).not.toHaveTextContent(/0 findings|No findings|Mark handled/i);
+  });
+
+  it("shows verified siblings and damaged evidence without a guessed location or verdict", () => {
+    const { container } = render(<TranscriptReview entry={{
+      type: "review", id: "exit", review: partialReviewText(["First", "Lost update", "Last"], 1),
+    }} />);
+    expect(screen.getByText("Partial review · 2 validated findings, 1 damaged finding")).toBeInTheDocument();
+    for (const text of ["First", "Lost update", "Last", "Evidence for finding 2.", "Invalid line location"]) {
+      expect(container).toHaveTextContent(text);
+    }
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+    expect(container).not.toHaveTextContent(/Patch correct|No findings|Line 482/);
+  });
+
+  it("keeps a structured example in start instructions out of the verdict", () => {
+    const { container } = render(<TranscriptReview entry={{
+      type: "review", id: "native-start", displayText: "Review current changes",
+      review: 'Return {"findings":[],"overall_correctness":"patch is correct","overall_explanation":"example"}',
+    }} />);
+    expect(screen.getByText("Review current changes")).toBeInTheDocument();
+    expect(container).not.toHaveTextContent(/Patch correct|0 findings|Review failed/);
+  });
+
   it("renders an older PR review hint as a compact title without repeating its instructions", () => {
     const { container } = render(
       <TranscriptReview

@@ -18,7 +18,7 @@ import {
 } from "@pwragent/shared/contracts/thread-reviews";
 import { buildLegacyEncodedThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReviewStorage } from "@pwragent/owner-core/thread-review-storage";
-import { isReviewResultEntry, normalizeReviewCategory, parseReviewOutputText, reviewEntryFailure, reviewEntryFindings } from "../../shared/review-output";
+import { isReviewResultEntry, looksLikeReviewJson, normalizeReviewCategory, readReviewContent, reviewEntryFailure } from "../../shared/review-output";
 
 /**
  * A review is a work-queue record, not a transcript copy: it keeps enough of
@@ -57,6 +57,19 @@ export class ThreadReviewError extends Error {
   }
 }
 
+// Older builds stored failed artifacts as automatic empty reviews. The JSON
+// summary may be clipped, so identify the envelope without trying to parse it.
+function isUnrecoveredJsonReview(review: ThreadReview): boolean {
+  return review.origin === "automatic" && !review.items.length && review.status === "open" && !review.resolution
+    && review.updatedAt === review.createdAt && looksLikeReviewJson(review.summary ?? "");
+}
+
+function isFailedAutomaticReview(review: ThreadReview): boolean {
+  if (review.origin !== "automatic" || review.items.length || !review.summary) return false;
+  return Boolean(reviewEntryFailure({ review: review.summary }))
+    || isUnrecoveredJsonReview(review);
+}
+
 /** One commit per new review or status mutation; replay and no-ops write nothing. */
 export class ThreadReviewService {
   private readonly trackingStartedAt: number;
@@ -78,10 +91,7 @@ export class ThreadReviewService {
     const attachments = new Map<string, Array<{ provider: string; org: string; repo: string; number: number }>>();
     for (const review of this.storage.iterate(request)) {
       if (this.isUntriagedLegacyImport(review)) continue;
-      // Older builds imported Codex's no-response artifact as an empty review.
-      // Keep the stored record intact, but stop offering it as work to settle.
-      if (review.origin === "automatic" && review.items.length === 0
-        && reviewEntryFailure({ review: review.summary ?? "" })) continue;
+      if (isFailedAutomaticReview(review)) continue;
       // Queue reads follow the current attachment list. Full status reads
       // also serve the transcript, whose resolutions survive PR detachment.
       // A review of several pull requests stays while any of them is attached.
@@ -132,12 +142,14 @@ export class ThreadReviewService {
     const id = reviewId(identity, input.sourceKey);
     const recorded = this.get(id);
     const enroll = (review: ThreadReview): boolean => origin === "explicit" && this.isUntriagedLegacyImport(review);
-    if (recorded && !enroll(recorded)) return recorded;
+    const recover = (review: ThreadReview): boolean => origin === "automatic" && input.items.length > 0
+      && isUnrecoveredJsonReview(review);
+    if (recorded && !enroll(recorded) && !recover(recorded)) return recorded;
     let changed = false;
     const review = this.storage.runExclusive(() => {
       const existing = this.get(id);
       // An artifact is immutable. Replaying it must never reopen settled work.
-      if (existing) {
+      if (existing && !recover(existing)) {
         // Explicitly recording a legacy artifact opts it into tracking without
         // replacing findings, ids, timestamps, or documented resolutions.
         if (enroll(existing)) {
@@ -148,13 +160,14 @@ export class ThreadReviewService {
         return existing;
       }
       const now = this.now();
-      const createdAt = input.createdAt ?? now;
+      const createdAt = existing?.createdAt ?? input.createdAt ?? now;
+      const context = input.context ?? existing?.context;
       const review: ThreadReview = {
         backend: identity.backend, threadId: identity.threadId, origin,
         id, sourceKey: input.sourceKey, title: excerpt(input.title, THREAD_REVIEW_TEXT_LIMITS.title),
         ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
         ...(input.summary ? { summary: excerpt(input.summary, THREAD_REVIEW_TEXT_LIMITS.summary) } : {}),
-        ...(input.context ? { context: input.context } : {}),
+        ...(context ? { context } : {}),
         status: input.clean && input.items.length === 0 ? "handled" : "open",
         items: input.items.map((item) => ({
           ...item,
@@ -162,12 +175,13 @@ export class ThreadReviewService {
           ...(item.body === undefined ? {} : { body: excerpt(item.body, THREAD_REVIEW_TEXT_LIMITS.body) }),
           id: randomUUID(), status: "open", createdAt, updatedAt: createdAt,
         })),
-        createdAt, updatedAt: createdAt,
+        createdAt, updatedAt: existing ? now : createdAt,
         ...(input.clean && input.items.length === 0 ? { resolution: {
           note: "Review completed with no findings.", actor: "system", at: createdAt,
         } as ThreadReviewResolution } : {}),
       };
-      this.storage.insert(review);
+      if (existing) this.storage.update(review);
+      else this.storage.insert(review);
       changed = true;
       return review;
     });
@@ -188,20 +202,20 @@ export class ThreadReviewService {
       || !Number.isFinite(entry.createdAt) || entry.createdAt < this.trackingStartedAt)) return undefined;
     // A tracked one needs no parse.
     const tracked = this.get(reviewId(identity, entry.id));
-    if (tracked) return tracked;
-    const output = entry.output ?? parseReviewOutputText(entry.review);
+    if (tracked && !isUnrecoveredJsonReview(tracked)) return isFailedAutomaticReview(tracked) ? undefined : tracked;
+    const { output, invalid, findings, partialTitle, explanation } = readReviewContent(entry);
     // An empty exit artifact has no result to address either.
-    if (!output && !entry.review.trim()) return undefined;
+    if (invalid || (!output && !entry.review.trim()) || ((partialTitle || tracked) && !findings.length)) return undefined;
     return this.record(identity, {
       sourceKey: entry.id,
-      title: "Code review",
-      summary: output?.overall_explanation ?? entry.review,
+      title: partialTitle ?? "Code review",
+      summary: partialTitle ? explanation : output?.overall_explanation ?? entry.review,
       context: entry.context,
       createdAt: entry.createdAt,
       clean: output?.findings.length === 0,
       // Past the cap the rest stay in the transcript; recording none would
       // fail the import again on every read.
-      items: reviewEntryFindings({ output, review: entry.review, reviewer: entry.reviewer })
+      items: findings
         .slice(0, THREAD_REVIEW_MAX_FINDINGS)
         .map((finding) => ({
           title: finding.title, body: finding.body, priority: finding.priority,

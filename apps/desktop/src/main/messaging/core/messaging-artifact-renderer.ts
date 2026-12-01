@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { INVALID_REVIEW_JSON_MESSAGE, looksLikeReviewJson, readReviewContent } from "@pwragent/shared/review-output";
 import type {
   AppServerThreadPlanEntry,
   AppServerThreadPlanStep,
@@ -75,14 +76,8 @@ export function buildReviewArtifactIntent(params: {
   id: string;
   review: AppServerThreadReviewEntry;
 }): MessagingArtifactMessageIntent {
-  const markdown = renderReviewMarkdown(params.review);
   return buildArtifactDeliveryIntent({
-    artifact: {
-      kind: "review",
-      title: "Review artifact",
-      summary: params.review.displayText,
-      markdown,
-    },
+    artifact: artifactFromReviewEntry(params.review),
     bindingId: params.bindingId,
     capabilityProfile: params.capabilityProfile,
     createdAt: params.createdAt,
@@ -237,6 +232,21 @@ export function artifactFromPlanEntry(plan: AppServerThreadPlanEntry): Messaging
 }
 
 export function artifactFromReviewEntry(review: AppServerThreadReviewEntry): MessagingArtifact {
+  if (!review.output && looksLikeReviewJson(review.review)) {
+    const content = readReviewContent(review);
+    if (content.invalid) {
+      return { kind: "review", title: "Review failed", summary: INVALID_REVIEW_JSON_MESSAGE,
+        markdown: `# Review failed\n\n${INVALID_REVIEW_JSON_MESSAGE}` };
+    }
+    if (content.partialTitle) {
+      const rows = content.findings.map((finding) => {
+        const { absolute_file_path, line_range } = finding.code_location;
+        return `- ${finding.title} (${absolute_file_path}:${line_range.start}-${line_range.end})\n  ${finding.body}`;
+      });
+      return { kind: "review", title: content.partialTitle, summary: content.partialTitle,
+        markdown: [`# ${content.partialTitle}`, content.explanation, ...rows].join("\n\n") };
+    }
+  }
   return {
     kind: "review",
     title: "Review artifact",
