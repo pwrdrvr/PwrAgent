@@ -18,6 +18,7 @@
 import type { ThreadPricingSnapshot, ThreadUsageLineRecord } from "./token-usage-pricing";
 import { estimateTokenUsageCost } from "./token-usage-pricing";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
+import { isValidApiKeyId } from "./api-keys";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -67,6 +68,8 @@ export type CodexModelProviderSettings = {
   toolDiscovery?: "portable";
   /** Optional provider-wide execution budget; never increases a discovered serving limit. */
   contextWindowCap?: number;
+  /** Optional named API key id from `[[api_keys.keys]]`. */
+  apiKeyId?: string;
 };
 
 /** Settings snapshot form: whether a key is stored, never the key. */
@@ -383,6 +386,10 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
     if (entry.contextWindowCap !== undefined && !isValidProviderContextWindow(entry.contextWindowCap)) {
       throw new Error(`${label}.contextWindowCap must be a whole number from 1024 to 2000000 tokens.`);
     }
+    const apiKeyId = typeof entry.apiKeyId === "string" ? entry.apiKeyId.trim() : undefined;
+    if (apiKeyId !== undefined && apiKeyId !== "" && !isValidApiKeyId(apiKeyId)) {
+      throw new Error(`${label}.apiKeyId must be a valid API key id.`);
+    }
     return {
       id,
       name,
@@ -396,6 +403,7 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       ...(entry.modelMetadata === undefined ? {} : { modelMetadata: validateProviderModelMetadata(entry.modelMetadata, label) }),
       ...(entry.toolDiscovery === "portable" ? { toolDiscovery: "portable" as const } : {}),
       ...(entry.contextWindowCap === undefined ? {} : { contextWindowCap: entry.contextWindowCap as number }),
+      ...(apiKeyId ? { apiKeyId } : {}),
     };
   });
 }

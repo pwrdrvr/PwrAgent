@@ -195,6 +195,8 @@ export type OpenAIDecisionsServiceOptions = {
    */
   isProviderEnabled?: (provider: RegisteredDecisionProvider) => boolean;
   readAccountSettings: () => { organizationId?: string; projectId?: string };
+  /** Called when a provider rejects the credential with HTTP 401/403. */
+  onCredentialRejected?: (event: { provider: RegisteredDecisionProvider; status?: number; detail?: string }) => void;
   profileId: () => string;
   /** Writes a batch of summed usage lines in one transaction. */
   recordUsageLines: (lines: ThreadUsageLineRecord[]) => Promise<void>;
@@ -1964,6 +1966,13 @@ export class OpenAIDecisionsService {
       ...usageLogFields(readOpenAIDecisionsUsage(last?.usage)),
     });
     if (!result.ok) {
+      if (result.code === "credential_rejected") {
+        this.options.onCredentialRejected?.({
+          provider: "openai",
+          ...(result.status ? { status: result.status } : {}),
+          ...(result.detail ? { detail: result.detail } : {}),
+        });
+      }
       const requestNote = result.requestId ? ` Request id ${result.requestId}.` : "";
       const statusNote = result.status ? ` HTTP ${result.status}.` : "";
       throw new OpenAIDecisionsError(
@@ -2018,6 +2027,13 @@ export class OpenAIDecisionsService {
       ...(result.ok ? {} : { code: result.code, status: result.status }),
     });
     if (!result.ok) {
+      if (result.code === "credential_rejected") {
+        this.options.onCredentialRejected?.({
+          provider,
+          ...(result.status ? { status: result.status } : {}),
+          ...(result.detail ? { detail: result.detail } : {}),
+        });
+      }
       const statusNote = result.status ? ` HTTP ${result.status}.` : "";
       throw new OpenAIDecisionsError(
         result.code,

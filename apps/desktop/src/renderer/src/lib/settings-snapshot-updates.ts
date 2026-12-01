@@ -1,3 +1,4 @@
+import { isApiKeySecretName } from "@pwragent/shared/api-keys";
 import type {
   DesktopSettingsConfigPatch,
   DesktopSettingsSecretName,
@@ -94,6 +95,7 @@ function replaceNestedValue<T>(
 function secretSnapshotPath(
   secret: DesktopSettingsSecretName,
 ): readonly string[] | undefined {
+  if (isApiKeySecretName(secret)) return undefined;
   switch (secret) {
     case "telegramBotToken":
       return ["messaging", "telegram", "botToken"];

@@ -66,7 +66,17 @@ export function researchHarnessStatus(workspace?: string, env: NodeJS.ProcessEnv
     try { status.endpointOrigin = selectHarnessModel(config, "execute")?.endpointOrigin; }
     catch (error) { status.endpointError = error instanceof Error ? error.message : "Invalid research model endpoint"; }
   } else if (config.endpoint || config.model) status.endpointError = "Set both research.harness.endpoint and research.harness.model to run a new swarm";
-  if (config.apiKeyEnv) { status.credentialEnv = config.apiKeyEnv; status.credentialSet = Boolean(env[config.apiKeyEnv]); }
+  if (config.apiKeyEnv) {
+    status.credentialEnv = config.apiKeyEnv;
+    status.credentialSet = Boolean(env[config.apiKeyEnv]);
+  }
+  if (!status.credentialSet && config.apiKeyId) {
+    try {
+      status.credentialSet = getDesktopSettingsService().hasResearchHarnessModelApiKeySync(config, env);
+    } catch {
+      status.credentialSet = false;
+    }
+  }
   return status;
 }
 
@@ -139,7 +149,20 @@ export function initializeResearchRuntime(ports: ResearchPorts): ResearchService
       if (resolveResearchHarnessSource(research) === "mathos") return openMathosPlatformConnection(mathosPlatformTarget(research), mathosPlatformDeps());
       const config = research.harness;
       if (!config?.command) throw new Error("Choose a custom bridge program in Settings › Experimental › Open Math Harness");
-      const selectedModel = selectHarnessModel(config, mode);
+      const selectedModel = selectHarnessModel(
+        config,
+        mode,
+        () => getDesktopSettingsService().resolveResearchHarnessModelApiKeySync(config),
+        (status) => {
+          if (config.apiKeyId) {
+            getDesktopSettingsService().recordApiKeyAuthError(config.apiKeyId, {
+              message: `Research model endpoint rejected this API key (HTTP ${status}).`,
+              feature: "research_harness_model",
+              statusCode: status,
+            });
+          }
+        },
+      );
       let modelBusy = false;
       const connection = openResearchHarnessProcess(config, workspace, async (method, params, signal) => {
         const run = storage.header(id);

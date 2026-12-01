@@ -79,12 +79,23 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
       unsubscribeConfig = configStore.subscribe(["models"], ({ values }) => {
         if (values.models.audioTranscriptionEnabled === false) release(owner, DICTATION_DISABLED);
       });
-      const key = await getDesktopSettingsService().resolveOpenAITranscriptionApiKey().catch(() => undefined);
+      const settingsService = getDesktopSettingsService();
+      const boundAudioKeyId = configStore.read("models").audioTranscriptionApiKeyId;
+      const key = await settingsService.resolveOpenAITranscriptionApiKey().catch(() => undefined);
       if (active !== owner) return;
       if (!key) throw new Error("Add an OpenAI project API key in Settings → AI Providers → Audio transcription.");
       owner.connection = new AudioDictationSession(key, {
         delta: (text) => publish(owner, { id, kind: "delta", text }),
-        close: (error) => release(owner, error),
+        close: (error) => {
+          if (error && boundAudioKeyId && /\b(401|403|unauthorized|invalid_api_key|incorrect api key)\b/i.test(error)) {
+            settingsService.recordApiKeyAuthError(boundAudioKeyId, {
+              message: error,
+              feature: "audio_transcription",
+              statusCode: 401,
+            });
+          }
+          release(owner, error);
+        },
       });
       publish(owner, { id, kind: "connecting" });
       await owner.connection.waitUntilReady();

@@ -120,7 +120,8 @@ import {
 } from "./useAcpAgentCatalog";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
-import { SecretField } from "./SecretField";
+import { API_KEYS_FOCUS, ApiKeysScreen, apiKeysNavSummary } from "./ApiKeysSettings";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   DECISION_PROVIDER_FOCUS,
   DecisionModelDefaults,
@@ -207,6 +208,7 @@ export function ModelsSettings(props: {
   onFocusChange?: (focus?: string) => void;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
   onReplaceSecret: (
     secret: DesktopSettingsSecretName,
@@ -250,6 +252,7 @@ export function ModelsSettings(props: {
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
+  onAudioTranscriptionApiKeyIdChange?: (apiKeyId: string | null) => Promise<unknown>;
   /** Saves `[models.claude] context_window`; main re-reads Claude's models. */
   onClaudeContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
   /** Persist whether PwrAgent downloads and prefers its own Codex build. */
@@ -819,6 +822,10 @@ export function ModelsSettings(props: {
   const saveDecisionModels = async (settings: DesktopDecisionModelSettings) =>
     await props.onSaveDecisionModels?.(settings);
   const decisionProvider = DECISION_PROVIDER_IDS.find((id) => DECISION_PROVIDER_FOCUS[id] === props.focus);
+  const applySnapshot = (nextSnapshot: DesktopSettingsSnapshot) => {
+    if (props.onApplySnapshot) props.onApplySnapshot(nextSnapshot);
+    else void props.onRefresh();
+  };
   if (decisionProvider) {
     return (
       <DecisionProviderScreen
@@ -827,8 +834,19 @@ export function ModelsSettings(props: {
         desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={saveDecisionModels}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
+      />
+    );
+  }
+
+  if (props.focus === API_KEYS_FOCUS) {
+    return (
+      <ApiKeysScreen
+        snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        onApplySnapshot={applySnapshot}
       />
     );
   }
@@ -837,17 +855,16 @@ export function ModelsSettings(props: {
     return (
       <OpenAIDecisionsScreen
         snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={async (settings) => await props.onSaveOpenAIDecisions?.(settings)}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
       />
     );
   }
 
   if (props.focus === AUDIO_TRANSCRIPTION_FOCUS) {
-    const key = props.snapshot.models.audioTranscriptionApiKey
-      ?? { configured: false, source: "unset", writable: false };
     return (
       <SettingsSectionStack paneId="models-audio-transcription" aria-label="Audio transcription settings">
         <SettingsPanelHead
@@ -867,14 +884,20 @@ export function ModelsSettings(props: {
                 onChange={props.onAudioTranscriptionEnabledChange}
               />
             ) : null}
-            <SecretField
+            <ApiKeyPicker
               label="OpenAI project API key"
               sub="Use an OpenAI Platform project key with Realtime API access. Billing is separate from your ChatGPT or Codex subscription."
-              secret="openaiTranscriptionApiKey"
-              state={key}
-              disabled={props.saving || !key.writable}
-              onClearSecret={props.onClearSecret}
-              onReplaceSecret={props.onReplaceSecret}
+              feature="audio_transcription"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={props.snapshot.models.audioTranscriptionApiKeyId}
+              legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.audioTranscription)}
+              disabled={props.saving}
+              onApplySnapshot={applySnapshot}
+              onClearLegacy={() => props.onClearSecret("openaiTranscriptionApiKey")}
+              onSelectKeyId={async (apiKeyId) => {
+                await props.onAudioTranscriptionApiKeyIdChange?.(apiKeyId ?? null);
+              }}
             />
           </div>
         </SettingsSection>
@@ -1016,8 +1039,10 @@ export function ModelsSettings(props: {
             ].join("\n")}
             backends={backends}
             desktopApi={props.desktopApi}
+            snapshot={props.snapshot}
             providers={props.snapshot.models.codex.providers ?? []}
             saving={props.saving}
+            onApplySnapshot={applySnapshot}
             onRefresh={props.onRefresh}
             onRefreshCatalogs={props.desktopApi?.refreshCodexModelProviderCatalogs
               ? async (providerId: string) => {
@@ -1238,6 +1263,27 @@ export function ModelsSettings(props: {
               ))}
             </ProviderKindGroup>
           ))}
+          {(() => {
+            const summary = apiKeysNavSummary(props.snapshot);
+            const keyCount = props.snapshot.apiKeys?.keys.length ?? 0;
+            return (
+              <ProviderKindGroup kind={PROVIDER_KINDS[3]}>
+                <SettingsIndexRow
+                  name="API Keys"
+                  meta="Named provider keys, expiration tracking, and feature permissions"
+                  chip={
+                    summary.hasWarning
+                      ? summary.chip
+                      : keyCount > 0
+                        ? `${keyCount} ${keyCount === 1 ? "key" : "keys"}`
+                        : summary.chip ?? "None"
+                  }
+                  chipKind={summary.dot === "bad" ? "warn" : keyCount > 0 ? "ok" : "muted"}
+                  onOpen={() => props.onFocusChange?.(API_KEYS_FOCUS)}
+                />
+              </ProviderKindGroup>
+            );
+          })()}
         </div>
       </SettingsSection>
     </SettingsSectionStack>

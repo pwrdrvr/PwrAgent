@@ -1,0 +1,385 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import fc from "fast-check";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  apiKeySecretName,
+  computeApiKeySha256Prefix,
+  deriveApiKeyFingerprint,
+} from "@pwragent/shared/api-keys";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
+
+vi.mock("@pwrdrvr/codex-discovery", async (importOriginal) => {
+  const { stubbedCodexDiscovery } = await import("./helpers/codex-discovery-stub");
+  return stubbedCodexDiscovery(
+    await importOriginal<typeof import("@pwrdrvr/codex-discovery")>(),
+  );
+});
+
+const tempRoots: string[] = [];
+
+afterEach(() => {
+  for (const root of tempRoots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createHarness(options: {
+  env?: NodeJS.ProcessEnv;
+  secretStore?: MemoryDesktopSecretStore;
+  initialToml?: string;
+} = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-api-keys-"));
+  tempRoots.push(root);
+  const configPath = path.join(root, "config.toml");
+  if (options.initialToml !== undefined) {
+    fs.writeFileSync(configPath, options.initialToml, "utf8");
+  }
+  const secretStore = options.secretStore ?? new MemoryDesktopSecretStore();
+  let clock = Date.UTC(2026, 10, 1, 12, 0, 0);
+  const service = new DesktopSettingsService({
+    configPath,
+    env: options.env ?? {},
+    secretStore,
+    now: () => {
+      clock += 1000;
+      return clock;
+    },
+  });
+  return { root, configPath, secretStore, service };
+}
+
+describe("API key vault (PWR-252)", () => {
+  it("pure-JS computeApiKeySha256Prefix matches Node crypto SHA-256", () => {
+    fc.assert(fc.property(
+      fc.string({ minLength: 1, maxLength: 160 }),
+      (raw) => {
+        const expected = createHash("sha256").update(raw.trim(), "utf8").digest("hex").slice(0, 8);
+        expect(computeApiKeySha256Prefix(raw)).toBe(expected);
+      },
+    ));
+  });
+
+  it("stores secrets only in apiKey:<id> slots and never leaks raw keys into TOML or snapshots", async () => {
+    const { configPath, secretStore, service } = createHarness();
+    const rawKey = "sk-proj-supersecretvalue1234567890abcd";
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Work OpenAI",
+      value: rawKey,
+      note: "Team production project",
+      organizationId: "org-123",
+      projectId: "proj_456",
+      expiresAt: "2027-01-15",
+      allowedFeatures: ["audio_transcription", "openai_decisions"],
+      bindFeatures: [
+        { feature: "audio_transcription" },
+        { feature: "openai_decisions" },
+      ],
+    });
+
+    expect(created.key).toBeDefined();
+    const id = created.key!.id;
+    expect(id).toMatch(/^ak_/);
+    expect(created.key!.fingerprint).toBe(deriveApiKeyFingerprint(rawKey));
+    expect(created.key!.valueSha256Prefix).toBe(computeApiKeySha256Prefix(rawKey));
+    expect(created.key!.secretStored).toBe(true);
+    expect(created.key!.boundFeatures.map((b) => b.feature).sort()).toEqual([
+      "audio_transcription",
+      "openai_decisions",
+    ]);
+
+    // Secret lives in dedicated apiKey:<id> slot.
+    expect(await secretStore.getSecret(apiKeySecretName(id))).toBe(rawKey);
+
+    // Zero secret leakage in config.toml and in renderer snapshot JSON.
+    const toml = fs.readFileSync(configPath, "utf8");
+    expect(toml).toContain("[[api_keys.keys]]");
+    expect(toml).toContain(`id = "${id}"`);
+    expect(toml).not.toContain(rawKey);
+    expect(toml).not.toContain("supersecretvalue");
+
+    const snapshotJson = JSON.stringify(created.snapshot);
+    expect(snapshotJson).not.toContain(rawKey);
+    expect(snapshotJson).not.toContain("supersecretvalue");
+
+    // Direct generic replaceSecret/clearSecret refuses apiKey:<id> slots.
+    await expect(service.replaceSecret(apiKeySecretName(id), "other")).rejects.toThrow(/API Keys/);
+    await expect(service.clearSecret(apiKeySecretName(id))).rejects.toThrow(/API Keys/);
+  });
+
+  it("refuses to store keys when secret storage is unavailable and leaves no orphaned TOML metadata", async () => {
+    const unavailableStore = new MemoryDesktopSecretStore({
+      available: false,
+      backend: "unavailable",
+      encrypted: false,
+      unavailableReason: "Keychain unavailable",
+    });
+    const { configPath, service } = createHarness({ secretStore: unavailableStore });
+    await expect(service.createApiKey({
+      provider: "openai",
+      name: "Blocked",
+      value: "sk-proj-blockedkey1234567890",
+      allowedFeatures: ["audio_transcription"],
+    })).rejects.toThrow(/Keychain unavailable/);
+    expect(fs.existsSync(configPath)).toBe(false);
+  });
+
+  it("enforces ordered fallback resolution (env -> bound key validated by allowed_features -> legacy) with zero startup TOML rewrites", async () => {
+    const legacyToml = `# User comment stays intact\n[models]\naudio_transcription_enabled = true\n`;
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiTranscriptionApiKey", "sk-legacy-audio-0001");
+    await secretStore.setSecret("openaiDecisionsApiKey", "sk-legacy-decisions-0002");
+    await secretStore.setSecret("typesafeJevApiKey", "jev-legacy-0003");
+    await secretStore.setSecret("decisionLocalApiKey", "local-legacy-0004");
+    await secretStore.setSecret("mathosPlatformApiKey", "nuc_ak_legacymathos0005");
+
+    const { configPath, service } = createHarness({
+      initialToml: legacyToml,
+      secretStore,
+      env: { PWRAGENT_OPENAI_DECISIONS_API_KEY: "sk-env-decisions-override" },
+    });
+
+    // Reading snapshot and resolving keys never rewrites config.toml on startup.
+    const initialSnapshot = await service.readSettingsProjection();
+    expect(fs.readFileSync(configPath, "utf8")).toBe(legacyToml);
+    expect(initialSnapshot.apiKeys?.legacySlots).toMatchObject({
+      audioTranscription: true,
+      openaiDecisions: true,
+      decisionJev: true,
+      decisionLocal: true,
+      researchMathos: true,
+    });
+    expect(await service.resolveOpenAIDecisionsApiKey()).toBe("sk-env-decisions-override");
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBe("sk-legacy-audio-0001");
+    expect(await service.resolveDecisionApiKey("jev")).toBe("jev-legacy-0003");
+    expect(await service.resolveDecisionApiKey("local")).toBe("local-legacy-0004");
+    expect(service.resolveMathosPlatformApiKeySync()).toBe("nuc_ak_legacymathos0005");
+
+    // Create a named OpenAI key with non-destructive auto-bind: legacy features stay on legacy!
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Named OpenAI",
+      value: "sk-proj-namedkey9999999999",
+      allowedFeatures: ["audio_transcription", "openai_decisions"],
+      bindFeatures: [
+        { feature: "audio_transcription" },
+        { feature: "openai_decisions" },
+      ],
+    });
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBe("sk-legacy-audio-0001");
+
+    // Explicitly binding audio_transcription switches to the named key.
+    await service.writeConfigPatchTargeted({ models: { audioTranscriptionApiKeyId: created.key!.id } });
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBe("sk-proj-namedkey9999999999");
+
+    // Removing audio_transcription from allowed_features unbinds and falls back to legacy.
+    await service.updateApiKey({
+      id: created.key!.id,
+      allowedFeatures: ["openai_decisions"],
+    });
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBe("sk-legacy-audio-0001");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("# User comment stays intact");
+  });
+
+  it("promotes legacy secrets into named keys and clears legacy slots", async () => {
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("openaiTranscriptionApiKey", "sk-proj-legacyaudio12345678");
+    await secretStore.setSecret("codexModelProviderKeys", JSON.stringify({
+      refuseless: "sk-or-v1-legacycodex12345678",
+    }));
+
+    const { service } = createHarness({ secretStore });
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "refuseless",
+            name: "Refuseless",
+            baseUrl: "https://openrouter.ai/api/v1",
+          }],
+        },
+      },
+    });
+
+    const promotedAudio = await service.promoteLegacyApiKey({ feature: "audio_transcription" });
+    expect(promotedAudio.key?.provider).toBe("openai");
+    expect(promotedAudio.snapshot.apiKeys?.legacySlots.audioTranscription).toBe(false);
+    expect(await secretStore.hasSecret("openaiTranscriptionApiKey")).toBe(false);
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBe("sk-proj-legacyaudio12345678");
+
+    const promotedCodex = await service.promoteLegacyApiKey({
+      feature: "codex_model_provider",
+      targetId: "refuseless",
+    });
+    expect(promotedCodex.key?.provider).toBe("openrouter");
+    expect(promotedCodex.snapshot.apiKeys?.legacySlots.codexModelProviderIds).toEqual([]);
+    expect((await service.resolveCodexModelProviderKeys()).refuseless).toBe("sk-or-v1-legacycodex12345678");
+  });
+
+  it("unbinds api_key_id when custom provider or local endpoint changes origin, but preserves on path-only changes", async () => {
+    const { service } = createHarness();
+    const codexKey = await service.createApiKey({
+      provider: "custom",
+      name: "Alpha Key",
+      value: "custom-secret-token-alpha-1234",
+      allowedFeatures: ["codex_model_provider", "decision_local"],
+    });
+
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "alpha",
+            name: "Alpha",
+            baseUrl: "https://api.alpha.example/v1",
+            apiKeyId: codexKey.key!.id,
+          }],
+        },
+        decisionModels: {
+          local: {
+            endpoint: "http://127.0.0.1:8787",
+            apiKeyId: codexKey.key!.id,
+          },
+        },
+      },
+    });
+    expect((await service.resolveCodexModelProviderKeys()).alpha).toBe("custom-secret-token-alpha-1234");
+    expect(await service.resolveDecisionApiKey("local")).toBe("custom-secret-token-alpha-1234");
+
+    // Path-only change on Codex provider preserves binding.
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "alpha",
+            name: "Alpha",
+            baseUrl: "https://api.alpha.example/v2",
+            apiKeyId: codexKey.key!.id,
+          }],
+        },
+      },
+    });
+    expect((await service.resolveCodexModelProviderKeys()).alpha).toBe("custom-secret-token-alpha-1234");
+
+    // Origin change automatically unbinds api_key_id so secret is never sent to beta.example.
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "alpha",
+            name: "Alpha",
+            baseUrl: "https://api.beta.example/v2",
+            apiKeyId: codexKey.key!.id,
+          }],
+        },
+        decisionModels: {
+          local: {
+            endpoint: "http://127.0.0.1:9999",
+            apiKeyId: codexKey.key!.id,
+          },
+        },
+      },
+    });
+    expect((await service.resolveCodexModelProviderKeys()).alpha).toBeUndefined();
+    expect(await service.resolveDecisionApiKey("local")).toBeUndefined();
+  });
+
+  it("rotates keys in place without breaking bindings and clears auth errors automatically", async () => {
+    const { service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openrouter",
+      name: "Router",
+      value: "sk-or-v1-firstsecretvalue0001",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "router",
+            name: "OpenRouter",
+            baseUrl: "https://openrouter.ai/api/v1",
+            apiKeyId: created.key!.id,
+          }],
+        },
+      },
+    });
+
+    // Simulate 401 via testApiKey with mocked fetch -> records lastAuthError.
+    const unauthorizedFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: "Invalid key" } }), { status: 401 }),
+    );
+    const failedTest = await service.testApiKey(
+      { id: created.key!.id, provider: "openrouter" },
+      unauthorizedFetch,
+    );
+    expect(failedTest.ok).toBe(false);
+    const snapshotAfterError = await service.readSettingsProjection();
+    expect(snapshotAfterError.apiKeys?.keys[0]?.lastAuthError?.statusCode).toBe(401);
+
+    // Rotate key in place -> binding stays intact, fingerprint updates, lastAuthError clears.
+    const rotated = await service.rotateApiKey({
+      id: created.key!.id,
+      value: "sk-or-v1-secondsecretvalue9999",
+    });
+    expect(rotated.key?.fingerprint).toBe("sk-or-v1-…9999");
+    expect(rotated.key?.lastAuthError).toBeUndefined();
+    expect(rotated.key?.boundFeatures).toHaveLength(1);
+    expect((await service.resolveCodexModelProviderKeys()).router).toBe("sk-or-v1-secondsecretvalue9999");
+
+    // Verify OpenRouter opt-in test detects expires_at and persists it as detected.
+    const okFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      new Response(JSON.stringify({
+        data: { label: "Prod Router", expires_at: "2027-06-01T00:00:00.000Z" },
+      }), { status: 200 }),
+    );
+    const okTest = await service.testApiKey({ id: created.key!.id, provider: "openrouter" }, okFetch);
+    expect(okTest.ok).toBe(true);
+    expect(okTest.detectedExpiresAt).toBe("2027-06-01T00:00:00.000Z");
+    const afterVerify = await service.readSettingsProjection();
+    expect(afterVerify.apiKeys?.keys[0]?.expiresAt).toBe("2027-06-01T00:00:00.000Z");
+    expect(afterVerify.apiKeys?.keys[0]?.expiresAtSource).toBe("detected");
+  });
+
+  it("delete atomically removes metadata, clears all feature bindings, and deletes the secret slot", async () => {
+    const { configPath, secretStore, service } = createHarness();
+    const created = await service.createApiKey({
+      provider: "openai",
+      name: "Shared OpenAI",
+      value: "sk-proj-sharedkeyvalue00001111",
+      allowedFeatures: ["audio_transcription", "openai_decisions", "codex_model_provider"],
+      bindFeatures: [
+        { feature: "audio_transcription" },
+        { feature: "openai_decisions" },
+      ],
+    });
+    const keyId = created.key!.id;
+    await service.writeConfigPatchTargeted({
+      models: {
+        codex: {
+          providers: [{
+            id: "oai",
+            name: "OpenAI Direct",
+            baseUrl: "https://api.openai.com/v1",
+            apiKeyId: keyId,
+          }],
+        },
+      },
+    });
+
+    const deleted = await service.deleteApiKey({ id: keyId });
+    expect(deleted.snapshot.apiKeys?.keys).toEqual([]);
+    expect(deleted.snapshot.models.audioTranscriptionApiKeyId).toBeUndefined();
+    expect(deleted.snapshot.models.openaiDecisions?.apiKeyId).toBeUndefined();
+    expect(deleted.snapshot.models.codex.providers?.[0]?.apiKeyId).toBeUndefined();
+    expect(await secretStore.hasSecret(apiKeySecretName(keyId))).toBe(false);
+    expect(await service.resolveOpenAITranscriptionApiKey()).toBeUndefined();
+    expect(await service.resolveOpenAIDecisionsApiKey()).toBeUndefined();
+    expect((await service.resolveCodexModelProviderKeys()).oai).toBeUndefined();
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain(keyId);
+  });
+});

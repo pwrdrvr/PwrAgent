@@ -32,6 +32,7 @@ export function ExperimentalSettings(props: {
   desktopApi?: DesktopApi;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   /** The owner's backend catalog, for the Token Miser (v2) model pickers. */
   backends?: readonly BackendSummary[];
   onSaveHelperModels?: (helperModels: DesktopHelperModelSettings) => Promise<unknown>;
@@ -122,6 +123,7 @@ export function ExperimentalSettings(props: {
         desktopApi={props.desktopApi}
         saving={props.saving}
         snapshot={props.snapshot}
+        onApplySnapshot={props.onApplySnapshot}
         onWriteConfig={props.onWriteConfig}
         onClearSecret={props.onClearSecret}
         onReplaceSecret={props.onReplaceSecret}

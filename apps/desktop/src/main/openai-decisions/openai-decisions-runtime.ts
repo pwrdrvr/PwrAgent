@@ -110,6 +110,19 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
       const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings();
       return { ...(organizationId ? { organizationId } : {}), ...(projectId ? { projectId } : {}) };
     },
+    onCredentialRejected: ({ provider, status, detail }) => {
+      if (!params.settings.recordApiKeyAuthError) return;
+      const keyId = provider === "openai"
+        ? params.settings.resolveOpenAIDecisionsSettings().apiKeyId
+        : provider === "jev"
+          ? params.settings.resolveDecisionModelSettings().jev?.apiKeyId
+          : params.settings.resolveDecisionModelSettings().local?.apiKeyId;
+      if (!keyId) return;
+      params.settings.recordApiKeyAuthError(keyId, {
+        message: detail || `Provider rejected this API key${status ? ` (HTTP ${status})` : ""}.`,
+        ...(status ? { statusCode: status } : {}),
+      });
+    },
     readSystemOneTarget: async (provider) => await readSystemOneTarget(params.settings, provider),
     readProviderModel: (provider) => {
       const settings = resolveDecisionModelSettings(params.settings.resolveDecisionModelSettings());

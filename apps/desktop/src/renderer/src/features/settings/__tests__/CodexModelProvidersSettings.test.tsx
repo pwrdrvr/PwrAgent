@@ -11,7 +11,9 @@ import type {
   CodexModelProviderSettings,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
+import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { chooseSelectOption } from "../../../test/select";
 import { CodexModelProvidersSettings, slugifyProviderId } from "../CodexModelProvidersSettings";
 
 afterEach(cleanup);
@@ -29,11 +31,52 @@ function renderSettings(
   providers: DesktopCodexModelProvider[] = [],
   scan?: CodexModelProviderImportScan,
   backends?: BackendSummary[],
+  snapshot?: DesktopSettingsSnapshot,
 ) {
   const onSave = vi.fn(async (_providers: CodexModelProviderSettings[]) => true);
   const onRefresh = vi.fn(async () => undefined);
   const onRefreshCatalogs = vi.fn(async () => undefined);
   const setCodexModelProviderApiKey = vi.fn(async ({ providerId }: { providerId: string }) => ({ providerId, hasApiKey: true }));
+  const createApiKey = vi.fn(async (req: { name: string }) => ({
+    key: {
+      id: "ak_codex000001",
+      provider: "custom" as const,
+      name: req.name,
+      fingerprint: "sk-t…test",
+      valueSha256Prefix: "01234567",
+      allowedFeatures: ["codex_model_provider" as const],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      secretStored: true,
+      boundFeatures: [],
+    },
+    snapshot: snapshot ?? ({
+      secretStorage: { available: true, backend: "safeStorage", encrypted: true },
+      apiKeys: {
+        keys: [{
+          id: "ak_codex000001",
+          provider: "custom",
+          name: req.name,
+          fingerprint: "sk-t…test",
+          valueSha256Prefix: "01234567",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          secretStored: true,
+          boundFeatures: [],
+        }],
+        legacySlots: {
+          audioTranscription: false,
+          openaiDecisions: false,
+          decisionJev: false,
+          decisionLocal: false,
+          researchMathos: false,
+          codexModelProviderIds: [],
+        },
+      },
+      models: { codex: { providers } },
+    } as unknown as DesktopSettingsSnapshot),
+  }));
   const testCodexModelProvider = vi.fn(async () => ({
     models: { ok: true, count: 4 },
     responses: { ok: false, model: "glm-5.3-abliterated", error: "HTTP 404" },
@@ -42,6 +85,7 @@ function renderSettings(
   const scanCodexModelProviderImports = vi.fn(async () => scan ?? { candidates: [], skipped: [] });
   const desktopApi = {
     setCodexModelProviderApiKey,
+    createApiKey,
     testCodexModelProvider,
     ...(scan ? { scanCodexModelProviderImports } : {}),
   } as unknown as DesktopApi;
@@ -49,6 +93,7 @@ function renderSettings(
     <CodexModelProvidersSettings
       backends={backends}
       desktopApi={desktopApi}
+      snapshot={snapshot}
       providers={current}
       saving={false}
       onRefresh={onRefresh}
@@ -64,6 +109,7 @@ function renderSettings(
     onRefresh,
     onRefreshCatalogs,
     setCodexModelProviderApiKey,
+    createApiKey,
     testCodexModelProvider,
     scanCodexModelProviderImports,
   };
@@ -187,36 +233,29 @@ describe("CodexModelProvidersSettings", () => {
   });
 
   it("adds a provider with a key, models and rates, storing the key first", async () => {
-    const calls: string[] = [];
-    const { onSave, setCodexModelProviderApiKey } = renderSettings();
-    onSave.mockImplementation(async () => {
-      calls.push("config");
-      return true;
-    });
-    setCodexModelProviderApiKey.mockImplementation(async ({ providerId }) => {
-      calls.push("key");
-      return { providerId, hasApiKey: true };
-    });
+    const { onSave, createApiKey } = renderSettings();
     fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Refuseless" } });
     expect(screen.getByRole("textbox", { name: "Provider ID" })).toHaveValue("refuseless");
     fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.refuseless.example/v1/" } });
-    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-test" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add key" }));
+    fireEvent.change(screen.getByLabelText("API key", { selector: "input" }), { target: { value: "sk-test-codex-provider-0001" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+    await waitFor(() => expect(createApiKey).toHaveBeenCalled());
     fireEvent.change(screen.getByRole("textbox", { name: "Model id to add" }), { target: { value: "glm-5.3-abliterated" } });
     fireEvent.click(screen.getByRole("button", { name: "Add model" }));
     fireEvent.change(screen.getByRole("textbox", { name: "glm-5.3-abliterated input rate" }), { target: { value: "2" } });
     fireEvent.change(screen.getByRole("textbox", { name: "glm-5.3-abliterated output rate" }), { target: { value: "$3" } });
     fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
     await waitFor(() => expect(onSave).toHaveBeenCalled());
-    expect(setCodexModelProviderApiKey).toHaveBeenCalledWith({ providerId: "refuseless", apiKey: "sk-test" });
     expect(onSave).toHaveBeenCalledWith([{
       id: "refuseless",
       name: "Refuseless",
       baseUrl: "https://api.refuseless.example/v1",
       models: ["glm-5.3-abliterated"],
       rates: [{ model: "glm-5.3-abliterated", inputPerMillion: 2, outputPerMillion: 3 }],
+      apiKeyId: "ak_codex000001",
     }]);
-    expect(calls).toEqual(["key", "config"]);
   });
 
   it("refuses a reserved id before writing anything", () => {
@@ -228,24 +267,53 @@ describe("CodexModelProvidersSettings", () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
-  it("marks a stored key for removal, says so under the box, and removes it on Save", async () => {
+  it("shows a legacy stored key and clears it on Save when switched to None", async () => {
     const { onSave, setCodexModelProviderApiKey } = renderSettings([refuseless]);
     fireEvent.click(within(screen.getByRole("group", { name: "Codex model providers" })).getByRole("button", { name: "Edit" }));
-    const key = screen.getByLabelText("API key");
-    expect(key).toHaveAccessibleDescription("Saved in keychain");
+    const keyPicker = screen.getByRole("combobox", { name: "API key" });
+    expect(keyPicker).toHaveTextContent("Legacy Refuseless key");
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove saved API key" }));
-    expect(key).toBeDisabled();
-    expect(key).toHaveAccessibleDescription("Not removed yet. Removed when you save and reconnect.");
-    // Keep undoes the mark; nothing was written either way.
-    fireEvent.click(screen.getByRole("button", { name: "Keep saved API key" }));
-    expect(key).toHaveAccessibleDescription("Saved in keychain");
-    expect(setCodexModelProviderApiKey).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove saved API key" }));
+    await chooseSelectOption(keyPicker, "None");
     fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
     await waitFor(() => expect(onSave).toHaveBeenCalled());
     expect(setCodexModelProviderApiKey).toHaveBeenCalledWith({ providerId: "refuseless" });
+  });
+
+  it("unbinds a named key when the provider base URL changes origin", async () => {
+    const snap = {
+      secretStorage: { available: true, backend: "safeStorage", encrypted: true },
+      apiKeys: {
+        keys: [{
+          id: "ak_codex000001",
+          provider: "custom",
+          name: "Alpha Key",
+          fingerprint: "sk-a…1234",
+          valueSha256Prefix: "01234567",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          secretStored: true,
+          boundFeatures: [],
+        }],
+        legacySlots: {
+          audioTranscription: false,
+          openaiDecisions: false,
+          decisionJev: false,
+          decisionLocal: false,
+          researchMathos: false,
+          codexModelProviderIds: [],
+        },
+      },
+      models: { codex: { providers: [] } },
+    } as unknown as DesktopSettingsSnapshot;
+    const { onSave } = renderSettings([{ ...refuseless, apiKeyId: "ak_codex000001" }], undefined, undefined, snap);
+    fireEvent.click(within(screen.getByRole("group", { name: "Codex model providers" })).getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("combobox", { name: "API key" })).toHaveTextContent("Alpha Key · sk-a…1234");
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.other-host.example/v1" } });
+    expect(screen.getByText(/Endpoint origin changed/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(onSave.mock.calls[0]?.[0]?.[0]?.apiKeyId).toBeUndefined();
   });
 
   it("edits a provider without changing its id and keeps its stored key", async () => {
@@ -379,7 +447,11 @@ describe("CodexModelProvidersSettings", () => {
     testCodexModelProvider.mockImplementation(async () => await new Promise((resolve) => { complete = () => resolve(result); }));
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
-    fireEvent.change(screen.getByLabelText(field), { target: { value: field === "Base URL" ? "https://other.example/v1" : "fixture-new-key" } });
+    if (field === "Base URL") {
+      fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://other.example/v1" } });
+    } else {
+      await chooseSelectOption(screen.getByRole("combobox", { name: "API key" }), "None");
+    }
     await act(async () => { complete(); });
     expect(screen.queryByText("Verified for kimi")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
@@ -521,16 +593,19 @@ describe("CodexModelProvidersSettings", () => {
     }
   });
 
-  it("asks for the key an imported provider needs and stores it in the keychain", async () => {
-    const { onSave, setCodexModelProviderApiKey } = renderSettings([], importScan);
+  it("asks for the key an imported provider needs and binds a named vault key", async () => {
+    const { onSave, createApiKey } = renderSettings([], importScan);
     fireEvent.click(await screen.findByRole("button", { name: "Import Refuseless" }));
     expect(screen.getByText(/Codex read it from \$REFUSELESS_API_KEY\. Keys are not copied from files/u))
       .toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Runs locally" })).toHaveAttribute("aria-checked", "false");
-    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-pasted" } });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add key" }));
+    fireEvent.change(screen.getByLabelText("API key", { selector: "input" }), { target: { value: "sk-pasted-imported-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+    await waitFor(() => expect(createApiKey).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
     await waitFor(() => expect(onSave).toHaveBeenCalled());
-    expect(setCodexModelProviderApiKey).toHaveBeenCalledWith({ providerId: "refuseless", apiKey: "sk-pasted" });
+    expect(onSave.mock.calls[0]?.[0]?.[0]?.apiKeyId).toBe("ak_codex000001");
   });
 
   it("hides an endpoint that is already a provider and picks a free id", async () => {

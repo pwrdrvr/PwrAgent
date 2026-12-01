@@ -16,15 +16,19 @@ import {
   type CodexProviderCatalogModel,
   type DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  didEndpointOriginChange,
+  type ApiKeyProvider,
+} from "@pwragent/shared/api-keys";
 import { type BackendSummary, type CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
+import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
-import { FormSecretInput } from "./FormSecretInput";
 import { SettingsSwitch } from "./SettingsSwitch";
-import { describeFormSecret, secretStoreState } from "./secret-field-state";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import { Select } from "../../components/Select";
 
@@ -38,7 +42,8 @@ type ProviderDraft = {
   /** False until the operator types an id; until then it follows the name. */
   idEdited: boolean;
   baseUrl: string;
-  apiKey: string;
+  apiKeyId?: string;
+  originUnboundNotice?: string;
   removeKey: boolean;
   /** Model ids the operator added, beyond what the endpoint lists. */
   listed: string[];
@@ -89,12 +94,14 @@ type ProviderCatalog = {
  */
 export function CodexModelProvidersSettings(props: {
   desktopApi?: DesktopApi;
+  snapshot?: DesktopSettingsSnapshot;
   providers: DesktopCodexModelProvider[];
   /** Changes when the Codex homes change, so the import list is read again. */
   codexHomesKey?: string;
   saving: boolean;
   /** The owner's backend summaries, which carry each provider's last model read. */
   backends?: readonly BackendSummary[];
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onSave: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
   onRefresh: () => Promise<void>;
   /** Read one saved provider's model list again, then the summaries. */
@@ -166,17 +173,9 @@ export function CodexModelProvidersSettings(props: {
     setError(undefined);
     try {
       const id = draft.id.trim();
-      // The key goes first: the config write reconnects Codex, and the
-      // reconnect should already see the key.
-      if (draft.apiKey.trim() || draft.removeKey) {
-        if (!props.desktopApi?.setCodexModelProviderApiKey) {
-          setError("This window cannot store API keys.");
-          return false;
-        }
-        await props.desktopApi.setCodexModelProviderApiKey({
-          providerId: id,
-          ...(draft.removeKey ? {} : { apiKey: draft.apiKey.trim() }),
-        });
+      // If removing a legacy key, clear it before saving config so reconnect sees the change.
+      if (draft.removeKey && editing?.hasApiKey && props.desktopApi?.setCodexModelProviderApiKey) {
+        await props.desktopApi.setCodexModelProviderApiKey({ providerId: id });
       }
       if (!await props.onSave(next)) {
         setError("Could not save the provider.");
@@ -237,7 +236,7 @@ export function CodexModelProvidersSettings(props: {
     try {
       const result = await props.desktopApi.testCodexModelProvider({
         provider,
-        ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
+        ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
         ...(draft.removeKey ? { useStoredApiKey: false } : {}),
       });
       if (generation !== testGeneration.current) return;
@@ -245,7 +244,7 @@ export function CodexModelProvidersSettings(props: {
       if ((result.models.ok && result.models.items) || result.discovery || result.portableDiscovery) {
         setDraft((current) => {
           if (!current || current.id !== draft.id || !sameBaseUrl(current.baseUrl, testedUrl)
-            || current.apiKey !== draft.apiKey || current.removeKey !== draft.removeKey
+            || current.apiKeyId !== draft.apiKeyId || current.removeKey !== draft.removeKey
             || current.toolDiscovery !== draft.toolDiscovery) return current;
           const previous = new Map((current.modelMetadata ?? []).map((model) => [model.id, model]));
           for (const model of result.models.ok ? result.models.items ?? [] : []) previous.set(model.id, {
@@ -305,17 +304,20 @@ export function CodexModelProvidersSettings(props: {
       draft={draft}
       editing={editing}
       catalog={editingCatalog}
+      desktopApi={props.desktopApi}
+      snapshot={props.snapshot}
+      onApplySnapshot={props.onApplySnapshot}
       disabled={disabled}
       canTest={Boolean(props.desktopApi?.testCodexModelProvider)}
       test={test}
       refresh={refresh}
       error={error}
       onChange={(patch) => {
-        if (patch.baseUrl !== undefined || patch.apiKey !== undefined || patch.removeKey !== undefined || "toolDiscovery" in patch) {
+        if (patch.baseUrl !== undefined || "apiKeyId" in patch || patch.removeKey !== undefined || "toolDiscovery" in patch) {
           testGeneration.current += 1;
           setTest(undefined);
         }
-        setDraft((current) => current ? applyPatch(current, patch) : current);
+        setDraft((current) => current ? applyPatch(current, patch, editing) : current);
       }}
       onSave={() => void save()}
       onCancel={close}
@@ -451,11 +453,45 @@ export function CodexModelProvidersSettings(props: {
   );
 }
 
+function inferCodexProviderKeyKind(baseUrl: string): ApiKeyProvider {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === "api.openai.com" || host.endsWith(".openai.com")) return "openai";
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
+    if (host === "api.anthropic.com" || host.endsWith(".anthropic.com")) return "anthropic";
+    if (host === "api.x.ai" || host.endsWith(".x.ai")) return "xai";
+    if (host.includes("googleapis.com")) return "google";
+    if (host.includes("openmathmodel.org")) return "mathos";
+  } catch {
+    // Fall back to custom when URL is incomplete.
+  }
+  return "custom";
+}
+
+const FALLBACK_KEY_SNAPSHOT = {
+  secretStorage: { available: true, backend: "memory" as const, encrypted: false },
+  apiKeys: {
+    keys: [],
+    legacySlots: {
+      audioTranscription: false,
+      openaiDecisions: false,
+      decisionJev: false,
+      decisionLocal: false,
+      researchMathos: false,
+      codexModelProviderIds: [],
+    },
+  },
+  models: {},
+} as unknown as DesktopSettingsSnapshot;
+
 function ProviderEditor(props: {
   draft: ProviderDraft;
   editing?: DesktopCodexModelProvider;
   /** What the owner's last read of this provider found, for a saved provider. */
   catalog?: ProviderCatalog;
+  desktopApi?: DesktopApi;
+  snapshot?: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   disabled: boolean;
   canTest: boolean;
   test?: ProviderTest;
@@ -475,14 +511,16 @@ function ProviderEditor(props: {
       ? `"${draft.id}" is reserved. Choose another id.`
       : "Lowercase letters, digits, - or _, starting with a letter."
     : undefined;
-  // Whether a key is stored is the status line's to say, under the box.
   const keyHelp = !props.editing?.hasApiKey && draft.imported?.needsApiKey
-    ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so paste it here.`
+    ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so choose or add one here.`
     : "Codex receives it in its environment; commands a model runs do not.";
-  const keyView = describeFormSecret(
-    secretStoreState(Boolean(props.editing?.hasApiKey)),
-    { dirty: draft.apiKey.trim().length > 0, removing: draft.removeKey },
-    draft.existingId ? "save and reconnect" : "add and reconnect",
+  const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
+  const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
+  const legacyConfigured = Boolean(
+    props.editing
+    && !draft.removeKey
+    && (legacyCodexIds.includes(props.editing.id)
+      || (props.editing.hasApiKey && !props.editing.apiKeyId)),
   );
 
   return (
@@ -570,16 +608,29 @@ function ProviderEditor(props: {
         sub={keyHelp}
         control={
           <>
-            {/* Remove marks the key; Save is the confirmation, so the mark
-                needs no second question, and Keep undoes it. */}
-            <FormSecretInput
-              disabled={props.disabled}
+            <ApiKeyPicker
+              inline
               label="API key"
-              removing={draft.removeKey}
-              value={draft.apiKey}
-              view={keyView}
-              onChange={(apiKey) => props.onChange({ apiKey })}
-              onRemove={(removeKey) => props.onChange({ removeKey, apiKey: "" })}
+              feature="codex_model_provider"
+              snapshot={pickerSnapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={draft.apiKeyId}
+              targetId={draft.existingId ?? (draft.id.trim() || undefined)}
+              targetLabel={draft.name.trim() || draft.id.trim() || "Codex provider"}
+              endpointUrl={draft.baseUrl.trim() || undefined}
+              preferredProvider={inferCodexProviderKeyKind(draft.baseUrl)}
+              legacyConfigured={legacyConfigured}
+              legacyLabel={`Legacy ${draft.name.trim() || draft.id.trim() || "provider"} key`}
+              notice={draft.originUnboundNotice}
+              disabled={props.disabled}
+              onApplySnapshot={props.onApplySnapshot}
+              onSelectKeyId={(apiKeyId) => {
+                props.onChange({
+                  apiKeyId,
+                  originUnboundNotice: undefined,
+                  removeKey: apiKeyId === undefined && legacyConfigured,
+                });
+              }}
             />
             {props.canTest && testModels.length ? (
               <Select
@@ -1103,7 +1154,7 @@ function emptyDraft(): ProviderDraft {
     id: "",
     idEdited: false,
     baseUrl: "",
-    apiKey: "",
+    apiKeyId: undefined,
     removeKey: false,
     listed: [],
     discoverModels: true,
@@ -1128,7 +1179,7 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
     id: provider.id,
     idEdited: true,
     baseUrl: provider.baseUrl,
-    apiKey: "",
+    apiKeyId: provider.apiKeyId,
     removeKey: false,
     listed: [...(provider.models ?? [])],
     discoverModels: provider.discoverModels !== false,
@@ -1142,10 +1193,24 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
   };
 }
 
-function applyPatch(draft: ProviderDraft, patch: Partial<ProviderDraft>): ProviderDraft {
+function applyPatch(
+  draft: ProviderDraft,
+  patch: Partial<ProviderDraft>,
+  editing?: DesktopCodexModelProvider,
+): ProviderDraft {
   const next = { ...draft, ...patch };
+  if (
+    patch.baseUrl !== undefined
+    && patch.baseUrl !== draft.baseUrl
+    && next.apiKeyId
+    && didEndpointOriginChange(editing?.baseUrl ?? draft.baseUrl, patch.baseUrl)
+  ) {
+    next.apiKeyId = undefined;
+    next.originUnboundNotice =
+      "Endpoint origin changed — the previous API key was unbound so it is never sent to a different host.";
+  }
   if ((patch.baseUrl !== undefined && patch.baseUrl !== draft.baseUrl)
-    || (patch.apiKey !== undefined && patch.apiKey !== draft.apiKey)
+    || ("apiKeyId" in patch && patch.apiKeyId !== draft.apiKeyId)
     || (patch.removeKey !== undefined && patch.removeKey !== draft.removeKey)) {
     next.modelMetadata = undefined;
   }
@@ -1200,13 +1265,14 @@ function providerFromDraft(draft: ProviderDraft, discovered: readonly CodexProvi
     ...(draft.catalogPath ? { catalogPath: draft.catalogPath } : {}),
     ...(draft.modelMetadata?.length ? { modelMetadata: draft.modelMetadata } : {}),
     ...(contextWindowCap === undefined ? {} : { contextWindowCap }),
+    ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
   };
 }
 
 function isDraftDirty(draft: ProviderDraft, saved: DesktopCodexModelProvider | undefined): boolean {
-  if (draft.apiKey.trim() || draft.removeKey) return true;
+  if (draft.removeKey) return true;
   if (!saved) {
-    return Boolean(draft.name.trim() || draft.id.trim() || draft.baseUrl.trim() || draft.listed.length);
+    return Boolean(draft.name.trim() || draft.id.trim() || draft.baseUrl.trim() || draft.listed.length || draft.apiKeyId);
   }
   try {
     return JSON.stringify(providerFromDraft(draft)) !== JSON.stringify(stripKeyState(saved));

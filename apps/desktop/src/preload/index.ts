@@ -564,6 +564,14 @@ import type {
   ReadDesktopFullAccessPolicyResponse,
   ReadDesktopMessagingSettingsResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -1431,6 +1439,12 @@ import {
   LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -2495,6 +2509,30 @@ const desktopApi = Object.freeze({
     request: ClearDesktopSettingsSecretRequest,
   ): Promise<DesktopSettingsSecretWriteResponse> =>
     await ipcRenderer.invoke(SETTINGS_CLEAR_SECRET_CHANNEL, request),
+  createApiKey: async (
+    request: CreateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_CREATE_CHANNEL, request),
+  updateApiKey: async (
+    request: UpdateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_UPDATE_CHANNEL, request),
+  rotateApiKey: async (
+    request: RotateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_ROTATE_CHANNEL, request),
+  deleteApiKey: async (
+    request: DeleteApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_DELETE_CHANNEL, request),
+  promoteLegacyApiKey: async (
+    request: PromoteLegacyApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL, request),
+  testApiKey: async (
+    request: TestApiKeyRequest,
+  ): Promise<TestApiKeyResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_TEST_CHANNEL, request),
   readManagedCodexTrackTags: async (): Promise<ManagedCodexTrackLookup | undefined> =>
     await ipcRenderer.invoke(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL),
   refreshCodexDiscovery: async (

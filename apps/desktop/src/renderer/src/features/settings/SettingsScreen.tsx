@@ -45,6 +45,7 @@ import {
 } from "./MessagingSettings";
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
 import { ModelsSettings } from "./ModelsSettings";
+import { API_KEYS_FOCUS, apiKeysNavSummary } from "./ApiKeysSettings";
 import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
@@ -633,6 +634,7 @@ export function SettingsScreen(props: {
             ...(entry.nav.chip ? { chip: entry.nav.chip } : {}),
           }))
         : [];
+      const apiKeysNav = snapshot ? apiKeysNavSummary(snapshot) : undefined;
       return [
         {
           key: "codex",
@@ -663,6 +665,13 @@ export function SettingsScreen(props: {
           };
         }),
         ...services,
+        {
+          key: API_KEYS_FOCUS,
+          label: "API Keys",
+          sub: API_KEYS_FOCUS,
+          group: providerKindLabel("credentials"),
+          ...(apiKeysNav ? { dot: apiKeysNav.dot, ...(apiKeysNav.chip ? { chip: apiKeysNav.chip } : {}) } : {}),
+        },
       ];
     }
     if (target === "git") {
@@ -1293,6 +1302,7 @@ function SettingsSectionBody(props: {
         desktopApi={props.desktopApi}
         saving={props.settings.saving}
         snapshot={props.snapshot}
+        onApplySnapshot={props.settings.applySnapshot}
         backends={props.cachedBackends}
         onSaveHelperModels={async (helperModels) => {
           return await props.settings.writeConfig({
@@ -1785,6 +1795,7 @@ function SettingsSectionBody(props: {
       onFocusChange={(focus) => props.onOpenRoute("models", focus)}
       saving={props.settings.saving}
       snapshot={props.snapshot}
+      onApplySnapshot={props.settings.applySnapshot}
       onClearSecret={props.settings.clearSecret}
       onReplaceSecret={props.settings.replaceSecret}
       onRefresh={props.settings.refresh}
@@ -1857,6 +1868,11 @@ function SettingsSectionBody(props: {
       onAudioTranscriptionEnabledChange={async (audioTranscriptionEnabled) => {
         return await props.settings.writeConfig({
           models: { audioTranscriptionEnabled },
+        });
+      }}
+      onAudioTranscriptionApiKeyIdChange={async (audioTranscriptionApiKeyId) => {
+        return await props.settings.writeConfig({
+          models: { audioTranscriptionApiKeyId },
         });
       }}
       onClaudeContextWindowChange={async (claudeContextWindow) => {

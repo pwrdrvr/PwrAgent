@@ -70,6 +70,17 @@ import {
 } from "@pwragent/shared/antigravity-billing";
 import { validateCodexConfigOverrides } from "./codex-config-overrides";
 import { requireMessagingSafetyAcknowledgment } from "./messaging-safety";
+import {
+  didEndpointOriginChange,
+  isValidApiKeyId,
+  type ApiKeyRecord,
+} from "@pwragent/shared/api-keys";
+import {
+  apiKeyConfigTableEdits,
+  parseApiKeyConfigRecords,
+  unbindCodexProviderKeysOnOriginChange,
+  unbindDecisionLocalKeyOnOriginChange,
+} from "./api-keys-config";
 import { parseTelegramConnections, telegramConnectionConfigRows } from "./telegram-connections-config";
 import { normalizeOpenAIDecisionsAccountId } from "@pwragent/shared/openai-decisions";
 import os from "node:os";
@@ -193,6 +204,9 @@ type StoredChatReplyComposer =
   | LegacyChatReplyComposer;
 
 export type DesktopSettingsConfig = {
+  apiKeys?: {
+    keys?: ApiKeyRecord[];
+  };
   research?: {
     source?: import("@pwragent/shared/research-harness").ResearchHarnessSource;
     harness?: import("@pwragent/shared/research-harness").ResearchHarnessConfig;
@@ -427,6 +441,7 @@ export type DesktopSettingsConfig = {
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    audioTranscriptionApiKeyId?: string;
     /** `[models.claude]`: how PwrAgent launches Claude Code. */
     claude?: {
       /** `context_window`: `1m` (Claude Code's default) or `standard`. */
@@ -1277,15 +1292,18 @@ export function desktopSettingsPatchToEdits(
       patch.experimental.resourceCheckoutsEnabled,
     );
   }
+  if (patch.apiKeys?.keys !== undefined) {
+    edits.push(...apiKeyConfigTableEdits(patch.apiKeys.keys));
+  }
   if (patch.research?.harness !== undefined) {
-    edits.push(...researchHarnessEdits(patch.research.harness));
+    edits.push(...researchHarnessEdits(patch.research.harness, currentTables["research.harness"]));
   }
   if (patch.research?.source !== undefined) {
     if (patch.research.source !== "mathos" && patch.research.source !== "bridge") throw new Error("Choose MathOS Platform or a custom bridge.");
     set(["research", "harness_source"], patch.research.source);
   }
   if (patch.research?.mathos !== undefined) {
-    edits.push(...researchMathosEdits(patch.research.mathos));
+    edits.push(...researchMathosEdits(patch.research.mathos, currentTables["research.mathos"]));
   }
   if (patch.experimental?.codexDefaultModeRequestUserInput !== undefined) {
     set(
@@ -2225,7 +2243,7 @@ export function desktopSettingsPatchToEdits(
     // `[models.claude] context_window`: a new key with no legacy shape.
     set(["models", "claude", "context_window"], patch.models.claudeContextWindow);
   }
-  appendCodexSettingsEdits(patch.models?.codex, set, edits);
+  appendCodexSettingsEdits(patch.models?.codex, set, edits, currentTables["models.codex"]?.providers);
   if (patch.models?.providerDefaults !== undefined) {
     const providerDefaults = normalizeProviderModelDefaults(
       patch.models.providerDefaults,
@@ -2362,80 +2380,8 @@ export function desktopSettingsPatchToEdits(
       currentTables,
     );
   }
-  if (patch.models?.decisionModels !== undefined) {
-    // `[models.decision]`: new keys with no legacy shape. A key left at its
-    // default is removed rather than written.
-    const decision = patch.models.decisionModels;
-    const normalized = normalizeDecisionModelSettings({
-      model: decision.model,
-      cameraCues: decision.cameraCues,
-      localEndpoint: decision.local?.endpoint,
-      localModel: decision.local?.model,
-      jevModel: decision.jev?.model,
-      localEnabled: decision.local?.enabled,
-      jevEnabled: decision.jev?.enabled,
-    });
-    const keys: [string, string | boolean | undefined][] = [
-      ["model", normalized?.model],
-      ["camera_cues", normalized?.cameraCues],
-      ["local_enabled", normalized?.local?.enabled],
-      ["jev_enabled", normalized?.jev?.enabled],
-      ["local_endpoint", normalized?.local?.endpoint],
-      ["local_model", normalized?.local?.model],
-      ["jev_model", normalized?.jev?.model],
-    ];
-    for (const [key, value] of keys) {
-      if (value === undefined) edits.push({ op: "delete", path: ["models", "decision", key] });
-      else set(["models", "decision", key], value);
-    }
-  }
-  if (patch.models?.openaiDecisions !== undefined) {
-    // `[models.openai_decisions]`: new keys with no legacy shape. Dashboard
-    // ids only; the API key lives in the secret store, never in TOML.
-    const ids = normalizeOpenAIDecisionsSettings(patch.models.openaiDecisions);
-    const keys: [string, string | boolean | undefined][] = [
-      ["enabled", ids?.enabled],
-      ["organization_id", ids?.organizationId],
-      ["project_id", ids?.projectId],
-    ];
-    for (const [key, value] of keys) {
-      if (value === undefined) edits.push({ op: "delete", path: ["models", "openai_decisions", key] });
-      else set(["models", "openai_decisions", key], value);
-    }
-  }
-  if (patch.models?.providerThreadMigrations !== undefined) {
-    const providerThreadMigrations = normalizeProviderThreadModelMigrations(
-      patch.models.providerThreadMigrations,
-    );
-    const entries = Object.entries(providerThreadMigrations)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([provider, migration]) => ({
-        provider,
-        revision: migration.revision,
-        model: migration.model,
-        ...(migration.reasoningEffort
-          ? { reasoning_effort: migration.reasoningEffort }
-          : {}),
-        ...(migration.sourceModels
-          ? { source_models: migration.sourceModels }
-          : {}),
-        ...(migration.includeThreadsWithoutModel
-          ? { include_threads_without_model: true }
-          : {}),
-        created_at: migration.createdAt,
-      }));
-    if (entries.length > 0) {
-      edits.push({
-        op: "setTableArray",
-        path: ["models", "provider_thread_migrations"],
-        value: entries,
-      });
-    } else {
-      edits.push({
-        op: "deleteTableArray",
-        path: ["models", "provider_thread_migrations"],
-      });
-    }
+  if (patch.models) {
+    appendDecisionAndOpenAIModelPatchEdits(edits, patch.models, currentTables);
   }
   if (patch.acpAgents) {
     appendAcpAgentsPatchEdits(
@@ -2795,7 +2741,11 @@ function normalizeDesktopConfig(
   const archive = tables["worktrees.archive"];
   const hibernate = tables["worktrees.hibernate"];
 
+  const apiKeysTable = tables["api_keys"];
+  const parsedApiKeys = parseApiKeyConfigRecords(apiKeysTable?.keys);
+
   return pruneEmptyConfig({
+    ...(parsedApiKeys ? { apiKeys: { keys: parsedApiKeys } } : {}),
     research: readResearchSettings(tables["research"], tables["research.harness"], tables["research.mathos"]),
     general: {
       confirmQuitWithInProgressThreads: readBoolean(
@@ -3212,13 +3162,20 @@ function normalizeDesktopConfig(
         jevModel: decision?.jev_model,
         localEnabled: decision?.local_enabled,
         jevEnabled: decision?.jev_enabled,
+        localApiKeyId: readString(decision?.local_api_key_id),
+        jevApiKeyId: readString(decision?.jev_api_key_id),
       }),
       openaiDecisions: normalizeOpenAIDecisionsSettings({
         enabled: readBoolean(openaiDecisions?.enabled),
         organizationId: readString(openaiDecisions?.organization_id),
         projectId: readString(openaiDecisions?.project_id),
+        apiKeyId: readString(openaiDecisions?.api_key_id),
       }),
       audioTranscriptionEnabled: readBoolean(models?.audio_transcription_enabled),
+      audioTranscriptionApiKeyId: (() => {
+        const keyId = readString(models?.audio_transcription_api_key_id);
+        return keyId && isValidApiKeyId(keyId) ? keyId : undefined;
+      })(),
       claude: readClaudeModelSettings(claudeModels),
       codex: {
         path: readString(codex?.path),
@@ -3366,7 +3323,10 @@ function agentNotificationSettingsEdits(
     value === undefined ? [] : [{ op: "set", path: [...table, key], value }]);
 }
 
-function researchMathosEdits(mathos: { team?: string | null; origin?: string | null }): TomlEdit[] {
+function researchMathosEdits(
+  mathos: { team?: string | null; origin?: string | null; apiKeyId?: string | null },
+  existingMathosTable?: Record<string, TomlScalar>,
+): TomlEdit[] {
   const table = ["research", "mathos"];
   const edits: TomlEdit[] = [];
   if (mathos.team !== undefined) {
@@ -3375,12 +3335,29 @@ function researchMathosEdits(mathos: { team?: string | null; origin?: string | n
     else if (!MATHOS_TEAM_ID.test(team)) throw new Error("Choose a MathOS team.");
     else edits.push({ op: "set", path: [...table, "team"], value: team });
   }
+  let originChanged = false;
   if (mathos.origin !== undefined) {
     const normalized = normalizeMathosPlatformOrigin(mathos.origin ?? undefined);
     if (!normalized.ok) throw new Error(normalized.error);
+    const prevOrigin = normalizeMathosPlatformOrigin(readString(existingMathosTable?.origin));
+    const prevOriginValue = prevOrigin.ok ? prevOrigin.origin : MATHOS_PLATFORM_DEFAULT_ORIGIN;
+    originChanged = didEndpointOriginChange(prevOriginValue, normalized.origin);
     edits.push(normalized.origin === MATHOS_PLATFORM_DEFAULT_ORIGIN
       ? { op: "delete", path: [...table, "origin"] }
       : { op: "set", path: [...table, "origin"], value: normalized.origin });
+  }
+  const existingKeyId = readString(existingMathosTable?.api_key_id);
+  if (mathos.apiKeyId !== undefined) {
+    const keyId = mathos.apiKeyId?.trim();
+    if (!keyId || (originChanged && keyId === existingKeyId)) {
+      edits.push({ op: "delete", path: [...table, "api_key_id"] });
+    } else if (!isValidApiKeyId(keyId)) {
+      throw new Error("Choose a valid MathOS API key.");
+    } else {
+      edits.push({ op: "set", path: [...table, "api_key_id"], value: keyId });
+    }
+  } else if (originChanged && existingKeyId) {
+    edits.push({ op: "delete", path: [...table, "api_key_id"] });
   }
   return edits;
 }
@@ -3389,6 +3366,7 @@ const RESEARCH_HARNESS_OPTIONAL_KEYS = [
   ["endpoint", "endpoint"],
   ["model", "model"],
   ["apiKeyEnv", "api_key_env"],
+  ["apiKeyId", "api_key_id"],
 ] as const;
 
 /**
@@ -3398,14 +3376,27 @@ const RESEARCH_HARNESS_OPTIONAL_KEYS = [
  * The value is validated first, so a save can never leave a table the reader
  * rejects.
  */
-function researchHarnessEdits(harness: ResearchHarnessConfig | null): TomlEdit[] {
+function researchHarnessEdits(
+  harness: ResearchHarnessConfig | null,
+  existingHarnessTable?: Record<string, TomlScalar>,
+): TomlEdit[] {
   const table = ["research", "harness"];
   if (harness === null) {
     return RESEARCH_HARNESS_KEYS.map((key) => ({ op: "delete" as const, path: [...table, key] }));
   }
   const normalized = normalizeResearchHarnessConfig(harness);
   if (!normalized.ok) throw new Error(normalized.error);
-  const value = normalized.value;
+  const value = { ...normalized.value };
+  const existingEndpoint = readString(existingHarnessTable?.endpoint);
+  const existingKeyId = readString(existingHarnessTable?.api_key_id);
+  if (
+    value.apiKeyId
+    && existingKeyId === value.apiKeyId
+    && existingEndpoint
+    && didEndpointOriginChange(existingEndpoint, value.endpoint)
+  ) {
+    delete value.apiKeyId;
+  }
   const edits: TomlEdit[] = [
     { op: "set", path: [...table, "command"], value: value.command },
     { op: "set", path: [...table, "args"], value: value.args },
@@ -3439,8 +3430,14 @@ function readResearchSettings(
   const source = sourceValue === "mathos" || sourceValue === "bridge" ? sourceValue : undefined;
   const team = readString(mathosTable?.team);
   const origin = readString(mathosTable?.origin);
-  const mathos = team !== undefined || origin !== undefined
-    ? { ...(team !== undefined ? { team } : {}), ...(origin !== undefined ? { origin } : {}) }
+  const rawMathosKeyId = readString(mathosTable?.api_key_id);
+  const apiKeyId = rawMathosKeyId && isValidApiKeyId(rawMathosKeyId) ? rawMathosKeyId : undefined;
+  const mathos = team !== undefined || origin !== undefined || apiKeyId !== undefined
+    ? {
+        ...(team !== undefined ? { team } : {}),
+        ...(origin !== undefined ? { origin } : {}),
+        ...(apiKeyId !== undefined ? { apiKeyId } : {}),
+      }
     : undefined;
   if (!harness && !source && !mathos) return undefined;
   return { ...(source ? { source } : {}), ...(harness ? { harness } : {}), ...(mathos ? { mathos } : {}) };
@@ -3450,12 +3447,22 @@ function readResearchHarnessConfig(table: Record<string, TomlScalar>): import("@
   if (typeof table.command !== "string" || !table.command.trim()) throw new Error("research.harness.command must name an installed executable");
   const args = table.args ?? [];
   if (!Array.isArray(args) || args.length > 64 || !args.every((v): v is string => typeof v === "string") || JSON.stringify(args).length > 16_000) throw new Error("research.harness.args must be a bounded string array");
-  for (const key of ["endpoint", "model", "api_key_env"]) if (table[key] !== undefined && typeof table[key] !== "string") throw new Error(`research.harness.${key} must be a string`);
-  return { command: table.command, args, endpoint: readString(table.endpoint), model: readString(table.model), apiKeyEnv: readString(table.api_key_env) };
+  for (const key of ["endpoint", "model", "api_key_env", "api_key_id"]) if (table[key] !== undefined && typeof table[key] !== "string") throw new Error(`research.harness.${key} must be a string`);
+  const rawKeyId = readString(table.api_key_id);
+  const apiKeyId = rawKeyId && isValidApiKeyId(rawKeyId) ? rawKeyId : undefined;
+  return {
+    command: table.command,
+    args,
+    endpoint: readString(table.endpoint),
+    model: readString(table.model),
+    apiKeyEnv: readString(table.api_key_env),
+    ...(apiKeyId ? { apiKeyId } : {}),
+  };
 }
 
 function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig {
   const pruned: DesktopSettingsConfig = {};
+  if (config.apiKeys?.keys?.length) pruned.apiKeys = { keys: config.apiKeys.keys };
   if (config.research) pruned.research = config.research;
 
   const developerMode = config.general?.developerMode;
@@ -3756,6 +3763,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const decisionModels = config.models?.decisionModels;
   const openaiDecisions = config.models?.openaiDecisions;
   const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
+  const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
   const claudeModelSettings = config.models?.claude;
   const hasHelperModels = Boolean(
     helperModels
@@ -3782,6 +3790,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || decisionModels
     || openaiDecisions
     || audioTranscriptionEnabled !== undefined
+    || audioTranscriptionApiKeyId !== undefined
     || (claudeModelSettings && hasDefinedValue(claudeModelSettings))
   ) {
     pruned.models = {
@@ -3795,6 +3804,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ...(decisionModels ? { decisionModels } : {}),
       ...(openaiDecisions ? { openaiDecisions } : {}),
       ...(audioTranscriptionEnabled !== undefined ? { audioTranscriptionEnabled } : {}),
+      ...(audioTranscriptionApiKeyId !== undefined ? { audioTranscriptionApiKeyId } : {}),
       ...(providerDefaults && Object.keys(providerDefaults).length > 0
         ? { providerDefaults }
         : {}),
@@ -4498,6 +4508,106 @@ function appendProviderAutomationPolicyEdits(
   }
 }
 
+function appendDecisionAndOpenAIModelPatchEdits(
+  edits: TomlEdit[],
+  modelsPatch: NonNullable<DesktopSettingsConfigPatch["models"]>,
+  currentTables: TomlTables,
+): void {
+  if (modelsPatch.audioTranscriptionApiKeyId !== undefined) {
+    const keyId = modelsPatch.audioTranscriptionApiKeyId?.trim();
+    if (!keyId) {
+      edits.push({ op: "delete", path: ["models", "audio_transcription_api_key_id"] });
+    } else if (!isValidApiKeyId(keyId)) {
+      throw new Error("Invalid audio transcription API key id.");
+    } else {
+      edits.push({ op: "set", path: ["models", "audio_transcription_api_key_id"], value: keyId });
+    }
+  }
+  if (modelsPatch.decisionModels !== undefined) {
+    // `[models.decision]`: new keys with no legacy shape. A key left at its
+    // default is removed rather than written.
+    const decision = modelsPatch.decisionModels;
+    const normalized = unbindDecisionLocalKeyOnOriginChange(
+      normalizeDecisionModelSettings({
+        model: decision.model,
+        cameraCues: decision.cameraCues,
+        localEndpoint: decision.local?.endpoint,
+        localModel: decision.local?.model,
+        jevModel: decision.jev?.model,
+        localEnabled: decision.local?.enabled,
+        jevEnabled: decision.jev?.enabled,
+        localApiKeyId: decision.local?.apiKeyId,
+        jevApiKeyId: decision.jev?.apiKeyId,
+      }),
+      currentTables["models.decision"],
+    );
+    const keys: [string, string | boolean | undefined][] = [
+      ["model", normalized?.model],
+      ["camera_cues", normalized?.cameraCues],
+      ["local_enabled", normalized?.local?.enabled],
+      ["jev_enabled", normalized?.jev?.enabled],
+      ["local_endpoint", normalized?.local?.endpoint],
+      ["local_model", normalized?.local?.model],
+      ["jev_model", normalized?.jev?.model],
+      ["local_api_key_id", normalized?.local?.apiKeyId],
+      ["jev_api_key_id", normalized?.jev?.apiKeyId],
+    ];
+    for (const [key, value] of keys) {
+      if (value === undefined) edits.push({ op: "delete", path: ["models", "decision", key] });
+      else edits.push({ op: "set", path: ["models", "decision", key], value });
+    }
+  }
+  if (modelsPatch.openaiDecisions !== undefined) {
+    // `[models.openai_decisions]`: new keys with no legacy shape. Dashboard
+    // ids and optional named key id only; raw API keys live in the secret store.
+    const ids = normalizeOpenAIDecisionsSettings(modelsPatch.openaiDecisions);
+    const keys: [string, string | boolean | undefined][] = [
+      ["enabled", ids?.enabled],
+      ["organization_id", ids?.organizationId],
+      ["project_id", ids?.projectId],
+      ["api_key_id", ids?.apiKeyId],
+    ];
+    for (const [key, value] of keys) {
+      if (value === undefined) edits.push({ op: "delete", path: ["models", "openai_decisions", key] });
+      else edits.push({ op: "set", path: ["models", "openai_decisions", key], value });
+    }
+  }
+  if (modelsPatch.providerThreadMigrations !== undefined) {
+    const providerThreadMigrations = normalizeProviderThreadModelMigrations(
+      modelsPatch.providerThreadMigrations,
+    );
+    const entries = Object.entries(providerThreadMigrations)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([provider, migration]) => ({
+        provider,
+        revision: migration.revision,
+        model: migration.model,
+        ...(migration.reasoningEffort
+          ? { reasoning_effort: migration.reasoningEffort }
+          : {}),
+        ...(migration.sourceModels
+          ? { source_models: migration.sourceModels }
+          : {}),
+        ...(migration.includeThreadsWithoutModel
+          ? { include_threads_without_model: true }
+          : {}),
+        created_at: migration.createdAt,
+      }));
+    if (entries.length > 0) {
+      edits.push({
+        op: "setTableArray",
+        path: ["models", "provider_thread_migrations"],
+        value: entries,
+      });
+    } else {
+      edits.push({
+        op: "deleteTableArray",
+        path: ["models", "provider_thread_migrations"],
+      });
+    }
+  }
+}
+
 function appendAcpAgentsPatchEdits(
   edits: TomlEdit[],
   acpAgents: NonNullable<DesktopSettingsConfigPatch["acpAgents"]>,
@@ -4907,6 +5017,7 @@ function readCodexModelProviders(
       ...(entry.tool_discovery === undefined ? {} : { toolDiscovery: entry.tool_discovery }),
       ...(entry.catalog_path === undefined ? {} : { catalogPath: entry.catalog_path }),
       ...(entry.context_window_cap === undefined ? {} : { contextWindowCap: entry.context_window_cap }),
+      ...(entry.api_key_id === undefined ? {} : { apiKeyId: entry.api_key_id }),
       ...(modelMetadata.length ? { modelMetadata: modelMetadata.map((row) => ({
         id: row.model,
         ...(row.label === undefined ? {} : { label: row.label }),
@@ -4926,6 +5037,7 @@ function appendCodexSettingsEdits(
   codex: NonNullable<DesktopSettingsConfigPatch["models"]>["codex"],
   set: (path: readonly string[], value: string | number | boolean | readonly string[] | undefined) => void,
   edits: TomlEdit[],
+  existingProviderRows?: unknown,
 ): void {
   if (codex?.path !== undefined) {
     set(["models", "codex", "path"], codex.path);
@@ -4954,7 +5066,8 @@ function appendCodexSettingsEdits(
     set(["models", "codex", "local_model_ids"], validateLocalModelIds(codex.localModelIds));
   }
   if (codex?.providers !== undefined) {
-    const providers = validateCodexModelProviders(codex.providers);
+    const validated = validateCodexModelProviders(codex.providers);
+    const providers = unbindCodexProviderKeysOnOriginChange(validated, existingProviderRows);
     edits.push(...codexModelProviderTableEdits(providers));
   }
   if (codex?.allowFast !== undefined) {
@@ -5016,6 +5129,7 @@ function codexModelProviderTableEdits(
     ...(provider.toolDiscovery ? { tool_discovery: provider.toolDiscovery } : {}),
     ...(provider.catalogPath ? { catalog_path: provider.catalogPath } : {}),
     ...(provider.contextWindowCap === undefined ? {} : { context_window_cap: provider.contextWindowCap }),
+    ...(provider.apiKeyId ? { api_key_id: provider.apiKeyId } : {}),
   }));
   const rateRows = providers.flatMap((provider) => (provider.rates ?? []).map((rate) => ({
     provider: provider.id,
@@ -5678,12 +5792,15 @@ function normalizeOpenAIDecisionsSettings(
 ): DesktopOpenAIDecisionsSettings | undefined {
   const organizationId = normalizeOpenAIDecisionsAccountId(value?.organizationId);
   const projectId = normalizeOpenAIDecisionsAccountId(value?.projectId);
+  const rawKeyId = typeof value?.apiKeyId === "string" ? value.apiKeyId.trim() : undefined;
+  const apiKeyId = rawKeyId && isValidApiKeyId(rawKeyId) ? rawKeyId : undefined;
   const off = value?.enabled === false;
-  return organizationId || projectId || off
+  return organizationId || projectId || apiKeyId || off
     ? {
         ...(off ? { enabled: false } : {}),
         ...(organizationId ? { organizationId } : {}),
         ...(projectId ? { projectId } : {}),
+        ...(apiKeyId ? { apiKeyId } : {}),
       }
     : undefined;
 }
