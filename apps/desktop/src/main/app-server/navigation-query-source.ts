@@ -787,17 +787,22 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
     return;
   }
   // Pages can render the previous owner snapshot during reconciliation or
-  // after waiting for viewer pins. Only current owner rows can start a pass.
-  if (!live.isCurrent(owner)) return;
+  // after waiting for viewer pins. Check the full freshness before Git.
+  if (!live.isSettledSnapshot(owner)) return;
   const controller = new AbortController();
   read.pending = { epoch: startedEpoch, version, controller };
   const isCurrent = () => getDesktopOverlayStore() === overlay
     && startedEpoch === epoch?.value && version === navigationIndexVersion(registry, overlay, false);
+  let ownerSnapshotStale = false;
   // Even candidate enumeration and reading attachments belong to the background refresh.
   void new Promise<void>((resolve) => setImmediate(resolve))
     .then(async () => {
       // Owner input may have changed while the refresh was queued behind the page.
       if (!isCurrent()) return;
+      if (!live.isCurrent(owner)) {
+        ownerSnapshotStale = true;
+        return;
+      }
       const { projection, prScope } = await projectNavigationStacks(owner.threads.map((row) => {
         if (!row.stackMemberships) return row;
         const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
@@ -829,7 +834,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       read.pending = undefined;
       const requestedAgain = read.requestedAgain;
       read.requestedAgain = false;
-      if (requestedAgain && getDesktopOverlayStore() === overlay && !isCurrent()) publishSidebarEnrichment(registry);
+      if (requestedAgain && getDesktopOverlayStore() === overlay && (ownerSnapshotStale || !isCurrent())) publishSidebarEnrichment(registry);
     }).catch((error: unknown) => {
       if (!controller.signal.aborted || error !== controller.signal.reason) {
         navigationQueryLog.warn("sidebar stack refresh failed", { error: String(error) });

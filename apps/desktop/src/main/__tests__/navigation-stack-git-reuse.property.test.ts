@@ -18,6 +18,7 @@ import { NavigationDirectoryScope } from "@pwragent/owner-core/navigation-direct
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import * as gitExecutable from "../app-server/git-executable";
+import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
@@ -518,13 +519,17 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
-  it.each(["owner event", "owner overlay write"] as const)("stops checkout verification after an %s supersedes an active sidebar pass", async (invalidation) => {
+  it.each([
+    { invalidation: "owner event", label: "a newer owner event supersedes the active sidebar pass" },
+    { invalidation: "owner overlay write", label: "a newer overlay version supersedes the active sidebar pass" },
+    { invalidation: "none", label: "an equivalent reader joins the active sidebar pass" },
+  ] as const)("settles checkout verification when $label", async ({ invalidation }) => {
     const fixture = await createRealGitSidebarFixture(1);
     const reconciled = Promise.withResolvers<void>();
     const enriched = Promise.withResolvers<void>();
     const validating = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const retryNotified = Promise.withResolvers<void>();
+    const enrichmentNotified = Promise.withResolvers<void>();
     let onEnrichment: () => void = enriched.resolve;
     let replacement: Promise<NavigationQueryIndex> | undefined;
     const passes: ReturnType<StackReader["read"]>[] = [];
@@ -565,11 +570,18 @@ describe("desktop sidebar background stack Git reuse", () => {
       }
       await enriched.promise;
       expect(passes).toHaveLength(1);
+      const initialRevision = (await readSidebar()).threads.find(({ id }) => id === "bound-parent")
+        ?.stackMemberships?.[0]?.detailRevision;
+      expect(initialRevision).toBeDefined();
+      if (invalidation === "none") commit(fixture.boundWorktree, "external checkout update");
       fixture.resetCounters();
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + STACK_DETAIL_REUSE_MS + 1);
 
+      const fullFreshnessCheck = vi.spyOn(LiveNavigationIndex.prototype, "isCurrent");
       holdValidation = true;
       await readSidebar();
+      // The page can return before the owner-wide freshness scan starts.
+      expect(fullFreshnessCheck).not.toHaveBeenCalled();
       await validating.promise;
       const checkoutStarts = () => fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar").length;
       const started = checkoutStarts();
@@ -580,21 +592,32 @@ describe("desktop sidebar background stack Git reuse", () => {
         fixture.setParentTitle("Renamed");
         fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "Renamed" });
         expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).toBe(before);
-      } else {
+      } else if (invalidation === "owner overlay write") {
         await fixture.overlayStore.markThreadSeen({ backend: "codex", threadId: "bound-parent", seenUpdatedAt: 2_000 });
         expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).not.toBe(before);
       }
       await readSidebar();
       onEnrichment = () => {
         replacement ??= readSidebar();
-        retryNotified.resolve();
+        enrichmentNotified.resolve();
       };
       release.resolve();
+      if (invalidation === "none") {
+        expect((await passes[1]!).stacks).toHaveLength(1);
+        await enrichmentNotified.promise;
+        const current = await replacement;
+        const revision = current?.threads.find(({ id }) => id === "bound-parent")?.stackMemberships?.[0]?.detailRevision;
+        expect(revision).toBeDefined();
+        expect(revision).not.toBe(initialRevision);
+        await dispatch();
+        expect(passes).toHaveLength(2);
+        return;
+      }
       await Promise.allSettled(passes);
       // The old pass can no longer publish. It must stop before starting
       // final checkout verification, with the current reader still served.
       expect(checkoutStarts()).toBe(started);
-      await retryNotified.promise;
+      await enrichmentNotified.promise;
       await replacement;
       await dispatch();
       expect(passes).toHaveLength(3);
