@@ -1795,6 +1795,68 @@ describe("Claude SDK backend", () => {
     expect(backend.summary().launchpadOptions?.models).toEqual(models);
   });
 
+  it("sends the selected gateway ID and reuses its verified catalog across turns", async () => {
+    const f = await fixture();
+    const id = "claude-opus-5-5";
+    const discoverModels = vi.fn().mockResolvedValue([{ id, label: "Opus 5.5" }]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    await backend.discover();
+    const selected = backend.summary().launchpadOptions!.models![0].id;
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    try {
+      const { threadId } = await backend.startThread({ cwd: f.root, model: selected, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+      expect(f.queries.at(-1)?.model).toBe(id);
+      expect(discoverModels).toHaveBeenCalledTimes(1);
+      await backend.discover();
+      expect(discoverModels).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(["succeeded", "failed", "failed during a turn"])("reads the current gateway window after a settings refresh %s", async (outcome) => {
+    const f = await fixture();
+    let window: "1m" | "standard" = "1m";
+    const discoverModels = vi.fn(async ({ env }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
+      { id: env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "claude-opus-5-5" : "claude-opus-5-5[1m]" },
+    ]);
+    const backend = f.openBackend({
+      ...f.backendOptions, discoverModels, readContextWindow: () => window,
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+    });
+    const models = () => backend.summary().launchpadOptions?.models?.map(({ id }) => id);
+    await backend.discover();
+    expect(models()).toEqual(["claude-opus-5-5[1m]"]);
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = async () => {
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+    };
+    window = "standard";
+    if (outcome === "succeeded") {
+      await backend.contextWindowChanged();
+    } else {
+      const refresh = Promise.withResolvers<never>();
+      discoverModels.mockImplementationOnce(() => refresh.promise);
+      const failed = expect(backend.contextWindowChanged()).rejects.toThrow("gateway offline");
+      try {
+        if (outcome === "failed during a turn") await turn();
+      } finally {
+        // Let the backend drain even if the overlapping turn fails.
+        refresh.reject(new Error("gateway offline"));
+        await failed;
+      }
+    }
+    await turn();
+    await vi.waitFor(() => expect(models()).toEqual(["claude-opus-5-5"]));
+    expect(discoverModels).toHaveBeenCalledTimes(outcome === "succeeded" ? 2 : 3);
+  });
+
   it.each(["installation", "models"])("drains pending %s discovery before close", async (phase) => {
     const f = await fixture();
     const entered = Promise.withResolvers<void>();
