@@ -28,6 +28,7 @@ export type AcpRolloutRecord = {
   type: "update";
   receivedAt: number;
   update: Record<string, unknown>;
+  clientTerminalSnapshot?: true;
 };
 
 export type AcpRolloutStoreAppendParams = {
@@ -35,6 +36,7 @@ export type AcpRolloutStoreAppendParams = {
   sessionId: string;
   receivedAt: number;
   update: Record<string, unknown>;
+  clientTerminalSnapshot?: true;
 };
 
 type ChunkBuffer = {
@@ -100,6 +102,11 @@ export class AcpRolloutStore {
       return;
     }
     this.flushSession(params.backendId, params.sessionId);
+    if (params.clientTerminalSnapshot) {
+      // The terminal binding deduplicates by output and exit state.
+      this.writeRecord(params);
+      return;
+    }
 
     const duplicateKey = updateDuplicateKey(params);
     const fingerprint = updateFingerprint(params.update);
@@ -310,6 +317,7 @@ export class AcpRolloutStore {
       type: "update",
       receivedAt: params.receivedAt,
       update: compactPersistedUpdate(params.backendId, sanitizePersistedUpdate(params.update)),
+      ...(params.clientTerminalSnapshot ? { clientTerminalSnapshot: true } : {}),
     };
     const line = `${JSON.stringify(record)}\n`;
     const lineBytes = BigInt(Buffer.byteLength(line, "utf8"));

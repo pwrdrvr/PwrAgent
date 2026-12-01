@@ -1410,6 +1410,40 @@ export class AcpSessionReplayNormalizer {
     };
   }
 
+  hasToolActivity(toolCallId: string): boolean {
+    return this.typedEntryIndexes.has(`activity:${toolCallId}`);
+  }
+
+  overlayClientTerminalSnapshot(toolCallId: string, snapshot: Record<string, unknown>): void {
+    const index = this.typedEntryIndexes.get(`activity:${toolCallId}`);
+    if (index === undefined) return;
+    const entry = this.entries[index];
+    if (entry?.type !== "activity") return;
+    const [detail, ...otherDetails] = entry.details;
+    const rawCommand = readString(snapshot, "command");
+    if (detail?.kind !== "command" || !rawCommand) return;
+    const providerCommand = detail.command;
+    // A replayed tool can include its own result, even if it used a
+    // client terminal during the live turn. Keep those fields when present.
+    this.entries[index] = {
+      ...entry,
+      status: entry.status === "in_progress" || entry.status === undefined
+        ? readToolActivityStatus(snapshot) ?? entry.status
+        : entry.status,
+      details: [{
+        ...detail,
+        command: {
+          ...providerCommand,
+          displayCommand: providerCommand?.rawCommand ? providerCommand.displayCommand : rawCommand,
+          rawCommand: providerCommand?.rawCommand ?? rawCommand,
+          cwd: providerCommand?.cwd ?? readString(snapshot, "cwd"),
+          output: providerCommand?.output ?? readToolOutput(snapshot),
+          exitCode: providerCommand?.exitCode ?? readNumber(snapshot, "exitCode"),
+        },
+      }, ...otherDetails],
+    };
+  }
+
   private applyAgentMessageChunk(update: AcpSessionUpdate, createdAt: number): void {
     const text =
       readContentText(update.update, "content") ??

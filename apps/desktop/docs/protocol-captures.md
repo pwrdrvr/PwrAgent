@@ -64,6 +64,21 @@ Two things to know before running it:
   are rewritten, but an agent can echo anything it read into a transcript.
   Read a capture before committing it as a fixture.
 
+### Client-owned terminal references across a cold load
+
+Oh My Pi 19.4.0 ran a Bash tool through a disposable ACP client and a
+deterministic loopback model endpoint. With `clientCapabilities.terminal`
+enabled, the live tool update referenced the ID returned by `terminal/create`.
+The agent used `terminal/wait_for_exit`, `terminal/output`, and
+`terminal/release`. A fresh agent process loaded the session and replayed the
+same tool-call ID with inline stdout. The replay omitted the terminal reference
+and per-update timestamps. The raw capture is in the ignored
+`apps/desktop/.local/protocol-captures/client-terminal-replay/`.
+
+The cold-open regression model also exercises timestamped replays where the
+provider returns a terminal reference without stdout. PwrAgent supplies the
+bounded client snapshot to the original command row when the row lacks output.
+
 ### ACP Job Monitor catalog refresh
 
 The November 22, 2026 macOS 27.2.1 probes connected real ACP binaries to

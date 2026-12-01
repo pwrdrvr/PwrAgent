@@ -467,6 +467,7 @@ type AcpHydratedSessionHistory = {
   isComplete: boolean;
   hasReplay?: boolean;
   antigravityReplayPrompts?: AcpReplayPromptIdentity[];
+  terminalSnapshots?: Map<string, Record<string, unknown>>;
 };
 
 type AcpSessionUpdateEvent = {
@@ -2626,6 +2627,12 @@ export class AcpAgentClient {
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
     }
+    if (providerReplayedUsableHistory && localHistory.terminalSnapshots) {
+      const normalizer = this.normalizerFor(metadata.sessionId);
+      for (const [toolCallId, snapshot] of localHistory.terminalSnapshots) {
+        normalizer.overlayClientTerminalSnapshot(toolCallId, snapshot);
+      }
+    }
     return loadResult;
   }
 
@@ -4253,8 +4260,16 @@ export class AcpAgentClient {
         enriched.output ?? null,
       ]);
       if (binding.lastPersistedFingerprint !== fingerprint) {
+        // A verified replay can replace provider history. The terminal
+        // belongs to this client, so keep its snapshot independently.
+        this.options.rolloutStore?.appendUpdate({
+          backendId: this.options.backendId,
+          sessionId,
+          receivedAt,
+          update: this.managedReviewRolloutUpdate(sessionId, enriched),
+          clientTerminalSnapshot: true,
+        });
         binding.lastPersistedFingerprint = fingerprint;
-        this.appendHistoryUpdate(sessionId, receivedAt, enriched);
       }
     }
     const replay = this.normalizerFor(sessionId).apply({
@@ -4694,10 +4709,19 @@ export class AcpAgentClient {
     let hasTranscriptHistory = false;
     let hasMetadataOnlyPromptRecords = false;
     const replayPrompts: AcpReplayPromptIdentity[] = [];
+    let terminalSnapshots: Map<string, Record<string, unknown>> | undefined;
     const { current: records } = await this.workspaceHistoryAsync(metadata);
     for (const record of records) {
       if (isPwrAgentSyntheticAcpUpdate(record.update)) {
         continue;
+      }
+      if (record.clientTerminalSnapshot === true) {
+        const toolCallId = readAcpToolCallId(record.update);
+        if (!toolCallId) continue;
+        (terminalSnapshots ??= new Map()).set(toolCallId, record.update);
+        // In a local fallback, preserve the snapshot's position among tool
+        // updates. A snapshot alone cannot stand in for provider history.
+        if (!normalizer.hasToolActivity(toolCallId)) continue;
       }
       const kind = readUpdateKind(record.update);
       if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
@@ -4727,6 +4751,7 @@ export class AcpAgentClient {
         && replay.threadStatus === "idle",
       hasReplay,
       antigravityReplayPrompts: needsPromptReplayOverlay ? replayPrompts : undefined,
+      terminalSnapshots,
     };
   }
 
