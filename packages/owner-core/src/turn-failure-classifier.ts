@@ -289,16 +289,39 @@ export function classifyTurnFailure(
     return { kind: "non-retryable", message, reason: codex.reason };
   }
 
-  // 3. Explicit ACP/provider timed quota hold.
+  // 3. Structured non-retryable HTTP/error codes always win before rate-limit timestamps.
+  if (input.httpStatusCode !== undefined) {
+    const byStatus = classifyHttpStatus(input.httpStatusCode);
+    if (byStatus === "non-retryable") {
+      return { kind: "non-retryable", message, reason: `HTTP ${input.httpStatusCode}` };
+    }
+  }
+  if (typeof input.errorCode === "string" && input.errorCode.trim()) {
+    const normalized = input.errorCode.trim().toLowerCase();
+    if (NON_RETRYABLE_ERROR_CODES.has(normalized)) {
+      return { kind: "non-retryable", message, reason: normalized };
+    }
+  } else if (typeof input.errorCode === "number") {
+    const byCode = classifyHttpStatus(input.errorCode);
+    if (byCode === "non-retryable") {
+      return { kind: "non-retryable", message, reason: `Error ${input.errorCode}` };
+    }
+  }
+
+  // 4. Explicit ACP/provider timed quota hold or structured rate-limit reset
+  //    (e.g. Claude `rate_limit_event` with `status === "rejected"`).
   if (
-    typeof input.quotaHeldUntil === "number"
-    && Number.isFinite(input.quotaHeldUntil)
-    && input.quotaHeldUntil > 0
+    (typeof input.quotaHeldUntil === "number"
+      && Number.isFinite(input.quotaHeldUntil)
+      && input.quotaHeldUntil > 0)
+    || (typeof input.rateLimitResetAt === "number"
+      && Number.isFinite(input.rateLimitResetAt)
+      && input.rateLimitResetAt > 0)
   ) {
     return resolveRateLimitResult(input, "Provider usage limit reached");
   }
 
-  // 4. Structured HTTP status code.
+  // 5. Structured retryable HTTP status code.
   if (input.httpStatusCode !== undefined) {
     const byStatus = classifyHttpStatus(input.httpStatusCode);
     if (byStatus === "rate-limit") {
@@ -312,17 +335,11 @@ export function classifyTurnFailure(
         ...(input.retryAfterMs !== undefined ? { retryAfterMs: input.retryAfterMs } : {}),
       };
     }
-    if (byStatus === "non-retryable") {
-      return { kind: "non-retryable", message, reason: `HTTP ${input.httpStatusCode}` };
-    }
   }
 
-  // 5. Structured error code / Claude subtype.
+  // 6. Structured retryable error code / Claude subtype.
   if (typeof input.errorCode === "string" && input.errorCode.trim()) {
     const normalized = input.errorCode.trim().toLowerCase();
-    if (NON_RETRYABLE_ERROR_CODES.has(normalized)) {
-      return { kind: "non-retryable", message, reason: normalized };
-    }
     if (RATE_LIMIT_ERROR_CODES.has(normalized)) {
       return resolveRateLimitResult(input, "Provider rate limit reached");
     }
@@ -346,9 +363,6 @@ export function classifyTurnFailure(
         reason: `Temporary provider error (${input.errorCode})`,
         ...(input.retryAfterMs !== undefined ? { retryAfterMs: input.retryAfterMs } : {}),
       };
-    }
-    if (byCode === "non-retryable") {
-      return { kind: "non-retryable", message, reason: `Error ${input.errorCode}` };
     }
   }
 

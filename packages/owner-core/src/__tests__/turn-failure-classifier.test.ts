@@ -138,6 +138,30 @@ describe("classifyTurnFailure", () => {
         errorCode: "error_max_budget_usd",
       }).kind,
     ).toBe("non-retryable");
+
+    // Structured rateLimitResetAt from a rejected rate_limit_event classifies
+    // deterministically even when the error message text is generic.
+    const genericClaudeRateLimit = classifyTurnFailure({
+      backend: "claude",
+      message: "Request failed.",
+      now: NOW,
+      rateLimitResetAt: NOW + 1_800_000,
+    });
+    expect(genericClaudeRateLimit.kind).toBe("rate-limit");
+    if (genericClaudeRateLimit.kind === "rate-limit") {
+      expect(genericClaudeRateLimit.resetAt).toBe(NOW + 1_800_000);
+    }
+
+    // Explicit non-retryable structured tags still override rateLimitResetAt.
+    expect(
+      classifyTurnFailure({
+        backend: "claude",
+        message: "Request failed.",
+        now: NOW,
+        errorCode: "error_max_budget_usd",
+        rateLimitResetAt: NOW + 1_800_000,
+      }).kind,
+    ).toBe("non-retryable");
   });
 
   it("classifies ACP (Grok, Antigravity, Gemini) quota holds and transient transport drops", () => {

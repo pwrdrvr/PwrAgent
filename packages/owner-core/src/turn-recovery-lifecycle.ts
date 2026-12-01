@@ -117,6 +117,10 @@ export type TurnRecoveryStreak = {
   mode: TurnRecoveryMode;
   /** Number of automatic attempts used for `mode` in this episode. */
   attempt: number;
+  /** Automatic rate-limit attempts used in this episode. */
+  rateLimitAttempts: number;
+  /** Automatic transient-error attempts used in this episode. */
+  transientAttempts: number;
   /** Total automatic attempts used across all modes in this episode. */
   totalAttempts: number;
   /** Wall-clock epoch ms of the most recent automatic dispatch. */
@@ -132,6 +136,8 @@ export type TurnRecoveryState = {
   mode?: TurnRecoveryMode;
   attempt?: number;
   maxAttempts?: number;
+  rateLimitAttempts?: number;
+  transientAttempts?: number;
   totalAttempts?: number;
   armedAt?: number;
   scheduledAt?: number;
@@ -144,6 +150,8 @@ export type TurnRecoveryState = {
   lastDispatchedAt?: number;
   lastFailedTurnId?: string;
   manualDispatch?: boolean;
+  /** Phase before a manual `retry-now` dispatch, restored if dispatch is refused or busy. */
+  priorPhase?: "offered" | "armed" | "exhausted";
   /** Preserved while an accepted automatic recovery turn is running. */
   streak?: TurnRecoveryStreak;
 };
@@ -187,6 +195,7 @@ export type TurnRecoveryInput =
     }
   | {
       kind: "dispatch-refused";
+      now?: number;
       reason?: string;
     }
   | {
@@ -212,7 +221,7 @@ export type TurnRecoveryInput =
   | { kind: "cancel" }
   | { kind: "archive" }
   | { kind: "settle" }
-  | { kind: "policy-updated"; policy: Pick<TurnRecoveryPolicy, "rateLimitAutoContinue" | "transientErrorAutoRetry"> }
+  | { kind: "policy-updated"; policy: Partial<Pick<TurnRecoveryPolicy, "rateLimitAutoContinue" | "transientErrorAutoRetry">> }
   | { kind: "reset" };
 
 export type TurnRecoveryCommand = {
@@ -442,12 +451,17 @@ function dispatchCommand(
   if (!state.mode) return { state: INITIAL_TURN_RECOVERY_STATE };
   const attempt = state.attempt ?? 1;
   const maxAttempts = state.maxAttempts ?? 1;
+  const priorPhase =
+    manual && (state.phase === "offered" || state.phase === "armed" || state.phase === "exhausted")
+      ? state.phase
+      : undefined;
   return {
     state: {
       ...state,
       phase: "dispatching",
-      lastDispatchedAt: now,
+      ...(manual ? {} : { lastDispatchedAt: now }),
       manualDispatch: manual,
+      ...(priorPhase ? { priorPhase } : { priorPhase: undefined }),
       streak: undefined,
     },
     command: {
@@ -498,10 +512,18 @@ export function stepTurnRecovery(
     }
 
     case "policy-updated": {
-      if (state.phase === "armed" && state.mode === "transient-error" && !input.policy.transientErrorAutoRetry) {
+      if (
+        state.phase === "armed"
+        && state.mode === "transient-error"
+        && input.policy.transientErrorAutoRetry === false
+      ) {
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
-      if (state.phase === "armed" && state.mode === "rate-limit" && !input.policy.rateLimitAutoContinue) {
+      if (
+        state.phase === "armed"
+        && state.mode === "rate-limit"
+        && input.policy.rateLimitAutoContinue === false
+      ) {
         return { state: { ...state, phase: "offered" } };
       }
       return { state };
@@ -523,7 +545,11 @@ export function stepTurnRecovery(
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
       const floor = cooldownFloorFor(state.lastDispatchedAt, input.now, policy);
-      const scheduledAt = Math.max(state.scheduledAt ?? input.now, floor);
+      let scheduledAt = Math.max(state.scheduledAt ?? input.now, floor);
+      if (input.now >= scheduledAt && (input.context.turnRunning || input.context.hasQueuedWork)) {
+        // Defer past active/queued work so the controller never enters a 0 ms timer loop.
+        scheduledAt = input.now + policy.deferredRetryMs;
+      }
       const armedState: TurnRecoveryState = {
         ...state,
         phase: "armed",
@@ -550,8 +576,8 @@ export function stepTurnRecovery(
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
       if (input.context.turnRunning) {
-        // Cannot dispatch while a turn is already active; disarm pending recovery.
-        return { state: INITIAL_TURN_RECOVERY_STATE };
+        // Leave state intact so the caller can surface an actionable error.
+        return { state };
       }
       return dispatchCommand(state, input.now, true);
     }
@@ -562,13 +588,19 @@ export function stepTurnRecovery(
         // Manual retry disarms recovery and resets the automatic streak cleanly.
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
+      const rateLimitAttempts =
+        state.rateLimitAttempts ?? (state.mode === "rate-limit" ? (state.attempt ?? 1) : 0);
+      const transientAttempts =
+        state.transientAttempts ?? (state.mode === "transient-error" ? (state.attempt ?? 1) : 0);
       return {
         state: {
           phase: "idle",
           streak: {
             mode: state.mode,
             attempt: state.attempt ?? 1,
-            totalAttempts: state.totalAttempts ?? (state.attempt ?? 1),
+            rateLimitAttempts,
+            transientAttempts,
+            totalAttempts: state.totalAttempts ?? (rateLimitAttempts + transientAttempts),
             ...(state.lastDispatchedAt !== undefined ? { lastDispatchedAt: state.lastDispatchedAt } : {}),
             ...(input.turnId ? { activeRecoveryTurnId: input.turnId } : {}),
             ...(state.lastFailedTurnId ? { lastFailedTurnId: state.lastFailedTurnId } : {}),
@@ -579,11 +611,8 @@ export function stepTurnRecovery(
 
     case "dispatch-deferred": {
       if (state.phase !== "dispatching") return { state };
-      if (state.manualDispatch || !state.mode) {
+      if (!state.mode) {
         return { state: INITIAL_TURN_RECOVERY_STATE };
-      }
-      if (!Number.isFinite(input.now)) {
-        return { state: { ...state, phase: "armed" } };
       }
       const deferMs =
         input.retryAfterMs !== undefined
@@ -591,6 +620,28 @@ export function stepTurnRecovery(
         && input.retryAfterMs > 0
           ? Math.min(Math.ceil(input.retryAfterMs), policy.rateLimitMaxWaitMs)
           : policy.deferredRetryMs;
+      if (state.manualDispatch) {
+        const restoredPhase = state.priorPhase ?? "offered";
+        const needsRebump =
+          restoredPhase === "armed"
+          && Number.isFinite(input.now)
+          && (state.scheduledAt ?? input.now) <= input.now;
+        const scheduledAt = needsRebump ? input.now + deferMs : state.scheduledAt;
+        return {
+          state: {
+            ...state,
+            phase: restoredPhase,
+            manualDispatch: undefined,
+            priorPhase: undefined,
+            ...(needsRebump
+              ? { armedAt: input.now, scheduledAt, waitDurationMs: deferMs }
+              : {}),
+          },
+        };
+      }
+      if (!Number.isFinite(input.now)) {
+        return { state: { ...state, phase: "armed" } };
+      }
       const scheduledAt = Math.max(state.scheduledAt ?? input.now, input.now + deferMs);
       return {
         state: {
@@ -605,6 +656,29 @@ export function stepTurnRecovery(
 
     case "dispatch-refused": {
       if (state.phase !== "dispatching") return { state };
+      if (state.manualDispatch && state.mode) {
+        const restoredPhase = state.priorPhase ?? "offered";
+        const hasNow = input.now !== undefined && Number.isFinite(input.now);
+        const needsRebump =
+          restoredPhase === "armed"
+          && hasNow
+          && (state.scheduledAt ?? input.now!) <= input.now!;
+        return {
+          state: {
+            ...state,
+            phase: restoredPhase,
+            manualDispatch: undefined,
+            priorPhase: undefined,
+            ...(needsRebump
+              ? {
+                  armedAt: input.now!,
+                  scheduledAt: input.now! + policy.deferredRetryMs,
+                  waitDurationMs: policy.deferredRetryMs,
+                }
+              : {}),
+          },
+        };
+      }
       return { state: INITIAL_TURN_RECOVERY_STATE };
     }
 
@@ -677,12 +751,27 @@ export function stepTurnRecovery(
         }
       }
 
-      if (input.context.turnRunning || input.context.hasQueuedWork) {
-        return { state: current };
-      }
-
       const floor = cooldownFloorFor(current.lastDispatchedAt, input.now, policy);
       const scheduledAt = Math.max(current.scheduledAt ?? input.now, floor);
+
+      if (input.context.turnRunning || input.context.hasQueuedWork) {
+        if (input.now >= scheduledAt) {
+          // Advance past `now` so the controller never enters a 0 ms busy-spin loop.
+          const deferredAt = input.now + policy.deferredRetryMs;
+          return {
+            state: {
+              ...current,
+              armedAt: input.now,
+              scheduledAt: deferredAt,
+              waitDurationMs: policy.deferredRetryMs,
+            },
+          };
+        }
+        return scheduledAt !== current.scheduledAt
+          ? { state: { ...current, scheduledAt } }
+          : { state: current };
+      }
+
       if (input.now < scheduledAt) {
         return scheduledAt !== current.scheduledAt
           ? { state: { ...current, scheduledAt } }
@@ -717,34 +806,49 @@ export function stepTurnRecovery(
       const modeMax = maxAttemptsForMode(mode, policy);
       const episodeMax = maxEpisodeAttempts(policy);
 
-      // Carry forward attempt counts from either the active state or an accepted
-      // automatic recovery turn's streak.
-      const prevMode = state.mode ?? state.streak?.mode;
-      const prevModeAttempts = prevMode === mode
-        ? (state.attempt ?? state.streak?.attempt ?? 0)
-        : 0;
-      const prevTotalAttempts = state.totalAttempts ?? state.streak?.totalAttempts ?? 0;
+      // Carry forward per-mode and episode-total attempt counts across mode
+      // switches so alternating failure kinds cannot bypass per-mode caps.
+      const prevRateLimitAttempts =
+        state.rateLimitAttempts
+        ?? state.streak?.rateLimitAttempts
+        ?? (state.mode === "rate-limit" ? (state.attempt ?? 0) : 0);
+      const prevTransientAttempts =
+        state.transientAttempts
+        ?? state.streak?.transientAttempts
+        ?? (state.mode === "transient-error" ? (state.attempt ?? 0) : 0);
+      const prevModeAttempts =
+        mode === "rate-limit" ? prevRateLimitAttempts : prevTransientAttempts;
+      const prevTotalAttempts =
+        state.totalAttempts
+        ?? state.streak?.totalAttempts
+        ?? (prevRateLimitAttempts + prevTransientAttempts);
       const lastDispatchedAt = state.lastDispatchedAt ?? state.streak?.lastDispatchedAt;
 
       const nextAttempt = prevModeAttempts + 1;
       const nextTotalAttempts = prevTotalAttempts + 1;
+      const nextRateLimitAttempts =
+        mode === "rate-limit" ? nextAttempt : prevRateLimitAttempts;
+      const nextTransientAttempts =
+        mode === "transient-error" ? nextAttempt : prevTransientAttempts;
 
       if (mode === "transient-error" && !policy.transientErrorAutoRetry) {
         return { state: INITIAL_TURN_RECOVERY_STATE };
       }
 
       if (modeMax === 0 || nextAttempt > modeMax || nextTotalAttempts > episodeMax) {
-        // Only surface an exhausted banner if at least one automatic attempt
-        // actually ran in this episode (or attempts reached the limit).
-        if (prevModeAttempts === 0) {
+        // Surface an exhausted banner whenever at least one automatic attempt
+        // ran in this episode, including when episodeMax is reached on a mode switch.
+        if (prevTotalAttempts === 0) {
           return { state: INITIAL_TURN_RECOVERY_STATE };
         }
         return {
           state: {
             phase: "exhausted",
             mode,
-            attempt: prevModeAttempts,
-            maxAttempts: modeMax,
+            attempt: prevModeAttempts > 0 ? prevModeAttempts : prevTotalAttempts,
+            maxAttempts: prevModeAttempts > 0 ? modeMax : episodeMax,
+            rateLimitAttempts: prevRateLimitAttempts,
+            transientAttempts: prevTransientAttempts,
             totalAttempts: prevTotalAttempts,
             armedAt: input.now,
             reason: input.failure.reason ?? input.failure.message,
@@ -770,6 +874,8 @@ export function stepTurnRecovery(
             mode: "transient-error",
             attempt: nextAttempt,
             maxAttempts: modeMax,
+            rateLimitAttempts: nextRateLimitAttempts,
+            transientAttempts: nextTransientAttempts,
             totalAttempts: nextTotalAttempts,
             armedAt: input.now,
             scheduledAt,
@@ -798,6 +904,8 @@ export function stepTurnRecovery(
           mode: "rate-limit",
           attempt: nextAttempt,
           maxAttempts: modeMax,
+          rateLimitAttempts: nextRateLimitAttempts,
+          transientAttempts: nextTransientAttempts,
           totalAttempts: nextTotalAttempts,
           armedAt: input.now,
           scheduledAt: schedule.scheduledAt,

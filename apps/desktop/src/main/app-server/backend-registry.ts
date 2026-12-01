@@ -1916,10 +1916,20 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       threadId: params.threadId,
     });
+    const infoArchived = this.getThreadInfo({
+      backend: params.backend,
+      threadId: params.threadId,
+    })?.archived;
+    const archived =
+      cached?.archivedAt !== undefined
+      || (infoArchived !== undefined
+        ? infoArchived
+        : (overlay?.archiveRetentionStartedAt !== undefined
+          || overlay?.archiveTombstonedAt !== undefined));
     return {
       turnRunning,
       hasQueuedWork,
-      archived: Boolean(cached?.archivedAt),
+      archived,
       settled: Boolean(overlay?.settledAt),
       locked: Boolean(overlay?.lock),
     };

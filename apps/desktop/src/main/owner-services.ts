@@ -1864,9 +1864,7 @@ wireOwnerRendererEvents();
         await applyFederationConfigPatch(getDesktopFederationRuntime(), patch.federation);
       }
       if (patch.general?.turnRecovery !== undefined) {
-        turnRecovery.observeSettingsChanged(
-          getDesktopSettingsService().resolveTurnRecoverySettings(),
-        );
+        turnRecovery.observeSettingsChanged(patch.general.turnRecovery);
       }
       if (patch.general?.mcpGatewayEnabled === false) {
         // The switch forbids new bridges on its own, but a session opened

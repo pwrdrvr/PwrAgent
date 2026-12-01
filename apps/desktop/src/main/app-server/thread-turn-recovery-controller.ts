@@ -156,10 +156,10 @@ export class ThreadTurnRecoveryController {
     );
   }
 
-  /** Applies settings changes to any currently armed threads. */
-  observeSettingsChanged(settings?: DesktopTurnRecoverySettings): void {
+  /** Applies patched settings changes to any currently armed threads. */
+  observeSettingsChanged(patch?: Partial<DesktopTurnRecoverySettings>): void {
     if (this.disposed) return;
-    const effective = settings ?? this.readSettings();
+    const effective = patch ?? this.readSettings();
     for (const entry of this.threads.values()) {
       this.enqueueKnown(entry.backend, entry.threadId, (target) =>
         this.apply(target, { kind: "policy-updated", policy: effective }),
@@ -178,6 +178,7 @@ export class ThreadTurnRecoveryController {
     if (!existing) return { status: null };
 
     let result: ThreadTurnRecoveryControlResult = { status: null };
+    let controlError: string | undefined;
     await this.enqueueAsync(params.backend, params.threadId, async (entry) => {
       const now = this.now();
       switch (params.action) {
@@ -192,13 +193,23 @@ export class ThreadTurnRecoveryController {
           const dispatched = await this.apply(entry, { kind: "arm", now, context });
           result = {
             status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
-            ...(dispatched ? { dispatched: true, ...(dispatched.turnId ? { turnId: dispatched.turnId } : {}) } : {}),
+            ...(dispatched && !dispatched.error
+              ? { dispatched: true, ...(dispatched.turnId ? { turnId: dispatched.turnId } : {}) }
+              : {}),
           };
           return;
         }
         case "retry-now": {
           const context = await this.safeContext(entry);
+          if (context.turnRunning) {
+            controlError = "Cannot retry while a turn is already running.";
+            return;
+          }
           const dispatched = await this.apply(entry, { kind: "retry-now", now, context });
+          if (dispatched?.error) {
+            controlError = dispatched.error;
+            return;
+          }
           result = {
             status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
             ...(dispatched ? { dispatched: true, ...(dispatched.turnId ? { turnId: dispatched.turnId } : {}) } : {}),
@@ -210,6 +221,9 @@ export class ThreadTurnRecoveryController {
         status: projectTurnRecoveryStatus(entry.threadId, entry.state) ?? null,
       };
     });
+    if (controlError) {
+      throw new Error(controlError);
+    }
     return result;
   }
 
@@ -413,7 +427,7 @@ export class ThreadTurnRecoveryController {
       this.threads.set(key, entry);
     }
     const target = entry;
-    const next = target.chain
+    const next: Promise<void> = target.chain
       .then(async () => {
         if (this.disposed) return;
         await work(target);
@@ -424,6 +438,19 @@ export class ThreadTurnRecoveryController {
           threadId,
           error: error instanceof Error ? error.message : String(error),
         });
+      })
+      .finally(() => {
+        // Only evict once this chain item is the tail (no newer work queued)
+        // and the thread is completely idle with no active streak or timer.
+        if (
+          this.threads.get(key) === target
+          && target.chain === next
+          && target.state.phase === "idle"
+          && !target.state.streak
+          && target.timer === undefined
+        ) {
+          this.threads.delete(key);
+        }
       });
     target.chain = next;
     return next;
@@ -467,20 +494,15 @@ export class ThreadTurnRecoveryController {
   private async apply(
     entry: ThreadEntry,
     input: TurnRecoveryInput,
-  ): Promise<{ turnId?: string } | undefined> {
+  ): Promise<{ turnId?: string; error?: string } | undefined> {
     const step = stepTurnRecovery(entry.state, input, this.policy());
     entry.state = step.state;
     this.syncTimer(entry);
     await this.publishStatusIfChanged(entry);
 
-    let dispatched: { turnId?: string } | undefined;
+    let dispatched: { turnId?: string; error?: string } | undefined;
     if (step.command) {
       dispatched = await this.executeCommand(entry, step.command);
-    }
-
-    // Evict completely idle entries with no active streak so memory stays bounded.
-    if (entry.state.phase === "idle" && !entry.state.streak && entry.timer === undefined) {
-      this.threads.delete(this.key(entry.backend, entry.threadId));
     }
 
     return dispatched;
@@ -489,7 +511,7 @@ export class ThreadTurnRecoveryController {
   private async executeCommand(
     entry: ThreadEntry,
     command: TurnRecoveryCommand,
-  ): Promise<{ turnId?: string } | undefined> {
+  ): Promise<{ turnId?: string; error?: string } | undefined> {
     try {
       const result = await this.host.dispatchRecovery({
         backend: entry.backend,
@@ -519,7 +541,9 @@ export class ThreadTurnRecoveryController {
         now: this.now(),
         ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
       });
-      return undefined;
+      return command.manual
+        ? { error: "The thread is busy right now. Try again once active or queued work clears." }
+        : undefined;
     } catch (error: unknown) {
       if (this.disposed) return undefined;
       if (error instanceof ThreadTurnQueueDispatchDeferred) {
@@ -529,7 +553,7 @@ export class ThreadTurnRecoveryController {
           now: this.now(),
           retryAfterMs: remaining,
         });
-        return undefined;
+        return command.manual ? { error: error.message } : undefined;
       }
       const reason = error instanceof Error ? error.message : String(error);
       this.host.log.warn("turn-recovery dispatch refused", {
@@ -539,8 +563,8 @@ export class ThreadTurnRecoveryController {
         manual: command.manual,
         error: reason,
       });
-      await this.apply(entry, { kind: "dispatch-refused", reason });
-      return undefined;
+      await this.apply(entry, { kind: "dispatch-refused", now: this.now(), reason });
+      return command.manual ? { error: reason } : undefined;
     }
   }
 

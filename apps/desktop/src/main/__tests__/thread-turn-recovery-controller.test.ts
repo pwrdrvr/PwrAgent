@@ -403,4 +403,172 @@ describe("ThreadTurnRecoveryController", () => {
     expect(h.controller.readStatus("codex", "t-remote")).toBeUndefined();
     h.controller.dispose();
   });
+
+  it("does not orphan queued turn/failed work when an earlier cancel finishes publishing", async () => {
+    let releasePublish!: () => void;
+    let holdCancelPublish = false;
+    const base = createHarness();
+    base.controller.dispose();
+
+    const now = 1_700_000_000_000;
+    const timers: Array<{ at: number; callback: () => void; cleared: boolean }> = [];
+    const listeners = new Set<(event: AgentEvent) => void | Promise<void>>();
+    const controller = new ThreadTurnRecoveryController({
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      resolveSettings: () => ({ rateLimitAutoContinue: true, transientErrorAutoRetry: true }),
+      resolveBackendRateLimits: () => undefined,
+      resolveThreadModel: async () => "gpt-5.4",
+      resolveThreadContext: () => ({ turnRunning: false }),
+      dispatchRecovery: async () => ({ status: "started", turnId: "rec-1" }),
+      publish: async (event) => {
+        if (
+          holdCancelPublish
+          && event.notification.method === "thread/turnRecovery/updated"
+          && event.notification.params.phase === "idle"
+        ) {
+          holdCancelPublish = false;
+          await new Promise<void>((resolve) => {
+            releasePublish = resolve;
+          });
+        }
+      },
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      random: () => 0,
+      setTimer: (callback, ms) => {
+        const timer = { at: now + ms, callback, cleared: false };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer: (handle) => {
+        (handle as { cleared: boolean }).cleared = true;
+      },
+    });
+    controller.start();
+
+    const emit = (event: AgentEvent) => {
+      for (const listener of listeners) void listener(event);
+    };
+
+    emit({
+      backend: "codex",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-race",
+          turnId: "t1",
+          turn: { id: "t1", status: "failed", error: { message: "503 Service Unavailable" } },
+        },
+      },
+    });
+    await controller.idle();
+    expect(controller.readStatus("codex", "t-race")?.phase).toBe("armed");
+
+    // Start a cancel that suspends while publishing `idle`, then queue a new turn/failed before it resumes.
+    holdCancelPublish = true;
+    const cancelPromise = controller.control({ backend: "codex", threadId: "t-race", action: "cancel" });
+    await Promise.resolve();
+    emit({
+      backend: "codex",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-race",
+          turnId: "t2",
+          turn: { id: "t2", status: "failed", error: { message: "503 Service Unavailable" } },
+        },
+      },
+    });
+    releasePublish();
+    await cancelPromise;
+    await controller.idle();
+
+    // The thread must still be tracked, readable, controllable, and its timer cleared on dispose.
+    expect(controller.readStatus("codex", "t-race")?.phase).toBe("armed");
+    await controller.control({ backend: "codex", threadId: "t-race", action: "cancel" });
+    expect(controller.readStatus("codex", "t-race")).toBeUndefined();
+    controller.dispose();
+    expect(timers.every((timer) => timer.cleared)).toBe(true);
+  });
+
+  it("does not disarm an opted-in rate-limit thread when transientErrorAutoRetry changes", async () => {
+    const now = 1_700_000_000_000;
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: false, transientErrorAutoRetry: true },
+    });
+
+    await h.emit({
+      backend: "claude",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-optin",
+          turnId: "c1",
+          turn: {
+            id: "c1",
+            status: "failed",
+            error: {
+              message: "Request failed.",
+              rateLimitResetAt: now + 90_000,
+            },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("claude", "t-optin")?.phase).toBe("offered");
+
+    await h.controller.control({ backend: "claude", threadId: "t-optin", action: "arm" });
+    expect(h.controller.readStatus("claude", "t-optin")?.phase).toBe("armed");
+
+    // Patching only transientErrorAutoRetry must leave the opted-in rate-limit thread armed.
+    h.setSettings({ rateLimitAutoContinue: false, transientErrorAutoRetry: false });
+    h.controller.observeSettingsChanged({ transientErrorAutoRetry: false });
+    await h.controller.idle();
+    expect(h.controller.readStatus("claude", "t-optin")?.phase).toBe("armed");
+    h.controller.dispose();
+  });
+
+  it("propagates errors and keeps banner visible when manual retry-now is refused or busy", async () => {
+    let mode: "busy" | "throw" = "busy";
+    const h = createHarness({
+      settings: { rateLimitAutoContinue: false, transientErrorAutoRetry: true },
+      dispatchImpl: async () => {
+        if (mode === "busy") return { status: "busy" };
+        throw new Error("Model unavailable");
+      },
+    });
+
+    await h.emit({
+      backend: "codex",
+      notification: {
+        method: "turn/failed",
+        params: {
+          threadId: "t-retry-fail",
+          turnId: "t1",
+          turn: {
+            id: "t1",
+            status: "failed",
+            error: { message: "429 Too Many Requests" },
+          },
+        },
+      },
+    });
+    expect(h.controller.readStatus("codex", "t-retry-fail")?.phase).toBe("offered");
+
+    await expect(
+      h.controller.control({ backend: "codex", threadId: "t-retry-fail", action: "retry-now" }),
+    ).rejects.toThrow(/busy/i);
+    expect(h.controller.readStatus("codex", "t-retry-fail")?.phase).toBe("offered");
+
+    mode = "throw";
+    await expect(
+      h.controller.control({ backend: "codex", threadId: "t-retry-fail", action: "retry-now" }),
+    ).rejects.toThrow("Model unavailable");
+    expect(h.controller.readStatus("codex", "t-retry-fail")?.phase).toBe("offered");
+
+    h.controller.dispose();
+  });
 });
