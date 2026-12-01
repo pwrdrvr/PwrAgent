@@ -710,7 +710,7 @@ type SidebarStackRead = {
   version?: string;
   expiresAt: number;
   rows: Map<string, SidebarStackRow>;
-  pending: boolean;
+  pending?: { epoch?: number; version: string; controller: AbortController };
   requestedAgain: boolean;
 };
 const sidebarStackReads = new WeakMap<DesktopBackendRegistry, {
@@ -767,23 +767,27 @@ export async function loadSidebarNavigationQueryIndex(
       if (!reusable) return local;
       reads.delete(reusable[0]);
     }
-    reads.set(backend, read = { rows: new Map(), expiresAt: 0, pending: false, requestedAgain: false });
+    reads.set(backend, read = { rows: new Map(), expiresAt: 0, requestedAgain: false });
   }
-  const current = read.epoch === epoch?.value && read.version === navigationIndexVersion(registry, overlay, false);
-  if (!current || read.expiresAt <= Date.now()) refreshSidebarStacks(read, registry, owner, live, backend, epoch);
+  const version = navigationIndexVersion(registry, overlay, false);
+  const current = read.epoch === epoch?.value && read.version === version;
+  if (!current || read.expiresAt <= Date.now()) refreshSidebarStacks(read, registry, owner, live, backend, overlay, version, epoch);
   return local;
 }
 
 function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRegistry,
-  owner: NavigationQueryIndex, live: LiveNavigationIndex, backend: AppServerBackendScope, epoch?: { value: number }): void {
+  owner: NavigationQueryIndex, live: LiveNavigationIndex, backend: AppServerBackendScope,
+  overlay: ReturnType<typeof getDesktopOverlayStore>, version: string, epoch?: { value: number }): void {
+  const startedEpoch = epoch?.value;
   if (read.pending) {
     read.requestedAgain = true;
+    // Equivalent readers share the pass. A newer generation already needs
+    // a replacement, so stop Git work whose results cannot be published.
+    if (read.pending.epoch !== startedEpoch || read.pending.version !== version) read.pending.controller.abort();
     return;
   }
-  read.pending = true;
-  const overlay = getDesktopOverlayStore();
-  const startedEpoch = epoch?.value;
-  const version = navigationIndexVersion(registry, overlay, false);
+  const controller = new AbortController();
+  read.pending = { epoch: startedEpoch, version, controller };
   const isCurrent = () => getDesktopOverlayStore() === overlay
     && startedEpoch === epoch?.value && version === navigationIndexVersion(registry, overlay, false);
   // Even candidate enumeration and reading attachments belong to the background refresh.
@@ -795,7 +799,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
         if (!row.stackMemberships) return row;
         const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
         return unadorned;
-      }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000), "sidebar");
+      }), registry, PR_METADATA_PRIORITY.background, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), "sidebar");
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
@@ -819,11 +823,15 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
         publishSidebarEnrichment(registry);
       }
     }).finally(() => {
-      read.pending = false;
+      read.pending = undefined;
       const requestedAgain = read.requestedAgain;
       read.requestedAgain = false;
       if (requestedAgain && getDesktopOverlayStore() === overlay && !isCurrent()) publishSidebarEnrichment(registry);
-    }).catch((error: unknown) => navigationQueryLog.warn("sidebar stack refresh failed", { error: String(error) }));
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted || error !== controller.signal.reason) {
+        navigationQueryLog.warn("sidebar stack refresh failed", { error: String(error) });
+      }
+    });
 }
 
 function navigationCheckoutPath(thread: AppServerThreadSummary): string | undefined {

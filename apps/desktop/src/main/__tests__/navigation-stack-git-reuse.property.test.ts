@@ -518,6 +518,91 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
+  it("stops checkout verification when a newer sidebar request supersedes an active pass", async () => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const reconciled = Promise.withResolvers<void>();
+    const enriched = Promise.withResolvers<void>();
+    const validating = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const retryNotified = Promise.withResolvers<void>();
+    let onEnrichment: () => void = enriched.resolve;
+    let replacement: Promise<NavigationQueryIndex> | undefined;
+    const passes: ReturnType<StackReader["read"]>[] = [];
+    const read = StackReader.prototype.read;
+    vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
+      const result = read.apply(this, args);
+      passes.push(result);
+      return result;
+    });
+    const canonicalize = fixture.registry.canonicalizeNavigationPullRequests;
+    let holdValidation = false;
+    vi.spyOn(fixture.registry, "canonicalizeNavigationPullRequests").mockImplementation(async (...args) => {
+      if (holdValidation && args[2] !== false) {
+        holdValidation = false;
+        validating.resolve();
+        await release.promise;
+      }
+      return await canonicalize.apply(fixture.registry, args);
+    });
+    const readSidebar = () => loadSidebarNavigationQueryIndex({
+      registry: fixture.registry, callerReason: "renderer-navigation-query", includeStacks: true,
+    });
+    fixture.registry.publishLocalEvent = async ({ notification }) => {
+      if (notification.method === "navigation/invalidated"
+        && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
+      if (notification.method === "navigation/sidebarEnrichment/updated") onEnrichment();
+    };
+    const dispatch = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    try {
+      // Leave one checkout without a reusable filesystem witness. Its live
+      // lookup must run in every useful observation, including the successor.
+      const admin = git(fixture.boundWorktree, "rev-parse", "--absolute-git-dir");
+      await writeFile(path.join(admin, "config.worktree"), "[core]\n");
+      if ((await readSidebar()).coverage?.state === "checking") {
+        await reconciled.promise;
+        await readSidebar();
+      }
+      await enriched.promise;
+      expect(passes).toHaveLength(1);
+      fixture.resetCounters();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + STACK_DETAIL_REUSE_MS + 1);
+
+      holdValidation = true;
+      await readSidebar();
+      await validating.promise;
+      const checkoutStarts = () => fixture.launches.filter(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar").length;
+      const started = checkoutStarts();
+      expect(started).toBeGreaterThan(0);
+
+      await fixture.overlayStore.markThreadSeen({ backend: "codex", threadId: "bound-parent", seenUpdatedAt: 2_000 });
+      await readSidebar();
+      onEnrichment = () => {
+        replacement ??= readSidebar();
+        retryNotified.resolve();
+      };
+      release.resolve();
+      await Promise.allSettled(passes);
+      // The old pass can no longer publish. It must stop before starting
+      // final checkout verification, with the current reader still served.
+      expect(checkoutStarts()).toBe(started);
+      await retryNotified.promise;
+      await replacement;
+      await dispatch();
+      expect(passes).toHaveLength(3);
+      expect((await passes[2]!).stacks).toHaveLength(1);
+      expect(checkoutStarts()).toBeGreaterThan(started);
+    } finally {
+      onEnrichment = () => {};
+      release.resolve();
+      await replacement;
+      await dispatch();
+      await Promise.allSettled(passes);
+      await dispatch();
+      await fixture.cleanup();
+    }
+  });
+
   it.each([
     { catalogCount: 2, label: "two warm catalogs" },
     { catalogCount: 16, label: "sixteen warm catalogs" },
