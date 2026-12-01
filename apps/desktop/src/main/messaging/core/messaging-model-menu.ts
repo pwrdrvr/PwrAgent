@@ -18,6 +18,7 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
   thread?: { model?: string };
   currentModelId?: string;
   menuValue?: MessagingJsonValue;
+  menuExtraValue?: Record<string, MessagingJsonValue>;
   menuActionId: string;
   selectActionId: string | ((model: T) => string);
   backAction: MessagingSurfaceAction;
@@ -42,7 +43,9 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
   const section = value.modelMenu === "other" && menu.other.length > 0
     ? "other"
     : group ? "provider" : "primary";
-  const pageValue = (pageIndex: number): MessagingJsonValue => ({
+  const withExtra = (payload: Record<string, MessagingJsonValue>): MessagingJsonValue =>
+    params.menuExtraValue ? { ...params.menuExtraValue, ...payload } : payload;
+  const pageValue = (pageIndex: number): MessagingJsonValue => withExtra({
     modelMenu: section,
     ...(group ? { providerId: group.providerId } : {}),
     pageIndex,
@@ -65,7 +68,7 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
         label: modelMenuOtherLabel(params.kind),
         fallbackText: "other",
         style: "secondary",
-        value: { modelMenu: "other" },
+        value: withExtra({ modelMenu: "other" }),
       });
     }
     for (const [index, provider] of menu.providerGroups.entries()) {
@@ -74,7 +77,7 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
         label: provider.label,
         fallbackText: provider.providerId,
         style: "secondary",
-        value: { modelMenu: "provider", providerId: provider.providerId },
+        value: withExtra({ modelMenu: "provider", providerId: provider.providerId }),
       });
     }
   }
@@ -84,7 +87,7 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
     fallbackText: "back",
     style: "secondary" as const,
     priority: 1,
-    value: { modelMenu: "primary" },
+    value: withExtra({ modelMenu: "primary" }),
   };
   const footer = [...(params.footerActions ?? []), backAction];
   const pageSizeFor = (navigationCount: number) => params.capabilityProfile

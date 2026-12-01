@@ -783,11 +783,19 @@ export function resolveModelSettingsFromOptions(
   if (backend === "codex" && providerId && models.length === 0) {
     return { model: settings.model, reasoningEffort: settings.reasoningEffort };
   }
-  if (backend === "claude" && settings.model && !models.some((model) => model.id === settings.model)) {
+  if (
+    (backend === "claude" || isAcpBackendId(backend))
+    && settings.model
+    && !models.some((model) => model.id === settings.model)
+  ) {
     // A saved explicit model can outlive this process's catalog or belong to
-    // the user's CLI configuration. Let the CLI validate it, never silently
-    // replace a resumed thread's model with a fallback alias.
-    return { model: settings.model, reasoningEffort: settings.reasoningEffort };
+    // the user's CLI configuration. Never silently replace an existing
+    // thread's explicit model with a fallback default.
+    return {
+      model: settings.model,
+      reasoningEffort: settings.reasoningEffort,
+      ...(isAcpBackendId(backend) ? { serviceTier: settings.serviceTier, fastMode: undefined } : {}),
+    };
   }
   if (models.length === 0 && isAcpBackendId(backend)) {
     return {

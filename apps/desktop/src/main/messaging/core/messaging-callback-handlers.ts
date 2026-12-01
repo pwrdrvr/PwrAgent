@@ -1810,6 +1810,24 @@ export class MessagingCallbackHandlers {
       await this.context.host().executeHandoff(binding, event);
       return;
     }
+    if (actionId === "status:model:recovery-set") {
+      await this.context.host().applyUnavailableModelSelection(binding, event);
+      return;
+    }
+    if (actionId === "status:model:recovery-cancel") {
+      await this.context.host().cancelUnavailableModelRecovery(binding, event);
+      return;
+    }
+    if (actionId === "status:model:recovery" || actionId.startsWith("status:model:recovery:")) {
+      const unavailableModel =
+        readStringValue(event.value, "unavailableModel")
+        ?? binding.preferences?.model
+        ?? "the selected model";
+      await this.context.host().presentUnavailableModelPicker(binding, event, unavailableModel, {
+        targetSurface: event.sourceSurface,
+      });
+      return;
+    }
     if (actionId === "status:model" || actionId.startsWith("status:model:")) {
       await this.context.host().presentModelPicker(binding, event);
       return;

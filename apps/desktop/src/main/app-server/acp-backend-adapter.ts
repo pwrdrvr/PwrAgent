@@ -2215,6 +2215,23 @@ export class AcpBackendAdapter {
     return match?.sessionId ?? protocolSessionId;
   }
 
+  /** Best-effort local cleanup when a newly started session fails setup before use. */
+  discardFailedSession(backendId: AcpBackendId, sessionId: string): void {
+    this.acpRolloutStore?.deleteSession?.(backendId, sessionId);
+    this.acpSessionStore?.deleteSession?.(backendId, sessionId);
+    this.setEnvironmentClient(backendId, sessionId);
+    const subAgentKey = `${backendId}:${sessionId}`;
+    const subAgentState = this.subAgentSessions.get(subAgentKey);
+    if (subAgentState?.flushTimer) {
+      clearTimeout(subAgentState.flushTimer);
+      subAgentState.flushTimer = undefined;
+    }
+    this.deleteSubAgentSession(subAgentKey);
+    if (usesMultiSlotAccess(backendId)) {
+      this.setMultiSlotSessionOwner(backendId, sessionId);
+    }
+  }
+
   deleteStoredSession(backendId: AcpBackendId, sessionId: string): void {
     if (!this.acpSessionStore?.deleteSession || !this.acpRolloutStore?.deleteSession) {
       throw new Error("This ACP provider does not support permanent PwrAgent history deletion.");

@@ -19,8 +19,11 @@ import type {
 import { MESSAGING_CALLBACK_HANDLE_TTL_MS } from "@pwragent/messaging-interface";
 import type {
   MessagingBindingRecord, MessagingCapabilityProfile, MessagingConfirmationIntent, MessagingDeliveryResult,
-  MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingPendingIntentRecord, MessagingSurfaceIntent,
+  MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingJsonValue, MessagingPendingIntentRecord,
+  MessagingSurfaceIntent, MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
+import { formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
+import { formatUnavailableModelRecoveryPrompt } from "@pwragent/shared/unavailable-model";
 import type { MessagingAccessControl } from "./messaging-access-control";
 import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
 import {
@@ -43,6 +46,7 @@ import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.
 import {
   buildStatusAcpRuntimeModePickerIntent, buildStatusModelPickerIntent, buildStatusPermissionsPickerIntent,
   buildStatusReasoningPickerIntent, buildStatusResponseModePickerIntent, buildStatusToolUpdateModePickerIntent,
+  buildUnavailableModelRecoveryPickerIntent,
   messagingToolUpdateModeChoices, nextMessagingStreamingResponseMode, resolveMessagingStreamingResponseMode,
   resolveMessagingToolUpdateMode,
 } from "./messaging-status-card.js";
@@ -110,6 +114,143 @@ export class MessagingThreadSettings {
         currentModelId,
         models,
         menuValue: event.kind === "callback" ? event.value : undefined,
+      }),
+      binding,
+      event,
+    );
+  }
+
+  async presentUnavailableModelPicker(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    unavailableModel: string,
+    options?: {
+      targetSurface?: MessagingSurfaceRef;
+      menuValue?: MessagingJsonValue;
+    },
+  ): Promise<void> {
+    const summary = await this.context.getBackendSummary(
+      binding.backend,
+      federationTargetForBinding(binding),
+    );
+    const providerLabel = summary?.label ?? binding.backend;
+    const models = summary?.launchpadOptions?.models ?? [];
+    if (models.length === 0) {
+      await this.context.deliver(
+        buildErrorIntent({
+          id: this.context.newIntentId("unavailable-model-no-choices"),
+          createdAt: this.context.now(),
+          title: "Model unavailable",
+          body: `${formatUnavailableModelRecoveryPrompt({
+            model: unavailableModel,
+            providerLabel,
+            hasContext: true,
+          })} No replacement models were reported; use /status to refresh.`,
+          recoverable: true,
+        }),
+        binding,
+        event,
+      );
+      return;
+    }
+
+    const intent = buildUnavailableModelRecoveryPickerIntent({
+      id: this.context.newIntentId("unavailable-model-picker"),
+      capabilityProfile: this.context.capabilityProfile,
+      binding,
+      createdAt: this.context.now(),
+      models,
+      menuValue: options?.menuValue ?? (event.kind === "callback" ? event.value : undefined),
+      providerLabel,
+      targetSurface: options?.targetSurface ?? (event.kind === "callback" ? event.sourceSurface : undefined),
+      unavailableModel,
+    });
+    const pendingIntent = await this.context.storePendingIntent(intent, binding, event);
+    const result = await this.context.deliver(intent, binding, event);
+    if (result.surface) {
+      await this.context.store.upsertPendingIntent({
+        ...pendingIntent,
+        surface: result.surface,
+      });
+    }
+  }
+
+  async applyUnavailableModelSelection(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    const model = readStringValue(event.value, "model");
+    if (!model) {
+      await this.context.deliverInvalidStatusSelection(event);
+      return;
+    }
+
+    const summary = await this.context.getBackendSummary(
+      binding.backend,
+      federationTargetForBinding(binding),
+    );
+    const models = summary?.launchpadOptions?.models ?? [];
+    const modelOption = models.find((candidate) => candidate.id === model);
+    if (summary && !modelOption) {
+      await this.presentUnavailableModelPicker(binding, event, model, {
+        targetSurface: event.sourceSurface,
+      });
+      return;
+    }
+
+    let updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, { model });
+    const settingsResponse = await this.context.backend.setThreadModelSettings?.({
+      backend: binding.backend,
+      federationTarget: federationTargetForBinding(binding),
+      threadId: binding.threadId,
+      model,
+      fastMode: updatedBinding.preferences?.fastMode,
+      serviceTier: updatedBinding.preferences?.serviceTier,
+    });
+    const reasoningEffort = settingsResponse?.reasoningEffort;
+    if (
+      settingsResponse
+      && reasoningEffort !== updatedBinding.preferences?.reasoningEffort
+    ) {
+      updatedBinding = await this.context.bindingService.updateBindingPreferences(updatedBinding, {
+        reasoningEffort,
+      });
+    }
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, updatedBinding);
+    const label = modelOption ? formatModelOptionLabel(modelOption) : model;
+    await this.context.deliver(
+      buildConfirmationIntent({
+        id: this.context.newIntentId("unavailable-model-updated"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        delivery: event.sourceSurface
+          ? { mode: "update", fallback: "present_new" }
+          : { mode: "present" },
+        targetSurface: event.sourceSurface,
+        title: "Model updated",
+        body: `Switched this thread to ${label}. Send your message again to continue.`,
+      }),
+      updatedBinding,
+      event,
+    );
+  }
+
+  async cancelUnavailableModelRecovery(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
+    await this.context.deliver(
+      buildConfirmationIntent({
+        id: this.context.newIntentId("unavailable-model-cancelled"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        delivery: event.sourceSurface
+          ? { mode: "update", fallback: "present_new" }
+          : { mode: "present" },
+        targetSurface: event.sourceSurface,
+        title: "Model unchanged",
+        body: "Kept the thread's current model. Choose an available model before sending another message.",
       }),
       binding,
       event,

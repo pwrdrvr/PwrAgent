@@ -367,6 +367,25 @@ export class ThreadModelSettings {
       };
     }
 
+    const catalogOptions = await this.host().getBackendLaunchpadOptions(
+      params.backend,
+      "settings-refresh",
+    );
+    const catalogModels = catalogOptions?.models ?? [];
+    if (
+      catalogModels.length > 0
+      && !catalogModels.some((candidate) => candidate.id === migration.model)
+    ) {
+      return {
+        backend: params.backend,
+        threadId: params.threadId,
+        status: "unavailable",
+        revision: migration.revision,
+        model: migration.model,
+        reasoningEffort: migration.reasoningEffort,
+      };
+    }
+
     const resolved = await this.host().resolveModelSettings(
       params.backend,
       {

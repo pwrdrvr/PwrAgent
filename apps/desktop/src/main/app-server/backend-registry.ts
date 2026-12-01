@@ -79,6 +79,7 @@ import { GET_CURRENT_TURN_INPUT_SOURCE } from "../agent-tools/current-turn-input
 import { SELF_STARTED_TURN_ENTRY_PREFIX } from "./thread-pending-wakes";
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
 import type { ThreadTodoMessageTarget } from "@pwragent/shared/contracts/thread-todos";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import { ClaudeBackend, ClaudeTurnActiveError } from "../claude/claude-backend";
 import {
   findAdvertisedAcpCompactCommand,
@@ -7384,23 +7385,47 @@ export class DesktopBackendRegistry {
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
     }));
     lease.bindSession(session.sessionId);
-    if (
-      this.usesSlashControlledAcpExecutionModes(params.backend) &&
-      params.executionMode !== "default"
-    ) {
-      await this.applyAcpThreadExecutionMode({
-        backend: params.backend,
-        threadId: session.sessionId,
-        executionMode: params.executionMode,
-      });
+    try {
+      if (
+        this.usesSlashControlledAcpExecutionModes(params.backend) &&
+        params.executionMode !== "default"
+      ) {
+        await this.applyAcpThreadExecutionMode({
+          backend: params.backend,
+          threadId: session.sessionId,
+          executionMode: params.executionMode,
+        });
+      }
+      await this.applyAcpRuntimeSelection(
+        params.backend,
+        client,
+        session.sessionId,
+        effectiveAcpRuntime,
+        params.reasoningEffort,
+      );
+    } catch (error) {
+      const requestedModel =
+        effectiveAcpRuntime?.currentModelId
+        ?? effectiveAcpRuntime?.configValues?.model;
+      const liveModels =
+        this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities?.models?.availableModels
+        ?? [];
+      await (client.deleteSession?.(session.sessionId) ?? client.closeSessionForArchive?.(session.sessionId))
+        ?.catch(() => undefined);
+      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+      if (
+        requestedModel
+        && liveModels.length > 0
+        && !liveModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: liveModels.map((model) => model.id),
+        }), { cause: error });
+      }
+      throw error;
     }
-    await this.applyAcpRuntimeSelection(
-      params.backend,
-      client,
-      session.sessionId,
-      effectiveAcpRuntime,
-      params.reasoningEffort,
-    );
     return {
       threadId: session.sessionId,
       executionMode: this.recordStartedAcpExecutionMode(
@@ -7566,6 +7591,18 @@ export class DesktopBackendRegistry {
     }
     const runtimeCapabilities =
       this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+    const liveModels = runtimeCapabilities?.models?.availableModels ?? [];
+    if (
+      params.model
+      && liveModels.length > 0
+      && !liveModels.some((model) => model.id === params.model)
+    ) {
+      throw new Error(formatUnavailableModelMessage({
+        backend: params.backend,
+        model: params.model,
+        availableModels: liveModels.map((model) => model.id),
+      }));
+    }
     const modelConfigOption =
       findAcpModelConfigOption(runtimeCapabilities);
     const thoughtLevelConfigOption =
@@ -13941,10 +13978,28 @@ export class DesktopBackendRegistry {
       const legacyReviewContextEntryIds = acpCompactTurn
         ? []
         : overlay?.pendingManagedReviewContextEntryIds ?? [];
+      const requestedModel = migrationApplied
+        ? overlay?.model
+        : params.model ?? overlay?.model;
+      if (requestedModel !== undefined) {
+        const launchpadOptions = await this.getBackendLaunchpadOptions(
+          params.backend,
+          "thread-start-defaults",
+        );
+        const availableModels = launchpadOptions?.models ?? [];
+        if (
+          availableModels.length > 0
+          && !availableModels.some((model) => model.id === requestedModel)
+        ) {
+          throw new Error(formatUnavailableModelMessage({
+            backend: params.backend,
+            model: requestedModel,
+            availableModels: availableModels.map((model) => model.id),
+          }));
+        }
+      }
       const modelSettings = await this.resolveModelSettings(params.backend, {
-        model: migrationApplied
-          ? overlay?.model
-          : params.model ?? overlay?.model,
+        model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
           : params.reasoningEffort ?? overlay?.reasoningEffort,

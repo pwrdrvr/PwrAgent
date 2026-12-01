@@ -8104,7 +8104,7 @@ describe("Composer", () => {
       thread={{ id: "invalid-model", source: "claude", title: "Fixture", titleSource: "explicit", model: "gpt-6.1-terra",
         linkedDirectories: [], inbox: { inInbox: false } }} skills={[]} />);
     expect(modelSettingsPill()).toHaveAttribute("data-model", "gpt-6.1-terra");
-    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra");
+    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra (unavailable)");
     openDropdown("Model");
     expect(screen.getByRole("option", { name: "Opus 5.5" })).toHaveAttribute("aria-selected", "false");
   });

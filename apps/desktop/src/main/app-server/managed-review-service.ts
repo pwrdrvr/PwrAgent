@@ -15,6 +15,7 @@ import { errorMessageFromTerminalNotification, turnIdFromTerminalNotification } 
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
@@ -163,7 +164,7 @@ type ReviewSubAgentCardPatch = Partial<
  * registry. Activity and review admission belong to context.turnState.
  */
 export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
-  "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getClient"
+  "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getBackendLaunchpadOptions" | "getClient"
   | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "readCodexDefaultModelsOnce"
   | "readDelegatedTurnAncestry" | "readThread" | "resolveCodexThreadExecutionModeForActiveTurn"
   | "readTurnCausalMessagingOrigin"
@@ -1834,6 +1835,23 @@ export class ManagedReviewService {
     settings: ModelSettings,
   ): Promise<ModelSettings> {
     if (backend !== "codex") {
+      if (isAcpBackendId(backend) && settings.model !== undefined) {
+        const launchpadOptions = await this.host().getBackendLaunchpadOptions(
+          backend,
+          "review-start",
+        );
+        const availableModels = launchpadOptions?.models ?? [];
+        if (
+          availableModels.length > 0
+          && !availableModels.some((model) => model.id === settings.model)
+        ) {
+          throw new Error(formatUnavailableModelMessage({
+            backend,
+            model: settings.model,
+            availableModels: availableModels.map((model) => model.id),
+          }));
+        }
+      }
       return await this.host().resolveModelSettings(backend, settings, "review-start");
     }
 

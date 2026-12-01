@@ -1,5 +1,6 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 
 type RequestedModelSettings = {
   model?: string;
@@ -21,7 +22,11 @@ export function assertThreadModelSettingsAvailable(
   const models = options?.models ?? [];
   const model = models.find((candidate) => candidate.id === (requested.model ?? resolvedModel));
   if (requested.model !== undefined && !model) {
-    throw new Error(`model="${requested.model}" is not available for backend="${backend}". Available models: ${models.map((candidate) => candidate.id).join(", ") || "none discovered; refresh the provider catalog and retry"}.`);
+    throw new Error(formatUnavailableModelMessage({
+      backend,
+      model: requested.model,
+      availableModels: models.map((candidate) => candidate.id),
+    }));
   }
   if (requested.reasoningEffort !== undefined) {
     const efforts = model?.supportsReasoning
