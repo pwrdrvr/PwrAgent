@@ -792,6 +792,7 @@ function permissionForTodoActionId(
     case "todo:config:placement":
     case "todo:config:set-placement":
     case "todo:dispatch:start_thread":
+    case "todo:reconcile:start_thread":
       return "thread.new";
     case "todo:dispatch:send_message":
       return "tools.thread_orchestration";
