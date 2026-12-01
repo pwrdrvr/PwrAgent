@@ -340,6 +340,50 @@ describe("useViewportTooltip", () => {
     expect(screen.getByRole("tooltip")).toBe(card);
   });
 
+  it.each(["pointer", "focus"] as const)(
+    "reads a trigger held by %s once per scroll and follows it while visible",
+    (heldBy) => {
+      mockAnchorRectangleFromLayout();
+      render(<PinnedCardFixture />);
+      const anchor = screen.getByRole("button", { name: "Stack" });
+      const lane = screen.getByTestId("lane");
+      lane.style.overflowY = "hidden";
+      let anchorTop = 80;
+      let laneBottom = 200;
+      const readAnchor = vi.fn(() =>
+        rectangle({ left: 20, top: anchorTop, width: 160, height: 26 }),
+      );
+      anchor.getBoundingClientRect = readAnchor;
+      lane.getBoundingClientRect = () => rectangle({ width: 300, height: laneBottom });
+      fireEvent.click(anchor);
+      if (heldBy === "focus") {
+        act(() => anchor.focus());
+      } else {
+        fireEvent.mouseMove(anchor, { clientX: 50, clientY: 95 });
+      }
+      const card = screen.getByRole("tooltip");
+      const initialTop = Number.parseFloat(card.style.top);
+
+      readAnchor.mockClear();
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(card.style.top).toBe(`${initialTop}px`);
+
+      readAnchor.mockClear();
+      anchorTop += 4;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("tooltip")).toBe(card);
+      expect(card.style.top).toBe(`${initialTop + 4}px`);
+
+      readAnchor.mockClear();
+      laneBottom = anchorTop;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    },
+  );
+
   it("keeps a tooltip open when an unrelated pane scrolls", () => {
     render(<TooltipFixture />);
 
