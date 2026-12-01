@@ -54266,12 +54266,15 @@ button.composer__subthread-source-parent:hover {
   display: inline-flex;
 }
 
+/* Scrolls inside the dropdown's max-height like every composer menu. It used
+   to set `overflow: visible`, so once the controls folded into ⋮ made it
+   taller than that cap, the rows past it spilled out of the box's bottom,
+   over the composer and off the window. */
 .composer-thread-options__menu {
   right: 0;
   left: auto;
   min-width: min(204px, calc(100vw - 32px));
   padding: 4px;
-  overflow: visible;
 }
 
 .composer-thread-options__menu--job-monitors {
