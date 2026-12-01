@@ -111,6 +111,8 @@ export type ClaudeDiscoveryContext = {
   gatewayUrl?: string;
 };
 
+type ClaudeGatewayPresentation = "grouped" | "sdk-order";
+
 /** Read initialization metadata without submitting a prompt or persisting a session. */
 export async function discoverClaudeModels(params: {
   executable: string;
@@ -147,7 +149,7 @@ export async function discoverClaudeModels(params: {
   const debugDirectory = mkdtempSync(path.join(os.tmpdir(), "pwragent-claude-models-"));
   const debugFile = path.join(debugDirectory, "claude-debug.log");
   let bootstrap: { outcome: ClaudeBootstrapOutcome; log: string } = { outcome: "none", log: "" };
-  let gatewayExplicitModelCount = 0;
+  let gatewayPresentation: ClaudeGatewayPresentation | undefined = gateway ? "sdk-order" : undefined;
   try {
     const models = await readClaudeMetadata({
       ...params,
@@ -168,12 +170,13 @@ export async function discoverClaudeModels(params: {
         if (params.signal?.aborted) return initial;
         const fresh = bootstrap.outcome === "changed" ? (await session.reinitialize()).models : initial;
         const catalog = fresh.length > 0 ? fresh : initial;
-        if (!gateway || !gatewayDiscoveryOn || !GATEWAY_CUSTOM_OPTION_COUNT.test(bootstrap.log)
-          || typeof session.applyFlagSettings !== "function") return catalog;
-        if (await hasClaudeUserModelPicker(env) || params.signal?.aborted) return catalog;
-        const extra = await readClaudeGatewayModelOptions(session, catalog, env.CLAUDE_CODE_DISABLE_1M_CONTEXT);
-        gatewayExplicitModelCount = extra.length;
-        return [...catalog, ...extra];
+        if (gateway && gatewayDiscoveryOn && GATEWAY_CUSTOM_OPTION_COUNT.test(bootstrap.log)
+          && typeof session.applyFlagSettings === "function"
+          && !(await hasClaudeUserModelPicker(env)) && !params.signal?.aborted
+          && (await acceptsClaudeGatewayPickerOverride(session, catalog))) {
+          gatewayPresentation = "grouped";
+        }
+        return catalog;
       },
       timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
       timeoutMs: 25_000,
@@ -181,7 +184,7 @@ export async function discoverClaudeModels(params: {
     if (models.length === 0) throw new Error("Claude returned no available models.");
     return claudeModelOptions(models, {
       source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome,
-      ...(gateway ? { gatewayExplicitModelCount } : {}),
+      gatewayPresentation,
     });
   } catch (error) {
     if (params.signal?.aborted) {
@@ -210,42 +213,22 @@ export async function discoverClaudeModels(params: {
   }
 }
 
-// Interactive gateway bootstrap omits recognized non-Fable model IDs.
-// Ask Claude Code for metadata on the public models in the current families.
-// Fable and custom routes already reach the catalog through discovery.
-const GATEWAY_EXPLICIT_MODELS = [
-  "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-  "claude-opus-4-6[1m]",
-  "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-6[1m]",
-  "claude-haiku-5-5", "claude-haiku-4-5-20251001",
-];
-
-async function readClaudeGatewayModelOptions(
-  session: Query, catalog: ModelInfo[], disable1mContext?: string,
-): Promise<ModelInfo[]> {
-  const selectableIds = new Set(catalog.map(({ value }) => value));
-  const representedIds = new Set(selectableIds);
-  for (const { value, resolvedModel } of catalog) {
-    if (value !== "default" && resolvedModel) representedIds.add(resolvedModel);
-  }
-  const standardContext = ["1", "true", "yes", "on"].includes(disable1mContext?.trim().toLowerCase() ?? "");
-  const missing = new Set(GATEWAY_EXPLICIT_MODELS.filter((id) => {
-    if (representedIds.has(id)) return false;
-    const standardId = id.replace(ONE_MILLION, "");
-    if (standardId === id) return true;
-    // A base model represented by an alias already carries the CLI's
-    // context choice. Only exact base/1M pairs fold in the picker.
-    return !standardContext && (!representedIds.has(standardId) || selectableIds.has(standardId));
-  }));
-  if (missing.size === 0) return [];
+async function acceptsClaudeGatewayPickerOverride(session: Query, catalog: ModelInfo[]): Promise<boolean> {
+  const row = catalog.find(({ value }) => value !== "default");
+  if (!row) return false;
+  const label = row.displayName === "PwrAgent gateway lineup check"
+    ? "PwrAgent gateway picker check"
+    : "PwrAgent gateway lineup check";
   try {
-    // This probe never runs a turn. Managed model restrictions and lineups
-    // take precedence over flag settings, so only use rows the CLI returns.
-    await session.applyFlagSettings({ modelPicker: { options: [...missing].map((model) => ({ model })) } });
-    return (await session.reinitialize()).models.filter(({ value }) => missing.delete(value));
+    // Managed lineups outrank transient flags. Relabel one existing row to
+    // check that precedence, then publish only the original catalog.
+    await session.applyFlagSettings({
+      modelPicker: { replaceBuiltInOptions: true, options: [{ model: row.value, label }] },
+    });
+    const { models } = await session.reinitialize();
+    return models.some((model) => model.value === row.value && model.displayName === label);
   } catch {
-    claudeModelLog.info("Claude Code could not read explicit gateway model options");
-    return [];
+    return false;
   }
 }
 
@@ -451,23 +434,26 @@ export function mergeClaudeContextVariants(catalog: ModelInfo[]): ModelInfo[] {
   return catalog.filter((model) => !dropped.has(model)).map((model) => replacement.get(model) ?? model);
 }
 
-/** Preserve the CLI's order and aliases; only older versions move to the submenu. */
+/** Keep curated lineups intact and group the newest versions in automatic catalogs. */
 export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   source: "discovery" | "session";
   cliVersion?: string;
   bootstrap?: ClaudeBootstrapOutcome;
-  gatewayExplicitModelCount?: number;
+  gatewayPresentation?: ClaudeGatewayPresentation;
 }): BackendModelOption[] {
+  const preserveSdkOrder = diagnostics?.gatewayPresentation === "sdk-order";
   const defaultModel = catalog.find((model) => model.value === "default");
-  const duplicateDefault = Boolean(defaultModel?.resolvedModel
+  const duplicateDefault = !preserveSdkOrder && Boolean(defaultModel?.resolvedModel
     && catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel));
   // Names resolve first, so a merged row takes its standard row's name
   // without the variant's "(1M context)".
-  const candidates = catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
-  const models = mergeClaudeContextVariants(candidates);
+  const candidates = preserveSdkOrder
+    ? catalog
+    : catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
+  const models = preserveSdkOrder ? candidates : mergeClaudeContextVariants(candidates);
   const newest = new Map<string, { model: ModelInfo; version: number[] }>();
   for (const model of models) {
-    const parsed = familyVersion(model);
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
     if (!parsed) continue;
     const current = newest.get(parsed.family);
     const difference = current
@@ -476,11 +462,11 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       : 1;
     if (difference > 0) newest.set(parsed.family, { model, version: parsed.version });
   }
-  const gateway = diagnostics?.gatewayExplicitModelCount !== undefined;
+  const gateway = diagnostics?.gatewayPresentation === "grouped";
   const gatewayPrimary: Array<BackendModelOption | undefined> = [];
   const options: BackendModelOption[] = [];
   for (const model of models) {
-    const parsed = familyVersion(model);
+    const parsed = preserveSdkOrder ? undefined : familyVersion(model);
     const gatewayFamilyIndex = gateway && parsed ? GATEWAY_PRIMARY_FAMILIES.indexOf(parsed.family) : -1;
     const other = (parsed && newest.get(parsed.family)?.model !== model)
       || (gateway && model.value !== "default" && gatewayFamilyIndex === -1);
@@ -507,7 +493,7 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       cliVersion: diagnostics.cliVersion,
       ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
       modelCount: catalog.length,
-      gatewayExplicitModelCount: diagnostics.gatewayExplicitModelCount,
+      gatewayPresentation: diagnostics.gatewayPresentation,
       pickerModelCount: options.length,
       otherModelCount: options.filter((option) => option.other).length,
       duplicateDefaultCount: catalog.length - candidates.length,
