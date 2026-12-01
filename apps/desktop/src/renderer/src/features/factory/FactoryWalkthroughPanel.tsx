@@ -71,6 +71,18 @@ export function FactoryWalkthroughPanel(props: {
   const canSquashMerge = Boolean(
     prNumber && prUrl && !current?.prDraft && (current?.prLifecycle === undefined || current?.prLifecycle === "open"),
   );
+  const hasConflict = run?.mergeableState === "conflicting" || run?.mergeableState === "dirty"
+    || pr?.localState?.mergeable === "conflicting";
+  const mergeReady = Boolean(canSquashMerge && current?.checksPassed && current?.reviewApproved && !hasConflict);
+  const mergeCaution = !canSquashMerge
+    ? undefined
+    : hasConflict
+      ? "Merge conflicts must be resolved before merging."
+      : !current?.checksPassed
+        ? current?.checksPending ? "Checks are still running on this commit." : "Required checks have not passed on this commit."
+        : !current?.reviewApproved
+          ? "Independent review or approval seats are not yet cleared."
+          : undefined;
   const canArmAutoMerge = Boolean(
     prNumber && prUrl && headOid && (current?.prLifecycle === undefined || current?.prLifecycle === "open") && !isClientAutoMergeArmed,
   );
@@ -240,9 +252,10 @@ export function FactoryWalkthroughPanel(props: {
                 Every action runs only when you dispatch it. Client auto-merge pins to commit{" "}
                 <code>{headOid ? headOid.slice(0, 7) : "unknown"}</code> and cancels automatically if a new push lands.
               </p>
+              {mergeCaution ? <p className="factory-warning">{mergeCaution}</p> : null}
               <div className="factory-actions">
                 <button
-                  className="button button--primary"
+                  className={mergeReady ? "button button--primary" : "button button--secondary"}
                   type="button"
                   disabled={props.busy || !canSquashMerge}
                   onClick={() => {

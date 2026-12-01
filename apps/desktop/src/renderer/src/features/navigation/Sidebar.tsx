@@ -377,7 +377,7 @@ function useRevealListChange<Args extends unknown[], Result>(
 
 import type { NavigationDirectoryDisclosure } from "../../lib/useNavigationDirectoryDisclosure";
 import { BrandLockup } from "../chrome/BrandLockup";
-import { sidebarPreparationItems, SidebarPreparationDialog } from "../factory/SidebarPreparationDialog";
+import { sidebarPrepareMenuSection, SidebarPreparationDialog, type PreparationItem } from "../factory/SidebarPreparationDialog";
 import { FactorySidebarButton } from "../factory/FactorySidebarButton";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 import { ProjectCheckoutsDialog } from "./ProjectCheckoutsDialog";
@@ -1308,7 +1308,7 @@ function SidebarContent(props: SidebarProps) {
   useEffect(() => {
     setRenamingRow(undefined);
   }, [props.browseMode]);
-  const [prepareItems, setPrepareItems] = useState<ReturnType<typeof sidebarPreparationItems>>();
+  const [prepareItems, setPrepareItems] = useState<PreparationItem[]>();
   const submitPreparation = getDesktopApi()?.submitThreadReply;
   const [lockDialog, setLockDialog] = useState<{
     thread: NavigationThreadSummary;
@@ -1317,41 +1317,15 @@ function SidebarContent(props: SidebarProps) {
   const onArchiveThread = props.onArchiveThread ?? (async () => undefined);
   const onRenameThread = props.onRenameThread ?? (async () => undefined);
   const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-  const profileMenuVisible =
-    profileMenuOpen
-    && !federationLabel
-    && Boolean(props.activeProfile)
-    && Boolean(props.profiles?.length);
-  const runtimeGitRefLabel = props.runtimeIdentity
-    ? formatRuntimeGitRef(props.runtimeIdentity)
-    : undefined;
-  const runtimeGitRefValue = props.runtimeIdentity
-    ? runtimeGitRefCopyValue(props.runtimeIdentity)
-    : undefined;
-  const currentActiveProfile = props.activeProfile
-    ? props.profiles?.find((profile) => profile.active)
-      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
-    : undefined;
-  const [startupActiveProfile, setStartupActiveProfile] =
-    useState<DesktopPwrAgentProfileSummary>();
-  useEffect(() => {
-    if (!startupActiveProfile && currentActiveProfile) {
-      setStartupActiveProfile(currentActiveProfile);
-    }
-  }, [currentActiveProfile, startupActiveProfile]);
-  const activeProfile = startupActiveProfile ?? currentActiveProfile;
-  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
-  const profileLabel = props.activeProfile
-    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
-    : undefined;
-  const profileTooltip = props.activeProfile
-    ? formatProfileIdentityTooltip({
-      activeProfile: props.activeProfile,
-      codexBackend,
-      profile: activeProfile,
-    })
-    : undefined;
+  const {
+    profileMenuOpen,
+    setProfileMenuOpen,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  } = useSidebarProfileIdentity(props, federationLabel);
   const attentionScope = props.browseMode === "attention" ? props.attentionScope : undefined;
   const lensResources = [...props.pagedNavigation?.resources.values() ?? []]
     .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
@@ -4426,73 +4400,27 @@ function SidebarContent(props: SidebarProps) {
         ) : null}
 
         {!federationLabel && (props.activeProfile || props.onOpenFactory) ? (
-          <div className="runtime-identity" aria-label="PwrAgent profile">
-            {props.activeProfile ? <ProfileIdentityButton
-              buttonRef={profileMenuTriggerRef}
-              hasMenu={Boolean(props.profiles?.length)}
-              label={profileLabel ?? `profile:${props.activeProfile}`}
-              menuOpen={profileMenuVisible}
-              tooltipText={profileTooltip}
-              onRefresh={props.onRefreshRateLimits}
-              onRequestAntigravityQuota={props.onRequestAntigravityQuota}
-              onToggle={(event) => {
-                // Stopped, so the other menus' outside-click listeners never
-                // see this click. Close them here instead.
-                event.stopPropagation();
-                setContextMenu(undefined);
-                setDirectoryContextMenu(undefined);
-                setDirectoryTargetMenu(undefined);
-                setProfileMenuOpen((open) => !open);
-              }}
-            /> : null}
-            {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
-            {profileMenuVisible && props.profiles ? (
-              <div
-                ref={profileMenuRef}
-                className="sidebar__menu sidebar__menu--profile"
-                role="menu"
-                // Every profile can be disabled at once: the only one is the
-                // current one, or this window cannot open another. Focus then
-                // lands on the menu, where Escape and Tab still work.
-                tabIndex={-1}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {/*
-                  The operator's Settings → Profiles order, minus the profiles
-                  switched out of the Profiles menu. The current profile stays,
-                  because this row is also where it says it is current.
-                */}
-                {props.profiles
-                  .filter((profile) => profile.showInMenu || profile.active)
-                  .map((profile) => (
-                    <button
-                      key={profile.name}
-                      className="sidebar__menu-item"
-                      disabled={profile.active || !props.onOpenProfile}
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        void props.onOpenProfile?.(profile.name);
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">
-                        {profile.displayName || profile.name}
-                      </span>
-                      <span className="sidebar__menu-item-detail">
-                        {profile.active
-                          ? profile.default
-                            ? "Current profile - startup default"
-                            : "Current profile"
-                          : profile.default
-                            ? "Startup default - open in new app instance"
-                            : "Open in new app instance"}
-                      </span>
-                    </button>
-                  ))}
-              </div>
-            ) : null}
-          </div>
+          <SidebarProfileIdentityStrip
+            activeProfile={props.activeProfile}
+            profiles={props.profiles}
+            profileLabel={profileLabel}
+            profileTooltip={profileTooltip}
+            profileMenuVisible={profileMenuVisible}
+            profileMenuRef={profileMenuRef}
+            profileMenuTriggerRef={profileMenuTriggerRef}
+            onOpenFactory={props.onOpenFactory}
+            onRefreshRateLimits={props.onRefreshRateLimits}
+            onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+            onOpenProfile={props.onOpenProfile}
+            onToggleMenu={(event) => {
+              event.stopPropagation();
+              setContextMenu(undefined);
+              setDirectoryContextMenu(undefined);
+              setDirectoryTargetMenu(undefined);
+              setProfileMenuOpen((open) => !open);
+            }}
+            onCloseMenu={() => setProfileMenuOpen(false)}
+          />
         ) : null}
 
         {/* The masthead error slot is gone. It rendered five unrelated
@@ -4858,17 +4786,16 @@ function SidebarContent(props: SidebarProps) {
               props.onThreadPlacementUndo?.(settled ? "settle" : "unsettle", undo);
             });
           };
-          const candidates = contextMenu && !federationTarget && submitPreparation
-            ? sidebarPreparationItems(contextMenuIsBulk ? contextMenuThreads : [contextMenu.thread], contextMenu.pullRequest?.url)
-            : [];
-          const prepareAction = candidates.length ? (
-            <div key="prepare-prs" className="thread-context-menu__section">
-              <button type="button" role="menuitem" onClick={() => {
+          const prepareAction = contextMenu && !federationTarget && submitPreparation
+            ? sidebarPrepareMenuSection(
+              contextMenuIsBulk ? contextMenuThreads : [contextMenu.thread],
+              contextMenu.pullRequest?.url,
+              (items) => {
                 setContextMenu(undefined);
-                setPrepareItems(candidates);
-              }}>Prepare for final merge…</button>
-            </div>
-          ) : null;
+                setPrepareItems(items);
+              },
+            )
+            : null;
           return (
             contextMenu ? (
               <div
@@ -6693,4 +6620,131 @@ function projectRemoteRepositories(
     }
   }
   return [...repositories.values()].slice(0, 6);
+}
+
+function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string) {
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuVisible =
+    profileMenuOpen
+    && !federationLabel
+    && Boolean(props.activeProfile)
+    && Boolean(props.profiles?.length);
+  const runtimeGitRefLabel = props.runtimeIdentity
+    ? formatRuntimeGitRef(props.runtimeIdentity)
+    : undefined;
+  const runtimeGitRefValue = props.runtimeIdentity
+    ? runtimeGitRefCopyValue(props.runtimeIdentity)
+    : undefined;
+  const currentActiveProfile = props.activeProfile
+    ? props.profiles?.find((profile) => profile.active)
+      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
+    : undefined;
+  const [startupActiveProfile, setStartupActiveProfile] =
+    useState<DesktopPwrAgentProfileSummary>();
+  useEffect(() => {
+    if (!startupActiveProfile && currentActiveProfile) {
+      setStartupActiveProfile(currentActiveProfile);
+    }
+  }, [currentActiveProfile, startupActiveProfile]);
+  const activeProfile = startupActiveProfile ?? currentActiveProfile;
+  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
+  const profileLabel = props.activeProfile
+    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
+    : undefined;
+  const profileTooltip = props.activeProfile
+    ? formatProfileIdentityTooltip({
+      activeProfile: props.activeProfile,
+      codexBackend,
+      profile: activeProfile,
+    })
+    : undefined;
+  return {
+    profileMenuOpen,
+    setProfileMenuOpen,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  };
+}
+
+function SidebarProfileIdentityStrip(props: {
+  activeProfile?: string;
+  profiles?: SidebarProps["profiles"];
+  profileLabel?: string;
+  profileTooltip?: string;
+  profileMenuVisible: boolean;
+  profileMenuRef: RefObject<HTMLDivElement | null>;
+  profileMenuTriggerRef: RefObject<HTMLButtonElement | null>;
+  onOpenFactory?: () => Promise<void>;
+  onRefreshRateLimits?: SidebarProps["onRefreshRateLimits"];
+  onRequestAntigravityQuota?: SidebarProps["onRequestAntigravityQuota"];
+  onOpenProfile?: SidebarProps["onOpenProfile"];
+  onToggleMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onCloseMenu: () => void;
+}) {
+  return (
+    <div className="runtime-identity" aria-label="PwrAgent profile">
+      {props.activeProfile ? (
+        <ProfileIdentityButton
+          buttonRef={props.profileMenuTriggerRef}
+          hasMenu={Boolean(props.profiles?.length)}
+          label={props.profileLabel ?? `profile:${props.activeProfile}`}
+          menuOpen={props.profileMenuVisible}
+          tooltipText={props.profileTooltip}
+          onRefresh={props.onRefreshRateLimits}
+          onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+          onToggle={props.onToggleMenu}
+        />
+      ) : null}
+      {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
+      {props.profileMenuVisible && props.profiles ? (
+        <div
+          ref={props.profileMenuRef}
+          className="sidebar__menu sidebar__menu--profile"
+          role="menu"
+          // Every profile can be disabled at once: the only one is the
+          // current one, or this window cannot open another. Focus then
+          // lands on the menu, where Escape and Tab still work.
+          tabIndex={-1}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {/*
+            The operator's Settings → Profiles order, minus the profiles
+            switched out of the Profiles menu. The current profile stays,
+            because this row is also where it says it is current.
+          */}
+          {props.profiles
+            .filter((profile) => profile.showInMenu || profile.active)
+            .map((profile) => (
+              <button
+                key={profile.name}
+                className="sidebar__menu-item"
+                disabled={profile.active || !props.onOpenProfile}
+                role="menuitem"
+                type="button"
+                onClick={() => {
+                  props.onCloseMenu();
+                  void props.onOpenProfile?.(profile.name);
+                }}
+              >
+                <span className="sidebar__menu-item-title">
+                  {profile.displayName || profile.name}
+                </span>
+                <span className="sidebar__menu-item-detail">
+                  {profile.active
+                    ? profile.default
+                      ? "Current profile - startup default"
+                      : "Current profile"
+                    : profile.default
+                      ? "Startup default - open in new app instance"
+                      : "Open in new app instance"}
+                </span>
+              </button>
+            ))}
+        </div>
+      ) : null}
+    </div>
+  );
 }

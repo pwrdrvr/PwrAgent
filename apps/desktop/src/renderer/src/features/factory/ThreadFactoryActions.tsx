@@ -5,11 +5,29 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { rollupPassedAtHead } from "./factory-board";
 import { rememberFactoryHandoff } from "./factory-handoffs";
-import { assessmentMessage, attachedPrProjectKey, canPrepareAttachedPr, preparationMessage } from "./prepare-for-merge";
+import {
+  assessmentMessage,
+  attachedPrProjectKey,
+  canPrepareAttachedPr,
+  formatFactoryError,
+  preparationMessage,
+} from "./prepare-for-merge";
 
-export function ThreadFactoryActions({ thread, pr, api }: { thread: NavigationThreadSummary; pr: PrSummary; api: DesktopApi }) {
+export function ThreadFactoryActions({
+  thread,
+  pr,
+  api,
+  onLayoutChange,
+}: {
+  thread: NavigationThreadSummary;
+  pr: PrSummary;
+  api: DesktopApi;
+  onLayoutChange?: () => void;
+}) {
   const [delivery, setDelivery] = useState<Partial<Record<"prepare" | "assess", string>>>({});
   const [inspection, setInspection] = useState<{ summary: string; reasons: string[] }>();
+  const [feedback, setFeedback] = useState("");
+  const [showNote, setShowNote] = useState(false);
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const projectKey = attachedPrProjectKey(thread, pr);
@@ -22,14 +40,21 @@ export function ThreadFactoryActions({ thread, pr, api }: { thread: NavigationTh
     setDelivery((previous) => ({ ...previous, [action]: "Sending…" }));
     setError("");
     try {
-      const text = action === "prepare" ? preparationMessage(pr.url) : assessmentMessage(pr.url);
+      const text = action === "prepare" ? preparationMessage(pr.url, feedback) : assessmentMessage(pr.url);
       const receipt = await api.submitThreadReply({ ...target, input: [{ type: "text", text }] });
-      void rememberFactoryHandoff(projectKey, pr, buildThreadUrl(target));
-      const message = receipt.queueStatus === "started" ? "Started in thread" : "Queued in thread";
+      const started = receipt.queueStatus === "started";
+      void rememberFactoryHandoff(projectKey, pr, buildThreadUrl(target), {
+        delivery: started ? "started" : "queued",
+        hasFeedback: action === "prepare" && Boolean(feedback.trim()),
+      });
+      const message = started ? "Started in thread" : "Queued in thread";
       setDelivery((previous) => ({ ...previous, [action]: message }));
+      if (action === "prepare") setShowNote(false);
+      onLayoutChange?.();
     } catch (cause) {
       setDelivery((previous) => ({ ...previous, [action]: undefined }));
-      setError(cause instanceof Error ? cause.message : "Could not send to thread");
+      setError(formatFactoryError(cause, "Could not send to thread."));
+      onLayoutChange?.();
     }
   }
 
@@ -71,8 +96,10 @@ export function ThreadFactoryActions({ thread, pr, api }: { thread: NavigationTh
         reasons.unshift(`Review evidence: ${evidence.review.replaceAll("_", " ")}.`);
       }
       setInspection({ summary, reasons });
+      onLayoutChange?.();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not read Factory evidence");
+      setError(formatFactoryError(cause, "Could not read Factory evidence."));
+      onLayoutChange?.();
     } finally {
       setReading(false);
     }
@@ -80,24 +107,76 @@ export function ThreadFactoryActions({ thread, pr, api }: { thread: NavigationTh
 
   return (
     <div className="thread-factory-actions" aria-label={`Factory actions for PR #${pr.number}`}>
+      <div className="thread-factory-actions__header">
+        <span className="thread-factory-actions__eyebrow">Factory · #{pr.number}</span>
+        {api.submitThreadReply && !thread.lock && !delivery.prepare ? (
+          <button
+            type="button"
+            className="thread-factory-actions__note-toggle"
+            aria-expanded={showNote}
+            onClick={() => {
+              setShowNote((value) => !value);
+              onLayoutChange?.();
+            }}
+          >
+            {showNote ? "Hide note" : feedback.trim() ? "Edit note" : "+ Feedback"}
+          </button>
+        ) : null}
+      </div>
+      {showNote && !delivery.prepare ? (
+        <input
+          className="settings-input thread-factory-actions__note"
+          aria-label={`Feedback for #${pr.number}`}
+          placeholder="Optional feedback for this PR…"
+          value={feedback}
+          onChange={(event) => setFeedback(event.target.value)}
+        />
+      ) : null}
       {api.submitThreadReply && !thread.lock ? (
-        <>
-          <button type="button" className="button button--secondary" disabled={Boolean(delivery.prepare)}
-            onClick={() => void dispatch("prepare")}>{delivery.prepare || `Prepare #${pr.number} for final merge`}</button>
-          <button type="button" className="button button--secondary" disabled={Boolean(delivery.assess)}
-            onClick={() => void dispatch("assess")}>{delivery.assess ? `Assessment · ${delivery.assess}` : "Request review & risk assessment"}</button>
-        </>
+        <div className="thread-factory-actions__primary">
+          <button
+            type="button"
+            className={delivery.prepare ? "button button--secondary thread-factory-actions__btn" : "button button--primary thread-factory-actions__btn"}
+            disabled={Boolean(delivery.prepare)}
+            onClick={() => void dispatch("prepare")}
+          >
+            {delivery.prepare || `Prepare #${pr.number} for final merge`}
+          </button>
+        </div>
       ) : null}
-      {api.readFactoryProject && projectKey ? (
-        <button type="button" className="button button--secondary" disabled={reading} onClick={() => void inspect()}>
-          {reading ? "Reading…" : "Inspect checks & risk"}
-        </button>
+      <div className="thread-factory-actions__secondary">
+        {api.submitThreadReply && !thread.lock ? (
+          <button
+            type="button"
+            className="button button--secondary thread-factory-actions__btn"
+            disabled={Boolean(delivery.assess)}
+            onClick={() => void dispatch("assess")}
+          >
+            {delivery.assess ? `Assessment · ${delivery.assess}` : "Request review & risk assessment"}
+          </button>
+        ) : null}
+        {api.readFactoryProject && projectKey ? (
+          <button
+            type="button"
+            className="button button--secondary thread-factory-actions__btn"
+            disabled={reading}
+            onClick={() => void inspect()}
+          >
+            {reading ? "Reading…" : "Inspect checks & risk"}
+          </button>
+        ) : null}
+      </div>
+      {inspection ? (
+        <div className="thread-factory-actions__status" role="status">
+          <div>{inspection.summary}</div>
+          {inspection.reasons.length ? (
+            <ul className="thread-factory-actions__reasons">
+              {inspection.reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
+          ) : null}
+        </div>
       ) : null}
-      {inspection ? <div role="status">
-        {inspection.summary}
-        {inspection.reasons.length ? <ul>{inspection.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul> : null}
-      </div> : null}
-      {error ? <div role="alert">{error}</div> : null}
+      {error ? <div className="thread-factory-actions__error" role="alert">{error}</div> : null}
     </div>
   );
 }

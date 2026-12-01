@@ -1469,9 +1469,11 @@ it("reads Factory evidence only on demand and sends preparation to the thread on
   expect(read).toHaveBeenCalledTimes(2);
   expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ projectKey: "dir1", selection: expect.objectContaining({ repositoryId: "R1", number: 7 }) }));
   expect(shown).toHaveTextContent("Head abc1234 · Checks pending");
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Verify edge case" } });
   await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
   expect(submit).toHaveBeenCalledWith({ backend: "codex", threadId: "factory-thread", input: [
-    { type: "text", text: expect.stringContaining("https://github.com/acme/orbit/pull/7") },
+    { type: "text", text: expect.stringContaining("Verify edge case") },
   ] });
   expect(shown).toHaveTextContent("Queued in thread");
   await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Request review & risk assessment" })); });

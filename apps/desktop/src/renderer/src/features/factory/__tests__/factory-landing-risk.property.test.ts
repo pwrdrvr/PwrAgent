@@ -151,4 +151,20 @@ describe("landingRisk", () => {
     expect(verification(inconclusive, true)).toMatchObject({ points: 1 });
     expect(verification({ ...EVIDENCE, revisionState: "absent" })).toMatchObject({ points: 3, reason: "GitHub did not confirm this head and base." });
   });
+
+  it("derives file and line totals from files when top-level counters are omitted without rendering NaN or undefined", () => {
+    const partialSummary = {
+      files: [
+        { path: "apps/desktop/src/main/queue.ts", additions: 40, deletions: 12 },
+        { path: "packages/sqlite-storage/src/migrations/0193.ts", additions: 24, deletions: 6 },
+      ],
+      truncated: false,
+      visualProof: false,
+    } as unknown as FactoryChangeSummary;
+    const risk = landingRisk(partialSummary, EVIDENCE, true);
+    const impact = risk.findings.find((finding) => finding.category === "impact");
+    expect(impact?.reason).toContain("2 files, 82 lines.");
+    expect(impact?.reason).not.toContain("NaN");
+    expect(impact?.reason).not.toContain("undefined");
+  });
 });

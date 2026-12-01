@@ -590,8 +590,13 @@ function SidebarThreadCardContent(props: {
       actions={(
         <>
           {!ownedElsewhere && props.facts.pr && api ? (
-            <ThreadFactoryActions key={JSON.stringify([threadKey, props.facts.pr.pr.url, props.facts.pr.pr.headSha, props.facts.pr.pr.baseSha])}
-              api={api} thread={thread} pr={props.facts.pr.pr} />
+            <ThreadFactoryActions
+              key={JSON.stringify([threadKey, props.facts.pr.pr.url, props.facts.pr.pr.headSha, props.facts.pr.pr.baseSha])}
+              api={api}
+              thread={thread}
+              pr={props.facts.pr.pr}
+              onLayoutChange={props.onLayoutChange}
+            />
           ) : null}
           <ThreadCardActions
             actions={actions}

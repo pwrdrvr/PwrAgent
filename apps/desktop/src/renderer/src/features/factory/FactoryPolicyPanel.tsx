@@ -1,6 +1,14 @@
+import { useState } from "react";
+import { copyText } from "../../lib/copy-text";
 import { openExternalUrl } from "../../lib/open-external-url";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import { formatRelativeTime } from "../navigation/thread-time";
+
+const SEMI_AUTO_SNIPPET = `[autopilot]
+mode = "semi_auto"
+daily_spend_usd = 60
+max_concurrent_runs = 3
+`;
 
 export function FactoryPolicyPanel(props: {
   snapshot: FactoryAutopilotProjectSnapshot;
@@ -8,6 +16,7 @@ export function FactoryPolicyPanel(props: {
   onBack: () => void;
 }) {
   const { policy, policyWarnings, observeSummary, observeEntries } = props.snapshot;
+  const [copied, setCopied] = useState(false);
   const shortOid = policy.source.commitOid.slice(0, 7);
 
   const branch = policy.source.ref.replace(/^refs\/(?:remotes\/origin|heads)\//, "");
@@ -16,7 +25,7 @@ export function FactoryPolicyPanel(props: {
     ? `${path}/edit/${encodeURIComponent(branch)}/.pwragent/factory.toml`
     : `${path}/new/${encodeURIComponent(branch)}?${new URLSearchParams({
       filename: ".pwragent/factory.toml",
-      value: '[autopilot]\nmode = "semi_auto"\n',
+      value: SEMI_AUTO_SNIPPET,
     })}`);
   return (
     <section className="factory-policy-panel" aria-label="Policy and observe ledger">
@@ -62,20 +71,40 @@ export function FactoryPolicyPanel(props: {
             </div>
           </dl>
           {setupUrl && policy.autopilot.mode !== "semi_auto" ? (
-            <div>
+            <div className="factory-policy-setup">
               <h4>Set up semi-auto</h4>
-              <p>You can prepare pull requests manually in any mode.</p>
-              <p>Set <code>mode = "semi_auto"</code> under <code>[autopilot]</code> in the repository policy.
-                After the change lands on {branch}, fetch the default branch in this checkout and refresh Factory.</p>
-              <button type="button" className="button button--secondary" onClick={() => openExternalUrl(setupUrl)}>
-                {policy.source.found ? "Edit policy on GitHub" : "Create semi-auto policy on GitHub"}
-              </button>
+              <p className="factory-context">
+                You can prepare pull requests manually in any mode. In <code>semi_auto</code>, Factory queues guided walkthroughs and tracks human approval seats within your daily spend cap — merges still wait for your explicit click.
+              </p>
+              <p className="factory-context">
+                Commit <code>mode = "semi_auto"</code> under <code>[autopilot]</code> in <code>.pwragent/factory.toml</code> on <code>{branch}</code>, then fetch the default branch in this checkout and refresh Factory.
+              </p>
+              <pre className="factory-toml-pre">{SEMI_AUTO_SNIPPET.trim()}</pre>
+              <div className="factory-actions">
+                <button type="button" className="button button--primary" onClick={() => openExternalUrl(setupUrl)}>
+                  {policy.source.found ? "Edit policy on GitHub" : "Create semi-auto policy on GitHub"}
+                </button>
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  onClick={() => {
+                    void copyText(SEMI_AUTO_SNIPPET).then(() => {
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1_500);
+                    }).catch(() => {});
+                  }}
+                >
+                  {copied ? "Copied TOML" : "Copy TOML"}
+                </button>
+              </div>
             </div>
           ) : null}
-          <h4>Always-human paths</h4>
-          <ul className="factory-sensitive">
-            {policy.seats.alwaysHuman.map((pattern) => <li key={pattern}>{pattern}</li>)}
-          </ul>
+          <div className="factory-policy-subsection">
+            <h4>Always-human paths</h4>
+            <ul className="factory-sensitive">
+              {policy.seats.alwaysHuman.map((pattern) => <li key={pattern}>{pattern}</li>)}
+            </ul>
+          </div>
           {policy.source.rawToml ? (
             <details className="factory-revisions-fold">
               <summary>Raw TOML</summary>

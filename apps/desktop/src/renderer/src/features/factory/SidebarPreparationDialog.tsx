@@ -2,6 +2,7 @@ import { useRef, type RefObject } from "react";
 import { isAppServerBackendKind, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { FactoryPreparation, type PreparationItem } from "./FactoryPreparation";
+export type { PreparationItem };
 import { attachedPrProjectKey, canPrepareAttachedPr, type SubmitPreparation } from "./prepare-for-merge";
 
 export function sidebarPreparationItems(threads: readonly NavigationThreadSummary[], prUrl?: string) {
@@ -28,6 +29,22 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
   return [...byPr.values()];
 }
 
+export function sidebarPrepareMenuSection(
+  threads: readonly NavigationThreadSummary[],
+  prUrl: string | undefined,
+  onSelect: (items: PreparationItem[]) => void,
+) {
+  const candidates = sidebarPreparationItems(threads, prUrl);
+  if (!candidates.length) return null;
+  return (
+    <div key="prepare-prs" className="thread-context-menu__section">
+      <button type="button" role="menuitem" onClick={() => onSelect(candidates)}>
+        {candidates.length > 1 ? `Prepare for final merge (${candidates.length} PRs)…` : "Prepare for final merge…"}
+      </button>
+    </div>
+  );
+}
+
 export function SidebarPreparationDialog(props: {
   items: PreparationItem[];
   submit: SubmitPreparation;
@@ -40,9 +57,14 @@ export function SidebarPreparationDialog(props: {
     <div className="pr-detach-warning-modal">
       <div ref={ref} className="pr-detach-warning-dialog sidebar-preparation-dialog"
         role="dialog" aria-modal="true" aria-labelledby="sidebar-preparation-title">
-        <h2 id="sidebar-preparation-title">Prepare for final merge</h2>
+        <div className="sidebar-preparation-dialog__header">
+          <h2 id="sidebar-preparation-title">Prepare for final merge</h2>
+          <span className="factory-context">{props.items.length} {props.items.length === 1 ? "PR" : "PRs"} selected</span>
+        </div>
         <FactoryPreparation items={props.items} submit={props.submit} preselected />
-        <div className="pr-detach-warning-dialog__actions"><button type="button" ref={closeRef} onClick={props.onClose}>Close</button></div>
+        <div className="pr-detach-warning-dialog__actions">
+          <button type="button" className="button button--secondary" ref={closeRef} onClick={props.onClose}>Close</button>
+        </div>
       </div>
     </div>
   );

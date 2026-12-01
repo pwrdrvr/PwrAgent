@@ -17,14 +17,15 @@ import type {
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
 import { SignalCount } from "../../components/SignalCount";
-import { useDesktopApi } from "../../lib/desktop-api";
+import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
-import { FactoryDecisionInbox } from "./FactoryDecisionInbox";
+import { FactoryDecisionInbox, filterProjectDecisionTodos } from "./FactoryDecisionInbox";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { factoryTaskStarter } from "./factory-start-task";
+import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
@@ -262,6 +263,8 @@ function FactoryBoard(props: {
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
   const [walkthroughQueue, setWalkthroughQueue] = useState<FactoryWalkthroughQueueId>();
   const [passedKeys, setPassedKeys] = useState<Set<string>>(() => new Set());
+  const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
+  const [openDecisionCount, setOpenDecisionCount] = useState(0);
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
   const project = props.projects.find((candidate) => candidate.key === projectKey);
@@ -400,6 +403,55 @@ function FactoryBoard(props: {
       window.removeEventListener("blur", blur);
     };
   }, [board, online, readScope, scope]);
+
+  useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
+
+  const listThreadTodos = api?.listThreadTodos;
+  const onThreadTodosChanged = api?.onThreadTodosChanged;
+  const projectHandoffs = useMemo(
+    () => (projectKey ? handoffs.filter((item) => item.projectKey === projectKey) : []),
+    [handoffs, projectKey],
+  );
+  const preparedPrUrls = useMemo(
+    () => new Set(projectHandoffs.filter((item) => item.prUrl).map((item) => item.prUrl.toLowerCase())),
+    [projectHandoffs],
+  );
+
+  const projectHandoffsRef = useRef(projectHandoffs);
+  projectHandoffsRef.current = projectHandoffs;
+  const [rawOpenTodos, setRawOpenTodos] = useState<Awaited<ReturnType<NonNullable<DesktopApi["listThreadTodos"]>>>["todos"]>();
+
+  useEffect(() => {
+    if (!listThreadTodos || !projectKey) {
+      setRawOpenTodos(undefined);
+      return;
+    }
+    let active = true;
+    const requestedKey = projectKey;
+    const refreshCount = () => {
+      void listThreadTodos({ status: "open" }).then((result) => {
+        if (!active || activeProjectKeyRef.current !== requestedKey) return;
+        setRawOpenTodos(result.todos);
+      }, () => {});
+    };
+    refreshCount();
+    const dispose = onThreadTodosChanged?.(refreshCount);
+    window.addEventListener("focus", refreshCount);
+    return () => {
+      active = false;
+      dispose?.();
+      window.removeEventListener("focus", refreshCount);
+    };
+  }, [listThreadTodos, onThreadTodosChanged, projectKey]);
+
+  useEffect(() => {
+    if (!projectKey || !rawOpenTodos) {
+      setOpenDecisionCount(0);
+      return;
+    }
+    const matched = filterProjectDecisionTodos(rawOpenTodos, projectKey, projectHandoffsRef.current);
+    setOpenDecisionCount(matched?.length ?? 0);
+  }, [projectHandoffs, projectKey, rawOpenTodos]);
 
   const runsForProject = useMemo(
     () => (autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
@@ -695,6 +747,9 @@ function FactoryBoard(props: {
               busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
+              projectKey={projectKey}
+              submitPreparation={props.submit}
+              taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={(runId) => void runAutopilotAction({ action: "pause", projectKey, runId })}
               onResumeRun={(runId) => void runAutopilotAction({ action: "resume", projectKey, runId })}
               onTakeOverRun={(runId) => void runAutopilotAction({ action: "take_over", projectKey, runId })}
@@ -736,16 +791,36 @@ function FactoryBoard(props: {
               <>
                 <div className="factory-task-bar" role="group" aria-label="Project actions">
                   {props.submit && board?.scope.projectKey === projectKey && board?.inventory?.pullRequests.length ? (
-                    <button type="button" className="button button--primary" aria-expanded={task === "prepare"}
-                      onClick={() => toggleTask("prepare")}>Prepare pull requests</button>
+                    <button
+                      type="button"
+                      className={task === "prepare" || !task ? "button button--primary" : "button button--secondary"}
+                      aria-expanded={task === "prepare"}
+                      onClick={() => toggleTask("prepare")}
+                    >
+                      Prepare pull requests
+                    </button>
                   ) : null}
                   {api.listThreadTodos ? (
-                    <button type="button" className="button button--secondary" aria-expanded={task === "decisions"}
-                      onClick={() => toggleTask("decisions")}>Project to-dos</button>
+                    <button
+                      type="button"
+                      className={task === "decisions" ? "button button--primary" : "button button--secondary"}
+                      data-hot={openDecisionCount > 0 && task !== "decisions" ? "true" : undefined}
+                      aria-expanded={task === "decisions"}
+                      onClick={() => toggleTask("decisions")}
+                    >
+                      Project to-dos
+                      {openDecisionCount > 0 ? <>{" "}<span className="factory-filter-count">{openDecisionCount}</span></> : null}
+                    </button>
                   ) : null}
                   {canStart && props.submit ? (
-                    <button type="button" className="button button--secondary" aria-expanded={task === "brief"}
-                      onClick={() => toggleTask("brief")}>Start a project brief</button>
+                    <button
+                      type="button"
+                      className={task === "brief" ? "button button--primary" : "button button--secondary"}
+                      aria-expanded={task === "brief"}
+                      onClick={() => toggleTask("brief")}
+                    >
+                      Start a project brief
+                    </button>
                   ) : null}
                   {setupSemiAuto ? (
                     <button type="button" className="button button--secondary" onClick={setupSemiAuto}>Set up semi-auto</button>
@@ -753,28 +828,38 @@ function FactoryBoard(props: {
                 </div>
                 {props.submit && board?.scope.projectKey === projectKey && board?.inventory ? (
                   <div hidden={task !== "prepare"}>
-                    <FactoryPreparation key={project.key} items={preparationItems} submit={props.submit}
-                      starter={canStart ? () => factoryTaskStarter(api, project) : undefined} openThread={props.openThread} />
+                    <FactoryPreparation
+                      key={project.key}
+                      items={preparationItems}
+                      submit={props.submit}
+                      starter={canStart ? () => factoryTaskStarter(api, project) : undefined}
+                      openThread={props.openThread}
+                      onOpenDecisions={api.listThreadTodos ? () => setTask("decisions") : undefined}
+                    />
                   </div>
                 ) : null}
                 {task === "decisions" && api.listThreadTodos ? (
-                  <FactoryDecisionInbox key={project.key} projectKey={project.key} list={api.listThreadTodos} openThread={props.openThread} />
+                  <FactoryDecisionInbox
+                    key={project.key}
+                    projectKey={project.key}
+                    rows={rows}
+                    list={api.listThreadTodos}
+                    runAction={api.runThreadTodoAction}
+                    resolveTodo={api.resolveThreadTodo}
+                    onTodosChanged={api.onThreadTodosChanged}
+                    onCountChange={setOpenDecisionCount}
+                    openThread={props.openThread}
+                  />
                 ) : null}
                 <div hidden={task !== "brief"}>
-                  <FactoryProjectBrief key={project.key} project={project} api={api} />
+                  <FactoryProjectBrief
+                    key={project.key}
+                    project={project}
+                    api={api}
+                    onOpenDecisions={api.listThreadTodos ? () => setTask("decisions") : undefined}
+                  />
                 </div>
               </>
-            ) : null}
-            {scope && !task ? (
-              <details className="factory-scope">
-                <summary>Read a local branch</summary>
-                <FactoryBranchForm scope={scope} busy={pending}
-                  observedRepository={board && repositoryId ? { scope: board.scope, id: repositoryId } : undefined}
-                  onRead={(branchScope, candidate) => {
-                    setSelection(undefined);
-                    void readScope(branchScope, candidate);
-                  }} />
-              </details>
             ) : null}
 
             {board?.inventory?.truncated && (!task || task === "prepare") ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
@@ -831,7 +916,13 @@ function FactoryBoard(props: {
                   </div>
                 ) : null}
                 {viewMode === "kanban" ? (
-                  <FactoryKanbanView key={projectKey ?? "none"} rows={rows} selectedKey={selected?.key} onSelect={select} />
+                  <FactoryKanbanView
+                    key={projectKey ?? "none"}
+                    rows={rows}
+                    selectedKey={selected?.key}
+                    preparedPrUrls={preparedPrUrls}
+                    onSelect={select}
+                  />
                 ) : (
                   <>
                     <div className="factory-filters" role="group" aria-label="Show lanes">
@@ -853,6 +944,17 @@ function FactoryBoard(props: {
                 )}
               </>
             ) : null}
+            {scope && !task ? (
+              <details className="factory-scope">
+                <summary>Read a local branch</summary>
+                <FactoryBranchForm scope={scope} busy={pending}
+                  observedRepository={board && repositoryId ? { scope: board.scope, id: repositoryId } : undefined}
+                  onRead={(branchScope, candidate) => {
+                    setSelection(undefined);
+                    void readScope(branchScope, candidate);
+                  }} />
+              </details>
+            ) : null}
           </section>
           {selected ? (
             <FactoryDecisionDrawer key={selection?.key} row={selected}
@@ -864,6 +966,9 @@ function FactoryBoard(props: {
               busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
               drawerRef={drawerRef} titleRef={titleRef} onClose={close}
               openThread={props.openThread}
+              projectKey={projectKey}
+              submitPreparation={props.submit}
+              taskStarter={canStart && api && project ? () => factoryTaskStarter(api, project) : undefined}
               onPauseRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "pause", projectKey, runId }) : undefined}
               onResumeRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "resume", projectKey, runId }) : undefined}
               onTakeOverRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "take_over", projectKey, runId }) : undefined}

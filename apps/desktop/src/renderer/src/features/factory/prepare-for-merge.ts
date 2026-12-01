@@ -38,6 +38,12 @@ export function assessmentMessage(prUrl: string) {
   ].join("\n\n");
 }
 
+export function formatFactoryError(cause: unknown, fallback: string): string {
+  const raw = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+  const stripped = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+  return stripped || fallback;
+}
+
 export function prepareForFinalMerge(
   submit: SubmitPreparation,
   target: Pick<SubmitThreadReplyRequest, "backend" | "threadId" | "federationTarget">,

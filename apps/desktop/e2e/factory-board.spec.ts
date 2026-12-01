@@ -46,7 +46,8 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     },
   });
   try {
-    await app.window.getByRole("button", { name: /Replay smoke thread/i }).first().hover({ timeout: 5_000 });
+    await expect(app.window.getByText("The replay harness is live.").last()).toBeVisible({ timeout: 10_000 });
+    await app.window.locator(".thread-row-shell").first().hover({ position: { x: 40, y: 12 }, timeout: 5_000 });
     const assessment = app.window.getByRole("button", { name: "Request review & risk assessment" });
     await expect(assessment).toBeVisible();
     await expect(app.window.getByRole("button", { name: "Inspect checks & risk" })).toBeVisible();
