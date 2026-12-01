@@ -40,6 +40,8 @@ export function registerGrokSetupIpc(options: {
     resolveEnv: () => Promise<NodeJS.ProcessEnv>;
     /** Store the confirmed version and update status on the Grok record. */
     record: (target: ExternalGrokTarget, result: Extract<GrokCliUserUpdateResult, { ok: true }>) => void;
+    /** Tell every window the stored status changed, so none keeps the offer. */
+    notifyUpdated?: () => void;
     plan?: (command: string, env: NodeJS.ProcessEnv) => Promise<GrokCliUpdateInvocationPlan>;
     run?: (params: Parameters<typeof runGrokCliUserUpdate>[0]) => Promise<GrokCliUserUpdateResult>;
   };
@@ -113,6 +115,7 @@ export function registerGrokSetupIpc(options: {
       // confirmed status last: discovery carries the old one forward.
       await options.refresh(true).catch(() => undefined);
       external.record(planned.target, result);
+      external.notifyUpdated?.();
       return {
         ok: true,
         runtime: { status: "installed", runtime: { command: planned.target.command, version: result.version } },

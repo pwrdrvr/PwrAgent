@@ -43,7 +43,12 @@ export function GrokCliUpdateNotice(props: {
   // run of it from this notice.
   const [externalPlan, setExternalPlan] = useState<GrokExternalUpdatePlan>();
   const [externalUpdating, setExternalUpdating] = useState(false);
-  const [externalError, setExternalError] = useState<string>();
+  // Keyed by the offered version: a failure belongs under the offer it was
+  // for, not under a newer one no run has tried.
+  const [externalError, setExternalError] = useState<{ latestVersion: string; message: string }>();
+  // Set before the first await, so a second click before the toast re-renders
+  // does not send a second request whose refusal would end the progress.
+  const externalInFlight = useRef(false);
   const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
 
   // Evaluations overlap (launch, discovery refreshes, a finished install), and
@@ -144,18 +149,20 @@ export function GrokCliUpdateNotice(props: {
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, [desktopApi]);
 
-  const updateExternal = useCallback(async () => {
+  const updateExternal = useCallback(async (latestVersion: string) => {
     const request = desktopApi?.grokSetup;
-    if (!request) return;
+    if (!request || externalInFlight.current) return;
+    externalInFlight.current = true;
     setExternalUpdating(true);
     setExternalError(undefined);
     const result = await request({ action: "update-external" }).catch(() => ({
       ok: false as const,
       message: "Could not run grok update. Try again or update it from x.ai/build.",
     }));
+    externalInFlight.current = false;
     setExternalUpdating(false);
     if (!result.ok) {
-      setExternalError(result.message);
+      setExternalError({ latestVersion, message: result.message });
       return;
     }
     if (result.runtime?.status === "installed") setInstalledVersion(result.runtime.runtime.version);
@@ -228,8 +235,13 @@ export function GrokCliUpdateNotice(props: {
             externalUpdate: {
               plan: externalPlan,
               running: externalUpdating,
-              error: externalError,
-              onUpdate: () => void updateExternal(),
+              error: externalError?.latestVersion === entry?.update?.latestVersion
+                ? externalError?.message
+                : undefined,
+              onUpdate: () => {
+                const latestVersion = entry?.update?.latestVersion;
+                if (latestVersion) void updateExternal(latestVersion);
+              },
               onCopyCommand: (command: string) => {
                 void copyText(command, desktopApi);
               },

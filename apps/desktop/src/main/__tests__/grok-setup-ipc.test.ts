@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import type { GrokSetupRequest, GrokSetupResult } from "../../shared/grok-setup";
@@ -97,6 +98,36 @@ it("runs grok update once, refreshes discovery, then stores the confirmed status
   }
 });
 
+// Caught: only the window that pressed Update re-read Grok's status, so every
+// other window kept offering the update that had just been installed.
+it("tells every window once the confirmed status is stored", async () => {
+  const order: string[] = [];
+  const dispose = registerGrokSetupIpc({
+    refresh: async () => {
+      order.push("refresh");
+    },
+    externalUpdate: {
+      readTarget: () => target,
+      resolveEnv: async () => ({}),
+      record: () => {
+        order.push("record");
+      },
+      notifyUpdated: () => {
+        order.push("notify");
+      },
+      plan: async () => runnable,
+      run: async () => succeeded,
+    },
+  });
+  try {
+    const call = mock.handle.mock.calls.at(-1)![1];
+    await expect(call(owner(), { action: "update-external" })).resolves.toMatchObject({ ok: true });
+    expect(order).toEqual(["refresh", "record", "notify"]);
+  } finally {
+    dispose();
+  }
+});
+
 it("stores nothing and refreshes nothing when the update fails", async () => {
   const refresh = vi.fn(async () => undefined);
   const record = vi.fn();
@@ -148,4 +179,87 @@ it("refuses a Federation viewer and reports nothing without an xAI Grok", async 
   } finally {
     dispose();
   }
+});
+
+/*
+ * Model: presses of Update, Install and reads arrive in any order from any
+ * window while installers and refreshes settle in any order. Promises:
+ * at most one installer (vendor or managed) runs at a time; a stored status
+ * follows its own run's refresh; a failed run stores nothing; a press is
+ * reported successful only when its own run succeeded.
+ */
+type Press = { kind: "update" | "install" | "read"; runOk: boolean };
+const press: fc.Arbitrary<Press> = fc.record({
+  kind: fc.constantFrom("update" as const, "install" as const, "read" as const),
+  runOk: fc.boolean(),
+});
+
+async function replayPresses(scheduler: fc.Scheduler, presses: Press[]) {
+  const managed = await import("../acp/grok-managed-runtime");
+  let active = 0;
+  let maxActive = 0;
+  const events: string[] = [];
+  const enter = async <T>(label: string, settle: () => Promise<T>): Promise<T> => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    events.push(`start:${label}`);
+    try {
+      return await scheduler.schedule(settle(), label);
+    } finally {
+      active -= 1;
+      events.push(`end:${label}`);
+    }
+  };
+  vi.mocked(managed.installManagedGrokRuntime).mockImplementation(async () =>
+    await enter("install", async () => ({ command: "/managed/grok", version: "1.0.96" })));
+  vi.mocked(managed.readManagedGrokStatus).mockResolvedValue({ status: "not-installed" });
+  let runIndex = 0;
+  const dispose = registerGrokSetupIpc({
+    refresh: async () => {
+      events.push("refresh");
+      await scheduler.schedule(Promise.resolve(), "refresh");
+    },
+    externalUpdate: {
+      readTarget: () => target,
+      resolveEnv: async () => await scheduler.schedule(Promise.resolve({}), "env"),
+      record: (_target, result) => {
+        events.push(`record:${result.version}`);
+      },
+      plan: async () => runnable,
+      run: async () => {
+        const index = runIndex++;
+        return await enter(`update${index}`, async () => presses.filter((p) => p.kind === "update")[index]?.runOk
+          ? succeeded
+          : { ok: false as const, message: "grok update exited with code 1." });
+      },
+    },
+  });
+  try {
+    const call = mock.handle.mock.calls.at(-1)![1];
+    const results = presses.map((entry) => scheduler.schedule(Promise.resolve(), `press:${entry.kind}`)
+      .then(async () => await call(owner(), {
+        action: entry.kind === "update" ? "update-external" : entry.kind === "install" ? "install" : "read-external-update",
+      })));
+    await scheduler.waitFor(Promise.allSettled(results));
+    const settled = await Promise.all(results);
+    expect({ maxActive, events }).toEqual({ maxActive: maxActive > 0 ? 1 : 0, events });
+    // Every record follows a refresh that came after its own run ended.
+    events.forEach((event, at) => {
+      if (!event.startsWith("record:")) return;
+      expect(events.slice(0, at).lastIndexOf("refresh"))
+        .toBeGreaterThan(events.slice(0, at).findLastIndex((e) => e.startsWith("end:update")));
+    });
+    const okUpdates = settled.filter((result, index) => presses[index]!.kind === "update" && result.ok).length;
+    expect(events.filter((event) => event.startsWith("record:"))).toHaveLength(okUpdates);
+  } finally {
+    dispose();
+  }
+}
+
+it("never overlaps installers and stores only confirmed runs", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.scheduler(),
+    fc.array(press, { minLength: 1, maxLength: 6 }),
+    replayPresses,
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
 });

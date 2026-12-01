@@ -1926,6 +1926,17 @@ export function registerSettingsIpcHandlers(
           updateCommand: target.command,
         });
       },
+      // The event the ACP adapter raises after its own update check; every
+      // window's Grok notice re-reads on it.
+      notifyUpdated: () => {
+        void getDesktopBackendRegistry().publishLocalEvent({
+          backend: "acp:grok",
+          notification: {
+            method: "backend/acpUpdateStatus/updated",
+            params: { backend: "acp:grok" },
+          },
+        }).catch(() => undefined);
+      },
     },
   });
   recentAcpRefreshes.clear();

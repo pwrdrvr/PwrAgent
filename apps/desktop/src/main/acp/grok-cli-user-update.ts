@@ -1,5 +1,6 @@
 import { access, realpath } from "node:fs/promises";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { AcpAgentUpdateStatus } from "@pwragent/shared/contracts/backend";
 import type { GrokExternalUpdatePlan } from "../../shared/grok-setup";
 import {
@@ -60,7 +61,9 @@ export async function planGrokCliUpdate(params: {
   if (normalized.some((candidate) => candidate.includes("/nix/store/"))) {
     return { canRunUpdate: false, manager: "nix" };
   }
-  if (normalized.some((candidate) => /\/mise\/installs\//u.test(candidate))) {
+  // A mise shim is a link to the mise binary, which picks the tool; only the
+  // launched path shows it.
+  if (normalized.some((candidate) => /\/mise\/(?:installs|shims)\//u.test(candidate))) {
     return { canRunUpdate: false, manager: "mise", upgradeCommand: "mise upgrade grok" };
   }
   const cask = /\/Caskroom\/([^/]+)\//u.exec(normalized[1] ?? "")?.[1];
@@ -73,6 +76,9 @@ export async function planGrokCliUpdate(params: {
   // beside it), and only the install script creates `downloads`; pin that
   // home so an inherited GROK_HOME cannot send the update elsewhere.
   const name = paths.basename(params.realCommand).toLowerCase();
+  // Some other launcher (a version manager's shim, a wrapper) owns a file not
+  // named for Grok, and `grok update` would install beside it.
+  if (!name.startsWith("grok")) return { canRunUpdate: false };
   const installDir = paths.dirname(params.realCommand);
   const installDirName = paths.basename(installDir).toLowerCase();
   const home = paths.dirname(installDir);
@@ -141,6 +147,9 @@ export async function runGrokCliUserUpdate(params: {
       message: `grok update ${status}.${lastLine ? ` ${lastLine}` : ""}`,
     };
   }
+  // The version the offer was made against: the check's own reading when
+  // there is one, since discovery may not have recorded a version.
+  const before = target.record.update?.currentVersion ?? target.record.version;
   const check = params.check ?? checkGrokCliUpdate;
   const update = await check(target.command, {
     installedVersion: target.record.version,
@@ -151,7 +160,10 @@ export async function runGrokCliUserUpdate(params: {
       message: `grok update finished, but Grok's version check failed: ${update.error ?? "unknown error"}`,
     };
   }
-  if (update.currentVersion === target.record.version && update.status === "available") {
+  // `grok update` installs the channel's newest release and never goes back,
+  // so a version that moved is a version that updated. Compared as strings:
+  // alpha-channel versions carry a prerelease tag.
+  if (update.status === "available" && (before === undefined || update.currentVersion === before)) {
     return {
       ok: false,
       message: `grok update finished, but Grok is still ${update.currentVersion}.`,
@@ -161,9 +173,8 @@ export async function runGrokCliUserUpdate(params: {
 }
 
 function lastOutputLine(output: string): string | undefined {
-  const lines = output
-    // Strip terminal escapes a CLI may print even with NO_COLOR.
-    .replace(/\u001b\[[0-9;]*[A-Za-z]/gu, "")
+  // Strip terminal escapes a CLI may print even with NO_COLOR.
+  const lines = stripVTControlCharacters(output)
     .split(/\r?\n|\r/u)
     .map((line) => line.trim())
     .filter(Boolean);
