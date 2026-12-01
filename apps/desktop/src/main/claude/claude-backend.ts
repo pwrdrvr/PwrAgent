@@ -72,7 +72,7 @@ import {
 } from "./claude-permissions";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
-import { claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus } from "./claude-models";
+import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
 import {
   CLAUDE_TERMINAL_COMMANDS_SEED,
   isClaudeCompactCommandAvailable,
@@ -543,6 +543,10 @@ type LiveUsageRefresh = {
 /** What a live session was launched with, compared when a turn reuses it. */
 type ClaudeSessionConfig = {
   model?: string;
+  /** Exact model ID sent to Claude Code (native-1M variants strip `[1m]` on the wire). */
+  wireModel?: string;
+  /** Process-level 1M vs 200k mode (`CLAUDE_CODE_DISABLE_1M_CONTEXT`), fixed at spawn. */
+  contextWindow: ClaudeContextWindowPreference;
   effort?: Options["effort"];
   permissionMode: NonNullable<Options["permissionMode"]>;
   instructions?: string;
@@ -685,9 +689,15 @@ function claudeAdditionalDirectories(session: ClaudeSession, attached: readonly 
     .filter((directory) => directory !== cwd).sort();
 }
 
-function claudeSessionConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
+function claudeSessionConfig(
+  params: ClaudeTurnParams,
+  session: ClaudeSession,
+  resolution: { wireModel: string | undefined; contextWindow: ClaudeContextWindowPreference },
+): ClaudeSessionConfig {
   return {
     model: params.model ?? session.thread.model,
+    wireModel: resolution.wireModel,
+    contextWindow: resolution.contextWindow,
     effort: CLAUDE_EFFORTS.has(params.reasoningEffort ?? "") ? params.reasoningEffort as Options["effort"] : undefined,
     permissionMode: params.collaborationMode?.mode === "plan"
       ? "plan" : claudePermissionMode(params.executionMode ?? session.thread.executionMode ?? "default"),
@@ -807,15 +817,18 @@ export class ClaudeBackend {
   private discovery?: { installation: Promise<void>; models?: Promise<void> };
   private modelDiscovery?: { epoch: number; promise: Promise<void> };
   /**
-   * Bumped when the sign-in or the context window setting changes. A model
-   * discovery serves only the epoch it started in: a later request does not
-   * reuse it, and its answer is not published once the epoch has moved on.
+   * Bumped when the sign-in changes. A model discovery serves only the sign-in
+   * epoch it started in: a later request does not reuse it, and its answer is
+   * not published once the epoch has moved on. Default context window changes
+   * re-project the verified catalog locally instead of bumping the epoch.
    */
   private launchEpoch = 0;
   private readonly discoveryOperations = new Set<Promise<unknown>>();
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
+  private pickerModelIds?: ReadonlySet<string>;
+  private sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
   private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
   // entry's account is `claudeAccountKey`; its plan is the subscription
@@ -1147,6 +1160,8 @@ export class ClaudeBackend {
     claudeBackendLog.info("Claude sign-in changed; reading the model catalog again", { reason });
     this.launchEpoch += 1;
     this.models = undefined;
+    this.pickerModelIds = undefined;
+    this.sdkCatalogResolutions = undefined;
     this.nextModelRefreshAt = 0;
     try {
       await this.discover();
@@ -1162,14 +1177,20 @@ export class ClaudeBackend {
     if (!this.closing) await this.reportAuthStatus();
   }
 
-  /** The context window setting changed: Claude Code lists other variants. */
+  /** The Default context window setting changed: update the default row without re-probing. */
   async contextWindowChanged(): Promise<void> {
-    // Even signed out: a read already running answers for the old window.
-    this.launchEpoch += 1;
     if (this.closing || !this.installation.executable || this.installation.authStatus === "sign-in-required") return;
-    claudeBackendLog.info("Claude context window setting changed; reading the model catalog again", {
-      contextWindow: this.options.readContextWindow?.() ?? "1m",
-    });
+    const contextWindow = this.options.readContextWindow?.() ?? "1m";
+    claudeBackendLog.info("Claude default context window setting changed", { contextWindow });
+    if (this.verifiedModelEpoch === this.launchEpoch && this.models) {
+      await this.publishModels(this.models);
+      return;
+    }
+    if (this.modelDiscovery?.epoch === this.launchEpoch) {
+      await this.modelDiscovery.promise;
+      if (!this.closing && this.models) await this.publishModels(this.models);
+      return;
+    }
     this.nextModelRefreshAt = 0;
     await this.refreshModelCatalog();
   }
@@ -1179,9 +1200,19 @@ export class ClaudeBackend {
     return contextWindow ? { contextWindow } : {};
   }
 
+  private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
+    const model = params.model ?? session.thread.model;
+    const resolution = resolveClaudeWireModel(model, {
+      sdkCatalogResolutions: this.sdkCatalogResolutions,
+      pickerModelIds: this.pickerModelIds,
+      defaultContextWindow: this.options.readContextWindow?.() ?? "1m",
+    });
+    return claudeSessionConfig(params, session, resolution);
+  }
+
   /** The environment every Claude Code launch outside a thread's turn uses. */
-  private async launchEnvironment(): Promise<NodeJS.ProcessEnv> {
-    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, this.launchOptions());
+  private async launchEnvironment(options: { contextWindow?: ClaudeContextWindowPreference } = this.launchOptions()): Promise<NodeJS.ProcessEnv> {
+    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, options);
   }
 
   private async reportAuthStatus(): Promise<void> {
@@ -1669,7 +1700,7 @@ export class ClaudeBackend {
       controller.signal.throwIfAborted();
       const current: LiveSession = live = {
         session, controller, input: new ClaudeInputStream(), inputWrites: Promise.resolve(),
-        config: claudeSessionConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
+        config: this.resolveTurnConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
         tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(),
         sessionWakes: new ClaudeSessionWakeTracker(), publishedWakeKey: "[]",
         messageSeq: 0, lastResultSeq: 0, lastActivitySeq: 0, lastNotificationSeq: 0, heldSelfStarts: 0,
@@ -1696,7 +1727,7 @@ export class ClaudeBackend {
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
-      }, this.launchOptions());
+      }, { contextWindow: config.contextWindow });
       controller.signal.throwIfAborted();
       current.titleEnv = env;
       // Only the account the Settings sign-in can reach may affect its status.
@@ -1738,7 +1769,7 @@ export class ClaudeBackend {
         // Enables an explicit Full Access selection through setPermissionMode;
         // the current permissionMode still governs every tool invocation.
         allowDangerouslySkipPermissions: true,
-        model: config.model,
+        model: config.wireModel,
         ...(config.effort ? { effort: config.effort } : {}),
         abortController: controller,
         stderr: (data) => { current.stderr = (current.stderr + data).slice(-MAX_TURN_STDERR_LENGTH); },
@@ -1899,7 +1930,7 @@ export class ClaudeBackend {
     const content = await claudeInput(this.claudePrompt(session.cwd, params.input));
     // A message that cannot be sent must not change the session's settings.
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
-    if (!live.closing && !await this.reconfigure(live, claudeSessionConfig(params, session))) {
+    if (!live.closing && !await this.reconfigure(live, this.resolveTurnConfig(params, session))) {
       // Only a new process takes this setting, and this one runs no task.
       claudeBackendLog.info("Relaunching Claude to apply the turn's settings", { threadId });
       // This turn registered the thread's MCP grants again; the new session uses them.
@@ -1972,6 +2003,12 @@ export class ClaudeBackend {
         threadId: live.session.thread.id, taskCount: live.tasks.active().length,
       });
     }
+    if (config.contextWindow !== live.config.contextWindow) {
+      if (!keepTasks) return false;
+      claudeBackendLog.info("Deferring a new Claude context window until the session relaunches", {
+        threadId: live.session.thread.id, taskCount: live.tasks.active().length,
+      });
+    }
     // Without the rules Claude asks before PwrAgent's gateway or forge policy
     // does, which is safe, so running tasks keep the process until it relaunches.
     if (config.allowedTools.join("\n") !== live.config.allowedTools.join("\n")) {
@@ -1990,10 +2027,11 @@ export class ClaudeBackend {
       });
     }
     try {
-      if (config.model !== live.config.model) {
-        await query.setModel(config.model);
-        live.config.model = config.model;
+      if (config.model !== live.config.model && config.wireModel !== live.config.wireModel) {
+        await query.setModel(config.wireModel);
+        live.config.wireModel = config.wireModel;
       }
+      live.config.model = config.model;
       if (config.effort !== live.config.effort) {
         // null returns the session to the model's default effort.
         await query.applyFlagSettings({ effortLevel: config.effort ?? null });
@@ -2178,8 +2216,10 @@ export class ClaudeBackend {
 
   private async publishModels(models: BackendModelOption[]): Promise<void> {
     if (models.length === 0) return;
-    const changed = JSON.stringify(this.models) !== JSON.stringify(models);
-    this.models = models;
+    const projected = applyClaudeDefaultContextWindow(models, this.options.readContextWindow?.() ?? "1m");
+    const changed = JSON.stringify(this.models) !== JSON.stringify(projected);
+    this.models = projected;
+    this.pickerModelIds = new Set(projected.flatMap((option) => [option.id, option.id.toLowerCase()]));
     if (changed) await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
   }
 
@@ -2195,15 +2235,22 @@ export class ClaudeBackend {
         // One Claude Code discovery at a time; an older one finishes first.
         await inFlight?.promise.catch(() => {});
         if (this.closing || epoch !== this.launchEpoch) return;
-        // Built here, not by the caller: the window can change while the
-        // caller checks the installation, and that change keeps this epoch
-        // when the installation still read as signed out.
-        const env = await this.launchEnvironment();
+        // Always discover with 1M enabled so `[1m]` variants are visible even
+        // when the operator's Default context window is Standard (200k).
+        const defaultContextWindow = this.options.readContextWindow?.() ?? "1m";
+        const env = await this.launchEnvironment({ contextWindow: "1m" });
         const { executable, version } = this.installation;
         if (this.closing || epoch !== this.launchEpoch || !executable) return;
         const models = await this.ownDiscoveryOperation(
           (this.options.discoverModels ?? discoverClaudeModels)({
             executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
+            defaultContextWindow,
+            onRawCatalog: (rawCatalog) => {
+              if (this.closing || this.launchEpoch !== epoch) return;
+              this.sdkCatalogResolutions = new Map(
+                rawCatalog.map((entry) => [entry.value.toLowerCase(), entry.resolvedModel] as const),
+              );
+            },
             ...(this.installation.authMethod === "gateway" && this.verifiedModelEpoch !== epoch ? {
               onInitialGatewayModels: (initial: BackendModelOption[]) => {
                 if (this.closing || this.launchEpoch !== epoch) return;

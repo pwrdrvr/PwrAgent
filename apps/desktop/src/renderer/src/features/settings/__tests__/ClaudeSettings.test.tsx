@@ -301,24 +301,27 @@ describe("Claude settings", () => {
     expect(onChecked).toHaveBeenCalledOnce();
   });
 
-  it("offers the 1M or standard context window and saves the choice", () => {
+  it("offers the 1M or standard default context window and saves the choice", () => {
     const onContextWindowChange = vi.fn(async () => {});
     render(<ClaudePane contextWindow="1m" onContextWindowChange={onContextWindowChange} backend={claudeBackend({
       executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account",
     })} />);
     expect(screen.getByRole("radio", { name: "1M when available" })).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(screen.getByRole("radio", { name: "Standard" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Standard (200k)" }));
     expect(onContextWindowChange).toHaveBeenCalledWith("standard");
   });
 
-  it("names the models Claude Code offers, newest first, and counts the older ones", () => {
+  it("names the models Claude Code offers, newest first, and deduplicates paired 1M variants", () => {
     render(<ClaudePane backend={{
       ...claudeBackend({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway", gatewayUrl: "https://gateway.example.com" }),
       launchpadOptions: { models: [
         { id: "default", label: "Default", current: true },
         { id: "claude-opus-5-5", label: "Opus 5.5" },
+        { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M" },
         { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+        { id: "claude-sonnet-5-5[1m]", label: "Sonnet 5.5 1M" },
         { id: "claude-opus-4-7", label: "Opus 4.7", other: true },
+        { id: "claude-opus-4-7[1m]", label: "Opus 4.7 1M", other: true },
         { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6", other: true },
       ] },
     } as BackendSummary} />);

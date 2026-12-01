@@ -4,6 +4,7 @@ import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { query, McpServerStatus, ModelInfo, Options, Query, SDKAssistantMessage, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
+import type { ClaudeContextWindowPreference } from "./claude-executable";
 import type { ClaudeSkillEvidence } from "./claude-skills";
 import { hasClaudeUserModelPicker } from "./claude-gateway";
 import { loadClaudeAgentSdk } from "./claude-sdk";
@@ -134,6 +135,10 @@ export async function discoverClaudeModels(params: {
   context?: ClaudeDiscoveryContext;
   /** Publish the automatic SDK lineup while the gateway checks missing releases. */
   onInitialGatewayModels?: (models: BackendModelOption[]) => void;
+  /** Receive the raw SDK catalog so turns can keep exact SDK wire IDs. */
+  onRawCatalog?: (models: ModelInfo[]) => void;
+  /** Default context window preference for marking the default catalog row. */
+  defaultContextWindow?: ClaudeContextWindowPreference;
   /** How long to wait for Claude Code's start-up model fetch. */
   bootstrapWait?: { limitMs: number; quietMs: number; pollMs: number };
 }): Promise<BackendModelOption[]> {
@@ -207,8 +212,10 @@ export async function discoverClaudeModels(params: {
         if (trace.reason !== "automatic" || params.signal?.aborted) return catalog;
         gatewayPresentation = "grouped";
         if (params.onInitialGatewayModels) {
+          params.onRawCatalog?.(catalog);
           params.onInitialGatewayModels(claudeModelOptions(catalog, {
             source: "gateway-bootstrap", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome, gatewayPresentation,
+            defaultContextWindow: params.defaultContextWindow,
           }));
         }
         return await checkMissingGatewayModels(session, catalog, trace, deadline, params.signal);
@@ -217,9 +224,11 @@ export async function discoverClaudeModels(params: {
       deadline,
     });
     if (models.length === 0) throw new Error("Claude returned no available models.");
+    params.onRawCatalog?.(models);
     picker = claudeModelOptions(models, {
       source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome,
       gatewayPresentation,
+      defaultContextWindow: params.defaultContextWindow,
     });
     return picker;
   } catch (error) {
@@ -578,29 +587,221 @@ function withResolvedVersion(model: ModelInfo): ModelInfo {
 }
 
 const ONE_MILLION = /\[1m\]$/i;
+const CONTEXT_LABEL_SUFFIX = /\s*\(1M context\)\s*$/i;
+const ALREADY_ONE_MILLION_LABEL = /(?:\(1m\s+context\)|\b1m)\s*$/i;
+const STANDARD_CONTEXT_WINDOW = 200_000;
+const ONE_MILLION_CONTEXT_WINDOW = 1_000_000;
 const GATEWAY_PRIMARY_FAMILIES = ["opus", "fable", "sonnet", "haiku"];
 
-/**
- * Claude Code lists a model and its `[1m]` variant as two rows ("Sonnet 4.6"
- * and "Sonnet 4.6 (1M context)", values `X` and `X[1m]`). PwrAgent shows the
- * model once, where its standard row was, running the 1M variant: the window
- * Claude Code itself defaults to for every model that has one. Operators who
- * want the standard window choose it in Claude settings, which makes Claude
- * Code drop the `[1m]` rows itself. Only that value pair merges; a row with
- * its own name or id stays as it is.
- */
-export function mergeClaudeContextVariants(catalog: ModelInfo[]): ModelInfo[] {
-  const byValue = new Map(catalog.map((model) => [model.value.toLowerCase(), model] as const));
-  const replacement = new Map<ModelInfo, ModelInfo>();
-  const dropped = new Set<ModelInfo>();
-  for (const variant of catalog) {
-    if (!ONE_MILLION.test(variant.value)) continue;
-    const standard = byValue.get(variant.value.replace(ONE_MILLION, "").toLowerCase());
-    if (!standard || standard === variant || replacement.has(standard)) continue;
-    replacement.set(standard, { ...variant, displayName: standard.displayName });
-    dropped.add(variant);
+function modelFamilyRelease(modelId: string, resolvedModel?: string, displayName?: string): { family: string; version: number[] } | undefined {
+  const idMatch = MODEL_ID.exec(resolvedModel ?? modelId) ?? MODEL_ID.exec(modelId);
+  if (idMatch) {
+    return {
+      family: idMatch[1].toLowerCase(),
+      version: [Number(idMatch[2]), ...(idMatch[3] ? [Number(idMatch[3])] : [])],
+    };
   }
-  return catalog.filter((model) => !dropped.has(model)).map((model) => replacement.get(model) ?? model);
+  return displayName ? familyVersion(displayName) : undefined;
+}
+
+function versionAtLeast(version: number[], major: number, minor = 0): boolean {
+  const vMajor = version[0] ?? 0;
+  const vMinor = version[1] ?? 0;
+  return vMajor > major || (vMajor === major && vMinor >= minor);
+}
+
+/**
+ * Models that run a 1M context window natively in Claude Code when
+ * `CLAUDE_CODE_DISABLE_1M_CONTEXT` is unset, and drop to 200k when it is set.
+ */
+export function isNativeClaude1mModel(modelId: string, resolvedModel?: string, displayName?: string): boolean {
+  const release = modelFamilyRelease(modelId.replace(ONE_MILLION, ""), resolvedModel?.replace(ONE_MILLION, ""), displayName);
+  if (!release) return false;
+  if (release.family === "opus") return versionAtLeast(release.version, 4, 7);
+  if (release.family === "fable") return versionAtLeast(release.version, 5, 0);
+  if (release.family === "sonnet") return versionAtLeast(release.version, 5, 0);
+  return false;
+}
+
+/**
+ * Models that support a 1M context window in Claude Code, either natively
+ * (Opus 4.7+, Fable 5+, Sonnet 5+) or via the `[1m]` suffix (Opus 4.6, Sonnet 4.6),
+ * or when Claude Code's own model description advertises 1M context.
+ */
+export function supportsClaude1mContext(model: Pick<ModelInfo, "value" | "resolvedModel" | "displayName" | "description">): boolean {
+  if (
+    model.value === "default"
+    || ONE_MILLION.test(model.value)
+    || ONE_MILLION.test(model.resolvedModel ?? "")
+    || ALREADY_ONE_MILLION_LABEL.test(model.displayName.trim())
+  ) {
+    return false;
+  }
+  if (/\b1m\b/i.test(model.description ?? "")) return true;
+  if (isNativeClaude1mModel(model.value, model.resolvedModel, model.displayName)) return true;
+  const release = modelFamilyRelease(model.value, model.resolvedModel, model.displayName);
+  if (!release) return false;
+  return (release.family === "opus" || release.family === "sonnet") && versionAtLeast(release.version, 4, 6);
+}
+
+/**
+ * Translate a PwrAgent Claude model choice into the wire model ID and
+ * `CLAUDE_CODE_DISABLE_1M_CONTEXT` preference Claude Code needs for a turn.
+ *
+ * - `undefined` / `"default"` inherits the operator's Default context window.
+ * - `X[1m]` always runs with 1M enabled; native-1M models send their base wire
+ *   ID (`X`) unless the SDK catalog literally advertised `X[1m]`.
+ * - `X` runs at 200k (`standard`) when it has a paired `X[1m]` choice or is a
+ *   known versioned 1M-capable model; bare aliases without a discovered pair
+ *   and unknown/custom models keep the default window.
+ */
+export function resolveClaudeWireModel(
+  modelId: string | undefined,
+  options: {
+    sdkCatalogIds?: ReadonlySet<string>;
+    /** Lowercase SDK `value` → `resolvedModel`, so aliases like `opus` check their target release. */
+    sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+    pickerModelIds?: ReadonlySet<string>;
+    defaultContextWindow?: ClaudeContextWindowPreference;
+  } = {},
+): { wireModel: string | undefined; contextWindow: ClaudeContextWindowPreference } {
+  const defaultWindow = options.defaultContextWindow ?? "1m";
+  if (!modelId || modelId === "default") {
+    return { wireModel: modelId, contextWindow: defaultWindow };
+  }
+  const hasSdkId = (candidate: string): boolean => {
+    if (options.sdkCatalogResolutions?.has(candidate.toLowerCase())) return true;
+    if (!options.sdkCatalogIds) return false;
+    if (options.sdkCatalogIds.has(candidate)) return true;
+    const lower = candidate.toLowerCase();
+    for (const entry of options.sdkCatalogIds) {
+      if (entry.toLowerCase() === lower) return true;
+    }
+    return false;
+  };
+  if (ONE_MILLION.test(modelId)) {
+    const baseId = modelId.replace(ONE_MILLION, "");
+    const normalized1m = `${baseId}[1m]`;
+    const sdkHas1m = hasSdkId(normalized1m);
+    const resolvedBase = options.sdkCatalogResolutions?.get(baseId.toLowerCase());
+    // Strip `[1m]` only for native-1M releases (Opus 4.7+, Fable 5+, Sonnet 5+).
+    // Opt-in 1M models (Opus 4.6, Sonnet 4.6) require `[1m]` on the wire even
+    // when gateway validation only recorded their base ID.
+    const useBase = !sdkHas1m && isNativeClaude1mModel(baseId, resolvedBase);
+    return { wireModel: useBase ? baseId : normalized1m, contextWindow: "1m" };
+  }
+  const lower = modelId.toLowerCase();
+  const hasPaired1m = options.pickerModelIds
+    ? options.pickerModelIds.has(`${modelId}[1m]`) || options.pickerModelIds.has(`${lower}[1m]`)
+    : supportsClaude1mContext({ value: modelId, displayName: modelId, description: "" });
+  return {
+    wireModel: modelId,
+    contextWindow: hasPaired1m ? "standard" : defaultWindow,
+  };
+}
+
+/**
+ * Re-apply the operator's Default context window to an already-discovered
+ * catalog without re-running Claude Code discovery or billed gateway probes.
+ */
+export function applyClaudeDefaultContextWindow(
+  models: readonly BackendModelOption[],
+  defaultContextWindow: ClaudeContextWindowPreference,
+): BackendModelOption[] {
+  const byLowerId = new Map(models.map((option) => [option.id.toLowerCase(), option] as const));
+  let changed = false;
+  const next = models.map((option) => {
+    const is1m = ONE_MILLION.test(option.id);
+    const counterpartId = is1m
+      ? option.id.replace(ONE_MILLION, "").toLowerCase()
+      : `${option.id.toLowerCase()}[1m]`;
+    const counterpart = byLowerId.get(counterpartId);
+    if (!counterpart) return option;
+    const pairIsDefault = Boolean(option.current || counterpart.current);
+    if (!pairIsDefault) return option;
+    const shouldBeCurrent = is1m ? defaultContextWindow === "1m" : defaultContextWindow === "standard";
+    if (Boolean(option.current) === shouldBeCurrent) return option;
+    changed = true;
+    return { ...option, current: shouldBeCurrent };
+  });
+  return changed ? next : [...models];
+}
+
+type ExpandedClaudeModel = {
+  model: ModelInfo;
+  contextWindow?: number;
+  has1mSibling?: boolean;
+  is1mVariant?: boolean;
+};
+
+/**
+ * Expose paired standard (200k) and 1M rows for every 1M-capable Claude model.
+ * SDK-provided `X` / `X[1m]` pairs stay adjacent with consistent `Name` and
+ * `Name 1M` labels; native-1M models without an SDK `[1m]` row gain a paired
+ * `X[1m]` row so operators and agents can choose 200k or 1M per thread.
+ */
+export function expandClaudeContextVariants(catalog: ModelInfo[]): ExpandedClaudeModel[] {
+  const standardByBase = new Map<string, ModelInfo>();
+  const variantByBase = new Map<string, ModelInfo>();
+  const seenValues = new Set<string>();
+  const deduped: ModelInfo[] = [];
+  for (const model of catalog) {
+    const key = model.value.toLowerCase();
+    if (seenValues.has(key)) continue;
+    seenValues.add(key);
+    deduped.push(model);
+    if (ONE_MILLION.test(model.value)) {
+      const base = model.value.replace(ONE_MILLION, "").toLowerCase();
+      if (!variantByBase.has(base)) variantByBase.set(base, model);
+    } else if (!standardByBase.has(key)) {
+      standardByBase.set(key, model);
+    }
+  }
+  const expanded: ExpandedClaudeModel[] = [];
+  for (const model of deduped) {
+    if (ONE_MILLION.test(model.value)) {
+      const base = model.value.replace(ONE_MILLION, "").toLowerCase();
+      if (standardByBase.has(base)) continue;
+      expanded.push({ model, contextWindow: ONE_MILLION_CONTEXT_WINDOW, is1mVariant: true });
+      continue;
+    }
+    const base = model.value.toLowerCase();
+    const explicitVariant = variantByBase.get(base);
+    if (explicitVariant) {
+      const baseLabel = model.displayName.replace(CONTEXT_LABEL_SUFFIX, "").replace(/\s+1m$/i, "");
+      expanded.push({ model, contextWindow: STANDARD_CONTEXT_WINDOW, has1mSibling: true });
+      expanded.push({
+        model: { ...explicitVariant, displayName: `${baseLabel} 1M` },
+        contextWindow: ONE_MILLION_CONTEXT_WINDOW,
+        is1mVariant: true,
+      });
+      continue;
+    }
+    if (supportsClaude1mContext(model)) {
+      const baseLabel = model.displayName.replace(CONTEXT_LABEL_SUFFIX, "");
+      expanded.push({ model, contextWindow: STANDARD_CONTEXT_WINDOW, has1mSibling: true });
+      expanded.push({
+        model: { ...model, value: `${model.value}[1m]`, displayName: `${baseLabel} 1M` },
+        contextWindow: ONE_MILLION_CONTEXT_WINDOW,
+        is1mVariant: true,
+      });
+      continue;
+    }
+    const isAlready1m = ONE_MILLION.test(model.resolvedModel ?? "") || ALREADY_ONE_MILLION_LABEL.test(model.displayName.trim());
+    expanded.push({
+      model,
+      ...(isAlready1m ? { contextWindow: ONE_MILLION_CONTEXT_WINDOW, is1mVariant: true } : {}),
+    });
+  }
+  return expanded;
+}
+
+function sameVersion(left: number[], right: number[]): boolean {
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index++) {
+    if ((left[index] ?? 0) !== (right[index] ?? 0)) return false;
+  }
+  return true;
 }
 
 /** Keep curated lineups intact and group the newest versions in automatic catalogs. */
@@ -609,39 +810,60 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   cliVersion?: string;
   bootstrap?: ClaudeBootstrapOutcome;
   gatewayPresentation?: ClaudeGatewayPresentation;
+  defaultContextWindow?: ClaudeContextWindowPreference;
 }): BackendModelOption[] {
   const preserveSdkOrder = diagnostics?.gatewayPresentation === "sdk-order";
+  const defaultWindow = diagnostics?.defaultContextWindow ?? "1m";
   const defaultModel = catalog.find((model) => model.value === "default");
-  const duplicateDefault = !preserveSdkOrder && Boolean(defaultModel?.resolvedModel
-    && catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel));
-  // Names resolve first, so a merged row takes its standard row's name
-  // without the variant's "(1M context)".
+  const defaultResolvedBase = defaultModel?.resolvedModel?.replace(ONE_MILLION, "").toLowerCase();
+  const duplicateDefault = !preserveSdkOrder && Boolean(defaultResolvedBase
+    && catalog.some((other) => other !== defaultModel
+      && other.resolvedModel?.replace(ONE_MILLION, "").toLowerCase() === defaultResolvedBase));
   const candidates = preserveSdkOrder
     ? catalog
     : catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
-  const models = preserveSdkOrder ? candidates : mergeClaudeContextVariants(candidates);
-  const newest = new Map<string, { model: ModelInfo; version: number[] }>();
-  for (const model of models) {
+  const models: ExpandedClaudeModel[] = preserveSdkOrder
+    ? candidates.map((model) => ({
+      model,
+      ...(ONE_MILLION.test(model.value) ? { contextWindow: ONE_MILLION_CONTEXT_WINDOW, is1mVariant: true } : {}),
+    }))
+    : expandClaudeContextVariants(candidates);
+  const newest = new Map<string, number[]>();
+  for (const { model } of models) {
     const parsed = preserveSdkOrder ? undefined : familyVersion(model.displayName);
     if (!parsed) continue;
     const current = newest.get(parsed.family);
     const difference = current
-      ? Array.from({ length: Math.max(parsed.version.length, current.version.length) }, (_, index) =>
-          (parsed.version[index] ?? 0) - (current.version[index] ?? 0)).find((value) => value !== 0) ?? 0
+      ? Array.from({ length: Math.max(parsed.version.length, current.length) }, (_, index) =>
+          (parsed.version[index] ?? 0) - (current[index] ?? 0)).find((value) => value !== 0) ?? 0
       : 1;
-    if (difference > 0) newest.set(parsed.family, { model, version: parsed.version });
+    if (difference > 0) newest.set(parsed.family, parsed.version);
   }
   const gateway = diagnostics?.gatewayPresentation === "grouped";
-  const gatewayPrimary: Array<BackendModelOption | undefined> = [];
+  const gatewayPrimary: BackendModelOption[][] = GATEWAY_PRIMARY_FAMILIES.map(() => []);
   const options: BackendModelOption[] = [];
-  for (const model of models) {
+  for (const { model, contextWindow, has1mSibling, is1mVariant } of models) {
     const parsed = preserveSdkOrder ? undefined : familyVersion(model.displayName);
     const gatewayFamilyIndex = gateway && parsed ? GATEWAY_PRIMARY_FAMILIES.indexOf(parsed.family) : -1;
-    const other = (parsed && newest.get(parsed.family)?.model !== model)
+    const newestVersion = parsed ? newest.get(parsed.family) : undefined;
+    const other = (parsed && newestVersion !== undefined && !sameVersion(parsed.version, newestVersion))
       || (gateway && model.value !== "default" && gatewayFamilyIndex === -1);
+    const modelResolvedBase = model.resolvedModel?.replace(ONE_MILLION, "").toLowerCase();
+    const matchesDefault = model.value === "default"
+      || Boolean(defaultResolvedBase && (
+        has1mSibling || is1mVariant
+          ? modelResolvedBase === defaultResolvedBase
+          : model.resolvedModel === defaultModel?.resolvedModel
+      ));
+    const current = matchesDefault && (
+      has1mSibling ? defaultWindow === "standard"
+        : is1mVariant ? defaultWindow === "1m"
+          : true
+    );
     const option: BackendModelOption = {
       id: model.value, label: gatewayFamilyIndex >= 0 ? model.displayName.replace(/^Claude\s+/i, "") : model.displayName,
-      current: model.value === "default" || Boolean(defaultModel?.resolvedModel && model.resolvedModel === defaultModel.resolvedModel),
+      current,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(other ? { other: true } : {}),
       supportsReasoning: model.supportsEffort === true,
       // An untouched picker must preserve the CLI's per-model effort setting.
@@ -649,11 +871,11 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       reasoningEfforts: model.supportsEffort ? ["default", ...model.supportedEffortLevels ?? []] : [],
       supportsImage: true,
     };
-    if (!other && gatewayFamilyIndex >= 0) gatewayPrimary[gatewayFamilyIndex] = option;
+    if (!other && gatewayFamilyIndex >= 0) gatewayPrimary[gatewayFamilyIndex].push(option);
     else options.push(option);
   }
   const firstModelIndex = options[0]?.id === "default" ? 1 : 0;
-  options.splice(firstModelIndex, 0, ...gatewayPrimary.filter((option): option is BackendModelOption => option !== undefined));
+  options.splice(firstModelIndex, 0, ...gatewayPrimary.flat());
   if (diagnostics) {
     // Use the SDK's identifiers and omit display names supplied by the gateway.
     const loggedModels = catalog.slice(0, 60);
@@ -666,7 +888,7 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       pickerModelCount: options.length,
       otherModelCount: options.filter((option) => option.other).length,
       duplicateDefaultCount: catalog.length - candidates.length,
-      mergedContextVariantCount: candidates.length - options.length,
+      addedContextVariantCount: Math.max(0, options.length - candidates.length),
       modelIds: loggedModels.map((model) => model.value.slice(0, 120)),
       modelResolutions: loggedModels.flatMap(({ value, resolvedModel }) => resolvedModel && resolvedModel !== value
         ? [`${value.slice(0, 120)}=${resolvedModel.slice(0, 120)}`]
