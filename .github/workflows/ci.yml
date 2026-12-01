@@ -92,7 +92,7 @@ jobs:
 
       - name: Classify changed files
         id: classify
-        uses: actions/github-script@v9
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const fullCi = (reason, planTests = false) => {
@@ -2047,7 +2047,7 @@ jobs:
 
       - name: Read PR changed files
         if: github.event_name == 'pull_request'
-        uses: actions/github-script@v9
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const fs = require("node:fs");
