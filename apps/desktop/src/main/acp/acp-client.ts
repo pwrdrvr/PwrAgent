@@ -659,6 +659,8 @@ export class AcpAgentClient {
    * can still be open here if mode confirmation and cleanup both failed.
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
+  /** Continue capped sweeps past sessions already inspected in this round. */
+  private idleSessionScan?: MapIterator<string>;
   /**
    * The session/load or resume each session is waiting on, including an
    * idle-closed session's reopen with transcript replay. Overlapping callers
@@ -673,6 +675,8 @@ export class AcpAgentClient {
    * session/load would bring back neither. They are never idle-closed.
    */
   private readonly sessionsWithoutFaithfulReload = new Set<string>();
+  /** Throwaway command probes whose explicit close needs another attempt. */
+  private readonly pendingCommandDiscoveryCloses = new Set<string>();
   private readonly pendingManagedReviewSessions = new Set<string>();
   /** The `agentToolCatalogKey` each session's MCP servers started under, by app session id. */
   private readonly sessionAgentToolCatalogKeys = new Map<string, string>();
@@ -1275,8 +1279,17 @@ export class AcpAgentClient {
 
   async closeCommandDiscoverySession(sessionId: string): Promise<void> {
     this.options.assertSessionOwner?.(sessionId);
-    if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
-      this.normalizers.delete(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
+    try {
+      if (await this.closeOwnedSession(sessionId, false, ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS)) {
+        this.normalizers.delete(sessionId);
+        this.sessionCloseGenerations.delete(sessionId);
+      }
+    } catch (error) {
+      if (this.options.antigravityWorkspaceCwd && !this.disposed && this.ownsSession(sessionId)) {
+        this.pendingCommandDiscoveryCloses.add(sessionId);
+      }
+      throw error;
     }
   }
 
@@ -1356,19 +1369,42 @@ export class AcpAgentClient {
     const isIdle = (sessionId: string): boolean =>
       this.sessionIsIdle(sessionId, params.idleMs)
       && params.isSessionBusy?.(sessionId) !== true;
-    const sessions = params.sessionId === undefined
-      ? [...this.loadedSessionCwds.keys()].map((protocolSessionId) => this.appSessionIdFor(protocolSessionId))
-      : [params.sessionId];
-    const candidates = sessions
-      .filter(isIdle)
-      .slice(0, params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT);
-    if (candidates.length === 0) return [];
+    const limit = params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT;
+    const candidates: string[] = [];
+    let commandProbe: string | undefined;
+    if (params.sessionId !== undefined) {
+      if (limit > 0 && isIdle(params.sessionId)) candidates.push(params.sessionId);
+    } else if (limit > 0) {
+      const scan = this.idleSessionScan ??= this.loadedSessionCwds.keys();
+      while (candidates.length < limit) {
+        const next = scan.next();
+        if (next.done) {
+          this.idleSessionScan = undefined;
+          break;
+        }
+        const sessionId = this.appSessionIdFor(next.value);
+        if (isIdle(sessionId)) candidates.push(sessionId);
+      }
+      // Retry one failed probe per sweep. It never needs to be reloaded and
+      // does not consume a slot in the ordinary idle-session close budget.
+      commandProbe = this.pendingCommandDiscoveryCloses.values().next().value;
+    }
+    if (candidates.length === 0 && commandProbe === undefined) return [];
     const closed = await this.withOperation(async () => {
       const released: string[] = [];
       for (const sessionId of candidates) {
         // A request may have touched it while an earlier close ran.
         if (!isIdle(sessionId)) continue;
         if (await this.closeIdleSession(sessionId)) released.push(sessionId);
+      }
+      if (commandProbe !== undefined) {
+        await this.closeCommandDiscoverySession(commandProbe).catch((error: unknown) => {
+          acpClientLog.warn("ACP command discovery session close failed during idle sweep", {
+            backendId: this.options.backendId,
+            sessionId: commandProbe,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       }
       return released;
     });
@@ -1553,6 +1589,7 @@ export class AcpAgentClient {
     this.idleClosedSessions.delete(sessionId);
     this.pendingPermissionRequests.delete(sessionId);
     this.sessionsWithoutFaithfulReload.delete(sessionId);
+    this.pendingCommandDiscoveryCloses.delete(sessionId);
     this.retireManagedReviewSession(sessionId);
     this.managedReviewLedgerSessions.delete(sessionId);
     this.managedReviewLedgerToolCalls.delete(sessionId);
@@ -1635,7 +1672,9 @@ export class AcpAgentClient {
     this.sessionContextFill.clear();
     this.pendingPermissionRequests.clear();
     this.idleClosedSessions.clear();
+    this.idleSessionScan = undefined;
     this.sessionsWithoutFaithfulReload.clear();
+    this.pendingCommandDiscoveryCloses.clear();
     this.pendingManagedReviewSessions.clear();
     this.managedReviewLedgerSessions.clear();
     this.managedReviewLedgerToolCalls.clear();

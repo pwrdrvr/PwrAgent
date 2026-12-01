@@ -6523,7 +6523,8 @@ export class DesktopBackendRegistry {
         mcpServers: "none",
         title: "Command discovery",
       }));
-      lease.bindSession(session.sessionId);
+      // The probe only uses this lease. It never needs a durable route back
+      // to the front, which may continue serving peer sessions after close.
       try {
         const commands = await this.awaitAcpAvailableCommands({
           backend: params.backend,

@@ -558,8 +558,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         executable, lookup, (resolved, managed) => {
           // Check the file again at spawn so a concurrent replacement keeps
           // worker mode, even when the replacement uses the same path.
-          const current = statSync(resolved, { throwIfNoEntry: false });
-          this.antigravityPlain = resolved === executable && current !== undefined
+          const current = resolved === executable ? statSync(resolved, { throwIfNoEntry: false }) : undefined;
+          this.antigravityPlain = current !== undefined
             && current.dev === original.dev && current.ino === original.ino
             && current.size === original.size && current.ctimeMs === original.ctimeMs;
           const launch = this.antigravityPlain ? {
@@ -569,7 +569,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           } : descriptor;
           return this.spawnChild(launch, resolved, managed || this.antigravityPlain
             ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd);
-        }, () => this.assertOpen(),
+        }, () => this.assertOpen(), managedAntigravityFallback,
       );
       return true;
     } finally {

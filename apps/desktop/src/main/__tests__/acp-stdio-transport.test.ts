@@ -110,6 +110,44 @@ describe("AcpStdioJsonRpcTransport", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("launches the active worker when the verified Antigravity binary disappears", async () => {
+    const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-disappears-"));
+    vi.stubEnv("PWRAGENT_HOME", owner);
+    const managed = path.join(owner, "agents", "antigravity");
+    const old = path.join(managed, "versions", `1.5.20-${"a".repeat(128)}`, "agy");
+    const active = path.join(managed, "versions", `1.5.21-${"b".repeat(128)}`, "agy");
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: old, cwd: owner, managedAntigravityFallback: true,
+        args: ["acp", "--process-per-session"], antigravityPlainVersion: "1.5.20",
+      }),
+      readAntigravityVersion: async (executable) => {
+        expect(executable).toBe(realpathSync(old));
+        rmSync(old);
+        return "1.5.20";
+      },
+      spawn,
+    });
+    try {
+      for (const executable of [old, active]) {
+        mkdirSync(path.dirname(executable), { recursive: true });
+        writeFileSync(executable, "", { mode: 0o700 });
+      }
+      symlinkSync(path.relative(managed, active), path.join(managed, "active"));
+      await transport.connect();
+      expect(spawn).toHaveBeenCalledExactlyOnceWith(
+        realpathSync(active), ["acp", "--process-per-session"], expect.any(Object),
+      );
+      expect(transport.antigravityPlain).toBe(false);
+    } finally {
+      await transport.close();
+      vi.unstubAllEnvs();
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
   it("reads a 429 retry delay before JSON-RPC truncates the display error", async () => {
     const child = new MockAcpChildProcess();
     const transport = new AcpStdioJsonRpcTransport({

@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import { AcpSessionTransferBusyError } from "../acp/acp-client";
+import { AcpAgentClient, AcpSessionTransferBusyError } from "../acp/acp-client";
 import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
@@ -47,7 +47,8 @@ type Action =
   | { type: "runtime-option"; thread: number; sweepFirst: boolean; move?: boolean; overlap?: boolean }
   | { type: "expect-front"; group: Group; live: boolean }
   | { type: "stop-worker"; thread: number }
-  | { type: "probe"; advertised: boolean }
+  | { type: "probe"; advertised: boolean; refuseClose?: boolean }
+  | { type: "idle-scan-budget"; busyCount: number }
   | { type: "disconnect"; thread: number }
   | { type: "idle" };
 
@@ -464,6 +465,8 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           break;
         }
         case "probe": {
+          const existingSessions = liveFronts().flatMap((front) => [...front.loaded]);
+          refuseSessionClose = action.refuseClose === true;
           const probe = registry["runAcpAvailableCommandProbe"]({
             backend, repositoryPath: workspaces.orchard,
             deadlineAt: Date.now() + (action.advertised ? 1000 : 0),
@@ -474,12 +477,50 @@ async function exercise(actions: Action[], maxThreads = MAX_THREADS, plain = fal
           }
           const commands = await probe;
           expect(commands.map(({ name }) => name)).toEqual(action.advertised ? ["compact"] : []);
-          expect(liveFronts().flatMap((front) => [...front.loaded])).toEqual([]);
+          const sessionId = `session-${nextSession}`;
+          if (action.refuseClose) {
+            const front = liveFronts().find((candidate) => candidate.loaded.has(sessionId))!;
+            expect(front).toBeDefined();
+            await acpBackend.closeIdleSessions({ idleMs: 600_000, isSessionBusy: () => false });
+            expect(front.closed).toBe(existingSessions.length === 0);
+          }
+          expect(acpBackend["findSessionOwner"](backend, sessionId)).toBeUndefined();
+          expect(liveFronts().flatMap((front) => [...front.loaded])).toEqual(existingSessions);
+          break;
+        }
+        case "idle-scan-budget": {
+          const front = liveFronts()[0]!;
+          const client = acpBackend["findSessionOwner"](backend, threadIds[0]!)?.client;
+          if (!(client instanceof AcpAgentClient)) throw new Error("Expected the real ACP client");
+          const loaded = client["loadedSessionCwds"];
+          const keys = loaded.keys.bind(loaded);
+          let visits = 0;
+          using _keys = vi.spyOn(loaded, "keys").mockImplementation(() => keys().map((id) => {
+            visits++;
+            return id;
+          }));
+          const startCount = front.loaded.size;
+          const busy = new Set(threadIds.slice(0, action.busyCount));
+          while (front.loaded.size > busy.size) {
+            const before = front.loaded.size;
+            await acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: (_backend, id) => busy.has(id) });
+            expect(before - front.loaded.size).toBe(Math.min(before - busy.size, 16));
+          }
+          expect(visits).toBe(startCount);
+          expect(front.loaded).toEqual(busy);
+          if (busy.size > 0) {
+            for (let pass = 0; pass <= Math.ceil(busy.size / 16) && !front.closed; pass++) {
+              await acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: () => false });
+            }
+          }
+          expect(front.closed).toBe(true);
           break;
         }
         case "disconnect": {
-          const threadId = threadIds[action.thread]!;
-          const front = liveFronts().find((entry) => entry.loaded.has(threadId))!;
+          const threadId = threadIds[action.thread];
+          if (!threadId) continue;
+          const front = liveFronts().find((entry) => entry.loaded.has(threadId));
+          if (!front || front.group.split("/").length !== 3) continue;
           front.disconnected = true;
           await acpBackend.closeIdleSessions({ idleMs: 0, isSessionBusy: () => true });
           expect(front.closed).toBe(true);
@@ -533,6 +574,10 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   fc.record({ type: fc.constant("settle" as const), thread: threadIndex }),
   fc.record({ type: fc.constant("delete" as const), thread: threadIndex }),
   fc.constant({ type: "idle" as const }),
+);
+const scopedActionArbitrary: fc.Arbitrary<Action> = fc.oneof(
+  actionArbitrary,
+  fc.record({ type: fc.constant("disconnect" as const), thread: threadIndex }),
 );
 
 const idleSharedFront: Action[] = [
@@ -628,6 +673,18 @@ describe("Antigravity process pool", () => {
     { type: "probe", advertised },
   ], MAX_THREADS, true));
 
+  it.each([false, true])("reaps a command probe after a refused close with a live peer %s", (hasPeer) => exercise([
+    ...(hasPeer ? [{ type: "start", access: "default" } as const] : []),
+    { type: "probe", advertised: false, refuseClose: true },
+  ], MAX_THREADS, true));
+
+  it.each([false, true])("visits each session once across capped sweeps with busy peers %s", async (hasBusyPeers) => {
+    const busyCount = hasBusyPeers ? 3 : 0;
+    const count = 17 + busyCount;
+    const starts = Array.from({ length: count }, (): Action => ({ type: "start", access: "default" }));
+    await exercise([...starts, { type: "idle-scan-budget", busyCount }], count, true);
+  });
+
   it("reaps a disconnected workspace front during a sweep", () => exercise([
     { type: "start", access: "default" },
     { type: "disconnect", thread: 0 },
@@ -635,7 +692,7 @@ describe("Antigravity process pool", () => {
 
   it("reuses a plain front only for the same workspace, access and environment", async () => {
     await fc.assert(fc.asyncProperty(
-      fc.array(actionArbitrary, { minLength: 4, maxLength: 16, size: "max" }),
+      fc.array(scopedActionArbitrary, { minLength: 4, maxLength: 16, size: "max" }),
       async (actions) => await exercise([
         { type: "start", access: "default", workspace: "orchard" },
         { type: "start", access: "default", workspace: "garden" },
