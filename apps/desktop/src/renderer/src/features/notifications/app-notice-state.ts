@@ -27,7 +27,7 @@ export type AppNoticeAction =
   | { type: "backend-error"; signal: BackendErrorSignal }
   | { type: "dismiss"; id: string }
   | { type: "dismiss-ids"; ids: readonly string[] }
-  | { type: "dismiss-prefix"; prefix: string };
+  | { type: "dismiss-prefix"; prefix: string; exceptId?: string };
 
 export const INITIAL_APP_NOTICE_STATE: AppNoticeState = {
   durable: [],
@@ -88,7 +88,7 @@ export function appNoticeReducer(
   } else if (action.type === "dismiss") {
     keep = (notice) => notice.id !== action.id;
   } else {
-    keep = (notice) => !notice.id.startsWith(action.prefix);
+    keep = (notice) => notice.id === action.exceptId || !notice.id.startsWith(action.prefix);
   }
   const durable = state.durable.filter(keep);
   const transient = state.transient.filter(keep);

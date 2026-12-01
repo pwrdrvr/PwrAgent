@@ -37,6 +37,7 @@ describe("planGrokCliUpdate", () => {
         command: viaBin ? `${home}/bin/grok` : real,
         realCommand: real,
       });
+      expect(result.installedVersion).toBe(version);
       expect(result.canRunUpdate).toBe(true);
       expect(result.invocation?.file).toBe(viaBin ? `${home}/bin/grok` : real);
       expect(result.invocation?.args).toEqual(["update"]);

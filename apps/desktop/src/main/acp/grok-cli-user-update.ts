@@ -110,8 +110,12 @@ export async function planGrokCliUpdate(params: {
       && (/^grok-\d/u.test(name)
         || ((name === "grok" || name === "grok.exe")
           && await params.pathExists(paths.join(home, "downloads")))));
+  const installedVersion = installDirName === "downloads"
+    ? /^grok-(\d+\.\d+\.\d+)-(?:macos|linux|windows)-(?:aarch64|x86_64)(?:\.exe)?$/u.exec(name)?.[1]
+    : undefined;
   return {
     canRunUpdate: true,
+    ...(installedVersion ? { installedVersion } : {}),
     upgradeCommand: "grok update",
     invocation: {
       ...wrapWindowsShim(params.command, ["update"], params.env),

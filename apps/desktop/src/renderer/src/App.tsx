@@ -1005,7 +1005,7 @@ function DesktopAppShell(props: {
       // both its notices are durable, so one left standing after its condition
       // cleared would sit on screen until the window reloaded.
       for (const prefix of GROK_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
+        dispatchAppNotice({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
       }
       if (notice) {
         showAppNotice(notice);
@@ -1016,7 +1016,7 @@ function DesktopAppShell(props: {
       notice: AppNoticeToastNotice | undefined,
     ): void => {
       for (const prefix of ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
+        dispatchAppNotice({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
       }
       if (notice) {
         showAppNotice(notice);
@@ -1029,7 +1029,7 @@ function DesktopAppShell(props: {
       // A notice whose condition cleared (Codex updated, or the managed build
       // took over) must leave the screen, so sweep before showing the current one.
       for (const prefix of CODEX_VERSION_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
+        dispatchAppNotice({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
       }
       if (notice) {
         showAppNotice(notice);
@@ -1047,7 +1047,7 @@ function DesktopAppShell(props: {
       notice: AppNoticeToastNotice | undefined,
     ): void => {
       for (const prefix of CODEX_RESTART_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
+        dispatchAppNotice({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
       }
       if (notice) {
         showAppNotice(notice);

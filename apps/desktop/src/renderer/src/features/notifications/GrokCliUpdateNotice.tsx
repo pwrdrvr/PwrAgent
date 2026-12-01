@@ -60,10 +60,10 @@ export function GrokCliUpdateNotice(props: {
     const response = await desktopApi?.listAcpAgents?.({ refresh: false });
     if (!isCurrent()) return;
     const grokEntry = response?.entries.find((candidate) => candidate.registryId === "grok");
-    setEntry(grokEntry);
 
     const request = desktopApi?.grokSetup;
     if (!request || !grokEntry || grokEntry.enabled === false) {
+      setEntry(grokEntry);
       setManagedView({ kind: "loading" });
       setExternalPlan(undefined);
       return;
@@ -76,6 +76,8 @@ export function GrokCliUpdateNotice(props: {
     } else {
       setExternalPlan(undefined);
     }
+    // Publish the cached offer and its on-disk observation together.
+    setEntry(grokEntry);
     const read = await request({ action: "read" });
     if (!read.ok || !isCurrent()) return;
     const local = grokRuntimeView({ runtime: read.runtime, entry: grokEntry });
@@ -343,6 +345,8 @@ export function buildXaiGrokCliUpdateNotice(params: {
     params.entry?.registryId !== "grok"
     || params.entry.enabled !== true
     || update?.status !== "available"
+    || (params.externalUpdate?.plan.installedVersion !== undefined
+      && params.externalUpdate.plan.installedVersion !== update.currentVersion)
     || !update.latestVersion
     || update.dismissedAt !== undefined
     || (update.snoozedUntil ?? 0) > params.now

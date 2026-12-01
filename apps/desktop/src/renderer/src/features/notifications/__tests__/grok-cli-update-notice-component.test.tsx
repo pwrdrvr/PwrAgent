@@ -45,6 +45,24 @@ const updates = (spy: ReturnType<typeof vi.fn>) =>
 describe("xAI Grok CLI update notice", () => {
   afterEach(cleanup);
 
+  it("withholds a cached offer while inspecting the active executable and after it has advanced", async () => {
+    const plan = Promise.withResolvers<GrokSetupResult>();
+    const { api } = noticeApi(async () => ({ ok: true }));
+    api.grokSetup = async (request) => request.action === "read-external-update"
+      ? await plan.promise
+      : { ok: true };
+    const onNoticeChanged = vi.fn();
+    await act(async () => {
+      render(<GrokCliUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} />);
+    });
+    expect(lastNotice(onNoticeChanged)).toBeUndefined();
+    await act(async () => plan.resolve({
+      ok: true,
+      externalUpdate: { canRunUpdate: true, installedVersion: "1.0.96" },
+    }));
+    expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
+  });
+
   // Caught: a second click before the toast re-rendered sent a second
   // request; main refused it as already running, and that refusal turned the
   // toast back to an idle offer with an error while the first run continued.
