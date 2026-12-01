@@ -78,6 +78,105 @@ describe("Claude model discovery under a gateway sign-in", () => {
   ];
   const wait = { limitMs: 2_000, quietMs: 500, pollMs: 10 };
 
+  // Every family leads with its newest selectable model. Older versions and
+  // custom routes stay selectable; a policy-blocked candidate never appears.
+  it.each([
+    { blocked: false, standard: false },
+    { blocked: true, standard: true },
+  ])("normalizes the gateway catalog with Opus 5.5 blocked: $blocked, standard context: $standard", async ({ blocked, standard }) => {
+    const initial = [
+      ...builtIn,
+      model("claude-fable-5-1", "Fable 5.1"),
+      model("claude-fable-5-2", "Fable 5.2"),
+      model("haiku", "Haiku", { resolvedModel: "claude-haiku-4-5-20251001" }),
+      model("fixture-claude-custom", "Custom routing"),
+    ];
+    let extra: ModelInfo[] = [];
+    const applyFlagSettings = vi.fn(async ({ modelPicker }: Parameters<Query["applyFlagSettings"]>[0]) => {
+      extra = (modelPicker?.options ?? []).flatMap(({ model: id }) => blocked && id === "claude-opus-5-5"
+        ? []
+        : [model(id, id, { resolvedModel: id, supportsEffort: true, supportedEffortLevels: ["high", "max"] })]);
+    });
+    const run = vi.fn(({ options }: Parameters<typeof query>[0]) => ({
+      supportedModels: async () => {
+        await writeFile(options!.debugFile!, GATEWAY_LOG);
+        return initial;
+      },
+      reinitialize: async () => ({ models: [...initial, ...extra] }),
+      applyFlagSettings,
+      close: vi.fn(),
+    }) as unknown as Query);
+    const options = await discoverClaudeModels({
+      executable: "/fixture/claude",
+      env: {
+        CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config",
+        ...(standard ? { CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" } : {}),
+      },
+      query: run,
+      bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway" },
+    });
+    expect(options.filter((option) => !option.other).map(({ id }) => id)).toEqual([
+      blocked ? "claude-opus-5" : "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5",
+    ]);
+    expect(options.filter((option) => option.other).map(({ id }) => id)).toEqual(expect.arrayContaining([
+      "opus", "claude-opus-4-8", "claude-sonnet-5", "claude-fable-5-1", "haiku", "fixture-claude-custom",
+    ]));
+    expect(options.filter(({ id }) => id.startsWith("claude-opus-4-6")).map(({ id }) => id)).toEqual([
+      standard ? "claude-opus-4-6" : "claude-opus-4-6[1m]",
+    ]);
+    expect(options.some(({ id }) => id === "claude-opus-5-5")).toBe(!blocked);
+    expect(options[0].reasoningEfforts).toEqual(["default", "high", "max"]);
+  });
+
+  it("keeps the SDK's original lineup when the gateway model request fails", async () => {
+    const applyFlagSettings = vi.fn();
+    const run = vi.fn(({ options }: Parameters<typeof query>[0]) => ({
+      supportedModels: async () => {
+        await writeFile(options!.debugFile!, "[Bootstrap] Gateway /v1/models fetch failed: 403");
+        return builtIn;
+      },
+      reinitialize: vi.fn(),
+      applyFlagSettings,
+      close: vi.fn(),
+    }) as unknown as Query);
+    const options = await discoverClaudeModels({
+      executable: "/fixture/claude",
+      env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: "/fixture/claude-config" },
+      query: run, bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway" },
+    });
+    expect(applyFlagSettings).not.toHaveBeenCalled();
+    expect(options.map(({ id }) => id)).toEqual(["opus", "sonnet"]);
+  });
+
+  it("keeps a user-curated gateway lineup and groups its older versions", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "claude-gateway-lineup-"));
+    try {
+      await writeFile(path.join(root, "settings.json"), JSON.stringify({
+        modelPicker: { replaceBuiltInOptions: true, options: [{ model: "claude-opus-5" }, { model: "claude-opus-4-8" }] },
+      }));
+      const curated = [model("claude-opus-5", "Opus 5"), model("claude-opus-4-8", "Opus 4.8")];
+      const applyFlagSettings = vi.fn();
+      const options = await discoverClaudeModels({
+        executable: "/fixture/claude",
+        env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1", CLAUDE_CONFIG_DIR: root },
+        query: vi.fn(({ options }: Parameters<typeof query>[0]) => ({
+          supportedModels: async () => {
+            await writeFile(options!.debugFile!, GATEWAY_LOG);
+            return curated;
+          },
+          reinitialize: async () => ({ models: curated }), applyFlagSettings, close: vi.fn(),
+        }) as unknown as Query),
+        bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway" },
+      });
+      expect(applyFlagSettings).not.toHaveBeenCalled();
+      expect(options.map(({ id, other }) => ({ id, other }))).toEqual([
+        { id: "claude-opus-5", other: undefined }, { id: "claude-opus-4-8", other: true },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("re-reads the list once the gateway's /v1/models has been stored", async () => {
     catalogLog.info.mockClear();
     const { run, reinitialize } = gatewaySession(GATEWAY_LOG, builtIn, fromGateway);
