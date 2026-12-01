@@ -3540,9 +3540,9 @@ export function ThreadView(props: ThreadViewProps) {
               todos={threadTodos.todos}
               view={threadTodos.view}
               threadRunning={Boolean(props.activeTurnId)}
-              onStartReview={startTodoReview}
-              reviewSetup={todoReviewSetup}
-              onDoHere={doTodoHere}
+              onStartReview={threadLock ? undefined : startTodoReview}
+              reviewSetup={threadLock ? undefined : todoReviewSetup}
+              onDoHere={threadLock ? undefined : doTodoHere}
               findOpen={props.findOpen}
               revealRequest={props.threadTodoRevealRequest}
               onFocusTranscript={() => {
@@ -3838,11 +3838,11 @@ export function ThreadView(props: ThreadViewProps) {
             threadKey: threadTodos.threadKey,
             projectKey: threadTodos.projectKey,
             projectOwner: threadTodos.projectOwner,
-            onStartReview: startTodoReview,
-            reviewSetup: todoReviewSetup,
-            onDoHere: doTodoHere,
+            onStartReview: threadLock ? undefined : startTodoReview,
+            reviewSetup: threadLock ? undefined : todoReviewSetup,
+            onDoHere: threadLock ? undefined : doTodoHere,
             // The card's own answer path: start, steer or queue.
-            onAnswerQuestion: handleAnswerAsyncQuestions,
+            onAnswerQuestion: props.composerDisabled || threadLock ? undefined : handleAnswerAsyncQuestions,
             sentQuestionAnswers: threadSentAsyncQuestionAnswers,
             revealRequest: props.threadTodoRevealRequest,
           } : undefined,
@@ -4870,6 +4870,7 @@ function useThreadQuestionReplies(
     todo: ThreadTodo,
     options?: ThreadTodoResolveOptions,
   ) => {
+    if (selectedThread?.lock) return;
     const id = ++todoReviewRequestId.current;
     for (const [previousId, pending] of pendingReviewTodos.current) {
       if (threadTodoThreadKey(pending.todo) === threadTodoThreadKey(todo)) pendingReviewTodos.current.delete(previousId);
@@ -4887,6 +4888,14 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  useEffect(() => {
+    if (!selectedThread?.lock) return;
+    setTodoReviewRequest((current) => (
+      current && current.threadId === selectedThread.id && current.backend === selectedThread.source
+        ? undefined
+        : current
+    ));
+  }, [selectedThread]);
   // The card whose review the composer's panel is setting up. The card
   // waits on the panel, and offers the panel's Start review in place of its
   // own while that button is enabled and on screen.
@@ -4938,7 +4947,7 @@ function useThreadQuestionReplies(
     const { prompt, reviewFix, ...resolveOptions } = options ?? {};
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
-    if (!text || !selectedThread || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
+    if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
     try {
       const accepted = await handleAnswerAsyncQuestions(text, "queue", reviewFix);
       if (accepted && prompt === undefined) {

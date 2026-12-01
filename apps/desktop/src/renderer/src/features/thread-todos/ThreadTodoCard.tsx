@@ -128,7 +128,7 @@ export type ThreadTodoCardHandlers = {
    * Opens the composer's `/review` flow; the card resolves once it starts,
    * with `options` as the card's open-steps answer.
    */
-  onStartReview: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
+  onStartReview?: (todo: ThreadTodo, options?: ThreadTodoResolveOptions) => void;
   /** Which card's review the composer is setting up, and how to show it. */
   reviewSetup?: ThreadTodoReviewSetup;
   onResolve: (
@@ -1050,9 +1050,10 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             <button
               type="button"
               className="button button--primary thread-todo-card__button"
+              disabled={!props.onStartReview}
               onClick={() => completeCard(
                 { question: "Start the review anyway?", label: "Start review" },
-                (allowOpenItems) => props.onStartReview(todo, resolveOptions(allowOpenItems)),
+                (allowOpenItems) => props.onStartReview?.(todo, resolveOptions(allowOpenItems)),
               )}
             >
               <ReviewIcon size={12} />
