@@ -74,6 +74,22 @@ export function threadSettleRefusalText(refusal: ThreadSettleRefusal): string {
   }
 }
 
+/**
+ * Archive is held back from a busy thread for the same reasons Settle is:
+ * archiving a live turn or a queued send would drop work the operator has
+ * not seen finish.
+ */
+export function threadArchiveRefusalText(refusal: ThreadSettleRefusal): string {
+  switch (refusal) {
+    case "running":
+      return "Working now; archive it once it is idle";
+    case "queued":
+      return "Has a queued message waiting to send";
+    case "subthread-working":
+      return "A sub-thread is working or has a queued message";
+  }
+}
+
 export type SetThreadSettledRequest = {
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
