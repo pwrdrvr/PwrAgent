@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.6.0-prerelease.6 - 2026-12-01
+
+- Factory - Prepare the morning pull request queue, walk through project to-dos, and make decisions from one workflow.
+- Turn Recovery - Retry transient turn errors automatically. Opt in to resume after provider rate limits clear, and see or cancel pending retries in the thread.
+- API Keys - Save named keys by provider and select them in feature settings, including Decisions and Research.
+- MCP Servers - Paste a server configuration or import one from a supported agent CLI without changing its configuration. Complete OAuth sign-in during a turn and resume the waiting tool call.
+- GitHub and GitLab - Discover additional authenticated hosts, route requests to the matching host, and track rate limits per host.
+- Supervised Threads and Reviews - Resume parent threads when children report back or their pull requests reach a final outcome. Recover valid findings from malformed review reports in Desktop and Outpost.
+- Provider Models - Explain unavailable ACP models in Desktop and messaging. Refresh Antigravity model capabilities and retry queued work when its quota pool recovers. Suppress stale Grok update notices.
+- Desktop - Keep busy threads from being archived and put Run menu commands closer to their trigger. Reduce sidebar and workspace lookup work, and cut unnecessary writes to the local database.
+- Runtime - Fix managed Codex setup on Windows and update dependencies with security fixes.
+
 ## v1.6.0-prerelease.5 - 2026-12-01
 
 - Provider Automation - Set per-provider limits on concurrent turns so queued and automated work waits for capacity. Supported Antigravity automation no longer requires a billing attestation. Explicit restrictions still apply, and agent dispatch preferences are available in global Settings.
