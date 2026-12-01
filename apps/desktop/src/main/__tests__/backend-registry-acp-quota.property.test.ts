@@ -296,6 +296,11 @@ describe("ACP account quota holds", () => {
       expect(await registry.submitTurn({ backend, threadId: first.threadId, input })).toMatchObject({ status: "queued" });
       expect(await registry.submitTurn({ backend, threadId: second.threadId, input })).toMatchObject({ status: "started" });
       expect(prompts).toEqual(["pool-1", "pool-2"]);
+      const ref = { backend, threadId: second.threadId } as const;
+      expect(await registry.submitTurn({ ...ref, input, model: limited })).toMatchObject({ status: "queued" });
+      const queued = registry.getQueuedTurnsForThread(ref);
+      expect(queued).toMatchObject([{ model: limited, manualReleaseRequired: true }]);
+      expect(Object.values(registry.getQueuedTurnsSnapshot())).toContainEqual(queued);
     } finally {
       await registry.close();
     }

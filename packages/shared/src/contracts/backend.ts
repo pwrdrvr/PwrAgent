@@ -2,6 +2,8 @@ import type { AppServerBackendKind, ThreadExecutionMode } from "./normalized-app
 import type { FederationTarget } from "./federation";
 import type { DesktopProviderModelDefaults } from "./settings";
 
+export type AntigravityQuotaPool = "gemini" | "claude-gpt";
+
 export type BackendSourceKind = "builtin" | "acp";
 
 export type BackendAcpDistributionKind = "npx" | "uvx" | "binary" | "local";
@@ -425,6 +427,8 @@ export type BackendSummary = {
   rateLimitsAccountKey?: string;
   /** Epoch milliseconds when the owning provider account can dispatch again. */
   quotaHeldUntil?: number;
+  /** Effective AGY deadlines, including any account-wide hold. An absent pool in this map is available. */
+  quotaHeldUntilByPool?: Partial<Record<AntigravityQuotaPool, number>>;
   serverName?: string;
   serverVersion?: string;
   methods: string[];

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { BackendRateLimitSummary } from "@pwragent/shared/contracts/backend";
+import { quotaDeadlineForPool } from "@pwragent/shared/acp-quota";
+import type { AntigravityQuotaPool, BackendRateLimitSummary, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 
@@ -76,14 +77,6 @@ function formattedErrorData(message: string | undefined): Record<string, unknown
   } catch {
     return undefined;
   }
-}
-
-export type AntigravityQuotaPool = "gemini" | "claude-gpt";
-
-export function antigravityModelPool(model?: string): AntigravityQuotaPool | undefined {
-  if (/^gemini-/i.test(model ?? "")) return "gemini";
-  if (/^(?:claude|gpt)-/i.test(model ?? "")) return "claude-gpt";
-  return undefined;
 }
 
 export function antigravityLimitPool(limit: BackendRateLimitSummary): AntigravityQuotaPool | undefined {
@@ -185,14 +178,26 @@ export class AcpQuotaHolds {
   }
 
   until(backend: AcpBackendId, account: string | undefined, pool?: AntigravityQuotaPool): number | undefined {
-    if (!this.holds.size) return undefined;
+    return quotaDeadlineForPool(this.summary(backend, account), pool);
+  }
+
+  summary(backend: AcpBackendId, account: string | undefined): Pick<BackendSummary, "quotaHeldUntil" | "quotaHeldUntilByPool"> {
+    if (!this.holds.size) return {};
     if (backend === "acp:antigravity") this.refreshPersistedHolds(backend, account);
+    const now = Date.now();
     const deadline = (scope?: AntigravityQuotaPool) => this.holds.get(JSON.stringify([backend, account, scope]))?.until ?? 0;
-    let until = deadline();
-    if (backend === "acp:antigravity") {
-      until = pool ? Math.max(until, deadline(pool)) : Math.max(until, deadline("gemini"), deadline("claude-gpt"));
-    }
-    return until > Date.now() ? until : undefined;
+    const general = deadline();
+    if (backend !== "acp:antigravity") return general > now ? { quotaHeldUntil: general } : {};
+    const gemini = Math.max(general, deadline("gemini"));
+    const thirdParty = Math.max(general, deadline("claude-gpt"));
+    const quotaHeldUntil = Math.max(gemini, thirdParty);
+    return quotaHeldUntil > now ? {
+      quotaHeldUntil,
+      quotaHeldUntilByPool: {
+        ...(gemini > now ? { gemini } : {}),
+        ...(thirdParty > now ? { "claude-gpt": thirdParty } : {}),
+      },
+    } : {};
   }
 
   /** Capture the deadlines a usage read can answer for, including a sibling owner's persisted holds. */

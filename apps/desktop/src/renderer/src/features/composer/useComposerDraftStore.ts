@@ -56,6 +56,8 @@ export type ComposerQueuedTurnSnapshot = {
   backendQueuePending?: boolean;
   /** Main-process FIFO entry once the renderer has handed off dispatch ownership. */
   queueEntryId?: string;
+  /** Explicit model override on the owner's queued turn. */
+  model?: string;
   /** Owner-clock creation time used to reject older navigation snapshots. */
   queueEntryCreatedAt?: number;
   /**

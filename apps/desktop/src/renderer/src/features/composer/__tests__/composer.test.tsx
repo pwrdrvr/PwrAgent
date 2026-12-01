@@ -13850,6 +13850,57 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   });
 
+  it.each([
+    { held: "claude-gpt", session: "claude-sonnet", override: "gemini-flash" },
+    { held: "gemini", session: "gpt-oss", override: undefined },
+  ] as const)("keeps Retry manual when only $held remains exhausted", async ({ held, session, override }) => {
+    const backend = "acp:antigravity";
+    const federationTarget = { scope: "remote", instanceId: "owner" } as const;
+    const releaseQueuedTurn = vi.fn(async () => ({ disposition: "started" as const, turnId: "retry", queueEntryId: "first" }));
+    let publish!: (event: AgentEvent) => void;
+    const props = {
+      disabled: false, skills: [],
+      desktopApi: { releaseQueuedTurn, onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        publish = listener;
+        return () => undefined;
+      } },
+      thread: {
+        id: "thread-1", title: "Recipient", titleSource: "explicit", source: backend,
+        federation: { ref: { backend, threadId: "thread-1", target: federationTarget }, instanceLabel: "Owner", peerStatus: "connected" },
+        linkedDirectories: [], inbox: { inInbox: false }, acpRuntime: { configValues: { model: session } },
+      },
+    } satisfies ComponentProps<typeof Composer>;
+    const until = Date.now() + 60_000;
+    const legacy = { ...backendSummary(backend), quotaHeldUntil: until };
+    const view = render(<Composer {...props} backends={[legacy]} />);
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "first", displayText: "Queued reply",
+      position: 1, status: "held", origin: "manual", model: override,
+    } } }));
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    // Both pools are held, but this entry's deadline is earlier than the aggregate.
+    const earlier = until - 30_000;
+    const pool = held === "gemini" ? "claude-gpt" : "gemini";
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until, [pool]: earlier } }]} />);
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toHaveTextContent(new Date(earlier).toLocaleString([], {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+    }));
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until } }]} />);
+    expect(retry).toBeEnabled();
+    expect(screen.getByText("Held for retry")).toBeInTheDocument();
+    // An unclassified override must take the aggregate even if the session's pool is open.
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "second", displayText: "Unknown pool", position: 2, status: "held", origin: "manual", model: "unknown",
+    } } }));
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    expect(releaseQueuedTurn).not.toHaveBeenCalled();
+    await clickButton("Retry");
+    expect(releaseQueuedTurn).toHaveBeenCalledExactlyOnceWith({ queueEntryId: "first", federationTarget });
+  });
+
   it("refreshes an existing queued preview only when the owner replaces input", async () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const draftStore = result.current;
