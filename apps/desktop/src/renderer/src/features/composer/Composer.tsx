@@ -308,7 +308,6 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
-  buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
@@ -392,7 +391,8 @@ import {
 import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
-import { useComposerAutocomplete } from "./useComposerAutocomplete";
+import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
@@ -6111,7 +6111,7 @@ function useComposerController(props: ComposerProps) {
     desktopApi: props.desktopApi,
     federationTarget: filesystemFederationTarget,
   });
-  const mentionNavigationQuery = directoryRefTrigger?.query ?? rawHashReferenceQuery;
+  const mentionNavigationQuery = directoryRefTrigger?.query ?? hashReferenceTrigger?.query;
   const ensureMentionNavigation = mentionNavigation.ensureLoaded;
   const releaseMentionNavigation = mentionNavigation.release;
   useEffect(() => {
@@ -6215,32 +6215,20 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
-  const hashReferenceQuery = hashReferenceTrigger?.query;
-  const hashReferenceViewerId = readRendererFederationTarget()?.instanceId;
-  const filteredHashReferenceOptions = useMemo(() => {
-    if (hashReferenceQuery === undefined) {
-      return [];
-    }
-    return buildHashReferenceOptions({
-      currentThread: props.thread,
-      loadedThreads: props.threads,
-      viewerInstanceId: hashReferenceViewerId,
-      localThreads: mentionNavigation.threads,
-      localOwnerMatched: mentionNavigation.settledQuery === hashReferenceQuery.trim().toLowerCase(),
-      query: hashReferenceQuery,
-      remoteThreads: federatedHashSearchResults,
-      remoteOwnerMatched: federatedHashSearchSettledQuery === hashReferenceQuery.trim(),
-    });
-  }, [
-    federatedHashSearchResults,
-    federatedHashSearchSettledQuery,
-    hashReferenceQuery,
-    hashReferenceViewerId,
-    props.thread,
-    props.threads,
-    mentionNavigation.threads,
-    mentionNavigation.settledQuery,
-  ]);
+  const {
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    numericOrder: hashNumericOrder,
+    options: filteredHashReferenceOptions,
+    setNumericOrder: setHashNumericOrder,
+  } = useComposerHashReferences({
+    currentThread: props.thread,
+    loadedThreads: props.threads,
+    localThreads: mentionNavigation.threads,
+    localSettledQuery: mentionNavigation.settledQuery,
+    query: hashReferenceTrigger?.query,
+    remoteThreads: federatedHashSearchResults,
+    remoteSettledQuery: federatedHashSearchSettledQuery,
+  });
   const {
     activeAutocompleteIndex,
     activeAutocompleteOptionId,
@@ -6269,6 +6257,7 @@ function useComposerController(props: ComposerProps) {
     federatedHashSearchLoading,
     filteredSkillCount: filteredSkills.length,
     hashReferenceListboxId,
+    hashReferenceNumericOrder: hashNumericOrder,
     hashReferenceOptions: filteredHashReferenceOptions,
     hashReferenceTrigger,
     hasEnsureSkillsLoaded: Boolean(props.onEnsureSkillsLoaded),
@@ -15251,11 +15240,20 @@ function useComposerController(props: ComposerProps) {
         <div
           className={`composer__autocomplete composer__autocomplete--hash-references composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Threads and pull requests"
-          id={hashReferenceListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
+          {hasSeenHashPullRequests ? (
+            <HashReferencePickerHeader
+              numericOrder={hashNumericOrder}
+              onChangeNumericOrder={setHashNumericOrder}
+            />
+          ) : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label="Threads and pull requests"
+            id={hashReferenceListboxId}
+          >
           {filteredHashReferenceOptions.map((option, index) => {
             const key = hashReferenceOptionKeys[index];
             const showRemoteDivider =
@@ -15410,6 +15408,7 @@ function useComposerController(props: ComposerProps) {
               Searching other instances…
             </div>
           ) : null}
+          </div>
         </div>
       ) : null
     );

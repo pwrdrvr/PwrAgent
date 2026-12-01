@@ -1,0 +1,174 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { resetHashReferencePreferencesForTests } from "../../../lib/hash-reference-preferences";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
+import {
+  EnvironmentSelectionStoreContext,
+  createEnvironmentSelectionStore,
+} from "../../thread-detail/context-panels/environment-selection-store";
+import { Composer } from "../Composer";
+import { resetComposerMentionSourcesCache } from "../useComposerMentionSources";
+
+async function flushReactUpdates(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function makePr(number: number, repo = "PwrAgent"): PrSummary {
+  return {
+    provider: "github.com",
+    org: "pwrdrvr",
+    repo,
+    number,
+    state: "passing",
+    title: `PR ${number} summary`,
+    url: `https://github.com/pwrdrvr/${repo}/pull/${number}`,
+  };
+}
+
+function makeThread(
+  id: string,
+  title: string,
+  overrides: Partial<NavigationThreadSummary> = {},
+): NavigationThreadSummary {
+  return {
+    id,
+    title,
+    titleSource: "explicit",
+    source: "codex",
+    linkedDirectories: [],
+    inbox: { inInbox: false },
+    ...overrides,
+  } as NavigationThreadSummary;
+}
+
+describe("Composer numeric # reference order toggle", () => {
+  beforeEach(() => {
+    resetHashReferencePreferencesForTests();
+    resetComposerMentionSourcesCache();
+  });
+
+  afterEach(async () => {
+    await flushReactUpdates();
+    cleanup();
+    resetHashReferencePreferencesForTests();
+  });
+
+  function renderComposer(
+    props: Parameters<typeof Composer>[0],
+  ) {
+    const store = createEnvironmentSelectionStore();
+    return render(
+      <EnvironmentSelectionStoreContext.Provider value={store}>
+        <Composer {...props} />
+      </EnvironmentSelectionStoreContext.Provider>,
+    );
+  }
+
+  it("hides the numeric order toggle when no PRs/MRs have ever been seen", async () => {
+    const current = makeThread("current", "Current");
+    const other = makeThread("other", "Fix #12345");
+    const threads = [current, other];
+    const desktopApi = {
+      onAgentEvent: () => () => undefined,
+      getNavigationQueryPage: async (request: Parameters<typeof navigationQueryFixture>[0]) =>
+        navigationQueryFixture(request, { threads }),
+    };
+    renderComposer({
+      desktopApi,
+      skills: [],
+      thread: current,
+      threads,
+    });
+    await flushReactUpdates();
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    await act(async () => {
+      fireEvent.change(textbox, { target: { value: "See #12345" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.getByRole("listbox", { name: "Threads and pull requests" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Numeric # reference order" })).toBeNull();
+  });
+
+  it("defaults to PRs/MRs first, flips stickily to Threads first without losing focus, and avoids CLS across text changes", async () => {
+    const pr12345 = makePr(12345);
+    const current = makeThread("current", "Current");
+    const prThread = makeThread("pr-thread", "Implement #12345", { prs: [pr12345] });
+    const textThread = makeThread("text-thread", "abc release notes");
+    const threads = [current, prThread, textThread];
+    const desktopApi = {
+      onAgentEvent: () => () => undefined,
+      getNavigationQueryPage: async (request: Parameters<typeof navigationQueryFixture>[0]) =>
+        navigationQueryFixture(request, { threads }),
+    };
+
+    const view = renderComposer({
+      desktopApi,
+      skills: [],
+      thread: current,
+      threads,
+    });
+    await flushReactUpdates();
+
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    // Once PRs have been observed, the toggle renders immediately even for non-numeric #abc (zero CLS).
+    await act(async () => {
+      fireEvent.change(textbox, { target: { value: "See #abc" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.getByRole("listbox", { name: "Threads and pull requests" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Numeric # reference order" })).toBeInTheDocument();
+
+    // Typing #12345 defaults to PRs/MRs first.
+    await act(async () => {
+      fireEvent.change(textbox, { target: { value: "See #12345" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    const listbox = screen.getByRole("listbox", { name: "Threads and pull requests" });
+    const initialOptions = within(listbox).getAllByRole("option");
+    expect(initialOptions[0]).toHaveTextContent("pwrdrvr/PwrAgent#12345");
+    expect(initialOptions[0]).toHaveAttribute("aria-selected", "true");
+
+    // Flipping to Threads puts threads first, resets highlight to index 0, and persists stickily.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Threads" }));
+    });
+    const flippedOptions = within(listbox).getAllByRole("option");
+    expect(flippedOptions[0]).toHaveTextContent("#Implement #12345");
+    expect(flippedOptions[0]).toHaveAttribute("aria-selected", "true");
+
+    // Enter immediately commits the newly-top thread option.
+    await act(async () => {
+      fireEvent.keyDown(textbox, { key: "Enter" });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    expect(textbox.querySelector('[data-mention-kind="thread"]')).toHaveAttribute(
+      "data-skill-path",
+      "pwragent://thread/pr-thread?backend=codex",
+    );
+
+    // Remounting preserves the sticky Threads-first preference.
+    view.unmount();
+    renderComposer({
+      desktopApi,
+      skills: [],
+      thread: current,
+      threads,
+    });
+    await flushReactUpdates();
+    const secondTextbox = screen.getByRole("textbox", { name: "Reply" });
+    await act(async () => {
+      fireEvent.change(secondTextbox, { target: { value: "Again #12345" } });
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    });
+    const secondListbox = screen.getByRole("listbox", { name: "Threads and pull requests" });
+    expect(within(secondListbox).getAllByRole("option")[0]).toHaveTextContent("#Implement #12345");
+    expect(screen.getByRole("button", { name: "Threads" })).toHaveAttribute("aria-pressed", "true");
+  });
+});

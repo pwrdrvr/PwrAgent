@@ -51,10 +51,12 @@ describe("parsePrNumberQuery", () => {
     expect(parsePrNumberQuery("  #779  ")).toBe(779);
   });
 
-  it("rejects anything that isn't a bare PR number", () => {
+  it("rejects anything that isn't a canonical bare PR number", () => {
     expect(parsePrNumberQuery("fix 779")).toBeNull();
     expect(parsePrNumberQuery("messaging")).toBeNull();
     expect(parsePrNumberQuery("#0")).toBeNull();
+    expect(parsePrNumberQuery("#042")).toBeNull();
+    expect(parsePrNumberQuery("042")).toBeNull();
     expect(parsePrNumberQuery("")).toBeNull();
     expect(parsePrNumberQuery("12345678")).toBeNull();
   });
@@ -85,8 +87,20 @@ describe("mergePrNumberMatches", () => {
     expect(mergePrNumberMatches(base, "hello", [t])).toBe(base);
   });
 
-  it("does not duplicate a thread already present in the backend results", () => {
+  it("deduplicates and promotes a PR-matched thread already present in backend results", () => {
     const t = thread({ id: "a", source: "codex", prs: [pr(779)] });
+    const filler: ThreadSearchResult = {
+      backend: "codex",
+      threadId: "filler",
+      identityKey: "codex:filler",
+      title: "Mentions 779 in body",
+      linkedDirectories: [],
+      source: "codex",
+      score: 10,
+      confidence: "high",
+      matchReasons: [{ kind: "provider_content_match" }],
+      snippets: [],
+    };
     const existing: ThreadSearchResult = {
       backend: "codex",
       threadId: "a",
@@ -99,9 +113,13 @@ describe("mergePrNumberMatches", () => {
       matchReasons: [{ kind: "summary_match" }],
       snippets: [],
     };
-    const merged = mergePrNumberMatches(response([existing]), "779", [t]);
-    expect(merged.results).toHaveLength(1);
-    expect(merged.results[0]).toBe(existing);
+    const merged = mergePrNumberMatches(response([filler, existing]), "779", [t]);
+    expect(merged.results.map((result) => result.threadId)).toEqual(["a", "filler"]);
+    expect(merged.results[0]?.confidence).toBe("high");
+    expect(merged.results[0]?.matchReasons.map((reason) => reason.kind)).toEqual([
+      "pr_number_match",
+      "summary_match",
+    ]);
   });
 });
 

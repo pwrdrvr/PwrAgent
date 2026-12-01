@@ -29,8 +29,14 @@ import {
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
   hashReferenceAnchorKey,
+  hashReferenceOptionKey,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
+import {
+  observeHashReferencePullRequests,
+  useHashReferencePreferences,
+} from "../../lib/hash-reference-preferences";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { buildSkillTooltip, findSkillTrigger } from "../../lib/skill-mentions";
 import {
   EMOJI_AUTOCOMPLETE_LIMIT,
@@ -345,6 +351,20 @@ export function useComposerMentions(params: {
         : searchEmojiShortcodes(emojiQuery, emojiCatalog, EMOJI_AUTOCOMPLETE_LIMIT),
     [emojiCatalog, emojiQuery],
   );
+  const {
+    numericOrder: hashNumericOrder,
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    setNumericOrder: setHashNumericOrder,
+  } = useHashReferencePreferences();
+  useEffect(() => {
+    if (hasSeenHashPullRequests) return;
+    observeHashReferencePullRequests([
+      sources?.currentThread,
+      ...threads,
+      ...remoteThreads,
+    ]);
+  }, [hasSeenHashPullRequests, remoteThreads, sources?.currentThread, threads]);
+
   const hashOptions = useMemo(
     () =>
       hashQuery === undefined
@@ -354,12 +374,25 @@ export function useComposerMentions(params: {
             currentThread: sources?.currentThread,
             localThreads: threads,
             localOwnerMatched: sources?.navigationSettledQuery === hashQuery.trim().toLowerCase(),
+            numericOrder: hashNumericOrder,
             query: hashQuery,
             remoteThreads,
             remoteOwnerMatched: remoteSettledQuery === hashQuery.trim(),
           }),
-    [hashQuery, remoteThreads, remoteSettledQuery, sources?.currentThread, sources?.currentThreadKey, sources?.navigationSettledQuery, threads],
+    [hashNumericOrder, hashQuery, remoteThreads, remoteSettledQuery, sources?.currentThread, sources?.currentThreadKey, sources?.navigationSettledQuery, threads],
   );
+  const hashOptionKeys = useMemo(
+    () => hashOptions.map(hashReferenceOptionKey),
+    [hashOptions],
+  );
+  const hashSelectionScope = hashQuery === undefined
+    ? undefined
+    : JSON.stringify([sources?.currentThreadKey ?? "", hashQuery, hashNumericOrder]);
+  const [hashSelection, setHashSelection] = useState<{ scope: string; key: string }>();
+  const selectedHashKey = hashSelection?.scope === hashSelectionScope ? hashSelection?.key : undefined;
+  const activeHashIndex = selectedHashKey === undefined
+    ? 0
+    : Math.max(0, hashOptionKeys.indexOf(selectedHashKey));
 
   // Skills keep an empty picker open so a missing result can be refreshed.
   // Other triggers still yield when they have no candidates.
@@ -424,7 +457,25 @@ export function useComposerMentions(params: {
     : undefined;
   const open =
     Boolean(kind) && !params.disabled && dismissKey !== dismissedKey;
-  const activeOption = Math.min(activeIndex, Math.max(optionCount - 1, 0));
+  const activeOption = kind === "hash"
+    ? Math.min(activeHashIndex, Math.max(optionCount - 1, 0))
+    : Math.min(activeIndex, Math.max(optionCount - 1, 0));
+
+  // Pin the visible `#` option by identity key so async owner/peer arrivals
+  // cannot silently jump the highlight before Enter or Tab.
+  const visibleHashKey = open && kind === "hash"
+    ? hashOptionKeys[activeOption]
+    : undefined;
+  if (
+    visibleHashKey !== hashSelection?.key
+    || (visibleHashKey !== undefined && hashSelection?.scope !== hashSelectionScope)
+  ) {
+    setHashSelection(
+      visibleHashKey !== undefined && hashSelectionScope !== undefined
+        ? { scope: hashSelectionScope, key: visibleHashKey }
+        : undefined,
+    );
+  }
 
   const skillPickerScope = sources?.skillCatalogTargetKey ?? sources?.currentThreadKey ?? "";
   const isSlashSkillPicker = !skillTrigger && Boolean(slashTrigger);
@@ -434,11 +485,11 @@ export function useComposerMentions(params: {
       ? `${skillPickerScope}:slash:${slashTrigger.start}`
       : undefined;
   const loadedSkillPickerRef = useRef<string | undefined>(undefined);
-  const navigationTriggered = Boolean(directoryTrigger || rawHashTrigger);
+  const navigationTriggered = Boolean(directoryTrigger || hashTrigger);
   const ensureSkillsLoaded = sources?.ensureSkillsLoaded;
   const ensureNavigationLoaded = sources?.ensureNavigationLoaded;
   const releaseNavigationLoaded = sources?.releaseNavigationLoaded;
-  const navigationQuery = directoryQuery ?? rawHashTrigger?.query ?? "";
+  const navigationQuery = directoryQuery ?? hashTrigger?.query ?? "";
   // Keyed on the trigger existing, NOT on there being candidates: an empty
   // population is exactly the state a load is supposed to fix.
   useEffect(() => {
@@ -740,12 +791,24 @@ export function useComposerMentions(params: {
 
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setActiveIndex((activeOption + 1) % optionCount);
+      const nextIndex = (activeOption + 1) % optionCount;
+      if (kind === "hash" && hashSelectionScope !== undefined) {
+        const nextKey = hashOptionKeys[nextIndex];
+        if (nextKey !== undefined) setHashSelection({ scope: hashSelectionScope, key: nextKey });
+      } else {
+        setActiveIndex(nextIndex);
+      }
       return true;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      setActiveIndex((activeOption - 1 + optionCount) % optionCount);
+      const nextIndex = (activeOption - 1 + optionCount) % optionCount;
+      if (kind === "hash" && hashSelectionScope !== undefined) {
+        const nextKey = hashOptionKeys[nextIndex];
+        if (nextKey !== undefined) setHashSelection({ scope: hashSelectionScope, key: nextKey });
+      } else {
+        setActiveIndex(nextIndex);
+      }
       return true;
     }
     if (
@@ -1000,6 +1063,12 @@ export function useComposerMentions(params: {
             inputRef.current?.focus();
           }}
           onRefresh={() => ensureSkillsLoaded({ force: true })}
+        />
+      ) : null}
+      {kind === "hash" && hasSeenHashPullRequests ? (
+        <HashReferencePickerHeader
+          numericOrder={hashNumericOrder}
+          onChangeNumericOrder={setHashNumericOrder}
         />
       ) : null}
       {kind === "skills" && optionCount === 0 ? (

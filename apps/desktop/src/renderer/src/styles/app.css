@@ -57722,6 +57722,63 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--hash-references {
   right: auto;
   width: min(100%, 440px);
+  overflow: hidden;
+}
+
+.composer__hash-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.composer__hash-picker-label {
+  font-weight: 500;
+}
+
+.composer__hash-picker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.composer__hash-picker-toggle-option {
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.composer__hash-picker-toggle-option:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.composer__hash-picker-toggle-option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.composer__hash-picker-toggle-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .composer__autocomplete--emoji {
