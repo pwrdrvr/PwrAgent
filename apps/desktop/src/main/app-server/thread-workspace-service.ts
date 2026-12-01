@@ -190,10 +190,16 @@ export interface ThreadWorkspaceServiceDependencies {
   readonly gitWorkspaceHandoffService: GitWorkspaceHandoffService;
   /** Maps a thread's folder to its checkout's key; tests stand in for the file system. */
   readonly resolveCheckoutIdentity?: (cwd: string) => Promise<string>;
+  /** Schedules the start of a batch of ready recovery scans. */
+  readonly scheduleRecoveryCheckoutScan?: (start: () => void) => void;
 }
 
 const THREAD_GIT_BUSY_MESSAGE = "Wait for the current turn to finish, then try again.";
 const THREAD_GIT_CHECKOUT_BUSY_MESSAGE = "Another thread is using this checkout. Wait for it to finish, then try again.";
+// Target path probes complete in separate filesystem callbacks. Allow a
+// brief collection window once per batch, never once per active checkout.
+const RECOVERY_CHECKOUT_SCAN_WINDOW_MS = 5;
+type CheckoutIdentityResolver = (cwd: string) => Promise<string>;
 
 /**
  * Registry-owned state and operations the workspace service reads. The
@@ -318,27 +324,36 @@ export class ThreadWorkspaceService {
     this.threadArchiveCoordinator = dependencies.threadArchiveCoordinator;
     this.gitWorkspaceHandoffService = dependencies.gitWorkspaceHandoffService;
     this.resolveCheckoutIdentity = dependencies.resolveCheckoutIdentity ?? resolveThreadCheckoutIdentity;
+    this.scheduleRecoveryCheckoutScan = dependencies.scheduleRecoveryCheckoutScan
+      ?? ((start) => { setTimeout(start, RECOVERY_CHECKOUT_SCAN_WINDOW_MS); });
   }
 
-  private readonly resolveCheckoutIdentity: (cwd: string) => Promise<string>;
-  private readonly queuedCheckoutScans = new Map<string, Promise<string>>();
+  private readonly resolveCheckoutIdentity: CheckoutIdentityResolver;
+  private readonly scheduleRecoveryCheckoutScan: (start: () => void) => void;
+  private pendingRecoveryCheckoutScan?: Promise<CheckoutIdentityResolver>;
 
   /**
-   * Concurrent reservation scans can ask about the same cwd. Share requests
-   * queued before the filesystem read starts. A later scan must start a new
-   * read even if the previous one is still pending: Git metadata or a
-   * symlink may have changed after that observation began.
+   * Only reservations already holding their targets when this batch starts
+   * can share observations. Later reservations get fresh reads even while
+   * this batch is still scanning. Busy and waiter checks stay per reservation.
    */
-  private readonly resolveScannedCheckoutIdentity = (cwd: string): Promise<string> => {
-    const queued = this.queuedCheckoutScans.get(cwd);
-    if (queued) return queued;
-    const read = Promise.resolve().then(() => {
-      this.queuedCheckoutScans.delete(cwd);
-      return this.resolveCheckoutIdentity(cwd);
+  private recoveryCheckoutScan(): Promise<CheckoutIdentityResolver> {
+    if (this.pendingRecoveryCheckoutScan) return this.pendingRecoveryCheckoutScan;
+    const ready = Promise.withResolvers<CheckoutIdentityResolver>();
+    this.pendingRecoveryCheckoutScan = ready.promise;
+    this.scheduleRecoveryCheckoutScan(() => {
+      this.pendingRecoveryCheckoutScan = undefined;
+      const reads = new Map<string, Promise<string>>();
+      ready.resolve((cwd) => {
+        const existing = reads.get(cwd);
+        if (existing) return existing;
+        const read = this.resolveCheckoutIdentity(cwd);
+        reads.set(cwd, read);
+        return read;
+      });
     });
-    this.queuedCheckoutScans.set(cwd, read);
-    return read;
-  };
+    return ready.promise;
+  }
 
   /**
    * Checkouts a Git action holds, by checkout key. Threads in local work
@@ -565,13 +580,14 @@ export class ThreadWorkspaceService {
   private async reserveMoveCheckouts(
     request: { backend: AppServerBackendKind; threadId: string },
     paths: ReadonlyArray<string | undefined>,
+    batchRecoveryScan = false,
   ): Promise<() => void> {
     const key = buildThreadIdentityKey(request.backend, request.threadId);
     const checkouts = await Promise.all(paths
       .map((value) => value?.trim())
       .filter((value): value is string => Boolean(value))
       .map(async (value) => await this.resolveCheckoutIdentity(value)));
-    const reservation = await this.reserveCheckouts(key, checkouts, key);
+    const reservation = await this.reserveCheckouts(key, checkouts, key, batchRecoveryScan);
     if ("refused" in reservation) throw new Error(THREAD_GIT_CHECKOUT_BUSY_MESSAGE);
     return reservation.release;
   }
@@ -587,6 +603,7 @@ export class ThreadWorkspaceService {
     key: string,
     checkouts: readonly string[],
     ignore?: string,
+    batchRecoveryScan = false,
   ): Promise<{ release: () => void } | { refused: true; occupant?: string }> {
     const held = [...new Set(checkouts)];
     if (held.some((checkout) => this.checkoutReservations.has(checkout))) return { refused: true };
@@ -603,8 +620,9 @@ export class ThreadWorkspaceService {
       }
     };
     try {
+      const resolveCheckout = batchRecoveryScan ? await this.recoveryCheckoutScan() : this.resolveCheckoutIdentity;
       for (const checkout of held) {
-        const occupant = await this.checkoutOccupant(checkout, ignore);
+        const occupant = await this.checkoutOccupant(checkout, ignore, resolveCheckout);
         if (occupant) {
           release();
           return { refused: true, occupant };
@@ -681,7 +699,11 @@ export class ThreadWorkspaceService {
    * the provider reports, which covers turns that never passed admission.
    * A start waiting for this checkout's release is not running.
    */
-  private async checkoutOccupant(checkout: string, ignore?: string): Promise<string | undefined> {
+  private async checkoutOccupant(
+    checkout: string,
+    ignore: string | undefined,
+    resolveCheckout: CheckoutIdentityResolver,
+  ): Promise<string | undefined> {
     const host = this.host();
     const candidates = new Map(this.admittedTurnThreads);
     for (const identity of this.context.turnState.threadsWithObservedTurns()) {
@@ -701,7 +723,7 @@ export class ThreadWorkspaceService {
       const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
       if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
         && waiting >= host.threadStarts.pendingCount(identity)) continue;
-      if (await this.busyThreadCheckout(identity) === checkout) return threadKey;
+      if (await this.busyThreadCheckout(identity, resolveCheckout) === checkout) return threadKey;
     }
     return undefined;
   }
@@ -711,12 +733,15 @@ export class ThreadWorkspaceService {
    * not listed yet falls back to the provider lookup the action's own thread
    * uses; unlike a turn start, a Git action can wait for a listing.
    */
-  private async busyThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
-    const known = await this.knownThreadCheckout(identity, this.resolveScannedCheckoutIdentity);
+  private async busyThreadCheckout(
+    identity: TurnStartIdentity,
+    resolveCheckout: CheckoutIdentityResolver,
+  ): Promise<string | undefined> {
+    const known = await this.knownThreadCheckout(identity, resolveCheckout);
     if (known !== undefined) return known;
     try {
       const cwd = await this.resolveThreadPrimaryCheckout(identity);
-      return cwd ? await this.resolveScannedCheckoutIdentity(cwd) : undefined;
+      return cwd ? await resolveCheckout(cwd) : undefined;
     } catch (error) {
       backendRegistryLog.warn("could not resolve a busy thread's checkout for a Git action", {
         ...identity,
@@ -1002,7 +1027,7 @@ export class ThreadWorkspaceService {
         throw new Error("This thread's worktree folder exists again. Reopen the thread to continue.");
       }
       // Another thread can name the same missing folder.
-      const releaseCheckouts = await this.reserveMoveCheckouts(request, [request.worktreePath]);
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [request.worktreePath], true);
       try {
         return await this.recreateResolvedWorktree(request, missing);
       } finally {
@@ -1108,7 +1133,7 @@ export class ThreadWorkspaceService {
       let keptWorktree: MoveThreadToMainCheckoutResponse["keptWorktree"];
       // Archiving writes the worktree, which other threads can share. The
       // main checkout's working tree is only read.
-      const releaseCheckouts = await this.reserveMoveCheckouts(request, [worktreePath]);
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [worktreePath], true);
       try {
         const worktreeStatus = await checkWorktreeDirectory(worktreePath);
         if (worktreeStatus === "available") {

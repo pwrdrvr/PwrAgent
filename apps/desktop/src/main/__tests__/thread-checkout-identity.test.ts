@@ -1,9 +1,9 @@
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { resolveThreadCheckoutIdentity } from "../app-server/thread-checkout-identity";
+import { runIsolatedGitSync } from "./helpers/isolated-git";
 
 // Rule: every spelling of one checkout resolves to one key, and a linked
 // worktree is its own checkout, never the main one it points at. The
@@ -19,10 +19,10 @@ describe("thread checkout identity", () => {
     repo = path.join(root, "repo");
     linked = path.join(root, "linked");
     await mkdir(path.join(repo, "sub", "deeper"), { recursive: true });
-    git(repo, "init");
-    git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Fixture");
-    git(repo, "worktree", "add", "--detach", linked);
+    runIsolatedGitSync(repo, ["init"]);
+    runIsolatedGitSync(repo, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "commit", "--allow-empty", "-m", "Fixture"]);
+    runIsolatedGitSync(repo, ["worktree", "add", "--detach", linked]);
     await mkdir(path.join(root, "plain"));
     await symlink(repo, path.join(root, "link"), "junction");
   });
@@ -57,7 +57,7 @@ describe("thread checkout identity", () => {
     const child = path.join(newRepo, "sub");
     await mkdir(child, { recursive: true });
     expect(await resolveThreadCheckoutIdentity(child)).toBe(child);
-    git(newRepo, "init");
+    runIsolatedGitSync(newRepo, ["init"]);
     expect(await resolveThreadCheckoutIdentity(child)).toBe(newRepo);
   });
 
@@ -66,7 +66,3 @@ describe("thread checkout identity", () => {
     expect(await resolveThreadCheckoutIdentity(missing)).toBe(path.join(root, "gone"));
   });
 });
-
-function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" });
-}

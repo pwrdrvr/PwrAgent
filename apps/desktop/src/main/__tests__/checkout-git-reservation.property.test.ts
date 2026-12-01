@@ -234,6 +234,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         invalidateArchiveCleanupReads: () => {},
       } as never,
       gitWorkspaceHandoffService: { handoff: async (request: HandoffStandIn) => await handoff(request) } as never,
+      scheduleRecoveryCheckoutScan: queueMicrotask,
       // The linked worktree's folder resolves a macrotask later, so a Git
       // action's busy-thread scan can yield to other starts part way through.
       resolveCheckoutIdentity: async (cwd: string) => {

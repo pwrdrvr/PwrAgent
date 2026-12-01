@@ -1,7 +1,11 @@
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { resolveThreadCheckoutIdentity } from "../app-server/thread-checkout-identity";
 import { ThreadWorkspaceService } from "../app-server/thread-workspace-service";
 import { checkWorktreeDirectory } from "../app-server/worktree-directory-probe";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -16,7 +20,15 @@ vi.mock("../app-server/linked-directory-identity", async (importOriginal) => ({
 type Recovery = "move to main" | "recreate";
 const identity = (threadId: string) => ({ backend: "codex" as const, threadId });
 
-function ownerFixture(resolve: (cwd: string) => Promise<string> = async (cwd) => cwd) {
+function ownerFixture({
+  resolve = async (cwd: string) => cwd,
+  root = "/",
+  scheduleRecoveryCheckoutScan,
+}: {
+  resolve?: (cwd: string) => Promise<string>;
+  root?: string;
+  scheduleRecoveryCheckoutScan?: (start: () => void) => void;
+} = { scheduleRecoveryCheckoutScan: queueMicrotask }) {
   const directories = new Map<string, LinkedDirectorySummary>();
   const unlisted = new Set<string>();
   const context = registryContextStandIn({ overlayStore: {
@@ -50,6 +62,7 @@ function ownerFixture(resolve: (cwd: string) => Promise<string> = async (cwd) =>
     } as never,
     gitWorkspaceHandoffService: {} as never,
     resolveCheckoutIdentity,
+    scheduleRecoveryCheckoutScan,
   }, () => ({
     threadStarts: lifecycle,
     threadTurnQueue: queue,
@@ -79,7 +92,8 @@ function ownerFixture(resolve: (cwd: string) => Promise<string> = async (cwd) =>
     updateThreadGitBranchMetadata: async () => {},
     publishLocalEvent: async () => {},
   }) as never);
-  vi.mocked(checkWorktreeDirectory).mockImplementation(async (cwd) => cwd.startsWith("/repo/") ? "available" : "missing");
+  vi.mocked(checkWorktreeDirectory).mockImplementation(async (cwd) =>
+    cwd.startsWith(path.join(root, "repo") + path.sep) ? "available" : "missing");
 
   return {
     service,
@@ -96,9 +110,9 @@ function ownerFixture(resolve: (cwd: string) => Promise<string> = async (cwd) =>
       context.turnState.acceptExecution(turn, "default");
     }),
     recover(kind: Recovery, threadId: string) {
-      const worktreePath = `/worktree/${threadId}`;
+      const worktreePath = path.join(root, "worktree", threadId);
       directories.set(threadId, {
-        id: threadId, kind: "worktree", label: threadId, path: `/repo/${threadId}`, worktreePath,
+        id: threadId, kind: "worktree", label: threadId, path: path.join(root, "repo", threadId), worktreePath,
       });
       const request = { ...identity(threadId), worktreePath };
       return kind === "move to main" ? service.moveThreadToMainCheckout(request) : service.recreateThreadWorktree(request);
@@ -140,6 +154,53 @@ it.each(["move to main", "recreate"] as const)("bounds the checkout identity wor
   ]);
 });
 
+it.each(["move to main", "recreate"] as const)("bounds concurrent %s identity reads with real filesystem callbacks", async (kind) => {
+  const root = await mkdtemp(path.join(tmpdir(), "pwragent-reservation-work-"));
+  const live = Array.from({ length: 4 }, (_, i) => `live-${i}`);
+  const targetsRead = Promise.withResolvers<void>();
+  const scheduled: Array<() => void> = [];
+  let targets = 0;
+  const owner = ownerFixture({
+    root,
+    scheduleRecoveryCheckoutScan: (start) => { scheduled.push(start); },
+    resolve: async (cwd) => {
+      const resolved = await resolveThreadCheckoutIdentity(cwd);
+      if (cwd.startsWith(path.join(root, "worktree") + path.sep) && ++targets === live.length) {
+        targetsRead.resolve();
+      }
+      return resolved;
+    },
+  });
+  try {
+    const { createWorktreeDirectoryProbe } =
+      await vi.importActual<typeof import("../app-server/worktree-directory-probe")>("../app-server/worktree-directory-probe");
+    vi.mocked(checkWorktreeDirectory).mockImplementation(createWorktreeDirectoryProbe());
+    const active = path.join(root, "active");
+    for (const [i, threadId] of live.entries()) {
+      const cwd = path.join(active, threadId);
+      await Promise.all([
+        mkdir(path.join(cwd, ".git"), { recursive: true }),
+        mkdir(path.join(root, "repo", `recovery-${i}`), { recursive: true }),
+      ]);
+      owner.addLocalThread(threadId, cwd);
+      await owner.start(threadId);
+    }
+    const recoveries = Promise.all(live.map((_, i) => owner.recover(kind, `recovery-${i}`)));
+    const first = await Promise.race([targetsRead.promise, recoveries]);
+    expect(first).toBeUndefined();
+    // Let all the target lookup continuations acquire their reservations, then
+    // start the batch explicitly so the work bound never depends on a timer.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (const start of scheduled) start();
+    await recoveries;
+    const activeReads = owner.resolveCheckoutIdentity.mock.calls.filter(([cwd]) => cwd.startsWith(active + path.sep));
+    expect(activeReads).toHaveLength(live.length);
+  } finally {
+    owner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("counts unlisted-thread fallback calls separately from checkout identity reads", async () => {
   expect(await countRecoveries("recreate", 2, 2, false)).toEqual([
     { identityReads: 4, fallbackReads: 4 },
@@ -148,36 +209,37 @@ it("counts unlisted-thread fallback calls separately from checkout identity read
 });
 
 it("observes newly initialized Git metadata while an older scan is still reading", async () => {
-  const repo = "/live/repo";
-  const subdir = `${repo}/sub`;
+  const repo = path.join("/", "worktree", "occupied");
+  const subdir = path.join(repo, "sub");
   const firstRead = Promise.withResolvers<void>();
   const finishFirstRead = Promise.withResolvers<void>();
   let initialized = false;
-  const owner = ownerFixture(async (cwd) => {
-    if (cwd !== subdir) return cwd;
-    if (initialized) return repo;
-    firstRead.resolve();
-    await finishFirstRead.promise;
-    return subdir;
+  const owner = ownerFixture({
+    scheduleRecoveryCheckoutScan: queueMicrotask,
+    resolve: async (cwd) => {
+      if (cwd !== subdir) return cwd;
+      if (initialized) return repo;
+      firstRead.resolve();
+      await finishFirstRead.promise;
+      return subdir;
+    },
   });
   try {
     owner.addLocalThread("live", subdir);
-    owner.addLocalThread("action", repo);
     await owner.start("live");
     const recovery = owner.recover("recreate", "independent");
     await firstRead.promise;
 
     initialized = true;
-    const work = vi.fn(async () => ({ ok: true as const }));
-    const action = owner.service.withIdleThreadCheckout(identity("action"), work);
+    const action = expect(owner.recover("move to main", "occupied")).rejects.toThrow(
+      "Another thread is using this checkout.",
+    );
     // The older observation remains pending until the second scan reaches it.
     await new Promise<void>((resolve) => setImmediate(resolve));
     finishFirstRead.resolve();
 
-    const [recovered, result] = await Promise.all([recovery, action]);
+    const [recovered] = await Promise.all([recovery, action]);
     expect(recovered).toMatchObject({ status: "recreated" });
-    expect(result).toMatchObject({ ok: false, reason: "busy" });
-    expect(work).not.toHaveBeenCalled();
   } finally {
     finishFirstRead.resolve();
     owner.close();
