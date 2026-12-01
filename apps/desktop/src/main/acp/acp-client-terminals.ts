@@ -43,7 +43,7 @@ export type AcpRetainedTerminalSnapshot = AcpTerminalOutputSnapshot & {
 export type AcpClientTerminalChangeEvent = {
   sessionId: string;
   terminalId: string;
-  kind: "output" | "exit" | "release";
+  kind: "output" | "exit" | "release" | "evict";
 };
 
 export type AcpClientTerminalChildProcess = OwnedChildProcess & {
@@ -493,6 +493,10 @@ export class AcpClientTerminalHost {
     };
   }
 
+  hasRetainedTerminal(sessionId: string, terminalId: string): boolean {
+    return this.terminals.get(terminalId)?.sessionId === sessionId;
+  }
+
   readRetainedTerminal(
     sessionId: string,
     terminalId: string,
@@ -660,6 +664,11 @@ export class AcpClientTerminalHost {
       if (!oldest) break;
       if (this.terminals.delete(oldest.terminalId)) {
         this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes - oldest.buffer.byteLength);
+        this.emitTerminalChange({
+          sessionId: oldest.sessionId,
+          terminalId: oldest.terminalId,
+          kind: "evict",
+        });
       }
     }
   }

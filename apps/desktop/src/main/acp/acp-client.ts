@@ -467,6 +467,15 @@ type AcpHydratedSessionHistory = {
   isComplete: boolean;
   hasReplay?: boolean;
   antigravityReplayPrompts?: AcpReplayPromptIdentity[];
+  terminalSnapshots?: Map<string, Record<string, unknown>>;
+};
+
+type AcpEmbeddedTerminalBinding = {
+  toolCallId: string;
+  terminalIds: Set<string>;
+  title?: string;
+  kind?: string;
+  lastPersistedFingerprint?: string;
 };
 
 type AcpSessionUpdateEvent = {
@@ -658,29 +667,9 @@ export class AcpAgentClient {
   private readonly dialect: AcpDialect;
   private readonly clientTerminals: AcpClientTerminalHost;
   /** Maps `${sessionId}\0${terminalId}` to the bound tool call referencing it via ToolCallContent::Terminal. */
-  private readonly embeddedTerminalToolCalls = new Map<
-    string,
-    {
-      sessionId: string;
-      toolCallId: string;
-      terminalIds: string[];
-      title?: string;
-      kind?: string;
-      lastPersistedFingerprint?: string;
-    }
-  >();
+  private readonly embeddedTerminalToolCalls = new Map<string, AcpEmbeddedTerminalBinding>();
   /** Maps `${sessionId}\0${toolCallId}` to the shared embedded-terminal binding for incremental updates. */
-  private readonly embeddedToolCallBindings = new Map<
-    string,
-    {
-      sessionId: string;
-      toolCallId: string;
-      terminalIds: string[];
-      title?: string;
-      kind?: string;
-      lastPersistedFingerprint?: string;
-    }
-  >();
+  private readonly embeddedToolCallBindings = new Map<string, AcpEmbeddedTerminalBinding>();
   private readonly mcpBridge?: AcpMcpBridge;
   private readonly sessionFsHandlers = new Map<string, AcpClientRequestHandler>();
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
@@ -725,7 +714,11 @@ export class AcpAgentClient {
       ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
     });
     this.clientTerminals.setOnTerminalChange((event) => {
-      this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
+      if (event.kind === "evict") {
+        this.forgetEmbeddedTerminal(event.sessionId, event.terminalId);
+      } else {
+        this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
+      }
     });
     this.mcpBridge = options.mcpBridge;
     this.normalizerOptions = acpSessionReplayNormalizerOptions(options.backendId);
@@ -2626,6 +2619,12 @@ export class AcpAgentClient {
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
     }
+    if (providerReplayedUsableHistory && localHistory.terminalSnapshots) {
+      const normalizer = this.normalizerFor(metadata.sessionId);
+      for (const [toolCallId, snapshot] of localHistory.terminalSnapshots) {
+        normalizer.overlayClientTerminalSnapshot(toolCallId, snapshot);
+      }
+    }
     return loadResult;
   }
 
@@ -3590,14 +3589,19 @@ export class AcpAgentClient {
         touchActivity: !fromSessionLoad,
       });
     }
-    const resolvedUpdate =
-      updateKind === "tool_call" || updateKind === "tool_call_update" || updateKind === "terminal"
+    // Historical terminal references belong to provider replay and the rollout
+    // overlay. They must never change another turn's live terminal bindings.
+    const { update: resolvedUpdate, lateTerminalId } =
+      !fromSessionLoad && (updateKind === "tool_call" || updateKind === "tool_call_update" || updateKind === "terminal")
         ? this.bindAndEnrichEmbeddedTerminals(sessionId, update)
-        : update;
+        : { update };
     // PwrAgent already saved the original prompt before sending it. The
     // provider echo can contain the index and belongs only in the live filter.
     if (!fromSessionLoad && !(activeTurn?.sentAgentMemory && updateKind === "user_message_chunk")) {
       this.appendHistoryUpdate(sessionId, receivedAt, resolvedUpdate);
+    }
+    if (lateTerminalId) {
+      this.publishEmbeddedTerminalUpdate(sessionId, lateTerminalId, "bind");
     }
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = activeTurn
@@ -4111,104 +4115,65 @@ export class AcpAgentClient {
   private bindAndEnrichEmbeddedTerminals(
     sessionId: string,
     update: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const terminalIds = extractAcpToolCallTerminalIds(update);
-    if (terminalIds.length === 0) {
-      return update;
-    }
+  ): { update: Record<string, unknown>; lateTerminalId?: string } {
+    const terminalIds = extractAcpToolCallTerminalIds(update)
+      .filter((terminalId) => this.clientTerminals.hasRetainedTerminal(sessionId, terminalId));
+    if (terminalIds.length === 0) return { update };
+
     const toolCallId = readAcpToolCallId(update);
-    const title = typeof update.title === "string" && update.title.trim()
-      ? update.title.trim()
-      : undefined;
-    const kind = typeof update.kind === "string" && update.kind.trim()
-      ? update.kind.trim()
-      : undefined;
-    let sharedBinding:
-      | {
-          sessionId: string;
-          toolCallId: string;
-          terminalIds: string[];
-          title?: string;
-          kind?: string;
-          lastPersistedFingerprint?: string;
-        }
-      | undefined;
+    const newlyBound = new Set<string>();
+    let boundTerminalIds = terminalIds;
     if (toolCallId) {
-      // Share one mutable binding object across all terminalIds belonging to
-      // the same tool call so multi-terminal tool calls keep every sibling
-      // terminal's output intact across incremental tool_call_update events
-      // and later live/exit/release updates.
       const toolCallKey = `${sessionId}\0${toolCallId}`;
-      sharedBinding = this.embeddedToolCallBindings.get(toolCallKey);
-      if (!sharedBinding) {
-        for (const terminalId of terminalIds) {
-          const candidate = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
-          if (candidate && candidate.toolCallId === toolCallId) {
-            sharedBinding = candidate;
-            break;
-          }
-        }
-      }
-      if (!sharedBinding) {
-        sharedBinding = {
-          sessionId,
-          toolCallId,
-          terminalIds: [],
-          title,
-          kind,
-        };
-      } else {
-        if (title) sharedBinding.title = title;
-        if (kind) sharedBinding.kind = kind;
-      }
+      const binding: AcpEmbeddedTerminalBinding = this.embeddedToolCallBindings.get(toolCallKey)
+        ?? { toolCallId, terminalIds: new Set<string>() };
+      if (typeof update.title === "string" && update.title.trim()) binding.title = update.title.trim();
+      if (typeof update.kind === "string" && update.kind.trim()) binding.kind = update.kind.trim();
       for (const terminalId of terminalIds) {
-        if (!sharedBinding.terminalIds.includes(terminalId)) {
-          sharedBinding.terminalIds.push(terminalId);
-        }
+        if (binding.terminalIds.has(terminalId)) continue;
+        this.forgetEmbeddedTerminal(sessionId, terminalId);
+        this.embeddedTerminalToolCalls.set(`${sessionId}\0${terminalId}`, binding);
+        binding.terminalIds.add(terminalId);
+        newlyBound.add(terminalId);
       }
-      this.embeddedToolCallBindings.delete(toolCallKey);
-      this.embeddedToolCallBindings.set(toolCallKey, sharedBinding);
-      while (this.embeddedToolCallBindings.size > 128) {
-        const oldestToolCallKey = this.embeddedToolCallBindings.keys().next().value;
-        if (typeof oldestToolCallKey !== "string") break;
-        const evicted = this.embeddedToolCallBindings.get(oldestToolCallKey);
-        this.embeddedToolCallBindings.delete(oldestToolCallKey);
-        if (evicted) {
-          for (const evictedTerminalId of evicted.terminalIds) {
-            const termKey = `${evicted.sessionId}\0${evictedTerminalId}`;
-            if (this.embeddedTerminalToolCalls.get(termKey) === evicted) {
-              this.embeddedTerminalToolCalls.delete(termKey);
-            }
-          }
-        }
-      }
-      for (const terminalId of sharedBinding.terminalIds) {
-        const key = `${sessionId}\0${terminalId}`;
-        this.embeddedTerminalToolCalls.delete(key);
-        this.embeddedTerminalToolCalls.set(key, sharedBinding);
-        while (this.embeddedTerminalToolCalls.size > 128) {
-          const oldest = this.embeddedTerminalToolCalls.keys().next().value;
-          if (typeof oldest !== "string") break;
-          this.embeddedTerminalToolCalls.delete(oldest);
-        }
-      }
+      // The terminal host removes IDs as it evicts released terminals, so
+      // sibling lookups are bounded by the retained terminals.
+      this.embeddedToolCallBindings.set(toolCallKey, binding);
+      boundTerminalIds = [...binding.terminalIds];
     }
-    return enrichAcpToolUpdateWithTerminalSnapshots(
+
+    let lateTerminalId: string | undefined;
+    const enriched = enrichAcpToolUpdateWithTerminalSnapshots(
       update,
-      (terminalId) =>
-        this.clientTerminals.readRetainedTerminal(
+      (terminalId) => {
+        const snapshot = this.clientTerminals.readRetainedTerminal(
           sessionId,
           terminalId,
           MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
-        ),
-      sharedBinding?.terminalIds,
+        );
+        if (snapshot?.exitStatus && newlyBound.has(terminalId)) lateTerminalId ??= terminalId;
+        return snapshot;
+      },
+      boundTerminalIds,
     );
+    return { update: enriched, lateTerminalId };
+  }
+
+  private forgetEmbeddedTerminal(sessionId: string, terminalId: string): void {
+    const key = `${sessionId}\0${terminalId}`;
+    const binding = this.embeddedTerminalToolCalls.get(key);
+    if (!binding) return;
+    this.embeddedTerminalToolCalls.delete(key);
+    binding.terminalIds.delete(terminalId);
+    if (binding.terminalIds.size === 0) {
+      this.embeddedToolCallBindings.delete(`${sessionId}\0${binding.toolCallId}`);
+    }
   }
 
   private publishEmbeddedTerminalUpdate(
     sessionId: string,
     terminalId: string,
-    changeKind: "output" | "exit" | "release",
+    changeKind: "output" | "exit" | "release" | "bind",
   ): void {
     const binding = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
     if (!binding) {
@@ -4228,7 +4193,7 @@ export class AcpAgentClient {
       toolCallId: binding.toolCallId,
       ...(binding.title ? { title: binding.title } : {}),
       kind: binding.kind ?? "execute",
-      content: binding.terminalIds.map((id) => ({ type: "terminal", terminalId: id })),
+      content: Array.from(binding.terminalIds, (id) => ({ type: "terminal", terminalId: id })),
     };
     const enriched = enrichAcpToolUpdateWithTerminalSnapshots(
       baseUpdate,
@@ -4242,9 +4207,9 @@ export class AcpAgentClient {
             ),
     );
     // Stream live output updates only to the in-memory normalizer & UI. Persist
-    // to rollout history only at terminal exit/release boundaries (deduplicated
-    // so an immediate exit+release does not double-write the same snapshot).
-    if (changeKind === "exit" || changeKind === "release") {
+    // to rollout history when a terminal settles or is first referenced after
+    // settling. An unchanged release must also leave newer live updates alone.
+    if (changeKind !== "output") {
       const fingerprint = JSON.stringify([
         enriched.command ?? null,
         enriched.cwd ?? null,
@@ -4252,11 +4217,26 @@ export class AcpAgentClient {
         enriched.status ?? null,
         enriched.output ?? null,
       ]);
-      if (binding.lastPersistedFingerprint !== fingerprint) {
-        binding.lastPersistedFingerprint = fingerprint;
-        this.appendHistoryUpdate(sessionId, receivedAt, enriched);
+      if (binding.lastPersistedFingerprint === fingerprint) {
+        return;
       }
+      // A verified replay can replace provider history. The terminal
+      // belongs to this client, so keep its snapshot independently.
+      this.options.rolloutStore?.appendUpdate({
+        backendId: this.options.backendId,
+        sessionId,
+        receivedAt,
+        // If the reference arrived after exit, the provider update just
+        // established the tool status. Persist only the terminal fields.
+        update: this.managedReviewRolloutUpdate(
+          sessionId,
+          changeKind === "bind" ? { ...enriched, status: undefined } : enriched,
+        ),
+        clientTerminalSnapshot: true,
+      });
+      binding.lastPersistedFingerprint = fingerprint;
     }
+    if (changeKind === "bind") return;
     const replay = this.normalizerFor(sessionId).apply({
       sessionId,
       update: enriched,
@@ -4694,10 +4674,19 @@ export class AcpAgentClient {
     let hasTranscriptHistory = false;
     let hasMetadataOnlyPromptRecords = false;
     const replayPrompts: AcpReplayPromptIdentity[] = [];
+    let terminalSnapshots: Map<string, Record<string, unknown>> | undefined;
     const { current: records } = await this.workspaceHistoryAsync(metadata);
     for (const record of records) {
       if (isPwrAgentSyntheticAcpUpdate(record.update)) {
         continue;
+      }
+      if (record.clientTerminalSnapshot === true) {
+        const toolCallId = readAcpToolCallId(record.update);
+        if (!toolCallId) continue;
+        (terminalSnapshots ??= new Map()).set(toolCallId, record.update);
+        // In a local fallback, preserve the snapshot's position among tool
+        // updates. A snapshot alone cannot stand in for provider history.
+        if (!normalizer.hasToolActivity(toolCallId)) continue;
       }
       const kind = readUpdateKind(record.update);
       if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
@@ -4727,6 +4716,7 @@ export class AcpAgentClient {
         && replay.threadStatus === "idle",
       hasReplay,
       antigravityReplayPrompts: needsPromptReplayOverlay ? replayPrompts : undefined,
+      terminalSnapshots,
     };
   }
 

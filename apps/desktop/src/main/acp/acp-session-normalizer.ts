@@ -336,30 +336,8 @@ export function extractAcpToolCallTerminalIds(
 const ACP_TERMINAL_TRUNCATED_MARKER = "[output truncated]";
 const ACP_TERMINAL_TRUNCATED_PREFIX = `${ACP_TERMINAL_TRUNCATED_MARKER}\n`;
 
-function sliceBoundedTailText(
-  text: string,
-  maxChars: number,
-): { text: string; truncated: boolean } {
-  if (maxChars <= 0) {
-    return { text: "", truncated: text.length > 0 };
-  }
-  if (text.length <= maxChars) {
-    return { text, truncated: false };
-  }
-  let start = text.length - maxChars;
-  if (
-    start > 0
-    && /[\uDC00-\uDFFF]/.test(text[start] ?? "")
-    && /[\uD800-\uDBFF]/.test(text[start - 1] ?? "")
-  ) {
-    start += 1;
-  }
-  return { text: text.slice(start), truncated: true };
-}
-
 function formatRetainedAcpTerminalOutput(
   snapshot: AcpRetainedTerminalSnapshot,
-  maxChars: number = MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
 ): string | undefined {
   let body = snapshot.output;
   let truncated = snapshot.truncated;
@@ -382,7 +360,7 @@ function formatRetainedAcpTerminalOutput(
 
   if (!truncated) {
     const suffix = suffixFor(body);
-    if (body.length + suffix.length <= maxChars) {
+    if (Buffer.byteLength(body) + suffix.length <= MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
       const result = `${body}${suffix}`;
       return result.length > 0 ? result : undefined;
     }
@@ -393,18 +371,14 @@ function formatRetainedAcpTerminalOutput(
     const combined = includeSignalNote && signalNote
       ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
       : ACP_TERMINAL_TRUNCATED_MARKER;
-    return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+    return combined;
   }
 
   const suffix = suffixFor(body);
-  const bodyBudget = Math.max(0, maxChars - ACP_TERMINAL_TRUNCATED_PREFIX.length - suffix.length);
-  if (bodyBudget === 0) {
-    const fallback = includeSignalNote && signalNote
-      ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
-      : ACP_TERMINAL_TRUNCATED_MARKER;
-    return fallback.length <= maxChars ? fallback : fallback.slice(0, maxChars);
-  }
-  const slicedBody = sliceBoundedTailText(body, bodyBudget).text;
+  const bodyBudget = MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - ACP_TERMINAL_TRUNCATED_PREFIX.length - suffix.length;
+  const tail = new AcpBoundedUtf8Buffer(bodyBudget);
+  tail.append(body);
+  const slicedBody = tail.readText().output;
   const finalSuffix = suffixFor(slicedBody);
   return `${ACP_TERMINAL_TRUNCATED_PREFIX}${slicedBody}${finalSuffix}`;
 }
@@ -440,15 +414,16 @@ export function enrichAcpToolUpdateWithTerminalSnapshots(
   if (formattedOutputs.length === 1) {
     combinedOutput = formattedOutputs[0];
   } else if (formattedOutputs.length > 1) {
-    const joined = formattedOutputs.join("\n");
-    if (joined.length <= MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
-      combinedOutput = joined;
+    const combined = new AcpBoundedUtf8Buffer(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+    for (const [index, output] of formattedOutputs.entries()) {
+      if (index > 0) combined.append("\n");
+      combined.append(output);
+    }
+    if (!combined.truncated) {
+      combinedOutput = combined.readText().output;
     } else {
-      const tailBudget = Math.max(
-        0,
-        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - ACP_TERMINAL_TRUNCATED_PREFIX.length,
-      );
-      const tail = sliceBoundedTailText(joined, tailBudget).text;
+      const tailBudget = MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - ACP_TERMINAL_TRUNCATED_PREFIX.length;
+      const tail = combined.readTailText(tailBudget).output;
       combinedOutput = tail.startsWith(ACP_TERMINAL_TRUNCATED_MARKER)
         ? tail
         : `${ACP_TERMINAL_TRUNCATED_PREFIX}${tail}`;
@@ -1407,6 +1382,38 @@ export class AcpSessionReplayNormalizer {
       },
       threadStatus: this.status,
       ...(this.latestContextWindow ? { contextWindow: this.latestContextWindow } : {}),
+    };
+  }
+
+  hasToolActivity(toolCallId: string): boolean {
+    return this.typedEntryIndexes.has(`activity:${toolCallId}`);
+  }
+
+  overlayClientTerminalSnapshot(toolCallId: string, snapshot: Record<string, unknown>): void {
+    const index = this.typedEntryIndexes.get(`activity:${toolCallId}`);
+    if (index === undefined) return;
+    const entry = this.entries[index];
+    if (entry?.type !== "activity") return;
+    const [detail, ...otherDetails] = entry.details;
+    const rawCommand = readString(snapshot, "command");
+    if (detail?.kind !== "command" || !rawCommand) return;
+    const providerCommand = detail.command;
+    // A replayed tool can include its own result, even if it used a
+    // client terminal during the live turn. Keep those fields when present.
+    this.entries[index] = {
+      ...entry,
+      status: entry.status ?? readToolActivityStatus(snapshot),
+      details: [{
+        ...detail,
+        command: {
+          ...providerCommand,
+          displayCommand: providerCommand?.rawCommand ? providerCommand.displayCommand : rawCommand,
+          rawCommand: providerCommand?.rawCommand ?? rawCommand,
+          cwd: providerCommand?.cwd ?? readString(snapshot, "cwd"),
+          output: providerCommand?.output ?? readToolOutput(snapshot),
+          exitCode: providerCommand?.exitCode ?? readNumber(snapshot, "exitCode"),
+        },
+      }, ...otherDetails],
     };
   }
 
