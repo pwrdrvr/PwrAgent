@@ -25,6 +25,10 @@ import {
   type DescribeThreadMcpConnectionsResponse,
   type ProbeMcpConnectionRequest,
   type ProbeMcpConnectionResponse,
+  type ScanAgentMcpConfigsRequest,
+  type ScanAgentMcpConfigsResponse,
+  type CopyAgentMcpConfigRequest,
+  type CopyAgentMcpConfigResponse,
   type TestMcpStdioConnectionRequest,
   type TestMcpStdioConnectionResponse,
   type UpdateMcpConnectionRequest,
@@ -111,6 +115,8 @@ import {
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
+  MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
   PWRSUITE_INSTALLER_CANCEL_CHANNEL,
   PWRSUITE_INSTALLER_EVENT_CHANNEL,
   PWRSUITE_INSTALLER_OPEN_CHANNEL,
@@ -665,6 +671,30 @@ export function registerMcpConnectionIpcHandlers(
       return await service.testGithubConnection(request);
     },
   );
+  ipcMain.removeHandler(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+    async (
+      event,
+      request: ScanAgentMcpConfigsRequest = {},
+    ): Promise<ScanAgentMcpConfigsResponse> => {
+      // Reads this machine's local CLI config files strictly read-only: only its own windows may ask.
+      requireLocalOwner(event);
+      return await service.scanAgentMcpConfigs(request);
+    },
+  );
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL);
+  ipcMain.handle(
+    MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+    async (
+      event,
+      request: CopyAgentMcpConfigRequest,
+    ): Promise<CopyAgentMcpConfigResponse> => {
+      requireLocalOwner(event);
+      const connection = await service.copyAgentMcpConfig(request);
+      return { connection };
+    },
+  );
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL);
   ipcMain.handle(
     MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL,
@@ -891,6 +921,8 @@ export function disposeMcpConnectionIpcHandlers(): void {
   ipcMain.removeHandler(MCP_CONNECTION_TEST_STDIO_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_INSPECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_GITHUB_TEST_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL);
+  ipcMain.removeHandler(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_STATUS_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_CONNECT_CHANNEL);
   ipcMain.removeHandler(MCP_CONNECTION_PWRSNAP_OPEN_CHANNEL);
