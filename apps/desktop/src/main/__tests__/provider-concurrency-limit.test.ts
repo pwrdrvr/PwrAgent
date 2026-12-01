@@ -3,7 +3,11 @@ import {
   ProviderConcurrencyScheduler,
   type ProviderConcurrencyWaitEntry,
 } from "@pwragent/owner-core/provider-concurrency-scheduler";
-import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
+import {
+  ThreadTurnQueue,
+  type ThreadTurnQueueLifecycleEvent,
+} from "@pwragent/owner-core/thread-turn-queue";
+import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
@@ -71,7 +75,7 @@ describe("PWR-261 per-provider concurrency caps & burst holding integration", ()
       onAdmitted: (entries) => {
         for (const entry of entries) {
           const parsed = parseThreadIdentityKey(entry.threadKey);
-          if (parsed) queue.scheduleThreadDrain(parsed);
+          if (parsed) queue.drainAdmittedSlot(parsed);
         }
       },
     });
@@ -401,5 +405,284 @@ describe("PWR-261 per-provider concurrency caps & burst holding integration", ()
         maxConcurrentTurns: 6,
       },
     });
+  });
+
+  it("preserves Antigravity maxConcurrentTurns on config load when automation mode is allow", () => {
+    const allowToml = [
+      "[acp_agents.antigravity]",
+      "automation_restriction_disabled = true",
+      "",
+      "[acp_agents.antigravity.api_billing_attestation]",
+      'acknowledged_at = "2026-11-30T10:00:00.000Z"',
+      'confirmed_at = "2026-11-30T10:05:00.000Z"',
+      "policy_version = 1",
+      "",
+      "[[models.provider_automation_policies]]",
+      'provider = "acp:antigravity"',
+      'mode = "allow"',
+      "max_concurrent_turns = 5",
+      'attestation_acknowledged_at = "2026-11-30T10:00:00.000Z"',
+      'attestation_confirmed_at = "2026-11-30T10:05:00.000Z"',
+      "attestation_policy_version = 1",
+      "",
+    ].join("\n");
+
+    const parsed = parseDesktopSettingsToml(allowToml, "/tmp/config.toml");
+    expect(parsed.models?.providerAutomationPolicies?.["acp:antigravity"]).toEqual({
+      provider: "acp:antigravity",
+      mode: "allow",
+      maxConcurrentTurns: 5,
+      attestation: {
+        acknowledgedAt: "2026-11-30T10:00:00.000Z",
+        confirmedAt: "2026-11-30T10:05:00.000Z",
+        policyVersion: 1,
+      },
+    });
+  });
+
+  it("does not release an active turn's slot when PR auto-dispatch sees a busy thread, and clears waits/listeners on pause() and close()", async () => {
+    const { dbPath, tempDir } = createTempStateDb("pwr261-autofix-busy-");
+    tempDirs.push(tempDir);
+    const stateDb = StateDb.open(dbPath);
+    const store = new SqliteOverlayStore(stateDb);
+    const clock = Date.UTC(2026, 11, 1, 10, 0, 0);
+
+    const pr1 = makeConflictPr(101);
+    const pr2 = makeConflictPr(102);
+    const prsByKey = new Map<string, PrSummary>([
+      [buildPullRequestStatusKey(pr1), pr1],
+      [buildPullRequestStatusKey(pr2), pr2],
+    ]);
+    const admissionListeners = new Set<
+      (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+    >();
+
+    const scheduler = new ProviderConcurrencyScheduler({
+      initialPolicies: {
+        codex: { provider: "codex", mode: "inherit_policy", maxConcurrentTurns: 1 },
+      },
+      onAdmitted: (entries) => {
+        for (const listener of admissionListeners) listener(entries);
+      },
+    });
+
+    const t1Key = buildThreadIdentityKey("codex", "busy-thread");
+    const t2Key = buildThreadIdentityKey("codex", "waiting-thread");
+    // busy-thread already has an active running turn occupying 1/1.
+    scheduler.markInFlight("codex", t1Key);
+
+    await store.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "busy-thread", enabled: true });
+    await store.setThreadPrAutoDispatchEnabled({ backend: "codex", threadId: "waiting-thread", enabled: true });
+
+    const submitTurnIfIdle = vi.fn(async () => ({ status: "busy" as const }));
+    const coordinator = new PrAutoDispatchCoordinator({
+      store,
+      providerConcurrency: scheduler,
+      onProviderConcurrencyAdmitted: (listener) => {
+        admissionListeners.add(listener);
+        return () => admissionListeners.delete(listener);
+      },
+      getCurrentPr: (prKey) => prsByKey.get(prKey),
+      isPrAttached: () => true,
+      now: () => clock,
+      registry: { submitTurnIfIdle },
+    });
+
+    await coordinator.handleStatusSnapshot({
+      pr: pr1,
+      threadKeys: [t1Key],
+      observedAt: clock,
+      backgroundPollingEnabled: true,
+    });
+    const pending1 = await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "busy-thread" });
+    await coordinator.sendPendingNow({
+      backend: "codex",
+      threadId: "busy-thread",
+      fingerprint: pending1!.pending.fingerprint,
+    });
+
+    // Busy thread's active turn MUST still own its concurrency slot!
+    expect(submitTurnIfIdle).toHaveBeenCalledTimes(1);
+    expect(scheduler.isThreadInFlight("codex", t1Key)).toBe(true);
+    expect(scheduler.statusForProvider("codex").inFlightCount).toBe(1);
+
+    // Queue waiting-thread at capacity, then pause() must clear its held wait.
+    await coordinator.handleStatusSnapshot({
+      pr: pr2,
+      threadKeys: [t2Key],
+      observedAt: clock,
+      backgroundPollingEnabled: true,
+    });
+    const pending2 = await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "waiting-thread" });
+    await coordinator.sendPendingNow({
+      backend: "codex",
+      threadId: "waiting-thread",
+      fingerprint: pending2!.pending.fingerprint,
+    });
+    expect(scheduler.statusForProvider("codex").queuedCount).toBe(1);
+
+    coordinator.pause();
+    expect(scheduler.statusForProvider("codex").queuedCount).toBe(0);
+
+    // close() must unsubscribe its admission listener from the registry.
+    expect(admissionListeners.size).toBe(1);
+    coordinator.close();
+    expect(admissionListeners.size).toBe(0);
+
+    stateDb.close();
+  });
+
+  it("never leaks pre-allocated slots on pause/quota/dispatch hold and publishes concurrencyWait for follow-ups held in startNext", async () => {
+    const lifecycleEvents: ThreadTurnQueueLifecycleEvent[] = [];
+    const activeThreads = new Set<string>();
+    let quotaHeld = false;
+    let dispatchHeld = false;
+    let turnCounter = 0;
+
+    let queue!: ThreadTurnQueue;
+    const scheduler = new ProviderConcurrencyScheduler({
+      initialPolicies: {
+        codex: { provider: "codex", mode: "inherit_policy", maxConcurrentTurns: 1 },
+      },
+      onAdmitted: (entries) => {
+        for (const entry of entries) {
+          const parsed = parseThreadIdentityKey(entry.threadKey);
+          if (parsed) queue.drainAdmittedSlot(parsed);
+        }
+      },
+    });
+
+    queue = new ThreadTurnQueue({
+      providerConcurrency: scheduler,
+      isQuotaHeld: () => quotaHeld,
+      isDispatchHeld: () => dispatchHeld,
+      isThreadActive: ({ backend, threadId }) =>
+        activeThreads.has(buildThreadIdentityKey(backend, threadId)),
+      startTurn: async (entry) => {
+        activeThreads.add(buildThreadIdentityKey(entry.backend, entry.threadId));
+        return { backend: entry.backend, threadId: entry.threadId, turnId: `turn-${++turnCounter}` };
+      },
+      onLifecycle: (event) => {
+        lifecycleEvents.push(event);
+      },
+    });
+
+    // 1. Start turn on t1 (1/1) and queue a follow-up on t1 (not yet waiting on concurrency).
+    const t1First = await queue.submit({
+      id: "t1-1",
+      backend: "codex",
+      threadId: "t1",
+      origin: "manual",
+      input: [{ type: "text", text: "first on t1" }],
+    });
+    expect(t1First.status).toBe("started");
+    const t1Followup = await queue.submit({
+      id: "t1-2",
+      backend: "codex",
+      threadId: "t1",
+      origin: "manual",
+      input: [{ type: "text", text: "follow-up on t1" }],
+    });
+    expect(t1Followup.status).toBe("queued");
+    expect(t1Followup.status === "queued" && t1Followup.entry.concurrencyWait).toBeUndefined();
+
+    // 2. Queue t2 (held at 1/1) and t3 (held at 1/1), then pause t3 -> wait cancelled.
+    await queue.submit({
+      id: "t2-1",
+      backend: "codex",
+      threadId: "t2",
+      origin: "manual",
+      input: [{ type: "text", text: "waiting t2" }],
+    });
+    await queue.submit({
+      id: "t3-1",
+      backend: "codex",
+      threadId: "t3",
+      origin: "manual",
+      input: [{ type: "text", text: "waiting t3" }],
+    });
+    expect(scheduler.statusForProvider("codex").queuedCount).toBe(2);
+    await queue.setEntryPaused("t3-1", true);
+    expect(scheduler.waitStateForEntry("t3-1")).toBeUndefined();
+    expect(scheduler.statusForProvider("codex").queuedCount).toBe(1);
+
+    // 3. Complete t1 -> scheduler admits t2 (1/1); t1's follow-up enters startNext,
+    //    hits capacity, updates concurrencyWait, and emits a queued lifecycle event!
+    activeThreads.delete(buildThreadIdentityKey("codex", "t1"));
+    await queue.releaseThread({
+      backend: "codex",
+      threadId: "t1",
+      turnId: t1First.status === "started" ? t1First.turnId : "",
+      status: "turn/completed",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const followupQueuedEvent = lifecycleEvents.find(
+      (event) =>
+        event.type === "queued"
+        && event.entry.id === "t1-2"
+        && event.entry.concurrencyWait !== undefined,
+    );
+    expect(followupQueuedEvent).toBeDefined();
+    expect(queue.getQueuedEntries({ backend: "codex", threadId: "t1" })[0]?.concurrencyWait)
+      .toMatchObject({ provider: "codex", inFlightCount: 1, effectiveCap: 1, canStartNow: true });
+
+    // 4. startNow while quota-held returns busy without leaking a slot.
+    quotaHeld = true;
+    const blockedStartNow = await queue.startNow("t1-2");
+    expect(blockedStartNow.disposition).toBe("busy");
+    expect(scheduler.statusForProvider("codex").inFlightCount).toBe(1);
+    quotaHeld = false;
+
+    // 5. Complete t2 while dispatchHeld is true -> t1 is pre-admitted, cannot start,
+    //    and releases its pre-admitted slot instead of leaking it permanently!
+    dispatchHeld = true;
+    activeThreads.delete(buildThreadIdentityKey("codex", "t2"));
+    await queue.releaseThread({
+      backend: "codex",
+      threadId: "t2",
+      status: "turn/completed",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scheduler.statusForProvider("codex").inFlightCount).toBe(0);
+  });
+
+  it("releases concurrency slot and purges waits only when archiveThread succeeds, not when it rejects", async () => {
+    const scheduler = new ProviderConcurrencyScheduler({
+      initialPolicies: {
+        codex: { provider: "codex", mode: "inherit_policy", maxConcurrentTurns: 1 },
+      },
+    });
+    const t1Key = buildThreadIdentityKey("codex", "t1");
+    scheduler.markInFlight("codex", t1Key);
+    scheduler.requestSlot({
+      id: "wait-t1",
+      provider: "codex",
+      threadKey: t1Key,
+      tier: "interactive",
+    });
+
+    const coordinator = {
+      archiveThread: vi.fn(),
+    };
+    const registry = Object.create(DesktopBackendRegistry.prototype) as DesktopBackendRegistry;
+    Object.assign(registry, {
+      threadArchiveCoordinator: coordinator,
+      providerConcurrencyScheduler: scheduler,
+    });
+
+    // Rejected archive must preserve the active slot.
+    coordinator.archiveThread.mockRejectedValueOnce(new Error("dirty worktree"));
+    await expect(
+      registry.archiveThread({ backend: "codex", threadId: "t1" }),
+    ).rejects.toThrow("dirty worktree");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scheduler.isThreadInFlight("codex", t1Key)).toBe(true);
+
+    // Fulfilled archive releases the slot.
+    coordinator.archiveThread.mockResolvedValueOnce({ backend: "codex", threadId: "t1" });
+    await registry.archiveThread({ backend: "codex", threadId: "t1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(scheduler.isThreadInFlight("codex", t1Key)).toBe(false);
   });
 });

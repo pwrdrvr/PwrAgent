@@ -2743,11 +2743,20 @@ function normalizeDesktopConfig(
       });
     }
     if (antigravityAllowed && rawAntigravityPolicy?.mode === "allow") {
+      const preservedCap =
+        typeof rawAntigravityPolicy.maxConcurrentTurns === "number"
+        && Number.isInteger(rawAntigravityPolicy.maxConcurrentTurns)
+        && rawAntigravityPolicy.maxConcurrentTurns >= 0
+          ? rawAntigravityPolicy.maxConcurrentTurns
+          : undefined;
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
           provider: "acp:antigravity",
           mode: "allow",
+          ...(preservedCap !== undefined
+            ? { maxConcurrentTurns: preservedCap }
+            : {}),
           ...(resolvedAntigravityAttestation
             ? { attestation: resolvedAntigravityAttestation }
             : {}),

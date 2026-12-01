@@ -83,6 +83,8 @@ export type ProviderConcurrencyAction =
 export type ProviderConcurrencyTransitionResult = {
   readonly state: ProviderConcurrencyState;
   readonly decision?: "admitted" | "held" | "not_found";
+  /** True when this transition newly added `threadKey` to `inFlightByProvider`. */
+  readonly acquired?: boolean;
   readonly admitted: readonly ProviderConcurrencyWaitEntry[];
   readonly waitState?: ProviderConcurrencyWaitState;
   readonly changedProviders: readonly AppServerBackendKind[];
@@ -389,6 +391,7 @@ export function transitionProviderConcurrencyState(
         return {
           state,
           decision: "admitted",
+          acquired: false,
           admitted: [],
           changedProviders: [],
         };
@@ -398,13 +401,16 @@ export function transitionProviderConcurrencyState(
       const currentQueue = state.waitQueueByProvider.get(action.provider) ?? [];
       const existingIndex = currentQueue.findIndex((entry) => entry.id === action.id);
       const inFlightCount = currentInFlight?.size ?? 0;
+      const hasEligibleWaiterAhead = currentQueue.some(
+        (entry, idx) =>
+          (existingIndex === -1 || idx < existingIndex)
+          && !currentInFlight?.has(entry.threadKey),
+      );
 
       const canAdmitNow =
         action.override === true
         || cap === undefined
-        || (inFlightCount < cap
-          && (currentQueue.length === 0
-            || (existingIndex === 0 && currentQueue[0]?.id === action.id)));
+        || (inFlightCount < cap && !hasEligibleWaiterAhead);
 
       if (canAdmitNow) {
         const nextSet = new Set(currentInFlight);
@@ -428,6 +434,7 @@ export function transitionProviderConcurrencyState(
             ),
           },
           decision: "admitted",
+          acquired: true,
           admitted: [],
           changedProviders: [action.provider],
         };
@@ -438,6 +445,7 @@ export function transitionProviderConcurrencyState(
         return {
           state,
           decision: "held",
+          acquired: false,
           admitted: [],
           waitState: buildWaitState(state, existing, existingIndex + 1),
           changedProviders: [],
@@ -465,6 +473,7 @@ export function transitionProviderConcurrencyState(
       return {
         state: nextState,
         decision: "held",
+        acquired: false,
         admitted: [],
         waitState: buildWaitState(nextState, entry, position),
         changedProviders: [action.provider],
@@ -659,11 +668,13 @@ export class ProviderConcurrencyScheduler {
     override?: boolean;
   }): {
     decision: "admitted" | "held";
+    acquired: boolean;
     waitState?: ProviderConcurrencyWaitState;
   } {
     const result = this.dispatch({ type: "request_slot", ...params });
     return {
       decision: result.decision === "held" ? "held" : "admitted",
+      acquired: result.acquired === true,
       ...(result.waitState ? { waitState: result.waitState } : {}),
     };
   }

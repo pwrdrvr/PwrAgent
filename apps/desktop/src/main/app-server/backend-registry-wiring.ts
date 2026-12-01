@@ -1580,7 +1580,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         if (!entry.id.startsWith("pr-auto-dispatch:")) {
           const parsed = parseThreadIdentityKey(entry.threadKey);
           if (parsed) {
-            threadTurnQueue.scheduleThreadDrain(parsed);
+            threadTurnQueue.drainAdmittedSlot(parsed);
+          } else {
+            providerConcurrencyScheduler.releaseSlot(
+              entry.provider,
+              entry.threadKey,
+              "cancelled",
+            );
           }
         }
       }

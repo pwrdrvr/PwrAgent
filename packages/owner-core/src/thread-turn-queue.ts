@@ -600,6 +600,10 @@ export class ThreadTurnQueue {
   private readonly heldAdmissionReasons = new Map<string, string>();
   private readonly admissions = new Map<string, QueueAdmission>();
   private readonly steerPreflights = new Set<string>();
+  private readonly preAdmittedSlots = new Map<
+    string,
+    { backend: AppServerBackendKind; threadId: ThreadIdentifier }
+  >();
   private readonly runningEntries = new Map<string, RunningEntry>();
   private readonly recentlyAdmittedEntries = new Map<string, AdmittedEntry>();
   private readonly recentlyProcessedTerminals = new Set<string>();
@@ -721,7 +725,9 @@ export class ThreadTurnQueue {
             const started = await starting;
             return { status: "started", entry, turnId: started.turnId };
           } catch (error) {
-            this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+            if (slot.acquired) {
+              this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+            }
             if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
             this.options.onDispatchNotSent?.([entry]);
             const queuedEntry = this.holdForQuota(key, entry, true);
@@ -751,6 +757,17 @@ export class ThreadTurnQueue {
     this.heldAdmissionReasons.clear();
     for (const timer of this.drainTimers.values()) clearImmediate(timer);
     this.drainTimers.clear();
+    for (const [key, info] of this.preAdmittedSlots) {
+      this.releasePreAdmittedSlot(key, info);
+    }
+    this.preAdmittedSlots.clear();
+    if (this.options.providerConcurrency) {
+      for (const fifo of this.queuedEntries.values()) {
+        for (const entry of fifo.entries) {
+          this.options.providerConcurrency.cancelWait(entry.id);
+        }
+      }
+    }
   }
 
   async submit(
@@ -794,7 +811,9 @@ export class ThreadTurnQueue {
           const started = await starting;
           return { status: "started", entry, turnId: started.turnId };
         } catch (error) {
-          this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+          if (slot.acquired) {
+            this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+          }
           if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
           this.options.onDispatchNotSent?.([entry]);
           positionAfterDeferral = 0;
@@ -990,7 +1009,9 @@ export class ThreadTurnQueue {
       const started = await starting;
       return { status: "started", entry, turnId: started.turnId };
     } catch (error) {
-      this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+      if (slot.acquired) {
+        this.options.providerConcurrency?.releaseSlot(entry.backend, key, "failed");
+      }
       if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
       this.options.onDispatchNotSent?.([entry]);
       return { status: "busy" };
@@ -1243,8 +1264,11 @@ export class ThreadTurnQueue {
         this.cancelEntry(entryId, refusal);
         throw new ThreadTurnQueueDispatchRefused(refusal);
       }
-      const { paused: _previous, ...rest } = entry;
+      const { paused: _previous, concurrencyWait: _wait, ...rest } = entry;
       const pauseRevision = (entry.pauseRevision ?? 0) + 1;
+      if (paused) {
+        this.options.providerConcurrency?.cancelWait(entryId);
+      }
       // Resuming a project-held wake-up is the operator sending it, so it
       // stops reading as held.
       const { projectHold: _projectHold, holdReason: _holdReason, ...released } = rest;
@@ -1529,6 +1553,9 @@ export class ThreadTurnQueue {
     }
     if (
       this.closed
+      || found.entry.manualReleaseRequired
+      || this.options.isQuotaHeld?.(found.entry.backend)
+      || this.hasActiveReviewAutoFix(found.entry)
       || this.isDispatchHeld(found.entry)
       || this.admissions.has(found.key)
       || this.dispatchSuspensions.has(found.key)
@@ -1537,7 +1564,14 @@ export class ThreadTurnQueue {
     ) {
       return { disposition: "busy", entryId };
     }
-    scheduler.startNow(entryId);
+    const admittedEntry = scheduler.startNow(entryId);
+    if (!admittedEntry) {
+      return { disposition: "not_held", entryId };
+    }
+    this.preAdmittedSlots.set(found.key, {
+      backend: found.entry.backend,
+      threadId: found.entry.threadId,
+    });
     const result = await this.startNext(found.key);
     if (result === "started") {
       const admitted = this.recentlyAdmittedEntries.get(entryId);
@@ -1559,6 +1593,38 @@ export class ThreadTurnQueue {
       };
     }
     return { disposition: "busy", entryId };
+  }
+
+  /**
+   * Schedule a drain for a thread that was just pre-admitted a concurrency slot
+   * by `ProviderConcurrencyScheduler`. If the drain cannot start a turn, the
+   * pre-admitted slot is automatically released so it never leaks.
+   */
+  drainAdmittedSlot(params: {
+    backend: AppServerBackendKind;
+    threadId: ThreadIdentifier;
+  }): void {
+    const key = this.keyFor(params);
+    if (this.closed) {
+      this.releasePreAdmittedSlot(key, params);
+      return;
+    }
+    this.preAdmittedSlots.set(key, params);
+    this.scheduleDrain(key);
+  }
+
+  private releasePreAdmittedSlot(
+    key: string,
+    info: { backend: AppServerBackendKind; threadId: ThreadIdentifier },
+  ): void {
+    if (
+      this.runningEntries.has(key)
+      || this.admissions.has(key)
+      || (this.options.isThreadActive?.(info) ?? false)
+    ) {
+      return;
+    }
+    this.options.providerConcurrency?.releaseSlot(info.backend, key, "cancelled");
   }
 
   /** Recheck the FIFO after external occupancy changes, preserving running entries and error holds. */
@@ -1666,7 +1732,15 @@ export class ThreadTurnQueue {
     send?: ThreadTurnQueueSteer;
     steerPrepared?: boolean;
     budgetReviewed?: boolean;
+    preAdmitted?: { backend: AppServerBackendKind; threadId: ThreadIdentifier };
   }): Promise<StartNextResult> {
+    const claimedPreAdmitted =
+      preflight?.preAdmitted ?? this.preAdmittedSlots.get(key);
+    if (!preflight?.preAdmitted && claimedPreAdmitted) {
+      this.preAdmittedSlots.delete(key);
+    }
+    let ownsPreAdmitted = claimedPreAdmitted;
+    try {
     if (this.closed || this.admissions.has(key) || this.dispatchSuspensions.has(key) || this.steerPreflights.has(key)) return "none";
     const fifo = this.queuedEntries.get(key);
     if (!fifo) return "none";
@@ -1704,7 +1778,15 @@ export class ThreadTurnQueue {
       } finally {
         this.steerPreflights.delete(key);
       }
-      return await this.startNext(key, { ...currentPreflight, entryId: head.id, send, steerPrepared: true });
+      const handoffPreAdmitted = ownsPreAdmitted;
+      ownsPreAdmitted = undefined;
+      return await this.startNext(key, {
+        ...currentPreflight,
+        entryId: head.id,
+        send,
+        steerPrepared: true,
+        ...(handoffPreAdmitted ? { preAdmitted: handoffPreAdmitted } : {}),
+      });
     }
     const send = steer ? (this.options.prepareSteer ? currentPreflight?.send : this.options.steerTurn) : undefined;
     if (!send && ((steer && this.options.prepareSteer) || this.runningEntries.has(key)
@@ -1719,12 +1801,47 @@ export class ThreadTurnQueue {
           this.steerPreflights.delete(key);
         }
         // The native turn may have changed while the model was answering.
-        return await this.startNext(key, { entryId: head.id, budgetReviewed: true });
+        const handoffPreAdmitted = ownsPreAdmitted;
+        ownsPreAdmitted = undefined;
+        return await this.startNext(key, {
+          entryId: head.id,
+          budgetReviewed: true,
+          ...(handoffPreAdmitted ? { preAdmitted: handoffPreAdmitted } : {}),
+        });
       }
     }
+    let acquiredSlot = false;
     if (!send) {
-      const slot = this.tryAcquireConcurrencySlot(head, key);
-      if (!slot.admitted) return "none";
+      if (ownsPreAdmitted) {
+        acquiredSlot = true;
+        ownsPreAdmitted = undefined;
+      } else {
+        const slot = this.tryAcquireConcurrencySlot(head, key);
+        if (!slot.admitted) {
+          const waitState = slot.waitState;
+          const waitChanged =
+            waitState !== undefined
+            && (head.concurrencyWait?.inFlightCount !== waitState.inFlightCount
+              || head.concurrencyWait?.effectiveCap !== waitState.effectiveCap
+              || head.concurrencyWait?.position !== waitState.position
+              || head.concurrencyWait?.tier !== waitState.tier
+              || head.concurrencyWait?.canStartNow !== waitState.canStartNow);
+          if (waitChanged) {
+            const updatedHead: ThreadTurnQueueEntry = {
+              ...head,
+              concurrencyWait: waitState,
+            };
+            queue[index] = updatedHead;
+            await this.emit({
+              type: "queued",
+              entry: updatedHead,
+              position: index + 1,
+            });
+          }
+          return "none";
+        }
+        acquiredSlot = slot.acquired;
+      }
     }
     const previousId = queue[index - 1]?.id;
     // The head and the agent messages waiting right behind it that can share
@@ -1742,7 +1859,7 @@ export class ThreadTurnQueue {
     if (queue.length === 0) this.queuedEntries.delete(key);
     this.dropSpentHold(key);
     if (members.length === 0) {
-      if (!send) {
+      if (!send && acquiredSlot) {
         this.options.providerConcurrency?.releaseSlot(head.backend, key, "cancelled");
       }
       if (queue.length > 0) this.scheduleDrain(key);
@@ -1793,7 +1910,7 @@ export class ThreadTurnQueue {
     } catch (error) {
       // Publication cannot put native-accepted guidance back in the FIFO.
       if (accepted) return "started";
-      if (!send) {
+      if (!send && acquiredSlot) {
         this.options.providerConcurrency?.releaseSlot(
           next.backend,
           key,
@@ -1830,22 +1947,31 @@ export class ThreadTurnQueue {
       }
       return "blocked";
     }
+    } finally {
+      if (ownsPreAdmitted) {
+        this.releasePreAdmittedSlot(key, ownsPreAdmitted);
+      }
+    }
   }
 
   private tryAcquireConcurrencySlot(
     entry: ThreadTurnQueueEntry,
     key: string,
-  ): { admitted: true } | { admitted: false; waitState?: ProviderConcurrencyWaitState } {
+  ):
+    | { admitted: true; acquired: boolean }
+    | { admitted: false; acquired: false; waitState?: ProviderConcurrencyWaitState } {
     const scheduler = this.options.providerConcurrency;
-    if (!scheduler) return { admitted: true };
+    if (!scheduler) return { admitted: true, acquired: false };
     const result = scheduler.requestSlot({
       id: entry.id,
       provider: entry.backend,
       threadKey: key,
       tier: classifyTurnConcurrencyTier(entry),
     });
-    if (result.decision === "admitted") return { admitted: true };
-    return { admitted: false, waitState: result.waitState };
+    if (result.decision === "admitted") {
+      return { admitted: true, acquired: result.acquired };
+    }
+    return { admitted: false, acquired: false, waitState: result.waitState };
   }
 
   private isDispatchHeld(entry: ThreadTurnQueueDispatchCandidate): boolean {
@@ -2088,8 +2214,10 @@ export class ThreadTurnQueue {
       if (!current) continue;
       if ((options.keepHeld && current.manualReleaseRequired) || (options.skipPaused && current.paused)
         || current.holdReason === QUOTA_HOLD_REASON) continue;
+      this.options.providerConcurrency?.cancelWait(current.id);
+      const { concurrencyWait: _wait, ...restCurrent } = current;
       const held = {
-        ...current,
+        ...restCurrent,
         manualReleaseRequired: true,
         holdReason: reason,
       };

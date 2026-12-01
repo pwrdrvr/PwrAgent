@@ -145,11 +145,16 @@ class RequestSlotCmd implements fc.Command<OracleModel, ProviderConcurrencySched
     });
 
     if (inFlight.has(threadKey)) {
-      // Steer/send to an already-running thread is NEVER blocked.
+      // Steer/send to an already-running thread is NEVER blocked and does not acquire a new slot.
       expect(result.decision).toBe("admitted");
-    } else if (cap === undefined || (inFlight.size < cap && queue.length === 0)) {
+      expect(result.acquired).toBe(false);
+    } else if (
+      cap === undefined
+      || (inFlight.size < cap && !queue.some((entry) => !inFlight.has(entry.threadKey)))
+    ) {
       inFlight.add(threadKey);
       expect(result.decision).toBe("admitted");
+      expect(result.acquired).toBe(true);
     } else {
       const entry: OracleWaitEntry = {
         id: entryId,
@@ -164,6 +169,7 @@ class RequestSlotCmd implements fc.Command<OracleModel, ProviderConcurrencySched
         return tierDiff !== 0 ? tierDiff : a.seq - b.seq;
       });
       expect(result.decision).toBe("held");
+      expect(result.acquired).toBe(false);
       expect(result.waitState?.canStartNow).toBe(this.tier === "interactive");
     }
 
@@ -522,6 +528,52 @@ describe("ProviderConcurrencyScheduler property & model tests", () => {
       effectiveCap: 2,
     });
     expect(admittedLog.map((e) => e.id)).toEqual(["i1", "b1"]);
+  });
+
+  it("does not let an ineligible wait-queue head block idle threads from open capacity", () => {
+    const scheduler = new ProviderConcurrencyScheduler({
+      initialPolicies: {
+        codex: { provider: "codex", mode: "inherit_policy", maxConcurrentTurns: 2 },
+      },
+    });
+
+    // Fill cap with t1 and t2, then queue t3.
+    expect(scheduler.requestSlot({ id: "r1", provider: "codex", threadKey: "codex:t1", tier: "interactive" }))
+      .toMatchObject({ decision: "admitted", acquired: true });
+    expect(scheduler.requestSlot({ id: "r2", provider: "codex", threadKey: "codex:t2", tier: "interactive" }))
+      .toMatchObject({ decision: "admitted", acquired: true });
+    expect(scheduler.requestSlot({ id: "w3", provider: "codex", threadKey: "codex:t3", tier: "interactive" }))
+      .toMatchObject({ decision: "held", acquired: false });
+
+    // Externally mark t3 in-flight while w3 still sits at the head of waitQueue,
+    // then release t1 and t2 so capacity is 1/2 (one open slot) while w3 is ineligible.
+    scheduler.markInFlight("codex", "codex:t3");
+    scheduler.releaseSlot("codex", "codex:t1", "completed");
+    scheduler.releaseSlot("codex", "codex:t2", "completed");
+    expect(scheduler.statusForProvider("codex")).toEqual({
+      inFlightCount: 1,
+      queuedCount: 1,
+      effectiveCap: 2,
+    });
+
+    // A new idle thread t4 MUST be admitted into the open slot instead of blocking behind ineligible w3.
+    const t4Res = scheduler.requestSlot({
+      id: "r4",
+      provider: "codex",
+      threadKey: "codex:t4",
+      tier: "background",
+    });
+    expect(t4Res).toMatchObject({ decision: "admitted", acquired: true });
+    expect(scheduler.statusForProvider("codex").inFlightCount).toBe(2);
+
+    // Requesting a slot on already-in-flight t3 reuses its slot with acquired: false.
+    const steerRes = scheduler.requestSlot({
+      id: "steer-t3",
+      provider: "codex",
+      threadKey: "codex:t3",
+      tier: "interactive",
+    });
+    expect(steerRes).toMatchObject({ decision: "admitted", acquired: false });
   });
 
   it("classifies interactive vs background turn tiers accurately", () => {

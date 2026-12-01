@@ -117,6 +117,7 @@ export class PrAutoDispatchCoordinator {
   private recoveryTimer: NodeJS.Timeout | undefined;
   private resumePromise: Promise<void> | undefined;
   private resumed = false;
+  private closed = false;
   private readonly unsubscribeSlotAdmissions?: () => void;
 
   constructor(
@@ -195,10 +196,25 @@ export class PrAutoDispatchCoordinator {
       const held = this.slotHeldWakes.get(entry.id);
       if (!held) continue;
       this.slotHeldWakes.delete(entry.id);
+      if (this.closed) {
+        this.options.providerConcurrency?.releaseSlot(
+          entry.provider,
+          entry.threadKey,
+          "cancelled",
+        );
+        continue;
+      }
       void this.dispatchPending(held.identity, held.fingerprint, {
         fromSlotAdmission: true,
       });
     }
+  }
+
+  private clearSlotHeldWakes(): void {
+    for (const waitId of this.slotHeldWakes.keys()) {
+      this.options.providerConcurrency?.cancelWait(waitId);
+    }
+    this.slotHeldWakes.clear();
   }
 
   private cancelSlotWaitForThread(
@@ -372,15 +388,7 @@ export class PrAutoDispatchCoordinator {
   }
 
   dispose(): void {
-    this.unsubscribeSlotAdmissions?.();
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-    if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
-    this.recoveryTimer = undefined;
-    for (const waitId of this.slotHeldWakes.keys()) {
-      this.options.providerConcurrency?.cancelWait(waitId);
-    }
-    this.slotHeldWakes.clear();
+    this.close();
   }
 
   async cancelPending(params: {
@@ -495,10 +503,13 @@ export class PrAutoDispatchCoordinator {
     this.timers.clear();
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
+    this.clearSlotHeldWakes();
     this.resumed = false;
   }
 
   close(): void {
+    this.closed = true;
+    this.unsubscribeSlotAdmissions?.();
     this.pause();
   }
 
@@ -527,7 +538,7 @@ export class PrAutoDispatchCoordinator {
     let ownsSlot = options?.fromSlotAdmission === true;
     let slotReleaseReason: "cancelled" | "failed" = "cancelled";
     try {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+    if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
     const record = await this.options.store.getThreadPrAutoDispatchPending(identity);
     if (!record || record.pending.fingerprint !== fingerprint) return;
     if (this.projectDisallows(identity, record.pending.eventKinds)) {
@@ -602,6 +613,7 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
+    if (this.closed) return;
     if (this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
@@ -623,7 +635,10 @@ export class PrAutoDispatchCoordinator {
         }
         return;
       }
-      ownsSlot = true;
+      // Only claim ownership if a brand-new slot was allocated for this thread.
+      // When the thread already has an active turn (`slot.acquired === false`),
+      // releasing on busy/early return would steal the running turn's slot.
+      ownsSlot = slot.acquired;
     }
     this.slotHeldWakes.delete(waitId);
 

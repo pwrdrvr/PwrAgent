@@ -7819,13 +7819,16 @@ export class DesktopBackendRegistry {
   ): Promise<ArchiveThreadResponse> {
     const backend = request.backend ?? "codex";
     const result = this.threadArchiveCoordinator.archiveThread(request);
-    void result.finally(() => {
-      this.providerConcurrencyScheduler?.releaseSlot(
-        backend,
-        buildThreadIdentityKey(backend, request.threadId),
-        "archived",
-      );
-    }).catch(() => undefined);
+    void result.then(
+      () => {
+        this.providerConcurrencyScheduler?.releaseSlot(
+          backend,
+          buildThreadIdentityKey(backend, request.threadId),
+          "archived",
+        );
+      },
+      () => undefined,
+    );
     return result;
   }
 
