@@ -25,7 +25,7 @@ import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thr
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
-import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
+import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
@@ -3244,6 +3244,8 @@ export type PendingLaunchpadCreation = {
   onCancel?: () => void;
   federatedSession?: FederatedLaunchpadSession;
   setupProgress?: LaunchpadEnvironmentSetupProgress;
+  /** An owner-reported start's steps. A launchpad's own are in `startup`. */
+  stages?: ThreadStartupStage[];
   selectionKey: string;
   directoryKey: string;
   directoryLabel: string;

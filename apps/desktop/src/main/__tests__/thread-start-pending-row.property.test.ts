@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { AgentEvent, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerNotification,
   AppServerThreadMessageOrigin,
@@ -52,7 +52,9 @@ type Outcome = {
 
 type LogEntry =
   | { kind: "effect"; start: number; effect: "prepare" | "prepared" | "setup" | "set-up" | "provider" | "provided" | "rollback" }
-  | { kind: "pending"; start: number; phase: string; createdThreadId?: string; setupFailure?: string }
+  | { kind: "pending"; start: number; phase: string; createdThreadId?: string; setupFailure?: string; stages?: ThreadStartupStage[] }
+  /** The step a window reading the owner's starts sees running while this work runs. */
+  | { kind: "running"; start: number; effect: "prepare" | "setup" | "provider"; stage: string | undefined }
   | { kind: "snapshot"; start: number; phase: string; starts: string[] }
   | { kind: "progress"; start: number; output: string | undefined }
   | { kind: "parent-set"; threadId: string }
@@ -77,11 +79,16 @@ const startIndexOf = (path: string | undefined): number => Number(/(\d+)$/.exec(
 
 async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]): Promise<LogEntry[]> {
   const log: LogEntry[] = [];
+  const running = (start: number, effect: "prepare" | "setup" | "provider"): void => {
+    const report = registry.listPendingThreadStarts?.().find((entry) => entry.start.startId === `card-${start}`);
+    log.push({ kind: "running", start, effect, stage: report?.stages?.find((stage) => stage.endedAt === undefined)?.id });
+  };
   const step = async (): Promise<void> => { await scheduler.schedule(Promise.resolve()); };
   const codexClient = new MockBackendClient({ threads: [] });
   vi.spyOn(codexClient, "startThread").mockImplementation(async (params) => {
     const start = startIndexOf(params?.cwd);
     log.push({ kind: "effect", start, effect: "provider" });
+    running(start, "provider");
     await step();
     if (outcomes[start]!.provider === "refused") throw new Error("thread/start refused");
     log.push({ kind: "effect", start, effect: "provided" });
@@ -94,6 +101,7 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
       prepareLaunchpadWorkspace: async (launchpad: { directoryPath: string }) => {
         const start = startIndexOf(launchpad.directoryPath);
         log.push({ kind: "effect", start, effect: "prepare" });
+        running(start, "prepare");
         await step();
         if (outcomes[start]!.worktree === "refused") throw new Error("worktree refused");
         log.push({ kind: "effect", start, effect: "prepared" });
@@ -114,6 +122,7 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
       at: 1, environmentId: "environment", environmentName: "Repo Environment",
       command: "echo setup", phase: "stdout", chunk: `setup for ${start}`,
     });
+    running(start, "setup");
     await step();
     const runtime = { ...sourceRuntime, cwd: params.cwd };
     if (outcomes[start]!.setup === "failed") {
@@ -122,16 +131,20 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
     log.push({ kind: "effect", start, effect: "set-up" });
     return { ...runtime, setupStatus: "completed" };
   });
+  const lastProgress = new Map<number, number | undefined>();
   registry.onEvent((event: AgentEvent) => {
     const notification = event.notification as AppServerNotification;
     if (notification.method === "thread/start/pending") {
-      const { start, phase, createdThreadId, setupProgress, setupFailure } = notification.params as PendingReport;
+      const { start, phase, createdThreadId, setupProgress, setupFailure, stages } = notification.params as PendingReport;
       const index = Number(start.startId.replace("card-", ""));
-      if (setupProgress && phase === "setup") {
+      // A step change reports the latest setup progress again.
+      if (setupProgress && phase === "setup" && lastProgress.get(index) !== setupProgress.sequence) {
+        lastProgress.set(index, setupProgress.sequence);
         log.push({ kind: "progress", start: index, output: setupProgress.output });
       }
       log.push({ kind: "pending", start: Number(start.startId.replace("card-", "")), phase,
-        ...(createdThreadId ? { createdThreadId } : {}), ...(setupFailure ? { setupFailure: setupFailure.message } : {}) });
+        ...(createdThreadId ? { createdThreadId } : {}), ...(setupFailure ? { setupFailure: setupFailure.message } : {}),
+        ...(stages ? { stages } : {}) });
       const snapshot = registry.listPendingThreadStarts?.();
       log.push({ kind: "snapshot", start: index, phase, starts: snapshot?.map((entry) => entry.start.startId) ?? [] });
     } else if (notification.method === "thread/parent/set") {
@@ -196,6 +209,29 @@ function expectStartOrder(log: readonly LogEntry[], start: number, outcome: Outc
   expect(settled).toMatchObject({ ok: true, setupFailure: outcome.setup === "failed" });
 }
 
+/**
+ * Each piece of work is the step a window sees running while it runs, and
+ * the last report ends every step: the one running when a start fails ends
+ * failed, and a failed setup stays failed after its thread is created.
+ */
+function expectStartSteps(log: readonly LogEntry[], start: number, outcome: Outcome): void {
+  for (const entry of log) {
+    if (entry.kind !== "running" || entry.start !== start) continue;
+    expect(entry.stage, `start ${start} ${entry.effect}`).toBe({ prepare: "worktree", setup: "setup", provider: "provider" }[entry.effect]);
+  }
+  const ended = log.filter((entry): entry is Extract<LogEntry, { kind: "pending" }> =>
+    entry.kind === "pending" && entry.start === start && entry.phase === "ended").at(-1);
+  const steps = ended?.stages ?? [];
+  expect(steps.every((stage) => stage.endedAt !== undefined)).toBe(true);
+  const expected: [string, string | undefined][] = [["worktree", undefined]];
+  if (outcome.worktree === "refused") expected[0] = ["worktree", "failed"];
+  else {
+    if (outcome.setup !== "none") expected.push(["setup", outcome.setup === "failed" ? "failed" : undefined]);
+    expected.push(["provider", outcome.provider === "refused" ? "failed" : undefined]);
+  }
+  expect(steps.map(({ id, outcome: ended }) => [id, ended]), `start ${start} steps`).toEqual(expected);
+}
+
 function expectInFlightStarts(log: readonly LogEntry[]): void {
   for (const entry of log) {
     if (entry.kind !== "snapshot") continue;
@@ -217,7 +253,10 @@ describe("pending thread start reports", () => {
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), fc.array(outcomeArbitrary, { minLength: 1, maxLength: 3 }), async (scheduler, outcomes) => {
         const log = await runStarts(scheduler, outcomes);
-        outcomes.forEach((outcome, start) => expectStartOrder(log, start, outcome));
+        outcomes.forEach((outcome, start) => {
+          expectStartOrder(log, start, outcome);
+          expectStartSteps(log, start, outcome);
+        });
       }),
       { numRuns: 40 },
     );
@@ -350,8 +389,9 @@ async function expectMaterializedStart(scheduler: fc.Scheduler, origin: Material
   registry.onEvent(({ notification }) => {
     if (notification.method === "thread/start/pending") {
       const report = notification.params as PendingReport;
+      // A step change reports the same phase again; record phase changes.
+      if (reports.at(-1)?.phase !== report.phase) steps.push(report.phase);
       reports.push(report);
-      steps.push(report.phase);
     } else if (notification.method === "thread/parent/set") {
       steps.push("announce");
     }
@@ -422,7 +462,9 @@ it("reports a prepared direct start from a caller that has no launchpad", async 
   try {
     const phases: string[] = [];
     registry.onEvent(({ notification }) => {
-      if (notification.method === "thread/start/pending") phases.push((notification.params as PendingReport).phase);
+      const phase = notification.method === "thread/start/pending" ? (notification.params as PendingReport).phase : undefined;
+      // A step change reports the same phase again; record phase changes.
+      if (phase && phases.at(-1) !== phase) phases.push(phase);
     });
     await registry.startThreadWithoutLaunchpad?.({
       backend: "codex", cwd: "/repo/catalog", workMode: "worktree", directoryKey: "directory:/repo/catalog",

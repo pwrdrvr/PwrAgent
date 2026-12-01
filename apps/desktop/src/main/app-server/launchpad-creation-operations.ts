@@ -4,7 +4,15 @@ import type {
   LaunchpadCreationStatus,
   MaterializeDirectoryLaunchpadRequest,
   MaterializeDirectoryLaunchpadResponse,
+  CodexEnvironmentSetupProgressEvent,
+  ThreadStartupStageId,
 } from "@pwragent/shared/contracts/agent";
+import {
+  applySetupProgressToStartupStages,
+  changeThreadStartupStage,
+  settleThreadStartupStages,
+  type ThreadStartupStageChange,
+} from "@pwragent/shared/thread-startup-stages";
 
 export class LaunchpadCreationCancelledError extends Error {
   constructor() {
@@ -42,6 +50,41 @@ export class LaunchpadCreationOperation {
 
   update(update: Partial<LaunchpadCreationStatus>): void {
     Object.assign(this.status, update, { updatedAt: Date.now() });
+  }
+
+  /** A worktree or provider step; setup steps follow `setupProgress`. */
+  stage(id: ThreadStartupStageId, change: ThreadStartupStageChange = "begin"): void {
+    if (this.status.finishedAt) return;
+    this.update({ stages: changeThreadStartupStage(this.status.stages ?? [], id, change, Date.now()) });
+  }
+
+  setupProgress(event: Pick<CodexEnvironmentSetupProgressEvent, "phase" | "at" | "startedAt" | "durationMs">): void {
+    if (this.status.finishedAt) return;
+    // Cancelling stops the setup command, which then reports failure; the
+    // step ends as cancelled when the start does.
+    const settled = this.controller.signal.aborted && event.phase === "failed"
+      ? { ...event, phase: "stdout" as const }
+      : event;
+    this.update({ stages: applySetupProgressToStartupStages(this.status.stages ?? [], settled) });
+  }
+
+  /** Ends the running step with the start: once, at the start's own end. */
+  private finish(update: Partial<LaunchpadCreationStatus>, outcome?: "failed" | "cancelled"): void {
+    const finishedAt = Date.now();
+    const stages = this.status.stages && settleThreadStartupStages(this.status.stages, finishedAt, outcome);
+    this.update({ ...update, ...(stages ? { stages } : {}), finishedAt, cancellable: false });
+  }
+
+  complete(result: MaterializeDirectoryLaunchpadResponse): void {
+    this.finish({ result, phase: "completed" });
+  }
+
+  fail(error: unknown): void {
+    const cancelled = error instanceof LaunchpadCreationCancelledError;
+    this.finish({
+      phase: cancelled ? "cancelled" : "failed",
+      error: error instanceof Error ? error.message : String(error),
+    }, cancelled ? "cancelled" : "failed");
   }
 
   /** No await between this gate and dispatch: cancellation has one ordering. */
@@ -112,15 +155,10 @@ export class LaunchpadCreationOperations {
       try {
         operation.check();
         const result = await work(operation);
-        operation.update({ result, phase: "completed", finishedAt: Date.now(), cancellable: false });
+        operation.complete(result);
         return result;
       } catch (error) {
-        operation.update({
-          phase: error instanceof LaunchpadCreationCancelledError ? "cancelled" : "failed",
-          error: error instanceof Error ? error.message : String(error),
-          finishedAt: Date.now(),
-          cancellable: false,
-        });
+        operation.fail(error);
         throw error;
       }
     })();

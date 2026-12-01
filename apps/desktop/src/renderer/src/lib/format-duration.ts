@@ -61,3 +61,14 @@ export function formatElapsedMs(durationMs: number): string {
   }
   return `${seconds}s`;
 }
+
+/**
+ * A finished step's duration, precise enough to compare steps of a few
+ * seconds: `450ms`, `7.4s`, `12s`, `3m 4s`.
+ */
+export function formatStepDurationMs(durationMs: number): string {
+  const ms = Math.max(0, durationMs);
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+  if (ms < 10_000) return `${(Math.floor(ms / 100) / 10).toFixed(1)}s`;
+  return formatDurationMs(ms);
+}

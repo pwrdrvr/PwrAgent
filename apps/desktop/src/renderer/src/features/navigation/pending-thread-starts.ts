@@ -8,6 +8,8 @@ import type {
   AppServerPendingThreadStartReport,
   AppServerPendingThreadStart,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
+import { newerThreadStartupStages } from "@pwragent/shared/thread-startup-stages";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
@@ -28,6 +30,8 @@ export type PendingThreadStart = {
   createdThreadId?: string;
   /** The owner finished the start. A landed start stays until its row is read. */
   ended?: boolean;
+  /** The owner's furthest steps; each report carries all of them. */
+  stages?: ThreadStartupStage[];
   setupProgress?: LaunchpadEnvironmentSetupProgress;
 };
 
@@ -65,8 +69,10 @@ export function applyPendingThreadStartReport(
   const setupProgress = report.setupProgress
     ? applyLaunchpadEnvironmentSetupProgress(current?.setupProgress, report.setupProgress)
     : current?.setupProgress;
+  const stages = newerThreadStartupStages(current?.stages, report.stages);
   const next: PendingThreadStart = {
     start: current?.start ?? start,
+    ...(stages ? { stages } : {}),
     ...(setupProgress ? { setupProgress } : {}),
     ...(landedThreadId ? { createdThreadId: landedThreadId } : {}),
     ...(phase === "ended" ? { ended: true } : {}),
@@ -173,7 +179,7 @@ export function pendingThreadStartRows(
   starts: readonly PendingThreadStart[],
   localInstanceId: string | undefined,
 ): PendingLaunchpadCreation[] {
-  return starts.map(({ start, createdThreadId, ended, setupProgress }) => {
+  return starts.map(({ start, createdThreadId, ended, stages, setupProgress }) => {
     const directoryPath = start.cwd?.trim() || undefined;
     const directoryKey = start.directoryKey ?? (directoryPath ? `directory:${directoryPath}` : "");
     const directoryLabel = start.directoryLabel || pathLabel(directoryPath) || "No project";
@@ -186,6 +192,7 @@ export function pendingThreadStartRows(
       directoryLabel,
       setupProgressKey: start.startId,
       ...(ended ? { awaitingCollection: true } : {}),
+      ...(stages ? { stages } : {}),
       ...(setupProgress ? { setupProgress } : {}),
       launchpad: {
         backend: start.backend,

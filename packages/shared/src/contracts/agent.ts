@@ -1367,11 +1367,33 @@ export type LaunchpadCreationStatus = {
   finishedAt?: number;
   phase: "preparing" | "setup" | "creating" | "dispatching" | "cancelling" | "cancelled" | "completed" | "failed";
   cancellable: boolean;
+  /** The steps begun so far, in order. Owners that predate this field omit it. */
+  stages?: ThreadStartupStage[];
   setupProgress?: CodexEnvironmentSetupProgressEvent;
   threadId?: string;
   result?: MaterializeDirectoryLaunchpadResponse;
   error?: string;
 };
+
+/**
+ * One step of a thread start: creating its worktree, running its
+ * environment's setup, then starting the provider's thread. Times are the
+ * owner's clock. A start records only the steps it takes, so an existing
+ * checkout has no worktree step and an environment without setup has no
+ * setup step.
+ */
+export type ThreadStartupStage = {
+  id: ThreadStartupStageId;
+  startedAt: number;
+  endedAt?: number;
+  /**
+   * Set when the step ended without finishing. A skipped step is not shown:
+   * a worktree request that fell back to the checkout.
+   */
+  outcome?: "failed" | "cancelled" | "skipped";
+};
+
+export type ThreadStartupStageId = "worktree" | "setup" | "provider";
 
 export type LaunchpadCreationRequest = {
   operationId: string;

@@ -14,6 +14,7 @@ import {
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
+import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
@@ -359,7 +360,10 @@ function PendingThreadStartContent(props: {
         </article>
         <div className="transcript-panel transcript-panel--pending" role="status">
           <div className="launchpad-pending">
-            <p><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            <p className="launchpad-pending__timing"><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            {creation.stages?.length ? (
+              <ThreadStartupSteps stages={creation.stages} backend={creation.launchpad.backend} />
+            ) : null}
           </div>
         </div>
         {progress ? (
@@ -3269,6 +3273,13 @@ export function ThreadView(props: ThreadViewProps) {
                 <p className="eyebrow">Preparing transcript</p>
                 <h3>Starting {composerLaunchpad.directoryLabel}</h3>
                 {props.pendingLaunchpadCreation ? <p><StartupTiming submittedAt={props.pendingLaunchpadCreation.submittedAt} startedAt={props.pendingLaunchpadCreation.startup?.startedAt} /></p> : null}
+                {props.pendingLaunchpadCreation?.startup?.stages?.length ? (
+                  <ThreadStartupSteps
+                    stages={props.pendingLaunchpadCreation.startup.stages}
+                    backend={composerLaunchpad.backend}
+                    cancelling={props.pendingLaunchpadCreation.cancelling || props.pendingLaunchpadCreation.startup.phase === "cancelling"}
+                  />
+                ) : null}
                 {props.pendingLaunchpadCreation?.cancelError ? <p role="alert">{props.pendingLaunchpadCreation.cancelError}</p> : null}
                 {props.pendingLaunchpadCreation?.connectionLost ? <p role="status">Connection to owner interrupted. Startup status will resume when it reconnects. Cancellation must be confirmed by the owner.</p> : null}
                 <p>

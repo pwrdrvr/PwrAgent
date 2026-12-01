@@ -17,6 +17,7 @@ import {
   type ForgeAgentToolRuleGroup,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ListBackgroundTerminalsResponse } from "@pwragent/shared/contracts/background-terminals";
+import type { ThreadStartupStageChange } from "@pwragent/shared/thread-startup-stages";
 import { type ArchiveCleanupContext } from "./archive-cleanup-queue";
 import type { ProjectHeldWakeupStorage } from "../storage/desktop-runtime-storage";
 import type { RestartContinuationStorage } from "../storage/desktop-runtime-storage";
@@ -95,6 +96,7 @@ import {
   type CodexEnvironmentStartupFailure,
   type ControlActiveTurnResponse,
   type ForkThreadRequest,
+  type ThreadStartupStageId,
   type ListThreadMcpServersResponse,
   type CancelThreadPrAutoDispatchRequest,
   type SendThreadPrAutoDispatchNowRequest,
@@ -544,6 +546,8 @@ export type PendingThreadStartSource = Pick<AppServerPendingThreadStart,
 
 export type PendingThreadStartReporter = {
   setupProgress: (event: Omit<CodexEnvironmentSetupProgressEvent, "directoryKey">) => void;
+  /** A worktree or provider step; setup steps follow `setupProgress`. */
+  stage: (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => void;
   land(threadId: string, failure?: CodexEnvironmentStartupFailure): Promise<void>;
 };
 

@@ -4212,6 +4212,17 @@ describe("App", () => {
           };
         },
         materializeDirectoryLaunchpad,
+        // The owner's startup status: the first read checks support, later
+        // reads report the steps so far.
+        manageLaunchpadCreation: vi.fn()
+          .mockResolvedValueOnce({})
+          .mockImplementation(async ({ operationId }: { operationId: string }) => ({
+            operation: {
+              operationId, directoryKey: "workspace:new-thread", submittedAt: 1, startedAt: 1, updatedAt: 2,
+              phase: "creating", cancellable: true,
+              stages: [{ id: "provider", startedAt: Date.now() }],
+            },
+          })),
         startTurn,
         platform: "darwin",
         versions: {
@@ -4250,6 +4261,8 @@ describe("App", () => {
     // The owner still holds the materialization response. A visible prompt
     // must remain pending until the backend has accepted the first turn.
     expect(screen.getByRole("region", { name: "Preparing transcript" })).toHaveTextContent("Your prompt is pending");
+    expect(await within(screen.getByRole("region", { name: "Preparing transcript" }))
+      .findByRole("list", { name: "Startup steps" })).toHaveTextContent(/^Starting Grok thread\d+s$/);
     const followUpComposer = screen.getByRole("textbox", { name: "New thread" });
     expect(followUpComposer).toBe(newThreadComposer);
     expect(followUpComposer).toHaveAttribute("contenteditable", "true");
