@@ -77,9 +77,13 @@ never calls the gateway itself.
   `Cache unchanged`, `… failed`, `Skipped …`), and calls `reinitialize()`
   when the stored list changed. A CLI that logs no bootstrap line within
   2.5 s is not waited on.
-- The main log records the request Claude Code makes, its `[Bootstrap]` and
-  `[gatewayDiscovery]` lines, and the model ids it served. Display names stay
-  out: a gateway can name models anything.
+- The main log records Claude Code's `[Bootstrap]` and `[gatewayDiscovery]`
+  lines. For an interactive gateway sign-in, `gatewayCustomOptionCount` is
+  Claude Code's count after filtering. The SDK does not expose the size of
+  the raw gateway response. The catalog log shows the SDK and picker row
+  counts, resolved model ids, and how many duplicate default or context rows
+  PwrAgent folded. `otherModelCount` includes versions still available under
+  Other Models. Display names are omitted.
 - Claude Code lists the 1M variant of Opus 4.6 and Sonnet 4.6 as a second
   row (`X[1m]`). The picker shows one row named after `X` that runs `X[1m]`,
   Claude Code's own default. Other current models run their 1M window

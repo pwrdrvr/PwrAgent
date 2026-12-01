@@ -12,7 +12,8 @@ import {
   mergeClaudeContextVariants,
 } from "../claude/claude-models";
 
-vi.mock("../log", () => ({ getMainLogger: () => ({ info: vi.fn(), warn: vi.fn() }) }));
+const catalogLog = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
+vi.mock("../log", () => ({ getMainLogger: () => catalogLog }));
 
 const model = (value: string, displayName: string, extra: Partial<ModelInfo> = {}): ModelInfo => ({
   value, displayName, description: "Fixture model", ...extra,
@@ -78,6 +79,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
   const wait = { limitMs: 2_000, quietMs: 500, pollMs: 10 };
 
   it("re-reads the list once the gateway's /v1/models has been stored", async () => {
+    catalogLog.info.mockClear();
     const { run, reinitialize } = gatewaySession(GATEWAY_LOG, builtIn, fromGateway);
     const options = await discoverClaudeModels({
       executable: "/fixture/claude", env: { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" }, query: run, bootstrapWait: wait,
@@ -86,6 +88,17 @@ describe("Claude model discovery under a gateway sign-in", () => {
     expect(reinitialize).toHaveBeenCalledOnce();
     expect(run.mock.calls[0][0].options?.debugFile).toMatch(/pwragent-claude-models-/);
     expect(options.filter((option) => !option.other).map((option) => option.label)).toEqual(["Opus 5.5", "Sonnet 5.5"]);
+    // The CLI's post-filter count and its SDK catalog describe different
+    // stages. Neither gives PwrAgent the raw response size.
+    expect(catalogLog.info).toHaveBeenCalledWith("Claude Code start-up model fetch", expect.objectContaining({
+      outcome: "changed",
+      gatewayCustomOptionCount: 14,
+      rawGatewayModelCount: "unavailable",
+    }));
+    expect(catalogLog.info).toHaveBeenCalledWith("Claude model catalog received", expect.objectContaining({
+      modelCount: fromGateway.length,
+      pickerModelCount: options.length,
+    }));
   });
 
   it("keeps the first list when Claude Code did not ask the gateway", async () => {

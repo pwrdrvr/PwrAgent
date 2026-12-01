@@ -183,8 +183,14 @@ export async function discoverClaudeModels(params: {
   } finally {
     const log = bootstrap.log || await readText(debugFile);
     const lines = claudeBootstrapLogLines(log);
+    const customOptionCount = /\[Bootstrap\] Gateway \/v1\/models → (\d+) custom options\s*$/m.exec(log)?.[1];
     claudeModelLog.info("Claude Code start-up model fetch", {
       outcome: bootstrap.outcome,
+      // Claude Code counts these options after filtering the gateway response.
+      ...(context?.authMethod === "gateway" || customOptionCount !== undefined
+        ? { rawGatewayModelCount: "unavailable" }
+        : {}),
+      ...(customOptionCount !== undefined ? { gatewayCustomOptionCount: Number(customOptionCount) } : {}),
       lines: lines.length > 0 ? lines : ["Claude Code logged no bootstrap lines."],
     });
     await rm(debugDirectory, { recursive: true, force: true }).catch(() => {});
@@ -398,26 +404,13 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   cliVersion?: string;
   bootstrap?: ClaudeBootstrapOutcome;
 }): BackendModelOption[] {
-  if (diagnostics) {
-    // Model ids say which catalog Claude Code served (its built-in list or a
-    // gateway's). Display names can be a gateway's own text, so they stay out.
-    claudeModelLog.info("Claude model catalog received", {
-      source: diagnostics.source,
-      cliVersion: diagnostics.cliVersion,
-      ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
-      modelCount: catalog.length,
-      modelIds: catalog.slice(0, 60).map((model) => model.value.slice(0, 120)),
-      versionedNameCount: catalog.filter((model) => familyVersion(model)).length,
-      resolvedGenericNameCount: catalog.filter((model) => withResolvedVersion(model) !== model).length,
-    });
-  }
   const defaultModel = catalog.find((model) => model.value === "default");
+  const duplicateDefault = Boolean(defaultModel?.resolvedModel
+    && catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel));
   // Names resolve first, so a merged row takes its standard row's name
   // without the variant's "(1M context)".
-  const models = mergeClaudeContextVariants(catalog.filter((model) => model !== defaultModel
-    || !defaultModel.resolvedModel
-    || !catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel))
-    .map(withResolvedVersion));
+  const candidates = catalog.filter((model) => !duplicateDefault || model !== defaultModel).map(withResolvedVersion);
+  const models = mergeClaudeContextVariants(candidates);
   const newest = new Map<string, { model: ModelInfo; version: number[] }>();
   for (const model of models) {
     const parsed = familyVersion(model);
@@ -429,7 +422,7 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       : 1;
     if (difference > 0) newest.set(parsed.family, { model, version: parsed.version });
   }
-  return models.map((model) => {
+  const options: BackendModelOption[] = models.map((model) => {
     const parsed = familyVersion(model);
     return {
       id: model.value, label: model.displayName,
@@ -442,4 +435,23 @@ export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
       supportsImage: true,
     };
   });
+  if (diagnostics) {
+    // Use the SDK's identifiers and omit display names supplied by the gateway.
+    const loggedModels = catalog.slice(0, 60);
+    claudeModelLog.info("Claude model catalog received", {
+      source: diagnostics.source,
+      cliVersion: diagnostics.cliVersion,
+      ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
+      modelCount: catalog.length,
+      pickerModelCount: options.length,
+      otherModelCount: options.filter((option) => option.other).length,
+      duplicateDefaultCount: catalog.length - candidates.length,
+      mergedContextVariantCount: candidates.length - options.length,
+      modelIds: loggedModels.map((model) => model.value.slice(0, 120)),
+      modelResolutions: loggedModels.flatMap(({ value, resolvedModel }) => resolvedModel && resolvedModel !== value
+        ? [`${value.slice(0, 120)}=${resolvedModel.slice(0, 120)}`]
+        : []),
+    });
+  }
+  return options;
 }
