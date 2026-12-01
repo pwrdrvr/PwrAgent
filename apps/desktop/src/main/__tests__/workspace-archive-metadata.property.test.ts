@@ -1,7 +1,10 @@
 import { createOverlayStoreMock, flushAsync } from "./helpers/backend-registry-fixture";
 import fc from "fast-check";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
 
@@ -56,6 +59,28 @@ it("does not walk a cold archive to resolve one thread's CWD", async () => {
 
 it("shares active pages for overlapping workspace and primary directory lookups", async () => {
   await checkWorkspaceReads(2, 2, ["cwd", "primary", "cwd"]);
+});
+
+it("resolves managed MCP roots for a cold thread without an archive walk", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "workspace-mcp-roots-"));
+  const { client, registry } = createOwner();
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.rows = {
+      active: [{ id: "target", cwd }],
+      archived: [{ id: "archived", cwd }],
+    };
+    const roots = await registryModules(registry).threadMcpConnections.resolveThreadMcpRootDirectories({
+      backend: "codex", threadId: "target",
+    });
+    expect(roots.map((root) => path.normalize(root.path))).toContain(path.normalize(cwd));
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+  } finally {
+    await registry.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 it("keeps the exact workspace result and provider page budget across inventory sizes", async () => {
@@ -125,6 +150,33 @@ it.each([false, true])("uses the listed workspace for handoff without scheduling
     }));
     await flushAsync();
     expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(cached ? 1 : 0);
+  } finally {
+    await registry.close();
+  }
+});
+
+it("lets a display reuse the handoff inventory and refresh metadata after native-worker discovery fails", async () => {
+  const { client, registry } = createOwner();
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.rows = {
+      active: [{ id: "target", cwd: "/fixture/source" }],
+      archived: [{ id: "archived", cwd: "/fixture/old" }],
+    };
+    vi.spyOn(client, "listNativeSubAgentThreads").mockRejectedValueOnce(new Error("Fixture native-worker lookup failed"));
+    await expect(registry.handoffThreadWorkspace({
+      backend: "codex", threadId: "target", direction: "local-to-worktree", baseRef: "main",
+    })).rejects.toThrow("fixture stopped at Git handoff");
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+
+    const rows = await registry.listThreads({ backend: "codex", callerReason: "federation-navigation-query" });
+    expect(rows.map(({ id }) => id)).toEqual(["target"]);
+    expect(registry.isIncompleteThreadList(rows)).toBe(true);
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => !archived)).toHaveLength(1);
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
   } finally {
     await registry.close();
   }

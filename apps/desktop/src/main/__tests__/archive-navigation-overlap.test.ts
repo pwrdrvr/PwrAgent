@@ -55,7 +55,7 @@ it("uses one complete archived walk when reconciliation precedes navigation's me
   }
 });
 
-it("lets Federation display scopes share one archive walk after a cold workspace lookup", async () => {
+it("shares a cold workspace provider read and the archive walk across Federation display scopes", async () => {
   const temp = createTempStateDb("federation-archive-display-");
   const db = StateDb.open(temp.dbPath);
   const overlay = new SqliteOverlayStore(db);
@@ -78,13 +78,39 @@ it("lets Federation display scopes share one archive walk after a cold workspace
     }, { requesterInstanceId });
     const archivedCursors = () => transport.listings.filter(({ archived }) => archived).map(({ cursor }) => cursor);
     const expectedCursors = Array.from({ length: 48 }, (_, i) => i ? String(i * 50) : undefined);
-    expect(await registry.resolveThreadWorkspaceCwd("codex", "active")).toBe("/fixture/project");
-    await flushAsync();
+    const activeRequests: Array<string[] | undefined> = [];
+    const workerRequested = Promise.withResolvers<void>();
+    transport.listReply = ({ archived, sourceKinds }) => {
+      if (archived) return undefined;
+      activeRequests.push(sourceKinds);
+      if (activeRequests.length === 2 && sourceKinds?.includes("subAgentThreadSpawn")) {
+        // Raw active pages are complete, but the registry still owns the
+        // provider read while its native-worker discovery is in flight.
+        transport.holdNextListing(false);
+        workerRequested.resolve();
+      }
+      return undefined;
+    };
+    const workspace = registry.resolveThreadWorkspaceCwd("codex", "active");
+    await workerRequested.promise;
     expect(archivedCursors()).toEqual([]);
 
+    const listThreads = registry.listThreads.bind(registry);
+    const displayRequested = Promise.withResolvers<void>();
+    vi.spyOn(registry, "listThreads").mockImplementation((params) => {
+      const list = listThreads(params);
+      if (params?.callerReason === "federation-navigation-query") displayRequested.resolve();
+      return list;
+    });
     transport.holdNextListing(true);
-    const pages = await Promise.all([read("exact-viewer", "codex"), read("all-viewer")]);
+    const display = Promise.all([read("exact-viewer", "codex"), read("all-viewer")]);
+    await displayRequested.promise;
+    await flushAsync();
+    transport.releaseListings(false);
+    const pages = await display;
+    expect(await workspace).toBe("/fixture/project");
     for (const page of pages) expect(page.entries.map(({ row }) => row.id)).toEqual(["active"]);
+    expect(activeRequests).toEqual([["cli", "vscode"], ["subAgent", "subAgentThreadSpawn"]]);
     await transport.whenListing(true);
     expect(archivedCursors()).toEqual([undefined]);
     transport.releaseListings(true);

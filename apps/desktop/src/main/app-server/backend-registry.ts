@@ -4839,15 +4839,7 @@ export class DesktopBackendRegistry {
         threadCount: cached.threadCount,
       });
       const threads = await cached.value;
-      if (cachedState.cacheOnlyArchivedMetadata && !normalizedParams.cacheOnlyArchivedMetadata
-        && !this.closed && this.threadListCache.get(cached.cacheKey) === cachedState
-        && !this.isIncompleteThreadList(threads)) {
-        const scheduled = this.codexClient.scheduleArchivedThreadMetadataRefresh?.(normalizedParams.filter, {
-          callerReason: normalizedParams.callerReason ?? "thread-list",
-          ownerId: this.threadListCacheOwnerId,
-        });
-        if (scheduled) cachedState.cacheOnlyArchivedMetadata = false;
-      }
+      this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
       return select(threads, cachedState);
     }
 
@@ -4871,6 +4863,9 @@ export class DesktopBackendRegistry {
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
       cacheOnlyArchivedMetadata: normalizedParams.cacheOnlyArchivedMetadata,
+      ...(params.cacheOnlyArchivedMetadata && normalizedParams.cacheOnlyArchivedMetadata
+        && params.backend === "codex" && !normalizedParams.filter?.trim()
+        ? { archivedMetadataObservation: {} } : {}),
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -5728,13 +5723,21 @@ export class DesktopBackendRegistry {
         ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
         : undefined;
       const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.cacheOnlyArchivedMetadata
+        || sibling.archivedMetadataObservation
         ? sibling?.providerRead : undefined;
+      if (reusableRead && sibling) {
+        cache.pendingState.cacheOnlyArchivedMetadata = sibling.cacheOnlyArchivedMetadata;
+        cache.pendingState.archivedMetadataObservation = sibling.archivedMetadataObservation;
+      }
       const providerRead = reusableRead ?? {
         observationSequence: displayMetadataObservationSequence,
-        result: this.readProviderThreadList(params.backend, params, diagnostics, displayMetadataObservationSequence),
+        result: this.readProviderThreadList(
+          params.backend, params, diagnostics, displayMetadataObservationSequence, cache.pendingState.archivedMetadataObservation,
+        ),
       };
       if (canShareProviderRead) cache.pendingState.providerRead = providerRead;
       const listed = await providerRead.result;
+      if (reusableRead) this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState, listed.threads);
       const threads = enrichEnvironmentOptions
         ? this.inheritThreadListReadState(
           await this.withThreadEnvironmentOptions(listed.threads),
@@ -5799,6 +5802,28 @@ export class DesktopBackendRegistry {
     return threads;
   }
 
+  private scheduleArchivedMetadataForDisplay(
+    params: Pick<RegistryThreadListParams, "cacheOnlyArchivedMetadata" | "callerReason" | "filter">,
+    cacheKey: string,
+    state: ThreadListCacheState,
+    threads: AppServerThreadSummary[],
+  ): void {
+    if (!state.cacheOnlyArchivedMetadata || params.cacheOnlyArchivedMetadata
+      || this.closed || this.threadListCache.get(cacheKey) !== state) return;
+    const observation = state.archivedMetadataObservation;
+    // The active provider read normally schedules metadata before native
+    // workers or projections can fail. A display joining that read inherits
+    // the same eligibility, even if the final inventory is incomplete.
+    if (observation
+      ? observation.cleanupGeneration !== this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")
+      : this.isIncompleteThreadList(threads)) return;
+    const scheduled = this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
+      callerReason: params.callerReason ?? "thread-list",
+      ownerId: this.threadListCacheOwnerId,
+    });
+    if (scheduled) state.cacheOnlyArchivedMetadata = false;
+  }
+
   /**
    * Whether this listing stands in an empty Codex inventory for a failed
    * provider read. Navigation coverage asks this of the listing an index was
@@ -5836,6 +5861,7 @@ export class DesktopBackendRegistry {
     },
     diagnostics: { callerReason: ThreadListCallerReason; ownerId: string },
     observationSequence: number,
+    archivedMetadataObservation?: ThreadListCacheState["archivedMetadataObservation"],
   ): Promise<{ threads: AppServerThreadSummary[]; enriched: boolean }> {
     if (backend === "claude") {
       const threads = await this.claudeBackend.listThreads(params);
@@ -5855,7 +5881,7 @@ export class DesktopBackendRegistry {
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
         ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
-      }, diagnostics);
+      }, diagnostics, archivedMetadataObservation ? () => { archivedMetadataObservation.cleanupGeneration = archiveGeneration; } : undefined);
       const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
           archived: params.archived,
@@ -20624,11 +20650,12 @@ export class DesktopBackendRegistry {
   } = {}, diagnostics?: {
     callerReason?: string;
     ownerId?: string;
-  }): Promise<AppServerThreadSummary[]> {
+  }, onProviderListed?: () => void): Promise<AppServerThreadSummary[]> {
     const observationSequence = this.reserveThreadInfoObservation();
     const observedFilterThreadIds =
       this.observedCodexThreadIdsMatchingFilter(params.filter);
     let incomplete = false;
+    let providerListingFailed = false;
     // Codex applies searchTerm before returning rows. During its naming lag,
     // fetch unfiltered candidates only when a live observed title matches the
     // query, then retain just those thread ids alongside provider matches.
@@ -20639,6 +20666,7 @@ export class DesktopBackendRegistry {
           // cannot authorize absence. Retry an unexpectedly short walk sooner.
           .listThreads(params, diagnostics, params.maxPages === undefined ? () => { incomplete = true; } : undefined)
           .catch(async (error) => {
+            providerListingFailed = true;
             if (requiresSuccessfulCodexThreadList(diagnostics?.callerReason)) {
               throw error;
             }
@@ -20675,6 +20703,7 @@ export class DesktopBackendRegistry {
             })
           : Promise.resolve([]),
       ]);
+    if (!providerListingFailed) onProviderListed?.();
     if (!params.archived && this.reportedCodexForks.size > 0) {
       // A provider page can already contain a fork while its RPC is still
       // finishing. Pair the start before publishing any of those rows to an

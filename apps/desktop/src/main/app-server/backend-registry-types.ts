@@ -1150,6 +1150,8 @@ export type ThreadListCacheState = {
   backend?: AppServerBackendKind;
   /** Display readers can request a refresh separately when reusing this observation. */
   cacheOnlyArchivedMetadata?: boolean;
+  /** Records the archive fence at which the active provider read succeeded. */
+  archivedMetadataObservation?: { cleanupGeneration?: number };
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;
