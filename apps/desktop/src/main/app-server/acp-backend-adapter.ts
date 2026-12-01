@@ -3015,14 +3015,26 @@ export class AcpBackendAdapter {
       });
       return;
     }
-    if (previousEntry && (disconnected || previousEntry.disposalStarted)) await this.disposeAcpClient(previousEntry);
-    const owner = previousEntry ? await previousEntry.promise : await this.resolveSessionClient(backend, sessionId);
-    if (owner && !disconnected && (
-      session.status === "active"
-      || previousEntry?.leases?.size
-      || owner.hasActiveTurns?.() === true
-      || owner.hasActiveOperations?.() === true
-    )) {
+    let owner: AcpRuntimeClient | undefined;
+    if (previousEntry) {
+      if (disconnected || previousEntry.disposalStarted) await this.disposeAcpClient(previousEntry);
+      owner = await previousEntry.promise;
+    } else if (!previous) {
+      // A saved route with no process reopens directly from its setup variables.
+      owner = await this.resolveSessionClient(backend, sessionId);
+    }
+    if (
+      owner
+      && !owner.disconnected
+      && !previousEntry?.disposalStarted
+      && (previousEntry || owner.ownsSession?.(sessionId) === true)
+      && (
+        session.status === "active"
+        || previousEntry?.leases?.size
+        || owner.hasActiveTurns?.() === true
+        || owner.hasActiveOperations?.() === true
+      )
+    ) {
       // Settings changes take effect once the owning process is idle. Keep
       // cancellation and other live-session RPCs on that process meanwhile.
       if (environmentUnchanged) {
@@ -3030,7 +3042,7 @@ export class AcpBackendAdapter {
       }
       throw new Error("Wait for the ACP operation to finish before changing its environment.");
     }
-    if (!(owner?.supportsSessionLoad?.() ?? acpRuntimeSupportsSessionLoad(agent.runtimeCapabilities))) {
+    if (owner && !(owner.supportsSessionLoad?.() ?? acpRuntimeSupportsSessionLoad(agent.runtimeCapabilities))) {
       throw new Error("This ACP provider cannot reload an existing session with a new environment. Clear the environment selection to continue.");
     }
     const client = this.createAcpClient(configuredAgent);
@@ -3222,7 +3234,8 @@ export class AcpBackendAdapter {
     if (this.closed) return;
     const owners = new Map<AcpClientEntry, AcpBackendId>();
     for (const [entry, backend] of this.ownedAcpClients) {
-      if (entry.poolKey || entry.environmentSessions?.size) owners.set(entry, backend);
+      // An empty route set still marks a dedicated process until it exits.
+      if (entry.poolKey || entry.environmentSessions) owners.set(entry, backend);
     }
     for (const [slot, entry] of this.acpClients) {
       owners.set(entry, backendForClientSlot(slot));
