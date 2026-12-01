@@ -280,9 +280,9 @@ it("revalidates target changes, keeps installed runtimes usable offline, and rep
   const setup = fixture("44.10.1", randomBytes(8192));
   const opts = optionsFor(setup);
   await ensureRuntime(opts);
-  const before = lstatSync(join(opts.electronDir, "dist/electron"));
+  const before = lstatSync(join(opts.electronDir, "dist/electron"), { bigint: true });
   await ensureRuntime({ ...opts, download: () => { throw new Error("offline"); } });
-  expect(lstatSync(join(opts.electronDir, "dist/electron")).ino).toBe(before.ino);
+  expect(lstatSync(join(opts.electronDir, "dist/electron"), { bigint: true }).ino).toBe(before.ino);
   let downloads = 0;
   await ensureRuntime({ ...opts, arch: "x64", download: async () => { downloads++; return setup.zip; } });
   expect(downloads).toBe(1);

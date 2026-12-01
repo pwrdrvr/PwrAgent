@@ -81,6 +81,11 @@ materializeSigningInput("windows", ${JSON.stringify(output)}, signingInputPaths.
   ], { encoding: "utf8" });
 }
 
+function fileInode(path) {
+  // Distinct 64-bit NTFS file IDs can round to the same JavaScript number.
+  return statSync(path, { bigint: true }).ino;
+}
+
 function verifyWindowsSigningInputArchive(archive, mode = "quiet") {
   const options = mode === "quiet" ? "{}" : `{
   spawnTar(command, args, options) {
@@ -155,12 +160,13 @@ it.each(["quiet", "noisy", "failed", "missing", ...(process.platform === "win32"
       const materialized = join(temp, "materialized");
       copyWindowsSigningInputSources(input, paths);
       const { cache, nestedSemver } = writeStagedToolchain(input);
-      expect(statSync(join(cache, "index.js")).ino).toBe(statSync(join(nestedSemver, "index.js")).ino);
+      const cacheFile = join(cache, "index.js");
+      expect(fileInode(join(nestedSemver, "index.js"))).toBe(fileInode(cacheFile));
 
       const copied = materializeWindowsSigningInput(input, materialized);
       expect(copied.status, copied.stderr).toBe(0);
-      expect(statSync(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/index.js")).ino)
-        .not.toBe(statSync(join(cache, "index.js")).ino);
+      expect(fileInode(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/index.js")))
+        .not.toBe(fileInode(cacheFile));
       if (mode === "missing-runtime") {
         rmSync(join(materialized, "apps/desktop/release-stage/node_modules/app-builder-lib/node_modules/semver/ranges/simplify.js"));
       }
