@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 8
       - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
         with:
           node-version: "24.22.3"
@@ -39,10 +40,16 @@ jobs:
             $env:TEMP = $volume
             $env:TMP = $volume
             git restore --source=$old -- $source
+            if ($LASTEXITCODE -ne 0) { throw "Cannot restore validator" }
+            git diff --quiet $old -- $source
+            if ($LASTEXITCODE -ne 0) { throw "Validator differs from the selected revision" }
             Write-Host "Baseline on $volume"
             pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 $file
             if ($LASTEXITCODE -ne 1) { throw "Expected the pre-fix regression assertion to fail" }
             git restore --source=$new -- $source
+            if ($LASTEXITCODE -ne 0) { throw "Cannot restore validator" }
+            git diff --quiet $new -- $source
+            if ($LASTEXITCODE -ne 0) { throw "Validator differs from the selected revision" }
             Write-Host "Fix on $volume"
             pnpm exec vitest run --config vitest.windows-ci.mts --project desktop-main --maxWorkers=1 $file
             if ($LASTEXITCODE -ne 0) { throw "Fixed validator failed" }
