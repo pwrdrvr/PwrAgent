@@ -222,7 +222,11 @@ async function assertChildPlacement(options: {
       const topOverlay = nestedParent ? grandparentOverlay : parentOverlay;
       expect(Boolean(topOverlay?.pinnedRank)).toBe(Boolean(parentRendersHere));
     } else {
-      expect(child?.pinnedRank).toBeUndefined();
+      // A child whose parent is known to live elsewhere renders as a root here.
+      // The only other root in that case is the fixture's existing-root. If
+      // the directory index saw it pinned, the empty Unpinned section is hidden.
+      const implicitFold = options.parentLocation === "elsewhere" && hasPinnedRoot && !options.staleProject;
+      expect(child?.pinnedRank !== undefined).toBe(implicitFold);
       expect(parentOverlay?.pinnedRank).toBeUndefined();
       expect(grandparentOverlay?.pinnedRank).toBeUndefined();
     }
@@ -260,6 +264,12 @@ it("uncollapses a collapsed parent tray in an expanded directory with no pinned 
 it("uncollapses a collapsed intermediate parent when a grandchild starts", async () => {
   await assertChildPlacement({
     parentLocation: "same", staleProject: false, syntheticKey: false, directoryCollapsed: false, hasPinnedRoot: true, nestedParent: true,
+  });
+});
+
+it("pins a cross-project child when the only indexed root is pinned and Unpinned is empty", async () => {
+  await assertChildPlacement({
+    parentLocation: "elsewhere", staleProject: false, syntheticKey: false, directoryCollapsed: false, hasPinnedRoot: true,
   });
 });
 
