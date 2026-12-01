@@ -3,7 +3,7 @@ version: 2
 updates:
   # pnpm workspace. Dependabot uses the npm ecosystem value for pnpm.
   - package-ecosystem: "npm"
-    directory: "/"
+    directories: ["/", "/apps/desktop", "/packages/federation"]
     schedule:
       interval: "weekly"
       day: "monday"
@@ -66,6 +66,9 @@ updates:
         update-types:
           - "version-update:semver-major"
     groups:
+      npm-tar-security:
+        applies-to: security-updates
+        patterns: ["tar"]
       agent-kit:
         patterns:
           - "@pwrdrvr/agent-*"
