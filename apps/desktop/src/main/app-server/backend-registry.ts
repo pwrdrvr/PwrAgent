@@ -388,6 +388,7 @@ import {
   type ReloadCodexMcpServersRequest,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type MaterializeDirectoryLaunchpadRequest,
@@ -10431,7 +10432,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve([]));
     const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
-      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
+      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
     const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
@@ -10492,7 +10493,7 @@ export class DesktopBackendRegistry {
       // A gateway session keeps the selection without opening native grants.
       ? async () => {
           mcpConnectionRegistrations = await resources.registerConnections(
-            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend),
+            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true),
           );
           return toAcpMcpRegistration(mcpConnectionRegistrations);
         }
@@ -15756,6 +15757,10 @@ export class DesktopBackendRegistry {
     params: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> {
     return this.threadMcpConnections.reloadCodexMcpServers(params);
+  }
+
+  signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    return this.threadMcpConnections.signInThreadMcpServer(params);
   }
 
   startCodexMcpServerLogin(

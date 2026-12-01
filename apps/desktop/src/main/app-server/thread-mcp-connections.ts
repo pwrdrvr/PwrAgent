@@ -1,6 +1,8 @@
 import { turnIdFromTerminalNotification } from "./backend-registry-notifications";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts } from "./registry-host-ports";
+import { signInCodexThreadServer } from "./codex-thread-mcp-sign-in";
+import { externalLinks } from "../owner-host";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import os from "node:os";
@@ -52,6 +54,7 @@ import {
   type ReloadCodexMcpServersResponse,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type SubmitServerRequestRequest,
@@ -293,14 +296,16 @@ export class ThreadMcpConnections {
     threadId?: string,
     /** The thread's backend, so a managed local server can be given its directories. */
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
-    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend));
+    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend, pendingSelection));
   }
 
   private async registerSelectedMcpConnections(
     connectionIds: string[] | undefined,
     threadId?: string,
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
     const selected = [
       ...new Set(
@@ -322,6 +327,7 @@ export class ThreadMcpConnections {
     }
     const registered = await collectConcurrent(selected, 4, async (connectionId) => {
       try {
+        if (pendingSelection) return await service.registerBridge(connectionId, threadId, undefined, backend, true);
         return await service.registerBridge(connectionId, threadId, undefined, backend);
       } catch (error) {
         // A connection the operator parked, removed, or locked behind the
@@ -464,6 +470,11 @@ export class ThreadMcpConnections {
     return { codexHome, queued: true };
   }
 
+  async signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    await this.host().withCodexThreadClient(params.threadId, async (client) =>
+      await signInCodexThreadServer(client, params, (url) => externalLinks.openExternal(url)));
+  }
+
   async startCodexMcpServerLogin(
     params: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> {
@@ -477,6 +488,7 @@ export class ThreadMcpConnections {
     return {
       codexHome,
       name: params.name,
+      ...(result.loginId ? { loginId: result.loginId } : {}),
       authorizationUrl: result.authorizationUrl,
     };
   }
@@ -1153,7 +1165,7 @@ export class ThreadMcpConnections {
    */
   async requestUpstreamMcpForm(
     request: ElicitRequestParams,
-    invocation: McpGatewayInvocation,
+    invocation: Pick<McpGatewayInvocation, "serverName">,
     context: AgentToolCallContext,
     signal: AbortSignal,
   ): Promise<unknown> {

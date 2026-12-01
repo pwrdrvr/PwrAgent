@@ -262,6 +262,7 @@ import type {
   ReloadCodexMcpServersRequest,
   RemoveCodexMcpServerRequest,
   RemoveCodexMcpServerResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -1494,6 +1495,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   reloadCodexMcpServers?: (
     request: ReloadCodexMcpServersRequest,
   ) => Promise<ReloadCodexMcpServersResponse>;
+  signInThreadMcpServer?: (request: SignInThreadMcpServerRequest) => Promise<void>;
   startCodexMcpServerLogin?: (
     request: StartCodexMcpServerLoginRequest,
   ) => Promise<StartCodexMcpServerLoginResponse>;

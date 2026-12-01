@@ -317,6 +317,7 @@ export const AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL =
   "agent:reload-codex-mcp-config";
 export const CODEX_MCP_SERVERS_LIST_CHANNEL = "codex-mcp-servers:list";
 export const CODEX_MCP_SERVERS_RELOAD_CHANNEL = "codex-mcp-servers:reload";
+export const CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL = "codex-mcp-server:thread-sign-in";
 export const CODEX_MCP_SERVER_LOGIN_CHANNEL = "codex-mcp-server:login";
 export const CODEX_MCP_SERVER_REMOVE_CHANNEL = "codex-mcp-server:remove";
 export const AGENT_INTERRUPT_TURN_CHANNEL = "agent:interrupt-turn";

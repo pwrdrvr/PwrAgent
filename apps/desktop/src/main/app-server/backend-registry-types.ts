@@ -509,7 +509,9 @@ export type BackendClient = {
   reloadMcpConfig?(): Promise<void>;
   startMcpServerOAuthLogin?(params: {
     name: string;
-  }): Promise<{ authorizationUrl: string }>;
+    threadId?: string;
+    environmentId?: string | null;
+  }): Promise<{ authorizationUrl: string; loginId?: string }>;
   removeMcpServer?(params: { name: string }): Promise<void>;
   steerTurn?(params: {
     threadId: string;

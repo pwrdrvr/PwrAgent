@@ -7427,7 +7427,7 @@ describe("DesktopBackendRegistry", () => {
       mcpConnectionIds: [PWRSNAP_MCP_CONNECTION_ID],
     });
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex", true);
     expect(bindThread).toHaveBeenCalledWith("thread-1");
     const mcpServers = (
       codexClient.lastStartThreadParams!.config as {

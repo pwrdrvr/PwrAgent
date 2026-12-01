@@ -1,3 +1,4 @@
+import { CodexMcpLoginAttempt } from "@pwragent/shared/codex-mcp-login-attempt";
 import {
   useCallback,
   useEffect,
@@ -209,6 +210,8 @@ const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
 
 /** An in-place edit of a stored connection's name and endpoint. */
 type ConnectionEditDraft = {
+  originalAutoReauthorize?: boolean;
+  autoReauthorize?: boolean;
   connectionId: string;
   displayName: string;
   serverUrl: string;
@@ -392,6 +395,9 @@ export function PluginsSettings(props: {
   const [localTest, setLocalTest] = useState<TestMcpStdioConnectionResponse>();
   /** The plugin store dialog and its page, or undefined while it is closed. */
   const [storeView, setStoreView] = useState<PluginStoreView>();
+  useEffect(() => {
+    if (props.focusSectionId === "import") setStoreView("import");
+  }, [props.focusSectionId]);
   const storeTitleId = useId();
   /** A row to scroll to and focus once the store has closed. */
   const [revealConnectionId, setRevealConnectionId] = useState<string>();
@@ -449,6 +455,7 @@ export function PluginsSettings(props: {
   const codexSignInsRef = useRef(new Map<string, {
     attempt: number;
     phase: CodexSignInPhase;
+    providerAttempt?: CodexMcpLoginAttempt;
     timer?: number;
   }>());
   const codexSignInAttemptRef = useRef(0);
@@ -464,7 +471,7 @@ export function PluginsSettings(props: {
    * Codex logins started for each server that have not reported back yet,
    * counting any the operator has since called off.
    *
-   * `mcpServer/oauthLogin/completed` names the server and nothing else. There
+   * Older Codex versions identify completions only by server name. There
    * is no cancel request either, so a called-off login keeps running until
    * Codex times it out -- and its failure is indistinguishable from the retry
    * the row is waiting on. Only the count can tell them apart.
@@ -884,29 +891,27 @@ export function PluginsSettings(props: {
         ? params.serverName
         : undefined;
     if (!name) return;
-    // Every report closes one login Codex was running for this server,
+    // Thread-scoped logins complete on their thread, independently of this profile row.
+    if (typeof params.threadId === "string") return;
+    // Every profile report closes one login Codex was running for this server,
     // whether or not a row is still waiting on it.
     const outstanding = releaseCount(codexLoginsOutstandingRef.current, name);
     const entry = codexSignInsRef.current.get(name);
     if (entry?.phase !== "browser") return;
-    // Codex saved the credentials, whichever login it was.
-    if (params.success === true) {
-      void finishLogin(name, entry.attempt);
-      return;
-    }
-    // A login the operator called off started before the one the row waits
-    // on, and Codex gives each the same timeout, so while an older one is
-    // outstanding a failure is taken to be its. Getting that wrong keeps the
-    // row waiting a little longer; the other way round ended a live sign-in
-    // and blamed it for a failure it never had.
-    if (outstanding > 1) return;
-    endCodexSignIn(name);
-    setCodexSignInError(
-      name,
-      typeof params.error === "string"
-        ? `Sign-in failed: ${params.error}`
-        : "Sign-in did not complete.",
-    );
+    const id = typeof params.loginId === "string" ? params.loginId : undefined;
+    entry.providerAttempt?.onCompletion(id, () => {
+      if (codexSignInsRef.current.get(name) !== entry) return;
+      if (params.success === true) {
+        void finishLogin(name, entry.attempt);
+        return;
+      }
+      // Older profile-only servers report just a name. Their older timeout
+      // must not dismiss the retry while two attempts remain outstanding.
+      if (!id && outstanding > 1) return;
+      endCodexSignIn(name);
+      setCodexSignInError(name, typeof params.error === "string"
+        ? `Sign-in failed: ${params.error}` : "Sign-in did not complete.");
+    });
   }), [
     endCodexSignIn,
     finishLogin,
@@ -962,7 +967,8 @@ export function PluginsSettings(props: {
       endCodexSignIn(name);
       setCodexSignInError(name, "Sign-in timed out. You can try again.");
     }, OAUTH_LOGIN_WAIT_MS);
-    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer });
+    const providerAttempt = new CodexMcpLoginAttempt();
+    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer, providerAttempt });
     publishCodexSignIns();
     setCodexSignInError(name);
     // Counted before the request, so a called-off login that reports while
@@ -974,8 +980,9 @@ export function PluginsSettings(props: {
         codexHome,
         name,
       });
+      providerAttempt.bind(result.loginId);
       // Called off before the link arrived: there is nothing to open.
-      if (!isCurrent()) return;
+      if (!isCurrent() || codexSignInsRef.current.get(name)?.phase !== "browser") return;
       window.open(result.authorizationUrl, "_blank", "noopener,noreferrer");
     } catch (error) {
       // No login started, so none will report.
@@ -1575,6 +1582,7 @@ export function PluginsSettings(props: {
             connectionId: draft.connectionId,
             displayName: draft.displayName,
             serverUrl: draft.serverUrl,
+            ...(draft.autoReauthorize !== draft.originalAutoReauthorize ? { autoReauthorize: draft.autoReauthorize } : {}),
             // Blank keeps the stored token, as the line under the box says;
             // only an explicit Remove ("") or a real token changes it. Main
             // trims, so spaces alone would otherwise delete it.
@@ -1940,6 +1948,10 @@ export function PluginsSettings(props: {
           displayName: connection.displayName,
           serverUrl: connection.serverUrl,
           originalServerUrl: connection.serverUrl,
+          ...(connection.kind === "remote" && connection.authMode === "oauth" ? {
+            autoReauthorize: connection.autoReauthorize === true,
+            originalAutoReauthorize: connection.autoReauthorize === true,
+          } : {}),
           ...(connection.stdio
             ? {
                 local: {
@@ -2626,8 +2638,13 @@ export function PluginsSettings(props: {
                 <AgentMcpImportView
                   desktopApi={props.desktopApi}
                   disabled={Boolean(connectionPending)}
-                  onCopied={async (connection) => {
+                  onCopied={async (connection, authorize) => {
                     await loadConnections();
+                    if (authorize && connection.authMode === "oauth") {
+                      revealConnection(connection.id);
+                      await authorizeConnection(connection);
+                      return;
+                    }
                     setConnectionNotice({
                       kind: "success",
                       text: `${connection.displayName} was copied into PwrAgent.`,
@@ -3065,6 +3082,20 @@ export function PluginsSettings(props: {
                   />
                 </label>
               )}
+              {connectionEdit.autoReauthorize !== undefined && !editDraftRepointsServer(connectionEdit) ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    label="Automatic browser sign-in"
+                    checked={connectionEdit.autoReauthorize}
+                    disabled={Boolean(connectionPending)}
+                    onChange={(autoReauthorize) => setConnectionEdit({ ...connectionEdit, autoReauthorize })}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">Automatic browser sign-in</span>
+                    <span className="settings-mcp-row__policy-hint">Open the browser when a thread needs to sign in to this server.</span>
+                  </span>
+                </div>
+              ) : null}
               {!connectionEdit.local && !connectionEdit.github && isMcpIpcUrl(connectionEdit.serverUrl) ? (
                 <label>
                   <span>Session bearer token</span>
@@ -3521,7 +3552,8 @@ function ManagedMcpConnectionRow(props: {
     gatewayEnabled: props.gatewayEnabled,
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
-  const listable = setup.state === "ready" || setup.state === "parked";
+  const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
+    && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
   const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
     connectionId: connection.id,
     desktopApi: props.desktopApi,

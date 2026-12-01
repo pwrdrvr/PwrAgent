@@ -420,6 +420,32 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     expect(within(multiRegion).getByRole("button", { name: "Add selected (0)" })).toBeDisabled();
   });
 
+  it("authorizes the new remote connection when the operator chooses Copy & authorize", async () => {
+    const remote = {
+      id: "copied-remote", displayName: "Atlas", kind: "remote", serverUrl: "https://atlas.example/mcp",
+      enabled: true, authMode: "oauth", configured: false, state: "disconnected", createdAt: 1, updatedAt: 1,
+    } satisfies McpConnectionStatus;
+    const scanResponse: ScanAgentMcpConfigsResponse = {
+      candidates: [{
+        importId: "codex-atlas", sourceId: "codex", sourceLabel: "Codex", scope: "user",
+        configPath: "/Users/operator/.codex/config.toml", serverName: "Atlas", suggestedName: "Atlas",
+        kind: "remote", serverUrl: remote.serverUrl, transport: "http", headers: [], secretCount: 0,
+        hasPlaceholders: false, canDirectImport: true, conflict: "none", warnings: [],
+      }],
+      sources: [], warnings: [],
+    };
+    const api = createApi({
+      scanAgentMcpConfigs: vi.fn(async () => scanResponse),
+      copyAgentMcpConfig: vi.fn(async () => ({ connection: remote })),
+      authorizeMcpConnection: vi.fn(async () => ({ connection: remote })),
+    });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import from Agent CLIs" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy & authorize" }));
+    await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: remote.id }));
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "codex-atlas", displayName: "Atlas" });
+  });
+
   it("deduplicates equivalent servers across CLIs in Copy all ready", async () => {
     const scanResponse: ScanAgentMcpConfigsResponse = {
       candidates: [

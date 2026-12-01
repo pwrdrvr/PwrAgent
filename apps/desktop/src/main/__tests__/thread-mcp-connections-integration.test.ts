@@ -106,7 +106,7 @@ describe("DesktopBackendRegistry", () => {
       }),
     ).rejects.toThrow("Codex thread creation failed");
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex", true);
     expect(revoke).toHaveBeenCalledTimes(1);
     await registry.close();
   });
@@ -258,7 +258,7 @@ describe("DesktopBackendRegistry", () => {
       mcpConnectionIds: [PWRGIT_MCP_CONNECTION_ID],
     });
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrgit", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrgit", undefined, undefined, "codex", true);
     const servers = (codexClient.lastStartThreadParams!.config as { mcp_servers: Record<string, unknown> }).mcp_servers;
     expect(Object.keys(servers)[0]).toMatch(/^pwragent_pwrgit_/u);
     expect(Object.values(servers)).toMatchObject([{ command: process.execPath }]);

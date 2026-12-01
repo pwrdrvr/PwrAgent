@@ -230,7 +230,7 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
               // A signed-in connection can be selected while its server is
               // away, just as it can on the PwrSuite tile. An expired selected
               // connection keeps its switch so it can still be dropped.
-              const showSwitch = !needsSignIn || checked;
+              const showSwitch = !needsSignIn || checked || connection.autoReauthorize === true;
               const showAuthorize = needsSignIn;
               const authorize = showAuthorize ? (
                 // Authorization only remedies missing or rejected credentials.

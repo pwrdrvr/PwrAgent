@@ -734,7 +734,8 @@ describe("PluginsSettings", () => {
    * Codex times it out, and that timeout used to land on the retry: it ended
    * a live sign-in and blamed it for a failure it never had.
    */
-  it("does not blame a retry for the Codex sign-in the operator called off", async () => {
+  it.each([false, true])("does not blame a retry for the Codex sign-in the operator called off (attempt IDs=%s)", async (correlated) => {
+    let nextId = 0;
     type Emit = (event: {
       notification: { method: string; params: Record<string, unknown> };
     }) => void;
@@ -745,6 +746,7 @@ describe("PluginsSettings", () => {
       ...createDesktopApi([server({ name: "datadog", authStatus: "notLoggedIn" })]),
       reloadCodexMcpServers: reload,
       startCodexMcpServerLogin: vi.fn(async () => ({
+        ...(correlated ? { loginId: String(++nextId) } : {}),
         codexHome: CODEX_HOME,
         name: "datadog",
         authorizationUrl: "https://example.test/datadog-login",
@@ -767,12 +769,18 @@ describe("PluginsSettings", () => {
       expect(desktopApi.startCodexMcpServerLogin).toHaveBeenCalledTimes(2);
     });
 
+    act(() => {
+      emit?.({ notification: { method: "mcpServer/oauthLogin/completed", params: {
+        name: "datadog", threadId: "other-thread", loginId: "thread-login", success: true,
+      } } });
+    });
+    expect(reload).not.toHaveBeenCalled();
     // The called-off login times out first; the retry keeps waiting.
     act(() => {
       emit?.({
         notification: {
           method: "mcpServer/oauthLogin/completed",
-          params: { name: "datadog", success: false, error: "timed out" },
+          params: { name: "datadog", success: correlated, ...(correlated ? { loginId: "1" } : {}), error: "timed out" },
         },
       });
     });
@@ -785,7 +793,7 @@ describe("PluginsSettings", () => {
       emit?.({
         notification: {
           method: "mcpServer/oauthLogin/completed",
-          params: { name: "datadog", success: true },
+          params: { name: "datadog", success: true, ...(correlated ? { loginId: "2" } : {}) },
         },
       });
     });
@@ -1438,6 +1446,26 @@ describe("PluginsSettings", () => {
       fireEvent.click(row.getByRole("button", { name: "Test connection" }));
       await waitFor(() => expect(row.getByRole("status")).toHaveTextContent(/Connection test passed/));
       expect(api.listMcpConnectionTools).toHaveBeenCalledTimes(reads + 1);
+    });
+
+    it("keeps a later opt-out when saving an unrelated edit", async () => {
+      const connection = managed({ autoReauthorize: true });
+      const api = managedApi([connection]);
+      api.updateMcpConnection = vi.fn(async () => ({ connectionId: connection.id, connection }));
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      fireEvent.click(within(await findRow("Datadog")).getByRole("button", { name: "Edit" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
+      fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "Renamed" } });
+      fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(api.updateMcpConnection).toHaveBeenCalled());
+      expect(vi.mocked(api.updateMcpConnection).mock.calls[0][0]).not.toHaveProperty("autoReauthorize");
+    });
+
+    it("does not probe a parked server awaiting OAuth", async () => {
+      const api = managedApi([managed({ enabled: false, configured: false, state: "disconnected", autoReauthorize: true })]);
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await findRow("Datadog");
+      expect(api.listMcpConnectionTools).not.toHaveBeenCalled();
     });
 
     it("does not ask a connection that cannot answer", async () => {

@@ -19,6 +19,8 @@ export type McpGatewayTool = McpGatewaySource & {
   serverIdentity?: McpGatewayIdentity;
   /** Owner-issued schema/authorization identity, stable across worker scopes. */
   consentRevision?: string;
+  /** Same definition under this request's session immediately before SSO. */
+  priorSchemaRevision?: string;
   definition: Tool;
   /**
    * The server's `initialize` instructions, on the catalog's first entry only
