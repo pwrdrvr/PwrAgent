@@ -1235,6 +1235,7 @@ function readMcpServerStatusPage(
     }
     return {
       name,
+      ...(typeof server?.environmentId === "string" || server?.environmentId === null ? { environmentId: server.environmentId } : {}),
       authStatus: readMcpAuthStatus(server?.authStatus),
       tools: Object.keys(tools).sort((left, right) => left.localeCompare(right)),
       ...(detail === "full"
@@ -11385,8 +11386,16 @@ export class CodexAppServerClient {
         }
       } while (cursor);
 
+      const names = new Set<string>();
+      const ambiguous = new Set<string>();
+      for (const server of servers) {
+        if (names.has(server.name)) ambiguous.add(server.name);
+        names.add(server.name);
+      }
       return servers
         .map((server) => {
+          // Without an environment selector the login RPC resolves by name.
+          if (server.environmentId === null && ambiguous.has(server.name)) delete server.environmentId;
           const startup = this.mcpStartupStatusByContext
             .get(contextKey)
             ?.get(server.name);
@@ -11410,7 +11419,9 @@ export class CodexAppServerClient {
       if (!isThreadNotFoundError(error)) {
         throw error;
       }
-      return await listPages();
+      // A profile inventory is useful to display, but cannot identify the
+      // registration of a missing thread for a scoped login.
+      return (await listPages()).map(({ environmentId: _scope, ...server }) => server);
     }
   }
 
@@ -11427,7 +11438,9 @@ export class CodexAppServerClient {
 
   async startMcpServerOAuthLogin(params: {
     name: string;
-  }): Promise<{ authorizationUrl: string }> {
+    threadId?: string;
+    environmentId?: string | null;
+  }): Promise<{ authorizationUrl: string; loginId?: string }> {
     if (!params.name.trim()) {
       throw new Error("MCP server name is required");
     }
@@ -11435,14 +11448,15 @@ export class CodexAppServerClient {
     const result = await requestWithFallbacks({
       client: this.connection,
       methods: ["mcpServer/oauth/login"],
-      payloads: [{ name: params.name, timeoutSecs: 120 }],
+      payloads: [{ ...params, timeoutSecs: 120 }],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
     const authorizationUrl = readStringFromRecord(result, "authorizationUrl");
     if (!authorizationUrl) {
       throw new Error("codex_mcp_oauth_login_missing_authorization_url");
     }
-    return { authorizationUrl };
+    const loginId = readStringFromRecord(result, "loginId");
+    return { authorizationUrl, ...(loginId ? { loginId } : {}) };
   }
 
   async removeMcpServer(params: { name: string }): Promise<void> {

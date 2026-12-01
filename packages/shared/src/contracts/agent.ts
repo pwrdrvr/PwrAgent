@@ -643,6 +643,8 @@ export type CodexMcpResourceTemplateSummary = {
 };
 
 export type CodexMcpServerSummary = {
+  /** Missing on older Codex versions. Null identifies a thread-wide registration. */
+  environmentId?: string | null;
   name: string;
   authStatus: CodexMcpAuthStatus;
   startupStatus?: "starting" | "ready" | "failed" | "cancelled";
@@ -671,7 +673,7 @@ export type ReloadCodexMcpServersResponse = {
   queued: true;
 };
 
-export type SignInThreadMcpServerRequest = { threadId: ThreadIdentifier; name: string };
+export type SignInThreadMcpServerRequest = { threadId: ThreadIdentifier; name: string; environmentId: string | null };
 
 export type StartCodexMcpServerLoginRequest = {
   codexHome: string;
@@ -679,6 +681,7 @@ export type StartCodexMcpServerLoginRequest = {
 };
 
 export type StartCodexMcpServerLoginResponse = {
+  loginId?: string;
   codexHome: string;
   name: string;
   authorizationUrl: string;

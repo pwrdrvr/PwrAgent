@@ -929,6 +929,7 @@ class MockTransport implements JsonRpcTransport {
           id: payload.id,
           result: {
             authorizationUrl: "https://example.test/oauth",
+            ...(payload.params?.threadId ? { loginId: "attempt-1" } : {}),
           },
         }),
       );
@@ -12114,7 +12115,7 @@ describe("CodexAppServerClient", () => {
     MockTransport.threadMcpServerStatusResult = {
       data: [
         {
-          name: "atlassian-rovo",
+          name: "atlassian-rovo", environmentId: "profile",
           serverInfo: null,
           authStatus: "oAuth",
           tools: { search: { inputSchema: { type: "object" } } },
@@ -12183,12 +12184,12 @@ describe("CodexAppServerClient", () => {
   it("recognizes an MCP inventory that reports not_logged_in", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     MockTransport.threadMcpServerStatusResult = { data: [{
-      name: "atlas", authStatus: "not_logged_in", tools: {}, resources: [], resourceTemplates: [],
+      name: "atlas", environmentId: null, authStatus: "not_logged_in", tools: {}, resources: [], resourceTemplates: [],
     }], nextCursor: null };
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     try {
       expect(await client.listMcpServers({ threadId: "thread-1", detail: "toolsAndAuthOnly" }))
-        .toMatchObject([{ name: "atlas", authStatus: "notLoggedIn" }]);
+        .toMatchObject([{ name: "atlas", environmentId: null, authStatus: "notLoggedIn" }]);
     } finally {
       await client.close();
     }
@@ -12210,6 +12211,11 @@ describe("CodexAppServerClient", () => {
       params: { name: "datadog", timeoutSecs: 120 },
     }));
 
+    await expect(client.startMcpServerOAuthLogin({ name: "datadog", threadId: "thread-a", environmentId: "dev" }))
+      .resolves.toEqual({ authorizationUrl: "https://example.test/oauth", loginId: "attempt-1" });
+    expect(MockTransport.instances.at(-1)!.sentMessages.map((message) => JSON.parse(message))).toContainEqual(expect.objectContaining({
+      method: "mcpServer/oauth/login", params: { name: "datadog", threadId: "thread-a", environmentId: "dev", timeoutSecs: 120 },
+    }));
     await client.close();
   });
 

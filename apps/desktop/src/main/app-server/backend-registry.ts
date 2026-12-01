@@ -10432,7 +10432,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve([]));
     const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
-      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
+      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
     const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
@@ -10493,7 +10493,7 @@ export class DesktopBackendRegistry {
       // A gateway session keeps the selection without opening native grants.
       ? async () => {
           mcpConnectionRegistrations = await resources.registerConnections(
-            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend),
+            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true),
           );
           return toAcpMcpRegistration(mcpConnectionRegistrations);
         }

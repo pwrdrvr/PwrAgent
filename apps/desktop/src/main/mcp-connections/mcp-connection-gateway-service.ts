@@ -265,6 +265,8 @@ const GATEWAY_OFF_ERROR =
   "The PwrAgent MCP gateway is turned off. Turn it on in Settings → Plugins to use managed connections.";
 
 type BridgeGrant = {
+  /** Only a registration issued by thread creation, until bound or revoked. */
+  pendingSelection?: true;
   connectionId: string;
   threadId?: string;
   /**
@@ -286,6 +288,7 @@ type UpstreamSessionHandlers = {
 };
 
 type UpstreamSession = {
+  activeOAuthRequests?: number;
   client: Client;
   transport: Transport;
 };
@@ -763,6 +766,9 @@ export class McpConnectionGatewayService {
     automatic: boolean;
   }>();
   private readonly discoveryHealth = new Map<string, NonNullable<McpConnectionStatus["discovery"]>>();
+  // Removed from lookup immediately on automatic reauthorization. Calls
+  // already dispatched release the old transport when their replies arrive.
+  private readonly retiringSessions = new Map<string, Set<UpstreamSession>>();
   private readonly upstreamSessions = new Map<string, UpstreamSession>();
   /**
    * PwrSnap and PwrGit sessions, shared by every thread, per connection.
@@ -1828,6 +1834,7 @@ export class McpConnectionGatewayService {
     connection: McpConnectionRecord,
     assertAllowed?: () => void,
     silentWindow?: AbortSignal,
+    requireWaiter?: () => Promise<void>,
   ): Promise<McpConnectionStatus> {
     const connectionId = connection.id;
     assertAllowed?.();
@@ -1858,7 +1865,7 @@ export class McpConnectionGatewayService {
       assertAllowed?.();
     };
     try {
-      await this.closeConnectionSessions(connectionId);
+      await this.closeConnectionSessions(connectionId, Boolean(assertAllowed));
       check();
       const authorizationState = randomBytes(24).toString("base64url");
       callback = await this.createOAuthCallback(authorizationState, connection.displayName, connectionId);
@@ -1870,6 +1877,8 @@ export class McpConnectionGatewayService {
         signal: controller.signal,
         state: authorizationState,
         onRedirect: async (url) => {
+          await requireWaiter?.();
+          check();
           silentWindow?.throwIfAborted();
           silentWindow?.removeEventListener("abort", stopBeforeRedirect);
           await this.openAuthorizationUrl(url);
@@ -2618,8 +2627,9 @@ export class McpConnectionGatewayService {
     signal?: AbortSignal,
     /** The backend of a bare thread id, so its roots can be read. */
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration> {
-    const registration = await this.registerBridgeScope(connectionId, threadId, signal, backend);
+    const registration = await this.registerBridgeScope(connectionId, threadId, signal, backend, pendingSelection);
     this.noteRootThread(threadId, backend);
     return registration;
   }
@@ -2629,6 +2639,7 @@ export class McpConnectionGatewayService {
     threadId: string | undefined,
     signal: AbortSignal | undefined,
     backend: AppServerBackendKind | undefined,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     signal?.throwIfAborted();
     const ownership = await this.ensureOwnerBroker();
@@ -2640,6 +2651,7 @@ export class McpConnectionGatewayService {
         threadId,
         signal,
         backend,
+        pendingSelection,
       );
     }
     // Availability is checked before credentials: a connection withheld by
@@ -2675,7 +2687,11 @@ export class McpConnectionGatewayService {
       return this.registrationHandle(started.token, started.server, registrationKey, backend);
     }
     const token = randomBytes(32).toString("base64url");
-    this.grants.set(token, { connectionId, threadId, ...(backend ? { backend } : {}) });
+    this.grants.set(token, {
+      connectionId, threadId,
+      ...(backend ? { backend } : {}),
+      ...(pendingSelection && !threadId && backend ? { pendingSelection } : {}),
+    });
     const socketPath = this.bridgeSocketPath;
     if (!socketPath) {
       this.grants.delete(token);
@@ -2708,6 +2724,8 @@ export class McpConnectionGatewayService {
     /** A list also reads the server's skills, and answers as a `McpGatewayCatalog`. */
     skills?: boolean;
     contextOnToolListError?: boolean;
+    /** A call's preapproval list shares its cancellation and interactive timeout. */
+    preparingCall?: true;
     signal: AbortSignal;
     deadlineAt?: number;
     /** Shows the upstream server's forms for a call to the thread's operator. */
@@ -2731,13 +2749,14 @@ export class McpConnectionGatewayService {
       // The owner still needs the discovery deadline for catalog validation.
       // A call's socket must also cover execution after that validation ends.
       const call = params.operation === "gateway/tools/call";
+      const preparingCall = params.operation === "gateway/tools/list" && params.preparingCall;
       return await rpc.request(
         params.operation,
         call ? params.invocation : params.contextRequest ?? (params.skills ? {
           skills: true, ...(params.contextOnToolListError ? { contextOnToolListError: true } : {}),
-        } : undefined),
+        } : preparingCall ? { preparingCall: true } : undefined),
         params.signal, discovery.deadlineAt, discovery.id,
-        call ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
+        call || preparingCall ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
         call ? params.elicit : params.onSignInRequired,
         call ? params.onProgress : undefined,
         call && params.elicit && params.elicitUrl ? { urlElicitation: true } : undefined,
@@ -2759,6 +2778,7 @@ export class McpConnectionGatewayService {
       bindThread: (threadId) => {
         const grant = this.grants.get(token);
         if (!grant) return;
+        delete grant.pendingSelection;
         grant.threadId = threadId;
         currentRegistrationKey = `${grant.connectionId}:${threadId}`;
         this.threadRegistrations.set(
@@ -2804,7 +2824,7 @@ export class McpConnectionGatewayService {
       await transport.close().catch(() => undefined)));
     this.stdioTestTransports.clear();
     await Promise.all([
-      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys()])].map(async (token) =>
+      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys(), ...this.retiringSessions.keys()])].map(async (token) =>
         await this.closeUpstreamSession(token),
       ),
       ...[...this.relayPools.keys()].map(async (connectionId) => await this.closeRelayPool(connectionId)),
@@ -3018,6 +3038,7 @@ export class McpConnectionGatewayService {
     threadId?: string,
     signal?: AbortSignal,
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration> {
     let record: McpConnectionBrokerRecord;
     let result: { token: string };
@@ -3026,7 +3047,7 @@ export class McpConnectionGatewayService {
       result = await this.requestBrokerRecord<{ token: string }>(
         record,
         "broker/register",
-        { connectionId, threadId, ...(backend ? { backend } : {}) },
+        { connectionId, threadId, ...(pendingSelection ? { pendingSelection } : {}), ...(backend ? { backend } : {}) },
         signal,
       );
     } catch (error) {
@@ -3572,7 +3593,7 @@ export class McpConnectionGatewayService {
       return await this.acquireRelaySession(token, grant, connection, connection.kind, discovery, request);
     }
     const existing = this.upstreamSessions.get(token);
-    if (existing) return { client: existing.client };
+    if (existing) return this.holdUpstreamSession(token, connection, existing);
     if (this.disconnectedStdioGrants.has(token)) throw new Error(ENDED_LOCAL_SESSION_ERROR);
     let pending = this.upstreamStarts.get(token);
     if (!pending) {
@@ -3604,8 +3625,10 @@ export class McpConnectionGatewayService {
       const client = await discovery.phase("initialize", async () => await waitForMcp(start.promise, discovery.signal));
       // A live session is not an ended one. A session that closed already
       // has marked the grant again, and is no longer registered here.
-      if (this.upstreamSessions.get(token)?.client === client) this.disconnectedStdioGrants.delete(token);
-      return { client };
+      const session = this.upstreamSessions.get(token);
+      if (session?.client !== client) throw new Error("The MCP session changed during initialization.");
+      this.disconnectedStdioGrants.delete(token);
+      return this.holdUpstreamSession(token, connection, session);
     } finally {
       start.waiters -= 1;
       if (start.waiters === 0 && this.upstreamStarts.get(token) === start) {
@@ -4519,6 +4542,7 @@ export class McpConnectionGatewayService {
     token: string,
     resetDisconnected = true,
     connectionId = this.grants.get(token)?.connectionId,
+    preserveBridge = false,
   ): Promise<void> {
     if (resetDisconnected) this.disconnectedStdioGrants.delete(token);
     if (connectionId !== undefined && this.relayPools.has(connectionId)) {
@@ -4533,8 +4557,35 @@ export class McpConnectionGatewayService {
     const session = this.upstreamSessions.get(token);
     this.upstreamSessions.delete(token);
     this.pwrSnapMediaLinks.forget(token);
+    if (!preserveBridge) {
+      const draining = this.retiringSessions.get(token);
+      this.retiringSessions.delete(token);
+      if (session || draining?.size) this.sendBridgeEvent(token, { method: "connection/closed" });
+      if (draining) await Promise.all([...draining].map((old) => this.closeSessionTransport(old)));
+    }
     if (!session) return;
-    this.sendBridgeEvent(token, { method: "connection/closed" });
+    if (preserveBridge && session.activeOAuthRequests) {
+      const draining = this.retiringSessions.get(token) ?? new Set<UpstreamSession>();
+      draining.add(session);
+      this.retiringSessions.set(token, draining);
+      return;
+    }
+    await this.closeSessionTransport(session);
+  }
+
+  private holdUpstreamSession(token: string, connection: McpConnectionRecord, session: UpstreamSession) {
+    if (connection.authMode !== "oauth") return { client: session.client };
+    session.activeOAuthRequests = (session.activeOAuthRequests ?? 0) + 1;
+    return { client: session.client, release: () => {
+      if (session.activeOAuthRequests) session.activeOAuthRequests -= 1;
+      const draining = this.retiringSessions.get(token);
+      if (session.activeOAuthRequests || !draining?.delete(session)) return;
+      if (!draining.size) this.retiringSessions.delete(token);
+      void this.closeSessionTransport(session);
+    } };
+  }
+
+  private async closeSessionTransport(session: UpstreamSession): Promise<void> {
     await session.client.close().catch(async () => {
       await session.transport.close().catch(() => undefined);
     });
@@ -4555,20 +4606,20 @@ export class McpConnectionGatewayService {
       this.invalidateConnectionTools(connectionId);
     }
     await Promise.all([
-      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys()])].map(
+      ...[...new Set([...this.upstreamSessions.keys(), ...this.upstreamStarts.keys(), ...this.retiringSessions.keys()])].map(
         async (token) => await this.closeUpstreamSession(token),
       ),
       ...[...this.relayPools.keys()].map(async (connectionId) => await this.closeRelayPool(connectionId)),
     ]);
   }
 
-  private async closeConnectionSessions(connectionId: string): Promise<void> {
+  private async closeConnectionSessions(connectionId: string, preserveBridge = false): Promise<void> {
     // Invalidate before awaiting close, including sessions still opening.
     this.invalidateConnectionTools(connectionId);
     await Promise.all([
       ...[...this.grants.entries()]
         .filter(([, grant]) => grant.connectionId === connectionId)
-        .map(async ([token]) => await this.closeUpstreamSession(token)),
+        .map(async ([token]) => await this.closeUpstreamSession(token, true, connectionId, preserveBridge)),
       this.closeRelayPool(connectionId),
     ]);
   }
@@ -5133,6 +5184,7 @@ export class McpConnectionGatewayService {
       const token = randomBytes(32).toString("base64url");
       this.grants.set(token, {
         connectionId: connection.id,
+        ...(values.pendingSelection === true && !threadId && backend ? { pendingSelection: true } : {}),
         ...(threadId ? { threadId } : {}),
         ...(backend ? { backend } : {}),
       });
@@ -5157,6 +5209,7 @@ export class McpConnectionGatewayService {
       }
       const grant = this.grants.get(values.token);
       if (!grant) throw new Error("The MCP bridge grant is no longer active.");
+      delete grant.pendingSelection;
       grant.threadId = values.threadId;
       this.announceGrantRoots(values.token, grant);
       for (const [key, registration] of this.threadRegistrations) {
@@ -5414,6 +5467,7 @@ export class McpConnectionGatewayService {
 
   private async recoverThreadSignIn(
     connection: McpConnectionRecord,
+    stillSelected: () => Promise<boolean>,
     signal?: AbortSignal,
     elicit?: ElicitationRoute,
   ): Promise<void> {
@@ -5432,13 +5486,13 @@ export class McpConnectionGatewayService {
       this.browserSignIns.set(coordinator, signIn);
     }
     try {
-      await signIn.recover(async (silentWindow) => {
+      await signIn.recover(async (silentWindow, requireWaiter) => {
         if (this.pendingAuthorizations.has(connection.id)) throw new Error("Sign-in already in progress.");
-        await this.authorizeRemote(connection, assertAllowed, silentWindow);
-      }, signal);
+        await this.authorizeRemote(connection, assertAllowed, silentWindow, requireWaiter);
+      }, signal, stillSelected);
     } catch (error) {
       signal?.throwIfAborted();
-      if (!elicit) throw error;
+      if (!elicit || !await stillSelected()) throw error;
       const response = await elicit({
         mode: "form",
         message: `Finish signing in to ${connection.displayName} in your browser or choose Authorize in Settings → Plugins. Confirm when ready to retry.`,
@@ -5450,6 +5504,7 @@ export class McpConnectionGatewayService {
       if ((response as { action?: unknown } | null)?.action !== "accept" || coordinator.state !== "ready") throw error;
     }
     assertAllowed();
+    if (!await stillSelected()) throw new Error("This connection is no longer selected for the calling thread.");
   }
 
   private async dispatchBridgeOperation(
@@ -5469,6 +5524,8 @@ export class McpConnectionGatewayService {
   ): Promise<unknown> {
     // Net callbacks can inherit the registration that created the server.
     // Only this RPC owns its fetch signal; discovery phases override it locally.
+    const values = params && typeof params === "object" ? params as Record<string, unknown> : {};
+    const withinCall = operation === "gateway/tools/call" || (operation === "gateway/tools/list" && values.preparingCall === true);
     let attemptedSignIn = false;
     let toolSent = false;
     let previousSession: { identity: string; generation: number } | undefined;
@@ -5478,10 +5535,30 @@ export class McpConnectionGatewayService {
       ? gatewayToolRevision(previousSession.identity, previousSession.generation, tool.definition) : undefined;
     let eligibleConnection: McpConnectionRecord | undefined;
     let recoveredGeneration: number | undefined;
+    const stillSelected = async (): Promise<boolean> => {
+      if (this.grants.get(token) !== grant) return false;
+      if (!grant.threadId) return grant.pendingSelection === true;
+      if (grant.threadId.startsWith("[\"gateway\"")) {
+        try { await this.requireGatewaySelection(grant); } catch { return false; }
+      } else if (!grant.backend || !(await this.readGatewaySelection({ backend: grant.backend, threadId: grant.threadId })).includes(grant.connectionId)) {
+        return false;
+      }
+      return this.grants.get(token) === grant;
+    };
+    const recover = async (connection: McpConnectionRecord): Promise<void> => {
+      attemptedSignIn = true;
+      await this.recoverThreadSignIn(connection, stillSelected, signal, elicit);
+      recoveredGeneration = this.toolInventoryGenerations.get(connection.id) ?? 0;
+      if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+      // Human sign-in uses the call's outer timeout. Its next catalog read
+      // still gets only the ordinary bounded discovery window.
+      if (withinCall) deadlineAt = Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
+    };
     const dispatch = async (): Promise<unknown> => await mcpRequestSignalContext.run(signal ?? new AbortController().signal, async () => {
-      const discovery = new McpDiscovery(grant.connectionId, Math.min(deadlineAt, Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS), signal, {
+      const newDiscovery = () => new McpDiscovery(grant.connectionId, Math.min(deadlineAt, Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS), signal, {
         threadId: grant.threadId, operation: typeof operation === "string" ? operation : undefined, parentDiscoveryId,
       });
+      let discovery = newDiscovery();
       let releaseRoute: (() => void) | undefined;
       let releaseSession: (() => void) | undefined;
       let readingContext = false;
@@ -5509,7 +5586,7 @@ export class McpConnectionGatewayService {
           ? (wireParams as { uri: string }).uri
           : undefined;
         const connection = this.requireAvailableConnection(grant.connectionId);
-        const maySignIn = !delegated && grant.threadId && connection.autoReauthorize
+        const maySignIn = !delegated && (grant.threadId || grant.pendingSelection) && connection.autoReauthorize
           && (operation === "tools/list" || operation === "tools/call" || operation === "describe"
             || operation === "gateway/tools/list" || operation === "gateway/tools/call");
         eligibleConnection = maySignIn ? connection : undefined;
@@ -5521,10 +5598,11 @@ export class McpConnectionGatewayService {
           };
           const coordinator = this.coordinatorFor(connection);
           if (!await coordinator.configured() || coordinator.state === "reauthorization_required" || coordinator.state === "connecting") {
-            attemptedSignIn = true;
-            await this.recoverThreadSignIn(connection, signal, elicit);
-            recoveredGeneration = this.toolInventoryGenerations.get(connection.id) ?? 0;
-            if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+            await recover(connection);
+            if (withinCall) {
+              discovery.close();
+              discovery = newDiscovery();
+            }
             discovery.remaining();
             if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
             if (grant.threadId?.startsWith("[\"gateway\"")) await this.requireGatewaySelection(grant);
@@ -5559,9 +5637,6 @@ export class McpConnectionGatewayService {
               : {}),
           },
         );
-        const values = params && typeof params === "object"
-          ? params as Record<string, unknown>
-          : {};
         if (contextRequest) {
           readingContext = true;
           return await this.readGatewayContext(token, grant, client, contextRequest, discovery);
@@ -5698,17 +5773,14 @@ export class McpConnectionGatewayService {
     } catch (error) {
       // An ambiguous tool failure must never replay a side effect. Only the
       // local transport can attest that a dispatched request was denied.
-      if (attemptedSignIn || !eligibleConnection || !grant.threadId || this.grants.get(token) !== grant
+      if (attemptedSignIn || !eligibleConnection || (!grant.threadId && !grant.pendingSelection) || this.grants.get(token) !== grant
         || (toolSent && !(error instanceof McpReauthorizationRequiredError))) throw error;
       if (this.coordinatorFor(eligibleConnection).state !== "reauthorization_required") throw error;
-      if (grant.threadId.startsWith("[\"gateway\"")) {
+      if (grant.threadId?.startsWith("[\"gateway\"")) {
         if (this.gatewaySelectionScope(grant).delegation) throw error;
         await this.requireGatewaySelection(grant);
       }
-      attemptedSignIn = true;
-      await this.recoverThreadSignIn(eligibleConnection, signal, elicit);
-      recoveredGeneration = this.toolInventoryGenerations.get(eligibleConnection.id) ?? 0;
-      if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+      await recover(eligibleConnection);
       if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
       return await run();
     }

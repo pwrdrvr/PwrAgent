@@ -296,14 +296,16 @@ export class ThreadMcpConnections {
     threadId?: string,
     /** The thread's backend, so a managed local server can be given its directories. */
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
-    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend));
+    return await listingDiagnostics.trace("workflow", { query: "mcp-registration" }, () => this.registerSelectedMcpConnections(connectionIds, threadId, backend, pendingSelection));
   }
 
   private async registerSelectedMcpConnections(
     connectionIds: string[] | undefined,
     threadId?: string,
     backend?: AppServerBackendKind,
+    pendingSelection?: true,
   ): Promise<McpConnectionBridgeRegistration[]> {
     const selected = [
       ...new Set(
@@ -325,6 +327,7 @@ export class ThreadMcpConnections {
     }
     const registered = await collectConcurrent(selected, 4, async (connectionId) => {
       try {
+        if (pendingSelection) return await service.registerBridge(connectionId, threadId, undefined, backend, true);
         return await service.registerBridge(connectionId, threadId, undefined, backend);
       } catch (error) {
         // A connection the operator parked, removed, or locked behind the
@@ -485,6 +488,7 @@ export class ThreadMcpConnections {
     return {
       codexHome,
       name: params.name,
+      ...(result.loginId ? { loginId: result.loginId } : {}),
       authorizationUrl: result.authorizationUrl,
     };
   }

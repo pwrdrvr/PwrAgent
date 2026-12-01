@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { pwrSuiteInstall, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
@@ -15,6 +15,7 @@ import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { McpReauthorizationRequiredError } from "../mcp-connections/mcp-oauth-session-coordinator";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
+import { ConnectionRpcClient } from "../mcp-connections/mcp-connection-rpc-client";
 import { RelaySessionPool } from "../mcp-connections/mcp-relay-session-pool";
 
 /**
@@ -253,7 +254,7 @@ describe("McpConnectionGatewayService", () => {
     );
   });
 
-  it.each(["first sign-in", "expired tool call", "consent denied"])("recovers a selected OAuth server through loopback: %s", async (scenario) => {
+  it.each(["first sign-in", "expired tool call", "consent denied", "pending selection", "deselected"])("recovers a selected OAuth server through loopback: %s", async (scenario) => {
     const registry = temporaryRegistry();
     const connection = registry.create({ displayName: "Search", serverUrl: "https://search.example/mcp" });
     const issuer = "https://login.example";
@@ -272,11 +273,15 @@ describe("McpConnectionGatewayService", () => {
     });
     // Only the upstream and browser are simulated. Discovery, registration,
     // PKCE, loopback callback, credential storage and tool listing are real.
+    const peerStarted = Promise.withResolvers<void>();
+    const peerReleased = Promise.withResolvers<void>();
+    let selected = true;
     let rejected = 0;
     let executed = 0;
     const fetchFn = async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input);
       if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+        if (scenario === "deselected") selected = false;
         return Response.json({ resource: connection.serverUrl, authorization_servers: [issuer] });
       }
       if (url.pathname.startsWith("/.well-known/")) return Response.json({
@@ -295,6 +300,11 @@ describe("McpConnectionGatewayService", () => {
       if (init?.method !== "POST") return new Response(null, { status: 405 });
       const message = JSON.parse(String(init.body));
       if (message.method === "tools/call") {
+        if (message.params?.arguments?.hold) {
+          peerStarted.resolve();
+          await peerReleased.promise;
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "Finished" }] } });
+        }
         if (bearer === "Bearer old") {
           rejected++;
           return new Response(null, { status: 401 });
@@ -315,7 +325,7 @@ describe("McpConnectionGatewayService", () => {
     }));
     const service = new McpConnectionGatewayService({
       sandboxer: sandboxerStub(), registry, settings, leaseManager: null, openExternal, fetchFn,
-      readGatewaySelection: async () => [connection.id],
+      readGatewaySelection: async () => selected ? [connection.id] : [],
     });
     services.push(service);
     const base = { connectionId: connection.id, scopeKey: JSON.stringify(["gateway", "codex", "thread"]),
@@ -323,11 +333,39 @@ describe("McpConnectionGatewayService", () => {
     if (scenario !== "expired tool call") await expect(service.requestGatewayToolOperation(base)).rejects.toThrow("Reauthorize");
     expect(openExternal).not.toHaveBeenCalled();
     await service.updateConnection({ connectionId: connection.id, autoReauthorize: true });
+    const native = async (pendingSelection?: true, threadId?: string) => {
+      const { server } = await service.registerBridge(connection.id, threadId, undefined, "codex", pendingSelection);
+      return new ConnectionRpcClient(server.env.PWRAGENT_MCP_CONNECTION_SOCKET, server.env.PWRAGENT_MCP_CONNECTION_TOKEN);
+    };
+    if (scenario === "pending selection") {
+      await expect((await native()).request("describe")).rejects.toThrow();
+      expect(openExternal).not.toHaveBeenCalled();
+      await expect((await native(true)).request("describe")).resolves.toMatchObject({ tools: true });
+      expect(openExternal).toHaveBeenCalledOnce();
+      return;
+    }
+    if (scenario === "deselected") {
+      await expect(service.requestGatewayToolOperation(base)).rejects.toThrow();
+      expect(openExternal).not.toHaveBeenCalled();
+      return;
+    }
     if (scenario === "expired tool call") {
+      const bridge = await native(undefined, "other");
+      const events = vi.fn();
+      await bridge.attach(undefined, events);
+      await bridge.request("describe");
+      const inFlight = bridge.request("tools/call", { name: "lookup", arguments: { hold: true } });
+      // Attach the rejection handler before the other call rotates authorization.
+      const settled = Promise.allSettled([inFlight]);
+      await peerStarted.promise;
       const gateway = new McpGatewayToolService({ connections: service, selectedConnections: async () => [connection.id], approve: async () => true });
       const context = { backend: "codex" as const, threadId: "thread", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" as const };
       const { tools } = await gateway.search({ query: "lookup" }, context);
       await expect(gateway.call({ ...tools[0], arguments: {} }, context)).resolves.toMatchObject({ result: { content: [{ text: "Found it" }] } });
+      peerReleased.resolve();
+      expect(await settled).toMatchObject([{ status: "fulfilled", value: { content: [{ text: "Finished" }] } }]);
+      await expect(bridge.request("describe")).resolves.toMatchObject({ tools: true });
+      expect(events).not.toHaveBeenCalledWith(expect.objectContaining({ method: "connection/closed" }));
       expect({ rejected, executed }).toEqual({ rejected: 1, executed: 1 });
       expect(openExternal).toHaveBeenCalledOnce();
       return;
@@ -356,7 +394,7 @@ describe("McpConnectionGatewayService", () => {
     expect(openExternal).toHaveBeenCalledOnce();
   });
 
-  it.each(["allow", "deny", "changed schema", "ambiguous failure"])(
+  it.each(["allow", "preflight MFA", "deny", "changed schema", "ambiguous failure"])(
     "revalidates a gateway call under its new authorization: %s", async (scenario) => {
       const registry = temporaryRegistry();
       const { id } = registry.create({ displayName: "Atlas", serverUrl: "https://atlas.example/mcp" });
@@ -367,8 +405,17 @@ describe("McpConnectionGatewayService", () => {
       });
       services.push(owner);
       let completedSignIn = false;
+      let onRestoreClock: (() => void) | undefined;
+      onTestFinished(() => onRestoreClock?.());
       const coordinator = { state: "ready", configured: async () => true, abandonAuthorization: vi.fn(),
-        authorize: vi.fn(async () => { completedSignIn = true; coordinator.state = "ready"; }) };
+        authorize: vi.fn(async () => {
+          if (scenario === "allow" || scenario === "preflight MFA") {
+            const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 75_000);
+            onRestoreClock = () => clock.mockRestore();
+          }
+          completedSignIn = true;
+          coordinator.state = "ready";
+        }) };
       const callTool = vi.fn(async () => {
         if (!completedSignIn) {
           coordinator.state = "reauthorization_required";
@@ -386,8 +433,9 @@ describe("McpConnectionGatewayService", () => {
       const gateway = new McpGatewayToolService({ connections: owner, selectedConnections: async () => [id], approve });
       const context = { backend: "codex" as const, threadId: "thread", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" as const };
       const { tools } = await gateway.search({ query: "find", connectionId: id }, context);
+      if (scenario === "preflight MFA") coordinator.state = "reauthorization_required";
       const invocation = gateway.call({ connectionId: id, toolName: "find", schemaRevision: tools[0].schemaRevision, arguments: {} }, context);
-      if (scenario === "allow") {
+      if (scenario === "allow" || scenario === "preflight MFA") {
         await expect(invocation).resolves.toMatchObject({ result: { content: [{ text: "Found it" }] } });
       } else {
         await expect(invocation).rejects.toThrow(scenario === "deny" ? "not approved"

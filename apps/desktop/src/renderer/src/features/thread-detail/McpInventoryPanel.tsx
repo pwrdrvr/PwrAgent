@@ -52,20 +52,23 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
   const [signingIn, setSigningIn] = useState<string>();
   const signInAttempt = useRef<symbol | undefined>(undefined);
   useEffect(() => () => { signInAttempt.current = undefined; }, [props.thread.id]);
-  const signIn = async (name: string): Promise<void> => {
+  const signIn = async (name: string, environmentId: string | null): Promise<void> => {
     if (!props.desktopApi?.signInThreadMcpServer || signInAttempt.current) return;
     const attempt = Symbol();
     signInAttempt.current = attempt;
     setSigningIn(name);
     setReloadStatus("Complete sign-in in your browser.");
     try {
-      await props.desktopApi.signInThreadMcpServer({ threadId: props.thread.id, name });
+      await props.desktopApi.signInThreadMcpServer({ threadId: props.thread.id, name, environmentId });
       if (signInAttempt.current !== attempt) return;
-      const accepted = await props.onRetry?.();
+      const requested = await props.onRetry?.().catch(() => false);
       if (signInAttempt.current !== attempt) return;
-      setReloadStatus(accepted ? "Signed in. Retry sent." : "Signed in. Send a reply to retry.");
+      const status = requested ? "Signed in. Retry requested." : "Signed in. Send a reply to retry.";
+      setReloadStatus(status);
       const inventory = await props.desktopApi.listThreadMcpServers?.({
         backend: props.thread.source, threadId: props.thread.id, detail: props.request.detail,
+      }).catch(() => {
+        if (signInAttempt.current === attempt) setReloadStatus(status + " Inventory could not be refreshed.");
       });
       if (signInAttempt.current === attempt && inventory) setServers(inventory.servers);
     } catch {
@@ -280,15 +283,15 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
           <ul className="mcp-inventory-panel__servers">
             {servers.map((server) => (
               <McpServerRow
-                key={server.name}
+                key={JSON.stringify([server.name, server.environmentId])}
                 detail={props.request.detail}
                 server={server}
                 actions={!isClaude && federationTarget?.scope !== "remote" && server.authStatus === "notLoggedIn" ? (
                   <div className="live-work-rail__header-actions">
-                    <button type="button" className="mcp-inventory-panel__reload" disabled={Boolean(signingIn) || !props.desktopApi?.signInThreadMcpServer}
-                      onClick={() => void signIn(server.name)}>
+                    {server.environmentId !== undefined && <button type="button" className="mcp-inventory-panel__reload" disabled={Boolean(signingIn) || !props.desktopApi?.signInThreadMcpServer}
+                      onClick={() => void signIn(server.name, server.environmentId ?? null)}>
                       {signingIn === server.name ? "Signing in…" : "Sign in & retry"}
-                    </button>
+                    </button>}
                     {props.onOpenImport ? (
                       <button type="button" className="mcp-inventory-panel__reload" onClick={props.onOpenImport}>Copy into PwrAgent…</button>
                     ) : null}

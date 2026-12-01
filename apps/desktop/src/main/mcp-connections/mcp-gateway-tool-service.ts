@@ -438,7 +438,7 @@ export class McpGatewayToolService {
   ): Promise<{ source: McpGatewaySource; result: CallToolResult }> {
     await this.requireSelected(args.connectionId, context, signal);
     const tools = await this.options.connections.requestGatewayToolOperation({
-      connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal,
+      connectionId: args.connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", preparingCall: true, signal,
       onSignInRequired: this.signInElicitation(args.connectionId, context, signal),
     }) as McpGatewayTool[];
     const tool = tools.find((entry) => entry.toolName === args.toolName);

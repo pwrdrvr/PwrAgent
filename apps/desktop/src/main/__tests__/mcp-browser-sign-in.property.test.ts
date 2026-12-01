@@ -35,6 +35,23 @@ it("keeps a cancelled waiter from cancelling another thread’s sign-in", async 
   expect(start).toHaveBeenCalledOnce();
 });
 
+it.each([true, false])("opens after discovery only if a live selected waiter remains (peer=%s)", async (peer) => {
+  const policy = new McpBrowserSignIn();
+  const discovery = Promise.withResolvers<void>();
+  const open = vi.fn();
+  const first = new AbortController();
+  const start = async (_window: AbortSignal, requireWaiter: () => Promise<void>) => {
+    await discovery.promise;
+    await requireWaiter();
+    open();
+  };
+  const callers = Promise.allSettled([policy.recover(start, first.signal), policy.recover(start, undefined, async () => peer)]);
+  first.abort();
+  discovery.resolve();
+  expect((await callers).map((result) => result.status)).toEqual(["rejected", peer ? "fulfilled" : "rejected"]);
+  expect(open).toHaveBeenCalledTimes(peer ? 1 : 0);
+});
+
 it("opens one browser per eligible burst across failures and cooldown boundaries", async () => {
   const burst = fc.record({
     elapsed: fc.constantFrom(0, 1, 299_999, 300_000, 300_001),
