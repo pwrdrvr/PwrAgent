@@ -2,11 +2,19 @@ import { ipcMain, shell } from "electron";
 import { GROK_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { GrokSetupRequest, GrokSetupResult } from "../../../shared/grok-setup";
 import {
+  planGrokCliUpdateOnDisk,
+  runGrokCliUserUpdate,
+  type ExternalGrokTarget,
+  type GrokCliUpdateInvocationPlan,
+  type GrokCliUserUpdateResult,
+} from "../../acp/grok-cli-user-update";
+import {
   checkLatestGrokRelease,
   installManagedGrokRuntime,
   readManagedGrokStatus,
 } from "../../acp/grok-managed-runtime";
 import { createManagedRuntimeProgressReporter } from "../../managed-runtime-progress";
+import { isFederationWindowWebContents } from "../window";
 
 /** Opening Settings, or a window starting, reuses a check this recent. */
 export const GROK_RELEASE_CHECK_MAX_AGE_MS = 15 * 60_000;
@@ -23,12 +31,27 @@ export function registerGrokSetupIpc(options: {
    * depends on what SpaceXAI happens to publish.
    */
   updateChecksDisabled?: boolean;
+  /**
+   * The operator's own xAI Grok CLI, which `grok update` updates in place.
+   * Absent, PwrAgent offers only the managed build.
+   */
+  externalUpdate?: {
+    readTarget: () => ExternalGrokTarget | undefined;
+    resolveEnv: () => Promise<NodeJS.ProcessEnv>;
+    /** Store the confirmed version and update status on the Grok record. */
+    record: (target: ExternalGrokTarget, result: Extract<GrokCliUserUpdateResult, { ok: true }>) => void;
+    /** Tell every window the stored status changed, so none keeps the offer. */
+    notifyUpdated?: () => void;
+    plan?: (command: string, env: NodeJS.ProcessEnv) => Promise<GrokCliUpdateInvocationPlan>;
+    run?: (params: Parameters<typeof runGrokCliUserUpdate>[0]) => Promise<GrokCliUserUpdateResult>;
+  };
 }): () => void {
   const lifecycle = new AbortController();
   let installing = false;
+  let updatingExternal = false;
 
   async function install(): Promise<GrokSetupResult> {
-    if (installing) return failed("A Grok Build installation is already running.");
+    if (installing || updatingExternal) return failed("A Grok Build installation is already running.");
     installing = true;
     const progress = createManagedRuntimeProgressReporter("grok");
     try {
@@ -50,6 +73,60 @@ export function registerGrokSetupIpc(options: {
       return failed(error);
     } finally {
       installing = false;
+    }
+  }
+
+  /**
+   * Only a run needs the operator's terminal environment (Windows takes its
+   * `ComSpec` from it); a read plans against this process's, so a notice
+   * refresh never resolves a login shell.
+   */
+  async function planExternal(forRun: boolean): Promise<
+    { target: ExternalGrokTarget; env: NodeJS.ProcessEnv; plan: GrokCliUpdateInvocationPlan } | undefined
+  > {
+    const external = options.externalUpdate;
+    const target = external?.readTarget();
+    if (!external || !target) return undefined;
+    const env = forRun ? await external.resolveEnv() : process.env;
+    const plan = await (external.plan ?? planGrokCliUpdateOnDisk)(target.command, env);
+    return { target, env, plan };
+  }
+
+  async function readExternalUpdate(): Promise<GrokSetupResult> {
+    const planned = await planExternal(false);
+    if (!planned) return accepted;
+    const { canRunUpdate, manager, upgradeCommand } = planned.plan;
+    return {
+      ok: true,
+      externalUpdate: {
+        canRunUpdate,
+        ...(manager ? { manager } : {}),
+        ...(upgradeCommand ? { upgradeCommand } : {}),
+      },
+    };
+  }
+
+  async function updateExternal(): Promise<GrokSetupResult> {
+    const external = options.externalUpdate;
+    if (!external) return failed("PwrAgent cannot update this Grok install.");
+    if (installing || updatingExternal) return failed("A Grok update is already running.");
+    updatingExternal = true;
+    try {
+      const planned = await planExternal(true);
+      if (!planned) return failed("No xAI Grok CLI is active to update.");
+      const result = await (external.run ?? runGrokCliUserUpdate)(planned);
+      if (!result.ok) return failed(result.message);
+      // Probe the new binary so new sessions launch it, then store the
+      // confirmed status last: discovery carries the old one forward.
+      await options.refresh(true).catch(() => undefined);
+      external.record(planned.target, result);
+      external.notifyUpdated?.();
+      return {
+        ok: true,
+        runtime: { status: "installed", runtime: { command: planned.target.command, version: result.version } },
+      };
+    } finally {
+      updatingExternal = false;
     }
   }
 
@@ -79,6 +156,12 @@ export function registerGrokSetupIpc(options: {
     if (request?.action === "install") {
       return await install();
     }
+    if (request?.action === "read-external-update") {
+      return await readExternalUpdate();
+    }
+    if (request?.action === "update-external") {
+      return await updateExternal();
+    }
     if (request?.action === "install-guide") {
       await shell.openExternal(GROK_INSTALL_GUIDE_URL);
       return accepted;
@@ -90,6 +173,13 @@ export function registerGrokSetupIpc(options: {
   ipcMain.handle(GROK_SETUP_CHANNEL, async (event, request: GrokSetupRequest) => {
     if (!event.senderFrame || event.senderFrame.parent) {
       return failed("Grok Build setup requires the main window.");
+    }
+    // Both act on this machine's Grok; a Federation viewer reads nothing.
+    if (
+      (request?.action === "read-external-update" || request?.action === "update-external")
+      && isFederationWindowWebContents(event.sender)
+    ) {
+      return failed("A remote window cannot update this machine's Grok.");
     }
     try {
       return await handle(request);

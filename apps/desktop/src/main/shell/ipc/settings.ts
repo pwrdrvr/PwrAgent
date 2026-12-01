@@ -199,7 +199,12 @@ import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
 import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
 import { registerGrokSetupIpc } from "./grok-setup";
-import { grokUpdateChecksDisabled, isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
+import {
+  grokUpdateChecksDisabled,
+  isPwrAgentOwnedGrokRuntime,
+  preserveGrokUpdateAcknowledgement,
+} from "../../acp/grok-cli-update";
+import { externalGrokTarget } from "../../acp/grok-cli-user-update";
 import {
   ensureAcpRuntimeDiscoveryWorkspace,
   probeAcpRuntimeCapabilities,
@@ -1904,6 +1909,35 @@ export function registerSettingsIpcHandlers(
   disposeGrokSetup = registerGrokSetupIpc({
     refresh: (probeCapabilities) => refreshGrokSetup(getService(service), probeCapabilities),
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
+    externalUpdate: {
+      readTarget: () => externalGrokTarget(new AcpAgentService().getInstalledAgent("acp:grok")),
+      resolveEnv: async () => await getService(service).resolveTerminalSpawnEnvAsync()
+        .catch(() => process.env),
+      record: (target, result) => {
+        const store = new AcpAgentService();
+        const current = externalGrokTarget(store.getInstalledAgent("acp:grok"));
+        // Discovery may have moved Grok to another command meanwhile; that
+        // command's status is not this run's.
+        if (!current || current.command !== target.command) return;
+        store.upsertInstalledAgent({
+          ...current.record,
+          version: result.version,
+          update: preserveGrokUpdateAcknowledgement(current.record.update, result.update),
+          updateCommand: target.command,
+        });
+      },
+      // The event the ACP adapter raises after its own update check; every
+      // window's Grok notice re-reads on it.
+      notifyUpdated: () => {
+        void getDesktopBackendRegistry().publishLocalEvent({
+          backend: "acp:grok",
+          notification: {
+            method: "backend/acpUpdateStatus/updated",
+            params: { backend: "acp:grok" },
+          },
+        }).catch(() => undefined);
+      },
+    },
   });
   recentAcpRefreshes.clear();
   ipcMain.removeHandler(ACP_AGENTS_LIST_CHANNEL);

@@ -152,6 +152,81 @@ describe("buildXaiGrokCliUpdateNotice", () => {
   });
 });
 
+describe("buildXaiGrokCliUpdateNotice with a grok update plan", () => {
+  const available = grokEntry({
+    status: "available",
+    checkedAt: 100,
+    currentVersion: "1.0.89",
+    latestVersion: "1.0.96",
+  });
+  const external = (overrides: Partial<NonNullable<Parameters<typeof buildXaiGrokCliUpdateNotice>[0]["externalUpdate"]>> = {}) => ({
+    plan: { canRunUpdate: true, upgradeCommand: "grok update" },
+    running: false,
+    onUpdate: vi.fn(),
+    onCopyCommand: vi.fn(),
+    ...overrides,
+  });
+  const build = (externalUpdate?: ReturnType<typeof external>) => buildXaiGrokCliUpdateNotice({
+    entry: available,
+    now: 200,
+    ...(externalUpdate ? { externalUpdate } : {}),
+    onOpenUpdatePage: vi.fn(),
+    onDismiss: vi.fn(),
+    onSnooze: vi.fn(),
+  });
+
+  it("offers Update in place of x.ai/build when grok update owns the install", () => {
+    const update = external();
+    const notice = build(update);
+    expect(notice?.id).toBe("acp-update:acp:grok:1.0.96");
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Update to 1.0.96", "Tomorrow"]);
+    notice?.actions?.[0]?.onClick();
+    expect(update.onUpdate).toHaveBeenCalledTimes(1);
+    expect(notice?.status).toBeUndefined();
+  });
+
+  it("keeps the same notice while the update runs, without actions, then shows the failure", () => {
+    const running = build(external({ running: true }));
+    expect(running?.id).toBe("acp-update:acp:grok:1.0.96");
+    expect(running?.actions).toEqual([]);
+    expect(running?.status).toEqual({ label: "Updating Grok…", state: "progress" });
+
+    const failed = build(external({ error: "grok update exited with code 1." }));
+    expect(failed?.status).toBeUndefined();
+    expect(failed?.body).toBeDefined();
+    expect(failed?.actions?.map((action) => action.label)).toEqual(["Update to 1.0.96", "Tomorrow"]);
+  });
+
+  it("names a package manager's command and never offers Update for an install it owns", () => {
+    const update = external({
+      plan: { canRunUpdate: false, manager: "homebrew", upgradeCommand: "brew upgrade --cask grok" },
+    });
+    const notice = build(update);
+    expect(notice?.copyText).toBe("brew upgrade --cask grok");
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Copy command", "Tomorrow"]);
+    notice?.actions?.[0]?.onClick();
+    expect(update.onCopyCommand).toHaveBeenCalledWith("brew upgrade --cask grok");
+    expect(update.onUpdate).not.toHaveBeenCalled();
+  });
+
+  it("falls back to x.ai/build when there is no plan", () => {
+    expect(build()?.actions?.map((action) => action.label)).toEqual(["Open x.ai/build", "Tomorrow"]);
+    expect(build(external({ plan: { canRunUpdate: false, manager: "nix" } }))?.actions?.map((action) => action.label))
+      .toEqual(["Open x.ai/build", "Tomorrow"]);
+  });
+
+  it("never shows an xAI offer, runnable or not, while PwrAgent's managed build is active", () => {
+    expect(buildXaiGrokCliUpdateNotice({
+      entry: { ...available, pwrAgentManagedRuntime: true },
+      now: 200,
+      externalUpdate: external(),
+      onOpenUpdatePage: vi.fn(),
+      onDismiss: vi.fn(),
+      onSnooze: vi.fn(),
+    })).toBeUndefined();
+  });
+});
+
 describe("buildManagedGrokUpdateNotice and grokRuntimeView", () => {
   const managedCommand = "/Users/me/.pwragent/agents/grok/versions/1.0.91-0123456789abcdef/grok";
 

@@ -137,7 +137,7 @@ async function findTool(
  * are fixed words and a tool path, which cannot contain a quote, so quoting
  * the path is the only escaping it needs.
  */
-function wrapWindowsShim(
+export function wrapWindowsShim(
   file: string,
   args: string[],
   env: NodeJS.ProcessEnv,

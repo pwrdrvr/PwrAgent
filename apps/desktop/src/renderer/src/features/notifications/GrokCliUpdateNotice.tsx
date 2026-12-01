@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
-import { compareGrokVersions } from "../../../../shared/grok-setup";
+import { compareGrokVersions, type GrokExternalUpdatePlan } from "../../../../shared/grok-setup";
+import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { XAI_GROK_UPDATE_URL } from "../../lib/grok-build-channel";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
@@ -38,6 +39,16 @@ export function GrokCliUpdateNotice(props: {
   const [installError, setInstallError] = useState<string>();
   const [installedVersion, setInstalledVersion] = useState<string>();
   const [dismissedManagedVersion, setDismissedManagedVersion] = useState<string>();
+  // The operator's own xAI install: how `grok update` would update it, and a
+  // run of it from this notice.
+  const [externalPlan, setExternalPlan] = useState<GrokExternalUpdatePlan>();
+  const [externalUpdating, setExternalUpdating] = useState(false);
+  // Keyed by the offered version: a failure belongs under the offer it was
+  // for, not under a newer one no run has tried.
+  const [externalError, setExternalError] = useState<{ latestVersion: string; message: string }>();
+  // Set before the first await, so a second click before the toast re-renders
+  // does not send a second request whose refusal would end the progress.
+  const externalInFlight = useRef(false);
   const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
 
   // Evaluations overlap (launch, discovery refreshes, a finished install), and
@@ -54,7 +65,16 @@ export function GrokCliUpdateNotice(props: {
     const request = desktopApi?.grokSetup;
     if (!request || !grokEntry || grokEntry.enabled === false) {
       setManagedView({ kind: "loading" });
+      setExternalPlan(undefined);
       return;
+    }
+    // Only an offer for the xAI install needs to know how it updates.
+    if (grokEntry.update?.status === "available" && grokEntry.pwrAgentManagedRuntime !== true) {
+      const planned = await request({ action: "read-external-update" }).catch(() => undefined);
+      if (!isCurrent()) return;
+      setExternalPlan(planned?.ok ? planned.externalUpdate : undefined);
+    } else {
+      setExternalPlan(undefined);
     }
     const read = await request({ action: "read" });
     if (!read.ok || !isCurrent()) return;
@@ -129,6 +149,26 @@ export function GrokCliUpdateNotice(props: {
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, [desktopApi]);
 
+  const updateExternal = useCallback(async (latestVersion: string) => {
+    const request = desktopApi?.grokSetup;
+    if (!request || externalInFlight.current) return;
+    externalInFlight.current = true;
+    setExternalUpdating(true);
+    setExternalError(undefined);
+    const result = await request({ action: "update-external" }).catch(() => ({
+      ok: false as const,
+      message: "Could not run grok update. Try again or update it from x.ai/build.",
+    }));
+    externalInFlight.current = false;
+    setExternalUpdating(false);
+    if (!result.ok) {
+      setExternalError({ latestVersion, message: result.message });
+      return;
+    }
+    if (result.runtime?.status === "installed") setInstalledVersion(result.runtime.runtime.version);
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+  }, [desktopApi]);
+
   const acknowledge = useCallback(
     async (action: "dismiss" | "snooze") => {
       const latestVersion = entry?.update?.latestVersion;
@@ -190,6 +230,24 @@ export function GrokCliUpdateNotice(props: {
     return buildXaiGrokCliUpdateNotice({
       entry,
       now: clock,
+      ...(externalPlan
+        ? {
+            externalUpdate: {
+              plan: externalPlan,
+              running: externalUpdating,
+              error: externalError?.latestVersion === entry?.update?.latestVersion
+                ? externalError?.message
+                : undefined,
+              onUpdate: () => {
+                const latestVersion = entry?.update?.latestVersion;
+                if (latestVersion) void updateExternal(latestVersion);
+              },
+              onCopyCommand: (command: string) => {
+                void copyText(command, desktopApi);
+              },
+            },
+          }
+        : {}),
       onOpenUpdatePage: openUpdatePage,
       onDismiss: () => {
         void acknowledge("dismiss");
@@ -202,7 +260,11 @@ export function GrokCliUpdateNotice(props: {
     acknowledge,
     clock,
     currentManagedVersion,
+    desktopApi,
     entry,
+    externalError,
+    externalPlan,
+    externalUpdating,
     installError,
     installedVersion,
     installing,
@@ -210,6 +272,7 @@ export function GrokCliUpdateNotice(props: {
     onOpenSettings,
     openUpdatePage,
     progress,
+    updateExternal,
     updateManaged,
   ]);
 
@@ -255,12 +318,22 @@ export function buildManagedGrokUpdateNotice(params: {
 
 /**
  * The external install channel: a separate xAI Grok install on PATH or via a
- * manual path that the operator updates themselves from x.ai/build. Never
- * renders when PwrAgent's managed install is active.
+ * manual path. When `grok update` owns the install, PwrAgent runs it from the
+ * notice, as it runs a user-installed Codex's own updater; an install a
+ * package manager owns names that manager's command; with no plan, the
+ * operator updates it from x.ai/build. Never renders when PwrAgent's managed
+ * install is active.
  */
 export function buildXaiGrokCliUpdateNotice(params: {
   entry?: AcpAgentSettingsEntry;
   now: number;
+  externalUpdate?: {
+    plan: GrokExternalUpdatePlan;
+    running: boolean;
+    error?: string;
+    onUpdate: () => void;
+    onCopyCommand: (command: string) => void;
+  };
   onOpenUpdatePage: (url: string) => void;
   onDismiss: () => void;
   onSnooze: () => void;
@@ -279,25 +352,64 @@ export function buildXaiGrokCliUpdateNotice(params: {
   ) {
     return undefined;
   }
-  return {
+  const base = {
     id: `acp-update:acp:grok:${update.latestVersion}`,
     autoDismiss: false,
-    tone: "warning",
+    tone: "warning" as const,
     title: "xAI Grok CLI update available",
     message:
       `xAI Grok ${update.latestVersion} is available;`
       + ` your xAI install is ${update.currentVersion}.`,
+    onDismiss: params.onDismiss,
+  };
+  const external = params.externalUpdate;
+  const snooze = { label: "Tomorrow", onClick: params.onSnooze };
+  if (external?.plan.canRunUpdate) {
+    return {
+      ...base,
+      detail:
+        "PwrAgent can run grok update for this install. New Grok threads use the"
+        + " update; running threads keep their version.",
+      ...(external.running
+        ? { status: { label: "Updating Grok…", state: "progress" as const } }
+        : {}),
+      ...(external.error && !external.running
+        ? { body: <p className="app-notice-toast__suppression-error">{external.error}</p> }
+        : {}),
+      actions: external.running
+        ? []
+        : [
+            { label: `Update to ${update.latestVersion}`, onClick: external.onUpdate, tone: "primary" },
+            snooze,
+          ],
+    };
+  }
+  const command = external?.plan.upgradeCommand;
+  if (command) {
+    return {
+      ...base,
+      detail:
+        "PwrAgent does not update this install. Run this in a terminal, then"
+        + ` restart active Grok sessions:\n${command}`,
+      copyText: command,
+      actions: [
+        { label: "Copy command", onClick: () => external.onCopyCommand(command), tone: "primary" },
+        snooze,
+      ],
+    };
+  }
+  return {
+    ...base,
     detail:
       "PwrAgent does not update this install. Update it from x.ai/build, then"
       + " restart active Grok sessions.",
-    onDismiss: params.onDismiss,
     actions: [
       {
         label: "Open x.ai/build",
         onClick: () => params.onOpenUpdatePage(XAI_GROK_UPDATE_URL),
         tone: "primary",
       },
-      { label: "Tomorrow", onClick: params.onSnooze },
+      snooze,
     ],
   };
 }
