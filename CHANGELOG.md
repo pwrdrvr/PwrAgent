@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.0-prerelease.5 - 2026-12-01
+
+- Provider Automation - Set per-provider limits on concurrent turns so queued and automated work waits for capacity. Supported Antigravity automation no longer requires a billing attestation. Explicit restrictions still apply, and agent dispatch preferences are available in global Settings.
+- Claude Models - Choose between 200k and 1M context windows for supported Claude models directly in the model picker.
+- Composer References - Choose whether numeric `#` searches show pull requests or threads first. Keep that preference across searches and improve ranking and selection in the composer and sidebar search.
+- Threads and To-dos - Reveal new sub-threads by expanding their parent trays, collect thread actions in one Undo card, and keep to-do cards readable above locked threads. Refresh the messaging To-do Navigator as soon as a thread starts.
+- Sidebar Responsiveness - Scope checkout and metadata refreshes to affected rows and cancel obsolete Git reads. Use consistent Scratch naming for workspaces without a directory.
+
 ## v1.6.0-prerelease.4 - 2026-12-01
 
 - Claude Gateway - Discover runnable models reported by the gateway, group them in the picker, and preserve curated lineups. Avoid false Claude installation warnings at startup.
