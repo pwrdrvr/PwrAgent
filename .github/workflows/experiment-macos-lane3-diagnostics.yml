@@ -1,0 +1,40 @@
+name: Diagnose macOS unit lane 3
+on:
+  push:
+    branches: [experiment/macos-lane3-diagnostics]
+permissions:
+  contents: read
+jobs:
+  diagnostics:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Use the second run's baseline
+        run: |
+          cp .github/experiments/macos-lane3/diagnostics.patch "$RUNNER_TEMP"
+          git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851 || {
+            git fetch --no-tags origin 9af8fec13f675a46c9d82aa13d032e368c625851
+            git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851
+          }
+          git apply "$RUNNER_TEMP/diagnostics.patch"
+      - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
+        with:
+          node-version: "24.22.3"
+          cache-electron: "true"
+      - name: Probe login shell setup
+        shell: bash
+        run: |
+          for file in "$HOME/.profile" "$HOME/.nvm/nvm.sh" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+            if [[ -s "$file" ]]; then printf 'startup file exists: %s\n' "${file#"$HOME/"}"; fi
+          done
+          /bin/sh -lc 'printf "login marker reached, flags=%s\n" "$-"'
+          /bin/sh -lc 'set -e; [ -n "${NVM_DIR:-}" ] && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; [ -z "${NVM_DIR:-}" ] && [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"; printf "setup marker reached\n"'
+      - name: Run both affected files
+        if: always()
+        run: |
+          pnpm exec vitest run --config vitest.macos-ci.mts --project desktop-main \
+            apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts \
+            scripts/release/check-signing-input.test.mjs

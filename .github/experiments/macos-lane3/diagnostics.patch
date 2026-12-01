@@ -1,0 +1,51 @@
+diff --git a/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts b/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
+index 209f9780a..976986220 100644
+--- a/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
++++ b/apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts
+@@ -62,6 +62,12 @@ describePosix("real setup script capture regression", () => {
+         },
+       });
+ 
++      expect({
++        status: runtime?.setupStatus,
++        exitCode: runtime?.setupExitCode,
++        shellEnv: Boolean(runtime?.shellEnvironment),
++        output: runtime?.setupOutput,
++      }).toMatchObject({ status: "completed", exitCode: 0, shellEnv: true });
+       expect(runtime?.shellEnvironment).toMatchObject({
+         NVM_DIR: "/fixture/nvm",
+         FNM_MULTISHELL_PATH: "/fixture/fnm",
+diff --git a/scripts/release/check-signing-input.mjs b/scripts/release/check-signing-input.mjs
+index ff89cffd8..4d76491bf 100644
+--- a/scripts/release/check-signing-input.mjs
++++ b/scripts/release/check-signing-input.mjs
+@@ -100,6 +100,7 @@ export function checkPlatformRuntimeClosure(platform, sourceRoot = repoRoot) {
+   const require = createRequire(manifest);
+   for (const module of runtimeModules) {
+     try {
++      console.error("resolution", module, require.resolve(module));
+       require(module);
+     } catch (error) {
+       throw new Error(
+diff --git a/scripts/release/check-signing-input.test.mjs b/scripts/release/check-signing-input.test.mjs
+index 36bd9b9dd..076a159a5 100644
+--- a/scripts/release/check-signing-input.test.mjs
++++ b/scripts/release/check-signing-input.test.mjs
+@@ -127,7 +127,7 @@ it.each(["x64", "arm64"])("requires exactly the signing stage for macOS %s", (ar
+   const stage = "apps/desktop/release-stage-" + arch;
+   const otherStage = "apps/desktop/release-stage-" + (arch === "x64" ? "arm64" : "x64");
+   const missing = check(`const paths = signingInputPaths[${platform}]; checkPlatformSigningInput(${platform}, paths.filter(path => path !== ${JSON.stringify(stage)}));`);
+-  expect(missing.status).toBe(1);
++  expect(missing.status, missing.stderr).toBe(1);
+   expect(missing.stderr).toContain(`Signing input omits required entry point ${stage}`);
+   const mixed = check(`checkPlatformSigningInput(${platform}, [...signingInputPaths[${platform}], ${JSON.stringify(otherStage)}]);`);
+   expect(mixed.status).toBe(1);
+@@ -350,7 +350,7 @@ await verifySigningInputArchive(${target}, ${JSON.stringify(archive)}, signingIn
+       const stagedAsar = join(materialized, "apps/desktop/node_modules/@electron/asar");
+       rmSync(stagedAsar);
+       const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`);
+-      expect(missing.status).toBe(1);
++      expect(missing.status, missing.stderr).toBe(1);
+       expect(missing.stderr).toContain("cannot load @electron/asar");
+       symlinkSync("../../../../node_modules/.pnpm/@electron+asar@4.3.2/node_modules/@electron/asar", stagedAsar);
+ 
