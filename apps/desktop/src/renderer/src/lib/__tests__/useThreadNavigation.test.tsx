@@ -3337,6 +3337,7 @@ describe("useThreadNavigation", () => {
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
       | undefined;
+    let ownerReactions: string[] = [];
     const readPopulation = vi.fn(async () => ({
       backend: "all" as const,
       fetchedAt: Date.now(),
@@ -3351,7 +3352,7 @@ describe("useThreadNavigation", () => {
           linkedDirectories: [],
           inbox: { inInbox: true },
           updatedAt: 1_000,
-          reactions: [],
+          reactions: ownerReactions,
         },
       ],
       directories: [],
@@ -3369,7 +3370,13 @@ describe("useThreadNavigation", () => {
       (request: Parameters<NonNullable<DesktopApi["setThreadReaction"]>>[0]) =>
         new Promise<{ backend: "codex"; threadId: string; reactions: string[] }>(
           (resolve) => {
-            deferreds.push({ request, resolve });
+            deferreds.push({
+              request,
+              resolve: (response) => {
+                ownerReactions = response.reactions;
+                resolve(response);
+              },
+            });
           },
         ),
     );
@@ -3383,7 +3390,13 @@ describe("useThreadNavigation", () => {
         };
       },
     };
-    const { result } = renderHook(() => useThreadNavigation(desktopApi));
+    const refreshTasks = new Set<() => void>();
+    const { result } = renderHook(() => useThreadNavigation(desktopApi, {
+      scheduleNavigationRefresh: (task) => {
+        refreshTasks.add(task);
+        return () => { refreshTasks.delete(task); };
+      },
+    }));
 
     await waitFor(() => {
       expect(result.current.threads).toHaveLength(1);
@@ -3411,13 +3424,14 @@ describe("useThreadNavigation", () => {
 
     // Stale notification from the first mutation must not snap 👍 back on or drop 🚀.
     act(() => {
+      ownerReactions = ["👍"];
       agentEventHandler?.({
         backend: "codex",
         notification: {
           method: "thread/reactions/updated",
           params: {
             threadId: "thread-1",
-            reactions: ["👍"],
+            reactions: ownerReactions,
           },
         },
       } as never);
@@ -3463,6 +3477,19 @@ describe("useThreadNavigation", () => {
       });
       await thirdPromise;
     });
+    expect(result.current.threads[0]?.reactions).toEqual(["🚀"]);
+
+    // Run the refresh queued by the first notification only after all writes
+    // have settled. The owner page must now include those committed writes.
+    expect(refreshTasks.size).toBe(1);
+    const [refresh] = refreshTasks;
+    refreshTasks.clear();
+    const readsBeforeRefresh = readPopulation.mock.calls.length;
+    await act(async () => {
+      refresh!();
+    });
+    expect(readPopulation.mock.calls.length).toBeGreaterThan(readsBeforeRefresh);
+    expect(result.current.refreshing).toBe(false);
     expect(result.current.threads[0]?.reactions).toEqual(["🚀"]);
   });
 
