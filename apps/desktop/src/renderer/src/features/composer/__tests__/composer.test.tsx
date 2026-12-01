@@ -101,6 +101,8 @@ import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationL
 import { useThreadSkills } from "../../../lib/useThreadSkills";
 import { useThreadSessionState } from "../../../lib/useThreadSessionState";
 import { ContextMoonPreferencesProvider } from "../../../lib/context-moon-preferences";
+import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
+import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
 
@@ -2101,7 +2103,7 @@ describe("Composer", () => {
       // The bounds narrow the stylesheet's own cap through a custom property;
       // an inline max-width would replace that cap with the whole row's width.
       expect(tooltip.style.maxWidth).toBe("");
-      expect(tooltip.style.getPropertyValue("--viewport-tooltip-bounds-width")).toBe("300px");
+      expect(tooltip.style.getPropertyValue(TOOLTIP_BOUNDS_WIDTH_PROPERTY)).toBe("300px");
     } finally {
       cleanup();
       bounds.mockRestore();
@@ -2165,7 +2167,7 @@ describe("Composer", () => {
       const overlapsMenu = left < menuBox.right && left + 320 > menuBox.left
         && top < menuBox.bottom && top + 60 > menuBox.top;
       expect(overlapsMenu).toBe(false);
-      expect(left).toBe(menuBox.right + 10);
+      expect(left).toBe(menuBox.right + TOOLTIP_GAP);
       expect(top).toBe(304);
     } finally {
       cleanup();

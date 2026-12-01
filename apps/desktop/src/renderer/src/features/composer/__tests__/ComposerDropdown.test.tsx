@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
+import { TOOLTIP_BOUNDS_WIDTH_PROPERTY, TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { ComposerDropdown } from "../ComposerDropdown";
 
 afterEach(() => {
@@ -100,7 +100,7 @@ describe("ComposerDropdown tooltip", () => {
     expect(container.contains(tooltip)).toBe(false);
     expect(tooltip).toHaveStyle({ left: "408px" });
     expect(tooltip.style.maxWidth).toBe("");
-    expect(tooltip.style.getPropertyValue("--viewport-tooltip-bounds-width")).toBe("300px");
+    expect(tooltip.style.getPropertyValue(TOOLTIP_BOUNDS_WIDTH_PROPERTY)).toBe("300px");
 
     fireEvent.click(button);
     expect(screen.getByRole("listbox")).toBeVisible();

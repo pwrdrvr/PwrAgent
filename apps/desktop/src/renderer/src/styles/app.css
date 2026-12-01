@@ -54292,8 +54292,12 @@ button.composer__subthread-source-parent:hover {
 }
 
 /* Rows stack with no gap, so the shared 2px-outside ring would paint over the
-   rows above and below the focused one. Draw it inside the row instead. */
+   rows above and below the focused one. Draw it inside the row instead. The
+   shared rule rings plain `:focus` too (a clicked row, or the row the menu
+   focuses on open), so both states need the inset. */
+.composer-thread-options__menu .composer-dropdown__option:focus,
 .composer-thread-options__menu .composer-dropdown__option:focus-visible,
+.composer-dropdown--dense .composer-dropdown__option:focus,
 .composer-dropdown--dense .composer-dropdown__option:focus-visible {
   outline-offset: -2px;
 }

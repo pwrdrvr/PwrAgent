@@ -2262,6 +2262,8 @@ const CODEX_MCP_CONFIG_TOOLTIP =
 const CLAUDE_MCP_CONFIG_TOOLTIP =
   "List the MCP servers Claude Code loads from its own settings, "
   + ".mcp.json and plugins.";
+const MONITOR_JOB_SUGGESTIONS_TOOLTIP =
+  "Suggest a monitor job once per turn when repeated polling is detected.";
 
 function ComposerThreadOptionsMenu(props: {
   agentThread: boolean;
@@ -2367,6 +2369,9 @@ function ComposerThreadOptionsMenu(props: {
   const agentThreadTooltip = props.existingCodexThread
     ? `${AGENT_THREAD_CAPABILITIES} ${CODEX_AGENT_THREAD_CHANGE_NOTE}`
     : AGENT_THREAD_CAPABILITIES;
+  const mcpInventoryTooltip = props.mcpInventoryAgent === "claude"
+    ? CLAUDE_MCP_CONFIG_TOOLTIP
+    : CODEX_MCP_CONFIG_TOOLTIP;
   const tokenMiserTooltip =
     "Summarize large tool results with a helper model before they "
     + "enter this thread's context. Saves context and replay cost; "
@@ -2569,11 +2574,17 @@ function ComposerThreadOptionsMenu(props: {
                 aria-label="Monitor job suggestions"
                 aria-checked={!monitorCreationOff && (props.monitorJobSuggestions ?? true)}
                 aria-disabled={monitorSuggestionsDisabled || undefined}
-                aria-describedby={monitorCreationOff ? `${menuId}-monitor-suggestions-description` : undefined}
+                aria-describedby={[
+                  ...(monitorCreationOff ? [`${menuId}-monitor-suggestions-description`] : []),
+                  ...(menuTooltipVisible ? [menuTooltipId] : []),
+                ].join(" ") || undefined}
                 className="composer-dropdown__option composer-thread-options__option"
                 role="menuitemcheckbox"
                 type="button"
-                title="Suggest a monitor job once per turn when repeated polling is detected."
+                onFocus={(event) => showMenuTooltip(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onBlur={hideMenuTooltip}
+                onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onMouseLeave={hideMenuTooltip}
                 onClick={() => {
                   if (!monitorSuggestionsDisabled) props.onMonitorJobSuggestionsChange?.(!(props.monitorJobSuggestions ?? true));
                 }}
@@ -2680,6 +2691,8 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpAccess?.();
               }}
+              onFocus={(event) => showMenuTooltip(event.currentTarget, MCP_ACCESS_TOOLTIP)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, MCP_ACCESS_TOOLTIP);
               }}
@@ -2708,13 +2721,10 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpInventory?.();
               }}
+              onFocus={(event) => showMenuTooltip(event.currentTarget, mcpInventoryTooltip)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
-                showMenuTooltipAfterDelay(
-                  event.currentTarget,
-                  props.mcpInventoryAgent === "claude"
-                    ? CLAUDE_MCP_CONFIG_TOOLTIP
-                    : CODEX_MCP_CONFIG_TOOLTIP,
-                );
+                showMenuTooltipAfterDelay(event.currentTarget, mcpInventoryTooltip);
               }}
               onMouseLeave={hideMenuTooltip}
             >
