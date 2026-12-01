@@ -181,6 +181,15 @@ async function replay({ backendId, primedBy, assistantChunks, operations }: Scen
   let idleClosedOnce = false;
   let suppressedLoad = primedBy === "prompt";
 
+  async function settleOperations(): Promise<void> {
+    // After the scheduled interleavings, let current and future reads and
+    // loads pass. A released read may still be waiting for file I/O.
+    gated = false;
+    reads.releaseAll();
+    loads.releaseAll();
+    await Promise.allSettled(pending);
+  }
+
   try {
     await client.initialize();
     const metadata = () => sessionStore.getSession(backendId, sessionId)!;
@@ -225,7 +234,7 @@ async function replay({ backendId, primedBy, assistantChunks, operations }: Scen
         if (backendId !== "acp:grok" || deleteIssued || suppressedIssued) continue;
         deleteIssued = true;
         pending.push(client.deleteSession(sessionId).then(
-          () => { deleteFinished = true; },
+          (deleted) => { deleteFinished = deleted; },
           () => undefined,
         ));
       } else if (op.kind === "releaseRead") {
@@ -236,16 +245,7 @@ async function replay({ backendId, primedBy, assistantChunks, operations }: Scen
       await yieldOnce();
     }
 
-    // Let everything finish: keep opening the gates until no work is left.
-    let settled = false;
-    void Promise.allSettled(pending).then(() => { settled = true; });
-    for (let round = 0; !settled; round += 1) {
-      if (round > 500) throw new Error("Operations did not settle");
-      reads.releaseAll();
-      loads.releaseAll();
-      await yieldOnce();
-    }
-    gated = false;
+    await settleOperations();
 
     const results = await Promise.all(opens.map(async (open) => ({ step: open.step, open, value: await open.result })));
     const allowed = (value: string[] | Error): string[] | string =>
@@ -254,12 +254,14 @@ async function replay({ backendId, primedBy, assistantChunks, operations }: Scen
         : suppressedLoad && value.length === 0 ? expected : value;
     expect({
       atMostOneLoadInFlight: maxLoadsInFlight <= 1,
+      deleteFinished,
       loadsAfterDelete,
       opens: results
         .filter(({ open }) => !open.deleteIssued && !deleteIssued)
         .map(({ step, value }) => ({ step, value: allowed(value) })),
     }).toEqual({
       atMostOneLoadInFlight: true,
+      deleteFinished: deleteIssued,
       loadsAfterDelete: 0,
       opens: results
         .filter(({ open }) => !open.deleteIssued && !deleteIssued)
@@ -270,8 +272,7 @@ async function replay({ backendId, primedBy, assistantChunks, operations }: Scen
       expect(allowed(final.messages.map((message) => `${message.role}:${message.text}`))).toEqual(expected);
     }
   } finally {
-    reads.releaseAll();
-    loads.releaseAll();
+    if (gated) await settleOperations();
     await client.dispose();
     stateDb.close();
     await rm(root, { recursive: true, force: true });
