@@ -71,11 +71,7 @@ export type AcpParsedInitializeResponse = {
 
 export type AcpInitializeClientOptions = {
   protocolVersion?: AcpProtocolGeneration;
-  clientInfo?: {
-    name: string;
-    title?: string;
-    version: string;
-  };
+  clientInfo?: ReturnType<typeof readAcpClientInfo>;
   fs?: {
     readTextFile: boolean;
     writeTextFile: boolean;

@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CodexMcpInventoryDetail, CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { describeMcpAuthStatus } from "@pwragent/shared/mcp-auth-status";
@@ -11,11 +12,27 @@ import { useViewportTooltip } from "../../lib/useViewportTooltip";
 export type McpInventoryPanelRequest = {
   detail: CodexMcpInventoryDetail;
   requestId: number;
+  servers?: CodexMcpServerSummary[];
 };
+
+/** A protocol failure or terminal login instruction can reveal the inventory.
+ * Only the thread client's inventory can grant a row a Sign in action. */
+export function codexMcpSignInHint(notice: AppServerNotification): string | undefined {
+  if (notice.method === "mcpServer/startupStatus/updated" && notice.params.status === "failed") {
+    const name = notice.params.name ?? notice.params.serverName;
+    return typeof name === "string" ? name : undefined;
+  }
+  if (notice.method !== "item/completed") return undefined;
+  const item = notice.params.item as { type?: string; text?: string } | undefined;
+  if (item?.type !== "agentMessage" || typeof item.text !== "string") return undefined;
+  return /\bcodex mcp login\s+["']?([\w.-]+)/.exec(item.text)?.[1];
+}
 
 type McpInventoryPanelProps = {
   desktopApi?: DesktopApi;
   onDismiss: () => void;
+  onOpenImport?: () => void;
+  onRetry?: () => Promise<boolean>;
   request: McpInventoryPanelRequest;
   thread: NavigationThreadSummary;
 };
@@ -32,6 +49,37 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
   const [servers, setServers] = useState<CodexMcpServerSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
+  const [signingIn, setSigningIn] = useState<string>();
+  const signInAttempt = useRef<symbol | undefined>(undefined);
+  useEffect(() => () => { signInAttempt.current = undefined; }, [props.thread.id]);
+  const signIn = async (name: string, environmentId: string | null): Promise<void> => {
+    if (!props.desktopApi?.signInThreadMcpServer || signInAttempt.current) return;
+    const attempt = Symbol();
+    signInAttempt.current = attempt;
+    setSigningIn(name);
+    setReloadStatus("Complete sign-in in your browser.");
+    try {
+      await props.desktopApi.signInThreadMcpServer({ threadId: props.thread.id, name, environmentId });
+      if (signInAttempt.current !== attempt) return;
+      const requested = await props.onRetry?.().catch(() => false);
+      if (signInAttempt.current !== attempt) return;
+      const status = requested ? "Signed in. Retry requested." : "Signed in. Send a reply to retry.";
+      setReloadStatus(status);
+      const inventory = await props.desktopApi.listThreadMcpServers?.({
+        backend: props.thread.source, threadId: props.thread.id, detail: props.request.detail,
+      }).catch(() => {
+        if (signInAttempt.current === attempt) setReloadStatus(status + " Inventory could not be refreshed.");
+      });
+      if (signInAttempt.current === attempt && inventory) setServers(inventory.servers);
+    } catch {
+      if (signInAttempt.current === attempt) setReloadStatus("Sign-in or reload did not finish. Try again or open Settings → Plugins.");
+    } finally {
+      if (signInAttempt.current === attempt) {
+        signInAttempt.current = undefined;
+        setSigningIn(undefined);
+      }
+    }
+  };
   const [reloading, setReloading] = useState(false);
   const [reloadConfirmed, setReloadConfirmed] = useState(false);
   const [reloadStatus, setReloadStatus] = useState<string>();
@@ -47,6 +95,12 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
 
   useEffect(() => {
     let cancelled = false;
+    if (props.request.servers) {
+      setServers(props.request.servers);
+      setError(undefined);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(undefined);
     setReloadStatus(undefined);
@@ -76,6 +130,7 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
     props.desktopApi,
     props.request.detail,
     props.request.requestId,
+    props.request.servers,
     props.thread.id,
     props.thread.source,
   ]);
@@ -228,9 +283,20 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
           <ul className="mcp-inventory-panel__servers">
             {servers.map((server) => (
               <McpServerRow
-                key={server.name}
+                key={JSON.stringify([server.name, server.environmentId])}
                 detail={props.request.detail}
                 server={server}
+                actions={!isClaude && federationTarget?.scope !== "remote" && server.authStatus === "notLoggedIn" ? (
+                  <div className="live-work-rail__header-actions">
+                    {server.environmentId !== undefined && <button type="button" className="mcp-inventory-panel__reload" disabled={Boolean(signingIn) || !props.desktopApi?.signInThreadMcpServer}
+                      onClick={() => void signIn(server.name, server.environmentId ?? null)}>
+                      {signingIn === server.name ? "Signing in…" : "Sign in & retry"}
+                    </button>}
+                    {props.onOpenImport ? (
+                      <button type="button" className="mcp-inventory-panel__reload" onClick={props.onOpenImport}>Copy into PwrAgent…</button>
+                    ) : null}
+                  </div>
+                ) : undefined}
               />
             ))}
           </ul>
@@ -248,6 +314,7 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
 function McpServerRow(props: {
   detail: CodexMcpInventoryDetail;
   server: CodexMcpServerSummary;
+  actions?: React.ReactNode;
 }) {
   return (
     <li className="mcp-inventory-panel__server">
@@ -260,6 +327,7 @@ function McpServerRow(props: {
           {describeMcpAuthStatus(props.server.authStatus).label}
         </span>
       </div>
+      {props.actions}
       <McpInventoryLine
         label="Tools"
         previewLimit={TOOL_PREVIEW_LIMIT}

@@ -1923,11 +1923,27 @@ export class DesktopSettingsService {
           enabled: this.resolveForgeEnabled("gitlab", glabDiscovery),
           path: this.resolveString(config.applications?.glab?.path, GLAB_COMMAND_ENV),
           host: this.resolveString(config.applications?.glab?.host, GLAB_HOST_ENV),
+          hostSelection: {
+            value: config.applications?.glab?.hostSelection ?? "all",
+            source: config.applications?.glab?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.glab?.allowedHosts ?? [],
+            source: config.applications?.glab?.allowedHosts ? "config" : "default",
+          },
           discovery: glabDiscovery,
         },
         gh: {
           enabled: this.resolveForgeEnabled("github", ghDiscovery),
           path: this.resolveString(config.applications?.gh?.path, GH_COMMAND_ENV),
+          hostSelection: {
+            value: config.applications?.gh?.hostSelection ?? "all",
+            source: config.applications?.gh?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.gh?.allowedHosts ?? [],
+            source: config.applications?.gh?.allowedHosts ? "config" : "default",
+          },
           discovery: ghDiscovery,
         },
         git: {
@@ -4635,6 +4651,27 @@ export class DesktopSettingsService {
       || configured
       || undefined
     );
+  }
+
+  resolveGlabHostPreference(): string | undefined {
+    const configured = this.configStore.read("applications").glab?.host;
+    return (
+      readEnvString(this.env, GLAB_HOST_ENV)
+      || configured?.trim()
+      || undefined
+    );
+  }
+
+  resolveForgeHostSelection(provider: ForgeKind): {
+    mode: "all" | "selected";
+    allowedHosts: string[];
+  } {
+    const applications = this.configStore.read("applications");
+    const entry = applications[FORGE_PRODUCTS[provider].cli];
+    return {
+      mode: entry?.hostSelection ?? "all",
+      allowedHosts: entry?.allowedHosts ?? [],
+    };
   }
 
   resolveGitCommandPreference(): string | undefined {

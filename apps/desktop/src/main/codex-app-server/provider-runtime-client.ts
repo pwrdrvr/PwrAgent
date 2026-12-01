@@ -67,7 +67,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   listSkills: "primary",
   listMcpServers: "thread",
   reloadMcpConfig: "all",
-  startMcpServerOAuthLogin: "primary",
+  startMcpServerOAuthLogin: "thread",
   removeMcpServer: "all",
   resolveHelperModelSelection: "model",
   listModels: "primary",

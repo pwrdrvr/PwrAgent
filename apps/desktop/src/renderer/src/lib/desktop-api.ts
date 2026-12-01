@@ -262,6 +262,7 @@ import type {
   ReloadCodexMcpServersRequest,
   RemoveCodexMcpServerRequest,
   RemoveCodexMcpServerResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -362,6 +363,10 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -685,6 +690,7 @@ import type {
   SetDefaultDesktopPwrAgentProfileResponse,
   StartDesktopCodexAuthProfileLoginRequest,
   StartDesktopCodexAuthProfileLoginResponse,
+  ForgeHostDiscoverySnapshot,
   GithubEnterpriseDiscovery,
   WriteDesktopSettingsConfigRequest,
 } from "@pwragent/shared/contracts/settings";
@@ -928,6 +934,14 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   testGithubMcpConnection?: (
     request: TestGithubMcpConnectionRequest,
   ) => Promise<TestGithubMcpConnectionResponse>;
+  /** Read-only scan of local agent CLI MCP configs; secret values stay in main. */
+  scanAgentMcpConfigs?: (
+    request?: ScanAgentMcpConfigsRequest,
+  ) => Promise<ScanAgentMcpConfigsResponse>;
+  /** Copy a discovered external CLI server into PwrAgent; secrets move directly into the vault. */
+  copyAgentMcpConfig?: (
+    request: CopyAgentMcpConfigRequest,
+  ) => Promise<CopyAgentMcpConfigResponse>;
   setMcpConnectionEnabled?: (
     request: SetMcpConnectionEnabledRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -1482,6 +1496,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   reloadCodexMcpServers?: (
     request: ReloadCodexMcpServersRequest,
   ) => Promise<ReloadCodexMcpServersResponse>;
+  signInThreadMcpServer?: (request: SignInThreadMcpServerRequest) => Promise<void>;
   startCodexMcpServerLogin?: (
     request: StartCodexMcpServerLoginRequest,
   ) => Promise<StartCodexMcpServerLoginResponse>;
@@ -1772,6 +1787,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<AcknowledgeAcpAgentUpdateResponse>;
   readTokenMiserUsage?: () => Promise<DesktopTokenMiserUsage>;
   discoverGithubEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
+  discoverForgeHosts?: (request: {
+    provider: "github" | "gitlab";
+    recheck?: boolean;
+  }) => Promise<ForgeHostDiscoverySnapshot>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;

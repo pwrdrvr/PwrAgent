@@ -1655,7 +1655,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       || ports.threadCheckoutReserved({ backend, threadId })
       // A send waits behind a checkout restore like a queued message.
       || ports.checkoutRestores.has(buildThreadIdentityKey(backend, threadId)),
-    isQuotaHeld: (backend) => isAcpBackendId(backend) && acpBackend.quotaHeldUntil(backend) !== undefined,
+    isQuotaHeld: (backend, entry) => isAcpBackendId(backend)
+      && acpBackend.quotaHeldUntil(backend, entry.threadId, entry.model) !== undefined,
     isDispatchHeld: (entry) => restartGateHolds(ports.restartGate, {
       ...(entry.restartContinuation && entry.id ? { restartEntryId: entry.id } : {}),
     }, Date.now()),

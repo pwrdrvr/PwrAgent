@@ -339,7 +339,7 @@ export class PrPollingScheduler {
         await run(batch);
         continue;
       }
-      if (!this.deps.tryTakeToken(batch)) break;
+      if (!this.deps.tryTakeToken(batch)) continue;
       this.deps.onTargetsHandled?.(batch.map((target) => target.prKey));
       githubReads.push(run(batch));
     }

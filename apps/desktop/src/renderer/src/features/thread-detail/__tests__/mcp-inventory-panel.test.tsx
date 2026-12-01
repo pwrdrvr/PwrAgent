@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { McpInventoryPanel } from "../McpInventoryPanel";
+import { codexMcpSignInHint, McpInventoryPanel } from "../McpInventoryPanel";
 
 afterEach(() => {
   cleanup();
@@ -29,6 +29,43 @@ const thread = {
 };
 
 describe("McpInventoryPanel", () => {
+  it("recognizes completed login instructions without scanning streamed text", () => {
+    const item = { type: "agentMessage", text: "Run `codex mcp login atlas` first." };
+    for (const count of [100, 200, 400]) {
+      let reads = 0;
+      const params = { get item() { reads++; return item; } };
+      for (let i = 0; i < count; i++) {
+        expect(codexMcpSignInHint({ method: "item/agentMessage/delta", params } as never)).toBeUndefined();
+      }
+      expect(codexMcpSignInHint({ method: "item/completed", params } as never)).toBe("atlas");
+      expect(reads).toBe(1);
+    }
+  });
+
+  it.each([false, true])("preserves the continuation outcome after sign-in (refresh fails=%s)", async (fails) => {
+    const done = Promise.withResolvers<void>();
+    const retry = vi.fn(async () => true);
+    const signInThreadMcpServer = vi.fn(() => done.promise);
+    const onOpenImport = vi.fn();
+    render(<McpInventoryPanel
+      desktopApi={{ signInThreadMcpServer, listThreadMcpServers: fails ? vi.fn().mockRejectedValue(new Error("offline")) : undefined }}
+      thread={thread}
+      onDismiss={vi.fn()}
+      onOpenImport={onOpenImport}
+      onRetry={retry}
+      request={{ detail: "toolsAndAuthOnly", requestId: 1, servers: [{ name: "atlas", environmentId: "dev", tools: [], authStatus: "notLoggedIn" }] }}
+    />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy into PwrAgent…" }));
+    expect(onOpenImport).toHaveBeenCalledOnce();
+    expect(signInThreadMcpServer).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in & retry" }));
+    expect(retry).not.toHaveBeenCalled();
+    await act(async () => done.resolve());
+    expect(retry).toHaveBeenCalledOnce();
+    expect(screen.getByRole("status")).toHaveTextContent(fails ? "Signed in. Retry requested. Inventory could not be refreshed." : "Signed in. Retry requested.");
+    expect(signInThreadMcpServer).toHaveBeenCalledWith({ threadId: thread.id, name: "atlas", environmentId: "dev" });
+  });
+
   it("shows the bounded tools-and-auth inventory", async () => {
     const listThreadMcpServers = vi.fn(async () => ({
       backend: "codex" as const,

@@ -317,6 +317,7 @@ export const AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL =
   "agent:reload-codex-mcp-config";
 export const CODEX_MCP_SERVERS_LIST_CHANNEL = "codex-mcp-servers:list";
 export const CODEX_MCP_SERVERS_RELOAD_CHANNEL = "codex-mcp-servers:reload";
+export const CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL = "codex-mcp-server:thread-sign-in";
 export const CODEX_MCP_SERVER_LOGIN_CHANNEL = "codex-mcp-server:login";
 export const CODEX_MCP_SERVER_REMOVE_CHANNEL = "codex-mcp-server:remove";
 export const AGENT_INTERRUPT_TURN_CHANNEL = "agent:interrupt-turn";
@@ -420,6 +421,10 @@ export const MCP_CONNECTION_PROBE_CHANNEL = "mcp-connection:probe";
 export const MCP_CONNECTION_TEST_STDIO_CHANNEL = "mcp-connection:test-stdio";
 export const MCP_CONNECTION_GITHUB_INSPECT_CHANNEL = "mcp-connection:github-inspect";
 export const MCP_CONNECTION_GITHUB_TEST_CHANNEL = "mcp-connection:github-test";
+export const MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL =
+  "mcp-connection:scan-agent-imports";
+export const MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL =
+  "mcp-connection:copy-agent-import";
 export const MCP_CONNECTION_SET_ENABLED_CHANNEL =
   "mcp-connection:set-enabled";
 export const MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL =
@@ -936,6 +941,7 @@ export const LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL =
 export const LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL =
   "launchpad-access-notice:dismiss";
 export const SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL = "settings:discover-github-enterprise";
+export const SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL = "settings:discover-forge-hosts";
 export const SETTINGS_READ_CHANNEL = "settings:read";
 export const TOKEN_MISER_READ_USAGE_CHANNEL = "token-miser:read-usage";
 export const SETTINGS_READ_BOOTSTRAP_CHANNEL = "settings:read-bootstrap";

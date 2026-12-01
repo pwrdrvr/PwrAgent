@@ -535,10 +535,12 @@ import {
   prRepairDecisionTone,
 } from "../pr-status/pr-activity";
 import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
+import { forgeHostBucketKey } from "@pwragent/shared/forge-hosts";
+import { getForgeHostRegistry } from "../pr-status/forge-host-registry";
 import {
+  ForgeHostTokenBuckets,
   PR_STATUS_TOKEN_BUCKET_CAPACITY,
   PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE,
-  PrStatusTokenBucket,
 } from "../pr-status/pr-status-token-bucket";
 import {
   buildPullRequestReferenceUrl,
@@ -1394,7 +1396,7 @@ class DesktopAppServerService {
     result: Promise<string | undefined>;
     answered: boolean;
   }>();
-  private readonly prStatusTokenBucket = new PrStatusTokenBucket();
+  private readonly prStatusTokenBuckets = new ForgeHostTokenBuckets();
   private lastPrObservationTimestamp = 0;
   private prStatusRegistryLoaded = false;
   private prStatusRegistryLoadPromise: Promise<void> | undefined;
@@ -4124,9 +4126,9 @@ class DesktopAppServerService {
     this.forgeCiClient ??= new ForgeCiClient({
       gitlab: this.getPrFetcher().gitlab,
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
-      takeToken: (source) => {
-        if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4);
-        return this.takePrPollingToken(source === "operator_merge_preflight" ? "Operator merge preflight" : "Agent CI read");
+      takeToken: (source, bucketKey) => {
+        if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4, bucketKey);
+        return this.takePrPollingToken(source === "operator_merge_preflight" ? "Operator merge preflight" : "Agent CI read", [], [], 0, bucketKey);
       },
     });
     return this.forgeCiClient;
@@ -4784,16 +4786,26 @@ class DesktopAppServerService {
         if (urls.length) {
           for (const url of urls) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent explicit forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            const parsedRef = parsePrRefFromUrl(url);
+            const parsedRepo = parsedRef ? undefined : repositoryFromPr(url);
+            const bucketKey = parsedRef
+              ? forgeHostBucketKey(parsedRef.kind, parsedRef.host)
+              : parsedRepo
+                ? forgeHostBucketKey(parsedRepo.provider, parsedRepo.host)
+                : undefined;
+            if (!this.takePrPollingToken("Agent explicit forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
             const pr = await fetcher.fetchPullRequestByUrl({ cwd: directories[0] ?? os.homedir(), url, onProviderFailure: () => { failed = true; } });
             this.learnPullRequestRepository(url, pr);
             if (!pr) failed = true;
             else results.push(pr);
           }
         } else {
+          const branchBucketKeys = [...new Set(repositories.map((r) => forgeHostBucketKey(r.provider, r.host)))];
           for (const cwd of directories) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent branch forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            for (const bucketKey of branchBucketKeys.length ? branchBucketKeys : [undefined]) {
+              if (!this.takePrPollingToken("Agent branch forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            }
             results.push(...await fetcher.fetchAllPullRequestsForBranch({ allowPrimed: false, providers: [...new Set(repositories.map((r) => r.provider))], cwd, branch: request.branch ?? thread.observedGitBranch ?? thread.gitBranch ?? "HEAD", onProviderFailure: () => { failed = true; } }));
           }
         }
@@ -6374,7 +6386,9 @@ class DesktopAppServerService {
     if (known && (known.org !== requested.org || known.repo !== requested.repo)) {
       return known;
     }
-    if (!this.takePrPollingToken("Agent PR attach")) return undefined;
+    const requestedKind = requested.kind ?? getForgeHostRegistry().resolveHostKind(requested.provider) ?? "github";
+    const attachBucketKey = forgeHostBucketKey(requestedKind, requested.provider);
+    if (!this.takePrPollingToken("Agent PR attach", [], [], 0, attachBucketKey)) return undefined;
     const pr = await this.getPrFetcher().fetchPullRequestByUrl({
       cwd: params.cwd ?? os.homedir(),
       url: params.url,
@@ -6890,8 +6904,28 @@ class DesktopAppServerService {
     );
   }
 
-  private takePrPollingToken(source: string, prKeys: string[] = [], threadKeys: string[] = [], minimumRemaining = 0): boolean {
-    const admitted = this.prStatusTokenBucket.tryTake(undefined, minimumRemaining);
+  private inferPrTokenBucketKey(prKeys: string[], explicitBucketKey?: string): string {
+    if (explicitBucketKey) return explicitBucketKey;
+    const firstKey = prKeys[0];
+    if (firstKey) {
+      const host = firstKey.split("/")[0]?.toLowerCase();
+      if (host) {
+        const kind = getForgeHostRegistry().resolveHostKind(host) ?? "github";
+        return forgeHostBucketKey(kind, host);
+      }
+    }
+    return forgeHostBucketKey("github", "github.com");
+  }
+
+  private takePrPollingToken(
+    source: string,
+    prKeys: string[] = [],
+    threadKeys: string[] = [],
+    minimumRemaining = 0,
+    explicitBucketKey?: string,
+  ): boolean {
+    const bucketKey = this.inferPrTokenBucketKey(prKeys, explicitBucketKey);
+    const admitted = this.prStatusTokenBuckets.tryTake(bucketKey, undefined, minimumRemaining);
     this.prActivity.record({
       category: "budget",
       budget: "polling",
@@ -6899,7 +6933,7 @@ class DesktopAppServerService {
       prKeys,
       threadKeys,
       delta: admitted ? -1 : 0,
-      availableTokens: this.prStatusTokenBucket.availableTokens,
+      availableTokens: this.prStatusTokenBuckets.availableTokens(bucketKey),
       ...(admitted ? {} : { tone: "warning" as const }),
       message: admitted ? "PR check allowed" : minimumRemaining > 0
         ? "PR check postponed: preserving foreground request budget"
@@ -6922,7 +6956,7 @@ class DesktopAppServerService {
         autoFixAllowed: this.prAutoDispatchAllowed,
         repairBudgetPaused: this.prAutoDispatchBudgetPaused,
         pollingBudget: {
-          availableTokens: this.prStatusTokenBucket.peek(),
+          availableTokens: this.prStatusTokenBuckets.peekMinimum(),
           capacity: PR_STATUS_TOKEN_BUCKET_CAPACITY,
           refillPerMinute: PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE,
         },
@@ -7070,7 +7104,17 @@ class DesktopAppServerService {
           message: failed ? "PR check failed; retry on next poll" : "No fresh status returned; provider may be unavailable or cooling down",
         });
       },
-      tryTakeToken: (targets = []) => this.takePrPollingToken("background poll", targets.map((t) => t.prKey), targets.flatMap((t) => t.threadKeys)),
+      tryTakeToken: (targets = []) => {
+        const firstRef = targets[0] ? parsePrRefFromUrl(targets[0].pr.url) : undefined;
+        const bucketKey = firstRef ? forgeHostBucketKey(firstRef.kind, firstRef.host) : undefined;
+        return this.takePrPollingToken(
+          "background poll",
+          targets.map((t) => t.prKey),
+          targets.flatMap((t) => t.threadKeys),
+          0,
+          bucketKey,
+        );
+      },
       fetchPullRequests: async (refs, gitlabPoll) =>
         await this.fetchForgePullRequests(refs, { gitlabPoll }),
       fetchPullRequestsAfterReconnect: async (refs, gitlabPoll) =>
@@ -7095,8 +7139,14 @@ class DesktopAppServerService {
     this.prPollingScheduler = scheduler;
 
     // The registries are lazily hydrated from sqlite; polling before they load
-    // would see an empty target list and idle for a tick.
-    void Promise.all([this.loadPrStatusRegistry(), this.threadPullRequestLookup.loadPrLookupRegistry()])
+    // would see an empty target list and idle for a tick. Also discover
+    // configured gh/glab hosts so secondary GHE and GitLab remotes classify
+    // before the first poll tick.
+    void Promise.all([
+      this.loadPrStatusRegistry(),
+      this.threadPullRequestLookup.loadPrLookupRegistry(),
+      getForgeHostRegistry().discoverAll().catch(() => undefined),
+    ])
       .then(() => {
         // A late toggle-off could have torn the scheduler down while the
         // registries were still loading; don't resurrect it.
@@ -8036,12 +8086,23 @@ class DesktopAppServerService {
     if (refsByPrKey.size === 0) {
       return new Set();
     }
-    if (!this.takePrPollingToken("recovery refresh")) {
+    const refsByBucket = new Map<string, Array<[string, ForgePrRef]>>();
+    for (const entry of refsByPrKey.entries()) {
+      const bucketKey = forgeHostBucketKey(entry[1].kind, entry[1].host);
+      const list = refsByBucket.get(bucketKey);
+      if (list) list.push(entry);
+      else refsByBucket.set(bucketKey, [entry]);
+    }
+    const admittedRefs: ForgePrRef[] = [];
+    for (const [bucketKey, entries] of refsByBucket) {
+      if (this.takePrPollingToken("recovery refresh", entries.map(([prKey]) => prKey), [], 0, bucketKey)) {
+        admittedRefs.push(...entries.map(([, ref]) => ref));
+      }
+    }
+    if (admittedRefs.length === 0) {
       throw new Error("PR status refresh budget is temporarily exhausted");
     }
-    const refreshed = await this.fetchForgePullRequests(
-      [...refsByPrKey.values()],
-    );
+    const refreshed = await this.fetchForgePullRequests(admittedRefs);
     if (refreshed.length > 0) {
       await this.applyPolledPrStatuses(
         refreshed,
@@ -10060,7 +10121,13 @@ class DesktopAppServerService {
           getDesktopSettingsService().isForgeEnabled(provider),
       }, new GitLabPrFetcher({
         isEnabled: () => getDesktopSettingsService().isForgeEnabled("gitlab"),
-        tryTakeRequestToken: () => this.takePrPollingToken("GitLab additional request"),
+        tryTakeRequestToken: (host) => this.takePrPollingToken(
+          "GitLab additional request",
+          [],
+          [],
+          0,
+          host ? forgeHostBucketKey("gitlab", host) : undefined,
+        ),
         getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       }));
     }

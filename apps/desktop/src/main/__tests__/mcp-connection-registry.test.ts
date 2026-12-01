@@ -22,6 +22,24 @@ afterEach(() => {
 });
 
 describe("McpConnectionRegistry", () => {
+  it("requires a separate operator opt-in for each remote endpoint", () => {
+    const file = configPath();
+    const registry = new McpConnectionRegistry({ configPath: file });
+    const connection = registry.create({ displayName: "SSO", serverUrl: "https://a.example/mcp" });
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    registry.update({ connectionId: connection.id, autoReauthorize: true });
+    expect(registry.get(connection.id)?.autoReauthorize).toBe(true);
+    const approved = fs.readFileSync(file, "utf8");
+    // An older build can edit the endpoint while preserving unknown keys.
+    fs.writeFileSync(file, approved.replace('server_url = "https://a.example/mcp"', 'server_url = "https://other.example/mcp"'));
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    fs.writeFileSync(file, approved);
+    registry.update({ connectionId: connection.id, serverUrl: "https://b.example/mcp" });
+    expect(registry.get(connection.id)?.autoReauthorize).toBeFalsy();
+    registry.remove(connection.id);
+    expect(registry.create({ displayName: "SSO", serverUrl: "https://a.example/mcp" }).autoReauthorize).toBeFalsy();
+  });
+
   it("keeps project tool approvals for built-in and stored connections beside rows it cannot read", () => {
     const target = configPath();
     fs.writeFileSync(target, [

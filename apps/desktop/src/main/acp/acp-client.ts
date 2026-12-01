@@ -67,6 +67,7 @@ import {
   acpSessionRuntimeStateFromResponse,
   acpSessionRuntimeStateFromUpdate,
   normalizeAcpRuntimeCapabilities,
+  replyReportsAcpModelMenu,
 } from "./acp-runtime-capabilities.js";
 import {
   ACP_PROTOCOL_VERSION_V1,
@@ -554,10 +555,11 @@ export type AcpAgentClientOptions = {
   store: AcpSessionStoreLike;
   transport: AcpJsonRpcTransport;
   now?: () => number;
+  onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
   onTurnStarted?: (event: { sessionId: string; turnId: string }) => void;
-  assertQuotaAvailable?: () => void;
-  observePromptQuota?: () => AcpPromptQuotaObserver;
+  assertQuotaAvailable?: (sessionId: string) => void;
+  observePromptQuota?: (sessionId: string) => AcpPromptQuotaObserver;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
@@ -569,6 +571,7 @@ export type AcpAgentClientOptions = {
     usage?: AcpUsageEnvelope;
   }) => Promise<void> | void;
   onRuntimeCapabilities?: (event: {
+    reportedModelMenu?: boolean;
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities: BackendAcpRuntimeCapabilities;
@@ -890,7 +893,7 @@ export class AcpAgentClient {
       source: "initialize",
       result,
     });
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       runtimeCapabilities,
     });
   }
@@ -2053,7 +2056,7 @@ export class AcpAgentClient {
     let observeQuota: AcpPromptQuotaObserver | undefined;
     try {
       this.assertPromptAccess(params.sessionId);
-      observeQuota = this.options.observePromptQuota?.();
+      observeQuota = this.options.observePromptQuota?.(params.sessionId);
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       nextPrompt = this.options.transport.request(
         "session/prompt",
@@ -2289,7 +2292,7 @@ export class AcpAgentClient {
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: appSessionId,
       runtimeCapabilities,
       runtimeState,
@@ -2303,7 +2306,7 @@ export class AcpAgentClient {
     promptContent?: AcpPromptContentBlock[];
     parts?: AppServerThreadMessagePart[];
   }): Promise<{ sessionId: string; turnId: string }> {
-    this.options.assertQuotaAvailable?.();
+    this.options.assertQuotaAvailable?.(params.sessionId);
     const turnId = `pending:${params.sessionId}:${this.now()}`;
     const receivedAt = this.now();
     this.startTrackedTurn(params.sessionId, turnId);
@@ -2333,7 +2336,7 @@ export class AcpAgentClient {
         prompt: params.promptContent ?? textPrompt(params.prompt),
         sessionId: params.sessionId,
         turnId,
-        onDispatch: () => { observeQuota = this.options.observePromptQuota?.(); },
+        onDispatch: () => { observeQuota = this.options.observePromptQuota?.(params.sessionId); },
       });
       result = await promptRequest;
       const responseError = this.missingPromptResponseError(params.sessionId, result);
@@ -2791,7 +2794,7 @@ export class AcpAgentClient {
       readAgentMemory: params.readAgentMemory,
       isCompactCommand,
       onDispatch: () => {
-        observeQuota = this.options.observePromptQuota?.();
+        observeQuota = this.options.observePromptQuota?.(params.sessionId);
         const receivedAt = this.now();
         this.normalizerFor(params.sessionId).recordUserPrompt({
           sessionId: params.sessionId,
@@ -3048,7 +3051,7 @@ export class AcpAgentClient {
     const reload = this.reloadBeforeRequest(params.sessionId);
     if (reload) await reload;
     this.assertPromptAccess(params.sessionId);
-    const observeQuota = this.options.observePromptQuota?.();
+    const observeQuota = this.options.observePromptQuota?.(params.sessionId);
     const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     const selectedModel = readAcpSelectedModel(
       this.options.store.getSession(this.options.backendId, params.sessionId)
@@ -3208,7 +3211,7 @@ export class AcpAgentClient {
       requestedRuntimeState,
     );
     this.updateSessionRuntimeState(params.sessionId, runtimeState);
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: params.sessionId,
       runtimeCapabilities,
       runtimeState,
@@ -3432,7 +3435,18 @@ export class AcpAgentClient {
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> {
-    const result = await this.options.transport.request(method, params);
+    let result: unknown;
+    try {
+      result = await this.options.transport.request(method, params);
+    } catch (error) {
+      if (this.options.backendId === "acp:antigravity"
+        && (method === "session/set_model" || (method === "session/set_config_option"
+          && params.configId === this.runtimeConfigOption("model")?.id))
+        && /\b(?:unknown|unrecognized|unsupported|invalid) model(?:[_ -]?id)?\b|\bmodel(?:[_ -]?id)?\b[^\n]{0,120}\b(?:unknown|unavailable|not found|not available|not supported)\b/i.test(String(error))) {
+        this.options.onUnknownModel?.();
+      }
+      throw error;
+    }
     this.rememberSessionConfigOptions(protocolSessionId, result);
     return result;
   }
@@ -4993,7 +5007,7 @@ export class AcpAgentClient {
       && this.options.store.getSession(this.options.backendId, sessionId)?.hidden === true;
   }
 
-  private notifyRuntimeCapabilities(event: {
+  private notifyRuntimeCapabilities(result: unknown, event: {
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities?: BackendAcpRuntimeCapabilities;
@@ -5007,6 +5021,7 @@ export class AcpAgentClient {
     }
     void Promise.resolve(
       this.options.onRuntimeCapabilities?.({
+        ...(this.options.backendId === "acp:antigravity" ? { reportedModelMenu: replyReportsAcpModelMenu(result, event.runtimeCapabilities) } : {}),
         ...(event.fromSessionLoad ? { fromSessionLoad: true } : {}),
         sessionId: event.sessionId,
         runtimeCapabilities: event.runtimeCapabilities,
@@ -5243,7 +5258,7 @@ export class AcpAgentClient {
         }),
       ).catch(() => undefined);
     }
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       fromSessionLoad: true,
       sessionId: metadata.sessionId,
       runtimeCapabilities,
@@ -6023,7 +6038,7 @@ export class AcpAgentClient {
   }
 
   private assertPromptAccess(sessionId: string): void {
-    this.options.assertQuotaAvailable?.();
+    this.options.assertQuotaAvailable?.(sessionId);
     const fullAccess = this.options.antigravityFullAccess;
     if (fullAccess !== undefined) {
       this.options.assertSessionOwner?.(sessionId);

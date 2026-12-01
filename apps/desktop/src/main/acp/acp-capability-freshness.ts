@@ -113,6 +113,21 @@ export function retainedManagedAntigravityCatalog(
   return models?.availableModels.length ? { schemaVersion: 1, status: "stale", models } : undefined;
 }
 
+/** A sparse reply can update the protocol or mode without replacing the last
+ * observed model selector, its selection, or its per-model reasoning data. */
+export function retainAntigravityModelCatalog(
+  capabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
+  catalog: AcpInstalledAgentRecord["runtimeCapabilities"],
+): AcpInstalledAgentRecord["runtimeCapabilities"] {
+  if (!capabilities || !catalog?.models) return capabilities;
+  const isModelOption = (option: { category?: string }) => option.category === "model" || option.category === "thought_level";
+  const configOptions = [
+    ...(capabilities.configOptions ?? []).filter(option => !isModelOption(option)),
+    ...(catalog.configOptions ?? []).filter(isModelOption),
+  ];
+  return { ...capabilities, models: catalog.models, configOptions: configOptions.length ? configOptions : undefined };
+}
+
 /**
  * The record update for capabilities learned from a live session rather than a
  * probe.
@@ -133,11 +148,14 @@ export function recordWithSessionRuntimeCapabilities(
   current: AcpInstalledAgentRecord,
   runtimeCapabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
   now: number,
+  reportedModelMenu = true,
 ): AcpInstalledAgentRecord {
   return {
     ...current,
     runtimeCapabilities: current.registryId === "antigravity"
-      ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+      ? reportedModelMenu
+        ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
+        : retainAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)
       : runtimeCapabilities,
     updatedAt: Math.max(current.updatedAt, now),
   };
@@ -160,7 +178,15 @@ export function withAntigravityModelCatalog(
       currentModelId: modelOption.currentValue,
       availableModels: modelOption.values.map((model) => {
         const isCurrent = model.value === modelOption.currentValue;
-        const details = { ...known.get(model.value), ...reported.get(model.value) };
+        const cached = known.get(model.value);
+        const details = { ...cached, ...reported.get(model.value) };
+        // The client carries its initial effort metadata across replies.
+        // A newer probe owns those fields until the session selects the ID.
+        if (!isCurrent && cached && (cached.reasoningEfforts !== undefined || cached.supportsReasoning === false)) {
+          details.reasoningEfforts = cached.reasoningEfforts;
+          details.defaultReasoningEffort = cached.defaultReasoningEffort;
+          details.supportsReasoning = cached.supportsReasoning;
+        }
         return {
           ...details,
           id: model.value,

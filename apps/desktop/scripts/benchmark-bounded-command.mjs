@@ -1,4 +1,5 @@
 // Run with the desktop package's tsx. Only the generated local fixture is approved.
+import { readAcpClientInfo } from "../src/main/acp/acp-client-info.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
@@ -380,7 +381,7 @@ async function runRpc() {
     }
   }
   try {
-    const clientInfo = { name: managedHandles ? "pwragent-desktop" : "pwragent", version: "1" };
+    const clientInfo = acp ? readAcpClientInfo() : { name: managedHandles ? "pwragent-desktop" : "pwragent", version: "1" };
     await call("initialize", acp ? { protocolVersion: 1, clientInfo, clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } } }
       : { clientInfo, capabilities: { experimentalApi: true, ...(managedHandles ? { pwrdrvrTokenMiser: { version: 1, activationNonce: bridge.activationNonce } } : {}) } });
     if (acp) {
