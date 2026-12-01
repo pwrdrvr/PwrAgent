@@ -44,8 +44,8 @@ import {
   readAcpWebSearch,
   readFirstLocationPath,
 } from "./acp-command-extraction.js";
+import { acpDiffContentIsWholeFile } from "./acp-file-diff-window.js";
 import {
-  acpDiffContentIsWholeFile,
   readAcpFileEdit,
   type ReadAcpFileEditOptions,
 } from "./acp-file-edit.js";

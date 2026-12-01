@@ -11,7 +11,7 @@ import {
 import type { StorageMaintenanceStatus } from "../../shared/storage-maintenance.js";
 
 type Request = {
-  dbPath: string; hostPid: number; database: boolean; rolloutRoot?: string;
+  dbPath: string; hostPid?: number; database?: boolean; rolloutRoot?: string;
   historyEnabled: boolean; archived: StorageThreadIdentity[]; active: StorageThreadIdentity[];
 };
 const storageLog = getMainLogger("pwragent:storage-maintenance");
@@ -43,7 +43,9 @@ async function run(request: Request): Promise<void> {
   };
   try {
     const admitted = claimStorageMaintenance(db, Date.now(), {
-      database: request.database, antigravityRollouts: request.rolloutRoot !== undefined,
+      // The original worker request always ran SQLite maintenance. Only an
+      // explicit false opts out for the rollout-only startup migration.
+      database: request.database !== false, antigravityRollouts: request.rolloutRoot !== undefined,
     });
     if (!admitted) { send({ phase: "deferred", message: "Storage was already checked today." }); return; }
     const updateRecord = (patch: Partial<ReturnType<typeof readStorageMaintenance>>) =>
@@ -56,7 +58,7 @@ async function run(request: Request): Promise<void> {
         // Owners publish their runtime PID before creating the ACP registry.
         // Serialize only the final swap with runtime registration. The long
         // stream runs outside SQLite and changes to the old file cause a retry.
-        const rows = otherProcesses.all(request.hostPid) as Array<{ process_id: number }>;
+        const rows = otherProcesses.all(request.hostPid ?? process.ppid) as Array<{ process_id: number }>;
         if (rows.some(({ process_id }) => storageProcessAlive(process_id))) return false;
         commit();
         return true;

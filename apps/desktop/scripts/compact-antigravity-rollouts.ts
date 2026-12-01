@@ -4,7 +4,8 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
-import { type AcpRolloutRecord, compactAcpRolloutUpdate } from "../src/main/acp/acp-rollout-store.js";
+import type { AcpRolloutRecord } from "../src/main/acp/acp-rollout-store.js";
+import { compactAcpRolloutUpdate } from "../src/main/acp/acp-file-diff-window.js";
 import { readAcpRolloutLines } from "../src/main/acp/acp-rollout-compaction.js";
 
 // Build a replacement tree without changing the active profile. All of the

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { compactAcpRolloutUpdate } from "./acp-rollout-store.js";
+import { compactAcpRolloutUpdate } from "./acp-file-diff-window.js";
 
 const BACKEND = "acp:antigravity";
 const BACKEND_DIRECTORIES = ["acp_antigravity", "acp_3Aantigravity"];

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
-import { acpDiffContentIsWholeFile, compactAcpWholeFileDiffContent } from "./acp-file-edit.js";
+import { compactAcpRolloutUpdate } from "./acp-file-diff-window.js";
 import {
   ACP_WORKSPACE_HANDOFF_RECORD, acpWorkspaceHistory, mergeAcpSyntheticHistory, prependAcpWorkspaceHistory,
 } from "./acp-workspace-history.js";
@@ -647,22 +647,6 @@ function sanitizePersistedUpdate(
   }
   const { signature: _signature, ...rest } = update;
   return rest;
-}
-
-/**
- * An agent that sends whole files in edit diffs stores only the changed lines
- * and their context. Rollouts written before this keep whole files and are
- * cut the same way when read; the file itself is never rewritten.
- */
-export function compactAcpRolloutUpdate(
-  backendId: AcpBackendId,
-  update: Record<string, unknown>,
-): Record<string, unknown> {
-  if (!acpDiffContentIsWholeFile(backendId)) {
-    return update;
-  }
-  const content = compactAcpWholeFileDiffContent(update.content);
-  return content ? { ...update, content } : update;
 }
 
 function streamingChunkKey(
