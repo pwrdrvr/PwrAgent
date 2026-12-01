@@ -20,6 +20,17 @@ jobs:
             git switch --detach 9af8fec13f675a46c9d82aa13d032e368c625851
           }
           git apply "$RUNNER_TEMP/diagnostics.patch"
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          file = Path("apps/desktop/src/main/app-server/codex-environment-runtime.ts")
+          source = file.read_text().replace("  const capture = params.captureShellEnvironment", '  console.error("probe selected shell", shell);\n  const capture = params.captureShellEnvironment')
+          source = source.replace('  const parsed: Record<string, string> = {};\n  for (const line of raw.split', '  console.error("probe capture bytes", raw.length);\n  const parsed: Record<string, string> = {};\n  for (const line of raw.split')
+          source = source.replace('    environmentRuntimeLog.warn("codex-environment-capture-read-failed", {','    console.error("probe read failed", error.code);\n    environmentRuntimeLog.warn("codex-environment-capture-read-failed", {')
+          source = source.replace('    environmentRuntimeLog.warn("codex-environment-capture-target-failed", {','    console.error("probe target failed", error.code);\n    environmentRuntimeLog.warn("codex-environment-capture-target-failed", {')
+          file.write_text(source)
+          file = Path("apps/desktop/src/main/__tests__/shell-environment-hydration.integration.test.ts")
+          file.write_text(file.read_text().replace('      expect({\n        status:', '      console.error("probe setup output", runtime?.setupOutput);\n      expect({\n        status:', 1))
+          PYTHON
       - uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
         with:
           node-version: "24.22.3"
@@ -32,6 +43,15 @@ jobs:
           done
           /bin/sh -lc 'printf "login marker reached, flags=%s\n" "$-"'
           /bin/sh -lc 'set -e; [ -n "${NVM_DIR:-}" ] && [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"; [ -z "${NVM_DIR:-}" ] && [ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"; printf "setup marker reached\n"'
+          csrutil status || true
+          for key in DYLD_INSERT_LIBRARIES LD_PRELOAD; do
+            code=0
+            /bin/sh -lc 'export "$1=$2"; /usr/bin/env > /dev/null' probe "$key" "$RUNNER_TEMP/nonexistent-probe-library" || code=$?
+            printf '%s env exit=%s\n' "$key" "$code"
+          done
+          /bin/sh -lc 'export DYLD_INSERT_LIBRARIES="$1" LD_PRELOAD="$1"; { /usr/bin/env || /bin/env || env; } > "$2" || true; printf "capture wrapper exit=%s\n" "$?"' probe "$RUNNER_TEMP/nonexistent-probe-library" "$RUNNER_TEMP/capture-probe.out"
+          wc -c < "$RUNNER_TEMP/capture-probe.out"
+          rm "$RUNNER_TEMP/capture-probe.out"
       - name: Run both affected files
         if: always()
         run: |
