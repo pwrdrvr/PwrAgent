@@ -59,13 +59,13 @@ import {
   isPendingThreadStartSelectionKey,
   pendingThreadStartSelectionKey,
   pendingThreadStartOpenTarget,
-  pendingThreadStartParentKey,
   pendingThreadStartRows,
   retirePendingThreadStart,
   settledStartingThreadKeys,
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../features/navigation/pending-thread-starts";
+import { indexStartingThreadHomes } from "../features/navigation/starting-thread-home";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AppServerBackendKind,
@@ -4717,23 +4717,29 @@ export function useThreadNavigation(
   useLayoutEffect(() => {
     const ownerKeys = new Map<string, string>();
     const parentKeysByThreadKey = new Map<string, string>();
-    for (const { start, ended, createdThreadId } of pendingThreadStarts) {
-      if (ended && createdThreadId) {
-        const threadKey = buildThreadIdentityKey(start.backend, createdThreadId);
-        ownerKeys.set(start.startId, threadKey);
-        const parentKey = pendingThreadStartParentKey(start, localFederationInstanceId);
-        if (parentKey) parentKeysByThreadKey.set(threadKey, parentKey);
+    const directoryKeysByThreadKey = new Map<string, string>();
+    const resolveDirectoryHome = indexStartingThreadHomes(boundedNavigation.directories, rendererFederationTarget);
+    for (const row of pendingThreadStartRowList) {
+      if (row.awaitingCollection && row.threadKey) {
+        ownerKeys.set(row.operationId, row.threadKey);
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
       }
     }
     for (const row of landingLaunchpadRows) {
-      if (row.threadKey && row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+      if (row.threadKey) {
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
+      }
     }
     if (!ownerKeys.size && !landingLaunchpadRows.length) return;
     const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
     const admitted = settledStartingThreadKeys(keys, {
       browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
       resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
-      parentKeysByThreadKey,
+      parentKeysByThreadKey, directoryKeysByThreadKey, localInstanceId: localFederationInstanceId,
     });
     if (admitted.size === 0) return;
     const retired = retiredPendingThreadStartIdsRef.current;
@@ -4744,7 +4750,7 @@ export function useThreadNavigation(
     if (landingLaunchpadRows.length) {
       setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
     }
-  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.directories, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStartRowList, rendererFederationTarget, shownBrowseMode, state.rows?.threadRows]);
 
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);

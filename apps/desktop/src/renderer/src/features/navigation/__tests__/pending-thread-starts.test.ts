@@ -287,33 +287,138 @@ describe("pending thread starts in the list", () => {
     expect(pendingThreadStartOpenTarget(starts, selectionKey)).toEqual({ backend: "codex", threadId: "thread-0" });
   });
 
-  it("retires an ended sub-thread start when its parent tray is collapsed with no children query", () => {
+  it("retires an ended sub-thread start when its collapsed parent is admitted in the same directory", () => {
+    const directoryKey = "directory:/repo/project";
+    const directory = { key: directoryKey, kind: "directory" as const, label: "project", path: "/repo/project" };
     const parent: NavigationThreadSummary = {
       id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
-      linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: true,
+      linkedDirectories: [{ id: directoryKey, kind: "local", label: "project", path: "/repo/project" }],
+      inbox: { inInbox: false }, subthreadsCollapsed: true,
     };
     const child: NavigationThreadSummary = {
       id: "thread-0", source: "codex", title: "Child", titleSource: "explicit",
       parentThreadId: "parent", parentThreadBackend: "codex",
-      linkedDirectories: [], inbox: { inInbox: false },
+      linkedDirectories: [{ id: directoryKey, kind: "local", label: "project", path: "/repo/project" }],
+      inbox: { inInbox: false },
     };
-    const exactRequest: NavigationQueryRequest = {
+    const directoryRequest: NavigationQueryRequest = {
       protocol: 2, consumer: "main-sidebar",
-      query: { kind: "exact", identities: [{ backend: "codex", threadId: "thread-0" }], includeAncestry: true },
+      query: { kind: "directory", directoryKey, roots: "unpinned" },
     };
-    const exactPage = navigationQueryFixture(exactRequest, { directories: [], threads: [parent, child] });
+    const directoryPage = navigationQueryFixture(directoryRequest, { directories: [directory], threads: [parent] });
     const keys = new Set(["codex:thread-0"]);
-    const parentKeysByThreadKey = new Map([["codex:thread-0", "codex:parent"]]);
     const settled = settledStartingThreadKeys(keys, {
       browseMode: "directories",
-      resources: new Map([["selected-context", {
-        id: "selected-context", loading: false, restoredFromCache: false,
-        state: { ...createNavigationPageState(exactRequest), page: exactPage, stale: false, rebaselineRequired: false },
+      resources: new Map([[`directory:${directoryKey}`, {
+        id: `directory:${directoryKey}`, loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(directoryRequest), page: directoryPage, stale: false, rebaselineRequired: false },
       }]]),
-      acceptedPages: new Map([["selected-context", exactPage]]),
+      acceptedPages: new Map([[`directory:${directoryKey}`, directoryPage]]),
       loadedRows: new Map([["codex:parent", parent], ["codex:thread-0", child]]),
       archivedThreadKeys: new Set(),
-      parentKeysByThreadKey,
+      parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+      directoryKeysByThreadKey: new Map([["codex:thread-0", directoryKey]]),
+    });
+    expect(settled).toEqual(keys);
+  });
+
+  it("keeps an ended sub-thread start in drafts, outside-lens parents, and cross-directory parents", () => {
+    const parentDirKey = "directory:/repo/parent-project";
+    const childDirKey = "directory:/repo/child-project";
+    const parentDir = { key: parentDirKey, kind: "directory" as const, label: "parent-project", path: "/repo/parent-project" };
+    const parent: NavigationThreadSummary = {
+      id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
+      linkedDirectories: [{ id: parentDirKey, kind: "local", label: "parent-project", path: "/repo/parent-project" }],
+      inbox: { inInbox: false }, subthreadsCollapsed: true,
+    };
+    const dirRequest: NavigationQueryRequest = {
+      protocol: 2, consumer: "main-sidebar",
+      query: { kind: "directory", directoryKey: parentDirKey, roots: "unpinned" },
+    };
+    const dirPage = navigationQueryFixture(dirRequest, { directories: [parentDir], threads: [parent] });
+    const attentionRequest: NavigationQueryRequest = {
+      protocol: 2, consumer: "main-sidebar",
+      query: { kind: "lens", lens: "attention" },
+    };
+    const emptyAttentionPage = navigationQueryFixture(attentionRequest, { directories: [], threads: [] });
+    const keys = new Set(["codex:thread-0"]);
+
+    // Cross-directory child renders as a top-level row in childDirKey, not inside parent's tray.
+    expect(settledStartingThreadKeys(keys, {
+      browseMode: "directories",
+      resources: new Map([[`directory:${parentDirKey}`, {
+        id: `directory:${parentDirKey}`, loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(dirRequest), page: dirPage, stale: false, rebaselineRequired: false },
+      }]]),
+      acceptedPages: new Map([[`directory:${parentDirKey}`, dirPage]]),
+      loadedRows: new Map([["codex:parent", parent]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+      directoryKeysByThreadKey: new Map([["codex:thread-0", childDirKey]]),
+    })).toEqual(new Set());
+
+    // Parent absent from Attention's admitted lens page leaves the child top-level in Attention.
+    expect(settledStartingThreadKeys(keys, {
+      browseMode: "attention",
+      resources: new Map([["lens", {
+        id: "lens", loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(attentionRequest), page: emptyAttentionPage, stale: false, rebaselineRequired: false },
+      }]]),
+      acceptedPages: new Map([["lens", emptyAttentionPage]]),
+      loadedRows: new Map([["codex:parent", parent]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+    })).toEqual(new Set());
+
+    // Drafts never retires unarchived starts via collapsed ancestors.
+    expect(settledStartingThreadKeys(keys, {
+      browseMode: "drafts",
+      resources: new Map([[`directory:${parentDirKey}`, {
+        id: `directory:${parentDirKey}`, loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(dirRequest), page: dirPage, stale: false, rebaselineRequired: false },
+      }]]),
+      acceptedPages: new Map([[`directory:${parentDirKey}`, dirPage]]),
+      loadedRows: new Map([["codex:parent", parent]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+      directoryKeysByThreadKey: new Map([["codex:thread-0", parentDirKey]]),
+    })).toEqual(new Set());
+  });
+
+  it("normalizes a peer intermediate parent whose parentThreadInstanceId matches localInstanceId", () => {
+    const localGrandparent: NavigationThreadSummary = {
+      id: "grandparent", source: "codex", title: "Grandparent", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: true,
+    };
+    const peerParentKey = pendingThreadStartRows([{
+      start: { ...start(0), parentThreadId: "peer-parent", parentThreadInstanceId: "peer" },
+    }], "this-machine")[0]!.parentThreadKey!;
+    const peerParent: NavigationThreadSummary = {
+      id: "peer-parent", source: "codex", title: "Peer parent", titleSource: "explicit",
+      parentThreadId: "grandparent", parentThreadBackend: "codex", parentThreadInstanceId: "this-machine",
+      federation: {
+        ref: { backend: "codex", target: { scope: "remote", instanceId: "peer" }, threadId: "peer-parent" },
+        instanceLabel: "Peer", capabilities: [],
+      },
+      linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: false,
+    };
+    const lensRequest: NavigationQueryRequest = {
+      protocol: 2, consumer: "main-sidebar",
+      query: { kind: "lens", lens: "inbox" },
+    };
+    const lensPage = navigationQueryFixture(lensRequest, { directories: [], threads: [localGrandparent] });
+    const keys = new Set(["codex:thread-0"]);
+    const settled = settledStartingThreadKeys(keys, {
+      browseMode: "inbox",
+      resources: new Map([["lens", {
+        id: "lens", loading: false, restoredFromCache: false,
+        state: { ...createNavigationPageState(lensRequest), page: lensPage, stale: false, rebaselineRequired: false },
+      }]]),
+      acceptedPages: new Map([["lens", lensPage]]),
+      loadedRows: new Map([["codex:grandparent", localGrandparent], [peerParentKey, peerParent]]),
+      archivedThreadKeys: new Set(),
+      parentKeysByThreadKey: new Map([["codex:thread-0", peerParentKey]]),
+      localInstanceId: "this-machine",
     });
     expect(settled).toEqual(keys);
   });
@@ -331,32 +436,75 @@ describe("pending thread starts in the list", () => {
       loadedRows: new Map([["codex:parent", parent]]),
       archivedThreadKeys: new Set(),
       parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+      directoryKeysByThreadKey: new Map([["codex:thread-0", "directory:/repo/project"]]),
     });
     expect(settled).toEqual(new Set());
   });
 
-  it("retires an ended start under a collapsed ancestor across lenses without reverting after exact deselection", () => {
+  it("retires an ended start under a collapsed ancestor only when that ancestor is admitted in the active view", () => {
     fc.assert(fc.property(
-      fc.constantFrom("directories" as const, "inbox" as const, "recents" as const, "attention" as const),
+      fc.constantFrom("directories" as const, "inbox" as const, "recents" as const, "attention" as const, "drafts" as const),
       fc.boolean(),
       fc.boolean(),
       fc.boolean(),
-      (browseMode, parentCollapsed, grandparentCollapsed, hasChildrenResource) => {
+      fc.boolean(),
+      fc.boolean(),
+      (browseMode, parentCollapsed, grandparentCollapsed, hasChildrenResource, ancestorAdmittedInView, sameDirectory) => {
+        const parentDirKey = "directory:/repo/project";
+        const childDirKey = sameDirectory ? parentDirKey : "directory:/repo/other";
+        const parentDir = { key: parentDirKey, kind: "directory" as const, label: "project", path: "/repo/project" };
         const grandparent: NavigationThreadSummary = {
           id: "grandparent", source: "codex", title: "Grandparent", titleSource: "explicit",
-          linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: grandparentCollapsed,
+          linkedDirectories: [{ id: parentDirKey, kind: "local", label: "project", path: "/repo/project" }],
+          inbox: { inInbox: true }, subthreadsCollapsed: grandparentCollapsed,
         };
         const parent: NavigationThreadSummary = {
           id: "parent", source: "codex", title: "Parent", titleSource: "explicit",
           parentThreadId: "grandparent", parentThreadBackend: "codex",
-          linkedDirectories: [], inbox: { inInbox: false }, subthreadsCollapsed: parentCollapsed,
+          linkedDirectories: [{ id: parentDirKey, kind: "local", label: "project", path: "/repo/project" }],
+          inbox: { inInbox: true }, subthreadsCollapsed: parentCollapsed,
         };
         const child: NavigationThreadSummary = {
           id: "thread-0", source: "codex", title: "Child", titleSource: "explicit",
           parentThreadId: "parent", parentThreadBackend: "codex",
-          linkedDirectories: [], inbox: { inInbox: false },
+          linkedDirectories: [{ id: childDirKey, kind: "local", label: "child", path: childDirKey.slice("directory:".length) }],
+          inbox: { inInbox: true },
         };
         const resources = new Map<string, NavigationWindowQueriesState["resources"] extends ReadonlyMap<string, infer V> ? V : never>();
+        const acceptedPages = new Map<string, unknown>();
+        if (ancestorAdmittedInView && browseMode !== "drafts") {
+          const collectionRequest: NavigationQueryRequest = browseMode === "directories"
+            ? { protocol: 2, consumer: "main-sidebar", query: { kind: "directory", directoryKey: parentDirKey, roots: "unpinned" } }
+            : { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: browseMode } };
+          const page = navigationQueryFixture(collectionRequest, {
+            directories: browseMode === "directories" ? [parentDir] : [],
+            threads: [grandparent],
+          });
+          resources.set("collection", {
+            id: "collection", loading: false, restoredFromCache: false,
+            state: { ...createNavigationPageState(collectionRequest), page, stale: false, rebaselineRequired: false },
+          });
+          acceptedPages.set("collection", page);
+          if (!grandparentCollapsed) {
+            const grandparentChildrenRequest: NavigationQueryRequest = {
+              protocol: 2, consumer: "main-sidebar",
+              query: {
+                kind: "children",
+                parent: { backend: "codex", threadId: "grandparent" },
+                ...(browseMode === "directories" ? { directoryKey: parentDirKey } : {}),
+              },
+            };
+            const grandparentChildrenPage = navigationQueryFixture(grandparentChildrenRequest, {
+              directories: browseMode === "directories" ? [parentDir] : [],
+              threads: [grandparent, parent],
+            });
+            resources.set("children:grandparent", {
+              id: "children:grandparent", loading: false, restoredFromCache: false,
+              state: { ...createNavigationPageState(grandparentChildrenRequest), page: grandparentChildrenPage, stale: false, rebaselineRequired: false },
+            });
+            acceptedPages.set("children:grandparent", grandparentChildrenPage);
+          }
+        }
         if (hasChildrenResource) {
           const collapsedParents = [
             ...(parentCollapsed ? [{ backend: "codex" as const, threadId: "parent" }] : []),
@@ -368,7 +516,7 @@ describe("pending thread starts in the list", () => {
               query: {
                 kind: "children",
                 parent: childrenParent,
-                ...(browseMode === "directories" ? { directoryKey: "directory:/repo/project" } : {}),
+                ...(browseMode === "directories" ? { directoryKey: parentDirKey } : {}),
               },
             };
             resources.set(`children:${childrenParent.threadId}`, {
@@ -383,17 +531,18 @@ describe("pending thread starts in the list", () => {
         const settled = settledStartingThreadKeys(keys, {
           browseMode,
           resources,
-          acceptedPages: new Map(),
+          acceptedPages,
           loadedRows: new Map([["codex:grandparent", grandparent], ["codex:parent", parent], ["codex:thread-0", child]]),
           archivedThreadKeys: new Set(),
           parentKeysByThreadKey: new Map([["codex:thread-0", "codex:parent"]]),
+          directoryKeysByThreadKey: new Map([["codex:thread-0", childDirKey]]),
         });
         const anyCollapsed = parentCollapsed || grandparentCollapsed;
-        const shouldSettle = anyCollapsed && !hasChildrenResource;
+        const directoryMatches = browseMode !== "directories" || sameDirectory;
+        const shouldSettle = browseMode !== "drafts" && ancestorAdmittedInView && directoryMatches && anyCollapsed && !hasChildrenResource;
         expect(settled).toEqual(shouldSettle ? keys : new Set());
         if (shouldSettle) {
           starts = retirePendingThreadStart(starts, start(0).startId);
-          // Deselecting the child (so it leaves renderedThreadKeys) must never bring back a Starting row.
           expect(selectUnlandedStartingThreads(pendingThreadStartRows(starts, undefined), new Set())).toEqual([]);
         }
       },

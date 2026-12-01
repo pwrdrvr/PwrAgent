@@ -102,66 +102,49 @@ export function completedStartInAttention(thread: NavigationThreadSummary, scope
   return scope ? navigationThreadInAttentionScope(thread, scope) : running || thread.inbox.inInbox;
 }
 
-/** A thread's parent row key, if it is a sub-thread on this machine or a peer. */
-export function pendingThreadStartParentKey(
-  start: Pick<AppServerPendingThreadStart, "backend" | "parentThreadBackend" | "parentThreadId" | "parentThreadInstanceId">,
+function parentKeyOfLoadedThread(
+  thread: NavigationThreadSummary,
   localInstanceId: string | undefined,
 ): string | undefined {
-  if (!start.parentThreadId) return undefined;
-  return threadKeyOnThisMachine(
-    start.parentThreadBackend ?? start.backend,
-    start.parentThreadId,
-    start.parentThreadInstanceId,
-    localInstanceId,
-  );
-}
-
-function parentKeyOfLoadedThread(thread: NavigationThreadSummary): string | undefined {
   if (!thread.parentThreadId) return undefined;
   const backend = thread.parentThreadBackend ?? thread.source;
-  if (thread.parentThreadInstanceId) {
-    return federatedThreadIdentityKey({
-      backend,
-      target: { scope: "remote", instanceId: thread.parentThreadInstanceId },
-      threadId: thread.parentThreadId,
-    });
-  }
-  const owner = thread.federation?.ref.target;
-  if (owner?.scope === "remote") {
-    return federatedThreadIdentityKey({ backend, target: owner, threadId: thread.parentThreadId });
-  }
-  return buildThreadIdentityKey(backend, thread.parentThreadId);
+  const instanceId = thread.parentThreadInstanceId
+    ?? (thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined);
+  return threadKeyOnThisMachine(backend, thread.parentThreadId, instanceId, localInstanceId);
 }
 
-function hasCollapsedAncestorWithoutChildrenQuery(
+function collapsedAncestorsWithoutChildrenQuery(
   threadKey: string,
   params: {
-    browseMode: NavigationBrowseMode;
     loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
+    localInstanceId: string | undefined;
     parentKeysByThreadKey: ReadonlyMap<string, string> | undefined;
     openChildrenParentKeys: ReadonlySet<string>;
   },
-): boolean {
-  if (!params.loadedRows?.size) return false;
+): string[] | undefined {
+  if (!params.loadedRows?.size) return undefined;
   const row = params.loadedRows.get(threadKey);
   let parentKey = params.parentKeysByThreadKey?.get(threadKey)
-    ?? (row ? parentKeyOfLoadedThread(row) : undefined);
+    ?? (row ? parentKeyOfLoadedThread(row, params.localInstanceId) : undefined);
   const seen = new Set<string>([threadKey]);
+  let collapsed: string[] | undefined;
   while (parentKey && !seen.has(parentKey)) {
     seen.add(parentKey);
     const parentRow = params.loadedRows.get(parentKey);
-    if (!parentRow) return false;
+    if (!parentRow) break;
     if (parentRow.subthreadsCollapsed === true && !params.openChildrenParentKeys.has(parentKey)) {
-      return true;
+      collapsed ??= [];
+      collapsed.push(parentKey);
     }
-    parentKey = parentKeyOfLoadedThread(parentRow);
+    parentKey = parentKeyOfLoadedThread(parentRow, params.localInstanceId);
   }
-  return false;
+  return collapsed;
 }
 
 /** A reply, exact lookup or empty refresh cannot replace a starting row.
  * Only an admitted collection page carrying the row, an archive, or a collapsed
- * ancestor tray with no open children query can. */
+ * ancestor rendered on an admitted collection page of this view (with no open
+ * children query) can. */
 export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   browseMode: NavigationBrowseMode;
   attentionScope?: NavigationAttentionScope;
@@ -170,9 +153,12 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
   archivedThreadKeys: ReadonlySet<string>;
   parentKeysByThreadKey?: ReadonlyMap<string, string>;
+  directoryKeysByThreadKey?: ReadonlyMap<string, string>;
+  localInstanceId?: string;
 }): Set<string> {
   const settled = new Set<string>();
   const candidates = new Set<string>();
+  const collapsedAncestorsByKey = new Map<string, string[]>();
   let openChildrenParentKeys: Set<string> | undefined;
   const getOpenChildrenParentKeys = (): ReadonlySet<string> => {
     if (openChildrenParentKeys) return openChildrenParentKeys;
@@ -190,21 +176,20 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
       settled.add(key);
       continue;
     }
-    if (hasCollapsedAncestorWithoutChildrenQuery(key, {
-      browseMode: params.browseMode,
-      loadedRows: params.loadedRows,
-      parentKeysByThreadKey: params.parentKeysByThreadKey,
-      openChildrenParentKeys: getOpenChildrenParentKeys(),
-    })) {
-      settled.add(key);
-      continue;
-    }
+    if (params.browseMode === "drafts") continue;
     const row = params.loadedRows?.get(key);
     if (row && (params.browseMode !== "attention" || completedStartInAttention(row, params.attentionScope))) {
       candidates.add(key);
     }
+    const collapsedAncestors = collapsedAncestorsWithoutChildrenQuery(key, {
+      loadedRows: params.loadedRows,
+      localInstanceId: params.localInstanceId,
+      parentKeysByThreadKey: params.parentKeysByThreadKey,
+      openChildrenParentKeys: getOpenChildrenParentKeys(),
+    });
+    if (collapsedAncestors) collapsedAncestorsByKey.set(key, collapsedAncestors);
   }
-  if (!candidates.size || params.browseMode === "drafts") return settled;
+  if ((!candidates.size && !collapsedAncestorsByKey.size) || params.browseMode === "drafts") return settled;
   for (const [id, { state, restoredFromCache }] of params.resources) {
     const query = state.request.query;
     if (query.kind === "lens") {
@@ -222,14 +207,33 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
       pageKeys = new Set(page.entries.map(({ row }) => navigationThreadSelectionKey(row.ref)));
       threadKeysByPageEntries.set(page.entries, pageKeys);
     }
-    const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
-    for (const key of smaller) {
-      if (larger.has(key)) {
-        settled.add(key);
-        candidates.delete(key);
+    if (candidates.size) {
+      const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
+      for (const key of smaller) {
+        if (larger.has(key)) {
+          settled.add(key);
+          candidates.delete(key);
+          collapsedAncestorsByKey.delete(key);
+        }
       }
     }
-    if (!candidates.size) break;
+    if (collapsedAncestorsByKey.size) {
+      const pageDirectoryKey = query.kind === "directory" || query.kind === "children"
+        ? query.directoryKey
+        : undefined;
+      for (const [key, ancestors] of collapsedAncestorsByKey) {
+        if (params.browseMode === "directories") {
+          const childDirectoryKey = params.directoryKeysByThreadKey?.get(key);
+          if (!childDirectoryKey || childDirectoryKey !== pageDirectoryKey) continue;
+        }
+        if (ancestors.some((ancestorKey) => pageKeys.has(ancestorKey))) {
+          settled.add(key);
+          candidates.delete(key);
+          collapsedAncestorsByKey.delete(key);
+        }
+      }
+    }
+    if (!candidates.size && !collapsedAncestorsByKey.size) break;
   }
   return settled;
 }
