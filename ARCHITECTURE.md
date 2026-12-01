@@ -390,6 +390,16 @@ rate-limited to one log per ten seconds with suppressed denials counted. Actual
 mutation events may invalidate affected working state. Admission state is entirely
 in memory and adds no SQLite writes.
 
+Sidebar stack checkout discovery has its own Git-backed inventory cache in
+`StackReader`. Cold paths and paths without a reusable filesystem witness
+require live Git. The shared Git runner admits at most 32 sidebar checkout
+starts per rolling two seconds across all observations and backend scopes.
+Excess work waits in FIFO order before acquiring a PR metadata process slot.
+A circuit warning identifies the observation, backend and checkout operations,
+at most once per 30 seconds of pressure. Owner events cancel obsolete passes,
+and Git admission checks the owner version for silent overlay changes. Current
+passes keep their progress while waiting, including final relationship checks.
+
 An admitted user refresh also refreshes branch/worktree inventory beneath the
 directory status cache. Automatic forced scheduling carries no user intent and
 does not spend the user allowance.

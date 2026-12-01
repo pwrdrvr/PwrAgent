@@ -166,7 +166,13 @@ function stackInputEpoch(registry: DesktopBackendRegistry): { value: number } | 
       && latest.version === navigationIndexVersion(registry, overlayStore, false)
       ? latest.prScope
       : undefined;
-    if (stackIndexEventInvalidates(event.notification, prScope)) counter.value += 1;
+    if (stackIndexEventInvalidates(event.notification, prScope)) {
+      counter.value++;
+      const sidebar = sidebarStackReads.get(registry);
+      if (sidebar) {
+        for (const read of sidebar.reads.values()) read.pending?.controller.abort();
+      }
+    }
   });
   epoch = counter;
   stackInputEpochs.set(registry, epoch);
@@ -819,6 +825,17 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
   read.pending = { epoch: startedEpoch, version, controller };
   const isCurrent = () => getDesktopOverlayStore() === overlay
     && startedEpoch === epoch?.value && version === navigationIndexVersion(registry, overlay, false);
+  // Large current inventories can make steady progress across several launch
+  // windows. Keep the stall timeout while that work is advancing.
+  const stall = setTimeout(() => {
+    navigationQueryLog.warn("sidebar stack refresh stalled", { backend });
+    controller.abort();
+  }, 30_000);
+  const checkGitDemand = () => {
+    if (controller.signal.aborted) return;
+    if (isCurrent()) stall.refresh();
+    else controller.abort();
+  };
   let ownerSnapshotStale = false;
   // Even candidate enumeration and reading attachments belong to the background refresh.
   void new Promise<void>((resolve) => setImmediate(resolve))
@@ -833,7 +850,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
         if (!row.stackMemberships) return row;
         const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
         return unadorned;
-      }), registry, PR_METADATA_PRIORITY.background, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), "sidebar");
+      }), registry, PR_METADATA_PRIORITY.background, controller.signal, "sidebar", { backend, checkGitDemand });
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
@@ -857,6 +874,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
         publishSidebarEnrichment(registry, changed);
       }
     }).finally(() => {
+      clearTimeout(stall);
       read.pending = undefined;
       const requestedAgain = read.requestedAgain;
       read.requestedAgain = false;
@@ -1096,6 +1114,7 @@ async function projectNavigationStacks(
   priority: number,
   signal: AbortSignal,
   source: StackCheckoutSource,
+  sidebar?: { backend: AppServerBackendScope; checkGitDemand: () => void },
 ): Promise<NavigationStackProjection> {
   const prKeys = new Set<string>();
   const repositories = new Set<string>();
@@ -1134,7 +1153,7 @@ async function projectNavigationStacks(
   ]));
   const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
-    new StackReadObservation(demand, { source }), async (row, attachmentDemand) => {
+    new StackReadObservation({ ...demand, checkGitDemand: sidebar?.checkGitDemand }, { source, backend: sidebar?.backend }), async (row, attachmentDemand) => {
       const prs = await registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand);
       validated.set(buildThreadIdentityKey(row.source, row.id), prs);
       return prs;

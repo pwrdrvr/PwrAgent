@@ -522,6 +522,8 @@ describe("desktop sidebar background stack Git reuse", () => {
   it.each([
     { invalidation: "owner event", label: "a newer owner event supersedes the active sidebar pass" },
     { invalidation: "owner overlay write", label: "a newer overlay version supersedes the active sidebar pass" },
+    { invalidation: "owner event alone", label: "an owner event arrives with no subsequent reader" },
+    { invalidation: "overlay alone", label: "the owner overlay changes with no subsequent reader" },
     { invalidation: "none", label: "an equivalent reader joins the active sidebar pass" },
   ] as const)("settles checkout verification when $label", async ({ invalidation }) => {
     const fixture = await createRealGitSidebarFixture(1);
@@ -588,13 +590,24 @@ describe("desktop sidebar background stack Git reuse", () => {
       expect(started).toBeGreaterThan(0);
 
       const before = fixture.overlayStore.readOwnerNavigationSourceVersion();
-      if (invalidation === "owner event") {
+      if (invalidation === "owner event" || invalidation === "owner event alone") {
         fixture.setParentTitle("Renamed");
         fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "Renamed" });
         expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).toBe(before);
-      } else if (invalidation === "owner overlay write") {
+      } else if (invalidation !== "none") {
         await fixture.overlayStore.markThreadSeen({ backend: "codex", threadId: "bound-parent", seenUpdatedAt: 2_000 });
         expect(fixture.overlayStore.readOwnerNavigationSourceVersion()).not.toBe(before);
+      }
+      if (invalidation === "owner event alone" || invalidation === "overlay alone") {
+        release.resolve();
+        await Promise.allSettled(passes);
+        expect(checkoutStarts()).toBe(started);
+        expect(passes).toHaveLength(2);
+        await dispatch();
+        await readSidebar();
+        await dispatch();
+        expect((await passes[2]!).stacks).toHaveLength(1);
+        return;
       }
       await readSidebar();
       onEnrichment = () => {

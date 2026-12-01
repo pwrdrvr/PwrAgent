@@ -2,6 +2,7 @@ import { execFile as execFileCallback, spawn } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
+import { sidebarCheckoutLaunchBudget, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
 import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
@@ -22,26 +23,39 @@ export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env)
   return await resolveRuntimeGitExecutable(env);
 }
 
+type GitOutput = { stdout: string; stderr: string };
+type ScheduleGit = (launch: () => Promise<GitOutput>) => Promise<GitOutput>;
+type GitCommandOptions = {
+  env?: NodeJS.ProcessEnv;
+  ownProcessTree?: boolean;
+  timeout?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+  input?: string;
+  /** Bind relative Git paths to the working directory chosen when the child starts. */
+  useProcessCwd?: boolean;
+  beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
+  purpose?: GitSubprocessPurpose;
+  stackCheckoutSource?: StackCheckoutSource;
+  stackCheckoutOperation?: StackCheckoutOperation;
+  sidebarObservation?: SidebarCheckoutObservation;
+  checkDemand?: () => void;
+};
+
 export async function runGitCommand(
-  cwd: string,
-  args: string[],
-  options: {
-    env?: NodeJS.ProcessEnv;
-    ownProcessTree?: boolean;
-    timeout?: number;
-    maxBuffer?: number;
-    signal?: AbortSignal;
-    input?: string;
-    /** Bind relative Git paths to the working directory chosen when the child starts. */
-    useProcessCwd?: boolean;
-    beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
-    purpose?: GitSubprocessPurpose;
-    stackCheckoutSource?: StackCheckoutSource;
-  } = {},
-): Promise<{
-  stdout: string;
-  stderr: string;
-}> {
+  cwd: string, args: string[], options: GitCommandOptions = {}, schedule?: ScheduleGit,
+): Promise<GitOutput> {
+  const launch = (started?: () => void) => {
+    const run = () => launchGitCommand(cwd, args, options, started);
+    return schedule ? schedule(run) : run();
+  };
+  if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
+    return await sidebarCheckoutLaunchBudget.run(options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation);
+  }
+  return await launch();
+}
+
+async function launchGitCommand(cwd: string, args: string[], options: GitCommandOptions, started?: () => void): Promise<GitOutput> {
   const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
     worktreeAdd: args[0] === "worktree" && args[1] === "add",
   });
@@ -50,6 +64,7 @@ export async function runGitCommand(
   // Admission must survive the executable resolver's asynchronous boundary.
   const admission = options.beforeSpawn?.(git, env);
   if (admission) await admission;
+  options.checkDemand?.();
   options.signal?.throwIfAborted();
   const gitArgs = options.useProcessCwd ? args : ["-C", cwd, ...args];
   const childCwd = options.useProcessCwd ? cwd : os.tmpdir();
@@ -75,7 +90,7 @@ export async function runGitCommand(
   let failed = true;
   try {
     if (options.ownProcessTree) {
-      const result = await runOwnedGitProcess({
+      const execution = runOwnedGitProcess({
         launch,
         cwd: childCwd,
         windowsJob: windowsJobLaunch,
@@ -84,6 +99,8 @@ export async function runGitCommand(
         signal: options.signal,
         timeout: options.timeout ?? 120_000,
       });
+      started?.();
+      const result = await execution;
       failed = false;
       return result;
     }
@@ -96,6 +113,7 @@ export async function runGitCommand(
       maxBuffer: options.maxBuffer ?? 1024 * 1024 * 10,
       signal: options.signal,
     });
+    started?.();
     // Git may exit before reading all revision exclusions. EPIPE is expected
     // then; other stdin failures must not become unhandled process errors.
     execution.child?.stdin?.on("error", () => undefined);

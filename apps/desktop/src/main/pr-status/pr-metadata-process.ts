@@ -19,6 +19,8 @@ export type PrMetadataDemand = {
   allowForgeLookup?: false;
   signal?: AbortSignal;
   priority?: () => number;
+  /** Cancel readers whose owner version changed silently before another Git start. */
+  checkGitDemand?: () => void;
 };
 
 type ProcessJob = {
@@ -151,16 +153,31 @@ export function runPrMetadataGit(
   cwd: string, args: string[], options: Parameters<typeof runGitCommand>[2],
   demand?: PrMetadataDemand, onAdmitted?: () => void,
 ): ReturnType<typeof runGitCommand> {
-  return runPrMetadataProcess(() => {
+  const launchOptions = demand?.signal ? {
+    ...options,
+    beforeSpawn: (executable: string, env: NodeJS.ProcessEnv) => {
+      demand.signal?.throwIfAborted();
+      return options?.beforeSpawn?.(executable, env);
+    },
+  } : options;
+  const schedule = (launch: () => ReturnType<typeof runGitCommand>) => runPrMetadataProcess(() => {
     onAdmitted?.();
-    return runGitCommand(cwd, args, demand?.signal ? {
-      ...options,
-      beforeSpawn: (executable, env) => {
-        demand.signal?.throwIfAborted();
-        options?.beforeSpawn?.(executable, env);
-      },
-    } : options);
+    return launch();
   }, demand);
+  // Wait for the shared launch allowance outside the subprocess pool. An
+  // open sidebar circuit must never occupy slots needed by selected work.
+  if (options?.stackCheckoutSource === "sidebar") {
+    return runGitCommand(cwd, args, {
+      ...launchOptions,
+      signal: options.signal ?? demand?.signal,
+      checkDemand: () => {
+        demand?.checkGitDemand?.();
+        demand?.signal?.throwIfAborted();
+        options.checkDemand?.();
+      },
+    }, schedule);
+  }
+  return schedule(() => runGitCommand(cwd, args, launchOptions));
 }
 
 /** A queued or running observation stays owned until its last reader leaves. */
@@ -173,6 +190,9 @@ export class SharedPrMetadataRead<T> {
   constructor(run: (demand: PrMetadataDemand) => Promise<T>) {
     this.result = Promise.resolve().then(() => run({
       signal: this.signal,
+      checkGitDemand: () => {
+        for (const reader of this.readers) reader.checkGitDemand?.();
+      },
       priority: () => {
         let priority = PR_METADATA_PRIORITY.background;
         for (const reader of this.readers) priority = Math.max(priority, reader.priority?.() ?? PR_METADATA_PRIORITY.background);
