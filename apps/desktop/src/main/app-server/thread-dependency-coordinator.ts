@@ -66,6 +66,13 @@ export type DependencyThreadSnapshot = {
   prs: { pr: PrSummary; fetchedAt: number }[];
 };
 
+type TerminalPrObservations = ReadonlyMap<string, DependencyThreadSnapshot["prs"][number]>;
+type DependencySignals = {
+  turnSignal?: { target: { backend: string; threadId: string }; turn: AppServerThreadTurnMetadata };
+  localFileObservation?: LocalFileObservation;
+  terminalPrs?: TerminalPrObservations;
+};
+
 /** The to-do card an operator delivery raises on the waiting thread. */
 export type DependencyTodoCard = {
   backend: AppServerBackendKind;
@@ -380,8 +387,8 @@ export class ThreadDependencyCoordinator {
       throw new Error("conditionIndex must be a prerequisite's position, from 0.");
     }
     const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
-    if (supervisoryWaitAlreadySatisfied(item, request.conditionIndex)) return;
-    if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active.");
+    if (isRepeatedSupervisoryReport(item, request.conditionIndex, note)) return;
+    if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active. The report was not recorded.");
     const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
     if (index === undefined) throw new Error("This wait has no prerequisite left to mark done.");
     const condition = item.conditions[index]!;
@@ -394,7 +401,7 @@ export class ThreadDependencyCoordinator {
         : [...item.evidence, marked],
     });
     if (!saved) {
-      if (supervisoryWaitAlreadySatisfied(this.options.store.get(request.backend, request.threadId, request.dependencyId), request.conditionIndex)) return;
+      if (isRepeatedSupervisoryReport(this.options.store.get(request.backend, request.threadId, request.dependencyId), request.conditionIndex, note)) return;
       throw new Error("This wait changed while it was being marked done. Try again.");
     }
     await this.evaluate(saved);
@@ -600,7 +607,7 @@ export class ThreadDependencyCoordinator {
       if (!observation) return;
       await this.serialize(async () => {
         const current = this.options.store.get(item.backend, item.threadId, item.id);
-        if (current && isPendingResourceCheckout(current)) await this.evaluate(current, undefined, observation);
+        if (current && isPendingResourceCheckout(current)) await this.evaluate(current, { localFileObservation: observation });
       });
     }));
   }
@@ -629,7 +636,7 @@ export class ThreadDependencyCoordinator {
       await this.serialize(async () => {
         const current = this.options.store.get(item.backend, item.threadId, item.id);
         if (current?.status === "ready" || (current?.status === "waiting" && observation)) {
-          await this.evaluate(current, undefined, observation);
+          await this.evaluate(current, { localFileObservation: observation });
         }
       });
     }));
@@ -704,7 +711,7 @@ export class ThreadDependencyCoordinator {
         if (item.conditions[0]?.when === "compaction_completed" && !turn && !consumerAvailable) continue;
         if (identity(item) === identity(target) || item.conditions.some((condition) =>
           isThreadDependencyLocalThreadCondition(condition) && identity(condition) === identity(target))) {
-          await this.evaluate(item, turn ? { target, turn } : undefined);
+          await this.evaluate(item, turn ? { turnSignal: { target, turn } } : undefined);
         }
       }
     });
@@ -781,7 +788,22 @@ export class ThreadDependencyCoordinator {
     });
   }
 
-  private async evaluate(item: ThreadDependency, signal?: { target: { backend: string; threadId: string }; turn: AppServerThreadTurnMetadata }, localFileObservation?: LocalFileObservation): Promise<void> {
+  /** Only owner-accepted terminal snapshots enter this path. An unrelated PR cannot bind an unnamed wait. */
+  handleTerminalPrObservations(terminalPrs: TerminalPrObservations): Promise<void> {
+    return this.serialize(async () => {
+      const matches = (condition: ThreadDependencyCondition, url: string | undefined) =>
+        condition.when === "pr_terminal" && url !== undefined && terminalPrs.has(this.canonicalizePrUrl(url));
+      for (const item of this.options.store.active()) {
+        if (item.evidence.some((entry) => matches(entry.condition, entry.prUrl))
+          || item.conditions.some((condition) => matches(condition, condition.prUrl))) {
+          await this.evaluate(item, { terminalPrs });
+        }
+      }
+    });
+  }
+
+  private async evaluate(item: ThreadDependency,
+    { turnSignal: signal, localFileObservation, terminalPrs }: DependencySignals = {}): Promise<void> {
     if (this.options.store.isConsumerArchived(item)) {
       for (const retired of this.options.store.retireForArchivedThread(item, this.now())) await this.options.changed(retired);
       return;
@@ -857,6 +879,14 @@ export class ThreadDependencyCoordinator {
         evidence.push(previous);
         continue;
       }
+      // Persisted PR evidence proves which attachment this wait followed before the event.
+      if (condition.when === "pr_terminal" && previous?.prUrl && terminalPrs) {
+        const captured = terminalPrs.get(this.canonicalizePrUrl(previous.prUrl));
+        if (captured) {
+          evidence.push(evaluateCondition(condition, { turns: [], prs: [captured] }, captured.fetchedAt, undefined, this.options.canonicalizePrUrl));
+          continue;
+        }
+      }
       // A merge build that reported is final: the wait is one-shot.
       if (condition.when === "merge_build" && previous && previous.state !== "waiting") {
         evidence.push(previous);
@@ -915,7 +945,7 @@ export class ThreadDependencyCoordinator {
             }),
           }
           : snapshot;
-        const observed = { ...evaluateCondition(prSelector, candidateSnapshot, this.now(), turn, this.options.canonicalizePrUrl), condition };
+        const observed = { ...evaluateCondition(prSelector, candidateSnapshot, this.now(), turn, this.options.canonicalizePrUrl, terminalPrs), condition };
         if (!observed.prUrl && previous?.prUrl) {
           observed.prUrl = previous.prUrl;
           observed.headSha = previous.headSha;
@@ -1129,12 +1159,12 @@ class LostDependencyClaim extends Error {}
 /** The slowest steady check cadence: an unchanged check is announced no more often. */
 const CI_RUN_ANNOUNCE_MS = 120_000;
 
-/** The same child's report can race its PR event, including across owners sharing the store. */
-function supervisoryWaitAlreadySatisfied(item: ThreadDependency | undefined, requestedIndex?: number): boolean {
-  return Boolean(item && item.status !== "cancelled" && item.status !== "dismissed"
-    && isChildReportOrTerminalPrWait(item)
-    && (requestedIndex === undefined || item.conditions[requestedIndex]?.when === "marked_done")
-    && item.evidence.some((entry) => entry.state === "satisfied"));
+/** A retry can acknowledge only a report whose note was actually saved. */
+function isRepeatedSupervisoryReport(item: ThreadDependency | undefined, requestedIndex: number | undefined, note: string): boolean {
+  if (!item || !isChildReportOrTerminalPrWait(item) || item.status === "cancelled" || item.status === "dismissed"
+    || (requestedIndex !== undefined && item.conditions[requestedIndex]?.when !== "marked_done")) return false;
+  return item.evidence.some((entry) => entry.condition.when === "marked_done" && entry.state === "satisfied"
+    && entry.reason === (note || "Marked done"));
 }
 
 function isPendingResourceCheckout(item: ThreadDependency): boolean {
@@ -1319,7 +1349,7 @@ export function isPrDependencyCondition(condition: Pick<ThreadDependencyConditio
 }
 
 export function evaluateCondition(condition: ThreadDependencyCondition, snapshot: DependencyThreadSnapshot, now: number, turn?: AppServerThreadTurnMetadata,
-  canonicalizePrUrl: (url: string) => string = (url) => url): ThreadDependencyEvidence {
+  canonicalizePrUrl: (url: string) => string = (url) => url, terminalPrs?: TerminalPrObservations): ThreadDependencyEvidence {
   const result = (state: ThreadDependencyEvidence["state"], reason: string, pr?: PrSummary): ThreadDependencyEvidence => ({
     condition, state, reason, observedAt: now,
     ...(pr ? { prUrl: pr.url, headSha: pr.headSha } : {}),
@@ -1333,7 +1363,9 @@ export function evaluateCondition(condition: ThreadDependencyCondition, snapshot
   const wantedUrl = condition.prUrl && canonicalizePrUrl(condition.prUrl);
   const matches = wantedUrl ? snapshot.prs.filter(({ pr }) => canonicalizePrUrl(pr.url) === wantedUrl) : snapshot.prs;
   if (matches.length !== 1) return result("waiting", matches.length > 1 ? "Choose a PR URL; the prerequisite has multiple PRs" : "Waiting for a primary-workspace PR");
-  const { pr, fetchedAt } = matches[0]!;
+  const attachment = matches[0]!;
+  const captured = condition.when === "pr_terminal" ? terminalPrs?.get(canonicalizePrUrl(attachment.pr.url)) : undefined;
+  const { pr, fetchedAt } = captured ?? attachment;
   const merged = pr.lifecycleState === "merged" || pr.state === "merged";
   if (condition.when === "ci_passed" && !merged
     && (!pr.headSha || now - fetchedAt > CURRENT_STATUS_MAX_AGE_MS || fetchedAt > now)) return result("waiting", "Waiting for fresh CI status for the current head", pr);

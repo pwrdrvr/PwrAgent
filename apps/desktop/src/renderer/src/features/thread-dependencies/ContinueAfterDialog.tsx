@@ -934,7 +934,7 @@ function DependencyCard(props: {
           const state = evidence?.state ?? "waiting";
           // A marked-done prerequisite shows what finished, and a CI run what
           // it reached; others, why they wait.
-          const reason = evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build") ? evidence.reason : undefined;
+          const reason = evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal") ? evidence.reason : undefined;
           // A waiting CI run carries its owner's latest check, in memory.
           const run = state === "waiting" ? evidence?.ciRun : undefined;
           const build = state === "waiting" ? evidence?.mergeBuild : undefined;

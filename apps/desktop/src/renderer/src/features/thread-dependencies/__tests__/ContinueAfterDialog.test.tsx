@@ -321,6 +321,15 @@ describe("Continue After dialog", () => {
     expect(screen.queryByText(/^foundation$/)).not.toBeInTheDocument();
   });
 
+  it("shows the stored terminal PR outcome in history", async () => {
+    const condition = { backend: "codex", threadId: "child", when: "pr_terminal" } as const;
+    const delivered: ThreadDependency = { ...dependency, status: "delivered", outcome: "success", conditions: [condition],
+      evidence: [{ condition, state: "satisfied", reason: "PR closed without merging", observedAt: 1 }] };
+    renderDialog(searchingApi(vi.fn(async () => ({ dependencies: [delivered] }))));
+    fireEvent.click(await screen.findByRole("button", { name: "History (1)" }));
+    expect(screen.getByText("PR closed without merging")).toBeInTheDocument();
+  });
+
   it("keeps finished registrations under a collapsed history", async () => {
     const delivered: ThreadDependency = { ...dependency, id: "old", status: "delivered", outcome: "failure" };
     const api = { manageThreadDependencies: vi.fn(async () => ({ dependencies: [delivered] })) } as unknown as DesktopApi;

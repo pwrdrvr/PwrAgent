@@ -68,6 +68,16 @@ while the child still owes measurements. Either event wakes the parent once.
 }
 ```
 
+In the handoff, ask the child to publish its explicit completion report before
+listing its dependents and marking their waits done. After registration,
+if the returned wait is still waiting, read the child's
+latest report once. A fast child may have finished before it could see a
+dependent. If it explicitly reported completion of the assigned work, call
+`mark_done` on the returned parent dependency with a summary of that report.
+An idle turn, partial findings, or a blocked measurement leaves the wait
+open for a later signal. If the wait already fired, its continuation owns
+the reassessment.
+
 If several primary-workspace PRs are eligible, specify the relevant `prUrl`
 on `pr_terminal`. With no URL, the first unambiguous PR is followed through
 head changes. Use `marked_done` alone for an explicit sign-off, and

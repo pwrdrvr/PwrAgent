@@ -146,7 +146,9 @@ never marks it done. A peer's thread can only be `marked_done`; turn and PR
 milestones stay on the waiting thread's own instance.
 
 When supervising a local child investigation, register `mode: "any"` with
-`marked_done` and `pr_terminal` on that child. Ask the parent to read the
+`marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report
+the child made before the wait existed. Record it with `mark_done` if the
+wait is still waiting. Ask the parent to read the
 child's report and verify outstanding work. One registration admits one
 reassessment whether the child reports first or its PR ends first. A strict
 sign-off stays on a separate `marked_done` wait, with its own merge hold if

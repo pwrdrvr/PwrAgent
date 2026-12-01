@@ -777,11 +777,16 @@ describe("supervising a local investigation", () => {
     if (winner === "report") await report(agent, wait!.id); // A report needs no PR.
     const lifecycleState = winner === "closed" ? "closed" : "merged";
     observe(pr({ lifecycleState, state: lifecycleState }));
-    await Promise.all([agent.handleThreadEvent(child), report(agent, wait!.id)]);
+    const terminalEvent = agent.handleThreadEvent(child);
+    const lateReport = report(agent, wait!.id);
+    if (winner === "report") await lateReport;
+    else await expect(lateReport).rejects.toThrow("report was not recorded");
+    await terminalEvent;
     const restarted = coordinator();
     await restarted.handlePrEvent(pr().url);
     await restarted.reconcile();
-    await report(restarted, wait!.id);
+    if (winner === "report") await report(restarted, wait!.id);
+    else await expect(report(restarted, wait!.id)).rejects.toThrow("report was not recorded");
     expect(submit).toHaveBeenCalledTimes(1);
     const item = store.get(parent.backend, parent.threadId, wait!.id)!;
     const signal = item.evidence.filter((entry) => entry.state === "satisfied");
@@ -820,6 +825,16 @@ describe("supervising a local investigation", () => {
     expect(store.get(parent.backend, parent.threadId, hold!.id)).toMatchObject({ status: "waiting", holdMerge: true });
   });
 
+  it("uses an observed closure only for an attached PR, even when a wait names its URL", async () => {
+    observe(pr());
+    const other = pr({ number: 2, url: "https://github.com/example/fixture/pull/2", lifecycleState: "closed" });
+    const agent = coordinator();
+    const { dependencies: [wait] } = await create(agent, [child, { ...terminal, prUrl: other.url }], { mode: "any" });
+    await agent.handleTerminalPrObservations(new Map([[other.url, { pr: other, fetchedAt: now }]]));
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.status).toBe("waiting");
+    expect(submit).not.toHaveBeenCalled();
+  });
+
   it("admits a single turn when another owner observes the merge during report publication", async () => {
     const savedReport = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
@@ -845,7 +860,7 @@ describe("supervising a local investigation", () => {
   });
 
   it("matches the first eligible signal across attachment changes, dispatch holds and restarts", async () => {
-    const commands = fc.array(fc.constantFrom("attach", "ambiguous", "detach", "merge", "close", "report", "hold", "release", "restart"),
+    const commands = fc.array(fc.constantFrom("attach", "ambiguous", "detach", "merge", "close", "closeReopen", "report", "hold", "release", "restart"),
       { minLength: 2, maxLength: 20, size: "max" });
     let run = 0;
     await fc.assert(fc.asyncProperty(commands, async (operations) => {
@@ -860,11 +875,17 @@ describe("supervising a local investigation", () => {
       let bound = false;
       let ready = false;
       let delivered = false;
+      let reported = false;
       const unrelated = pr({ url: "https://github.com/example/fixture/pull/2", number: 2, lifecycleState: "merged" });
       for (const op of operations) {
         if (op === "report") {
-          ready = true;
-          await agent.manage({ ...parent, threadId, action: "mark_done", dependencyId: wait!.id });
+          const result = agent.manage({ ...parent, threadId, action: "mark_done", dependencyId: wait!.id });
+          if (delivered && !reported) await expect(result).rejects.toThrow("report was not recorded");
+          else {
+            await result;
+            reported = true;
+            ready = true;
+          }
         } else if (op === "restart") {
           agent = owner();
           await agent.reconcile();
@@ -874,6 +895,13 @@ describe("supervising a local investigation", () => {
           if (op === "detach") observe();
           if (op === "attach") { bound = true; observe(pr()); }
           if (op === "ambiguous") observe(pr(), unrelated);
+          if (op === "closeReopen") {
+            const closed = pr({ state: "closed", lifecycleState: "closed" });
+            const captured = agent.handleTerminalPrObservations(new Map([[closed.url, { pr: closed, fetchedAt: now }]]));
+            observe(pr(), unrelated);
+            ready ||= bound;
+            await captured;
+          }
           if (op === "merge" || op === "close") {
             const state = op === "merge" ? "merged" : "closed";
             // Before binding, these two candidates are ambiguous. Once bound,
@@ -888,6 +916,28 @@ describe("supervising a local investigation", () => {
       }
       if (!delivered) store.cancel("codex", threadId, wait!.id, now);
     }), { numRuns: 5 });
+  });
+
+  it("delivers a report note submitted after PR closure while admission is held", async () => {
+    let allowed = false;
+    const agent = coordinator(store, undefined, { canDispatch: () => allowed });
+    observe(pr());
+    const { dependencies: [wait] } = await register(agent);
+    observe(pr({ lifecycleState: "closed" }));
+    await agent.handlePrEvent(pr().url);
+    const { writes } = await measureSqliteWrites(async () => {
+      await report(agent, wait!.id);
+      await report(agent, wait!.id);
+    });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-held-report", writes,
+      note: "Save one report received before admission; replaying the same note writes nothing." });
+    allowed = true;
+    await agent.handleThreadEvent(child);
+    expect(submit).toHaveBeenCalledTimes(1);
+    const input = (submit.mock.calls[0]![0] as unknown as { input: { text: string }[] }).input[0]!.text;
+    expect(input).toContain("Investigation complete");
+    expect(input).toContain("PR closed without merging");
+    await expect(agent.manage({ ...parent, action: "mark_done", dependencyId: wait!.id, note: "A different note" })).rejects.toThrow();
   });
 
   it("remembers a close while delivery is held even if the PR reopens", async () => {
