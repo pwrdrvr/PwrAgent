@@ -4786,16 +4786,26 @@ class DesktopAppServerService {
         if (urls.length) {
           for (const url of urls) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent explicit forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            const parsedRef = parsePrRefFromUrl(url);
+            const parsedRepo = parsedRef ? undefined : repositoryFromPr(url);
+            const bucketKey = parsedRef
+              ? forgeHostBucketKey(parsedRef.kind, parsedRef.host)
+              : parsedRepo
+                ? forgeHostBucketKey(parsedRepo.provider, parsedRepo.host)
+                : undefined;
+            if (!this.takePrPollingToken("Agent explicit forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
             const pr = await fetcher.fetchPullRequestByUrl({ cwd: directories[0] ?? os.homedir(), url, onProviderFailure: () => { failed = true; } });
             this.learnPullRequestRepository(url, pr);
             if (!pr) failed = true;
             else results.push(pr);
           }
         } else {
+          const branchBucketKeys = [...new Set(repositories.map((r) => forgeHostBucketKey(r.provider, r.host)))];
           for (const cwd of directories) {
             context.signal?.throwIfAborted();
-            if (!this.takePrPollingToken("Agent branch forge refresh")) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            for (const bucketKey of branchBucketKeys.length ? branchBucketKeys : [undefined]) {
+              if (!this.takePrPollingToken("Agent branch forge refresh", [], [], 0, bucketKey)) throw new ForgeReadError("rate_limited", "The shared PR refresh budget is exhausted.");
+            }
             results.push(...await fetcher.fetchAllPullRequestsForBranch({ allowPrimed: false, providers: [...new Set(repositories.map((r) => r.provider))], cwd, branch: request.branch ?? thread.observedGitBranch ?? thread.gitBranch ?? "HEAD", onProviderFailure: () => { failed = true; } }));
           }
         }
@@ -6376,7 +6386,9 @@ class DesktopAppServerService {
     if (known && (known.org !== requested.org || known.repo !== requested.repo)) {
       return known;
     }
-    if (!this.takePrPollingToken("Agent PR attach")) return undefined;
+    const requestedKind = requested.kind ?? getForgeHostRegistry().resolveHostKind(requested.provider) ?? "github";
+    const attachBucketKey = forgeHostBucketKey(requestedKind, requested.provider);
+    if (!this.takePrPollingToken("Agent PR attach", [], [], 0, attachBucketKey)) return undefined;
     const pr = await this.getPrFetcher().fetchPullRequestByUrl({
       cwd: params.cwd ?? os.homedir(),
       url: params.url,
@@ -8074,12 +8086,23 @@ class DesktopAppServerService {
     if (refsByPrKey.size === 0) {
       return new Set();
     }
-    if (!this.takePrPollingToken("recovery refresh")) {
+    const refsByBucket = new Map<string, Array<[string, ForgePrRef]>>();
+    for (const entry of refsByPrKey.entries()) {
+      const bucketKey = forgeHostBucketKey(entry[1].kind, entry[1].host);
+      const list = refsByBucket.get(bucketKey);
+      if (list) list.push(entry);
+      else refsByBucket.set(bucketKey, [entry]);
+    }
+    const admittedRefs: ForgePrRef[] = [];
+    for (const [bucketKey, entries] of refsByBucket) {
+      if (this.takePrPollingToken("recovery refresh", entries.map(([prKey]) => prKey), [], 0, bucketKey)) {
+        admittedRefs.push(...entries.map(([, ref]) => ref));
+      }
+    }
+    if (admittedRefs.length === 0) {
       throw new Error("PR status refresh budget is temporarily exhausted");
     }
-    const refreshed = await this.fetchForgePullRequests(
-      [...refsByPrKey.values()],
-    );
+    const refreshed = await this.fetchForgePullRequests(admittedRefs);
     if (refreshed.length > 0) {
       await this.applyPolledPrStatuses(
         refreshed,

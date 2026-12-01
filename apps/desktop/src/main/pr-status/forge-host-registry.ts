@@ -34,7 +34,8 @@ const defaultRunCli: RunCli = async (command, args, env) => {
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 };
 
-function cleanGhEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+/** Strip gh host and token env vars so subprocess calls never leak another host's token. */
+export function cleanGhAuthEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const clean = buildPwrAgentChildProcessEnv(env);
   for (const key of Object.keys(clean)) {
     if ([
@@ -89,6 +90,7 @@ export function parseGhAllHostsStatus(stdout: string): DiscoveredForgeHost[] {
         if (scopes?.length) activeScopes = scopes;
       }
     }
+    if (accounts.size === 0) continue;
     const scopes = activeScopes ?? firstScopes;
     hosts.push({
       kind: "github",
@@ -136,14 +138,37 @@ export function parseGlabAllHostsStatus(text: string): DiscoveredForgeHost[] {
   return [...byHost.values()];
 }
 
+async function runGhStatusStdout(
+  runCli: RunCli,
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  try {
+    return (await runCli(command, args, env)).stdout;
+  } catch (error) {
+    // gh auth status --json hosts exits 1 whenever ANY single host fails auth
+    // or network reachability (e.g. a VPN-only GHE host), while still writing
+    // the full JSON host map to stdout.
+    const err = error as { stdout?: unknown; killed?: boolean };
+    if (!err.killed && typeof err.stdout === "string" && err.stdout.trim()) {
+      return err.stdout;
+    }
+    return undefined;
+  }
+}
+
 export async function discoverGhHosts(options: {
   configuredCommand?: string;
   env?: NodeJS.ProcessEnv;
   runCli?: RunCli;
+  discover?: () => Promise<Awaited<ReturnType<typeof discoverGhCommands>>>;
 } = {}): Promise<ForgeHostDiscoverySnapshot> {
   const env = options.env ?? process.env;
   const runCli = options.runCli ?? defaultRunCli;
-  const discovery = await discoverGhCommands({ configuredCommand: options.configuredCommand });
+  const discovery = options.discover
+    ? await options.discover()
+    : await discoverGhCommands({ configuredCommand: options.configuredCommand });
   const command = discovery.selectedCommand;
   if (!command) return { state: "missing", hosts: [] };
   const version = discovery.candidates.find((candidate) => candidate.selected)?.version;
@@ -152,40 +177,61 @@ export async function discoverGhHosts(options: {
     return { state: "upgrade", hosts: [] };
   }
 
-  const clean = cleanGhEnv(env);
+  const clean = cleanGhAuthEnv(env);
+  const stdout = await runGhStatusStdout(runCli, command, ["auth", "status", "--json", "hosts"], clean);
+  if (stdout === undefined) {
+    return { state: "unavailable", hosts: [] };
+  }
+  let hosts: DiscoveredForgeHost[];
   try {
-    const { stdout } = await runCli(command, ["auth", "status", "--json", "hosts"], clean);
-    const hosts = parseGhAllHostsStatus(stdout);
-
-    // Account for environment-provided tokens for github.com, *.ghe.com, or GH_HOST.
-    const envHost = canonicalForgeHost(env.GH_HOST);
-    if (envHost && envHost !== FORGE_PRODUCTS.github.saasHost) {
-      const tokenNames = isGithubCloudTenancyHost(envHost) ? SAAS_TOKEN_NAMES : ENTERPRISE_TOKEN_NAMES;
-      const tokenName = tokenNames.find((key) => env[key]?.trim());
-      if (tokenName) {
-        const stored = hosts.find((entry) => entry.host === envHost);
-        const scoped = await runCli(command, ["auth", "status", "--json", "hosts", "--hostname", envHost], {
-          ...clean,
-          GH_HOST: envHost,
-          [tokenName]: env[tokenName]!.trim(),
-        }).then(({ stdout: scopedOut }) => parseGhAllHostsStatus(scopedOut)).catch(() => []);
-        const override = scoped.find((entry) => entry.host === envHost);
-        const merged: DiscoveredForgeHost = {
-          kind: "github",
-          host: envHost,
-          accounts: stored?.accounts ?? [],
-          ...(override?.activeLogin ? { activeLogin: override.activeLogin } : {}),
-          ...(override?.scopes?.length ? { scopes: override.scopes } : stored?.scopes?.length ? { scopes: stored.scopes } : {}),
-          environmentToken: tokenName,
-        };
-        if (stored) hosts[hosts.indexOf(stored)] = merged;
-        else hosts.push(merged);
-      }
-    }
-    return { state: "ready", hosts };
+    hosts = parseGhAllHostsStatus(stdout);
   } catch {
     return { state: "unavailable", hosts: [] };
   }
+
+  // Account for environment-provided tokens for github.com, *.ghe.com, or GH_HOST.
+  const saasHost = FORGE_PRODUCTS.github.saasHost;
+  const envHost = canonicalForgeHost(env.GH_HOST);
+  const targetHost = envHost ?? saasHost;
+  const tokenNames = targetHost === saasHost || isGithubCloudTenancyHost(targetHost)
+    ? SAAS_TOKEN_NAMES
+    : ENTERPRISE_TOKEN_NAMES;
+  const tokenName = tokenNames.find((key) => env[key]?.trim());
+  if (tokenName) {
+    const stored = hosts.find((entry) => entry.host === targetHost);
+    const scopedOut = await runGhStatusStdout(
+      runCli,
+      command,
+      ["auth", "status", "--json", "hosts", "--hostname", targetHost],
+      {
+        ...clean,
+        ...(targetHost !== saasHost ? { GH_HOST: targetHost } : {}),
+        [tokenName]: env[tokenName]!.trim(),
+      },
+    );
+    let scoped: DiscoveredForgeHost[] = [];
+    if (scopedOut) {
+      try {
+        scoped = parseGhAllHostsStatus(scopedOut);
+      } catch {
+        scoped = [];
+      }
+    }
+    const override = scoped.find((entry) => entry.host === targetHost);
+    if (override || stored) {
+      const merged: DiscoveredForgeHost = {
+        kind: "github",
+        host: targetHost,
+        accounts: stored?.accounts ?? override?.accounts ?? [],
+        ...(override?.activeLogin ? { activeLogin: override.activeLogin } : stored?.activeLogin ? { activeLogin: stored.activeLogin } : {}),
+        ...(override?.scopes?.length ? { scopes: override.scopes } : stored?.scopes?.length ? { scopes: stored.scopes } : {}),
+        environmentToken: tokenName,
+      };
+      if (stored) hosts[hosts.indexOf(stored)] = merged;
+      else hosts.push(merged);
+    }
+  }
+  return { state: "ready", hosts };
 }
 
 export async function discoverGlabHosts(options: {

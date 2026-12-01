@@ -15,6 +15,7 @@ import { ForgeReadError, repositoryUrl, type ForgeReadArgs, type ForgeReadOperat
 import { FORGE_ARTIFACT_MAX_BYTES, FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
 import { saveForgeArtifact } from "./forge-artifact-download";
 import { ForgeRequestQueueFull, ForgeRequestSlots } from "./forge-request-slots";
+import { getForgeHostRegistry } from "./forge-host-registry";
 import { ForgeHostTokenBuckets } from "./pr-status-token-bucket";
 
 type Payload = Record<string, unknown>;
@@ -119,7 +120,7 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 }
 
 export class ForgeCiClient {
-  private readonly slots = new ForgeRequestSlots(3);
+  private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
   private readonly cooldowns = new Map<string, number>();
   private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
   constructor(private readonly options: {
@@ -130,6 +131,15 @@ export class ForgeCiClient {
     fetch?: typeof fetch;
     githubToken?: (host: string) => Promise<string | null>;
   }) {}
+
+  private slotsFor(key: string): ForgeRequestSlots {
+    let slots = this.slotsByHost.get(key);
+    if (!slots) {
+      slots = new ForgeRequestSlots(3);
+      this.slotsByHost.set(key, slots);
+    }
+    return slots;
+  }
 
   async execute(
     operation: Exclude<ForgeReadOperation, "get_forge_status">,
@@ -299,10 +309,10 @@ export class ForgeCiClient {
   ): Promise<T> {
     signal?.throwIfAborted();
     const key = forgeHostBucketKey(r.provider, r.host);
-    this.assertAvailable(r.provider, key);
+    this.assertAvailable(r.provider, r.host, key);
     try {
-      return await this.slots.run(signal, async () => {
-        this.assertAvailable(r.provider, key);
+      return await this.slotsFor(key).run(signal, async () => {
+        this.assertAvailable(r.provider, r.host, key);
         // GitLab's existing transport owns its own admission token.
         if (r.provider === "github") {
           const reserved = source === "operator_merge_preflight" && this.operatorMergePreflightBudgets.tryTake(key);
@@ -324,8 +334,11 @@ export class ForgeCiClient {
     }
   }
 
-  private assertAvailable(provider: ForgeRepository["provider"], key: string): void {
+  private assertAvailable(provider: ForgeRepository["provider"], host: string, key: string): void {
     if (!this.options.enabled(provider)) throw new ForgeReadError("provider_disabled", `${provider} is disabled in Settings → Git.`);
+    if (!getForgeHostRegistry().isHostEnabled(provider, host)) {
+      throw new ForgeReadError("provider_disabled", `${host} is disabled in Settings → Git.`);
+    }
     const retryAt = this.cooldowns.get(key) ?? 0;
     if (retryAt > Date.now()) throw new ForgeReadError("rate_limited", `Provider cooldown is active; retry after ${new Date(retryAt).toISOString()}.`);
   }

@@ -6,8 +6,16 @@ import { GhToolSection } from "../CommandToolsSettings";
 function makeSnapshot(overrides: {
   ghHostSelection?: "all" | "selected";
   ghAllowedHosts?: string[];
+  githubEnterpriseHosts?: string[];
 } = {}): DesktopSettingsSnapshot {
   return {
+    git: {
+      githubEnterpriseHosts: {
+        value: overrides.githubEnterpriseHosts ?? [],
+        source: overrides.githubEnterpriseHosts ? "config" : "default",
+        revision: "rev-1",
+      },
+    },
     applications: {
       editors: [],
       terminals: [],
@@ -112,6 +120,55 @@ describe("GhToolSection discovered hosts", () => {
       expect(onSaveHostSelection).toHaveBeenCalledWith({
         hostSelection: "selected",
         allowedHosts: ["github.com", "acme.ghe.com"],
+      });
+    });
+  });
+
+  it("includes saved git.github_enterprise_hosts when materializing allowedHosts on opt-out", async () => {
+    const onSaveHostSelection = vi.fn().mockResolvedValue(undefined);
+    const desktopApi = {
+      getGhStatus: vi.fn().mockResolvedValue({
+        installed: true,
+        loggedIn: true,
+        account: "huntharo",
+        scopes: ["repo"],
+        discovery: makeSnapshot().applications.gh.discovery,
+      }),
+      discoverForgeHosts: vi.fn().mockResolvedValue({
+        state: "ready",
+        hosts: [
+          { kind: "github", host: "github.com", accounts: ["huntharo"], activeLogin: "huntharo" },
+          { kind: "github", host: "acme.ghe.com", accounts: ["harold"], activeLogin: "harold" },
+        ],
+      }),
+    };
+
+    render(
+      <GhToolSection
+        provider="github"
+        desktopApi={desktopApi as never}
+        saving={false}
+        snapshot={makeSnapshot({ githubEnterpriseHosts: ["saved-ghe.corp.net"] })}
+        onSaveEnabled={vi.fn().mockResolvedValue(undefined)}
+        onSaveGhPath={vi.fn().mockResolvedValue(undefined)}
+        onSaveHostSelection={onSaveHostSelection}
+      />,
+    );
+
+    const savedRowSwitch = await screen.findByRole<HTMLInputElement>("switch", {
+      name: "Check pull request status on saved-ghe.corp.net",
+    });
+    expect(savedRowSwitch.checked).toBe(true);
+
+    const acmeSwitch = screen.getByRole<HTMLInputElement>("switch", {
+      name: "Check pull request status on acme.ghe.com",
+    });
+    fireEvent.click(acmeSwitch);
+
+    await waitFor(() => {
+      expect(onSaveHostSelection).toHaveBeenCalledWith({
+        hostSelection: "selected",
+        allowedHosts: ["github.com", "saved-ghe.corp.net"],
       });
     });
   });

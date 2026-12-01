@@ -496,9 +496,9 @@ export function GhToolSection(props: {
     void load(false);
   }, [load]);
 
-  const extraKnownHosts = provider === "gitlab" && hostSetting?.value.trim()
-    ? [hostSetting.value.trim()]
-    : [];
+  const extraKnownHosts = provider === "gitlab"
+    ? (hostSetting?.value.trim() ? [hostSetting.value.trim()] : [])
+    : (props.snapshot.git?.githubEnterpriseHosts?.value ?? []);
   const hostRows = resolveForgeHostRows({
     kind: provider,
     config: { mode: hostSelectionMode, allowedHosts },

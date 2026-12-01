@@ -19,7 +19,7 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { getForgeHostRegistry } from "./forge-host-registry";
+import { cleanGhAuthEnv, getForgeHostRegistry } from "./forge-host-registry";
 import {
   deriveChipStateFromRollup,
   deriveLifecycleState,
@@ -109,7 +109,7 @@ export async function readGithubAuthToken(
   host: string,
   run: GhAuthTokenRunner = async (executable, args) =>
     await execFileAsync(executable, args, {
-      env: buildPwrAgentChildProcessEnv(process.env),
+      env: cleanGhAuthEnv(process.env),
       timeout: 10_000,
       encoding: "utf8",
     }),
@@ -1047,7 +1047,7 @@ export type GithubAuthenticationFailureEvent = {
 };
 
 type HostClientState = {
-  tokenCache?: { token: string; fetchedAt: number };
+  tokenCache?: { token: string; fetchedAt: number; account?: string };
   consecutiveRetryableFailures: number;
   failureBackoffUntil: number;
   reconnectBypassAvailable: boolean;
@@ -1854,29 +1854,44 @@ export class GithubGraphqlPrClient {
     if (this.getTokenOverride) {
       return await this.getTokenOverride(canonicalHost);
     }
+    const pinnedLogin = canonicalHost !== "github.com"
+      ? (() => {
+          try {
+            return getDesktopSettingsService().resolveGithubEnterpriseAccount(canonicalHost);
+          } catch {
+            return undefined;
+          }
+        })()
+      : undefined;
     const state = this.stateForHost(canonicalHost);
     if (
       state.tokenCache
+      && state.tokenCache.account === pinnedLogin
       && this.now() - state.tokenCache.fetchedAt < TOKEN_TTL_MS
     ) {
       return state.tokenCache.token;
     }
 
-    // Environment tokens are scoped strictly by host class so a github.com
-    // token is never sent to a private GHE host or vice versa.
-    if (canonicalHost === "github.com") {
-      const envToken = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
-      if (envToken) {
-        state.tokenCache = { token: envToken, fetchedAt: this.now() };
-        return envToken;
-      }
-    } else if (canonicalForgeHost(process.env.GH_HOST) === canonicalHost) {
-      const envToken = isGithubCloudTenancyHost(canonicalHost)
-        ? (process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim())
-        : (process.env.GH_ENTERPRISE_TOKEN?.trim() || process.env.GITHUB_ENTERPRISE_TOKEN?.trim());
-      if (envToken) {
-        state.tokenCache = { token: envToken, fetchedAt: this.now() };
-        return envToken;
+    // A pinned enterprise login suppresses all environment credentials and
+    // unpinned fallback (matching readEnterpriseGithubToken).
+    if (pinnedLogin === undefined) {
+      // Environment tokens are scoped strictly by host class so a github.com
+      // token is never sent to a private GHE host or vice versa.
+      const envHost = canonicalForgeHost(process.env.GH_HOST);
+      if (canonicalHost === "github.com" && (!envHost || envHost === "github.com")) {
+        const envToken = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
+        if (envToken) {
+          state.tokenCache = { token: envToken, fetchedAt: this.now(), account: undefined };
+          return envToken;
+        }
+      } else if (canonicalHost !== "github.com" && envHost === canonicalHost) {
+        const envToken = isGithubCloudTenancyHost(canonicalHost)
+          ? (process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim())
+          : (process.env.GH_ENTERPRISE_TOKEN?.trim() || process.env.GITHUB_ENTERPRISE_TOKEN?.trim());
+        if (envToken) {
+          state.tokenCache = { token: envToken, fetchedAt: this.now(), account: undefined };
+          return envToken;
+        }
       }
     }
 
@@ -1890,31 +1905,33 @@ export class GithubGraphqlPrClient {
         this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
         return null;
       }
-      const pinnedLogin = canonicalHost !== "github.com"
-        ? (() => {
-            try {
-              return getDesktopSettingsService().resolveGithubEnterpriseAccount(canonicalHost);
-            } catch {
-              return undefined;
-            }
-          })()
-        : undefined;
+      const cleanEnv = cleanGhAuthEnv(process.env);
       let token: string | null = null;
-      if (pinnedLogin && isGithubEnterpriseLogin(pinnedLogin)) {
+      if (pinnedLogin !== undefined) {
+        if (!isGithubEnterpriseLogin(pinnedLogin)) {
+          this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
+          return null;
+        }
         const output = await execFileAsync(
           command,
           ["auth", "token", "--hostname", canonicalHost, "--user", pinnedLogin],
-          { env: buildPwrAgentChildProcessEnv(process.env), timeout: 10_000, encoding: "utf8" },
+          { env: cleanEnv, timeout: 10_000, encoding: "utf8" },
         ).catch(() => undefined);
         token = output?.stdout.trim() || null;
       } else {
-        token = await readGithubAuthToken(command, canonicalHost);
+        token = await readGithubAuthToken(command, canonicalHost, async (executable, args) =>
+          await execFileAsync(executable, args, {
+            env: cleanEnv,
+            timeout: 10_000,
+            encoding: "utf8",
+          }),
+        );
       }
       if (!token) {
         this.onAuthenticationFailure?.({ host: canonicalHost, reason: "token-unavailable" });
         return null;
       }
-      state.tokenCache = { token, fetchedAt: this.now() };
+      state.tokenCache = { token, fetchedAt: this.now(), account: pinnedLogin };
       return token;
     } catch (error) {
       // gh missing, or not logged in. The poller simply idles.
