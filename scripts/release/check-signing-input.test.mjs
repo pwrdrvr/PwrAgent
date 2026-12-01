@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
@@ -22,11 +22,11 @@ const checkerModule = new URL("./check-signing-input.mjs", import.meta.url);
 const materializerModule = new URL("./materialize-signing-input.mjs", import.meta.url);
 const archiveVerifierModule = new URL("./verify-signing-input-archive.mjs", import.meta.url);
 
-function check(code) {
+function check(code, env = process.env) {
   return spawnSync(process.execPath, [
     "--experimental-vm-modules", "--input-type=module", "-e",
     `import { checkPlatformRuntimeClosure, checkSigningInput, checkPlatformSigningInput, signingInputPaths } from ${JSON.stringify(checkerModule.href)};\n${code}`,
-  ], { encoding: "utf8" });
+  ], { encoding: "utf8", env });
 }
 
 function copyWindowsSigningInputSources(input, paths) {
@@ -252,7 +252,7 @@ function writeMacosPnpmFixture(input, paths, platform) {
   );
   writeFileSync(
     join(pnpm, ablEntry, "node_modules/app-builder-lib/index.js"),
-    "module.exports = {};\n",
+    'module.exports = require("js-yaml");\n',
   );
   mkdirSync(join(pnpm, yamlEntry, "node_modules/js-yaml"), { recursive: true });
   writeFileSync(
@@ -298,6 +298,7 @@ function writeMacosPnpmFixture(input, paths, platform) {
     `../../../node_modules/.pnpm/${electronEntry}/node_modules/electron`,
     join(input, "apps/desktop/node_modules/electron"),
   );
+  return [asarEntry, yamlEntry].map((entry) => join(pnpm, entry, "node_modules"));
 }
 
 it.skipIf(process.platform === "win32").each(["macos-x64", "macos-arm64"])(
@@ -311,7 +312,8 @@ it.skipIf(process.platform === "win32").each(["macos-x64", "macos-arm64"])(
     try {
       const input = join(temp, "input");
       const materialized = join(temp, "materialized");
-      writeMacosPnpmFixture(input, paths, platform);
+      const ambientPaths = writeMacosPnpmFixture(input, paths, platform);
+      const ambientEnv = { ...process.env, NODE_PATH: ambientPaths.join(delimiter) };
 
       const copied = spawnSync(process.execPath, [
         "--experimental-vm-modules", "--input-type=module", "-e",
@@ -349,10 +351,19 @@ await verifySigningInputArchive(${target}, ${JSON.stringify(archive)}, signingIn
 
       const stagedAsar = join(materialized, "apps/desktop/node_modules/@electron/asar");
       rmSync(stagedAsar);
-      const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`);
-      expect(missing.status).toBe(1);
+      const missing = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
+      expect(missing.status, missing.stderr).toBe(1);
       expect(missing.stderr).toContain("cannot load @electron/asar");
+      expect(missing.stderr).toContain("@electron/asar resolves outside the signing input");
       symlinkSync("../../../../node_modules/.pnpm/@electron+asar@4.3.2/node_modules/@electron/asar", stagedAsar);
+
+      const stagedYaml = join(materialized, "node_modules/.pnpm/app-builder-lib@26.18.0/node_modules/js-yaml");
+      rmSync(stagedYaml);
+      const missingTransitive = check(`checkPlatformRuntimeClosure(${target}, ${JSON.stringify(materialized)});`, ambientEnv);
+      expect(missingTransitive.status, missingTransitive.stderr).toBe(1);
+      expect(missingTransitive.stderr).toContain("cannot load electron-builder");
+      expect(missingTransitive.stderr).toContain("js-yaml resolves outside the signing input");
+      symlinkSync("../../js-yaml@4.3.2/node_modules/js-yaml", stagedYaml);
 
       // If non-toolchain bloat leaks into node_modules/.pnpm, the closure check must reject it
       mkdirSync(join(materialized, "node_modules/.pnpm/electron@44.11.3"), { recursive: true });
