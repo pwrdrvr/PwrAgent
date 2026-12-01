@@ -215,6 +215,7 @@ import {
   threadSettleRefusal,
   threadSettleRefusalText,
   type SetThreadSettledResponse,
+  type ThreadSettleRefusal,
   type SettleDirectoryUnpinnedCandidate,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
@@ -301,6 +302,55 @@ function hasSettledAncestor(
     current = parent;
   }
   return false;
+}
+
+/**
+ * A stacked Archive menu item. A busy thread holds it back, as Settle is held
+ * back, and its reason takes the place of the detail line.
+ */
+function ArchiveMenuItem(props: {
+  label: string;
+  ariaLabel: string;
+  detail: string;
+  refusal: ThreadSettleRefusal | undefined;
+  onArchive: () => void;
+}) {
+  const detail = props.refusal ? threadArchiveRefusalText(props.refusal) : props.detail;
+  return (
+    <button
+      aria-disabled={props.refusal ? "true" : undefined}
+      aria-label={`${props.ariaLabel}. ${detail}`}
+      className="thread-context-menu__button--stacked"
+      role="menuitem"
+      type="button"
+      onClick={(event) => {
+        if (props.refusal) {
+          event.preventDefault();
+          return;
+        }
+        props.onArchive();
+      }}
+    >
+      <span>{props.label}</span>
+      <span className="thread-context-menu__item-detail">{detail}</span>
+    </button>
+  );
+}
+
+/**
+ * Why Archive is held back from a thread, as Settle is held back from busy
+ * work. Archiving the thread alone leaves its sub-threads running; the group
+ * archive takes them too, so it also waits for its loaded sub-threads.
+ */
+function archiveRefusals(
+  thread: NavigationThreadSummary,
+  hasChildThreads: boolean,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): { thread: ThreadSettleRefusal | undefined; group: ThreadSettleRefusal | undefined } {
+  return {
+    thread: threadSettleRefusal(thread),
+    group: hasChildThreads ? threadSettleRefusal(thread, loadedDescendants(thread, threadsByKey)) : undefined,
+  };
 }
 
 /** The loaded threads in a row's tray, at any depth, within the 32-level group budget. */
@@ -3568,13 +3618,8 @@ function SidebarContent(props: SidebarProps) {
   const contextMenuPinThread = contextMenu
     ? navigationThreadByKey.get(contextMenuThreadKey!) ?? contextMenu.thread
     : undefined;
-  // Archive is held back from busy work as Settle is. Archiving the thread
-  // alone leaves its sub-threads running; the group archive takes them too.
-  const contextMenuArchiveRefusal = contextMenuCanArchive
-    ? threadSettleRefusal(contextMenuPinThread!)
-    : undefined;
-  const contextMenuArchiveGroupRefusal = contextMenuCanArchive && contextMenuHasChildThreads
-    ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
+  const contextMenuArchiveRefusals = contextMenuCanArchive
+    ? archiveRefusals(contextMenuPinThread!, contextMenuHasChildThreads, navigationThreadByKey)
     : undefined;
   // Return on a checkable item closes the menu instead of toggling it again.
   const closeContextMenuOnEnter = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
@@ -5186,74 +5231,37 @@ function SidebarContent(props: SidebarProps) {
                           )}
                         {contextMenuCanArchive && contextMenuHasChildThreads ? (
                           <>
-                            <button
-                              aria-disabled={contextMenuArchiveRefusal ? "true" : undefined}
-                              aria-label={`Archive Thread Only. ${
-                                contextMenuArchiveRefusal
-                                  ? threadArchiveRefusalText(contextMenuArchiveRefusal)
-                                  : contextMenuUngroupLabel
-                              }`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={(event) => {
-                                if (contextMenuArchiveRefusal) {
-                                  event.preventDefault();
-                                  return;
-                                }
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread Only"
+                              detail={contextMenuUngroupLabel}
+                              label="Archive Thread Only"
+                              refusal={contextMenuArchiveRefusals?.thread}
+                              onArchive={() =>
                                 archiveFromContextMenu(contextMenu.thread, {
                                   includeSubthreads: false,
-                                });
-                              }}
-                            >
-                              <span>Archive Thread Only</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuArchiveRefusal
-                                  ? threadArchiveRefusalText(contextMenuArchiveRefusal)
-                                  : contextMenuUngroupLabel}
-                              </span>
-                            </button>
-                            <button
-                              aria-disabled={contextMenuArchiveGroupRefusal ? "true" : undefined}
-                              aria-label={`Archive Thread and Sub-Threads. ${
-                                contextMenuArchiveGroupRefusal
-                                  ? threadArchiveRefusalText(contextMenuArchiveGroupRefusal)
-                                  : contextMenuArchiveGroupLabel
-                              }`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={(event) => {
-                                if (contextMenuArchiveGroupRefusal) {
-                                  event.preventDefault();
-                                  return;
-                                }
+                                })
+                              }
+                            />
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread and Sub-Threads"
+                              detail={contextMenuArchiveGroupLabel}
+                              label="Archive Thread + Sub-Threads"
+                              refusal={contextMenuArchiveRefusals?.group}
+                              onArchive={() =>
                                 archiveFromContextMenu(contextMenu.thread, {
                                   includeSubthreads: true,
-                                });
-                              }}
-                            >
-                              <span>Archive Thread + Sub-Threads</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuArchiveGroupRefusal
-                                  ? threadArchiveRefusalText(contextMenuArchiveGroupRefusal)
-                                  : contextMenuArchiveGroupLabel}
-                              </span>
-                            </button>
+                                })
+                              }
+                            />
                           </>
-                        ) : contextMenuCanArchive && contextMenuArchiveRefusal ? (
-                          <button
-                            aria-disabled="true"
-                            className="thread-context-menu__button--stacked"
-                            role="menuitem"
-                            type="button"
-                            onClick={(event) => event.preventDefault()}
-                          >
-                            <span>Archive Thread</span>
-                            <span className="thread-context-menu__item-detail">
-                              {threadArchiveRefusalText(contextMenuArchiveRefusal)}
-                            </span>
-                          </button>
+                        ) : contextMenuArchiveRefusals?.thread ? (
+                          <ArchiveMenuItem
+                            ariaLabel="Archive Thread"
+                            detail=""
+                            label="Archive Thread"
+                            refusal={contextMenuArchiveRefusals.thread}
+                            onArchive={() => undefined}
+                          />
                         ) : contextMenuCanArchive ? (
                           <button
                             role="menuitem"
