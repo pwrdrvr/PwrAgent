@@ -4563,20 +4563,37 @@ function appendAcpAgentsPatchEdits(
     antigravity.apiBillingAttestation === null
       ? undefined
       : antigravity.apiBillingAttestation ?? existingAttestation;
+  const preservedCap =
+    typeof existingAntigravity?.maxConcurrentTurns === "number"
+    && Number.isInteger(existingAntigravity.maxConcurrentTurns)
+    && existingAntigravity.maxConcurrentTurns >= 0
+      ? existingAntigravity.maxConcurrentTurns
+      : undefined;
   const nextPolicies: ProviderAutomationPolicyTable = { ...currentPolicies };
   if (nextDisabled) {
     nextPolicies["acp:antigravity"] = {
       provider: "acp:antigravity",
       mode: "allow",
+      ...(preservedCap !== undefined
+        ? { maxConcurrentTurns: preservedCap }
+        : {}),
       ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
   } else if (
     existingAntigravity?.mode === "require_human_dispatch"
     || existingAntigravity?.mode === "require_human_for_agent_dispatch"
+    || preservedCap !== undefined
   ) {
     nextPolicies["acp:antigravity"] = {
       provider: "acp:antigravity",
-      mode: existingAntigravity.mode,
+      mode:
+        existingAntigravity?.mode === "require_human_dispatch"
+        || existingAntigravity?.mode === "require_human_for_agent_dispatch"
+          ? existingAntigravity.mode
+          : "inherit_policy",
+      ...(preservedCap !== undefined
+        ? { maxConcurrentTurns: preservedCap }
+        : {}),
     };
   } else {
     delete nextPolicies["acp:antigravity"];

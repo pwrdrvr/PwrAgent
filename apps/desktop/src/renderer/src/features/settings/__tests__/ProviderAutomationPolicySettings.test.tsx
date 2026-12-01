@@ -400,4 +400,52 @@ describe("ProviderAutomationPolicySettings", () => {
     });
     expect(onSave).toHaveBeenLastCalledWith({});
   });
+
+  it("preserves per-provider max concurrent turns when resetting dispatch overrides globally", async () => {
+    const onSavePolicies = vi.fn(
+      async (_policies: ProviderAutomationPolicyTable) => true,
+    );
+    render(
+      <AgentDispatchDefaultsSettings
+        globalDefault={{
+          value: "require_human_for_agent_dispatch",
+          source: "config",
+        }}
+        policies={{
+          codex: {
+            provider: "codex",
+            mode: "allow",
+            maxConcurrentTurns: 3,
+          },
+          claude: {
+            provider: "claude",
+            mode: "require_human_dispatch",
+          },
+          "acp:antigravity": {
+            provider: "acp:antigravity",
+            mode: "inherit_policy",
+            maxConcurrentTurns: 2,
+          },
+        }}
+        onSavePolicies={onSavePolicies}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Reset overrides" }));
+    });
+
+    expect(onSavePolicies).toHaveBeenCalledWith({
+      "acp:antigravity": {
+        provider: "acp:antigravity",
+        mode: "inherit_policy",
+        maxConcurrentTurns: 2,
+      },
+      codex: {
+        provider: "codex",
+        mode: "inherit_policy",
+        maxConcurrentTurns: 3,
+      },
+    });
+  });
 });
