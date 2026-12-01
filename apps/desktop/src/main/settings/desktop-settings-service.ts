@@ -4445,10 +4445,6 @@ export class DesktopSettingsService {
   }
 
   /** Legacy Codex provider keys stored in the single JSON map slot. */
-  async resolveLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
-    return await this.readLegacyCodexModelProviderKeys();
-  }
-
   private async readLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
     try {
       const keys = parseCodexModelProviderKeys(
