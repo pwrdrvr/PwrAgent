@@ -4354,6 +4354,7 @@ function DesktopAppShell(props: {
         onOpenMessagingActivity: openMessagingActivityWindow,
         onOpenMessagingSettings: openMessagingSettings,
         onOpenPluginSettings: openPluginSettings,
+        onOpenMcpImport: () => openSettingsSection("plugins", "import"),
         decisionSettings: props.settings,
         onOpenDecisionSettings: (focus?: string) => openSettingsSection("models", focus),
         onOpenResearchSettings: () => openSettingsSection("experimental"),

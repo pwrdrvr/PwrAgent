@@ -384,6 +384,7 @@ import {
   type ReloadCodexMcpServersRequest,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type MaterializeDirectoryLaunchpadRequest,
@@ -15644,6 +15645,10 @@ export class DesktopBackendRegistry {
     params: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> {
     return this.threadMcpConnections.reloadCodexMcpServers(params);
+  }
+
+  signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    return this.threadMcpConnections.signInThreadMcpServer(params);
   }
 
   startCodexMcpServerLogin(

@@ -299,6 +299,7 @@ import type {
   RewindThreadResponse,
   UndoThreadRewindRequest,
   UndoThreadRewindResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   LatestCodexConfigWarningResponse,
@@ -1014,6 +1015,7 @@ import {
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
@@ -3022,6 +3024,8 @@ const desktopApi = Object.freeze({
     request: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> =>
     await ipcRenderer.invoke(CODEX_MCP_SERVERS_RELOAD_CHANNEL, request),
+  signInThreadMcpServer: async (request: SignInThreadMcpServerRequest): Promise<void> =>
+    await ipcRenderer.invoke(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, request),
   startCodexMcpServerLogin: async (
     request: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> =>

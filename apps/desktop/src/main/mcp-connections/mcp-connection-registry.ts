@@ -592,6 +592,7 @@ export class McpConnectionRegistry {
    * — so the caller drops them; the returned record reports the new target.
    */
   update(input: {
+    autoReauthorize?: boolean;
     connectionId: string;
     displayName?: string;
     serverUrl?: string;
@@ -664,11 +665,14 @@ export class McpConnectionRegistry {
         ? target.serverUrl
         : normalizeMcpServerUrl(input.serverUrl);
     const serverUrlChanged = serverUrl !== target.serverUrl;
-    if (displayName === target.displayName && !serverUrlChanged) {
+    const autoReauthorize = !serverUrlChanged && !isMcpIpcUrl(serverUrl)
+      && (input.autoReauthorize ?? target.autoReauthorize) === true;
+    if (displayName === target.displayName && !serverUrlChanged && autoReauthorize === Boolean(target.autoReauthorize)) {
       return { connection: target, serverUrlChanged: false, launchChanged: false };
     }
     const updated: McpConnectionRecord = {
       ...target,
+      autoReauthorize,
       displayName,
       serverUrl,
       authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
@@ -765,6 +769,7 @@ export class McpConnectionRegistry {
       // toggle of some other connection does not stamp the key onto every
       // row. That means an off has to be removed explicitly, or the merge
       // would keep the `true` this row carried before.
+      if (!next.autoReauthorize) delete merged.auto_reauthorize_url;
       if (!next.selectForNewThreads) delete merged.select_for_new_threads;
       if (readToolApproval(next.toolApproval) === "auto") delete merged.tool_approval;
       // The same for a local command's optional launch keys: an edit that
@@ -1132,6 +1137,7 @@ function connectionToRow(
     id: connection.id,
     display_name: connection.displayName,
     server_url: connection.serverUrl,
+    ...(connection.autoReauthorize ? { auto_reauthorize_url: connection.serverUrl } : {}),
     auth_mode: connection.authMode,
     enabled: connection.enabled,
     ...(connection.selectForNewThreads ? { select_for_new_threads: true } : {}),
@@ -1198,6 +1204,7 @@ function connectionFromRow(
       id,
       displayName,
       serverUrl: normalizeMcpServerUrl(serverUrl),
+      ...(row.auto_reauthorize_url === normalizeMcpServerUrl(serverUrl) && !isMcpIpcUrl(serverUrl) ? { autoReauthorize: true } : {}),
       authMode: isMcpIpcUrl(serverUrl) ? "none" : "oauth",
       kind: "remote",
       enabled: row.enabled !== false,

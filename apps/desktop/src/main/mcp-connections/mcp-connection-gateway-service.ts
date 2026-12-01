@@ -50,6 +50,7 @@ import {
 import { McpStdioSecretVault, type McpStdioSecretSettings } from "./mcp-stdio-secret-vault";
 import {
   ConnectionRpcClient,
+  McpToolReauthorized,
   PROGRESS_WIRE_OPT_IN,
   bridgeProgress,
 } from "./mcp-connection-rpc-client";
@@ -164,7 +165,8 @@ import {
 import {
   McpCredentialVault,
 } from "./mcp-credential-vault";
-import { McpOAuthSessionCoordinator } from "./mcp-oauth-session-coordinator";
+import { McpBrowserSignIn } from "./mcp-browser-sign-in";
+import { McpOAuthSessionCoordinator, McpReauthorizationRequiredError } from "./mcp-oauth-session-coordinator";
 import {
   PWRSUITE_RELAY_MIN_VERSION,
   defaultPwrSuiteInstallPaths,
@@ -339,7 +341,7 @@ function cancelOnly(signal: AbortSignal | undefined): RequestOptions | undefined
 
 type BridgeResponse =
   | { ok: true; result: unknown }
-  | { ok: false; error: string; code?: number; data?: unknown };
+  | { ok: false; error: string; code?: number; data?: unknown; reauthorizedRevision?: string };
 
 type ProfileOwnership =
   | { owned: true }
@@ -742,6 +744,7 @@ export class McpConnectionGatewayService {
    * restart has not handed anything over yet.
    */
   private readonly threadHandovers = new Map<string, number>();
+  private readonly browserSignIns = new WeakMap<McpOAuthSessionCoordinator, McpBrowserSignIn>();
   private readonly coordinators = new Map<string, McpOAuthSessionCoordinator>();
   /**
    * The authorization currently out in the browser, per connection.
@@ -757,6 +760,7 @@ export class McpConnectionGatewayService {
    */
   private readonly pendingAuthorizations = new Map<string, {
     abandon: (reason: string) => void;
+    automatic: boolean;
   }>();
   private readonly discoveryHealth = new Map<string, NonNullable<McpConnectionStatus["discovery"]>>();
   private readonly upstreamSessions = new Map<string, UpstreamSession>();
@@ -1817,25 +1821,59 @@ export class McpConnectionGatewayService {
       }
       return this.announced(await this.connectionStatus(connection));
     }
+    return await this.authorizeRemote(connection);
+  }
+
+  private async authorizeRemote(
+    connection: McpConnectionRecord,
+    assertAllowed?: () => void,
+    silentWindow?: AbortSignal,
+  ): Promise<McpConnectionStatus> {
+    const connectionId = connection.id;
+    assertAllowed?.();
     // Restore the first attempt's state before its callback rejection runs.
     this.coordinatorFor(connection).abandonAuthorization();
     this.abandonPendingAuthorization(
       connectionId,
       `A newer ${connection.displayName} authorization replaced this one.`,
     );
-    await this.closeConnectionSessions(connectionId);
-    const authorizationState = randomBytes(24).toString("base64url");
-    const callback = await this.createOAuthCallback(
-      authorizationState,
-      connection.displayName,
-      connection.id,
-    );
-    this.pendingAuthorizations.set(connectionId, { abandon: callback.abandon });
+    const controller = new AbortController();
+    const coordinator = this.coordinatorFor(connection);
+    let callback: Awaited<ReturnType<typeof this.createOAuthCallback>> | undefined;
+    const pending = {
+      automatic: Boolean(assertAllowed),
+      abandon: (reason: string) => {
+        controller.abort(new Error(reason));
+        callback?.abandon(reason);
+      },
+    };
+    this.pendingAuthorizations.set(connectionId, pending);
+    // Discovery can hang before the callback begins its own five-minute wait.
+    // A turn that already asked for help must not open a new tab later.
+    const stopBeforeRedirect = () => pending.abandon("Sign-in needs operator assistance.");
+    silentWindow?.addEventListener("abort", stopBeforeRedirect, { once: true });
+    if (silentWindow?.aborted) stopBeforeRedirect();
+    const check = (): void => {
+      controller.signal.throwIfAborted();
+      assertAllowed?.();
+    };
     try {
-      await this.coordinatorFor(connection).authorize({
+      await this.closeConnectionSessions(connectionId);
+      check();
+      const authorizationState = randomBytes(24).toString("base64url");
+      callback = await this.createOAuthCallback(authorizationState, connection.displayName, connectionId);
+      if (controller.signal.aborted) callback.abandon("Sign-in was cancelled.");
+      check();
+      await coordinator.authorize({
         redirectUrl: callback.url,
+        assertAllowed: check,
+        signal: controller.signal,
         state: authorizationState,
-        onRedirect: async (url) => await this.openAuthorizationUrl(url),
+        onRedirect: async (url) => {
+          silentWindow?.throwIfAborted();
+          silentWindow?.removeEventListener("abort", stopBeforeRedirect);
+          await this.openAuthorizationUrl(url);
+        },
         waitForCode: callback.waitForCode,
       });
       // A different account can see a different set of tools.
@@ -1846,7 +1884,7 @@ export class McpConnectionGatewayService {
       );
       return this.announced(await this.connectionStatus(connection));
     } catch (cause) {
-      callback.complete(
+      callback?.complete(
         "failed",
         cause instanceof Error
           ? cause.message
@@ -1857,10 +1895,11 @@ export class McpConnectionGatewayService {
       this.announceChanged([connectionId]);
       throw cause;
     } finally {
-      if (this.pendingAuthorizations.get(connectionId)?.abandon === callback.abandon) {
+      silentWindow?.removeEventListener("abort", stopBeforeRedirect);
+      if (this.pendingAuthorizations.get(connectionId) === pending) {
         this.pendingAuthorizations.delete(connectionId);
       }
-      await callback.close();
+      await callback?.close();
     }
   }
 
@@ -1897,6 +1936,12 @@ export class McpConnectionGatewayService {
       `${connection.displayName} authorization was cancelled.`,
     );
     return this.announced(await this.connectionStatus(connection));
+  }
+
+  private cancelAutomaticSignIn(connectionId: string): void {
+    if (!this.pendingAuthorizations.get(connectionId)?.automatic) return;
+    this.coordinators.get(connectionId)?.abandonAuthorization();
+    this.abandonPendingAuthorization(connectionId, "Automatic sign-in was cancelled.");
   }
 
   private abandonPendingAuthorization(connectionId: string, reason: string): void {
@@ -1973,7 +2018,9 @@ export class McpConnectionGatewayService {
       connectionId: request.connectionId,
       displayName: request.displayName,
       serverUrl: request.serverUrl,
+      autoReauthorize: request.autoReauthorize,
     });
+    if (serverUrlChanged || !connection.autoReauthorize) this.cancelAutomaticSignIn(connection.id);
     if (serverUrlChanged) {
       await this.closeConnectionSessions(request.connectionId);
       if (existing.authMode === "oauth") await this.coordinatorFor(existing).disconnect();
@@ -2180,7 +2227,10 @@ export class McpConnectionGatewayService {
         { connectionId },
       ));
     }
-    const connection = this.requireConnection(connectionId);
+    const existing = this.requireConnection(connectionId);
+    this.cancelAutomaticSignIn(connectionId);
+    const connection = existing.autoReauthorize
+      ? this.registry.update({ connectionId, autoReauthorize: false }).connection : existing;
     await this.closeConnectionSessions(connectionId);
     if (isMcpIpcUrl(connection.serverUrl)) {
       await this.credentialVault.delete(connection.id);
@@ -2230,6 +2280,7 @@ export class McpConnectionGatewayService {
     this.requireConnection(connectionId);
     const connection = this.registry.setEnabled(connectionId, enabled);
     if (!enabled) {
+      this.cancelAutomaticSignIn(connectionId);
       await this.closeConnectionSessions(connectionId);
     }
     return this.announced(await this.connectionStatus(connection));
@@ -2539,6 +2590,7 @@ export class McpConnectionGatewayService {
       throw new Error("Built-in MCP connections cannot be removed.");
     }
     const connection = this.requireConnection(connectionId);
+    this.cancelAutomaticSignIn(connectionId);
     await this.closeConnectionSessions(connectionId);
     if (connection.kind === "stdio" || connection.kind === "github") {
       this.invalidateConnectionTools(connectionId);
@@ -2598,7 +2650,7 @@ export class McpConnectionGatewayService {
     const status = await this.connectionStatus(connection);
     const configured = status.configured;
     signal?.throwIfAborted();
-    if (!configured) {
+    if (!configured && !connection.autoReauthorize) {
       throw new Error(
         connection.authMode === "local_cli" || connection.kind === "boat" || runsLocalProcess(connection) ? status.detail
           : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins.`,
@@ -2660,6 +2712,8 @@ export class McpConnectionGatewayService {
     deadlineAt?: number;
     /** Shows the upstream server's forms for a call to the thread's operator. */
     elicit?: ElicitationRoute;
+    /** Only owner-generated sign-in prompts can be routed during discovery. */
+    onSignInRequired?: ElicitationRoute;
     /** `elicit` can also show the upstream server's links. */
     elicitUrl?: boolean;
     /** Called for each progress report from the upstream server during a call. */
@@ -2684,7 +2738,7 @@ export class McpConnectionGatewayService {
         } : undefined),
         params.signal, discovery.deadlineAt, discovery.id,
         call ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
-        call ? params.elicit : undefined,
+        call ? params.elicit : params.onSignInRequired,
         call ? params.onProgress : undefined,
         call && params.elicit && params.elicitUrl ? { urlElicitation: true } : undefined,
       ) as McpGatewayTool[] | McpGatewayCatalog | CallToolResult | Record<string, unknown>;
@@ -2732,6 +2786,7 @@ export class McpConnectionGatewayService {
   }
 
   private async closeOnce(): Promise<void> {
+    for (const id of this.pendingAuthorizations.keys()) this.abandonPendingAuthorization(id, "Gateway closed.");
     // The kernel listener may already exist while startup is awaiting chmod
     // or publish. Join startup before taking the listener for cleanup.
     await this.bridgeStart?.catch(() => undefined);
@@ -4495,6 +4550,7 @@ export class McpConnectionGatewayService {
    * Turning the gateway off has to end those too, not only forbid new ones.
    */
   async closeAllUpstreamSessions(): Promise<void> {
+    for (const id of this.pendingAuthorizations.keys()) this.cancelAutomaticSignIn(id);
     for (const connectionId of new Set([...this.grants.values()].map((grant) => grant.connectionId))) {
       this.invalidateConnectionTools(connectionId);
     }
@@ -4736,6 +4792,7 @@ export class McpConnectionGatewayService {
       this.respond(socket, {
         ok: false,
         error: message,
+        ...(error instanceof McpToolReauthorized ? { reauthorizedRevision: error.revision } : {}),
         ...(isMcpError(error) ? { code: error.code, data: error.data } : {}),
       });
     }
@@ -4893,6 +4950,7 @@ export class McpConnectionGatewayService {
         ...(typeof values.serverUrl === "string"
           ? { serverUrl: values.serverUrl }
           : {}),
+        ...(typeof values.autoReauthorize === "boolean" ? { autoReauthorize: values.autoReauthorize } : {}),
         ...(values.ipcBearerToken !== undefined ? { ipcBearerToken: values.ipcBearerToken as string } : {}),
         ...(values.stdio !== undefined ? { stdio: values.stdio as McpStdioLaunchInput } : {}),
         ...(values.github !== undefined ? { github: values.github as GithubMcpSettingsInput } : {}),
@@ -5049,7 +5107,7 @@ export class McpConnectionGatewayService {
       }
       const connection = this.requireAvailableConnection(values.connectionId);
       const status = await this.connectionStatus(connection);
-      if (!status.configured) {
+      if (!status.configured && !connection.autoReauthorize) {
         throw new Error(
           connection.authMode === "local_cli" || connection.kind === "stdio" || connection.kind === "github" || connection.kind === "boat"
             ? status.detail
@@ -5226,7 +5284,8 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
     } catch (error) {
-      if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length) {
+      if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length
+        || (connection.autoReauthorize && this.coordinators.get(connection.id)?.state === "reauthorization_required")) {
         throw error;
       }
       skills.signal?.throwIfAborted();
@@ -5353,6 +5412,46 @@ export class McpConnectionGatewayService {
     return { skills, ...(nextCursor ? { nextCursor } : {}) };
   }
 
+  private async recoverThreadSignIn(
+    connection: McpConnectionRecord,
+    signal?: AbortSignal,
+    elicit?: ElicitationRoute,
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    const coordinator = this.coordinatorFor(connection);
+    const assertAllowed = (): void => {
+      const current = this.requireAvailableConnection(connection.id);
+      if (this.closePromise || !current.autoReauthorize || current.serverUrl !== connection.serverUrl
+        || this.coordinators.get(connection.id) !== coordinator) {
+        throw new Error("Automatic sign-in is no longer enabled for this endpoint.");
+      }
+    };
+    let signIn = this.browserSignIns.get(coordinator);
+    if (!signIn) {
+      signIn = new McpBrowserSignIn();
+      this.browserSignIns.set(coordinator, signIn);
+    }
+    try {
+      await signIn.recover(async (silentWindow) => {
+        if (this.pendingAuthorizations.has(connection.id)) throw new Error("Sign-in already in progress.");
+        await this.authorizeRemote(connection, assertAllowed, silentWindow);
+      }, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!elicit) throw error;
+      const response = await elicit({
+        mode: "form",
+        message: `Finish signing in to ${connection.displayName} in your browser or choose Authorize in Settings → Plugins. Confirm when ready to retry.`,
+        requestedSchema: { type: "object", properties: {} },
+      }, signal ?? new AbortController().signal).catch(() => {
+        signal?.throwIfAborted();
+        throw error;
+      });
+      if ((response as { action?: unknown } | null)?.action !== "accept" || coordinator.state !== "ready") throw error;
+    }
+    assertAllowed();
+  }
+
   private async dispatchBridgeOperation(
     token: string,
     grant: BridgeGrant,
@@ -5370,6 +5469,15 @@ export class McpConnectionGatewayService {
   ): Promise<unknown> {
     // Net callbacks can inherit the registration that created the server.
     // Only this RPC owns its fetch signal; discovery phases override it locally.
+    let attemptedSignIn = false;
+    let toolSent = false;
+    let previousSession: { identity: string; generation: number } | undefined;
+    // Recompute the old revision from the freshly listed definition. A tool
+    // that changed shape, annotations, grant or session cannot match.
+    const priorRevision = (tool: McpGatewayTool) => previousSession && attemptedSignIn
+      ? gatewayToolRevision(previousSession.identity, previousSession.generation, tool.definition) : undefined;
+    let eligibleConnection: McpConnectionRecord | undefined;
+    let recoveredGeneration: number | undefined;
     const dispatch = async (): Promise<unknown> => await mcpRequestSignalContext.run(signal ?? new AbortController().signal, async () => {
       const discovery = new McpDiscovery(grant.connectionId, Math.min(deadlineAt, Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS), signal, {
         threadId: grant.threadId, operation: typeof operation === "string" ? operation : undefined, parentDiscoveryId,
@@ -5400,6 +5508,31 @@ export class McpConnectionGatewayService {
           && typeof (wireParams as { uri?: unknown }).uri === "string"
           ? (wireParams as { uri: string }).uri
           : undefined;
+        const connection = this.requireAvailableConnection(grant.connectionId);
+        const maySignIn = !delegated && grant.threadId && connection.autoReauthorize
+          && (operation === "tools/list" || operation === "tools/call" || operation === "describe"
+            || operation === "gateway/tools/list" || operation === "gateway/tools/call");
+        eligibleConnection = maySignIn ? connection : undefined;
+        if (maySignIn && !attemptedSignIn) {
+          const previousClient = this.upstreamSessions.get(token)?.client;
+          if (previousClient) previousSession = {
+            identity: JSON.stringify([token, this.sessionRevisionKey(token, connection.id, previousClient)]),
+            generation: this.toolInventoryGenerations.get(connection.id) ?? 0,
+          };
+          const coordinator = this.coordinatorFor(connection);
+          if (!await coordinator.configured() || coordinator.state === "reauthorization_required" || coordinator.state === "connecting") {
+            attemptedSignIn = true;
+            await this.recoverThreadSignIn(connection, signal, elicit);
+            recoveredGeneration = this.toolInventoryGenerations.get(connection.id) ?? 0;
+            if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+            discovery.remaining();
+            if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
+            if (grant.threadId?.startsWith("[\"gateway\"")) await this.requireGatewaySelection(grant);
+          }
+        }
+        if (attemptedSignIn && recoveredGeneration !== (this.toolInventoryGenerations.get(connection.id) ?? 0)) {
+          throw new Error("The connection changed after sign-in. Search again.");
+        }
         const upstream = await this.ensureUpstreamClient(token, grant, discovery, {
           operation: method,
           delegated: Boolean(delegated),
@@ -5441,6 +5574,9 @@ export class McpConnectionGatewayService {
               token, grant, client, discovery,
               values.skills === true ? { signal, contextOnToolListError: values.contextOnToolListError === true } : undefined,
             );
+            if (attemptedSignIn && previousSession && values.skills !== true) {
+              return catalog.tools.map((tool) => ({ ...tool, priorSchemaRevision: priorRevision(tool) }));
+            }
             return values.skills === true ? catalog : catalog.tools;
           }
           case "gateway/tools/call": {
@@ -5450,6 +5586,9 @@ export class McpConnectionGatewayService {
               throw new McpError(ErrorCode.InvalidParams, "The selected MCP tool is no longer available. Search again.");
             }
             if (tool.schemaRevision !== values.schemaRevision) {
+              if (typeof values.schemaRevision === "string" && priorRevision(tool) === values.schemaRevision) {
+                throw new McpToolReauthorized(tool.schemaRevision);
+              }
               throw new McpError(ErrorCode.InvalidParams, "The MCP tool schema or authorization changed. Search again before calling.");
             }
             if (!values.arguments || typeof values.arguments !== "object" || Array.isArray(values.arguments)) {
@@ -5463,6 +5602,7 @@ export class McpConnectionGatewayService {
             discovery.close();
             let result: Awaited<ReturnType<Client["callTool"]>>;
             try {
+              toolSent = true;
               result = await client.callTool({ name: tool.toolName, arguments: values.arguments as Record<string, unknown> },
                 undefined, upstreamToolCallOptions(signal, onProgress));
             } catch (error) {
@@ -5503,6 +5643,7 @@ export class McpConnectionGatewayService {
           case "tools/call": {
             let result: Awaited<ReturnType<Client["callTool"]>>;
             try {
+              toolSent = true;
               result = await client.callTool(
                 values as Parameters<Client["callTool"]>[0],
                 undefined,
@@ -5551,7 +5692,26 @@ export class McpConnectionGatewayService {
         discovery.close();
       }
     });
-    return await mcpDiscoveryContext.exit(async () => await mcpDiscoveryPhaseContext.exit(dispatch));
+    const run = () => mcpDiscoveryContext.exit(async () => await mcpDiscoveryPhaseContext.exit(dispatch));
+    try {
+      return await run();
+    } catch (error) {
+      // An ambiguous tool failure must never replay a side effect. Only the
+      // local transport can attest that a dispatched request was denied.
+      if (attemptedSignIn || !eligibleConnection || !grant.threadId || this.grants.get(token) !== grant
+        || (toolSent && !(error instanceof McpReauthorizationRequiredError))) throw error;
+      if (this.coordinatorFor(eligibleConnection).state !== "reauthorization_required") throw error;
+      if (grant.threadId.startsWith("[\"gateway\"")) {
+        if (this.gatewaySelectionScope(grant).delegation) throw error;
+        await this.requireGatewaySelection(grant);
+      }
+      attemptedSignIn = true;
+      await this.recoverThreadSignIn(eligibleConnection, signal, elicit);
+      recoveredGeneration = this.toolInventoryGenerations.get(eligibleConnection.id) ?? 0;
+      if (operation === "tools/call") throw new Error("Sign-in completed. Search the tools again and retry with the new authorization.");
+      if (this.grants.get(token) !== grant) throw new Error("This MCP connection is no longer selected.");
+      return await run();
+    }
   }
 
   private async readGatewayContext(

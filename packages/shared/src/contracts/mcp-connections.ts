@@ -601,6 +601,8 @@ export const MCP_STDIO_LIMITS = {
 } as const;
 
 export type McpConnectionRecord = {
+  /** Explicit operator consent to open browser OAuth for this remote endpoint. */
+  autoReauthorize?: boolean;
   id: McpConnectionId;
   displayName: string;
   serverUrl: string;
@@ -1054,12 +1056,11 @@ export function mcpConnectionIdsForNewThread(
 }
 
 export function canSeedNewThreadMcpConnection(
-  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state">,
+  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize">,
 ): boolean {
-  return connection.enabled
-    && connection.configured
-    && connection.state !== "disconnected"
-    && connection.state !== "reauthorization_required";
+  return connection.enabled && (connection.autoReauthorize === true || (
+    connection.configured && connection.state !== "disconnected" && connection.state !== "reauthorization_required"
+  ));
 }
 
 /**
@@ -1364,8 +1365,9 @@ export function resolveMcpConnectionSetup(
     headline,
     detail,
     tone,
-    offersAvailabilitySwitch: configured,
-    threadSelectable: state === "ready",
+    offersAvailabilitySwitch: configured || connection.autoReauthorize === true,
+    threadSelectable: state === "ready" || (connection.autoReauthorize === true && connection.enabled
+      && (state === "login_required" || state === "not_authorized")),
   });
 
   // The gateway outranks everything: while it is off, authorizing a
@@ -1521,6 +1523,11 @@ export function resolveMcpConnectionSetup(
     );
   }
 
+  if (connection.autoReauthorize && (!configured || connection.state === "disconnected" || connection.state === "reauthorization_required")) {
+    return connection.enabled
+      ? build("login_required", "Sign in on use", "PwrAgent opens browser sign-in when a selected thread needs this server.", "idle")
+      : build("parked", "Parked", "Turn on Offer to threads to use automatic browser sign-in.", "idle");
+  }
   if (!configured || connection.state === "disconnected") {
     return build(
       "not_authorized",
@@ -1632,6 +1639,7 @@ export function summarizeMcpConnectionReadiness(
  * credentials, because they were issued by the old server.
  */
 export type UpdateMcpConnectionRequest = {
+  autoReauthorize?: boolean;
   /** IPC only. Omit to retain; an empty string removes the encrypted token. */
   ipcBearerToken?: string;
   connectionId: McpConnectionId;

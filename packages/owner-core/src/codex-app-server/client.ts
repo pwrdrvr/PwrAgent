@@ -1168,6 +1168,7 @@ function readMcpServerInventoryPage(value: unknown): {
 }
 
 function readMcpAuthStatus(value: unknown): CodexMcpServerSummary["authStatus"] {
+  if (value === "not_logged_in") return "notLoggedIn";
   if (
     value === "unknown"
     || value === "unsupported"

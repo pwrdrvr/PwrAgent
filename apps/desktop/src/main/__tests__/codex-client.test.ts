@@ -12180,6 +12180,20 @@ describe("CodexAppServerClient", () => {
     await client.close();
   });
 
+  it("recognizes an MCP inventory that reports not_logged_in", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    MockTransport.threadMcpServerStatusResult = { data: [{
+      name: "atlas", authStatus: "not_logged_in", tools: {}, resources: [], resourceTemplates: [],
+    }], nextCursor: null };
+    const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
+    try {
+      expect(await client.listMcpServers({ threadId: "thread-1", detail: "toolsAndAuthOnly" }))
+        .toMatchObject([{ name: "atlas", authStatus: "notLoggedIn" }]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it("starts MCP OAuth login through the app-server protocol", async () => {
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
     const client = new CodexAppServerClient({

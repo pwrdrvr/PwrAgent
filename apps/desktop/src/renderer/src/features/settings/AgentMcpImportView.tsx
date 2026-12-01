@@ -60,7 +60,7 @@ function renderEnvPreview(fields: readonly AgentMcpImportFieldPreview[] | undefi
 export function AgentMcpImportView(props: {
   desktopApi?: DesktopApi;
   disabled: boolean;
-  onCopied: (connection: McpConnectionStatus) => Promise<void>;
+  onCopied: (connection: McpConnectionStatus, authorize?: boolean) => Promise<void>;
   onOpenCustom: (candidate: AgentMcpImportCandidate) => void;
   onOpenGithub: (name?: string) => void;
   onShowExisting: (connectionId: string) => void;
@@ -140,7 +140,7 @@ export function AgentMcpImportView(props: {
     return unique;
   }, [copiedIds, scan]);
 
-  const copyOne = async (candidate: AgentMcpImportCandidate) => {
+  const copyOne = async (candidate: AgentMcpImportCandidate, authorize = false) => {
     if (!props.desktopApi?.copyAgentMcpConfig || copyingId || bulkCopying) return;
     setCopyingId(candidate.importId);
     setRowErrors((current) => {
@@ -155,8 +155,8 @@ export function AgentMcpImportView(props: {
         ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
       });
       setCopiedIds((current) => new Set([...current, candidate.importId]));
-      await props.onCopied(response.connection);
-      await runScan(projectDirs);
+      await props.onCopied(response.connection, authorize);
+      if (!authorize) await runScan(projectDirs);
     } catch (error) {
       setRowErrors((current) => ({
         ...current,
@@ -388,12 +388,19 @@ export function AgentMcpImportView(props: {
                               </button>
                               <button
                                 className="button button--secondary"
-                                disabled={busy || !candidate.canDirectImport}
+                                disabled={busy || wasCopied || !candidate.canDirectImport}
                                 type="button"
                                 onClick={() => void copyOne(candidate)}
                               >
                                 {isCopying ? "Copying..." : "Copy into PwrAgent"}
                               </button>
+                              {candidate.kind === "remote" && candidate.transport !== "ipc" && candidate.canDirectImport
+                                && props.desktopApi?.authorizeMcpConnection ? (
+                                <button className="button button--secondary" disabled={busy || wasCopied} type="button"
+                                  onClick={() => void copyOne(candidate, true)}>
+                                  Copy &amp; authorize
+                                </button>
+                              ) : null}
                             </>
                           )}
                         </div>

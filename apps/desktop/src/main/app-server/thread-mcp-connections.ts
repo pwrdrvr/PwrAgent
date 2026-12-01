@@ -1,6 +1,8 @@
 import { turnIdFromTerminalNotification } from "./backend-registry-notifications";
 import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts } from "./registry-host-ports";
+import { signInCodexThreadServer } from "./codex-thread-mcp-sign-in";
+import { externalLinks } from "../owner-host";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import os from "node:os";
@@ -52,6 +54,7 @@ import {
   type ReloadCodexMcpServersResponse,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type SubmitServerRequestRequest,
@@ -462,6 +465,11 @@ export class ThreadMcpConnections {
     }
     await this.context.providers.codex.reloadMcpConfig();
     return { codexHome, queued: true };
+  }
+
+  async signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    await this.host().withCodexThreadClient(params.threadId, async (client) =>
+      await signInCodexThreadServer(client, params, (url) => externalLinks.openExternal(url)));
   }
 
   async startCodexMcpServerLogin(
@@ -1153,7 +1161,7 @@ export class ThreadMcpConnections {
    */
   async requestUpstreamMcpForm(
     request: ElicitRequestParams,
-    invocation: McpGatewayInvocation,
+    invocation: Pick<McpGatewayInvocation, "serverName">,
     context: AgentToolCallContext,
     signal: AbortSignal,
   ): Promise<unknown> {

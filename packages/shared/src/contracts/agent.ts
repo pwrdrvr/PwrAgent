@@ -671,6 +671,8 @@ export type ReloadCodexMcpServersResponse = {
   queued: true;
 };
 
+export type SignInThreadMcpServerRequest = { threadId: ThreadIdentifier; name: string };
+
 export type StartCodexMcpServerLoginRequest = {
   codexHome: string;
   name: string;

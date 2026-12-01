@@ -108,6 +108,7 @@ import {
   type SteerTurnResponse,
   type StartReviewRequest,
   type StartReviewResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type StartThreadRequest,
@@ -157,6 +158,7 @@ import {
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
@@ -1024,7 +1026,13 @@ export function registerAgentIpcHandlers(): void {
       await registry.reloadCodexMcpServers(request),
   );
 
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
+  ipcMain.handle(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, async (event, request: SignInThreadMcpServerRequest) => {
+    const target = federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) throw new Error("Open this thread on its owner to sign in.");
+    await registry.signInThreadMcpServer(request);
+  });
   ipcMain.handle(
     CODEX_MCP_SERVER_LOGIN_CHANNEL,
     async (
@@ -1753,6 +1761,7 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_LIST_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_RELOAD_CHANNEL);
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_REMOVE_CHANNEL);
   ipcMain.removeHandler(AGENT_START_TURN_CHANNEL);

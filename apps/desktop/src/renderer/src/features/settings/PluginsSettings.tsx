@@ -209,6 +209,7 @@ const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
 
 /** An in-place edit of a stored connection's name and endpoint. */
 type ConnectionEditDraft = {
+  autoReauthorize?: boolean;
   connectionId: string;
   displayName: string;
   serverUrl: string;
@@ -392,6 +393,9 @@ export function PluginsSettings(props: {
   const [localTest, setLocalTest] = useState<TestMcpStdioConnectionResponse>();
   /** The plugin store dialog and its page, or undefined while it is closed. */
   const [storeView, setStoreView] = useState<PluginStoreView>();
+  useEffect(() => {
+    if (props.focusSectionId === "import") setStoreView("import");
+  }, [props.focusSectionId]);
   const storeTitleId = useId();
   /** A row to scroll to and focus once the store has closed. */
   const [revealConnectionId, setRevealConnectionId] = useState<string>();
@@ -1575,6 +1579,7 @@ export function PluginsSettings(props: {
             connectionId: draft.connectionId,
             displayName: draft.displayName,
             serverUrl: draft.serverUrl,
+            autoReauthorize: draft.autoReauthorize,
             // Blank keeps the stored token, as the line under the box says;
             // only an explicit Remove ("") or a real token changes it. Main
             // trims, so spaces alone would otherwise delete it.
@@ -1940,6 +1945,7 @@ export function PluginsSettings(props: {
           displayName: connection.displayName,
           serverUrl: connection.serverUrl,
           originalServerUrl: connection.serverUrl,
+          ...(connection.kind === "remote" && connection.authMode === "oauth" ? { autoReauthorize: connection.autoReauthorize === true } : {}),
           ...(connection.stdio
             ? {
                 local: {
@@ -2626,8 +2632,13 @@ export function PluginsSettings(props: {
                 <AgentMcpImportView
                   desktopApi={props.desktopApi}
                   disabled={Boolean(connectionPending)}
-                  onCopied={async (connection) => {
+                  onCopied={async (connection, authorize) => {
                     await loadConnections();
+                    if (authorize && connection.authMode === "oauth") {
+                      revealConnection(connection.id);
+                      await authorizeConnection(connection);
+                      return;
+                    }
                     setConnectionNotice({
                       kind: "success",
                       text: `${connection.displayName} was copied into PwrAgent.`,
@@ -3065,6 +3076,20 @@ export function PluginsSettings(props: {
                   />
                 </label>
               )}
+              {connectionEdit.autoReauthorize !== undefined && !editDraftRepointsServer(connectionEdit) ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    label="Automatic browser sign-in"
+                    checked={connectionEdit.autoReauthorize}
+                    disabled={Boolean(connectionPending)}
+                    onChange={(autoReauthorize) => setConnectionEdit({ ...connectionEdit, autoReauthorize })}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">Automatic browser sign-in</span>
+                    <span className="settings-mcp-row__policy-hint">Open the browser when a thread needs to sign in to this server.</span>
+                  </span>
+                </div>
+              ) : null}
               {!connectionEdit.local && !connectionEdit.github && isMcpIpcUrl(connectionEdit.serverUrl) ? (
                 <label>
                   <span>Session bearer token</span>
