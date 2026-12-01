@@ -87,15 +87,31 @@ describe("ComposerRunSplit", () => {
     expect(menuButton).toHaveAttribute("aria-busy", "true");
   });
 
-  it("offers Edit environments after the environments", () => {
+  it("puts the commands nearest the trigger and Edit environments farthest", () => {
     const onSelect = vi.fn();
     renderRunSplit({ editAction: { label: "Edit environments…", onSelect } });
     const menu = openMenu();
-    const environments = within(menu).getByRole("group", { name: "Environment" });
+    // The menu opens up, so its last rows sit beside the trigger: the
+    // commands, then the environments above them, then Edit environments.
     const edit = within(menu).getByRole("menuitem", { name: "Edit environments…" });
-    expect(environments.compareDocumentPosition(edit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const environments = within(menu).getByRole("group", { name: "Environment" });
+    const commands = within(menu).getByRole("group", { name: "Command" });
+    const rows = Array.from(menu.children);
+    expect(rows[0]).toBe(edit);
+    expect(rows.at(-1)).toBe(commands);
+    expect(edit.compareDocumentPosition(environments) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(environments.compareDocumentPosition(commands) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(edit);
     expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the menu on the environments when there are no commands", () => {
+    renderRunSplit({ commands: [], editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    const rows = Array.from(menu.children);
+    expect(rows.at(-1)).toBe(within(menu).getByRole("group", { name: "Environment" }));
+    // One separator, between Edit environments and the environments.
+    expect(within(menu).getAllByRole("separator")).toHaveLength(1);
   });
 });
 

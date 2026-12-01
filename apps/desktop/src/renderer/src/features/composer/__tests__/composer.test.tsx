@@ -307,7 +307,7 @@ function runSplitButton(): HTMLElement {
   return screen.getByRole("button", { name: /^Run / });
 }
 
-/** Opens the Run split's menu: commands, environments, Edit environments. */
+/** Opens the Run split's menu: Edit environments, environments, commands. */
 function openRunSplitMenu(): HTMLElement {
   const existing = screen.queryByRole("menu", { name: "Environment and commands" });
   if (existing) return existing;
@@ -5637,7 +5637,7 @@ describe("Composer", () => {
     expect(runCodexEnvironmentAction).not.toHaveBeenCalled();
   });
 
-  it("offers Edit environments… after the Environment list for the thread's workspace", () => {
+  it("offers Edit environments… outside the Environment list for the thread's workspace", () => {
     const onEditEnvironments = vi.fn();
     const thread = {
       id: "thread-1",
