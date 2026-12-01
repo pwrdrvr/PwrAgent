@@ -410,25 +410,35 @@ function parseTomlInlineTable(raw: string): Record<string, string> | undefined {
   return record;
 }
 
-function parseTomlKeyLine(line: string): { key: string; rawValue: string } | undefined {
-  let i = 0;
-  while (i < line.length && /\s/.test(line[i]!)) i += 1;
-  if (i >= line.length) return undefined;
-  let key: string;
-  if (line[i] === "\"" || line[i] === "'") {
-    const parsedKey = parseTomlQuotedString(line, i);
-    if (!parsedKey) return undefined;
-    key = parsedKey.value;
-    i = parsedKey.next;
-  } else {
-    const start = i;
-    while (i < line.length && /[A-Za-z0-9_-]/.test(line[i]!)) i += 1;
-    key = line.slice(start, i);
-    if (!key) return undefined;
+function parseTomlKeyLine(line: string): { keys: string[]; rawValue: string } | undefined {
+  // Find the first unquoted `=` separating the (possibly dotted) key path from its value.
+  let quote: "\"" | "'" | undefined;
+  let eqIndex = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (quote === "\"") {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "\"") quote = undefined;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+    } else if (ch === "=") {
+      eqIndex = i;
+      break;
+    }
   }
-  while (i < line.length && /\s/.test(line[i]!)) i += 1;
-  if (line[i] !== "=") return undefined;
-  return { key, rawValue: line.slice(i + 1).trim() };
+  if (eqIndex <= 0) return undefined;
+  const keys = splitTomlHeaderPath(line.slice(0, eqIndex));
+  if (!keys || keys.length === 0) return undefined;
+  return { keys, rawValue: line.slice(eqIndex + 1).trim() };
 }
 
 function parseTomlValue(rawValue: string): unknown {
@@ -489,7 +499,7 @@ export function parseMcpServersToml(source: string): Record<string, Record<strin
   const lines = source.split(/\r?\n/);
 
   let activeServer: string | undefined;
-  let activeSubTable: "env" | "http_headers" | undefined;
+  let activeSubTable: "env" | "http_headers" | "env_http_headers" | undefined;
 
   for (let index = 0; index < lines.length; index += 1) {
     const cleaned = stripTomlComment(lines[index]!).trim();
@@ -509,7 +519,7 @@ export function parseMcpServersToml(source: string): Record<string, Record<strin
         segments.length === 3
         && segments[1]
         && segments[1] !== "__proto__"
-        && (segments[2] === "env" || segments[2] === "http_headers")
+        && (segments[2] === "env" || segments[2] === "http_headers" || segments[2] === "env_http_headers")
       ) {
         activeServer = segments[1];
         activeSubTable = segments[2];
@@ -523,7 +533,7 @@ export function parseMcpServersToml(source: string): Record<string, Record<strin
 
     if (!activeServer) continue;
     const assignment = parseTomlKeyLine(cleaned);
-    if (!assignment || assignment.key === "__proto__") continue;
+    if (!assignment || assignment.keys.some((segment) => segment === "__proto__")) continue;
 
     let rawValue = assignment.rawValue;
     while (hasUnbalancedBrackets(rawValue) && index + 1 < lines.length) {
@@ -535,24 +545,45 @@ export function parseMcpServersToml(source: string): Record<string, Record<strin
     if (parsedValue === undefined) continue;
 
     const server = servers[activeServer]!;
+    const setSubTableScalar = (
+      tableName: "env" | "http_headers" | "env_http_headers",
+      entryKey: string,
+      value: unknown,
+    ) => {
+      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return;
+      const existing = isPlainRecord(server[tableName])
+        ? (server[tableName] as Record<string, unknown>)
+        : (Object.create(null) as Record<string, unknown>);
+      existing[entryKey] = String(value);
+      server[tableName] = existing;
+    };
+
     if (activeSubTable) {
-      const subTable = server[activeSubTable] as Record<string, unknown>;
-      if (typeof parsedValue === "string" || typeof parsedValue === "number" || typeof parsedValue === "boolean") {
-        subTable[assignment.key] = String(parsedValue);
+      if (assignment.keys.length === 1) {
+        setSubTableScalar(activeSubTable, assignment.keys[0]!, parsedValue);
       }
     } else if (
-      (assignment.key === "env" || assignment.key === "http_headers")
-      && isPlainRecord(parsedValue)
+      assignment.keys.length === 2
+      && (assignment.keys[0] === "env" || assignment.keys[0] === "http_headers" || assignment.keys[0] === "env_http_headers")
     ) {
-      const existing = isPlainRecord(server[assignment.key])
-        ? (server[assignment.key] as Record<string, unknown>)
-        : (Object.create(null) as Record<string, unknown>);
-      for (const [k, v] of Object.entries(parsedValue)) {
-        if (k !== "__proto__") existing[k] = v;
+      // Dotted keys inside `[mcp_servers.<name>]`, e.g. `env.GITHUB_TOKEN = "..."`.
+      setSubTableScalar(assignment.keys[0], assignment.keys[1]!, parsedValue);
+    } else if (assignment.keys.length === 1) {
+      const key = assignment.keys[0]!;
+      if (
+        (key === "env" || key === "http_headers" || key === "env_http_headers")
+        && isPlainRecord(parsedValue)
+      ) {
+        const existing = isPlainRecord(server[key])
+          ? (server[key] as Record<string, unknown>)
+          : (Object.create(null) as Record<string, unknown>);
+        for (const [k, v] of Object.entries(parsedValue)) {
+          if (k !== "__proto__") existing[k] = v;
+        }
+        server[key] = existing;
+      } else {
+        server[key] = parsedValue;
       }
-      server[assignment.key] = existing;
-    } else {
-      server[assignment.key] = parsedValue;
     }
   }
 
@@ -786,7 +817,9 @@ function toRedactedCandidate(
 
   if (draft.kind === "remote") {
     const headers = draft.headers.map(redactFieldPreview);
-    const secretCount = (draft.ipcBearerToken ? 1 : 0) + headers.filter((h) => h.secret && h.hasValue).length;
+    // Only IPC bearer tokens are stored in PwrAgent's credential vault; static
+    // network HTTP headers are not persisted or sent on HTTPS connections.
+    const secretCount = draft.ipcBearerToken ? 1 : 0;
     const hasPlaceholders = headers.some((h) => h.placeholder);
     const isGithub = isGithubMcpServerUrl(draft.serverUrl);
     const supportedUrl = isSupportedPwrAgentRemoteUrl(draft.serverUrl);
@@ -952,6 +985,11 @@ export async function resolveAgentMcpCopyRequest(
   }
 
   const conflictInfo = detectConflict(match.draft, match.sourceLabel, existing);
+  if (conflictInfo.conflict === "duplicate") {
+    throw new Error(
+      `${conflictInfo.existingConnectionName ?? match.serverName} is already configured in PwrAgent.`,
+    );
+  }
   const displayName = options.displayName?.trim() || conflictInfo.suggestedName;
 
   if (match.draft.kind === "remote") {

@@ -346,4 +346,166 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     pressEscape();
     expect(screen.queryByRole("dialog", { name: "Import from Agent CLIs" })).not.toBeInTheDocument();
   });
+
+  it("does not report discarded HTTP headers as vault secrets, shows multi-server warnings, and prevents double-adding", async () => {
+    let resolveCreate!: () => void;
+    const api = createApi({
+      createMcpConnection: vi.fn(async (request) => {
+        await new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        });
+        return {
+          connection: {
+            id: request.displayName.toLowerCase(),
+            displayName: request.displayName,
+            serverUrl: request.serverUrl ?? `stdio:${request.displayName}`,
+            authMode: request.stdio ? "none" : "oauth",
+            kind: request.stdio ? "stdio" : "remote",
+            enabled: true,
+            configured: Boolean(request.stdio),
+            state: request.stdio ? "ready" : "disconnected",
+            createdAt: 1,
+            updatedAt: 1,
+          } satisfies McpConnectionStatus,
+        };
+      }),
+    });
+
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={createSnapshot()}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Plugin store" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add server" }));
+    const dialog = screen.getByRole("dialog", { name: "Custom server" });
+    const pasteBox = within(dialog).getByLabelText("Quick paste");
+
+    // Single remote paste with static HTTP header must NOT say "routed to encrypted vault"
+    pasteInto(pasteBox, "https://mcp.example.com/mcp\nAuthorization: Bearer static-tok-123456");
+    expect(within(dialog).getByRole("status")).not.toHaveTextContent(/routed to encrypted vault/i);
+    expect(within(dialog).getByRole("status")).toHaveTextContent(/do not send static HTTP headers/i);
+
+    // Multi-server paste: warned remote server is unchecked and renders its warning; ready server is selected
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear" }));
+    pasteInto(
+      pasteBox,
+      JSON.stringify({
+        mcpServers: {
+          fetch: { command: "uvx", args: ["mcp-server-fetch"] },
+          authed: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer tok-123456" } },
+        },
+      }),
+    );
+
+    const multiRegion = within(dialog).getByRole("region", { name: "Parsed MCP servers" });
+    expect(within(multiRegion).getByText(/do not send static HTTP headers/i)).toBeInTheDocument();
+    expect(within(multiRegion).queryByText(/secret · vault/i)).not.toBeInTheDocument();
+    expect(within(multiRegion).getByRole("button", { name: "Add selected (1)" })).toBeInTheDocument();
+
+    // While batch add is in flight, dialog Close button is disabled via connectionPending
+    fireEvent.click(within(multiRegion).getByRole("button", { name: "Add selected (1)" }));
+    expect(within(dialog).getByRole("button", { name: "Close" })).toBeDisabled();
+
+    resolveCreate();
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Close" })).not.toBeDisabled());
+
+    // Added server is deselected, marked Added, and Add selected (0) is disabled to prevent duplicate creation
+    expect(within(multiRegion).getByText("Added")).toBeInTheDocument();
+    expect(within(multiRegion).getByRole("checkbox", { name: "Select fetch" })).toBeDisabled();
+    expect(within(multiRegion).getByRole("button", { name: "Add selected (0)" })).toBeDisabled();
+  });
+
+  it("deduplicates equivalent servers across CLIs in Copy all ready", async () => {
+    const scanResponse: ScanAgentMcpConfigsResponse = {
+      candidates: [
+        {
+          importId: "imp-claude-fetch",
+          sourceId: "claude_code",
+          sourceLabel: "Claude Code",
+          scope: "user",
+          configPath: "/Users/operator/.claude.json",
+          serverName: "fetch",
+          suggestedName: "fetch",
+          kind: "stdio",
+          command: "uvx",
+          args: ["mcp-server-fetch"],
+          env: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+        {
+          importId: "imp-cursor-fetch",
+          sourceId: "cursor",
+          sourceLabel: "Cursor",
+          scope: "user",
+          configPath: "/Users/operator/.cursor/mcp.json",
+          serverName: "fetch-copy",
+          suggestedName: "fetch-copy",
+          kind: "stdio",
+          command: "/opt/homebrew/bin/uvx",
+          args: ["mcp-server-fetch"],
+          env: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+        {
+          importId: "imp-codex-linear",
+          sourceId: "codex",
+          sourceLabel: "Codex",
+          scope: "user",
+          configPath: "/Users/operator/.codex/config.toml",
+          serverName: "linear",
+          suggestedName: "linear",
+          kind: "remote",
+          serverUrl: "https://mcp.linear.app/mcp",
+          transport: "http",
+          headers: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+      ],
+      sources: [],
+      warnings: [],
+    };
+
+    const api = createApi({
+      scanAgentMcpConfigs: vi.fn(async () => scanResponse),
+    });
+
+    render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={createSnapshot()}
+        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+      />,
+    );
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "Import from Agent CLIs" }));
+    const dialog = screen.getByRole("dialog", { name: "Import from Agent CLIs" });
+
+    // 3 candidates, but Claude + Cursor declare the same uvx fetch server -> Copy all ready (2)
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: "Copy all ready (2)" })).toBeInTheDocument(),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+
+    await waitFor(() => expect(api.copyAgentMcpConfig).toHaveBeenCalledTimes(2));
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "imp-claude-fetch", displayName: "fetch" });
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "imp-codex-linear", displayName: "linear" });
+  });
 });

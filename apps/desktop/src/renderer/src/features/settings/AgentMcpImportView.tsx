@@ -17,6 +17,19 @@ type ImportGroup = {
   candidates: AgentMcpImportCandidate[];
 };
 
+function candidateTargetKey(candidate: AgentMcpImportCandidate): string {
+  if (candidate.kind === "remote") {
+    return `remote:${(candidate.serverUrl ?? "").trim()}`;
+  }
+  const cmdBase = (candidate.command ?? "")
+    .trim()
+    .split(/[/\\]/)
+    .pop()
+    ?.toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/i, "") ?? "";
+  return `stdio:${JSON.stringify([cmdBase, candidate.args ?? [], candidate.cwd ?? ""])}`;
+}
+
 function candidateSummaryLine(candidate: AgentMcpImportCandidate): string {
   if (candidate.kind === "remote") return candidate.serverUrl ?? "";
   if (!candidate.command) return "";
@@ -106,16 +119,26 @@ export function AgentMcpImportView(props: {
     return [...map.values()];
   }, [scan]);
 
-  const readyCandidates = useMemo(
-    () =>
-      (scan?.candidates ?? []).filter(
-        (candidate) =>
-          candidate.canDirectImport
-          && !candidate.hasPlaceholders
-          && !copiedIds.has(candidate.importId),
-      ),
-    [copiedIds, scan],
-  );
+  const readyCandidates = useMemo(() => {
+    const unique: AgentMcpImportCandidate[] = [];
+    const seenTargets = new Set<string>();
+    for (const candidate of scan?.candidates ?? []) {
+      if (
+        !candidate.canDirectImport
+        || candidate.hasPlaceholders
+        || copiedIds.has(candidate.importId)
+      ) {
+        continue;
+      }
+      // Deduplicate equivalent servers declared across multiple external CLIs
+      // so "Copy all ready" creates each server once instead of failing or duplicating.
+      const key = candidateTargetKey(candidate);
+      if (seenTargets.has(key)) continue;
+      seenTargets.add(key);
+      unique.push(candidate);
+    }
+    return unique;
+  }, [copiedIds, scan]);
 
   const copyOne = async (candidate: AgentMcpImportCandidate) => {
     if (!props.desktopApi?.copyAgentMcpConfig || copyingId || bulkCopying) return;

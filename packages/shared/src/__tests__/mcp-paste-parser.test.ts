@@ -440,4 +440,116 @@ describe("mcp-paste-parser", () => {
       expect(isPlaceholderSecretValue("ghp_1234567890abcdef1234")).toBe(false);
     });
   });
+
+  describe("review regressions", () => {
+    it("parses JSONC pastes with leading line or block comments as JSON without leaking secrets to args", () => {
+      const token = ["ghp", "leadingCommentSecret12345678"].join("_");
+      const withLineComment = [
+        "// Copied from project docs",
+        "{",
+        '  "mcpServers": {',
+        `    "github": { "command": "npx", "args": ["-y", "@org/gh"], "env": { "GITHUB_TOKEN": "${token}" } }`,
+        "  }",
+        "}",
+      ].join("\n");
+      const withBlockComment = `/* header comment */\n{ "command": "npx", "args": ["-y", "@org/gh"], "env": { "GITHUB_TOKEN": "${token}" } }`;
+
+      for (const sample of [withLineComment, withBlockComment]) {
+        const result = parseMcpPaste(sample);
+        expect(result.ok).toBe(true);
+        if (!result.ok) continue;
+        expect(result.format).toBe("json_single");
+        const draft = result.drafts[0];
+        expect(draft?.kind).toBe("stdio");
+        if (draft?.kind !== "stdio") continue;
+        expect(draft.command).toBe("npx");
+        expect(draft.args.join(" ")).not.toContain(token);
+        expect(draft.env).toEqual([
+          { name: "GITHUB_TOKEN", value: token, secret: true, secretReason: "name", placeholder: false },
+        ]);
+      }
+
+      const commentOnly = parseMcpPaste("// just a comment");
+      expect(commentOnly.ok).toBe(false);
+    });
+
+    it("rejects standalone export statements and extracts every chained export secret into env", () => {
+      const token = ["ghp", "chainedExportSecret12345678"].join("_");
+
+      const standalone = parseMcpPaste(`export GITHUB_TOKEN=${token}`);
+      expect(standalone.ok).toBe(false);
+
+      const multiExportOnly = parseMcpPaste(`export A=1\nexport GITHUB_TOKEN=${token}`);
+      expect(multiExportOnly.ok).toBe(false);
+
+      const chainedOnly = parseMcpPaste(`export A=1 && export GITHUB_TOKEN=${token}`);
+      expect(chainedOnly.ok).toBe(false);
+
+      const chainedWithCmd = parseMcpPaste(
+        `export A=1 && export GITHUB_TOKEN=${token} && npx -y @modelcontextprotocol/server-github`,
+      );
+      expect(chainedWithCmd.ok).toBe(true);
+      if (!chainedWithCmd.ok) return;
+      const draft = chainedWithCmd.drafts[0];
+      expect(draft?.kind).toBe("stdio");
+      if (draft?.kind !== "stdio") return;
+      expect(draft.command).toBe("npx");
+      expect(draft.args).toEqual(["-y", "@modelcontextprotocol/server-github"]);
+      expect(draft.env).toEqual([
+        { name: "A", value: "1", secret: false, placeholder: false },
+        { name: "GITHUB_TOKEN", value: token, secret: true, secretReason: "name", placeholder: false },
+      ]);
+    });
+
+    it("parses single-token executables and scripts with extensions as stdio commands, not HTTPS URLs", () => {
+      for (const executable of ["mcp-server.exe", "my-mcp.cmd", "server.py", "run-mcp.sh", "server.js"]) {
+        const result = parseMcpPaste(executable);
+        expect(result.ok).toBe(true);
+        if (!result.ok) continue;
+        expect(result.format).toBe("stdio_command");
+        expect(result.drafts[0]).toMatchObject({
+          kind: "stdio",
+          command: executable,
+          args: [],
+        });
+      }
+    });
+
+    it("preserves executable paths containing spaces in JSON/TOML records when args is omitted", () => {
+      const macPath = "/Applications/My App/mcp-server";
+      const winPath = "C:\\Program Files\\MyApp\\mcp-server.exe";
+
+      for (const cmdPath of [macPath, winPath]) {
+        const result = parseMcpPaste(JSON.stringify({ command: cmdPath }));
+        expect(result.ok).toBe(true);
+        if (!result.ok) continue;
+        expect(result.drafts[0]).toMatchObject({
+          kind: "stdio",
+          command: cmdPath,
+          args: [],
+        });
+      }
+    });
+
+    it("warns when JSON/TOML records declare Codex env_vars or env_http_headers", () => {
+      const stdioRes = parseMcpPaste(JSON.stringify({
+        command: "npx",
+        args: ["-y", "demo"],
+        env_vars: ["AWS_PROFILE", "AWS_REGION"],
+      }));
+      expect(stdioRes.ok).toBe(true);
+      if (stdioRes.ok) {
+        expect(stdioRes.drafts[0]?.warnings.some((w) => /env_vars.*AWS_PROFILE/.test(w))).toBe(true);
+      }
+
+      const remoteRes = parseMcpPaste(JSON.stringify({
+        url: "https://mcp.example.com/mcp",
+        env_http_headers: { "X-Api-Key": "EXAMPLE_KEY" },
+      }));
+      expect(remoteRes.ok).toBe(true);
+      if (remoteRes.ok) {
+        expect(remoteRes.drafts[0]?.warnings.some((w) => /env_http_headers.*X-Api-Key/.test(w))).toBe(true);
+      }
+    });
+  });
 });
