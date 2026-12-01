@@ -7,6 +7,7 @@ import {
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
+import { resolveDesktopProviderConcurrencyStatus } from "./provider-automation-policy-service";
 import { assertHotCpuCaptureRules, primaryHotCpuRule } from "@pwragent/shared/hot-cpu-rules";
 import { telegramBotAccountId } from "@pwragent/shared/messaging-id-validation";
 import { createTelegramConnectionId, telegramConnectionSecretName } from "./telegram-connections-config";
@@ -4177,6 +4178,7 @@ export class DesktopSettingsService {
         policies: normalized,
         conditionalRule: getProviderAutomationConditionalRule(provider),
       });
+      const concurrency = resolveDesktopProviderConcurrencyStatus(provider, normalized);
       statuses[provider] = {
         provider,
         configuredMode: evaluation.configuredMode,
@@ -4186,6 +4188,9 @@ export class DesktopSettingsService {
         ...(evaluation.reason ? { reason: evaluation.reason } : {}),
         ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
         ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
+        inFlightCount: concurrency.inFlightCount,
+        queuedCount: concurrency.queuedCount,
+        effectiveCap: concurrency.effectiveCap,
       };
     }
     return statuses;

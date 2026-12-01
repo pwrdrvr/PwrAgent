@@ -158,4 +158,58 @@ describe("ProviderAutomationPolicySettings", () => {
     });
     expect(onSave).toHaveBeenLastCalledWith({});
   });
+
+  it("displays live concurrency status and saves/resets max concurrent turns", async () => {
+    const onSave = vi.fn(async (_policies: ProviderAutomationPolicyTable) => true);
+    const status: DesktopProviderAutomationStatus = {
+      provider: "acp:antigravity",
+      configuredMode: "inherit_policy",
+      effectiveDecision: "allow",
+      source: "default",
+      inFlightCount: 8,
+      queuedCount: 3,
+      effectiveCap: 8,
+    };
+
+    render(
+      <ProviderAutomationPolicySettings
+        backendId="acp:antigravity"
+        providerLabel="Antigravity"
+        policies={{
+          "acp:antigravity": {
+            provider: "acp:antigravity",
+            mode: "inherit_policy",
+            maxConcurrentTurns: 8,
+          },
+        }}
+        status={status}
+        onSave={onSave}
+      />,
+    );
+
+    expect(screen.getByText("8/8 running · 3 waiting")).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Antigravity max concurrent turns");
+    expect(input).toHaveValue(8);
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "4" } });
+    });
+    await act(async () => {
+      fireEvent.blur(input);
+    });
+    expect(onSave).toHaveBeenLastCalledWith({
+      "acp:antigravity": {
+        provider: "acp:antigravity",
+        mode: "inherit_policy",
+        maxConcurrentTurns: 4,
+      },
+    });
+
+    const resetButton = screen.getByRole("button", { name: "Unlimited" });
+    await act(async () => {
+      fireEvent.click(resetButton);
+    });
+    expect(onSave).toHaveBeenLastCalledWith({});
+  });
 });

@@ -83,6 +83,10 @@ import type { BackendModelCatalog } from "./backend-model-catalog";
 import type { CodexEnvironmentCommandRunner } from "./codex-environment-runtime";
 import type { CodexEnvironmentHydrationStoreLike } from "../storage/codex-environment-hydration-store";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
 import type { QueuedMessageTitler } from "./queued-message-title";
 import type {
   BackendClient,
@@ -345,6 +349,10 @@ export interface RegistryDependencies {
   modelCatalog: BackendModelCatalog;
   queuedMessageTitler: QueuedMessageTitler;
   threadTurnQueue: ThreadTurnQueue;
+  providerConcurrencyScheduler: ProviderConcurrencyScheduler;
+  providerConcurrencyAdmissionListeners: Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >;
   isCodexBootstrapDeferredFn: () => boolean;
   isBootstrapModeFn: () => boolean;
   planLimits: PlanLimitStore;

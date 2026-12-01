@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT,
+  normalizeMaxConcurrentTurns,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationStatus,
   type ProviderAutomationPolicyMode,
@@ -52,8 +53,10 @@ function buildNextPolicyTable(params: {
   // Switching away from "allow" revokes any prior allow-mode attestation so
   // re-enabling "allow" later always goes through the attestation gate again.
   const nextAttestation = params.mode === "allow" ? current?.attestation : undefined;
+  const maxConcurrentTurns = normalizeMaxConcurrentTurns(current?.maxConcurrentTurns);
   if (
     params.mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+    && maxConcurrentTurns === undefined
     && !nextAttestation
   ) {
     delete next[params.backendId];
@@ -61,10 +64,55 @@ function buildNextPolicyTable(params: {
     next[params.backendId] = {
       provider: params.backendId,
       mode: params.mode,
+      ...(maxConcurrentTurns !== undefined ? { maxConcurrentTurns } : {}),
       ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
   }
   return normalizeProviderAutomationPolicies(next);
+}
+
+function buildNextConcurrencyCapPolicyTable(params: {
+  policies: ProviderAutomationPolicyTable;
+  backendId: AppServerBackendKind;
+  maxConcurrentTurns: number | null;
+}): ProviderAutomationPolicyTable {
+  const current = params.policies[params.backendId];
+  const next: ProviderAutomationPolicyTable = { ...params.policies };
+  const mode = current?.mode ?? PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT;
+  const attestation = current?.attestation;
+  const normalizedCap = normalizeMaxConcurrentTurns(params.maxConcurrentTurns);
+  if (
+    mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+    && normalizedCap === undefined
+    && !attestation
+  ) {
+    delete next[params.backendId];
+  } else {
+    next[params.backendId] = {
+      provider: params.backendId,
+      mode,
+      ...(normalizedCap !== undefined ? { maxConcurrentTurns: normalizedCap } : {}),
+      ...(attestation ? { attestation } : {}),
+    };
+  }
+  return normalizeProviderAutomationPolicies(next);
+}
+
+function concurrencyStatusBadge(
+  status: DesktopProviderAutomationStatus | undefined,
+  configuredCap: number | undefined,
+): string {
+  const inFlight = status?.inFlightCount ?? 0;
+  const queued = status?.queuedCount ?? 0;
+  const effectiveCap =
+    status?.effectiveCap !== undefined
+      ? status.effectiveCap
+      : (configuredCap ?? null);
+  if (effectiveCap === null) {
+    return inFlight > 0 ? `${inFlight} running · Unlimited` : "Unlimited";
+  }
+  const base = `${inFlight}/${effectiveCap} running`;
+  return queued > 0 ? `${base} · ${queued} waiting` : base;
 }
 
 function effectiveStatusBadge(
@@ -109,7 +157,15 @@ export function ProviderAutomationPolicySettings(props: {
 }) {
   const [updating, setUpdating] = useState(false);
   const [saveError, setSaveError] = useState<string>();
+  const [capError, setCapError] = useState<string>();
   const entry = props.policies[props.backendId];
+  const configuredCap = normalizeMaxConcurrentTurns(entry?.maxConcurrentTurns);
+  const [capInput, setCapInput] = useState<string>(
+    configuredCap !== undefined ? String(configuredCap) : "",
+  );
+  useEffect(() => {
+    setCapInput(configuredCap !== undefined ? String(configuredCap) : "");
+  }, [configuredCap]);
   const configuredMode: ProviderAutomationPolicyMode =
     entry?.mode
     ?? props.status?.configuredMode
@@ -117,6 +173,41 @@ export function ProviderAutomationPolicySettings(props: {
   const restricted =
     props.status?.effectiveDecision === "require_human_dispatch"
     || (props.status === undefined && configuredMode === "require_human_dispatch");
+
+  const handleSaveCap = async (rawValue: string) => {
+    if (!props.onSave) return;
+    const trimmed = rawValue.trim();
+    let parsedCap: number | null = null;
+    if (trimmed !== "") {
+      if (!/^\d+$/.test(trimmed)) {
+        setCapError("Enter a whole number (0 or greater), or leave blank for unlimited.");
+        return;
+      }
+      parsedCap = Number(trimmed);
+    }
+    const normalizedCurrent = configuredCap ?? null;
+    if (parsedCap === normalizedCurrent) {
+      setCapError(undefined);
+      return;
+    }
+    setUpdating(true);
+    setCapError(undefined);
+    try {
+      const nextPolicies = buildNextConcurrencyCapPolicyTable({
+        policies: props.policies,
+        backendId: props.backendId,
+        maxConcurrentTurns: parsedCap,
+      });
+      const saved = await props.onSave(nextPolicies);
+      if (!saved) {
+        setCapError("PwrAgent couldn't save this concurrency cap.");
+      }
+    } catch (error) {
+      setCapError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setUpdating(false);
+    }
+  };
 
   const handleModeChange = async (nextMode: ProviderAutomationPolicyMode) => {
     if (!props.onSave || nextMode === configuredMode) return;
@@ -179,6 +270,52 @@ export function ProviderAutomationPolicySettings(props: {
               void handleModeChange(nextMode);
             }}
           />
+        }
+      />
+      <SettingsField
+        label="Max concurrent turns"
+        sub="Limit simultaneous in-flight turns for this provider on this machine. Leave blank for unlimited, or set 0 to hold all new turns. Running threads can always be steered."
+        source={concurrencyStatusBadge(props.status, configuredCap)}
+        error={capError}
+        control={
+          <div className="settings-concurrency-cap">
+            <input
+              aria-label={`${props.providerLabel} max concurrent turns`}
+              className="settings-input settings-input--inline settings-concurrency-cap__input"
+              disabled={props.saving || updating || !props.onSave}
+              inputMode="numeric"
+              min={0}
+              placeholder="Unlimited"
+              step={1}
+              type="number"
+              value={capInput}
+              onChange={(event) => {
+                setCapInput(event.target.value);
+                setCapError(undefined);
+              }}
+              onBlur={() => {
+                void handleSaveCap(capInput);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.currentTarget.blur();
+                }
+              }}
+            />
+            {configuredCap !== undefined ? (
+              <button
+                className="button button--ghost settings-concurrency-cap__clear"
+                disabled={props.saving || updating || !props.onSave}
+                type="button"
+                onClick={() => {
+                  setCapInput("");
+                  void handleSaveCap("");
+                }}
+              >
+                Unlimited
+              </button>
+            ) : null}
+          </div>
         }
       />
       {extensionNode}

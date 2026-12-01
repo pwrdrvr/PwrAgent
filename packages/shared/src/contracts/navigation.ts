@@ -2,6 +2,7 @@ import type { ForgeCli } from "../forge-product";
 import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
 import type { ProjectForgeAutomation } from "../project-forge-automation";
+import type { ProviderConcurrencyWaitState } from "../provider-automation-policy";
 import type { AppServerTurnInputItem } from "./normalized-app-server";
 import type {
   AcpBackendId,
@@ -419,6 +420,11 @@ export type ThreadQueuedTurnSummary = {
    * `paused` it has when a read carries an older count.
    */
   pauseRevision?: number;
+  /**
+   * Live provider concurrency wait state when this queued turn is held for a
+   * per-provider in-flight slot. Never persisted to SQLite.
+   */
+  concurrencyWait?: ProviderConcurrencyWaitState;
   /**
    * Generated display title for a message too long to show as typed. Absent
    * until the helper answers, and from owners that predate it; show

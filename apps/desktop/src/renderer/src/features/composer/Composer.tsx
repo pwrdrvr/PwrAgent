@@ -1,4 +1,8 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import {
+  formatProviderConcurrencyWaitLabel,
+  type ProviderConcurrencyWaitState,
+} from "@pwragent/shared/provider-automation-policy";
 import { useComposerWorkspaceHandoffState } from "./useComposerWorkspaceHandoffState";
 import {
   ComposerTerminalToggle,
@@ -1043,6 +1047,7 @@ type QueuedTurnDraft = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  concurrencyWait?: ProviderConcurrencyWaitState;
   paused?: boolean;
   pauseRevision?: number;
   title?: string;
@@ -7229,6 +7234,7 @@ function useComposerController(props: ComposerProps) {
               origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
+              concurrencyWait?: unknown;
               paused?: unknown;
               pauseRevision?: unknown;
               position?: unknown;
@@ -7270,6 +7276,15 @@ function useComposerController(props: ComposerProps) {
           && typeof turnQueueRecord.errorMessage === "string"
             ? turnQueueRecord.errorMessage
             : undefined;
+        const rawConcurrencyWait = turnQueueRecord.concurrencyWait;
+        const concurrencyWait: ProviderConcurrencyWaitState | undefined =
+          rawConcurrencyWait
+          && typeof rawConcurrencyWait === "object"
+          && typeof (rawConcurrencyWait as { provider?: unknown }).provider === "string"
+          && typeof (rawConcurrencyWait as { inFlightCount?: unknown }).inFlightCount === "number"
+          && typeof (rawConcurrencyWait as { effectiveCap?: unknown }).effectiveCap === "number"
+            ? (rawConcurrencyWait as ProviderConcurrencyWaitState)
+            : undefined;
         const title =
           typeof turnQueueRecord.title === "string" && turnQueueRecord.title
             ? turnQueueRecord.title
@@ -7301,6 +7316,7 @@ function useComposerController(props: ComposerProps) {
                       : {}),
                   manualReleaseRequired,
                   holdReason,
+                  concurrencyWait,
                 }, ownerPause)
               : queued
           );
@@ -7313,6 +7329,7 @@ function useComposerController(props: ComposerProps) {
                 : {}),
               manualReleaseRequired,
               holdReason,
+              ...(concurrencyWait ? { concurrencyWait } : {}),
               ...(title ? { title } : {}),
               text:
                 typeof turnQueueRecord.displayText === "string"
@@ -13961,6 +13978,9 @@ function useComposerController(props: ComposerProps) {
           queued.scheduledSendAt,
           scheduleNow,
         );
+        const concurrencyWaitLabel = queued.concurrencyWait
+          ? formatProviderConcurrencyWaitLabel(queued.concurrencyWait)
+          : undefined;
         const queuedLabel = queued.steerDelivery === "sending"
           ? "Steering…"
           : queued.steerDelivery === "accepted"
@@ -13975,6 +13995,8 @@ function useComposerController(props: ComposerProps) {
           ? "Held for retry"
           : queued.paused && queued.holdReason
           ? "Held"
+          : concurrencyWaitLabel
+          ? concurrencyWaitLabel
           : queued.errorMessage
           ? "Failed to send"
           : scheduledSendAt
@@ -13998,9 +14020,10 @@ function useComposerController(props: ComposerProps) {
               scheduledSendAt ? "composer__queued--scheduled" : "",
               failed ? "composer__queued--failed" : "",
               queued.paused ? "composer__queued--paused" : "",
+              concurrencyWaitLabel ? "composer__queued--waiting-slot" : "",
               queuedLabel === "Waiting for checkout" ? "composer__queued--waiting-checkout" : "",
               // Rows waiting on an answer keep their actions on screen.
-              failed || scheduledSendAt || queued.paused
+              failed || scheduledSendAt || queued.paused || concurrencyWaitLabel
                 ? "composer__queued--pinned-actions"
                 : "",
               queuedBandHasMovableRow ? "composer__queued--reorderable" : "",
@@ -14108,6 +14131,17 @@ function useComposerController(props: ComposerProps) {
                   }}
                 >
                   Retry
+                </button>
+              ) : queued.concurrencyWait?.canStartNow && queued.queueEntryId ? (
+                <button
+                  className="composer__secondary-action"
+                  disabled={props.disabled || sending || Boolean(activeTurnId)}
+                  type="button"
+                  onClick={() => {
+                    void releaseHeldQueuedTurn(queued, queuedScopeKey);
+                  }}
+                >
+                  Start now
                 </button>
               ) : queued.scheduledActionId && scheduledSendAt ? (
                 <button

@@ -6,10 +6,12 @@ import {
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopProviderAutomationStatus,
+  DesktopProviderConcurrencyStatus,
   ProviderAutomationPolicyEvaluation,
   ProviderAutomationPolicyTable,
   ProviderInvocationCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
+import { normalizeMaxConcurrentTurns } from "@pwragent/shared/provider-automation-policy";
 import {
   getProviderAutomationConditionalRule,
   registerProviderAutomationConditionalRule,
@@ -19,10 +21,45 @@ let providerAutomationPoliciesResolver:
   | (() => ProviderAutomationPolicyTable | undefined)
   | undefined;
 
+let providerConcurrencyStatusResolver:
+  | ((provider: AppServerBackendKind) => DesktopProviderConcurrencyStatus | undefined)
+  | undefined;
+
 export function setProviderAutomationPoliciesResolver(
   resolver: (() => ProviderAutomationPolicyTable | undefined) | undefined,
 ): void {
   providerAutomationPoliciesResolver = resolver;
+}
+
+export function setProviderConcurrencyStatusResolver(
+  resolver:
+    | ((provider: AppServerBackendKind) => DesktopProviderConcurrencyStatus | undefined)
+    | undefined,
+): void {
+  providerConcurrencyStatusResolver = resolver;
+}
+
+export function resolveDesktopProviderConcurrencyStatus(
+  provider: AppServerBackendKind,
+  policies?: ProviderAutomationPolicyTable,
+): DesktopProviderConcurrencyStatus {
+  const live = providerConcurrencyStatusResolver?.(provider);
+  const resolvedPolicies =
+    policies ?? providerAutomationPoliciesResolver?.() ?? {};
+  const configuredCap =
+    normalizeMaxConcurrentTurns(resolvedPolicies[provider]?.maxConcurrentTurns) ?? null;
+  if (live) {
+    return {
+      inFlightCount: live.inFlightCount,
+      queuedCount: live.queuedCount,
+      effectiveCap: configuredCap,
+    };
+  }
+  return {
+    inFlightCount: 0,
+    queuedCount: 0,
+    effectiveCap: configuredCap,
+  };
 }
 
 export {
@@ -83,6 +120,7 @@ export function resolveDesktopProviderAutomationStatus(
     callerOrigin: "automation",
     policies,
   });
+  const concurrency = resolveDesktopProviderConcurrencyStatus(provider, policies);
   return {
     provider,
     configuredMode: evaluation.configuredMode,
@@ -92,5 +130,8 @@ export function resolveDesktopProviderAutomationStatus(
     ...(evaluation.reason ? { reason: evaluation.reason } : {}),
     ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
     ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
+    inFlightCount: concurrency.inFlightCount,
+    queuedCount: concurrency.queuedCount,
+    effectiveCap: concurrency.effectiveCap,
   };
 }

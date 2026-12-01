@@ -2704,10 +2704,25 @@ function normalizeDesktopConfig(
       const next: ProviderAutomationPolicyTable = {
         ...(rawProviderAutomationPolicies ?? {}),
       };
-      if (rawAntigravityPolicy?.mode === "require_human_dispatch") {
+      const preservedCap =
+        typeof rawAntigravityPolicy?.maxConcurrentTurns === "number"
+        && Number.isInteger(rawAntigravityPolicy.maxConcurrentTurns)
+        && rawAntigravityPolicy.maxConcurrentTurns >= 0
+          ? rawAntigravityPolicy.maxConcurrentTurns
+          : undefined;
+      if (
+        rawAntigravityPolicy?.mode === "require_human_dispatch"
+        || preservedCap !== undefined
+      ) {
         next["acp:antigravity"] = {
           provider: "acp:antigravity",
-          mode: "require_human_dispatch",
+          mode:
+            rawAntigravityPolicy?.mode === "require_human_dispatch"
+              ? "require_human_dispatch"
+              : "inherit_policy",
+          ...(preservedCap !== undefined
+            ? { maxConcurrentTurns: preservedCap }
+            : {}),
         };
       } else {
         delete next["acp:antigravity"];
@@ -2728,11 +2743,20 @@ function normalizeDesktopConfig(
       });
     }
     if (antigravityAllowed && rawAntigravityPolicy?.mode === "allow") {
+      const preservedCap =
+        typeof rawAntigravityPolicy.maxConcurrentTurns === "number"
+        && Number.isInteger(rawAntigravityPolicy.maxConcurrentTurns)
+        && rawAntigravityPolicy.maxConcurrentTurns >= 0
+          ? rawAntigravityPolicy.maxConcurrentTurns
+          : undefined;
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
           provider: "acp:antigravity",
           mode: "allow",
+          ...(preservedCap !== undefined
+            ? { maxConcurrentTurns: preservedCap }
+            : {}),
           ...(resolvedAntigravityAttestation
             ? { attestation: resolvedAntigravityAttestation }
             : {}),
@@ -4281,6 +4305,9 @@ function pushProviderAutomationPolicyTableEdits(
   const entries = Object.values(normalized).map((entry) => ({
     provider: entry.provider,
     mode: entry.mode,
+    ...(entry.maxConcurrentTurns !== undefined && entry.maxConcurrentTurns !== null
+      ? { max_concurrent_turns: entry.maxConcurrentTurns }
+      : {}),
     ...(entry.attestation
       ? {
           attestation_acknowledged_at: entry.attestation.acknowledgedAt,
@@ -4439,10 +4466,25 @@ function appendProviderAutomationPolicyEdits(
       || antigravityPatch?.automationRestrictionDisabled === false
     )
   ) {
-    if (rawAntigravity.mode === "require_human_dispatch") {
+    const preservedCap =
+      typeof rawAntigravity.maxConcurrentTurns === "number"
+      && Number.isInteger(rawAntigravity.maxConcurrentTurns)
+      && rawAntigravity.maxConcurrentTurns >= 0
+        ? rawAntigravity.maxConcurrentTurns
+        : undefined;
+    if (
+      rawAntigravity.mode === "require_human_dispatch"
+      || preservedCap !== undefined
+    ) {
       sanitized["acp:antigravity"] = {
         provider: "acp:antigravity",
-        mode: "require_human_dispatch",
+        mode:
+          rawAntigravity.mode === "require_human_dispatch"
+            ? "require_human_dispatch"
+            : "inherit_policy",
+        ...(preservedCap !== undefined
+          ? { maxConcurrentTurns: preservedCap }
+          : {}),
       };
     } else {
       delete sanitized["acp:antigravity"];
@@ -5212,6 +5254,9 @@ function readProviderAutomationPolicies(
       {
         provider: item.provider,
         mode: item.mode,
+        ...(item.max_concurrent_turns !== undefined
+          ? { maxConcurrentTurns: item.max_concurrent_turns }
+          : {}),
         ...(attestation ? { attestation } : {}),
       },
     ];

@@ -19864,6 +19864,24 @@ button.stack-display__thread,
   max-width: 320px;
 }
 
+.settings-concurrency-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-concurrency-cap__input {
+  width: 112px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-concurrency-cap__clear {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .settings-input--multiline {
   height: auto;
   min-height: 64px;
@@ -50907,6 +50925,16 @@ button.details-row {
 /* The send waits while a hibernated checkout comes back. */
 .composer__queued--waiting-checkout .composer__queued-label {
   color: var(--status-warning-text);
+}
+
+/* The send waits for a per-provider concurrency slot to open. */
+.composer__queued--waiting-slot {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.composer__queued--waiting-slot .composer__queued-label {
+  color: var(--accent-bright);
 }
 
 .composer__queued-pause-glyph {

@@ -1,4 +1,8 @@
 import { matchesFactoryOrigin } from "../factory/factory-repository";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
@@ -1519,6 +1523,10 @@ export class DesktopBackendRegistry {
   private lastThreadNameEventSequence = 0;
   private hasLoggedNotificationsEnabledError = false;
   private readonly threadTurnQueue: ThreadTurnQueue;
+  private readonly providerConcurrencyScheduler: ProviderConcurrencyScheduler;
+  private readonly providerConcurrencyAdmissionListeners: Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
   private appManagementHandler?: PwrAgentAppManagementHandler;
@@ -2262,6 +2270,9 @@ export class DesktopBackendRegistry {
     this.modelCatalog = dependencies.modelCatalog;
     this.queuedMessageTitler = dependencies.queuedMessageTitler;
     this.threadTurnQueue = dependencies.threadTurnQueue;
+    this.providerConcurrencyScheduler = dependencies.providerConcurrencyScheduler;
+    this.providerConcurrencyAdmissionListeners =
+      dependencies.providerConcurrencyAdmissionListeners;
     this.isCodexBootstrapDeferredFn = dependencies.isCodexBootstrapDeferredFn;
     this.isBootstrapModeFn = dependencies.isBootstrapModeFn;
     this.planLimits = dependencies.planLimits;
@@ -4247,6 +4258,9 @@ export class DesktopBackendRegistry {
                 manualReleaseRequired:
                   event.entry.manualReleaseRequired === true,
                 ...queuedTurnPauseParams(event.entry),
+                ...(event.entry.concurrencyWait
+                  ? { concurrencyWait: event.entry.concurrencyWait }
+                  : {}),
                 ...(event.entry.holdReason
                   ? { errorMessage: event.entry.holdReason }
                   : {}),
@@ -7827,7 +7841,32 @@ export class DesktopBackendRegistry {
   archiveThread(
     request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
   ): Promise<ArchiveThreadResponse> {
-    return this.threadArchiveCoordinator.archiveThread(request);
+    const backend = request.backend ?? "codex";
+    const result = this.threadArchiveCoordinator.archiveThread(request);
+    void result.then(
+      () => {
+        this.providerConcurrencyScheduler?.releaseSlot(
+          backend,
+          buildThreadIdentityKey(backend, request.threadId),
+          "archived",
+        );
+      },
+      () => undefined,
+    );
+    return result;
+  }
+
+  getProviderConcurrencyScheduler(): ProviderConcurrencyScheduler {
+    return this.providerConcurrencyScheduler;
+  }
+
+  onProviderConcurrencyAdmitted(
+    listener: (entries: readonly ProviderConcurrencyWaitEntry[]) => void,
+  ): () => void {
+    this.providerConcurrencyAdmissionListeners.add(listener);
+    return () => {
+      this.providerConcurrencyAdmissionListeners.delete(listener);
+    };
   }
 
   getArchiveCleanupCountForQuit(): number {
@@ -16673,6 +16712,9 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
+      const concurrencyWait =
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
+        ?? entry.concurrencyWait;
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -16682,6 +16724,7 @@ export class DesktopBackendRegistry {
         ...(entry.manualReleaseRequired ? { manualReleaseRequired: true } : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
         ...queuedTurnPauseParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       };
     }
@@ -16698,6 +16741,9 @@ export class DesktopBackendRegistry {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
+      const concurrencyWait =
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
+        ?? entry.concurrencyWait;
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -16709,6 +16755,7 @@ export class DesktopBackendRegistry {
           : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
         ...queuedTurnPauseParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       });
       snapshot[threadKey] = queue;

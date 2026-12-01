@@ -46,6 +46,11 @@ export type DesktopProviderAutomationPolicyEntry = {
   provider: AppServerBackendKind;
   /** Operator-configured policy mode for automated invocations. */
   mode: ProviderAutomationPolicyMode;
+  /**
+   * Optional per-provider concurrent in-flight turn cap on this owning
+   * instance. `null` or omitted = unlimited; `0` = hold all new turns.
+   */
+  maxConcurrentTurns?: number | null;
   /** Optional provider-specific attestation metadata. */
   attestation?: ProviderAutomationAttestation;
 };
@@ -95,6 +100,15 @@ export type ProviderAutomationPolicyEvaluation = {
   attestation?: ProviderAutomationAttestation;
 };
 
+export type DesktopProviderConcurrencyStatus = {
+  /** Currently active in-flight turns on this owning instance for the provider. */
+  inFlightCount: number;
+  /** Currently held/waiting turns in the provider's concurrency wait queue. */
+  queuedCount: number;
+  /** Effective concurrent in-flight turn cap (`null` = unlimited). */
+  effectiveCap: number | null;
+};
+
 /**
  * Snapshot summary of a provider's effective automation policy for automated
  * callers, computed by the main process for Settings UI display.
@@ -107,6 +121,24 @@ export type DesktopProviderAutomationStatus = {
   reason?: string;
   ruleId?: string;
   attestation?: ProviderAutomationAttestation;
+  /** Live in-flight turn count for this provider on this owning instance. */
+  inFlightCount?: number;
+  /** Live waiting turn count in this provider's concurrency wait queue. */
+  queuedCount?: number;
+  /** Effective concurrent in-flight turn cap (`null` = unlimited). */
+  effectiveCap?: number | null;
+};
+
+/**
+ * Wait-state metadata for a thread turn held by a provider's concurrency cap.
+ */
+export type ProviderConcurrencyWaitState = {
+  provider: AppServerBackendKind;
+  inFlightCount: number;
+  effectiveCap: number;
+  position: number;
+  tier: "interactive" | "background";
+  canStartNow: boolean;
 };
 
 export const PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE =
@@ -188,6 +220,15 @@ export function normalizeProviderAutomationAttestation(
   };
 }
 
+export function normalizeMaxConcurrentTurns(
+  value: unknown,
+): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+}
+
 export function normalizeProviderAutomationPolicyEntry(
   value: unknown,
 ): DesktopProviderAutomationPolicyEntry | undefined {
@@ -200,13 +241,21 @@ export function normalizeProviderAutomationPolicyEntry(
   if (!providerRaw || !isAppServerBackendKind(providerRaw)) {
     return undefined;
   }
-  if (!isProviderAutomationPolicyMode(raw.mode)) {
+  const mode =
+    raw.mode === undefined
+      ? PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+      : isProviderAutomationPolicyMode(raw.mode)
+        ? raw.mode
+        : undefined;
+  if (!mode) {
     return undefined;
   }
+  const maxConcurrentTurns = normalizeMaxConcurrentTurns(raw.maxConcurrentTurns);
   const attestation = normalizeProviderAutomationAttestation(raw.attestation);
   return {
     provider: providerRaw,
-    mode: raw.mode,
+    mode,
+    ...(maxConcurrentTurns !== undefined ? { maxConcurrentTurns } : {}),
     ...(attestation ? { attestation } : {}),
   };
 }
@@ -215,8 +264,8 @@ export function normalizeProviderAutomationPolicyEntry(
  * Normalize a provider automation policy table or list into a clean record
  * keyed by canonical `AppServerBackendKind`.
  *
- * Pure default rows (`mode === "inherit_policy"` with no attestation) are
- * omitted so `config.toml` only stores explicit overrides or attestations.
+ * Pure default rows (`mode === "inherit_policy"` with no concurrency cap and
+ * no attestation) are omitted so `config.toml` only stores explicit overrides.
  */
 export function normalizeProviderAutomationPolicies(
   input:
@@ -250,6 +299,7 @@ export function normalizeProviderAutomationPolicies(
   for (const entry of entries) {
     if (
       entry.mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
+      && entry.maxConcurrentTurns === undefined
       && !entry.attestation
     ) {
       byProvider.delete(entry.provider);
@@ -299,4 +349,13 @@ export function formatProviderAutomationRestrictionReason(params: {
   if (custom) return custom;
   const label = providerAutomationDisplayName(params.provider);
   return `${label} (${params.provider}) is configured to require direct operator dispatch; automated and agent-initiated invocations are blocked.`;
+}
+
+export function formatProviderConcurrencyWaitLabel(params: {
+  provider: AppServerBackendKind;
+  inFlightCount: number;
+  effectiveCap: number;
+}): string {
+  const label = providerAutomationDisplayName(params.provider);
+  return `Waiting for ${label} slot (${params.inFlightCount}/${params.effectiveCap} running)`;
 }
