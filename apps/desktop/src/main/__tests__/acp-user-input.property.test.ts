@@ -3,6 +3,14 @@ import { describe, expect, it } from "vitest";
 import type { AppServerToolRequestUserInputNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { acpElicitationUserInput, grokAskUserQuestionInput } from "../acp/acp-user-input";
 import { appendQuestionnaireAnswerImages } from "../app-server/questionnaire-answer-images";
+import {
+  addQuestionnaireImages,
+  answerQuestionnaireOption,
+  answerQuestionnaireOptionAndAdvance,
+  buildQuestionnaireResponse,
+  createQuestionnaireState,
+  removeQuestionnaireImage,
+} from "../../renderer/src/features/thread-detail/questionnaire";
 
 type Option = { const: string; title: string };
 type Field =
@@ -40,6 +48,49 @@ function schemaFor(fields: Field[]): Record<string, unknown> {
 }
 
 describe("acpElicitationUserInput", () => {
+  it.each(["exclusive", "separate Other field"] as const)(
+    "agrees with the owner when choosing an option after pasting a screenshot (%s)",
+    (mode) => {
+      const input = acpElicitationUserInput({
+        mode: "form",
+        _meta: { "cognition.ai/allowOther": true },
+        requestedSchema: schemaFor([
+          {
+            kind: "choice", key: "color", title: "Which color?", options: [{ const: "red", title: "Red" }],
+            ...(mode === "separate Other field" ? { other: "_other" } : {}),
+          },
+          { kind: "text", key: "note", title: "Any notes?" },
+        ]),
+      })!;
+      const request: AppServerToolRequestUserInputNotification = {
+        method: "item/tool/requestUserInput",
+        params: { threadId: "thread-1", requestId: "input-1", questions: input.questions },
+      };
+      const initial = createQuestionnaireState(request)!;
+      const image = { id: "screen", name: "screen.png", mimeType: "image/png", dataUrl: "data:image/png;base64,AA==" };
+      const paths = [{ questionId: "color", path: "/screens/example.png" }];
+      const withImage = addQuestionnaireImages(initial, "color", [image]);
+      const attempted = buildQuestionnaireResponse(answerQuestionnaireOption(initial, "A"));
+      const ownerContent = () => input.content(appendQuestionnaireAnswerImages(request, attempted, paths).answers);
+      const clicked = answerQuestionnaireOptionAndAdvance(withImage, "A");
+
+      // The card advances on an option click only when the owner can send both the choice and screenshot.
+      if (mode === "exclusive") {
+        expect(ownerContent).toThrow(/Submit the screenshots as an Other answer/);
+        expect(clicked).toBe(withImage);
+        const other = appendQuestionnaireAnswerImages(request, buildQuestionnaireResponse(clicked), paths);
+        expect(input.content(other.answers).color).toContain(paths[0]!.path);
+        const removed = answerQuestionnaireOptionAndAdvance(removeQuestionnaireImage(clicked, image.id), "A");
+        expect(removed.currentIndex).toBe(1);
+        expect(input.content(buildQuestionnaireResponse(removed).answers).color).toBe("red");
+      } else {
+        expect(clicked.currentIndex).toBe(1);
+        expect(buildQuestionnaireResponse(clicked)).toEqual(attempted);
+        expect(ownerContent()).toMatchObject({ color: "red", color_other: expect.stringContaining(paths[0]!.path) });
+      }
+    },
+  );
+
   it("refuses a selected option plus a screenshot when Other shares the same form field", () => {
     const input = acpElicitationUserInput({
       mode: "form",

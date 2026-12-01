@@ -138,7 +138,8 @@ export function answerQuestionnaireOptionAndAdvance(
   state: PendingQuestionnaireState,
   optionKey: string
 ): PendingQuestionnaireState {
-  return advanceAfterAnswer(answerQuestionnaireOption(state, optionKey));
+  const answered = answerQuestionnaireOption(state, optionKey);
+  return answered === state ? state : advanceAfterAnswer(answered);
 }
 
 export function answerQuestionnaireOption(
@@ -147,7 +148,7 @@ export function answerQuestionnaireOption(
 ): PendingQuestionnaireState {
   const question = state.questions[state.currentIndex];
   const option = question?.options.find((candidate) => candidate.key === optionKey);
-  if (!question || !option) {
+  if (!question || !option || questionnaireOptionsBlockedByScreenshots(state)) {
     return state;
   }
 
@@ -210,6 +211,11 @@ export function questionnaireQuestionImages(
   return questionId === undefined
     ? []
     : (state.images ?? []).filter((image) => image.questionId === questionId);
+}
+
+export function questionnaireOptionsBlockedByScreenshots(state: PendingQuestionnaireState): boolean {
+  return state.questions[state.currentIndex]?.otherAnswerExclusive === true
+    && questionnaireQuestionImages(state).length > 0;
 }
 
 /** How many more screenshots the submission can take. */

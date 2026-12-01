@@ -42383,6 +42383,11 @@ div.composer-error-row__toggle {
   background: var(--surface-overlay-hover);
 }
 
+.transcript-questionnaire__option:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .transcript-questionnaire__option:focus-visible,
 .transcript-questionnaire__option.is-selected {
   border-color: var(--accent-border);
