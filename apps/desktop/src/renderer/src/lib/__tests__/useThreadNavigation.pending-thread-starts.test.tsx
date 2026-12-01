@@ -168,6 +168,35 @@ describe("useThreadNavigation pending thread starts", () => {
     expect(result.current.pendingThreadStartRows).toEqual([]);
   });
 
+  it("retires an ended sub-thread start when its parent stays collapsed with no children query", async () => {
+    const parent: NavigationThreadSummary = {
+      ...row("parent", "idle"),
+      linkedDirectories: [{ id: "directory:/repo/project", kind: "local", label: "project", path: "/repo/project" }],
+      subthreadsCollapsed: true,
+    };
+    const child: NavigationThreadSummary = {
+      ...row("child", "idle"),
+      parentThreadId: "parent",
+      parentThreadBackend: "codex",
+      linkedDirectories: [{ id: "directory:/repo/project", kind: "local", label: "project", path: "/repo/project" }],
+    };
+    const { result, emit } = mount(async (request) => navigationQueryFixture(request, {
+      directories: [{ key: "directory:/repo/project", kind: "directory", label: "project", path: "/repo/project" }],
+      threads: [parent, child],
+    }));
+    await act(async () => { result.current.setBrowseMode("directories"); await result.current.refresh(); });
+    await waitFor(() => expect(result.current.threads.find((thread) => thread.id === "parent")?.subthreadsCollapsed).toBe(true));
+
+    emit(report("starting"));
+    expect(result.current.pendingThreadStartRows).toHaveLength(1);
+
+    await act(async () => {
+      emit(report("ended", {}, "child"));
+      await result.current.refresh();
+    });
+    await waitFor(() => expect(result.current.pendingThreadStartRows).toEqual([]));
+  });
+
   it("ignores a peer's start, and every start in a window showing a peer", async () => {
     const peer = { scope: "remote" as const, instanceId: "peer" };
     const { result, emit } = mount();
