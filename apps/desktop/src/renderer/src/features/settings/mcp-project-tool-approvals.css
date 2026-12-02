@@ -76,8 +76,11 @@
   flex: 0 0 auto;
 }
 
-.settings-mcp-projects__remove {
+/* Two classes so it outranks `.button` whichever stylesheet loads last;
+   Remove matches the 26px chip select beside it. */
+.settings-mcp-projects__row .settings-mcp-projects__remove {
   flex: 0 0 auto;
+  min-height: 26px;
   font-size: 12px;
 }
 
