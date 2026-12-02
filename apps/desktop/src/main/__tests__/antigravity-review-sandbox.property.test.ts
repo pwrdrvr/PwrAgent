@@ -1,3 +1,4 @@
+import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,6 +13,7 @@ import {
 } from "../acp/antigravity-sandbox-git-config";
 import { managedReviewEscalationDecline } from "../app-server/managed-review-approvals";
 import { antigravityReviewCommands, buildManagedReviewPrompt } from "../app-server/managed-review";
+import { resolvePwragentRoot } from "../profile";
 
 // Captured from Antigravity 1.5.20's Auto-mode sandbox on macOS: Git stops on
 // a global config include the sandbox will not let it read.
@@ -85,6 +87,29 @@ describe("Antigravity sandboxed Git config failure", () => {
         expect(item.length).toBeLessThanOrEqual(THREAD_TODO_ITEM_TEXT_MAX_LENGTH);
       }
     }));
+  });
+
+  // Rule: a denied file inside the PwrAgent root is PwrAgent's own (the
+  // bundled Git's generated system config), not an include in the operator's
+  // ~/.gitconfig, so the card must not tell them to fix their config.
+  it("ignores a file inside the PwrAgent root", () => {
+    const root = resolvePwragentRoot();
+    const segmentArbitrary = fc.stringMatching(/^[A-Za-z0-9._-]{1,20}$/u).filter((segment) => segment !== "..");
+    fc.assert(fc.property(fc.array(segmentArbitrary, { minLength: 1, maxLength: 4 }), (segments) => {
+      expect(readSandboxedGitConfigFailure(
+        `fatal: unable to access '${path.join(root, ...segments)}': Operation not permitted\n`,
+      )).toBeUndefined();
+    }));
+    expect(readSandboxedGitConfigFailure(
+      `fatal: unable to access '${path.join(root, "git", "gitconfig-f517516a20c87ae6")}': Operation not permitted\n`,
+    )).toBeUndefined();
+  });
+
+  it("still reports a file beside the PwrAgent root", () => {
+    const sibling = `${resolvePwragentRoot()}-work.gitconfig`;
+    expect(readSandboxedGitConfigFailure(
+      `fatal: unable to access '${sibling}': Operation not permitted\n`,
+    )).toBe(sibling);
   });
 
   it("ignores a path too long to report", () => {

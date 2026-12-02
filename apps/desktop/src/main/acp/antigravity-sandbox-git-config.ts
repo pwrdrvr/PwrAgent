@@ -1,3 +1,5 @@
+import { isInsideDirectory } from "../bundled-git";
+import { resolvePwragentRoot } from "../profile";
 import type { AddThreadTodoInput } from "../thread-todos/thread-todo-service";
 
 /**
@@ -27,12 +29,19 @@ const MAX_REPORTED_PATH_LENGTH = 300;
  * The Git config file Antigravity's sandbox kept Git from reading, if this
  * command output shows that failure. The `fatal:` line is Git's own, so the
  * command's shape (an `env` prefix, a subshell, a shell wrapper) does not
- * matter. A URL is a network failure, not a config read.
+ * matter. A URL is a network failure, not a config read. A file inside the
+ * PwrAgent root is PwrAgent's own, such as the bundled Git's generated system
+ * config, which no include in the operator's `~/.gitconfig` names.
  */
 export function readSandboxedGitConfigFailure(output: string | undefined): string | undefined {
   if (!output) return undefined;
   const path = SANDBOXED_GIT_CONFIG_FAILURE.exec(output)?.[1];
-  if (!path || path.length > MAX_REPORTED_PATH_LENGTH || /^[a-z][a-z0-9+.-]*:\/\//iu.test(path)) {
+  if (
+    !path
+    || path.length > MAX_REPORTED_PATH_LENGTH
+    || /^[a-z][a-z0-9+.-]*:\/\//iu.test(path)
+    || isInsideDirectory(resolvePwragentRoot(), path)
+  ) {
     return undefined;
   }
   return path;

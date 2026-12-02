@@ -21,6 +21,7 @@ import {
 } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
+import { customGitEnvironment } from "../git-runtime.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
@@ -491,7 +492,13 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     }
     this.assertOpen();
     const effectivePlatform = this.options.platform ?? process.platform;
-    let antigravityEnv = env;
+    // Auto mode runs agy's commands in a sandbox that inherits this
+    // environment but cannot read the PwrAgent root. A PwrAgent shell or dev
+    // profile hands down the bundled Git, whose generated system config lives
+    // there, so every sandboxed git command would fail and ask to leave the
+    // sandbox. agy uses the operator's Git; their own system config survives.
+    // Windows has no such sandbox, and the bundled Git may be its only Git.
+    let antigravityEnv = effectivePlatform === "win32" ? env : customGitEnvironment(env, "git");
     if (
       effectivePlatform !== "win32"
       && !this.options.isolatedLaunchDirectory
@@ -499,7 +506,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     ) {
       const configuredEnv = await prepareAntigravityTokenMiserHook(
         cwd,
-        env,
+        antigravityEnv,
         this.options.antigravityTokenMiserHook,
       );
       if (configuredEnv) {

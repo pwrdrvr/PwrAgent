@@ -161,7 +161,8 @@ export function isPwrAgentGitPath(value: string): boolean {
 /** Whether `value` is `directory` itself or something beneath it. */
 export function isInsideDirectory(directory: string, value: string): boolean {
   const relative = path.relative(directory, value);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === ""
+    || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 /** PATH under whichever casing the host uses. Windows environments vary. */

@@ -22,6 +22,8 @@ import {
 import type { AcpLaunchDescriptor } from "../acp/acp-launch-descriptor";
 import { AcpAgentClient, AcpSessionTransferBusyError } from "../acp/acp-client";
 import { acpQuotaDelayMs } from "../acp/acp-quota-holds";
+import { bundledGitEnvironment, isInsideDirectory, isPwrAgentGitPath } from "../bundled-git";
+import { resolvePwragentRoot } from "../profile";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -146,6 +148,80 @@ describe("AcpStdioJsonRpcTransport", () => {
       vi.unstubAllEnvs();
       rmSync(owner, { recursive: true, force: true });
     }
+  });
+
+  // Rule: Antigravity's Auto-mode terminal sandbox cannot read PwrAgent's
+  // root, and its commands inherit agy's environment. Whatever PwrAgent
+  // inherited (a shell or dev profile started from PwrAgent carries the
+  // bundled-Git environment), agy must not point Git at a config, helper
+  // directory or template directory there, nor put PwrAgent's Git first on
+  // PATH. Other ACP agents keep the bundled Git.
+  describe.skipIf(process.platform === "win32")("bundled Git environment", () => {
+    const pwragentGitKeys = ["GIT_CONFIG_SYSTEM", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "LOCAL_GIT_DIRECTORY"];
+
+    async function spawnedEnv(backendId: AcpBackendId, baseEnv: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+      const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-git-env-"));
+      const executable = path.join(owner, "agy");
+      writeFileSync(executable, "", { mode: 0o700 });
+      const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+      const transport = new AcpStdioJsonRpcTransport({
+        launchDescriptor: createDescriptor({
+          backendId, registryId: "antigravity", distributionKind: "local",
+          command: executable, cwd: owner, args: ["acp"], env: {},
+        }),
+        baseEnv,
+        spawn,
+      });
+      try {
+        await transport.connect();
+        return spawn.mock.calls[0]![2].env ?? {};
+      } finally {
+        await transport.close();
+        rmSync(owner, { recursive: true, force: true });
+      }
+    }
+
+    function pwragentGitPaths(env: NodeJS.ProcessEnv): string[] {
+      const owned = (value: string) => isInsideDirectory(resolvePwragentRoot(), path.resolve(value))
+        || isPwrAgentGitPath(value);
+      return [
+        ...pwragentGitKeys.filter((key) => env[key] && owned(env[key]!)).map((key) => `${key}=${env[key]}`),
+        ...(env.PATH ?? "").split(path.delimiter).filter((entry) => entry && isPwrAgentGitPath(entry))
+          .map((entry) => `PATH:${entry}`),
+      ];
+    }
+
+    const inherited = { HOME: os.homedir(), PATH: ["/usr/bin", "/bin"].join(path.delimiter) };
+
+    it.each([
+      ["a PwrAgent shell", () => bundledGitEnvironment(inherited)],
+      ["a dev profile started from one", () => bundledGitEnvironment(bundledGitEnvironment(inherited))],
+    ])("drops PwrAgent's Git for Antigravity when it inherits %s", async (_source, build) => {
+      const baseEnv = build();
+      expect(pwragentGitPaths(baseEnv)).not.toEqual([]);
+      const env = await spawnedEnv("acp:antigravity", baseEnv);
+      expect(pwragentGitPaths(env)).toEqual([]);
+      expect(env.PATH?.split(path.delimiter)).toEqual(expect.arrayContaining(["/usr/bin", "/bin"]));
+    });
+
+    it("keeps the operator's own system config for Antigravity", async () => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-operator-git-config-"));
+      const operatorConfig = path.join(directory, "gitconfig");
+      writeFileSync(operatorConfig, "[core]\n\tautocrlf = input\n");
+      try {
+        const env = await spawnedEnv("acp:antigravity", bundledGitEnvironment({ ...inherited, GIT_CONFIG_SYSTEM: operatorConfig }));
+        expect(env.GIT_CONFIG_SYSTEM).toBe(operatorConfig);
+        expect(pwragentGitPaths(env)).toEqual([]);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it("leaves the bundled Git in place for other ACP agents", async () => {
+      const env = await spawnedEnv("acp:test-agent" as AcpBackendId, bundledGitEnvironment(inherited));
+      expect(env.GIT_CONFIG_SYSTEM && isInsideDirectory(resolvePwragentRoot(), env.GIT_CONFIG_SYSTEM)).toBe(true);
+      expect(env.GIT_EXEC_PATH && isPwrAgentGitPath(env.GIT_EXEC_PATH)).toBe(true);
+    });
   });
 
   it("reads a 429 retry delay before JSON-RPC truncates the display error", async () => {
