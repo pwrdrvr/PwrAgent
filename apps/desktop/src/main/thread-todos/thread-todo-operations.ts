@@ -48,6 +48,7 @@ import {
   setThreadTodoProject,
 } from "../thread-todos/thread-todo-runtime";
 import { listThreadTodoDispatchEnvironments } from "../thread-todos/thread-todo-dispatch";
+import { hydrateThreadTodosProjectIdentity } from "../thread-todos/thread-todo-projects";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { getReviewAutoFixArming, readReviewAutoFixStatus } from "../thread-reviews/review-auto-fix";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -180,8 +181,19 @@ export const localThreadTodoOperations = {
       readManagedKeys: readManagedTodoThreadKeys,
       maxScopedManagedKeys: SCOPED_MANAGED_OWNER_LIMIT,
     });
+    const withDefaults = await todos.withDispatchDefaults(available);
+    const needsRepositoryHydration = withDefaults.some((todo) =>
+      (todo.sourceProject && !todo.sourceProject.repositoryKey)
+      || (todo.targetProject && !todo.targetProject.repositoryKey),
+    );
+    const hydrated = needsRepositoryHydration
+      ? hydrateThreadTodosProjectIdentity(
+          withDefaults,
+          await listThreadTodoProjectCandidates().catch(() => []),
+        )
+      : withDefaults;
     return {
-      todos: await todos.withDispatchDefaults(available),
+      todos: hydrated,
       mergeMethods: todos.mergeMethodPreferences(),
     };
   },

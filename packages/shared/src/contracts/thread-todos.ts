@@ -358,6 +358,14 @@ export type ThreadTodoProject = {
   key: string;
   label: string;
   path: string;
+  /**
+   * Normalized canonical repository identity (`provider/org/repo`, e.g.
+   * `github.com/pwrdrvr/pwragent`) derived from cached checkout Git remote
+   * metadata without spawning per-card git subprocesses.
+   */
+  repositoryKey?: string;
+  /** Normalized configured fetch remotes, including fork and upstream. */
+  repositoryKeys?: readonly string[];
 };
 
 export type ThreadTodoStartedThread = {
@@ -711,6 +719,12 @@ export type ListThreadTodosRequest = {
   status?: ThreadTodoStatus | "all";
   backend?: AppServerBackendKind;
   threadId?: ThreadIdentifier;
+  /**
+   * When true on a local viewer request without a thread filter, collect open
+   * cards from all connected Federation peers in addition to local cards and
+   * report disconnected enrolled peers in `unavailableInstances`.
+   */
+  includeConnectedPeers?: boolean;
 };
 
 /** An expected gap in the To-dos view, rather than a failed operator action. */

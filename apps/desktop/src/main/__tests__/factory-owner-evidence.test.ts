@@ -185,12 +185,26 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       const plus = await read({ ...params, candidate: { ...candidate, branch: "fixture+ipc", baseRef: "refs/heads/target+ipc" } });
       expect(plus.candidate).toMatchObject({ headOid: actualHead, baseOid: actualBase });
       expect(await appServerService.listFactoryProjects()).toEqual([
-        { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
+        {
+          key,
+          label: "Synthetic",
+          path: projectPath,
+          origin: { owner: "pwrdrvr", repository: "Synthetic" },
+          repositoryKey: "github.com/pwrdrvr/synthetic",
+          repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+        },
       ]);
       // Factory re-lists on every window focus; that must not run Git per project each time.
       const relist = vi.spyOn(gitExecutable, "runGitCommand");
       expect(await appServerService.listFactoryProjects()).toEqual([
-        { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
+        {
+          key,
+          label: "Synthetic",
+          path: projectPath,
+          origin: { owner: "pwrdrvr", repository: "Synthetic" },
+          repositoryKey: "github.com/pwrdrvr/synthetic",
+          repositoryKeys: ["github.com/pwrdrvr/synthetic"],
+        },
       ]);
       expect(relist).not.toHaveBeenCalled();
       relist.mockRestore();
@@ -353,7 +367,13 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
       };
       const first = await read(list);
       expect(first.pullRequests).toHaveLength(25);
-      expect(first.repository).toEqual({ host: remote.host, id: repositoryId, owner: remote.owner, name: remote.repo });
+      expect(first.repository).toEqual({
+        host: remote.host,
+        id: repositoryId,
+        owner: remote.owner,
+        name: remote.repo,
+        repositoryKey: "github.com/pwrdrvr/synthetic",
+      });
       expect(first.selected).toBeUndefined();
       const second = await read(select);
       const evidence = readEvidence(second);

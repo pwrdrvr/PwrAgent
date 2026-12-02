@@ -1,17 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
-import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { rollupPassedAtHead } from "./factory-board";
-import { rememberFactoryHandoff } from "./factory-handoffs";
+import { rememberFactoryHandoffs } from "./factory-handoffs";
 import {
   assessmentMessage,
   attachedPrProjectKey,
   canPrepareAttachedPr,
+  factoryThreadTargetUrl,
   formatFactoryError,
   preparationMessage,
+  type FactoryThreadTarget,
 } from "./prepare-for-merge";
 
 type PrDeliveryEntry = { status: "sending" | "accepted"; label: string };
@@ -22,8 +24,12 @@ function prUrlKey(url: string): string {
   return normalizeFactoryPrUrl(url) ?? url.toLowerCase();
 }
 
+function threadInstanceId(thread: NavigationThreadSummary): string | undefined {
+  return thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined;
+}
+
 function prIdentityKey(thread: NavigationThreadSummary, pr: PrSummary): string {
-  return `${thread.source}:${thread.id}:${prUrlKey(pr.url)}:${pr.headSha ?? ""}:${pr.baseSha ?? ""}`;
+  return `${threadInstanceId(thread) ?? "local"}:${thread.source}:${thread.id}:${prUrlKey(pr.url)}:${pr.headSha ?? ""}:${pr.baseSha ?? ""}`;
 }
 
 /**
@@ -72,7 +78,10 @@ export function ThreadFactoryActions({
     }
     return duplicates;
   }, [eligiblePrs]);
-  const threadScopeKey = `${thread.source}:${thread.id}`;
+  const remoteInstanceId = threadInstanceId(thread);
+  const hostLabel = remoteInstanceId ? (thread.federation?.instanceLabel?.trim() || remoteInstanceId) : undefined;
+  const peerOffline = Boolean(remoteInstanceId && thread.federation?.peerStatus && thread.federation.peerStatus !== "connected");
+  const threadScopeKey = `${remoteInstanceId ?? "local"}:${thread.source}:${thread.id}`;
   const [prevThreadScopeKey, setPrevThreadScopeKey] = useState(threadScopeKey);
   const [selectedPrKey, setSelectedPrKey] = useState<string>();
   const [deliveryByKey, setDeliveryByKey] = useState<Record<string, PrDeliveryState>>({});
@@ -131,7 +140,11 @@ export function ThreadFactoryActions({
 
   const currentPr = activePr;
   const projectKey = attachedPrProjectKey(thread, currentPr);
-  const target = { backend, threadId: thread.id };
+  const target: FactoryThreadTarget = {
+    backend,
+    threadId: thread.id,
+    ...(remoteInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: remoteInstanceId } } : {}),
+  };
   const delivery = deliveryByKey[identityKey] ?? {};
   const inspection = inspectionByKey[identityKey];
   const feedback = feedbackByPrKey[activePrKey] ?? "";
@@ -163,12 +176,22 @@ export function ThreadFactoryActions({
       const text = action === "prepare" ? preparationMessage(requestedPr.url, requestedFeedback) : assessmentMessage(requestedPr.url);
       const receipt = await api.submitThreadReply({ ...target, input: [{ type: "text", text }] });
       const started = receipt.queueStatus === "started";
-      void rememberFactoryHandoff(requestedProjectKey, requestedPr, buildThreadUrl(target), {
-        delivery: started ? "started" : "queued",
-        hasFeedback: action === "prepare" && Boolean(requestedFeedback.trim()),
-      });
+      const repositoryKey = canonicalRepositoryKeyFromPrUrl(requestedPr.url);
+      void rememberFactoryHandoffs([{
+        projectKey: requestedProjectKey,
+        ...(repositoryKey ? { repositoryKey } : {}),
+        ...(remoteInstanceId ? { instanceId: remoteInstanceId } : {}),
+        ...(hostLabel ? { instanceLabel: hostLabel } : {}),
+        pr: requestedPr,
+        threadRef: factoryThreadTargetUrl(target),
+        meta: {
+          delivery: started ? "started" : "queued",
+          hasFeedback: action === "prepare" && Boolean(requestedFeedback.trim()),
+        },
+      }]);
       if (!isSameThread()) return;
-      const label = started ? "Started in thread" : "Queued in thread";
+      const hostSuffix = hostLabel ? ` on ${hostLabel}` : "";
+      const label = started ? `Started in thread${hostSuffix}` : `Queued in thread${hostSuffix}`;
       setDeliveryByKey((previous) => ({
         ...previous,
         [requestedIdentity]: { ...previous[requestedIdentity], [action]: { status: "accepted", label } },
@@ -279,8 +302,9 @@ export function ThreadFactoryActions({
         <span className="thread-factory-actions__eyebrow">
           Factory · #{currentPr.number}
           {eligiblePrs.length > 1 ? ` (${eligiblePrs.length} PRs)` : ""}
+          {hostLabel ? ` · ${hostLabel}${peerOffline ? " (offline)" : ""}` : ""}
         </span>
-        {api.submitThreadReply && !thread.lock && !delivery.prepare ? (
+        {api.submitThreadReply && !thread.lock && !peerOffline && !delivery.prepare ? (
           <button
             type="button"
             className="thread-factory-actions__note-toggle"
@@ -339,10 +363,11 @@ export function ThreadFactoryActions({
           <button
             type="button"
             className={delivery.prepare ? "button button--secondary thread-factory-actions__btn" : "button button--primary thread-factory-actions__btn"}
-            disabled={Boolean(delivery.prepare)}
+            disabled={Boolean(delivery.prepare) || peerOffline}
             onClick={() => void dispatch("prepare")}
           >
-            {delivery.prepare?.label || `Prepare #${currentPr.number} for final merge`}
+            {delivery.prepare?.label
+              || (peerOffline ? `${hostLabel ?? "Host"} is offline` : `Prepare #${currentPr.number} for final merge`)}
           </button>
         </div>
       ) : null}
@@ -351,13 +376,13 @@ export function ThreadFactoryActions({
           <button
             type="button"
             className="button button--secondary thread-factory-actions__btn"
-            disabled={Boolean(delivery.assess)}
+            disabled={Boolean(delivery.assess) || peerOffline}
             onClick={() => void dispatch("assess")}
           >
             {delivery.assess ? `Assessment · ${delivery.assess.label}` : "Request review & risk assessment"}
           </button>
         ) : null}
-        {api.readFactoryProject && projectKey ? (
+        {!remoteInstanceId && api.readFactoryProject && projectKey ? (
           <button
             type="button"
             className="button button--secondary thread-factory-actions__btn"

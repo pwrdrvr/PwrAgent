@@ -10,23 +10,24 @@ import type {
 import {
   FACTORY_WALKTHROUGH_QUEUES,
   FACTORY_WALKTHROUGH_QUEUE_META,
-  normalizeFactoryPrUrl,
   partitionWalkthroughQueues,
 } from "@pwragent/shared/factory-walkthrough";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { SignalCount } from "../../components/SignalCount";
-import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
+import { useDesktopApi } from "../../lib/desktop-api";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
-import { FactoryDecisionInbox, filterProjectDecisionTodos, type SharedFactoryTodos } from "./FactoryDecisionInbox";
+import { FactoryDecisionInbox } from "./FactoryDecisionInbox";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { factoryTaskStarter } from "./factory-start-task";
-import { onFactoryHandoffsChanged, projectRecentHandoffs, readFactoryHandoffs } from "./factory-handoffs";
+import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
+import { formatBacklogBriefDraft } from "./factory-federation-todos";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
@@ -49,6 +50,7 @@ import {
   writeFactoryViewPreferences,
   type FactoryViewMode,
 } from "./factory-view-preferences";
+import { useFactoryFederationTodos } from "./useFactoryFederationTodos";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
 
@@ -265,7 +267,7 @@ function FactoryBoard(props: {
   const [walkthroughQueue, setWalkthroughQueue] = useState<FactoryWalkthroughQueueId>();
   const [passedKeys, setPassedKeys] = useState<Set<string>>(() => new Set());
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
-  const [openDecisionCount, setOpenDecisionCount] = useState(0);
+  const [briefDraft, setBriefDraft] = useState<{ text: string; nonce: number }>();
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
   const project = props.projects.find((candidate) => candidate.key === projectKey);
@@ -407,8 +409,6 @@ function FactoryBoard(props: {
 
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 
-  const listThreadTodos = api?.listThreadTodos;
-  const onThreadTodosChanged = api?.onThreadTodosChanged;
   const readSettings = api?.readSettings;
   const onSettingsRuntimeChanged = api?.onSettingsRuntimeChanged;
   const [worktreeFolderRevision, setWorktreeFolderRevision] = useState(0);
@@ -433,92 +433,6 @@ function FactoryBoard(props: {
     };
   }, [onSettingsRuntimeChanged, readSettings]);
 
-  const projectHandoffs = useMemo(
-    () => projectRecentHandoffs(handoffs, projectKey),
-    [handoffs, projectKey],
-  );
-  const preparedPrUrls = useMemo(
-    () => new Set(
-      projectHandoffs
-        .filter((item) => item.prUrl)
-        .map((item) => normalizeFactoryPrUrl(item.prUrl) ?? item.prUrl.toLowerCase()),
-    ),
-    [projectHandoffs],
-  );
-
-  type TodosListResult = Awaited<ReturnType<NonNullable<DesktopApi["listThreadTodos"]>>>;
-  const [rawOpenTodos, setRawOpenTodos] = useState<TodosListResult["todos"]>();
-  const [todoMergeMethods, setTodoMergeMethods] = useState<TodosListResult["mergeMethods"]>();
-  const [todosLoadError, setTodosLoadError] = useState("");
-  const todosRequestSeqRef = useRef(0);
-  const todosScheduledRef = useRef(false);
-  const refreshTodosNowRef = useRef<() => void>(() => {});
-
-  useEffect(() => {
-    if (!listThreadTodos || !projectKey) {
-      setRawOpenTodos(undefined);
-      setTodoMergeMethods(undefined);
-      setTodosLoadError("");
-      refreshTodosNowRef.current = () => {};
-      return;
-    }
-    let active = true;
-    const requestedKey = projectKey;
-    const runFetch = () => {
-      const seq = ++todosRequestSeqRef.current;
-      void listThreadTodos({ status: "open" }).then((result) => {
-        if (!active || activeProjectKeyRef.current !== requestedKey || todosRequestSeqRef.current !== seq) return;
-        setRawOpenTodos(result.todos);
-        setTodoMergeMethods(result.mergeMethods);
-        setTodosLoadError(result.errors?.join(" · ") ?? "");
-      }, (cause: unknown) => {
-        if (!active || activeProjectKeyRef.current !== requestedKey || todosRequestSeqRef.current !== seq) return;
-        const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
-        setTodosLoadError(message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim()
-          || "Could not load project to-dos.");
-      });
-    };
-    const scheduleRefresh = () => {
-      if (todosScheduledRef.current) return;
-      todosScheduledRef.current = true;
-      queueMicrotask(() => {
-        todosScheduledRef.current = false;
-        if (active && activeProjectKeyRef.current === requestedKey) runFetch();
-      });
-    };
-    refreshTodosNowRef.current = runFetch;
-    runFetch();
-    const dispose = onThreadTodosChanged?.(scheduleRefresh);
-    window.addEventListener("focus", scheduleRefresh);
-    return () => {
-      active = false;
-      todosScheduledRef.current = false;
-      refreshTodosNowRef.current = () => {};
-      dispose?.();
-      window.removeEventListener("focus", scheduleRefresh);
-    };
-  }, [listThreadTodos, onThreadTodosChanged, projectKey]);
-
-  const sharedTodos = useMemo<SharedFactoryTodos>(
-    () => ({
-      todos: rawOpenTodos,
-      mergeMethods: todoMergeMethods,
-      loadError: todosLoadError,
-      refresh: () => refreshTodosNowRef.current(),
-    }),
-    [rawOpenTodos, todoMergeMethods, todosLoadError],
-  );
-
-  useEffect(() => {
-    if (!projectKey || !rawOpenTodos) {
-      setOpenDecisionCount(0);
-      return;
-    }
-    void worktreeFolderRevision;
-    const matched = filterProjectDecisionTodos(rawOpenTodos, projectKey, projectHandoffs);
-    setOpenDecisionCount(matched?.length ?? 0);
-  }, [projectHandoffs, projectKey, rawOpenTodos, worktreeFolderRevision]);
-
   const runsForProject = useMemo(
     () => (autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
       ? autopilotSnapshot.runs
@@ -538,6 +452,32 @@ function FactoryBoard(props: {
     }
     return factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
   }, [board?.branch, board?.details, board?.inventory, linkedThreadsByPrUrl, runsForProject]);
+  const federationTodos = useFactoryFederationTodos({
+    api: api ?? undefined,
+    project,
+    boardRepositoryKey: board?.scope.projectKey === projectKey ? board?.repository.repositoryKey : undefined,
+    handoffs,
+    rows,
+    worktreeFolderRevision,
+  });
+  const {
+    localInstanceId,
+    localMachineLabel,
+    openDecisionCount,
+    preparedPrUrls,
+    projectRepositoryKeys,
+    sharedTodos,
+    startHostOptions,
+  } = federationTodos;
+  const promoteBacklogToBrief = useCallback((card: ThreadTodo) => {
+    setBriefDraft((prev) => ({
+      text: formatBacklogBriefDraft(card),
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setSelection(undefined);
+    setWalkthroughQueue(undefined);
+    setTask("brief");
+  }, []);
   const canStart = Boolean(api?.getNavigationLaunchpadConfig && api.materializeDirectoryLaunchpad);
   const preparationItems = useMemo(() => task === "prepare" ? boardPreparationItems(rows, canStart, projectKey) : [], [rows, task, canStart, projectKey]);
   const walkthroughPartition = useMemo(
@@ -923,15 +863,20 @@ function FactoryBoard(props: {
                   <FactoryDecisionInbox
                     key={project.key}
                     projectKey={project.key}
+                    projectRepositoryKeys={projectRepositoryKeys}
                     rows={rows}
                     worktreeFolderRevision={worktreeFolderRevision}
                     sharedTodos={sharedTodos}
+                    desktopApi={api}
                     list={api.listThreadTodos}
                     runAction={api.runThreadTodoAction}
                     resolveTodo={api.resolveThreadTodo}
                     onTodosChanged={api.onThreadTodosChanged}
-                    onCountChange={setOpenDecisionCount}
+                    onPromoteToBrief={canStart && props.submit ? promoteBacklogToBrief : undefined}
                     openThread={props.openThread}
+                    localInstanceId={localInstanceId}
+                    localMachineLabel={localMachineLabel}
+                    startHostOptions={startHostOptions}
                   />
                 ) : null}
                 <div hidden={task !== "brief"}>
@@ -939,6 +884,8 @@ function FactoryBoard(props: {
                     key={project.key}
                     project={project}
                     api={api}
+                    initialBrief={briefDraft?.text}
+                    initialBriefNonce={briefDraft?.nonce}
                     onOpenDecisions={api.listThreadTodos ? () => setTask("decisions") : undefined}
                   />
                 </div>
@@ -1095,6 +1042,7 @@ function FactoryBoard(props: {
   function selectProject(next: FactoryProjectOption) {
     setProjectKey(next.key);
     setTask(undefined);
+    setBriefDraft(undefined);
     setAutopilotSnapshot(undefined);
     setAutopilotError(undefined);
     setAutopilotNotice(undefined);

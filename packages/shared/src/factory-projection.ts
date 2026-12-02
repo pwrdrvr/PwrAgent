@@ -1,3 +1,4 @@
+import type { FederationConnectionState } from "./contracts/federation";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 /** Read-only inventory and evidence for one operator-selected local project. */
@@ -12,6 +13,13 @@ export interface FactoryProjectOption {
    * origin is missing or not on github.com. A read still confirms it.
    */
   origin?: { owner: string; repository: string };
+  /**
+   * Normalized canonical repository identity (`provider/org/repo`) derived from
+   * cached checkout remote metadata for cross-federation joins.
+   */
+  repositoryKey?: string;
+  /** Normalized configured fetch remotes, including fork and upstream. */
+  repositoryKeys?: readonly string[];
 }
 
 export interface FactoryProjectReadRequest {
@@ -49,7 +57,7 @@ export interface FactoryBranchSelection {
 }
 
 export interface FactoryLinkedThreadSummary {
-  /** Navigation-only pwragent://thread/<id>?backend=<kind> link. */
+  /** Navigation-only pwragent://thread/<id>?backend=<kind>[&instanceId=<id>] link. */
   threadRef: string;
   /** True when the thread currently has an active turn running. */
   running: boolean;
@@ -59,6 +67,14 @@ export interface FactoryLinkedThreadSummary {
   snoozedUntil?: number;
   /** True when the operator settled this thread. */
   settled: boolean;
+  /** Present when the thread is owned by a remote Federation peer. */
+  instanceId?: string;
+  /** Human-readable owning host label when owned by a Federation peer. */
+  instanceLabel?: string;
+  /** Connection status of the owning Federation peer. */
+  peerStatus?: FederationConnectionState;
+  /** Optional display title when already known from navigation cache. */
+  title?: string;
 }
 
 /**
@@ -173,7 +189,7 @@ export interface FactoryEvidenceSnapshot {
 
 export interface FactoryProjectProjection {
   projectKey: string;
-  repository: { host: "github.com"; id?: string; owner: string; name: string };
+  repository: { host: "github.com"; id?: string; owner: string; name: string; repositoryKey?: string };
   authority: { source: "local_owner_github" | "local_owner_git"; observedAt: number };
   /** Bounded newest-open-PR snapshot. One row never triggers another read. */
   inventory: "observed" | "unobserved";

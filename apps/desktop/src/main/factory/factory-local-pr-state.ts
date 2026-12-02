@@ -1,7 +1,10 @@
 import {
   buildPullRequestStatusKey,
   buildThreadIdentityKey,
+  isAppServerBackendKind,
   parseThreadIdentityKey,
+  resolvePullRequestIdentity,
+  type NavigationThreadSummary,
   type ThreadOverlayState,
 } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -40,6 +43,8 @@ export interface FactoryLocalPrStatePorts {
   liveReviews: () => Iterable<FactoryLiveReviewRef>;
   /** Bounded recent reviews for one thread, newest first. */
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
+  /** Synchronized federated navigation threads from connected/pinned peers (zero extra RPCs). */
+  federatedThreads?: () => Iterable<NavigationThreadSummary> | Promise<Iterable<NavigationThreadSummary>>;
 }
 
 export interface FactoryLocalPrSubject {
@@ -58,12 +63,54 @@ function compareThreadSummaries(left: FactoryLinkedThreadSummary, right: Factory
     entry.running ? 0 : (!entry.snoozed && !entry.settled) ? 1 : entry.snoozed ? 2 : 3;
   const diff = rank(left) - rank(right);
   if (diff !== 0) return diff;
+  const leftOnline = !left.instanceId || !left.peerStatus || left.peerStatus === "connected" ? 0 : 1;
+  const rightOnline = !right.instanceId || !right.peerStatus || right.peerStatus === "connected" ? 0 : 1;
+  if (leftOnline !== rightOnline) return leftOnline - rightOnline;
+  const leftRemote = left.instanceId ? 1 : 0;
+  const rightRemote = right.instanceId ? 1 : 0;
+  if (leftRemote !== rightRemote) return leftRemote - rightRemote;
   if (left.snoozed && right.snoozed) {
     const leftUntil = left.snoozedUntil ?? Number.POSITIVE_INFINITY;
     const rightUntil = right.snoozedUntil ?? Number.POSITIVE_INFINITY;
     if (leftUntil !== rightUntil) return leftUntil - rightUntil;
   }
   return left.threadRef < right.threadRef ? -1 : left.threadRef > right.threadRef ? 1 : 0;
+}
+
+function summarizeFederatedPrThread(
+  thread: NavigationThreadSummary,
+  now: number,
+): FactoryLinkedThreadSummary | undefined {
+  const ref = thread.federation?.ref;
+  if (!ref || ref.target.scope !== "remote" || !isAppServerBackendKind(thread.source)) return undefined;
+  if (thread.archivedAt !== undefined) return undefined;
+  const instanceId = ref.target.instanceId;
+  const instanceLabel = thread.federation?.instanceLabel?.trim() || instanceId;
+  const peerStatus = thread.federation?.peerStatus ?? "connected";
+  const online = peerStatus === "connected";
+  const running = online && (
+    thread.threadStatus === "active"
+    || thread.hasActiveSubAgent === true
+    || thread.hasBackgroundTasks === true
+  );
+  const settled = thread.settledAt !== undefined;
+  const snoozedUntil = thread.snoozedUntil;
+  const snoozed = !settled
+    && snoozedUntil !== undefined
+    && Number.isFinite(snoozedUntil)
+    && now < snoozedUntil;
+  const title = thread.title?.trim();
+  return {
+    threadRef: buildThreadUrl({ backend: thread.source, threadId: thread.id, instanceId }),
+    running,
+    snoozed,
+    ...(snoozed ? { snoozedUntil } : {}),
+    settled,
+    instanceId,
+    instanceLabel,
+    peerStatus,
+    ...(title ? { title: title.slice(0, 120) } : {}),
+  };
 }
 
 function reviewMatchesRepoPr(
@@ -237,8 +284,47 @@ export async function collectFactoryLocalPrStates(
     return cached;
   };
 
+  // Index synchronized federated PR-attached threads once in O(F) without peer RPCs.
+  const federatedByPr = new Map<number, FactoryLinkedThreadSummary[]>();
+  if (ports.federatedThreads) {
+    const repoOwnerLower = repository.owner.toLowerCase();
+    const repoNameLower = repository.name.toLowerCase();
+    const seenByPr = new Map<number, Set<string>>();
+    const federatedList = await ports.federatedThreads();
+    for (const thread of federatedList) {
+      if (!thread.prs?.length) continue;
+      const summary = summarizeFederatedPrThread(thread, now);
+      if (!summary) continue;
+      for (const pr of thread.prs) {
+        const identity = resolvePullRequestIdentity(pr);
+        if (
+          identity.provider !== repository.host
+          || identity.org.toLowerCase() !== repoOwnerLower
+          || identity.repo.toLowerCase() !== repoNameLower
+          || !prNumbersInPage.has(pr.number)
+        ) {
+          continue;
+        }
+        let seen = seenByPr.get(pr.number);
+        if (!seen) {
+          seen = new Set();
+          seenByPr.set(pr.number, seen);
+        }
+        if (seen.has(summary.threadRef)) continue;
+        seen.add(summary.threadRef);
+        let list = federatedByPr.get(pr.number);
+        if (!list) {
+          list = [];
+          federatedByPr.set(pr.number, list);
+        }
+        list.push(summary);
+      }
+    }
+  }
+
   for (const pr of pullRequests) {
     const identities = threadsByPr.get(pr.number) ?? [];
+    const federatedSummaries = federatedByPr.get(pr.number) ?? [];
     const prHeadLower = pr.headOid?.toLowerCase();
     let liveReviewRunning = liveReviewPrNumbers.has(pr.number);
     const pairedSummaries = identities.map((identity) => {
@@ -263,7 +349,12 @@ export async function collectFactoryLocalPrStates(
       return { identity, summary };
     });
     pairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
-    const summaries = pairedSummaries.map((entry) => entry.summary);
+    const localSummaries = pairedSummaries.map((entry) => entry.summary);
+    const seenRefs = new Set(localSummaries.map((entry) => entry.threadRef));
+    const summaries = [
+      ...localSummaries,
+      ...federatedSummaries.filter((entry) => !seenRefs.has(entry.threadRef)),
+    ];
 
     let managedReview: "running" | "settled" | "open_findings" | undefined;
     let openReviewFindings: number | undefined;

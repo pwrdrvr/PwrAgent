@@ -96,11 +96,19 @@ export function projectRemoteThreadTodo(
   return projectTodo({ ...todo, mergeMethod: resolveThreadTodoMergeMethod(todo, mergeMethods) }, target);
 }
 
+export type FederatedThreadTodoPeer = {
+  instanceId: string;
+  label: string;
+  status: string;
+  capabilities: readonly FederationCapability[];
+};
+
 export class FederatedThreadTodoService {
   constructor(private readonly options: {
     local: Operations;
     remote: ThreadTodoRemoteRequest;
     mountedThreads: () => Promise<Array<{ target: FederationRemoteTarget; backend: ThreadTodo["backend"]; threadId: string }>>;
+    federationPeers?: () => readonly FederatedThreadTodoPeer[];
     onUnavailable?: (error: unknown) => void;
   }) {}
 
@@ -120,6 +128,7 @@ export class FederatedThreadTodoService {
     }
     target ??= explicitlyLocal ? undefined : windowTarget;
     if (target) {
+      if (operation === "listTodos") delete request.includeConnectedPeers;
       // An owner that predates `declined` accepts only `dismissed` for a
       // finding, and every owner still takes that name, so it crosses as that.
       if (operation === "updateReview" && request.itemId !== undefined && request.status === "declined") {
@@ -140,21 +149,94 @@ export class FederatedThreadTodoService {
         federationTarget: target } } as ThreadTodoOperationResponse<K>;
       return response;
     }
-    const response = await (this.options.local[operation] as (request: unknown) => Promise<ThreadTodoOperationResponse<K>>)(request);
+    const localInput = operation === "listTodos"
+      ? (({ includeConnectedPeers: _include, ...rest }) => rest)(request as ListThreadTodosRequest)
+      : request;
+    const response = await (this.options.local[operation] as (request: unknown) => Promise<ThreadTodoOperationResponse<K>>)(localInput);
     if (operation !== "listTodos") return response;
     const listed = response as ThreadTodoOperationResponse<"listTodos">;
     const filter = request as ListThreadTodosRequest;
-    const mounts = await this.options.mountedThreads();
-    const unique = new Map(mounts.filter((mount) => (!filter.backend || mount.backend === filter.backend)
-      && (!filter.threadId || mount.threadId === filter.threadId))
-      .map((mount) => [JSON.stringify([mount.target.instanceId, mount.backend, mount.threadId]), mount]));
+    const includeConnectedPeers = filter.includeConnectedPeers === true && !filter.backend && !filter.threadId;
     const errors: string[] = [];
     const busyThreads: TodoBusyThread[] = [];
     const unavailableInstances = new Map<string, TodoUnavailableInstance>();
+    const coveredInstances = new Set<string>();
+    const peerTodos: ThreadTodo[][] = [];
+
+    if (includeConnectedPeers) {
+      const peers = this.options.federationPeers?.() ?? [];
+      const connectedPeers: FederatedThreadTodoPeer[] = [];
+      for (const peer of peers) {
+        if (coveredInstances.has(peer.instanceId)) continue;
+        coveredInstances.add(peer.instanceId);
+        if (peer.status !== "connected") {
+          unavailableInstances.set(peer.instanceId, {
+            instanceId: peer.instanceId,
+            label: peer.label,
+            reason: "disconnected",
+          });
+          continue;
+        }
+        if (!peer.capabilities.includes("thread_detail")) {
+          unavailableInstances.set(peer.instanceId, {
+            instanceId: peer.instanceId,
+            label: peer.label,
+            reason: "unsupported",
+          });
+          continue;
+        }
+        connectedPeers.push(peer);
+      }
+      const peerFilter: ListThreadTodosRequest = {
+        ...(filter.status ? { status: filter.status } : {}),
+      };
+      const queried = await Promise.all(connectedPeers.map(async (peer) => {
+        const peerTarget: FederationRemoteTarget = { scope: "remote", instanceId: peer.instanceId };
+        try {
+          const remoteResponse = await this.request("listTodos", {
+            ...peerFilter,
+            federationTarget: peerTarget,
+          });
+          for (const instance of remoteResponse.unavailableInstances ?? []) {
+            unavailableInstances.set(instance.instanceId, instance);
+          }
+          errors.push(...remoteResponse.errors ?? []);
+          return remoteResponse.todos;
+        } catch (error) {
+          const failure = expectedNavigationReadFailure(error);
+          if (failure?.code === "FEDERATION_PEER_UNAVAILABLE") {
+            unavailableInstances.set(peer.instanceId, {
+              instanceId: peer.instanceId,
+              label: peer.label,
+              reason: "disconnected",
+            });
+            return [];
+          }
+          this.options.onUnavailable?.(error);
+          errors.push(`${peer.label}: ${error instanceof Error ? error.message : String(error)}`);
+          return [];
+        }
+      }));
+      peerTodos.push(...queried);
+    }
+
+    const mounts = await this.options.mountedThreads();
+    const unique = new Map(mounts.filter((mount) =>
+      !coveredInstances.has(mount.target.instanceId)
+      && (!filter.backend || mount.backend === filter.backend)
+      && (!filter.threadId || mount.threadId === filter.threadId))
+      .map((mount) => [JSON.stringify([mount.target.instanceId, mount.backend, mount.threadId]), mount]));
+    const mountFilter: ListThreadTodosRequest = {
+      ...(filter.status ? { status: filter.status } : {}),
+    };
     const remote = await Promise.all([...unique.values()].map(async (mount) => {
       try {
-        const response = await this.request("listTodos", { ...filter, backend: mount.backend, threadId: mount.threadId,
-          federationTarget: mount.target });
+        const response = await this.request("listTodos", {
+          ...mountFilter,
+          backend: mount.backend,
+          threadId: mount.threadId,
+          federationTarget: mount.target,
+        });
         for (const instance of response.unavailableInstances ?? []) unavailableInstances.set(instance.instanceId, instance);
         errors.push(...response.errors ?? []);
         return response.todos;
@@ -170,8 +252,20 @@ export class FederatedThreadTodoService {
         return [];
       }
     }));
-    return { ...listed, ...(errors.length ? { errors } : {}), ...(busyThreads.length ? { busyThreads } : {}),
+    const seenIds = new Set<string>();
+    const combined: ThreadTodo[] = [];
+    for (const todo of [...listed.todos, ...peerTodos.flat(), ...remote.flat()]) {
+      if (seenIds.has(todo.id)) continue;
+      seenIds.add(todo.id);
+      combined.push(todo);
+    }
+    combined.sort((a, b) => b.createdAt - a.createdAt);
+    return {
+      ...listed,
+      ...(errors.length ? { errors } : {}),
+      ...(busyThreads.length ? { busyThreads } : {}),
       ...(unavailableInstances.size ? { unavailableInstances: [...unavailableInstances.values()] } : {}),
-      todos: [...listed.todos, ...remote.flat()].sort((a, b) => b.createdAt - a.createdAt) } as ThreadTodoOperationResponse<K>;
+      todos: combined,
+    } as ThreadTodoOperationResponse<K>;
   }
 }

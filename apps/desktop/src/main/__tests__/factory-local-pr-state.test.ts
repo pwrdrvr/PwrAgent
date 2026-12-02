@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryLinkedThreadSummary } from "@pwragent/shared/factory-projection";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
@@ -310,5 +310,121 @@ describe("collectFactoryProject cached mergeability and local state enrichment",
     // Stale cache for OLD_HEAD must NOT pollute PR #3 at HEAD.
     const pr3 = projection.pullRequests.find((pr) => pr.number === 3)!;
     expect(pr3.localState?.mergeable).toBeUndefined();
+  });
+
+  it("folds connected and disconnected federated PR threads in O(F + PRs) without claiming offline peers are running", async () => {
+    const federatedThreads = [
+      {
+        id: "t-remote-running",
+        source: "codex" as const,
+        title: "Remote fix",
+        titleSource: "explicit" as const,
+        linkedDirectories: [],
+        directoryKey: "directory:/workspace/Aster",
+        threadStatus: "active" as const,
+        federation: {
+          ref: { target: { scope: "remote" as const, instanceId: "peer-mac" }, backend: "codex" as const, threadId: "t-remote-running" },
+          instanceLabel: "Mac Studio",
+          peerStatus: "connected" as const,
+        },
+        prs: [{
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 20,
+          url: "https://github.com/northwind-labs/Aster/pull/20",
+          state: "passing" as const,
+          lifecycleState: "open" as const,
+        }],
+      },
+      {
+        id: "t-remote-offline",
+        source: "claude" as const,
+        title: "Offline peer work",
+        titleSource: "explicit" as const,
+        linkedDirectories: [],
+        directoryKey: "directory:/workspace/Aster",
+        threadStatus: "active" as const,
+        federation: {
+          ref: { target: { scope: "remote" as const, instanceId: "peer-win" }, backend: "claude" as const, threadId: "t-remote-offline" },
+          instanceLabel: "Windows Box",
+          peerStatus: "disconnected" as const,
+        },
+        prs: [{
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 21,
+          url: "https://github.com/northwind-labs/Aster/pull/21",
+          state: "passing" as const,
+          lifecycleState: "open" as const,
+        }],
+      },
+      // Duplicate of t-remote-running (e.g. from pin fallback) should deduplicate cleanly.
+      {
+        id: "t-remote-running",
+        source: "codex" as const,
+        title: "Remote fix",
+        titleSource: "explicit" as const,
+        linkedDirectories: [],
+        directoryKey: "directory:/workspace/Aster",
+        threadStatus: "idle" as const,
+        federation: {
+          ref: { target: { scope: "remote" as const, instanceId: "peer-mac" }, backend: "codex" as const, threadId: "t-remote-running" },
+          instanceLabel: "Mac Studio",
+          peerStatus: "connected" as const,
+        },
+        prs: [{
+          provider: "github.com",
+          org: "northwind-labs",
+          repo: "Aster",
+          number: 20,
+          url: "https://github.com/northwind-labs/Aster/pull/20",
+          state: "passing" as const,
+          lifecycleState: "open" as const,
+        }],
+      },
+    ];
+
+    const readOverlays = vi.fn(async () => ({}));
+    const states = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 20, headOid: HEAD }, { number: 21, headOid: HEAD }],
+      10_000,
+      {
+        linkedThreadKeys: () => undefined,
+        readOverlays,
+        isArchived: () => false,
+        hasActiveTurn: () => false,
+        liveReviews: () => [],
+        iterateThreadReviews: () => [],
+        federatedThreads: () => federatedThreads as unknown as NavigationThreadSummary[],
+      },
+    );
+
+    // Zero overlay DB reads needed for purely federated PRs.
+    expect(readOverlays).not.toHaveBeenCalled();
+
+    const pr20 = states.get(20)!;
+    expect(pr20.agentRunning).toBe(true);
+    expect(pr20.threads).toHaveLength(1);
+    expect(pr20.threads[0]).toMatchObject({
+      threadRef: "pwragent://thread/t-remote-running?backend=codex&instanceId=peer-mac",
+      running: true,
+      instanceId: "peer-mac",
+      instanceLabel: "Mac Studio",
+      peerStatus: "connected",
+    });
+
+    const pr21 = states.get(21)!;
+    expect(pr21.agentRunning).toBe(false);
+    expect(pr21.threads).toHaveLength(1);
+    expect(pr21.threads[0]).toMatchObject({
+      threadRef: "pwragent://thread/t-remote-offline?backend=claude&instanceId=peer-win",
+      running: false,
+      instanceId: "peer-win",
+      instanceLabel: "Windows Box",
+      peerStatus: "disconnected",
+    });
   });
 });

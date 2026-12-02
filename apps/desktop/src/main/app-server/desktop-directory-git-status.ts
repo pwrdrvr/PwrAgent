@@ -412,6 +412,18 @@ export class DesktopDirectoryGitStatus {
     return cached ? applyDirectoryGitStatus(directory, cached.gitStatus) : directory;
   }
 
+  getCachedRepositoryIdentity(directoryKey: string): { repositoryKey?: string; repositoryKeys?: readonly string[] } | undefined {
+    const status = this.directoryGitStatusByKey.get(directoryKey)?.gitStatus;
+    if (!status) return undefined;
+    const repositoryKey = status.originRepository?.trim().toLowerCase() || undefined;
+    const repositoryKeys = status.remoteRepositories?.map((key) => key.trim().toLowerCase()).filter(Boolean);
+    if (!repositoryKey && !repositoryKeys?.length) return undefined;
+    return {
+      ...(repositoryKey ? { repositoryKey } : {}),
+      ...(repositoryKeys?.length ? { repositoryKeys: [...new Set(repositoryKeys)] } : {}),
+    };
+  }
+
   clear(): void {
     this.pendingDirectoryGitStatusRefreshes.clear();
     this.pendingDirectoryGitStatusKeys.clear();

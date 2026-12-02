@@ -2179,6 +2179,31 @@ export class DesktopFederationRuntime {
     });
   }
 
+  /** Non-revoked enrolled and relayed peers with current connection status. */
+  listVisiblePeers(): Array<{
+    instanceId: string;
+    label: string;
+    status: FederationPeerSummary["status"];
+    capabilities: FederationCapability[];
+  }> {
+    try {
+      const peers = this.visiblePeers().filter((peer) => peer.status !== "revoked");
+      const defaults = new Set(peers.filter((peer) => peer.profileName === "default").map((peer) => peer.label));
+      return peers.map((peer) => {
+        const shortLabel = this.shortNames.shortLabelFor(peer.id, peer.label);
+        const formatted = formatFederationPeerTargetLabels({ ...peer, shortLabel }, (label) => defaults.has(label));
+        return {
+          instanceId: peer.id,
+          label: formatted.shortLabel ?? formatted.label,
+          status: peer.status,
+          capabilities: [...peer.capabilities],
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
   assertRemoteNavigationQueryProtocol(
     target: FederationRemoteTarget,
   ): void {

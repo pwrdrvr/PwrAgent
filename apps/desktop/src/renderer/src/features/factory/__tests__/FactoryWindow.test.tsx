@@ -2619,3 +2619,414 @@ it("records an attention brief handoff on turnStartFailure, upgrades on retry, a
   expect(runAction).toHaveBeenCalledTimes(1);
   await act(async () => { resolveMerge({ todo: { status: "done", result: "Merged" } }); });
 });
+
+it("folds federated PR ownership into Kanban and Prepare, prevents duplicate local worktrees, and routes replies with federationTarget", async () => {
+  const inventory = list(3);
+  inventory.pullRequests[0]!.localState = {
+    threads: [{
+      threadRef: "pwragent://thread/remote-1?backend=codex&instanceId=peer-mac",
+      running: false,
+      snoozed: false,
+      settled: false,
+      instanceId: "peer-mac",
+      instanceLabel: "Mac Studio",
+      peerStatus: "connected",
+    }],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+  };
+  inventory.pullRequests[1]!.localState = {
+    threads: [{
+      threadRef: "pwragent://thread/remote-2?backend=codex&instanceId=peer-mac",
+      running: true,
+      snoozed: false,
+      settled: false,
+      instanceId: "peer-mac",
+      instanceLabel: "Mac Studio",
+      peerStatus: "connected",
+    }],
+    agentRunning: true,
+    snoozed: false,
+    settled: false,
+  };
+  inventory.pullRequests[2]!.localState = {
+    threads: [{
+      threadRef: "pwragent://thread/remote-3?backend=claude&instanceId=peer-linux",
+      running: false,
+      snoozed: false,
+      settled: false,
+      instanceId: "peer-linux",
+      instanceLabel: "Linux Outpost",
+      peerStatus: "disconnected",
+    }],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+  };
+
+  const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
+  const start = vi.fn(async () => ({ backend: "codex" as const, threadId: "dup" }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [{ ...aster, repositoryKey: "github.com/northwind-labs/aster" }],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventory),
+    submitThreadReply: submit,
+    getNavigationLaunchpadConfig: async () => ({ defaults: { backend: "codex", executionMode: "default" } }),
+    materializeDirectoryLaunchpad: start,
+  });
+
+  render(<FactoryWindow />);
+  await load();
+  expect(screen.getByText("Running on Mac Studio")).toBeVisible();
+  expect(screen.getByText("Linux Outpost · offline")).toBeVisible();
+
+  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  // None of the 3 remotely-owned PRs should offer a duplicate local New worktree.
+  expect(screen.queryByText("New worktree")).toBeNull();
+  expect(screen.getByText("Existing thread · Mac Studio")).toBeVisible();
+  expect(screen.getByText("Linux Outpost is offline")).toBeVisible();
+
+  await click(screen.getByRole("button", { name: "Select eligible" }));
+  expect(screen.getByRole("button", { name: "Prepare 1 for final merge" })).toBeEnabled();
+  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    backend: "codex",
+    threadId: "remote-1",
+    federationTarget: { scope: "remote", instanceId: "peer-mac" },
+  }));
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("renders three federated Project to-do lanes, excludes basename collisions, gates stale disconnected peers, starts backlog cards on a chosen peer, promotes to brief, and derives cross-host handoffs without localStorage", async () => {
+  const inventory = list(1);
+  inventory.pullRequests[0]!.localState = {
+    threads: [{
+      threadRef: "pwragent://thread/live-remote?backend=codex&instanceId=peer-mac",
+      running: true,
+      snoozed: false,
+      settled: false,
+      instanceId: "peer-mac",
+      instanceLabel: "Mac Studio",
+      peerStatus: "connected",
+    }],
+    agentRunning: true,
+    snoozed: false,
+    settled: false,
+  };
+
+  const runAction = vi.fn(async (req: { id: string }) => ({
+    todo: { id: req.id, status: "done" as const, result: "Action completed" },
+  }));
+  const resolveTodo = vi.fn(async (req: { id: string; status: "done" | "dismissed" }) => ({
+    todo: { id: req.id, status: req.status },
+  }));
+  const openThread = vi.fn(async () => {});
+  const listThreadTodoProjects = vi.fn(async () => ({
+    projects: [
+      {
+        key: "directory:/workspace/Aster",
+        label: "Aster",
+        path: "/workspace/Aster",
+        repositoryKey: "github.com/northwind-labs/aster",
+      },
+    ],
+  }));
+
+  const remoteMerge = {
+    id: "remote-todo:peer-mac:m-9",
+    backend: "codex" as const,
+    threadId: "t-merge-9",
+    kind: "merge" as const,
+    status: "open" as const,
+    title: "Merge PR #9 from Mac Studio",
+    detail: "Checks green",
+    sourceProject: {
+      key: "directory:/workspace/Aster",
+      label: "Aster",
+      path: "/workspace/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/${repo.owner}/${repo.name}/pull/9` },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-mac" },
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+  const remoteDecision = {
+    id: "remote-todo:peer-mac:d-1",
+    backend: "codex" as const,
+    threadId: "t-dec-1",
+    kind: "review" as const,
+    status: "open" as const,
+    title: "Approve migration spec on Mac Studio",
+    sourceProject: {
+      key: "directory:/workspace/Aster",
+      label: "Aster",
+      path: "/workspace/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-mac" },
+    createdAt: observedAt - 10,
+    updatedAt: observedAt - 10,
+  };
+  const localBacklog = {
+    id: "backlog-ready",
+    backend: "codex" as const,
+    threadId: "t-origin-1",
+    threadTitle: "Auth refactor thread",
+    kind: "handoff" as const,
+    status: "open" as const,
+    title: "Add OAuth token rotation",
+    detail: "Rotate tokens before expiry",
+    items: [{ id: "step-1", text: "Wire refresh timer", checked: false }],
+    sourceProject: {
+      key: aster.key,
+      label: aster.label,
+      path: aster.path,
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    action: {
+      type: "start_thread" as const,
+      prompt: "Implement OAuth token rotation",
+      executionMode: "default" as const,
+    },
+    createdAt: observedAt - 20,
+    updatedAt: observedAt - 20,
+  };
+  const gatedRemoteBacklog = {
+    id: "remote-todo:peer-mac:backlog-gated",
+    backend: "codex" as const,
+    threadId: "t-origin-2",
+    threadTitle: "PR #42 thread",
+    kind: "handoff" as const,
+    status: "open" as const,
+    title: "Clean up legacy adapter",
+    sourceProject: {
+      key: "directory:/workspace/Aster",
+      label: "Aster",
+      path: "/workspace/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    action: {
+      type: "start_thread" as const,
+      prompt: "Remove legacy adapter",
+      continueAfter: {
+        mode: "all" as const,
+        conditions: [{ when: "pr_merged" as const, prUrl: `https://github.com/${repo.owner}/${repo.name}/pull/42` }],
+      },
+    },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-mac" },
+    createdAt: observedAt - 30,
+    updatedAt: observedAt - 30,
+  };
+  const staleOfflineCard = {
+    id: "remote-todo:peer-offline:stale-merge",
+    backend: "codex" as const,
+    threadId: "t-offline",
+    kind: "merge" as const,
+    status: "open" as const,
+    title: "Stale merge on Linux Outpost",
+    sourceProject: {
+      key: "directory:/srv/Aster",
+      label: "Aster",
+      path: "/srv/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/${repo.owner}/${repo.name}/pull/15` },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-offline" },
+    createdAt: observedAt - 40,
+    updatedAt: observedAt - 40,
+  };
+  const collidingBasenameOtherRepo = {
+    id: "remote-todo:peer-mac:wrong-repo",
+    backend: "codex" as const,
+    threadId: "t-wrong",
+    kind: "reminder" as const,
+    status: "open" as const,
+    title: "Different org same folder basename",
+    sourceProject: {
+      key: "directory:/workspace/Aster",
+      label: "Aster",
+      path: "/workspace/Aster",
+      repositoryKey: "github.com/other-org/aster",
+    },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-mac" },
+    createdAt: observedAt - 50,
+    updatedAt: observedAt - 50,
+  };
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [{ ...aster, repositoryKey: "github.com/northwind-labs/aster" }],
+    openFactoryThread: openThread,
+    readFactoryProject: vi.fn(async () => inventory),
+    submitThreadReply: vi.fn(async () => ({ queueStatus: "started" })),
+    getNavigationLaunchpadConfig: async () => ({ defaults: { backend: "codex", executionMode: "default" } }),
+    materializeDirectoryLaunchpad: vi.fn(async () => ({ backend: "codex", threadId: "brief-1" })),
+    readFederationHealth: vi.fn(async () => ({
+      health: {
+        enabled: true,
+        role: "client",
+        status: "connected",
+        instanceId: "local-laptop",
+        localLabel: "MacBook Pro",
+        peers: [
+          { id: "peer-mac", label: "Mac Studio", role: "gateway", status: "connected", capabilities: ["thread_detail"] },
+          { id: "peer-offline", label: "Linux Outpost", role: "outpost", status: "disconnected", capabilities: ["thread_detail"] },
+        ],
+      },
+    })),
+    listThreadTodoProjects,
+    listThreadTodos: vi.fn(async (req?: { includeConnectedPeers?: boolean }) => {
+      expect(req?.includeConnectedPeers).toBe(true);
+      return {
+        todos: [
+          remoteMerge,
+          remoteDecision,
+          localBacklog,
+          gatedRemoteBacklog,
+          staleOfflineCard,
+          collidingBasenameOtherRepo,
+        ],
+        unavailableInstances: [
+          { instanceId: "peer-offline", label: "Linux Outpost", reason: "disconnected" as const },
+        ],
+        mergeMethods: { defaultMethod: "squash" as const, byProject: {} },
+      };
+    }),
+    runThreadTodoAction: runAction,
+    resolveThreadTodo: resolveTodo,
+  });
+
+  render(<FactoryWindow />);
+  await load();
+  // 5 matched cards (excluding collidingBasenameOtherRepo).
+  await click(await screen.findByRole("button", { name: /^Project to-dos\s+5$/ }));
+
+  // Colliding basename from another org must NEVER appear.
+  expect(screen.queryByText("Different org same folder basename")).toBeNull();
+
+  // Lane 1: Ready for final merge (connected + stale offline).
+  const mergeRegion = within(screen.getByRole("region", { name: "Ready for final merge" }));
+  expect(mergeRegion.getByText("Merge PR #9 from Mac Studio")).toBeVisible();
+  const staleItem = mergeRegion.getByText("Stale merge on Linux Outpost").closest("li")!;
+  expect(staleItem).toHaveAttribute("data-stale", "true");
+  expect(within(staleItem).getByText("Stale · Linux Outpost offline")).toBeVisible();
+  expect(within(staleItem).getByRole("button", { name: "Squash merge #15" })).toBeDisabled();
+  expect(within(staleItem).getByRole("button", { name: "Dismiss" })).toBeDisabled();
+
+  // Confirming connected remote merge routes federationTarget.
+  await click(mergeRegion.getByRole("button", { name: "Squash merge #9" }));
+  await click(mergeRegion.getByRole("button", { name: "Confirm squash merge #9" }));
+  expect(runAction).toHaveBeenCalledWith({
+    id: remoteMerge.id,
+    mergeMethod: "squash",
+    federationTarget: { scope: "remote", instanceId: "peer-mac" },
+  });
+
+  // Lane 2: Decisions & blockers routes federationTarget on Mark done.
+  const decisionRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
+  expect(decisionRegion.getByText("Approve migration spec on Mac Studio")).toBeVisible();
+  await click(decisionRegion.getByRole("button", { name: "Mark done" }));
+  expect(resolveTodo).toHaveBeenCalledWith({
+    id: remoteDecision.id,
+    status: "done",
+    federationTarget: { scope: "remote", instanceId: "peer-mac" },
+  });
+
+  // Lane 3: Project backlog (from to-dos).
+  const backlogRegion = within(screen.getByRole("region", { name: "Project backlog" }));
+  expect(backlogRegion.getByText("Ready to start")).toBeVisible();
+  expect(backlogRegion.getByText("Waiting on PR #42 merge")).toBeVisible();
+  expect(backlogRegion.getByText("○ Wire refresh timer")).toBeVisible();
+
+  // Remote backlog card's Open thread routes remote instanceId.
+  const gatedCard = backlogRegion.getByText("Clean up legacy adapter").closest("li")!;
+  await click(within(gatedCard).getByRole("button", { name: "Open thread" }));
+  expect(openThread).toHaveBeenCalledWith("pwragent://thread/t-origin-2?backend=codex&instanceId=peer-mac");
+
+  // Pick Mac Studio in the host picker and click Start now (defaults to worktree mode).
+  const readyCard = backlogRegion.getByText("Add OAuth token rotation").closest("li")!;
+  const hostCombo = within(readyCard).getByRole("combobox", { name: "Start host for Add OAuth token rotation" });
+  await click(hostCombo);
+  await click(await screen.findByRole("option", { name: "Mac Studio" }));
+  await click(within(readyCard).getByRole("button", { name: "Start now" }));
+  await waitFor(() => expect(runAction).toHaveBeenCalledWith({
+    id: localBacklog.id,
+    startOnInstanceId: "peer-mac",
+    workMode: "worktree",
+    seenExecutionMode: "default",
+    seenNativeAccessMode: "none",
+  }));
+
+  // Derived cross-host handoffs appear in Recent handoffs even with empty localStorage!
+  expect(readFactoryHandoffs()).toEqual([]);
+  const handoffsRegion = within(screen.getByRole("region", { name: "Recent handoffs" }));
+  expect(handoffsRegion.getByText("Running on Mac Studio")).toBeVisible();
+  expect(handoffsRegion.getByRole("button", { name: "Open thread for #1 · Improve cache 1" })).toBeVisible();
+
+  // Promote to project brief switches to Brief view with prefilled draft.
+  await click(within(readyCard).getByRole("button", { name: "Promote to project brief" }));
+  const briefBox = screen.getByRole("textbox", { name: /What should Aster deliver/ }) as HTMLTextAreaElement;
+  expect(briefBox.value).toContain("Add OAuth token rotation");
+  expect(briefBox.value).toContain("Wire refresh timer");
+});
+
+it("dispatches federated sidebar ThreadFactoryActions with federationTarget and disables offline peers", async () => {
+  const submit = vi.fn(async () => ({ queueStatus: "started" as const }));
+  const api = { submitThreadReply: submit, readFactoryProject: vi.fn() } as never;
+
+  const pr = {
+    provider: "github.com",
+    org: repo.owner,
+    repo: repo.name,
+    number: 77,
+    url: `https://github.com/${repo.owner}/${repo.name}/pull/77`,
+    title: "Federated sidebar PR",
+    state: "passing" as const,
+    lifecycleState: "open" as const,
+  };
+  const makeThread = (peerStatus: "connected" | "disconnected") => ({
+    id: "t-fed-77",
+    source: "codex" as const,
+    title: "Federated sidebar PR",
+    titleSource: "explicit" as const,
+    directoryKey: aster.key,
+    linkedDirectories: [{ id: "dir-aster", kind: "local" as const, label: aster.label, path: aster.path }],
+    prs: [pr],
+    federation: {
+      ref: { target: { scope: "remote" as const, instanceId: "peer-mac" }, backend: "codex" as const, threadId: "t-fed-77" },
+      instanceLabel: "Mac Studio",
+      peerStatus,
+    },
+  }) as unknown as Parameters<typeof ThreadFactoryActions>[0]["thread"];
+
+  const view = render(
+    <ThreadFactoryActions
+      thread={makeThread("connected")}
+      pr={pr}
+      prs={[pr]}
+      api={api}
+    />,
+  );
+  // Local-only Inspect button is hidden for remote federated threads.
+  expect(screen.queryByRole("button", { name: /Inspect/ })).toBeNull();
+  expect(screen.getByText(/Factory · #77 · Mac Studio/)).toBeVisible();
+  await click(screen.getByRole("button", { name: "Request review & risk assessment" }));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    backend: "codex",
+    threadId: "t-fed-77",
+    federationTarget: { scope: "remote", instanceId: "peer-mac" },
+  }));
+
+  view.rerender(
+    <ThreadFactoryActions
+      thread={makeThread("disconnected")}
+      pr={pr}
+      prs={[pr]}
+      api={api}
+    />,
+  );
+  expect(screen.getByText(/Factory · #77 · Mac Studio \(offline\)/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Request review & risk assessment" })).toBeNull();
+});
