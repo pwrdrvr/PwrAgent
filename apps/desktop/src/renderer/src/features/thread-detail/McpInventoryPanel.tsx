@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CodexMcpInventoryDetail, CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { describeMcpAuthStatus } from "@pwragent/shared/mcp-auth-status";
 import { McpInventoryLine } from "../../components/McpInventoryLine";
@@ -71,12 +72,14 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
   const reloadConfirmationTimeoutRef = useRef<number | undefined>(undefined);
   const bodyId = useId();
   const reloadTooltip = useViewportTooltip({ className: "viewport-tooltip" });
-  const rendererFederationTarget = useMemo(
-    () => readRendererFederationTarget(),
-    [],
-  );
-  const federationTarget =
-    props.thread.federation?.ref.target ?? rendererFederationTarget;
+  const rendererTarget = useMemo(readRendererFederationTarget, []);
+  const target = props.thread.federation?.ref.target ?? rendererTarget;
+  const scope = target?.scope;
+  const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
+  const federationTarget = useMemo<FederationTarget | undefined>(() => {
+    if (instanceId !== undefined) return { scope: "remote", instanceId };
+    return scope === "local" ? { scope: "local" } : undefined;
+  }, [scope, instanceId]);
 
   useEffect(() => {
     let cancelled = false;
