@@ -226,7 +226,7 @@ export type BackendClient = {
   readConfiguredMcpServerNames?(params?: {
     cwd?: string;
   }): Promise<string[]>;
-  invalidateThreadListings?(notification?: AppServerNotification): void;
+  invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
@@ -1135,6 +1135,7 @@ export type RegistryThreadListParams = {
 };
 
 export type StartupProviderThreadRefresh = Readonly<{
+  deferredCodexArchiveMetadata?: true;
   backends: readonly AppServerBackendKind[];
   threads: readonly AppServerThreadSummary[];
 }>;
@@ -1154,8 +1155,8 @@ export type ArchivedMetadataObservation = {
 export type ThreadListCacheState = {
   archived: boolean;
   backend?: AppServerBackendKind;
-  /** Display readers can request a refresh separately when reusing this observation. */
-  cacheOnlyArchivedMetadata?: boolean;
+  /** Startup can publish a successful active read even if worker discovery was incomplete. */
+  deferredArchiveMetadata?: "startup" | "cache-only";
   /** Settles at the active provider read, ahead of worker and overlay discovery. */
   archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;

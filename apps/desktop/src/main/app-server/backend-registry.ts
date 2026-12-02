@@ -1136,6 +1136,11 @@ const SLOW_THREAD_READ_MS = 500;
 const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
 
+function requestsStartupArchiveDisplay(callerReason?: ThreadListCallerReason): boolean {
+  return callerReason === "renderer-navigation-query" || callerReason === "federation-navigation-query"
+    || callerReason === "navigation-snapshot" || callerReason === "ipc-list-threads";
+}
+
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
   return callerReason === "archive-cleanup"
     || callerReason === "startup-provider-refresh"
@@ -1491,6 +1496,8 @@ export class DesktopBackendRegistry {
   private durableStartupThreadHydrationAttempted = false;
   private savedStartupThreadRead?: Promise<AppServerThreadSummary[]>;
   private savedStartupThreadMetadataHydrated = false;
+  private savedDisplayArchiveGeneration?: number;
+  private startupArchiveMetadataCacheKey?: string;
   private startupProviderRefreshAttempted = false;
   private startupCodexRefreshFailed = false;
   private startupProviderRefreshPromise?: Promise<void>;
@@ -4872,7 +4879,8 @@ export class DesktopBackendRegistry {
     const pendingState: ThreadListCacheState = {
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
-      cacheOnlyArchivedMetadata: normalizedParams.cacheOnlyArchivedMetadata,
+      deferredArchiveMetadata: normalizedParams.cacheOnlyArchivedMetadata
+        ? params.callerReason === "startup-provider-refresh" ? "startup" : "cache-only" : undefined,
       ...(params.cacheOnlyArchivedMetadata && normalizedParams.cacheOnlyArchivedMetadata
         && params.backend === "codex" && !normalizedParams.filter?.trim()
         ? { archivedMetadataObservation: Promise.withResolvers<ArchivedMetadataObservation | undefined>() } : {}),
@@ -4977,6 +4985,13 @@ export class DesktopBackendRegistry {
     listingDiagnostics.remember(promise, execution);
     pendingState.promise = promise;
     this.threadListCache.set(cacheKey, pendingState);
+    // A sidebar can paint saved rows before Codex discovery is admitted.
+    if (pendingState.deferredArchiveMetadata === "startup") {
+      this.startupArchiveMetadataCacheKey = cacheKey;
+      if (this.savedDisplayArchiveGeneration === this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")) {
+        this.scheduleArchivedMetadataForDisplay({ callerReason: "navigation-snapshot" }, cacheKey, pendingState);
+      }
+    }
     return select(await promise, pendingState);
   }
 
@@ -5734,12 +5749,12 @@ export class DesktopBackendRegistry {
       const sibling = canShareProviderRead
         ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
         : undefined;
-      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.cacheOnlyArchivedMetadata
+      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.deferredArchiveMetadata
         || sibling.archivedMetadataObservation
         ? sibling?.providerRead : undefined;
       if (reusableRead && sibling) {
         cache.pendingState.archivedMetadataObservation?.resolve(sibling.archivedMetadataObservation?.promise);
-        cache.pendingState.cacheOnlyArchivedMetadata = sibling.cacheOnlyArchivedMetadata;
+        cache.pendingState.deferredArchiveMetadata = sibling.deferredArchiveMetadata;
         cache.pendingState.archivedMetadataObservation = sibling.archivedMetadataObservation;
         this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState);
       }
@@ -5821,7 +5836,8 @@ export class DesktopBackendRegistry {
     state: ThreadListCacheState,
     threads?: AppServerThreadSummary[],
   ): void {
-    if (!state.cacheOnlyArchivedMetadata || params.cacheOnlyArchivedMetadata) return;
+    if (!state.deferredArchiveMetadata || params.cacheOnlyArchivedMetadata) return;
+    if (state.deferredArchiveMetadata === "startup" && !requestsStartupArchiveDisplay(params.callerReason)) return;
     const schedule = () => !this.closed && this.threadListCache.get(cacheKey) === state
       && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
         callerReason: params.callerReason ?? "thread-list",
@@ -5837,8 +5853,8 @@ export class DesktopBackendRegistry {
           observation.scheduledGeneration = generation;
         }
       });
-    } else if (threads && !this.isIncompleteThreadList(threads) && schedule()) {
-      state.cacheOnlyArchivedMetadata = false;
+    } else if (threads && (state.deferredArchiveMetadata === "startup" || !this.isIncompleteThreadList(threads)) && schedule()) {
+      delete state.deferredArchiveMetadata;
     }
   }
 
@@ -5970,6 +5986,8 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       requireComplete?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
+      skipArchivedMetadataRefresh?: boolean;
     },
     displayMetadataObservationSequence: number,
   ): Promise<AppServerThreadSummary[] | undefined> {
@@ -5989,6 +6007,9 @@ export class DesktopBackendRegistry {
     }
 
     this.durableStartupThreadHydrationAttempted = true;
+    if (params.callerReason === "navigation-snapshot" && !params.skipArchivedMetadataRefresh && !params.cacheOnlyArchivedMetadata) {
+      this.requestStartupNavigationArchiveMetadata(undefined, params.callerReason);
+    }
     const rows = await this.hydrateSavedStartupThreads(displayMetadataObservationSequence);
     const limit = params.limit;
     let codexRows = 0;
@@ -6037,6 +6058,22 @@ export class DesktopBackendRegistry {
       });
       return backend ? rows.filter((thread) => thread.source === backend) : rows;
     });
+  }
+
+  /** A display may reuse a saved index without reaching a live provider list. */
+  requestStartupNavigationArchiveMetadata(backend: AppServerBackendScope | undefined, callerReason: ThreadListCallerReason): void {
+    if (!requestsStartupArchiveDisplay(callerReason)) return;
+    if ((backend && backend !== "all" && backend !== "codex") || !this.providerThreadSnapshotStore
+      || this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return;
+    // Publication transfers demand from the startup Codex key to the aggregate
+    // key. A restore or an overtaking read can evict either observation.
+    const key = this.startupArchiveMetadataCacheKey;
+    if (key === undefined) {
+      this.savedDisplayArchiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+      return;
+    }
+    const state = this.threadListCache.get(key);
+    if (state?.deferredArchiveMetadata === "startup") this.scheduleArchivedMetadataForDisplay({ callerReason }, key, state, state.threads);
   }
 
   private hydrateSavedStartupThreads(sequence?: number): Promise<AppServerThreadSummary[]> {
@@ -6257,6 +6294,7 @@ export class DesktopBackendRegistry {
     const threads = await this.listThreads({
       backend: "codex",
       callerReason: "startup-provider-refresh",
+      cacheOnlyArchivedMetadata: true,
       enrichDirectories: false,
       forceRefresh: true,
     });
@@ -6269,7 +6307,7 @@ export class DesktopBackendRegistry {
     backendRegistryLog.info("startup Codex backend discovery completed", {
       durationMs: Math.round(performance.now() - discoveryStartedAt),
     });
-    return { backends: ["codex"], threads };
+    return { backends: ["codex"], threads, deferredCodexArchiveMetadata: true };
   }
 
   private async refreshAcpProviderThreadsAtStartup(
@@ -6355,7 +6393,13 @@ export class DesktopBackendRegistry {
     // A thread or turn can start during discovery. Keep any newer listing
     // already cached or in flight when discarding the earlier inventory.
     if (this.threadListCacheRevision !== cacheRevision) return;
-    this.invalidateThreadListCache();
+    const deferred = refreshes.some(refresh => refresh.deferredCodexArchiveMetadata);
+    if (deferred) {
+      this.threadArchiveCoordinator.fenceStartupInventoryPublication();
+      this.evictThreadListCache();
+    } else {
+      this.invalidateThreadListCache();
+    }
     const incomplete = codexIncomplete || refreshes.some(({ threads }) => this.isIncompleteThreadList(threads));
     if (incomplete) this.incompleteThreadLists.add(currentThreads);
     if (this.threadListsWithEnvironmentTimeouts.has(acpThreads)
@@ -6366,8 +6410,10 @@ export class DesktopBackendRegistry {
       callerReason: "navigation-snapshot",
       enrichDirectories: false,
     });
+    this.startupArchiveMetadataCacheKey = deferred ? cacheKey : undefined;
     this.threadListCache.set(cacheKey, {
       archived: false,
+      deferredArchiveMetadata: deferred ? "startup" : undefined,
       expiresAt: Date.now() + this.threadListReuseWindowMs(currentThreads),
       threads: currentThreads,
       observationSequence,
@@ -20678,7 +20724,8 @@ export class DesktopBackendRegistry {
   ): ThreadListCacheHit | undefined {
     if (params.forceRefresh === true) {
       // An explicit refresh must fence a pending cache-only observation.
-      if (!params.cacheOnlyArchivedMetadata && this.threadListCache.get(cacheKey)?.cacheOnlyArchivedMetadata) return undefined;
+      if ((!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh")
+        && this.threadListCache.get(cacheKey)?.deferredArchiveMetadata) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
@@ -20754,14 +20801,18 @@ export class DesktopBackendRegistry {
   // Display metadata and navigation refreshes do not change checkout ownership.
   // Only actual workspace mutations may invalidate a removal's safety scan.
   private invalidateThreadListCache(backend?: AppServerBackendKind, workspaceChanged = false, threadId?: string, paths: readonly string[] = []): void {
-    this.threadListCacheRevision++;
-    if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
     if (workspaceChanged) {
       this.threadArchiveCoordinator.advanceArchiveWorkspaceRevision();
       if (backend) this.threadArchiveCoordinator.recordArchiveWorkspaceChange(threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, paths.length > 0);
     }
+    if (!backend) this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
+    this.evictThreadListCache(backend);
+  }
+
+  private evictThreadListCache(backend?: AppServerBackendKind): void {
+    this.threadListCacheRevision++;
+    if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
     if (!backend) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
       this.threadListCache.clear();
       return;
     }
