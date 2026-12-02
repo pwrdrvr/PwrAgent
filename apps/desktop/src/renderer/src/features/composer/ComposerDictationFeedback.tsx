@@ -46,17 +46,20 @@ function TranscriptPreview({ text }: { text: string }) {
   );
 }
 
-export function ComposerDictationFeedback({ phase, text, error, onLevel }: ComposerDictationView & {
+export function ComposerDictationFeedback({ phase, provider, text, error, onLevel }: ComposerDictationView & {
   onLevel: LevelSource;
 }) {
   if (phase === "idle" && !text && !error) return null;
+  const connectingLabel = provider === "apple"
+    ? "Starting on-device dictation and the microphone…"
+    : "Connecting to OpenAI and the microphone…";
   return (
     <div className="composer__dictation-feedback">
       {error ? <p className="composer__meta composer__meta--error" role="alert">{error}</p> : null}
       {phase !== "idle" ? (
         <p className="composer__meta composer__dictation-status" aria-live="polite">
           {phase === "listening" ? <InputLevel onLevel={onLevel} /> : null}
-          {phase === "connecting" ? "Connecting to OpenAI and the microphone…"
+          {phase === "connecting" ? connectingLabel
             : phase === "listening" ? "Listening… Enter adds this to the draft. Esc cancels."
               : "Finalizing transcript…"}
         </p>

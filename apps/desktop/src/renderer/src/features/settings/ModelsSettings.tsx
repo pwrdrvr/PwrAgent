@@ -17,6 +17,8 @@ import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contra
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import type {
   ClaudeContextWindowSetting,
+  DesktopAppleSpeechStatus,
+  DesktopAudioTranscriptionProvider,
   DesktopCodexAuthProfileCandidate,
   DesktopCodexDiscoveryCandidate,
   DesktopOpenAIDecisionsSettings,
@@ -120,7 +122,10 @@ import {
   useAcpAgentCatalog,
 } from "./useAcpAgentCatalog";
 import { SettingsSwitch } from "./SettingsSwitch";
-import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
+import {
+  DICTATION_PRICE,
+  resolveActiveDictationProvider,
+} from "../../../../shared/audio-transcription";
 import { API_KEYS_FOCUS, ApiKeysScreen, apiKeysNavSummary } from "./ApiKeysSettings";
 import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
@@ -253,6 +258,7 @@ export function ModelsSettings(props: {
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
+  onAudioTranscriptionProviderChange?: (provider: DesktopAudioTranscriptionProvider) => Promise<unknown>;
   onAudioTranscriptionApiKeyIdChange?: (apiKeyId: string | null) => Promise<unknown>;
   /** Saves `[models.claude] context_window`; main re-reads Claude's models. */
   onClaudeContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
@@ -287,6 +293,15 @@ export function ModelsSettings(props: {
   const catalogBusy = refreshingCatalog || catalogRefresh.running;
   const codex = props.snapshot.models.codex;
   const audioTranscriptionEnabled = props.snapshot.models.audioTranscriptionEnabled?.value ?? true;
+  const audioTranscriptionProvider = props.snapshot.models.audioTranscriptionProvider?.value ?? "auto";
+  const appleSpeechStatus = props.snapshot.models.audioTranscriptionAppleStatus;
+  const [installingAppleSpeech, setInstallingAppleSpeech] = useState(false);
+  const [appleSpeechInstallError, setAppleSpeechInstallError] = useState<string | undefined>();
+  const [appleSpeechStatusOverride, setAppleSpeechStatusOverride] = useState<DesktopAppleSpeechStatus | undefined>();
+  const effectiveAppleSpeechStatus = appleSpeechStatusOverride ?? appleSpeechStatus;
+  useEffect(() => {
+    setAppleSpeechStatusOverride(undefined);
+  }, [appleSpeechStatus]);
   const envForced = codex.path.source === "env";
   const managedCodexProgress = useManagedRuntimeProgress(props.desktopApi, "codex");
   const codexStatus = codexSetupStatus({
@@ -866,12 +881,46 @@ export function ModelsSettings(props: {
   }
 
   if (props.focus === AUDIO_TRANSCRIPTION_FOCUS) {
+    const providerOptions: SelectOption<DesktopAudioTranscriptionProvider>[] = [
+      { value: "auto", label: "Automatic (Apple on-device, then OpenAI)" },
+      { value: "apple", label: "Apple on-device (macOS 26+)" },
+      { value: "openai", label: "OpenAI Realtime" },
+    ];
+    const showAppleSpeechStatus = effectiveAppleSpeechStatus !== undefined
+      && effectiveAppleSpeechStatus.availability !== "unsupported";
+    const appleStatusSub = !effectiveAppleSpeechStatus
+      ? ""
+      : effectiveAppleSpeechStatus.availability === "ready"
+        ? `Ready on this Mac (${effectiveAppleSpeechStatus.locales.length} ${effectiveAppleSpeechStatus.locales.length === 1 ? "locale" : "locales"} installed). Runs locally with no API key or network.`
+        : effectiveAppleSpeechStatus.availability === "assets-missing"
+          ? "Apple on-device Speech is supported on this Mac, but no speech language model is installed yet."
+          : effectiveAppleSpeechStatus.availability === "needs-macos-26"
+            ? "Requires macOS 26 or later."
+            : "The Apple speech helper is unavailable in this build.";
+    const installAppleSpeechAssets = async (): Promise<void> => {
+      const install = props.desktopApi?.dictation?.installAppleAssets;
+      if (!install || installingAppleSpeech) return;
+      setInstallingAppleSpeech(true);
+      setAppleSpeechInstallError(undefined);
+      try {
+        const nextStatus = await install();
+        setAppleSpeechStatusOverride(nextStatus);
+      } catch (error) {
+        setAppleSpeechInstallError(
+          error instanceof Error
+            ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")
+            : "Could not download the Apple speech model.",
+        );
+      } finally {
+        setInstallingAppleSpeech(false);
+      }
+    };
     return (
       <SettingsSectionStack paneId="models-audio-transcription" aria-label="Audio transcription settings">
         <SettingsPanelHead
           eyebrow="AI Providers"
           title="Audio transcription"
-          help={`Use the composer microphone to dictate with OpenAI gpt-live-transcribe. OpenAI bills your API project ${DICTATION_PRICE} of audio. Stop dictation to add the transcript to your draft.`}
+          help={`Use the composer microphone to dictate into your draft. On macOS 26+, Apple on-device Speech runs locally for free with no API key. OpenAI gpt-live-transcribe bills your API project ${DICTATION_PRICE} of audio.`}
         />
         <SettingsSection title="Connection" sectionId="audio-transcription-connection">
           <div className="settings-fields">
@@ -881,8 +930,57 @@ export function ModelsSettings(props: {
                 disabled={props.saving}
                 label="Enabled"
                 switchQualifier="Audio transcription"
-                sub="Show the composer microphone when a key is saved. Turning this off keeps the saved key."
+                sub="Show the composer microphone when a transcription engine is ready. Turning this off keeps saved keys."
                 onChange={props.onAudioTranscriptionEnabledChange}
+              />
+            ) : null}
+            {props.onAudioTranscriptionProviderChange ? (
+              <SettingsField
+                label="Transcription engine"
+                sub="Automatic prefers Apple on-device Speech on macOS 26+ when installed, and falls back to OpenAI when an API key is saved."
+                control={
+                  <Select
+                    aria-label="Transcription engine"
+                    className="settings-select"
+                    disabled={props.saving}
+                    value={audioTranscriptionProvider}
+                    options={providerOptions}
+                    onChange={(nextProvider) => {
+                      if (nextProvider === audioTranscriptionProvider) return;
+                      void props.onAudioTranscriptionProviderChange?.(nextProvider);
+                    }}
+                  />
+                }
+              />
+            ) : null}
+            {showAppleSpeechStatus ? (
+              <SettingsField
+                label="Apple on-device Speech"
+                sub={appleStatusSub}
+                error={appleSpeechInstallError}
+                control={
+                  effectiveAppleSpeechStatus.availability === "assets-missing"
+                    && props.desktopApi?.dictation?.installAppleAssets ? (
+                    <button
+                      type="button"
+                      className="settings-button"
+                      disabled={props.saving || installingAppleSpeech}
+                      onClick={() => void installAppleSpeechAssets()}
+                    >
+                      {installingAppleSpeech ? "Downloading speech model…" : "Download speech model"}
+                    </button>
+                  ) : (
+                    <span className="settings-field-value">
+                      {effectiveAppleSpeechStatus.availability === "ready"
+                        ? "Ready"
+                        : effectiveAppleSpeechStatus.availability === "assets-missing"
+                          ? "Model needed"
+                          : effectiveAppleSpeechStatus.availability === "needs-macos-26"
+                            ? "Requires macOS 26+"
+                            : "Unavailable"}
+                    </span>
+                  )
+                }
               />
             ) : null}
             <ApiKeyPicker
@@ -1326,12 +1424,36 @@ function ModelServiceIndexRow(props: {
   const { decision, service } = props;
   if (service.focus === AUDIO_TRANSCRIPTION_FOCUS) {
     const enabled = props.snapshot.models.audioTranscriptionEnabled?.value ?? true;
+    const provider = props.snapshot.models.audioTranscriptionProvider?.value ?? "auto";
+    const appleStatus = props.snapshot.models.audioTranscriptionAppleStatus;
+    const activeProvider = resolveActiveDictationProvider({
+      enabled,
+      provider,
+      appleAvailability: appleStatus?.availability,
+      hasOpenAiKey: service.keyReady,
+    });
+    const meta = activeProvider === "apple"
+      ? "On-device composer dictation with Apple Speech"
+      : activeProvider === "openai"
+        ? "Live composer dictation with gpt-live-transcribe"
+        : appleStatus?.availability === "assets-missing" && provider !== "openai"
+          ? "On-device Apple Speech (model needed) or OpenAI"
+          : "Live composer dictation with gpt-live-transcribe";
+    const chip = !enabled
+      ? "Disabled"
+      : activeProvider === "apple"
+        ? "On-device"
+        : activeProvider === "openai"
+          ? "Enabled"
+          : provider === "apple" || appleStatus?.availability === "assets-missing"
+            ? "Model needed"
+            : "No API key";
     return (
       <SettingsIndexRow
         name={service.name}
-        meta="Live composer dictation with gpt-live-transcribe"
-        chip={enabled ? (service.keyReady ? "Enabled" : "No API key") : "Disabled"}
-        chipKind={enabled && service.keyReady ? "ok" : "muted"}
+        meta={meta}
+        chip={chip}
+        chipKind={activeProvider ? "ok" : "muted"}
         off={!enabled}
         onOpen={props.onOpen}
       />

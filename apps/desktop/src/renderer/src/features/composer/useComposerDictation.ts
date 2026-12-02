@@ -1,9 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { DictationApi } from "../../../../shared/audio-transcription";
+import type { ActiveDictationProvider, DictationApi } from "../../../../shared/audio-transcription";
 import { startDictationCapture } from "./dictation-capture";
 
 export type ComposerDictationView = {
   phase: "idle" | "connecting" | "listening" | "finishing";
+  provider?: ActiveDictationProvider;
   text?: string;
   error?: string;
 };
@@ -176,8 +177,14 @@ export function useComposerDictation(
     current.unsubscribe = api.onEvent((event) => {
       if (event.id !== current.id || !isCurrent(current)) return;
       if (event.kind === "error") fail(current, event.message);
-      else if (event.kind === "connecting") void startCapture();
-      else setView((state) => ({ ...state, text: (state.text ?? "") + event.text }));
+      else if (event.kind === "connecting") {
+        if (event.provider) setView((state) => ({ ...state, provider: event.provider }));
+        void startCapture();
+      } else if (event.kind === "preview") {
+        setView((state) => ({ ...state, text: event.text }));
+      } else {
+        setView((state) => ({ ...state, text: (state.text ?? "") + event.text }));
+      }
     });
 
     try {

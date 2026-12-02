@@ -126,18 +126,21 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
     await expect(start).toHaveCount(0);
     expect((await connection.jsonValue()).started).toBe(0);
 
-    const openTranscriptionSettings = async (status: string) => {
+    const openTranscriptionSettings = async (status?: string) => {
       await page.getByRole("button", { name: "Open settings", exact: true }).click();
       await page.getByRole("navigation", { name: "Settings sections" })
         .getByRole("button", { name: "AI Providers", exact: true }).click();
       const detail = page.getByRole("button", { name: "Open Audio transcription settings", exact: true });
-      await expect(detail).toHaveText(new RegExp(status));
+      if (status) await expect(detail).toHaveText(new RegExp(status));
       await detail.click();
     };
     const exitSettings = page.getByRole("button", { name: "Exit Settings", exact: true });
-    await openTranscriptionSettings("No API key");
+    await openTranscriptionSettings();
     const settings = page.getByRole("region", { name: "Audio transcription settings" });
     const enabled = settings.getByRole("switch", { name: "Enabled — Audio transcription" });
+    const enginePicker = settings.getByRole("combobox", { name: "Transcription engine", exact: true });
+    await enginePicker.click();
+    await page.getByRole("option", { name: "OpenAI Realtime", exact: true }).click();
     const keyPicker = settings.getByRole("combobox", { name: "OpenAI project API key", exact: true });
     await expect(settings).toContainText("$0.017 per minute ($1.02 per hour)");
     await settings.getByRole("button", { name: "+ Add key", exact: true }).click();

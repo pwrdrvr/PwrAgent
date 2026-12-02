@@ -88,6 +88,8 @@ import {
 import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   DESKTOP_UI_LAYOUT_DEFAULTS,
+  type DesktopAppleSpeechStatus,
+  type DesktopAudioTranscriptionProvider,
 } from "@pwragent/shared/contracts/settings";
 import {
   AGENT_NOTIFICATION_LIMITS_DEFAULT,
@@ -480,6 +482,7 @@ type DesktopSettingsServiceOptions = {
   }) => Promise<OpenAiCodexRuntime | undefined>;
   resolveActiveManagedGrokCommand?: () => string | undefined;
   readAntigravityBillingStatus?: () => AntigravityBillingDetectionStatus;
+  readAppleSpeechStatus?: () => DesktopAppleSpeechStatus;
   env?: NodeJS.ProcessEnv;
   argv?: readonly string[];
   secretStore: DesktopSecretStore;
@@ -1941,6 +1944,13 @@ export class DesktopSettingsService {
           config.models?.audioTranscriptionEnabled,
           true,
         ),
+        audioTranscriptionProvider: {
+          value: (config.models?.audioTranscriptionProvider ?? "auto") as DesktopAudioTranscriptionProvider,
+          source: config.models?.audioTranscriptionProvider === undefined ? "default" : "config",
+        },
+        ...(this.options.readAppleSpeechStatus
+          ? { audioTranscriptionAppleStatus: this.options.readAppleSpeechStatus() }
+          : {}),
         audioTranscriptionApiKey,
         ...(config.models?.audioTranscriptionApiKeyId
           ? { audioTranscriptionApiKeyId: config.models.audioTranscriptionApiKeyId }

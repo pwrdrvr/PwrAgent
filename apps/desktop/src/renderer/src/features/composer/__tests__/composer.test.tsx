@@ -9622,6 +9622,16 @@ describe("Composer", () => {
       append();
       expect(preview.scrollTop).toBe(300);
     });
+
+    it("labels on-device Apple dictation without OpenAI billing copy", async () => {
+      const { props, dictation } = fixture();
+      dictation.start.mockImplementation(() => new Promise<void>(() => {}));
+      render(<Composer {...props} dictationProvider="apple" />);
+      const button = screen.getByRole("button", { name: "Dictate on-device" });
+      expect(button).toHaveAttribute("data-tooltip", "Dictate on-device · Free, local");
+      fireEvent.click(button);
+      expect(await screen.findByText("Starting on-device dictation and the microphone…")).toBeInTheDocument();
+    });
   });
 
   it("keeps the draft read-only while preparing remote references and cancels before send", async () => {

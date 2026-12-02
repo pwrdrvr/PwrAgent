@@ -88,3 +88,45 @@ it("announces listening exactly when the provider and a delivering microphone ar
     },
   ), { numRuns: 40 });
 });
+
+it("replaces live preview text cleanly on volatile preview events from on-device dictation", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.string({ minLength: 1, maxLength: 30 }), { minLength: 1, maxLength: 12 }),
+    async (previews) => {
+      const ready = Promise.withResolvers<void>();
+      let receive: ((event: DictationEvent) => void) | undefined;
+      vi.mocked(startDictationCapture).mockReset().mockImplementation(async (_signal, onAudio) => {
+        onAudio(new Uint8Array([1, 0]));
+        return { finish: async () => {}, playReadyTone: vi.fn() };
+      });
+      const api = {
+        start: vi.fn(async (_id: string) => await ready.promise),
+        audio: vi.fn(async () => {}),
+        finish: vi.fn(async () => previews[previews.length - 1]),
+        cancel: vi.fn(async () => {}),
+        onEvent: (listener: (event: DictationEvent) => void) => {
+          receive = listener;
+          return () => {};
+        },
+      };
+      const hook = renderHook(() => useComposerDictation(api, "scope", () => true));
+      try {
+        await act(async () => { void hook.result.current.toggle(); });
+        const id = api.start.mock.calls[0][0];
+        await act(async () => {
+          receive?.({ id, kind: "connecting", provider: "apple" });
+          ready.resolve();
+        });
+        expect(hook.result.current.provider).toBe("apple");
+        for (const text of previews) {
+          await act(async () => {
+            receive?.({ id, kind: "preview", text });
+          });
+          expect(hook.result.current.text).toBe(text);
+        }
+      } finally {
+        hook.unmount();
+      }
+    },
+  ), { numRuns: 5 });
+});
