@@ -24,9 +24,9 @@ export function preparationMessage(prUrl: string, feedback?: string) {
   return [
     `Get ${prUrl} ready for my final merge decision. Leave the merge and any auto-merge enrollment to me.`,
     feedback?.trim() && `My feedback: ${feedback.trim()}`,
-    "Attach this PR to this thread with attach_thread_pull_request. Verify the checkout, PR head and target before editing. Apply fixes to the existing PR branch. Address the feedback, run the required checks, obtain independent managed review and resolve findings. Recheck the final revision after any fixes.",
-    "Use the Factory first-party assessment (decisions_invoke with factory_pr_review_v1) on the final evidence. Identify regression risks, post-review checks and missing proof. Respect project policy, holds and human approval gates.",
-    "Wait for outstanding checks using durable waits. When ready, use add_todo with a merge_pull_request action for this PR URL. If required evidence is missing or you need my input, raise a blocker to-do instead. Include the PR, reviewed commit, check results, risk assessment and the specific decision I need to make.",
+    "Attach this PR to this thread with attach_thread_pull_request. Verify the checkout, PR head and target before editing. Apply fixes to the existing PR branch. Address the feedback, run the required checks, obtain independent managed review and settle findings with update_review_item. Recheck the final revision's checks and review readiness in get_thread_status (if PwrAgent refuses a nested review during a review-fix turn and already credits the settled head, do not loop or block on that refusal).",
+    "Run the advisory Factory first-party assessment (decisions_invoke with definition.preset=factory_pr_review_v1) on the final evidence. If no Decisions provider is configured or reachable, do not retry other providers or block the PR on provider setup — note that the advisory provider is unconfigured and provide your own concise risk, regression and missing-proof assessment in this thread.",
+    "Wait for outstanding checks using durable waits. Check get_thread_status (prAutomation.reviewReadiness) and list_todos before raising cards: if PwrAgent already raised an open merge_pull_request offer for this PR head, do not duplicate it. Otherwise, when ready, raise one add_todo with a stable key and action.type=merge_pull_request for this PR URL (omit unchecked items so the merge action is unblocked). If required evidence is missing or you need my decision, raise one blocker to-do with a stable key instead. Report the PR, reviewed commit, check results, risk assessment and the specific decision I need to make.",
   ].filter(Boolean).join("\n\n");
 }
 
@@ -34,7 +34,7 @@ export function assessmentMessage(prUrl: string) {
   return [
     `Review and assess ${prUrl} for me. Keep this pass read-only and leave fixes and the final merge decision to me.`,
     "Check the latest head and target. Reuse an independent managed review if it covers this revision, or obtain a new one. Inspect post-review CI and compare the evidence to the intended outcome.",
-    "Run decisions_invoke with definition.preset=factory_pr_review_v1 on that evidence. Report the reviewed commit, findings, required checks, regression risk and missing proof in this thread. Raise a project to-do with the specific decision or follow-up.",
+    "Run decisions_invoke with definition.preset=factory_pr_review_v1 on that evidence; if no Decisions provider is configured or reachable, do not retry other providers or block on provider setup — note it and give your own concise risk assessment. Report the reviewed commit, findings, required checks, regression risk and missing proof in this thread. Raise one project to-do with a stable key only if there is a specific decision or follow-up for me.",
   ].join("\n\n");
 }
 

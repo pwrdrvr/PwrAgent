@@ -34,6 +34,9 @@ export function filterProjectDecisionTodos(
 ): ThreadTodo[] | undefined {
   if (!todos) return undefined;
   const threads = new Set(recent.map((item) => item.threadRef));
+  const openPrThreads = new Set(
+    recent.filter((item) => item.kind === "policy" || item.kind === "brief").map((item) => item.threadRef),
+  );
   const prs = new Set(recent.map((item) => prUrlKey(item.prUrl)).filter(Boolean));
   return todos.filter((card) => {
     if (card.federationTarget) return false;
@@ -41,9 +44,13 @@ export function filterProjectDecisionTodos(
     if (sameFactoryProjectKey(card.sourceProject?.key, projectKey)) return true;
     // A new worktree can file its card under its own checkout. Recover the project
     // from this operator's accepted handoff while respecting explicit destinations.
-    if (!threads.has(buildThreadUrl(card))) return false;
-    if (card.action?.type === "merge_pull_request") return prs.has(prUrlKey(card.action.pullRequest));
-    return !card.sourceProject || isToolManagedWorktreePath(card.sourceProject.path);
+    const cardThread = buildThreadUrl(card);
+    if (!threads.has(cardThread)) return false;
+    const isManagedWorktree = !card.sourceProject || isToolManagedWorktreePath(card.sourceProject.path);
+    if (card.action?.type === "merge_pull_request") {
+      return prs.has(prUrlKey(card.action.pullRequest)) || (isManagedWorktree && openPrThreads.has(cardThread));
+    }
+    return isManagedWorktree;
   });
 }
 
@@ -157,7 +164,9 @@ export function FactoryDecisionInbox(props: {
     const filtered: FactoryHandoff[] = [];
     for (const item of handoffs) {
       if (!sameFactoryProjectKey(item.projectKey, projectKey)) continue;
-      const dedupeKey = item.kind === "brief" ? `brief:${item.threadRef}` : `pr:${prUrlKey(item.prUrl)}`;
+      const dedupeKey = item.kind === "brief" || item.kind === "policy"
+        ? `${item.kind}:${item.threadRef}`
+        : `pr:${prUrlKey(item.prUrl)}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
       filtered.push(item);
@@ -459,19 +468,27 @@ export function FactoryDecisionInbox(props: {
             {recent.map((item) => {
               const live = handoffLiveStatus(item, handoffStatusIndex);
               const isBrief = item.kind === "brief";
+              const isPolicy = item.kind === "policy";
+              const rowKey = isBrief || isPolicy ? `${item.kind}:${item.threadRef}` : `pr:${prUrlKey(item.prUrl)}`;
               const buttonLabel = isBrief
                 ? `Open planning thread · ${item.title}`
-                : `Open thread for #${item.number}${item.title ? ` · ${item.title}` : ""}`;
+                : isPolicy
+                  ? `Open policy thread · ${item.title}`
+                  : `Open thread for #${item.number}${item.title ? ` · ${item.title}` : ""}`;
               return (
-                <li key={isBrief ? `brief:${item.threadRef}` : `pr:${prUrlKey(item.prUrl)}`} className="factory-handoff-row">
+                <li key={rowKey} className="factory-handoff-row">
                   <div className="factory-handoff-row__main">
                     <span className="factory-card-pill" data-tone={live.tone}>{live.label}</span>
                     {isBrief ? (
                       <span className="factory-preparation-num">Brief</span>
+                    ) : isPolicy ? (
+                      <span className="factory-preparation-num">Policy</span>
                     ) : (
                       <span className="factory-preparation-num">#{item.number}</span>
                     )}
-                    <span className="factory-handoff-row__title">{item.title || (isBrief ? "Project specification" : `PR #${item.number}`)}</span>
+                    <span className="factory-handoff-row__title">
+                      {item.title || (isBrief ? "Project specification" : isPolicy ? "Enable Factory semi-auto policy" : `PR #${item.number}`)}
+                    </span>
                     {item.hasFeedback ? <span className="factory-context">· with feedback</span> : null}
                   </div>
                   <div className="factory-handoff-row__right">

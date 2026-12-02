@@ -5,9 +5,11 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRow } from "../factory-board";
-import { buildHandoffStatusIndex, handoffLiveStatus } from "../FactoryDecisionInbox";
+import { buildHandoffStatusIndex, filterProjectDecisionTodos, handoffLiveStatus } from "../FactoryDecisionInbox";
 import type { FactoryHandoff, FactoryHandoffDelivery } from "../factory-handoffs";
+import { canPrepareAttachedPr } from "../prepare-for-merge";
 import { sidebarPreparationItems } from "../SidebarPreparationDialog";
+import { eligibleThreadFactoryPrs } from "../ThreadFactoryActions";
 
 function naiveHandoffLiveStatus(
   item: FactoryHandoff,
@@ -84,6 +86,16 @@ const handoffArb: fc.Arbitrary<FactoryHandoff> = fc.oneof(
     prUrl: "",
     number: 0,
     title: "Spec",
+    threadRef: `pwragent://thread/${threadId}?backend=codex`,
+    acceptedAt: 1_790_000_000_000,
+    ...(delivery ? { delivery } : {}),
+  })),
+  fc.tuple(threadIdArb, deliveryArb).map(([threadId, delivery]): FactoryHandoff => ({
+    kind: "policy",
+    projectKey: "directory:/aster",
+    prUrl: "",
+    number: 0,
+    title: "Add .pwragent/factory.toml (semi_auto)",
     threadRef: `pwragent://thread/${threadId}?backend=codex`,
     acceptedAt: 1_790_000_000_000,
     ...(delivery ? { delivery } : {}),
@@ -253,5 +265,97 @@ describe("Factory morning workflow properties & scaling bounds", () => {
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 40) },
     );
+  });
+
+  it("eligibleThreadFactoryPrs deduplicates URLs, excludes ineligible PRs, and keeps an eligible lead PR first", () => {
+    const candidateArb: fc.Arbitrary<PrSummary> = fc.tuple(
+      fc.integer({ min: 1, max: 6 }),
+      fc.constantFrom("github.com", "gitlab.com"),
+      fc.constantFrom("passing", "pending", "failing", "merged", "closed"),
+      fc.boolean(),
+      fc.constantFrom("", "/", "#discussion_r1"),
+    ).map(([number, provider, state, isFork, suffix]): PrSummary => ({
+      provider,
+      number,
+      org: "Northwind",
+      repo: "Aster",
+      url: `https://${provider}/Northwind/Aster/pull/${number}${suffix}`,
+      title: `PR ${number}`,
+      state: state as PrSummary["state"],
+      ...(isFork ? { sourceRepository: { provider, org: "external", repo: "Aster" } } : {}),
+    }));
+
+    fc.assert(
+      fc.property(
+        fc.array(candidateArb, { maxLength: 10 }),
+        fc.option(candidateArb, { nil: undefined }),
+        (prs, leadPr) => {
+          const result = eligibleThreadFactoryPrs(prs, leadPr);
+          const keys = result.map((item) => normalizeFactoryPrUrl(item.url) ?? item.url.toLowerCase());
+          expect(new Set(keys).size).toBe(keys.length);
+          for (const item of result) {
+            expect(canPrepareAttachedPr(item)).toBe(true);
+          }
+          if (leadPr && canPrepareAttachedPr(leadPr)) {
+            expect(keys[0]).toBe(normalizeFactoryPrUrl(leadPr.url) ?? leadPr.url.toLowerCase());
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("filterProjectDecisionTodos includes worktree merge cards from policy handoffs while isolating unrelated PR handoffs", () => {
+    const policyHandoff: FactoryHandoff = {
+      kind: "policy",
+      projectKey: "directory:/aster",
+      prUrl: "",
+      number: 0,
+      title: "Add .pwragent/factory.toml (semi_auto)",
+      threadRef: "pwragent://thread/wt-pol?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+      delivery: "new_worktree",
+    };
+    const prHandoff: FactoryHandoff = {
+      kind: "pr",
+      projectKey: "directory:/aster",
+      prUrl: "https://github.com/northwind/aster/pull/10",
+      number: 10,
+      title: "PR 10",
+      threadRef: "pwragent://thread/wt-pr?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+      delivery: "new_worktree",
+    };
+    const policyMergeCard: ThreadTodo = {
+      id: "todo-pol-merge",
+      backend: "codex",
+      threadId: "wt-pol",
+      kind: "merge",
+      status: "open",
+      title: "Merge semi-auto policy PR",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/abc/aster", label: "aster", path: "/Users/op/.pwragent/worktrees/abc/aster" },
+      action: { type: "merge_pull_request", pullRequest: "https://github.com/northwind/aster/pull/99" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const unrelatedPrMergeCard: ThreadTodo = {
+      id: "todo-other-merge",
+      backend: "codex",
+      threadId: "wt-pr",
+      kind: "merge",
+      status: "open",
+      title: "Merge unrelated PR",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/def/other", label: "other", path: "/Users/op/.pwragent/worktrees/def/other" },
+      action: { type: "merge_pull_request", pullRequest: "https://github.com/other/repo/pull/55" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const matched = filterProjectDecisionTodos(
+      [policyMergeCard, unrelatedPrMergeCard],
+      "directory:/aster",
+      [policyHandoff, prHandoff],
+    );
+    expect(matched?.map((card) => card.id)).toEqual(["todo-pol-merge"]);
   });
 });

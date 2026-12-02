@@ -8,6 +8,14 @@ import { rememberFactoryBriefHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { formatFactoryError } from "./prepare-for-merge";
 
+export function projectBriefMessage(projectLabel: string, brief: string): string {
+  return [
+    `Draft a project specification for ${projectLabel} from this brief:`,
+    brief.trim(),
+    "Keep this pass planning-only: do not edit files or start implementation yet. Include the intended outcome, acceptance criteria, constraints, risks and open decisions in this thread. Raise one to-do card with a stable key summarizing the open decisions for me to review before implementation (omit unchecked items unless there are concrete decisions I must settle).",
+  ].join("\n\n");
+}
+
 export function FactoryProjectBrief({
   project,
   api,
@@ -32,10 +40,7 @@ export function FactoryProjectBrief({
     setError("");
     try {
       const trimmed = brief.trim();
-      const text = [
-        `Draft a project specification for ${project.label} from this brief:`, trimmed,
-        "Include the intended outcome, acceptance criteria, constraints, risks and open decisions. Put the spec in this thread and raise a to-do for me to review it before implementation.",
-      ].join("\n\n");
+      const text = projectBriefMessage(project.label, trimmed);
       let activeThread = thread;
       if (activeThread) {
         await api.submitThreadReply!({ backend: activeThread.backend, threadId: activeThread.threadId, input: [{ type: "text", text }] });

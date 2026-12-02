@@ -9,6 +9,8 @@ import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
 import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
+import { projectBriefMessage } from "../FactoryProjectBrief";
+import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
 import { ThreadFactoryActions } from "../ThreadFactoryActions";
 import { FactoryWindow } from "../FactoryWindow";
 
@@ -2241,4 +2243,134 @@ it("resets ThreadFactoryActions state when PR changes and ignores stale inspect 
     resolveInspect1({ repository: { owner: "other", name: "other", id: "x" }, pullRequests: [] });
   });
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPanel and retries turnStartFailure without a second worktree", async () => {
+  const basePolicy = {
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+    autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+    intake: { label: "factory", redMain: true },
+    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+    verify: { commands: [], uiPaths: [] },
+    review: { maxRounds: 3, laterRounds: "new_diff" as const },
+    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
+  };
+  const makeSnapshot = (found: boolean) => ({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: { ...basePolicy, source: { ...basePolicy.source, found } },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt,
+  });
+
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "wt-policy-1",
+    executionMode: "default" as const,
+    workMode: "worktree" as const,
+    turnStartFailure: { message: "Codex busy", phase: "turn" as const },
+  }));
+  const submitThreadReply = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "wt-policy-1",
+    queueStatus: "started" as const,
+    queueEntryId: "q-pol-1",
+  }));
+  const openFactoryThread = vi.fn(async () => {});
+  const onOpenDecisions = vi.fn();
+  const api = {
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+    })),
+    materializeDirectoryLaunchpad,
+    submitThreadReply,
+    openFactoryThread,
+  } as never;
+
+  const { rerender } = render(
+    <FactoryPolicyPanel
+      snapshot={makeSnapshot(false)}
+      origin={{ owner: repo.owner, repository: repo.name }}
+      project={aster}
+      api={api}
+      onOpenDecisions={onOpenDecisions}
+      onBack={() => {}}
+    />,
+  );
+
+  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(expect.objectContaining({
+    requiredWorkMode: "worktree",
+    worktreeBase: "default_branch",
+    launchpad: expect.objectContaining({
+      directoryKey: aster.key,
+      workMode: "worktree",
+    }),
+    input: [{ type: "text", text: expect.stringContaining(".pwragent/factory.toml") }],
+  }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Codex busy");
+
+  // Retrying after turnStartFailure reuses the created worktree thread instead of spawning a second worktree.
+  await click(screen.getByRole("button", { name: "Retry starting turn" }));
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+  expect(submitThreadReply).toHaveBeenCalledOnce();
+  expect(submitThreadReply).toHaveBeenCalledWith(expect.objectContaining({
+    backend: "codex",
+    threadId: "wt-policy-1",
+  }));
+  expect(screen.getByRole("status")).toHaveTextContent("Started semi-auto policy PR thread in a worktree.");
+
+  const handoffs = readFactoryHandoffs();
+  expect(handoffs).toEqual([expect.objectContaining({
+    kind: "policy",
+    projectKey: aster.key,
+    threadRef: "pwragent://thread/wt-policy-1?backend=codex",
+    delivery: "new_worktree",
+  })]);
+
+  await click(screen.getByRole("button", { name: "Open PR thread" }));
+  expect(openFactoryThread).toHaveBeenCalledWith("pwragent://thread/wt-policy-1?backend=codex");
+  await click(screen.getByRole("button", { name: "View Project to-dos" }));
+  expect(onOpenDecisions).toHaveBeenCalledOnce();
+
+  // Existing policy file uses the update label and resets when switching projects.
+  rerender(
+    <FactoryPolicyPanel
+      snapshot={{ ...makeSnapshot(true), projectKey: "directory:/example/other" }}
+      origin={{ owner: repo.owner, repository: repo.name }}
+      project={{ ...aster, key: "directory:/example/other", label: "Other" }}
+      api={api}
+      onBack={() => {}}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Update policy via worktree PR" })).toBeEnabled();
+});
+
+it("keeps Factory prompts aligned with live agent guardrails (advisory decisions fallback, deduplicated merge cards, planning-only briefs)", () => {
+  const prep = preparationMessage("https://github.com/northwind/aster/pull/42", "Check retry cap");
+  expect(prep).toContain("Leave the merge and any auto-merge enrollment to me");
+  expect(prep).toContain("My feedback: Check retry cap");
+  expect(prep).toContain("update_review_item");
+  expect(prep).toContain("do not retry other providers or block the PR on provider setup");
+  expect(prep).toContain("prAutomation.reviewReadiness");
+  expect(prep).toContain("omit unchecked items");
+  expect(prep).toContain("stable key");
+
+  const assess = assessmentMessage("https://github.com/northwind/aster/pull/42");
+  expect(assess).toContain("Keep this pass read-only");
+  expect(assess).toContain("do not retry other providers or block on provider setup");
+  expect(assess).toContain("stable key");
+
+  const brief = projectBriefMessage("Aster", "Add exponential backoff");
+  expect(brief).toContain("Keep this pass planning-only: do not edit files or start implementation yet");
+  expect(brief).toContain("stable key");
 });

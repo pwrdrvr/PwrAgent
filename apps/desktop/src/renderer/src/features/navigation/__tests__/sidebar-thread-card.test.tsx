@@ -1505,3 +1505,68 @@ it("prepares the sidebar selection with its own feedback and excludes legacy for
   }
   expect(dialog.getAllByText("Queued in thread")).toHaveLength(2);
 });
+
+it("switches between multiple open PRs on one thread inside the hover card Factory section", async () => {
+  const read = vi.fn()
+    .mockResolvedValueOnce({ repository: { owner: "acme", name: "orbit", id: "R1" } })
+    .mockResolvedValueOnce({
+      pullRequests: [],
+      selected: { kind: "observed", evidence: {
+        revisionState: "current", revision: { headOid: "bbb2222" }, ci: "passing", receipts: [], pullRequest: {},
+      } },
+    });
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "started" });
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+  renderSidebar({
+    threads: [thread("multi-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [
+        { ...pr(7), title: "First feature PR" },
+        { ...pr(8), title: "Second follow-up PR" },
+        { ...pr(9), org: "external-fork", title: "Fork PR" },
+        { ...pr(10), state: "merged", lifecycleState: "merged", title: "Merged PR" },
+      ],
+    })],
+  });
+  const shown = hoverOpen("multi-pr-thread");
+  const switcher = within(shown).getByRole("group", { name: "Pull requests on this thread" });
+  expect(within(switcher).getAllByRole("button").map((button) => button.textContent)).toEqual(["#7", "#8"]);
+  expect(within(switcher).getByRole("button", { name: "#7" })).toHaveAttribute("aria-pressed", "true");
+  expect(shown).toHaveTextContent("First feature PR");
+
+  // Prepare #7 with its own feedback.
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Focus on retry backoff" } });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenLastCalledWith({
+    backend: "codex",
+    threadId: "multi-pr-thread",
+    input: [{ type: "text", text: expect.stringContaining("/pull/7") }],
+  });
+  expect(submit.mock.calls[0]?.[0]?.input?.[0]?.text).toContain("Focus on retry backoff");
+  expect(within(shown).getByRole("button", { name: "Started in thread" })).toBeDisabled();
+
+  // Switch to #8 inside the same hover card: fresh state, no leaked feedback, independent inspect + prepare.
+  fireEvent.click(within(switcher).getByRole("button", { name: "#8" }));
+  expect(within(switcher).getByRole("button", { name: "#8" })).toHaveAttribute("aria-pressed", "true");
+  expect(within(switcher).getByRole("button", { name: "#7" })).toHaveAttribute("data-prepared", "true");
+  expect(shown).toHaveTextContent("Second follow-up PR");
+  expect(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })).toBeEnabled();
+
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
+    projectKey: "dir1",
+    selection: expect.objectContaining({ repositoryId: "R1", number: 8 }),
+  }));
+  expect(shown).toHaveTextContent("Head bbb2222");
+
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })); });
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).toContain("/pull/8");
+  expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).not.toContain("Focus on retry backoff");
+
+  // Switching back to #7 still remembers #7 was already started in this card session.
+  fireEvent.click(within(switcher).getByRole("button", { name: "#7" }));
+  expect(within(shown).getByRole("button", { name: "Started in thread" })).toBeDisabled();
+});

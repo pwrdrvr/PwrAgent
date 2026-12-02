@@ -683,7 +683,17 @@ function FactoryBoard(props: {
 
       {props.showPolicy ? (
         matchedAutopilotSnapshot ? (
-          <FactoryPolicyPanel origin={project?.origin} snapshot={matchedAutopilotSnapshot} onBack={() => props.onTogglePolicy(false)} />
+          <FactoryPolicyPanel
+            origin={project?.origin}
+            project={project}
+            api={api ?? undefined}
+            snapshot={matchedAutopilotSnapshot}
+            onOpenDecisions={() => {
+              props.onTogglePolicy(false);
+              setTask("decisions");
+            }}
+            onBack={() => props.onTogglePolicy(false)}
+          />
         ) : (
           <section className="factory-policy-panel" aria-label="Policy and observe ledger">
             <div className="factory-policy-header">

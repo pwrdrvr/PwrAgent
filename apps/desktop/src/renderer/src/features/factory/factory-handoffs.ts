@@ -1,7 +1,7 @@
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 
-export type FactoryHandoffKind = "pr" | "brief";
+export type FactoryHandoffKind = "pr" | "brief" | "policy";
 export type FactoryHandoffDelivery = "started" | "queued" | "new_worktree" | "attention";
 
 /** A local shortcut back to accepted work. Live status belongs to the owning thread. */
@@ -37,8 +37,8 @@ export function readFactoryHandoffs(): FactoryHandoff[] {
     return saved.slice(0, LIMIT).filter((item): item is FactoryHandoff => {
       if (!item || typeof item !== "object" || typeof item.threadRef !== "string") return false;
       const link = parseThreadUrl(item.threadRef);
-      const kind = item.kind === "brief" ? "brief" : "pr";
-      const validIdentity = kind === "brief"
+      const kind: FactoryHandoffKind = item.kind === "brief" ? "brief" : item.kind === "policy" ? "policy" : "pr";
+      const validIdentity = kind === "brief" || kind === "policy"
         ? typeof item.prUrl === "string" && typeof item.number === "number" && item.number === 0
         : typeof item.prUrl === "string" && item.prUrl.length > 0 && Number.isSafeInteger(item.number) && item.number > 0;
       return Boolean(link?.backend && !link.instanceId && !link.profile)
@@ -89,7 +89,7 @@ export async function rememberFactoryHandoffs(entries: readonly FactoryPrHandoff
   if (!receipts.length) return;
   receipts.reverse();
   await writeHandoffs(receipts, (item) => {
-    if (item.kind === "brief") return true;
+    if (item.kind === "brief" || item.kind === "policy") return true;
     const itemProject = normalizeFactoryProjectKey(item.projectKey) ?? item.projectKey;
     return !seenKeys.has(`${itemProject}\0${normalizedPrKey(item.prUrl)}`);
   });
@@ -121,6 +121,30 @@ export async function rememberFactoryBriefHandoff(
     threadRef,
     acceptedAt: Date.now(),
     delivery: "started",
+  };
+  await writeHandoffs(
+    [receipt],
+    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.threadRef !== threadRef,
+  );
+}
+
+export async function rememberFactoryPolicyHandoff(
+  projectKey: string | undefined,
+  title: string,
+  threadRef: string,
+): Promise<void> {
+  if (!projectKey) return;
+  const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
+  const trimmed = title.trim().replace(/\s+/g, " ").slice(0, 120);
+  const receipt: FactoryHandoff = {
+    kind: "policy",
+    projectKey: normalizedProjectKey,
+    prUrl: "",
+    number: 0,
+    title: trimmed || "Enable Factory semi-auto policy",
+    threadRef,
+    acceptedAt: Date.now(),
+    delivery: "new_worktree",
   };
   await writeHandoffs(
     [receipt],
