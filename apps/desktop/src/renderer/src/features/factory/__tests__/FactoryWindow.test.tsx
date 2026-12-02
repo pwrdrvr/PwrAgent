@@ -588,6 +588,32 @@ it("re-lists registered projects when the window regains focus without reading G
   expect(read).not.toHaveBeenCalled();
 });
 
+it("registers a pinned project only when selected and opens its board after registration", async () => {
+  const read = vi.fn(async () => list(2));
+  const pick = vi.fn();
+  const register = vi.fn()
+    .mockResolvedValueOnce({ ok: false, reason: "inaccessible", message: "Folder unavailable." })
+    .mockResolvedValueOnce({ ok: true, directoryKey: projectKey });
+  const pin = { key: projectKey, label: aster.label, path: aster.path, requiresRegistration: true };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: vi.fn().mockResolvedValueOnce([pin]).mockResolvedValue([aster]),
+    readFactoryProject: read, openFactoryThread: vi.fn(), pickDirectoryFromDisk: pick, registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  const option = () => screen.findByRole("option", { name: /^Aster\b/ });
+  await option();
+  expect(register).not.toHaveBeenCalled();
+  await click(await option());
+  expect(await screen.findByRole("alert")).toHaveTextContent("Folder unavailable.");
+  expect(read).not.toHaveBeenCalled();
+  await click(screen.getByRole("button", { name: "Choose a project" }));
+  await click(await option());
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(register.mock.calls).toEqual([[{ path: aster.path }], [{ path: aster.path }]]);
+  expect(pick).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+});
+
 it("adds a project from the first run and opens the board on it", async () => {
   const read = vi.fn(async () => list(2));
   const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);

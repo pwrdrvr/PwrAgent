@@ -82,6 +82,7 @@ export function FactoryWindow() {
   const api = useDesktopApi();
   const list = api?.listFactoryProjects;
   const [projects, setProjects] = useState<FactoryProjectOption[]>();
+  const registeredProjects = useMemo(() => projects?.filter((row) => !row.requiresRegistration) ?? [], [projects]);
   const [listError, setListError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [listing, setListing] = useState(true);
@@ -271,7 +272,8 @@ export function FactoryWindow() {
         <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
       ) : projects?.length ? (
         <FactoryBoard
-          projects={projects}
+          projects={registeredProjects}
+          pickerProjects={projects}
           read={api.readFactoryProject}
           submit={api.submitThreadReply}
           autopilot={api.factoryAutopilot}
@@ -311,13 +313,13 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
   const [error, setError] = useState<string>();
   const pick = api?.pickDirectoryFromDisk;
   const register = api?.registerDirectoryFromDisk;
-  const add = useCallback(() => {
+  const addPath = useCallback((folder?: string) => {
     if (!pick || !register) return;
     setBusy(true);
     setError(undefined);
     void (async () => {
       try {
-        const picked = await pick();
+        const picked = folder ? { canceled: false as const, path: folder } : await pick();
         if (picked.canceled) return;
         const result = await register({ path: picked.path });
         if (result.ok) onAdded(result.directoryKey);
@@ -329,7 +331,7 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
       }
     })();
   }, [onAdded, pick, register]);
-  return pick && register ? { add, busy, error } : undefined;
+  return pick && register ? { add: () => addPath(), addPath, busy, error } : undefined;
 }
 
 function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
@@ -372,6 +374,7 @@ type Selection = { key: string; number?: number; repositoryId?: string };
 
 function FactoryBoard(props: {
   projects: FactoryProjectOption[];
+  pickerProjects: FactoryProjectOption[];
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   submit?: SubmitPreparation;
   autopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
@@ -795,7 +798,7 @@ function FactoryBoard(props: {
         <h1 className="factory-sr">
           {!props.showPolicy && task ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task] : "Factory board"}
         </h1>
-        <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
+        <FactoryProjectBar projects={props.pickerProjects} selected={project} recents={recents} busy={pending}
           confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
           online={online}
           adding={props.adding}
