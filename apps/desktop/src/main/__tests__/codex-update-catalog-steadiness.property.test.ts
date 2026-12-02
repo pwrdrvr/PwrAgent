@@ -13,6 +13,7 @@ import type {
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { findModelOption } from "@pwragent/shared/model-menu";
+import { managedCodexRoot } from "../codex-build-channel";
 import {
   createCodexAppServerGenerationPool,
   type CodexAppServerGenerationPromotion,
@@ -57,7 +58,11 @@ import { createOverlayStoreMock } from "./helpers/backend-registry-fixture";
  */
 
 const CODEX_COMMAND = "/opt/homebrew/bin/codex";
-const VERSIONS = ["0.172.0", "0.173.0", "0.174.0"] as const;
+const managedCodexCommand = (version: CodexVersion): string =>
+  path.join(managedCodexRoot(), "versions", `v${version}`, "codex");
+// 0.172.1 deliberately shares identical methods and models with 0.172.0 to
+// exercise version-only promotions and broadcasts.
+const VERSIONS = ["0.172.0", "0.172.1", "0.173.0", "0.174.0"] as const;
 type CodexVersion = (typeof VERSIONS)[number];
 
 const STEADY_MODELS = ["gpt-6.2-sol", "gpt-6.4-future"] as const;
@@ -103,12 +108,14 @@ const MODEL_SPECS: Record<string, BackendModelOption> = {
 
 const MODELS_BY_VERSION: Record<CodexVersion, readonly string[]> = {
   "0.172.0": ["gpt-6.2-sol", "gpt-6.4-future", "gpt-6.1-sol"],
+  "0.172.1": ["gpt-6.2-sol", "gpt-6.4-future", "gpt-6.1-sol"],
   "0.173.0": ["gpt-6.2-sol", "gpt-6.4-future", "gpt-6.1-sol", "gpt-6.3-sol"],
   "0.174.0": ["gpt-6.2-sol", "gpt-6.4-future", "gpt-6.3-sol"],
 };
 
 const METHODS_BY_VERSION: Record<CodexVersion, readonly string[]> = {
   "0.172.0": ["thread/list", "thread/read", "thread/start", "turn/start"],
+  "0.172.1": ["thread/list", "thread/read", "thread/start", "turn/start"],
   "0.173.0": ["thread/list", "thread/read", "thread/start", "turn/start", "turn/interrupt"],
   "0.174.0": ["thread/list", "thread/read", "thread/start", "turn/start", "turn/interrupt", "review/start"],
 };
@@ -241,14 +248,15 @@ async function flushMicrotasks(rounds = 14): Promise<void> {
 
 async function replay(
   input: Scenario,
-  options: { skipFinalQuotaPoll?: boolean } = {},
-): Promise<void> {
+  options: { skipFinalQuotaPoll?: boolean; keepFailuresAtEnd?: boolean } = {},
+): Promise<BackendSummary> {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-codex-update-catalog-"));
   const configPath = path.join(tempRoot, "config.toml");
   await writeFile(configPath, "");
   const configStore = new DesktopConfigStore({ configPath });
 
   let installedVersion: CodexVersion = "0.172.0";
+  let installedCommand = CODEX_COMMAND;
   let inode = 1;
   let rolloverFails = false;
   let modelListFails = false;
@@ -256,16 +264,20 @@ async function replay(
   let clock = 1_000_000;
   const pendingModelLists: Array<() => void> = [];
 
-  const drainPendingModelLists = (newestFirst = false): void => {
-    while (pendingModelLists.length > 0) {
-      const release = newestFirst ? pendingModelLists.pop() : pendingModelLists.shift();
-      release?.();
+  const drainPendingModelLists = async (newestFirst = false): Promise<void> => {
+    const batch = pendingModelLists.splice(0);
+    if (newestFirst) batch.reverse();
+    for (const release of batch) {
+      release();
+      await flushMicrotasks(2);
     }
   };
 
   const currentExecutable = (): CodexExecutableIdentity => ({
-    command: CODEX_COMMAND,
-    realPath: `/opt/homebrew/Caskroom/codex/${installedVersion}/bin/codex`,
+    command: installedCommand,
+    realPath: installedCommand === CODEX_COMMAND
+      ? `/opt/homebrew/Caskroom/codex/${installedVersion}/bin/codex`
+      : installedCommand,
     ino: inode,
     version: installedVersion,
   });
@@ -311,13 +323,17 @@ async function replay(
       };
     };
 
+    const ensureLaunched = (): void => {
+      if (!initialized && genIndex > 1 && rolloverFails) {
+        throw new Error("codex executable temporarily unavailable during update");
+      }
+      launch();
+    };
+
     const raw = {
       getInitializeResult: async () => {
         if (retired) throw new Error("codex app server generation retired");
-        if (!initialized && genIndex > 1 && rolloverFails) {
-          throw new Error("codex executable temporarily unavailable during update");
-        }
-        launch();
+        ensureLaunched();
         const version = launchedFrom.version as CodexVersion;
         return {
           serverInfo: { name: "Codex App Server", version },
@@ -327,6 +343,9 @@ async function replay(
       },
       listModels: async (): Promise<BackendModelOption[]> => {
         if (retired) throw new Error("codex app server generation retired");
+        if (!initialized && genIndex > 1 && rolloverFails) {
+          throw new Error("codex executable temporarily unavailable during update");
+        }
         if (laggingModelList) {
           await new Promise<void>((resolve) => {
             pendingModelLists.push(resolve);
@@ -335,16 +354,16 @@ async function replay(
         if (modelListFails) {
           throw new Error("transient model/list failure");
         }
-        launch();
+        ensureLaunched();
         const version = launchedFrom.version as CodexVersion;
         return MODELS_BY_VERSION[version].map((id) => ({ ...MODEL_SPECS[id]! }));
       },
       readAccount: async (): Promise<BackendAccountSummary> => {
-        launch();
+        ensureLaunched();
         return { type: "chatgpt", email: "operator@example.com", planType: "pro" };
       },
       readRateLimits: async (): Promise<BackendRateLimitSummary[]> => {
-        launch();
+        ensureLaunched();
         return [
           {
             name: "5h limit",
@@ -358,7 +377,7 @@ async function replay(
         ];
       },
       listThreads: async () => {
-        launch();
+        ensureLaunched();
         return [];
       },
       readAppServerExecutable: () => (initialized && !closed ? launchedFrom : undefined),
@@ -429,7 +448,7 @@ async function replay(
       };
     },
     resolveCodexRuntimeCommand: async () => ({
-      command: CODEX_COMMAND,
+      command: installedCommand,
       version: installedVersion,
     }),
   });
@@ -511,11 +530,11 @@ async function replay(
       } else if (cmd.kind === "setLaggingModelList") {
         laggingModelList = cmd.lags;
         if (!cmd.lags) {
-          drainPendingModelLists(false);
+          await drainPendingModelLists(false);
           await flushMicrotasks();
         }
       } else if (cmd.kind === "releasePendingModelLists") {
-        drainPendingModelLists(cmd.newestFirst);
+        await drainPendingModelLists(cmd.newestFirst);
         await flushMicrotasks();
         await checkSteadiness(label, false);
       } else if (cmd.kind === "stopProcess") {
@@ -524,10 +543,11 @@ async function replay(
         promotedGeneration.running = false;
         currentGenerationState.running = false;
       } else if (cmd.kind === "stockUpdate") {
-        const versionChanged = cmd.version !== installedVersion;
+        const changed = cmd.version !== installedVersion || installedCommand !== CODEX_COMMAND;
         installedVersion = cmd.version;
-        if (versionChanged) inode += 1;
-        configStore.recordCodexVersion(CODEX_COMMAND, cmd.version, versionChanged);
+        installedCommand = CODEX_COMMAND;
+        if (changed) inode += 1;
+        configStore.recordCodexVersion(CODEX_COMMAND, cmd.version, changed);
         failedColdExplicitRefresh = false;
         await registry.invalidateProviderRuntimeSelections({ acp: false, codex: true });
         await checkSteadiness(`${label}:immediate`, false);
@@ -543,16 +563,18 @@ async function replay(
         await flushMicrotasks();
         await checkSteadiness(label, !laggingModelList);
       } else if (cmd.kind === "managedSwitch") {
-        const versionChanged = cmd.version !== installedVersion;
+        const nextCommand = managedCodexCommand(cmd.version);
+        const changed = cmd.version !== installedVersion || installedCommand !== nextCommand;
         installedVersion = cmd.version;
-        if (versionChanged) inode += 1;
+        installedCommand = nextCommand;
+        if (changed) inode += 1;
         managedListener?.({
           enabled: true,
           reason: "update",
           runtime: {
-            command: CODEX_COMMAND,
-            appServerCommand: CODEX_COMMAND,
-            codeModeHostCommand: CODEX_COMMAND,
+            command: nextCommand,
+            appServerCommand: nextCommand,
+            codeModeHostCommand: nextCommand,
             metadata: {
               asset: "codex",
               checkedAt: clock,
@@ -609,37 +631,39 @@ async function replay(
 
     // Final convergence check: clear transient failures, drain lagging replies,
     // and let any deferred rollover + summary refresh settle.
-    rolloverFails = false;
-    modelListFails = false;
-    laggingModelList = false;
-    drainPendingModelLists(false);
-    await flushMicrotasks();
-    await registryModules(registry).codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
-    await flushMicrotasks();
-    if (failedColdExplicitRefresh) {
-      await registry.listBackends(
-        { includeUnavailable: true, refreshModels: "codex" },
-        issueProviderDiscoveryPermit("settings-user-action"),
-      );
-      failedColdExplicitRefresh = false;
-    }
-    if (!options.skipFinalQuotaPoll) {
-      // Run one quota poll (which also wakes any lazy-restarted runtime).
-      const nowSpy = vi.spyOn(Date, "now").mockReturnValue((clock += 10_000));
-      try {
-        await registry.listBackends({ includeUnavailable: true, refreshRateLimits: true });
-      } finally {
-        nowSpy.mockRestore();
-      }
+    if (!options.keepFailuresAtEnd) {
+      rolloverFails = false;
+      modelListFails = false;
+      laggingModelList = false;
+      await drainPendingModelLists(false);
       await flushMicrotasks();
+      await registryModules(registry).codexRuntimeSupervisor.maybeRestartCodexForManagedRuntimeChange();
+      await flushMicrotasks();
+      if (failedColdExplicitRefresh) {
+        await registry.listBackends(
+          { includeUnavailable: true, refreshModels: "codex" },
+          issueProviderDiscoveryPermit("settings-user-action"),
+        );
+        failedColdExplicitRefresh = false;
+      }
+      if (!options.skipFinalQuotaPoll) {
+        // Run one quota poll (which also wakes any lazy-restarted runtime).
+        const nowSpy = vi.spyOn(Date, "now").mockReturnValue((clock += 10_000));
+        try {
+          await registry.listBackends({ includeUnavailable: true, refreshRateLimits: true });
+        } finally {
+          nowSpy.mockRestore();
+        }
+        await flushMicrotasks();
+      }
     }
-    const finalCodex = await checkSteadiness("final");
+    const finalCodex = await checkSteadiness("final", !options.keepFailuresAtEnd);
     const finalFederated = (await federationBackends()).find((b) => b.kind === "codex");
 
     // Once the live server is running on installedVersion (either via promotion
     // or lazy launch), both local and federated summaries must agree on that
     // version's exact live methods and model catalog.
-    if (currentGenerationState.running && currentGenerationState.version === installedVersion) {
+    if (!options.keepFailuresAtEnd && currentGenerationState.running && currentGenerationState.version === installedVersion) {
       const expected = {
         serverVersion: installedVersion,
         methods: [...METHODS_BY_VERSION[installedVersion]],
@@ -657,14 +681,20 @@ async function replay(
         methods: finalFederated?.methods,
         modelIds: (finalFederated?.launchpadOptions?.models ?? []).map((m) => m.id),
       }).toEqual({ surface: "federation", ...expected });
-      // If version moved off 0.172.0 via promotion/recovery, windows must have
-      // received at least one `backend/providerStatus/updated` broadcast.
-      if (installedVersion !== "0.172.0" && promotedGeneration.running && promotedGeneration.version === installedVersion) {
+      // If version or runtimeBuild moved off initial 0.172.0 stock via
+      // promotion/recovery, windows must have received at least one
+      // `backend/providerStatus/updated` broadcast.
+      if (
+        (installedVersion !== "0.172.0" || installedCommand !== CODEX_COMMAND)
+        && promotedGeneration.running
+        && promotedGeneration.version === installedVersion
+      ) {
         expect(providerStatusUpdateCount).toBeGreaterThan(0);
       }
     }
+    return finalCodex;
   } finally {
-    drainPendingModelLists(false);
+    await drainPendingModelLists(false);
     unsubscribeEvents();
     await registry.close();
     configStore.dispose();
@@ -717,18 +747,126 @@ describe("Codex update catalog steadiness", () => {
     });
   });
 
-  it("does not let a slow older generation model/list overwrite a newer update", async () => {
-    await replay(
+  it("does not let a slow older generation model/list overwrite a newer update or retained models", async () => {
+    const finalCodex = await replay(
       {
         commands: [
           { kind: "setLaggingModelList", lags: true },
           { kind: "externalUpgrade", version: "0.173.0" },
           { kind: "externalUpgrade", version: "0.174.0" },
           { kind: "releasePendingModelLists", newestFirst: true },
+          { kind: "setLaggingModelList", lags: false },
+          // Fail subsequent `model/list` and invalidate so the summary must
+          // read `lastDiscoveredCodexOwnModels` directly — proving 0.173.0's
+          // stale reply did not overwrite 0.174.0's retained catalog.
+          { kind: "setModelListFails", fails: true },
+          { kind: "settingsInvalidate" },
+        ],
+      },
+      { skipFinalQuotaPoll: true, keepFailuresAtEnd: true },
+    );
+    expect((finalCodex.launchpadOptions?.models ?? []).map((model) => model.id)).toEqual([
+      "gpt-6.2-sol",
+      "gpt-6.4-future",
+      "gpt-6.3-sol",
+    ]);
+  });
+
+  it("broadcasts backend/providerStatus/updated on a version-only promotion with identical methods and models", async () => {
+    await replay(
+      {
+        commands: [
+          { kind: "externalUpgrade", version: "0.172.1" },
+          { kind: "readAndAdmit" },
         ],
       },
       { skipFinalQuotaPoll: true },
     );
+  });
+
+  it("broadcasts backend/providerStatus/updated on a managed switch with identical version, methods, and models", async () => {
+    await replay(
+      {
+        commands: [
+          { kind: "managedSwitch", version: "0.172.0" },
+          { kind: "readAndAdmit" },
+        ],
+      },
+      { skipFinalQuotaPoll: true },
+    );
+  });
+
+  it("preserves discovered models when explicit Settings refresh fails against an unstartable binary after invalidation", async () => {
+    await replay({
+      commands: [
+        { kind: "stopProcess" },
+        { kind: "settingsInvalidate" },
+        { kind: "setRolloverFails", fails: true },
+        { kind: "explicitRefresh" },
+        { kind: "readAndAdmit" },
+      ],
+    });
+  });
+
+  it("updates retained OpenAI models when refreshCodexProviderCatalogs publishes a newer catalog", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-codex-provider-refresh-"));
+    const configPath = path.join(tempRoot, "config.toml");
+    await writeFile(configPath, "");
+    const configStore = new DesktopConfigStore({ configPath });
+    let liveModels: BackendModelOption[] = [
+      { ...MODEL_SPECS["gpt-6.2-sol"]! },
+      { ...MODEL_SPECS["gpt-6.4-future"]! },
+    ];
+    const client: Partial<CodexAppServerClient> = {
+      getInitializeResult: async () => ({
+        serverInfo: { name: "Codex App Server", version: "0.173.0" },
+        userAgent: "codex_cli_rs/0.173.0 (fixture)",
+        methods: [...METHODS_BY_VERSION["0.173.0"]],
+      }),
+      listModels: async () => liveModels.map((model) => ({ ...model })),
+      readAccount: async () => ({ type: "chatgpt", email: "operator@example.com", planType: "pro" }),
+      readRateLimits: async () => [],
+      listThreads: async () => [],
+      close: async () => undefined,
+      resetAppServerRestarts: () => undefined,
+      onNotification: () => () => undefined,
+      onRequest: () => () => undefined,
+      onAppServerUnexpectedExit: () => () => undefined,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: client as CodexAppServerClient,
+      configStore,
+      overlayStore: createOverlayStoreMock(),
+      discoverLocalAcpAgents: async () => [],
+      isBootstrapMode: () => false,
+      isCodexBootstrapDeferred: () => false,
+      resolveCodexDiscoveryPending: () => false,
+      resolveCodexRuntimeCommand: async () => ({
+        command: CODEX_COMMAND,
+        version: "0.173.0",
+      }),
+    });
+    try {
+      await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      liveModels = [
+        { ...MODEL_SPECS["gpt-6.2-sol"]! },
+        { ...MODEL_SPECS["gpt-6.4-future"]! },
+        { ...MODEL_SPECS["gpt-6.3-sol"]! },
+      ];
+      await registry.applyCodexModelProviderConfigChange();
+      await registry.invalidateProviderRuntimeSelections({ acp: false, codex: true });
+      const afterInvalidation = await registry.listBackends({ includeUnavailable: true });
+      const codex = afterInvalidation.backends.find((backend) => backend.kind === "codex");
+      expect((codex?.launchpadOptions?.models ?? []).map((model) => model.id)).toEqual([
+        "gpt-6.2-sol",
+        "gpt-6.4-future",
+        "gpt-6.3-sol",
+      ]);
+    } finally {
+      await registry.close();
+      configStore.dispose();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 
   // Shrunk counterexample: a managed runtime switch while Codex was stopped
@@ -759,8 +897,13 @@ describe("Codex update catalog steadiness", () => {
   });
 
   it("holds model availability and converges across update, rollover, quota, and failure sequences", async () => {
-    await fc.assert(fc.asyncProperty(scenario, (nextScenario) => replay(nextScenario)), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
-    });
+    await fc.assert(
+      fc.asyncProperty(scenario, async (nextScenario) => {
+        await replay(nextScenario);
+      }),
+      {
+        numRuns: Number(process.env.MBT_RUNS ?? 5),
+      },
+    );
   });
 });

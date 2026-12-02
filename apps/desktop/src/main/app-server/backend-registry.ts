@@ -1220,6 +1220,10 @@ export class DesktopBackendRegistry {
   private codexSummaryDiscovered = false;
   /** Monotonic revision so an older discovery or promotion refresh cannot overwrite a newer one. */
   private codexSummaryRefreshRevision = 0;
+  /** Monotonic revision incremented on every Codex model-catalog invalidation so stale `model/list` replies cannot clobber `lastDiscoveredCodexOwnModels`. */
+  private codexModelCatalogRevision = 0;
+  /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
+  private codexSummaryBroadcastBaseline?: string;
   private codexLiveSummaryRefresh?: Promise<void>;
   private codexBackendGeneration = 0;
   /**
@@ -4485,9 +4489,10 @@ export class DesktopBackendRegistry {
       ]);
     }
     if (request.refreshModels === true) {
+      this.codexModelCatalogRevision += 1;
       this.modelCatalog.invalidate();
     } else if (request.refreshModels === "codex") {
-      this.modelCatalog.invalidate("codex");
+      this.invalidateCodexModelCatalog();
     }
     if (request.refreshRateLimits) {
       await withCodexRequestActivity({ countsAsActivity: false }, () => this.refreshCodexQuotas());
@@ -4546,6 +4551,7 @@ export class DesktopBackendRegistry {
     // permitted discovery or ordinary provider operation initializes it. A
     // running app server is replaced by a new generation from the selected
     // command, and drains what it is still running.
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.codexBackendGeneration += 1;
     this.codexSummaryRefreshRevision += 1;
     this.codexLiveSummaryRefresh = undefined;
@@ -4560,7 +4566,7 @@ export class DesktopBackendRegistry {
       clearTimeout(this.codexRateLimitBroadcastTimer);
       this.codexRateLimitBroadcastTimer = undefined;
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     this.codexRuntimeSupervisor.setRuntimeRestartPending(true);
     await this.codexRuntimeSupervisor.requestCodexRuntimeSwitch();
   }
@@ -20238,7 +20244,8 @@ export class DesktopBackendRegistry {
     } else {
       for (const providerId of reread ?? []) this.codexModelProviderCatalog?.invalidateProvider(providerId);
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
+    const catalogRevision = this.codexModelCatalogRevision;
     const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry").then(
       (models) => ({ models }),
       (error: unknown) => ({ error }),
@@ -20249,8 +20256,10 @@ export class DesktopBackendRegistry {
       || generation !== this.codexBackendGeneration
       || providerRevision !== this.codexModelProviderRevision
       || refreshRevision !== this.codexModelProviderRefreshRevision
+      || catalogRevision !== this.codexModelCatalogRevision
     ) return { states, published: false };
     if ("error" in result) throw result.error;
+    this.rememberDiscoveredCodexModels(result.models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
     this.codexProviderCatalogRetry.observe(states);
@@ -20301,6 +20310,7 @@ export class DesktopBackendRegistry {
 
   /** Windows and federation peers re-read backend summaries on this. */
   private async emitCodexProviderStatusUpdated(): Promise<void> {
+    this.codexSummaryBroadcastBaseline = undefined;
     await this.emit({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
   }
 
@@ -20321,7 +20331,7 @@ export class DesktopBackendRegistry {
     this.codexModelProviderRevision += 1;
     const revision = this.codexModelProviderRevision;
     this.codexModelProviderCatalog?.invalidate();
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     const publication = this.codexModelProviderPublication.then(async () => {
       // The same save may have changed the Codex launch. Whichever config
       // subscriber ran first, wait for that invalidation to settle. Its
@@ -20393,6 +20403,11 @@ export class DesktopBackendRegistry {
     await this.codexModelProviderPublication;
   }
 
+  private invalidateCodexModelCatalog(): void {
+    this.codexModelCatalogRevision += 1;
+    this.modelCatalog.invalidate("codex");
+  }
+
   private rememberDiscoveredCodexModels(models: readonly BackendModelOption[]): void {
     const ownModels = models.filter((model) => !model.providerId);
     if (ownModels.length > 0) {
@@ -20403,8 +20418,16 @@ export class DesktopBackendRegistry {
   private async readCodexDefaultModelsOnce(
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
+    const catalogRevision = this.codexModelCatalogRevision;
+    const backendGeneration = this.codexBackendGeneration;
     const models = await this.modelCatalog.readModels("codex", callerReason);
-    this.rememberDiscoveredCodexModels(models);
+    if (
+      !this.closed
+      && catalogRevision === this.codexModelCatalogRevision
+      && backendGeneration === this.codexBackendGeneration
+    ) {
+      this.rememberDiscoveredCodexModels(models);
+    }
     return models;
   }
 
@@ -21340,7 +21363,8 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
-    this.modelCatalog.invalidate("codex");
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);
     this.codexSummaryDiscovered = false;
     const version = event.current?.version;
@@ -21374,7 +21398,7 @@ export class DesktopBackendRegistry {
     const backendGeneration = this.codexBackendGeneration;
     const refreshRevision = ++this.codexSummaryRefreshRevision;
     const providerRevision = this.codexModelProviderRevision;
-    const beforeSnapshot = JSON.stringify(this.readCodexBackendSummary());
+    const beforeSnapshot = this.codexSummaryBroadcastBaseline ?? JSON.stringify(this.readCodexBackendSummary());
     const work = (async () => {
       const { lastKnownGood } = this.readCodexProvider();
       const [initializeResult, defaultModelsResult, runtimeCommandResult] = await Promise.allSettled([
@@ -21459,6 +21483,8 @@ export class DesktopBackendRegistry {
       const afterSnapshot = JSON.stringify(this.readCodexBackendSummary());
       if (beforeSnapshot !== afterSnapshot) {
         await this.emitCodexProviderStatusUpdated();
+      } else {
+        this.codexSummaryBroadcastBaseline = undefined;
       }
     })();
     this.codexLiveSummaryRefresh = work;
@@ -21474,13 +21500,14 @@ export class DesktopBackendRegistry {
   private redescribeCachedCodexRuntime(
     runtime?: ManagedCodexSelectionChange["runtime"],
   ): void {
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     this.codexSummaryRefreshRevision += 1;
     this.codexLiveSummaryRefresh = undefined;
     this.codexSummaryDiscovered = false;
     if (!this.codexBackendSummary) {
       return;
     }
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     const serverVersion = runtime?.metadata.version;
     this.codexBackendSummary = {
       ...this.codexBackendSummary,
@@ -21719,7 +21746,7 @@ export class DesktopBackendRegistry {
         && runningVersion !== this.codexBackendSummary.serverVersion,
       );
       if (runtimeVersionDrifted) {
-        this.modelCatalog.invalidate("codex");
+        this.invalidateCodexModelCatalog();
         this.codexSummaryDiscovered = false;
       }
       if (
@@ -21906,9 +21933,12 @@ export class DesktopBackendRegistry {
       initializeResult.status === "fulfilled" ? [initializeResult.value] : [];
     const methods = mergeMethods(successful);
     const available = successful.length > 0;
-    const discoveredModels = [defaultModelsResult].flatMap((result) =>
-      result.status === "fulfilled" ? result.value : [],
-    );
+    const launchpadAndProviders = defaultModelsResult.status === "fulfilled"
+      ? {
+          launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+          ...this.codexModelProviderCatalogStates(),
+        }
+      : this.preDiscoveryCodexModelOptions();
     const unavailableReason =
       initializeResult.status === "rejected"
         ? initializeResult.reason instanceof Error
@@ -21969,8 +21999,7 @@ export class DesktopBackendRegistry {
       ),
       methods,
       capabilities,
-      launchpadOptions: this.buildCodexLaunchpadOptions(discoveredModels),
-      ...this.codexModelProviderCatalogStates(),
+      ...launchpadAndProviders,
       executionModes: [
         {
           mode: "default",
