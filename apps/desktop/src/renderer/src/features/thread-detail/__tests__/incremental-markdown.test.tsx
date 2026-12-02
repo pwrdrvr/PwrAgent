@@ -316,3 +316,29 @@ it.each([
   expect(incrementalFrames).toBe(chunks - 1);
   expect(characters).toBeLessThanOrEqual(content.length * 2);
 });
+
+it("streams collapsible details sections with nested markdown tables and strips unsafe HTML", () => {
+  const chunks = [
+    "Intro paragraph.\n\n<details>\n<summary>Language breakdown</summary>\n\n",
+    "| Language | SLOC |\n| --- | ---: |\n| TypeScript | 266,641 |\n",
+    "| TSX | 117,840 |\n\n</details>\n\n<script>alert(1)</script>Done.",
+  ];
+  let content = chunks[0]!;
+  const view = render(<ThreadMarkdown text={content} />);
+  for (let i = 1; i < chunks.length; i += 1) {
+    content += chunks[i]!;
+    view.rerender(<ThreadMarkdown text={content} />);
+  }
+
+  const details = view.container.querySelector("details.thread-markdown__details");
+  expect(details).not.toBeNull();
+  expect(details?.querySelector("summary.thread-markdown__summary")?.textContent).toBe(
+    "Language breakdown"
+  );
+  const table = details?.querySelector("table.thread-markdown__table");
+  expect(table).not.toBeNull();
+  expect(table?.textContent).toContain("TypeScript");
+  expect(table?.textContent).toContain("117,840");
+  expect(view.container.querySelector("script")).toBeNull();
+  expect(view.container.textContent).toContain("Done.");
+});

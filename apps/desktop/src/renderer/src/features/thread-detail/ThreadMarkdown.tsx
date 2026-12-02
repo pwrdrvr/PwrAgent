@@ -130,9 +130,14 @@ import {
   hasBlockDirectionChild,
   resolveMarkdownContainerDirection,
 } from "./markdown-direction";
+import {
+  markdownHtmlRehypePlugins,
+  markdownRemarkRehypeOptions,
+} from "./markdown-html-sanitize";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 type ThreadMarkdownProps = {
+  allowHtml?: boolean;
   applications?: DesktopApplicationsSnapshot;
   className?: string;
   desktopApi?: Pick<
@@ -857,6 +862,21 @@ const markdownComponents: Components = {
       </TranscriptCode>
     );
   },
+  details(detailsProps) {
+    const dir = resolveMarkdownContainerDirection(
+      detailsProps.node,
+      detailsProps.children,
+    );
+    return (
+      <details
+        className="thread-markdown__details"
+        dir={dir}
+        open={detailsProps.open}
+      >
+        {detailsProps.children}
+      </details>
+    );
+  },
   h1(headingProps) {
     return (
       <h1
@@ -984,6 +1004,13 @@ const markdownComponents: Components = {
     );
   },
   pre: MarkdownPre,
+  summary(summaryProps) {
+    return (
+      <summary className="thread-markdown__summary" dir="auto">
+        {summaryProps.children}
+      </summary>
+    );
+  },
   table: function MarkdownTable(tableProps) {
     const renderState = useContext(MarkdownRenderContext)!;
     const viewerConfig = useContext(TableViewerConfigContext);
@@ -1087,8 +1114,10 @@ const markdownComponents: Components = {
     return (
       <td
         className="thread-markdown__td"
+        colSpan={tableCellProps.colSpan}
         dir="auto"
-        style={tableCellAlignStyle(tableCellProps.style)}
+        rowSpan={tableCellProps.rowSpan}
+        style={tableCellAlignStyle(tableCellProps.style, tableCellProps.align)}
         data-col-kind={dataColKind(tableCellProps.node)}
         data-cell-math={dataCellMath(tableCellProps.node)}
       >
@@ -1100,8 +1129,10 @@ const markdownComponents: Components = {
     return (
       <th
         className="thread-markdown__th"
+        colSpan={tableHeaderCellProps.colSpan}
         dir="auto"
-        style={tableCellAlignStyle(tableHeaderCellProps.style)}
+        rowSpan={tableHeaderCellProps.rowSpan}
+        style={tableCellAlignStyle(tableHeaderCellProps.style, tableHeaderCellProps.align)}
         data-col-kind={dataColKind(tableHeaderCellProps.node)}
         data-cell-math={dataCellMath(tableHeaderCellProps.node)}
       >
@@ -1144,6 +1175,7 @@ const markdownComponents: Components = {
 // surrounding application snapshot, file hydration, or document-viewer state.
 // Context consumers below this boundary still update their links and controls.
 const MarkdownDocument = memo(function MarkdownDocument(props: {
+  allowHtml: boolean;
   text: string;
   mathRuntime?: MarkdownMathRuntime;
 }) {
@@ -1163,6 +1195,7 @@ const MarkdownDocument = memo(function MarkdownDocument(props: {
 });
 
 const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
+  allowHtml: boolean;
   text: string;
   mathRuntime?: MarkdownMathRuntime;
   IncrementalRenderer: ReturnType<typeof useIncrementalMarkdownRenderer>;
@@ -1186,13 +1219,23 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     ],
     remarkTableProfile,
   ], [emojiCatalog, props.mathRuntime, requestEmojiCatalog]);
+  const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => {
+    const mathPlugins = props.mathRuntime?.rehypePlugins;
+    if (!props.allowHtml) {
+      return mathPlugins;
+    }
+    return mathPlugins?.length
+      ? [...markdownHtmlRehypePlugins, ...mathPlugins]
+      : markdownHtmlRehypePlugins;
+  }, [props.allowHtml, props.mathRuntime]);
   const components = useMemo(() => ({
     ...markdownComponents, ...props.mathRuntime?.components,
   }), [props.mathRuntime]);
   const options = {
     components,
-    rehypePlugins: props.mathRuntime?.rehypePlugins,
+    rehypePlugins,
     remarkPlugins,
+    remarkRehypeOptions: props.allowHtml ? markdownRemarkRehypeOptions : undefined,
     urlTransform: normalizeMarkdownUrl,
   };
   return IncrementalRenderer ? (
@@ -1513,6 +1556,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
             <MarkdownFragmentLinkContext.Provider value={openFragmentLink}>
               <MathClipboardApiContext.Provider value={props.desktopApi}>
                 <MarkdownDocument
+                  allowHtml={props.allowHtml !== false}
                   text={markdownText}
                   mathRuntime={mathRuntime}
                 />
@@ -1940,10 +1984,11 @@ function appendMarkdownReferenceDefinitions(
 
 function tableCellAlignStyle(
   style: CSSProperties | undefined,
+  align?: string,
 ): CSSProperties | undefined {
-  const textAlign = style?.textAlign;
-  return textAlign === "left" || textAlign === "center" || textAlign === "right"
-    ? { textAlign }
+  const candidate = style?.textAlign ?? align?.trim().toLowerCase();
+  return candidate === "left" || candidate === "center" || candidate === "right"
+    ? { textAlign: candidate }
     : undefined;
 }
 
