@@ -151,3 +151,14 @@ it("shows a failed review for a bare empty array and preserves Markdown link pro
   const review = "[P1] See [the report](review.md).";
   expect(readReviewContent({ review })).toMatchObject({ invalid: false, explanation: review });
 });
+
+it("retains an unscored finding while rejecting invalid reported confidence", () => {
+  const location = { absolute_file_path: "/repo/editor.ts", line_range: { start: 1, end: 1 } };
+  const row = { title: "Preserve the draft", body: "Closing the editor drops it.", code_location: location };
+  const review = JSON.stringify({ findings: [row, { ...row, title: "Bad score", confidence_score: 2 }],
+    overall_correctness: "patch is incorrect", overall_explanation: "Check closing the editor." });
+  const result = readReviewContent({ review });
+  expect(result.findings).toEqual([{ ...row, confidence_score: 0 }]);
+  expect(result.partialTitle).toContain("1 damaged finding");
+  expect(result.output).toBeUndefined();
+});

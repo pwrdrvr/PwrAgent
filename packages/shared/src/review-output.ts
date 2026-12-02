@@ -106,16 +106,18 @@ export function normalizeReviewConfidenceScore(
 
 function readReviewFinding(value: unknown): AppServerReviewFinding | undefined {
   const finding = asRecord(value);
+  // Native reviews can omit a per-finding score. Use the same unscored
+  // value as plain-text and ledger findings, preserving invalid scores for rejection.
+  const score = finding?.confidence_score === undefined ? 0 : finding.confidence_score;
   if (!finding || typeof finding.title !== "string" || !finding.title.trim()
     || typeof finding.body !== "string"
-    || typeof finding.confidence_score !== "number" || !Number.isFinite(finding.confidence_score)
-    || finding.confidence_score < 0 || finding.confidence_score > 1
+    || typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1
     || (finding.priority != null && (typeof finding.priority !== "number"
       || !Number.isInteger(finding.priority) || finding.priority < 0 || finding.priority > 3))
     || !validReviewLocation(finding.code_location)) return undefined;
   const category = normalizeReviewCategory(finding.category);
   return {
-    title: finding.title, body: finding.body, confidence_score: finding.confidence_score,
+    title: finding.title, body: finding.body, confidence_score: score,
     ...(typeof finding.priority === "number" ? { priority: finding.priority } : {}),
     ...(category ? { category } : {}),
     code_location: { absolute_file_path: finding.code_location.absolute_file_path,
