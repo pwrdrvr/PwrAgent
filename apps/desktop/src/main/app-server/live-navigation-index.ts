@@ -5,7 +5,7 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSu
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadResolver, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -410,17 +410,9 @@ export class LiveNavigationIndex {
     return position === undefined ? [] : this.snapshot?.threads[position]?.prs ?? [];
   }
 
-  private settledMembership?: { snapshot: NavigationQueryIndex; inSettled: ReturnType<typeof navigationSettledThreadResolver> };
-
   isThreadSettled(ref: NavigationIdentity): boolean {
     if (ref.ownerInstanceId || !this.snapshot) return false;
-    const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
-    const row = position === undefined ? undefined : this.snapshot.threads[position];
-    if (!row) return false;
-    if (this.settledMembership?.snapshot !== this.snapshot) {
-      this.settledMembership = { snapshot: this.snapshot, inSettled: navigationSettledThreadResolver(this.snapshot) };
-    }
-    return this.settledMembership.inSettled(row);
+    return navigationSettledThreadKeys(this.snapshot).has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
   hasPublishedThread(ref: NavigationIdentity): boolean {

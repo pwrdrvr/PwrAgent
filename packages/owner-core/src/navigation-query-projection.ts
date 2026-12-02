@@ -1065,6 +1065,18 @@ export function navigationSettledThreadResolver(index: { threads: readonly Navig
   return (thread: NavigationThreadSummary) => !thread.federation && inSettled(thread);
 }
 
+const settledThreadKeysByIndex = new WeakMap<NavigationQueryIndex, ReadonlySet<string>>();
+
+export function navigationSettledThreadKeys(index: NavigationQueryIndex): ReadonlySet<string> {
+  let keys = settledThreadKeysByIndex.get(index);
+  if (!keys) {
+    const inSettled = navigationSettledThreadResolver(index);
+    keys = new Set(index.threads.filter(inSettled).map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    settledThreadKeysByIndex.set(index, keys);
+  }
+  return keys;
+}
+
 /** Collect detached settled and snoozed children and per-parent counts in one pass over a project. */
 function collectDetachedSections(
   members: readonly NavigationThreadSummary[],

@@ -97,7 +97,7 @@ it("passes inherited settled attachment demand to a cold Star Map and a retained
   const seen = new Map<string, boolean>();
   const pullRequests: NavigationPullRequestProjection = {
     read: async (refs, settled) => refs.map(({ backend, threadId }) => {
-      seen.set(threadId, settled?.has(`${backend}:${threadId}`) ?? false);
+      seen.set(threadId, settled === "cached-only" || (settled?.has(`${backend}:${threadId}`) ?? false));
       return threads.find((row) => row.id === threadId)?.prs ?? [];
     }),
     verify: async (batches, refs, settled) => {
@@ -122,6 +122,16 @@ it("passes inherited settled attachment demand to a cold Star Map and a retained
   expect(loadIndex).not.toHaveBeenCalled();
   expect(seen.get("thread-2")).toBe(true);
   expect(continuation.entries[0]?.row.prs).toEqual(threads[2]!.prs);
+
+  // Keep cursor membership stable, but withdraw permission to probe newly
+  // filed-away rows before their new owner inventory has been read.
+  const beforeSettle = await page();
+  store.observePrEligibilityEvent({ backend: "codex", notification: { method: "thread/settled/updated", params: {
+    threadId: "thread-0",
+  } } });
+  const read = vi.spyOn(pullRequests, "read");
+  expect((await page(beforeSettle.nextCursor)).generation).toBe(beforeSettle.generation);
+  expect(read).toHaveBeenCalledWith(expect.any(Array), "cached-only");
 });
 
 it("refreshes a tail after an unproven read while retaining its old cursor observations", async () => {

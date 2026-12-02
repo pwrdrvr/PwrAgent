@@ -23,8 +23,8 @@ import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-re
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
-import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
-import type { NavigationPullRequestProjection } from "@pwragent/owner-core/navigation-query-store";
+import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
+import type { NavigationPrValidationScope, NavigationPullRequestProjection } from "@pwragent/owner-core/navigation-query-store";
 import { resolveScratchProjectsRoots } from "./scratch-projects";
 import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bindings-snapshot";
 import { readMessagingBindingsRevision } from "../messaging/named-messaging-bindings";
@@ -181,6 +181,7 @@ function stackInputEpoch(registry: DesktopBackendRegistry): { value: number } | 
 
 type StackProjectionRecord = {
   stacks: StackSummary[];
+  settledThreads: ReadonlySet<string>;
   prScope?: StackPrRelevanceScope;
   overlayStore: object;
   /** The stack input epoch when the projection started reading. */
@@ -226,7 +227,7 @@ export function navigationPullRequestProjection(options: {
   explicitSettledDemand?: boolean;
 }): NavigationPullRequestProjection {
   const priority = options.kind === "star-map" ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.page;
-  const verify = (batches: PrSummary[][], refs?: NavigationIdentity[], settled?: ReadonlySet<string>) => {
+  const verify = (batches: PrSummary[][], refs?: NavigationIdentity[], settled?: NavigationPrValidationScope) => {
     const registry = options.registry ?? getDesktopBackendRegistry();
     const demand = { signal: options.signal, priority: () => priority };
     const owner = liveOwners.get(registry);
@@ -234,7 +235,7 @@ export function navigationPullRequestProjection(options: {
       ?? owner?.scopes.get(options.backend ?? "all")?.reference.deref();
     return Promise.all(batches.map((prs, i) => {
       const ref = refs?.[i];
-      if (!options.explicitSettledDemand && ref && !ref.ownerInstanceId
+      if (settled === "cached-only" || !options.explicitSettledDemand && ref && !ref.ownerInstanceId
         && (settled?.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || localInventory?.isThreadSettled(ref))) {
         return registry.canonicalizeNavigationPullRequests(prs, demand, false);
       }
@@ -707,6 +708,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       if (!selectedStackDetail && epoch !== undefined && !((latestStackProjections.get(registry)?.epoch ?? -1) > epoch)) {
         latestStackProjections.set(registry, {
           stacks: projected.stacks ?? [], prScope, overlayStore, epoch, version: sourceVersion, completedAt: Date.now(),
+          settledThreads: navigationSettledThreadKeys(local),
         });
       }
       return projected;
@@ -888,6 +890,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
           stacks: projection?.stacks ?? [], prScope, overlayStore: overlay, epoch: startedEpoch, version, completedAt: Date.now(),
+          settledThreads: navigationSettledThreadKeys(owner),
         });
       }
       const rows = new Map<string, SidebarStackRow>();
@@ -1293,8 +1296,7 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
   // current projection exists does a detail read observe Git itself.
   const registry = getDesktopBackendRegistry();
   const current = currentStackProjection(registry);
-  const inventory = liveOwners.get(registry)?.scopes.get("all")?.reference.deref();
-  if (current && !inventory?.isThreadSettled(ref)) {
+  if (current && !current.settledThreads.has(buildThreadIdentityKey(ref.backend, ref.threadId))) {
     return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
   }
   const index = await loadLocalNavigationQueryIndex({
