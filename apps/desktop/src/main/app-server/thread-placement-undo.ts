@@ -133,7 +133,10 @@ async function announcePlacementRestore(changed: readonly ThreadPlacementChange[
       } } });
     }
     for (const thread of settled) {
-      if (thread.after.settledAt !== undefined) void registry.releaseSettledThreadSession(thread);
+      if (thread.after.settledAt !== undefined) {
+        void registry.releaseSettledThreadSession(thread);
+        void registry.cleanupMessagingForSettledThread(thread);
+      }
     }
   }
 }

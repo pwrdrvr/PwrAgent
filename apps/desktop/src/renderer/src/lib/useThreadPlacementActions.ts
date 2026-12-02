@@ -23,7 +23,7 @@ export function useThreadPlacementActions(
 ) {
   const { setThreadSettled, setThreadSnooze, settleDirectoryUnpinned, selectedItemKey, selectedThread } = navigation;
   const undoPlacement = api?.undoThreadPlacement;
-  const setViewerPin = api?.setRemoteThreadLocalPin;
+  const restoreViewerMount = api?.addRemoteThreadPin;
 
   const offer = useCallback((kind: ThreadPlacementUndoKind, entries: ThreadPlacementUndoEntry[]) => {
     if (!undoPlacement || !entries.length) return;
@@ -41,7 +41,7 @@ export function useThreadPlacementActions(
     let singleRestored = false;
     let skipped = 0;
     let restoredCount = 0;
-    const pinsToRestore = new Set<NonNullable<ThreadPlacementUndoEntry["viewerPin"]>>();
+    const mountsToRestore = new Set<NonNullable<ThreadPlacementUndoEntry["viewerMount"]>>();
     const reopened = entries.find(({ thread }) => thread && threadSummaryIdentityKey(thread) === selectedItemKey);
     function linkFor(entry: ThreadPlacementUndoEntry | undefined): ResolvedThreadLink | undefined {
       const thread = entry?.thread;
@@ -71,7 +71,7 @@ export function useThreadPlacementActions(
                 if (!entry.thread || !restored.has(`${entry.thread.source}:${entry.thread.id}`)) continue;
                 if (entry === reopened) selectedRestored = true;
                 if (entry === single) singleRestored = true;
-                if (entry.viewerPin) pinsToRestore.add(entry.viewerPin);
+                if (entry.viewerMount) mountsToRestore.add(entry.viewerMount);
               }
             }
             groups.delete(key);
@@ -79,11 +79,10 @@ export function useThreadPlacementActions(
             firstError ??= error instanceof Error ? error.message : String(error);
           }
         }
-        for (const pin of pinsToRestore) {
+        for (const mount of mountsToRestore) {
           try {
-            const result = await setViewerPin?.({ ref: pin.ref, pinnedRank: pin.rank, expectedPinnedRank: null });
-            if (result?.applied === false && result.pinnedRank !== pin.rank) skipped += 1;
-            pinsToRestore.delete(pin);
+            await restoreViewerMount?.({ ref: mount.ref, restoreArchivedMount: mount });
+            mountsToRestore.delete(mount);
           } catch (error) {
             firstError ??= error instanceof Error ? error.message : String(error);
           }
@@ -102,7 +101,7 @@ export function useThreadPlacementActions(
         };
       },
     });
-  }, [openThread, pushUndo, selectedItemKey, setViewerPin, undoPlacement]);
+  }, [openThread, pushUndo, restoreViewerMount, selectedItemKey, undoPlacement]);
 
   const settle = useCallback(async (thread: NavigationThreadSummary, settled: boolean, options?: ThreadPlacementActionOptions) => {
     const response = await setThreadSettled?.(thread, settled, options);
@@ -110,8 +109,7 @@ export function useThreadPlacementActions(
       const entry = {
         thread, count: 1, token: response.undoToken,
         federationTarget: thread.federation?.ref.target ?? readRendererFederationTarget(),
-        ...(response.viewerPinCleared && thread.federation && thread.pinnedRank
-          ? { viewerPin: { ref: thread.federation.ref, rank: thread.pinnedRank } } : {}),
+        ...(response.viewerMount ? { viewerMount: response.viewerMount } : {}),
       };
       if (options?.undo) options.undo.push(entry);
       else offer(settled ? "settle" : "unsettle", [entry]);

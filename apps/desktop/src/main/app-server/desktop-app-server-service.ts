@@ -2815,9 +2815,10 @@ class DesktopAppServerService {
             },
           ),
         };
-        if (resolution.archived.length > 0) {
+        const retired = [...resolution.archived, ...(resolution.settled ?? [])];
+        if (retired.length > 0) {
           await Promise.all(
-            archivedRemoteThreadPinMounts(pins, resolution.archived).map(async (mount) => {
+            archivedRemoteThreadPinMounts(pins, retired).map(async (mount) => {
               if (await overlayStore.removeRemoteThreadPin(mount)) resolution.acknowledgeArchiveDeletion?.(mount);
             }),
           );
@@ -8424,8 +8425,21 @@ class DesktopAppServerService {
    */
   async setThreadSettled(request: SetThreadSettledRequest): Promise<SetThreadSettledResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      const { federationTarget, ...remoteRequest } = request;
-      return await remoteSettleOwner(federationTarget).setThreadSettledV1(remoteRequest);
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const backend = request.backend ?? "codex";
+      const ref = { backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount && request.settled ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await remoteSettleOwner(federationTarget).setThreadSettledV1(remoteRequest);
+      if (response.refusal || !store || response.settledAt === undefined) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can observe the same settle first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
     }
     const response = await setLocalThreadSettled(request);
     logDebug("setThreadSettled", {

@@ -424,6 +424,7 @@ export type BindingRevokeOrigin =
   | "ui"
   | "platform-command"
   | "thread-archive"
+  | "thread-settle"
   | "permanent-failure";
 
 export type BindingRevokeRequest = {

@@ -2922,11 +2922,23 @@ export class ThreadArchiveCoordinator {
     return buildThreadIdentityKey(params.backend, params.threadId);
   }
 
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.runMessagingCleanupForArchivedThread({
+      ...params,
+      origin: "thread-settle",
+    });
+  }
+
   private async runMessagingCleanupForArchivedThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "state-refresh" | "thread-archive";
+    origin: "state-refresh" | "thread-archive" | "thread-settle";
   }): Promise<MessagingArchiveCleanupResult> {
+    const revokeOrigin = params.origin === "thread-settle" ? "thread-settle" : "thread-archive";
+    const logPrefix = params.origin === "thread-settle" ? "settled" : "archived";
     try {
       const store = this.resolveMessagingArchiveCleanupStore();
       const pendingIntentIds = store
@@ -2941,11 +2953,11 @@ export class ThreadArchiveCoordinator {
           await this.messagingArchiveCleaner.requestBindingRevokeAllForThread({
             backend: params.backend,
             threadId: params.threadId,
-            origin: "thread-archive",
+            origin: revokeOrigin,
           });
 
         if (revokeResult.revokedCount > 0 || pendingIntentIds.length > 0) {
-          backendRegistryLog.info("archived thread messaging cleanup completed", {
+          backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
             backend: params.backend,
             notifiedCount: revokeResult.notifiedCount,
             origin: params.origin,
@@ -2981,7 +2993,7 @@ export class ThreadArchiveCoordinator {
       }
 
       if (bindings.length > 0 || pendingIntentIds.length > 0) {
-        backendRegistryLog.info("archived thread messaging cleanup completed", {
+        backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
           backend: params.backend,
           origin: params.origin,
           pendingIntentCount: pendingIntentIds.length,
@@ -2996,7 +3008,7 @@ export class ThreadArchiveCoordinator {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      backendRegistryLog.warn("archived thread messaging cleanup failed", {
+      backendRegistryLog.warn(`${logPrefix} thread messaging cleanup failed`, {
         backend: params.backend,
         error: message,
         origin: params.origin,

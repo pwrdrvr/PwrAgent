@@ -1228,7 +1228,7 @@ export type MessagingArchiveCleaner = {
   requestBindingRevokeAllForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "thread-archive";
+    origin: "thread-archive" | "thread-settle";
   }): Promise<{
     notifiedCount: number;
     revokedCount: number;

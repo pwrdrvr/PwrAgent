@@ -8130,7 +8130,7 @@ async function mountRemoteParentForLocalChild(
   const summary = parentPage.entries.find(({ row }) => row.ref.backend === parentBackend
     && row.ref.threadId === parentThreadId && row.ref.ownerInstanceId === parentInstanceId
     && row.source === parentBackend && row.id === parentThreadId)?.row;
-  if (!summary || summary.archivedAt !== undefined) return;
+  if (!summary || summary.archivedAt !== undefined || summary.settledAt !== undefined) return;
   const ref = buildFederatedThreadRef({
     backend: parentBackend,
     instanceId: parentInstanceId,

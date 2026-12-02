@@ -23,7 +23,7 @@ export async function loadViewerNavigationPins(
 ): Promise<NavigationThreadSummary[]> {
   const pins = await store.readMountedRemoteThreadPinNavigationRows();
   const resolved = await cache.resolvePinnedThreads(pins);
-  for (const mount of archivedRemoteThreadPinMounts(pins, resolved.archived)) {
+  for (const mount of archivedRemoteThreadPinMounts(pins, [...resolved.archived, ...(resolved.settled ?? [])])) {
     if (await store.removeRemoteThreadPin(mount)) resolved.acknowledgeArchiveDeletion?.(mount);
   }
   await store.updateRemoteThreadPinSnapshots(resolved.refreshed);

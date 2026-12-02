@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import {
   buildThreadIdentityKey,
@@ -521,4 +522,146 @@ it("never puts a peer's Forge Automation on a local project row", () => {
   expect(page.directories[0]).toMatchObject({ key: local.key, counts: { total: 1 } });
   expect(page.directories[0]?.forgeAutomation).toBeUndefined();
   expect(page.directories[0]?.peerProject).toBeUndefined();
+});
+
+it("retires a locally-pinned remote mount when its owner settles the thread, and allows re-mounting after unsettle", async () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  const ref = buildFederatedThreadRef({ backend: "codex", threadId: "remote-settled", instanceId: "peer" });
+  const base: NavigationThreadSummary = {
+    id: "remote-settled", source: "codex", title: "Remote settled thread", titleSource: "explicit",
+    threadStatus: "idle", updatedAt: 10, inbox: { inInbox: false },
+    linkedDirectories: [{ id: "repo", kind: "local", label: "repo", path: "/owner/repo" }],
+  };
+  let ownerRow: NavigationThreadSummary = {
+    ...base,
+    federation: { ref, instanceLabel: "Peer", peerStatus: "connected" },
+  };
+  const removedEvents: Array<typeof ref> = [];
+  const refreshed = vi.fn();
+  const cache = new RemoteThreadSummaryCache({
+    peers: () => [{ target: { scope: "remote", instanceId: "peer" }, label: "Peer", capabilities: ["thread_navigation"] }],
+    fetchSnapshot: vi.fn(),
+    fetchPinnedSnapshot: async () => ({
+      backend: "all", fetchedAt: Date.now(), unchanged: false, threads: [ownerRow], directories: [], inboxThreadKeys: [],
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+    }),
+    fetchArchivedThreads: async () => [],
+    peerStatus: () => ({ status: "connected", label: "Peer" }),
+    onPinnedSummariesRefreshed: refreshed,
+    onArchivedMountRemoved: (removed) => { removedEvents.push(removed); },
+  });
+  try {
+    await store.addRemoteThreadPin({ ref, instanceLabel: "Peer", summary: base });
+    await store.setRemoteThreadLocalPin({ ref, pinned: true });
+
+    // Initial load: active (unsettled) remote thread stays mounted and locally pinned.
+    await loadViewerNavigationPins(store, cache);
+    await vi.waitFor(() => expect(refreshed).toHaveBeenCalledTimes(1));
+    const activeRows = await loadViewerNavigationPins(store, cache);
+    expect(activeRows).toHaveLength(1);
+    expect(activeRows[0]?.pinnedRank).toBeDefined();
+
+    // Owner settles the thread: next refresh retires the remote mount completely.
+    ownerRow = { ...ownerRow, settledAt: 500 };
+    cache.invalidate("peer");
+    await vi.waitFor(() => expect(refreshed).toHaveBeenCalledTimes(2));
+    const afterSettle = await loadViewerNavigationPins(store, cache);
+    expect(afterSettle).toEqual([]);
+    expect(await store.hasRemoteThreadPin({ ref })).toBe(false);
+    expect(removedEvents).toEqual([ref]);
+
+    // Owner unsettles the thread and the viewer re-mounts it with a new mountToken:
+    // the spent settled proof must never prune the new mount.
+    ownerRow = { ...base, federation: { ref, instanceLabel: "Peer", peerStatus: "connected" } };
+    await store.addRemoteThreadPin({ ref, instanceLabel: "Peer", summary: base });
+    await loadViewerNavigationPins(store, cache);
+    await vi.waitFor(() => expect(refreshed).toHaveBeenCalledTimes(3));
+    const remounted = await loadViewerNavigationPins(store, cache);
+    expect(remounted).toHaveLength(1);
+    expect(remounted[0]?.settledAt).toBeUndefined();
+    expect(await store.hasRemoteThreadPin({ ref })).toBe(true);
+  } finally {
+    cache.dispose();
+    db.close();
+  }
+});
+
+it("model: never leaves a freshly-observed settled remote thread mounted in the viewer's list", async () => {
+  type Step = "owner-settle" | "owner-unsettle" | "viewer-mount" | "viewer-pin" | "sync";
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(fc.constantFrom<Step>("owner-settle", "owner-unsettle", "viewer-mount", "viewer-pin", "sync"), { minLength: 1, maxLength: 20 }),
+      async (steps) => {
+        const db = openInMemoryStateDb();
+        const store = new SqliteOverlayStore(db);
+        const ref = buildFederatedThreadRef({ backend: "codex", threadId: "t1", instanceId: "peer" });
+        const base: NavigationThreadSummary = {
+          id: "t1", source: "codex", title: "Thread", titleSource: "explicit",
+          threadStatus: "idle", updatedAt: 1, inbox: { inInbox: false },
+          linkedDirectories: [{ id: "repo", kind: "local", label: "repo", path: "/owner/repo" }],
+        };
+        let ownerSettled = false;
+        let refreshCount = 0;
+        const cache = new RemoteThreadSummaryCache({
+          peers: () => [{ target: { scope: "remote", instanceId: "peer" }, label: "Peer", capabilities: ["thread_navigation"] }],
+          fetchSnapshot: vi.fn(),
+          fetchPinnedSnapshot: async () => ({
+            backend: "all", fetchedAt: Date.now(), unchanged: false,
+            threads: [{
+              ...base,
+              ...(ownerSettled ? { settledAt: 100 } : {}),
+              federation: { ref, instanceLabel: "Peer", peerStatus: "connected" },
+            }],
+            directories: [], inboxThreadKeys: [],
+            launchpadDefaults: { backend: "codex", executionMode: "default" },
+          }),
+          fetchArchivedThreads: async () => [],
+          peerStatus: () => ({ status: "connected", label: "Peer" }),
+          onPinnedSummariesRefreshed: () => { refreshCount += 1; },
+        });
+        try {
+          for (const step of steps) {
+            if (step === "owner-settle") {
+              ownerSettled = true;
+              cache.invalidate("peer");
+            } else if (step === "owner-unsettle") {
+              ownerSettled = false;
+              cache.invalidate("peer");
+            } else if (step === "viewer-mount") {
+              await store.addRemoteThreadPin({ ref, instanceLabel: "Peer", summary: base });
+            } else if (step === "viewer-pin") {
+              if (await store.hasRemoteThreadPin({ ref })) {
+                await store.setRemoteThreadLocalPin({ ref, pinned: true });
+              }
+            } else if (step === "sync") {
+              const before = refreshCount;
+              await loadViewerNavigationPins(store, cache);
+              // Allow any kicked background refresh to land.
+              if (await store.hasRemoteThreadPin({ ref })) {
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                if (refreshCount > before) {
+                  await loadViewerNavigationPins(store, cache);
+                }
+              }
+              const rows = await loadViewerNavigationPins(store, cache);
+              // Invariant: once synced with a settled owner, the thread is never mounted or pinned locally.
+              if (ownerSettled && refreshCount > before) {
+                expect(rows).toEqual([]);
+                expect(await store.hasRemoteThreadPin({ ref })).toBe(false);
+              }
+              // Invariant: a row never appears with both a local pin and settledAt.
+              for (const row of rows) {
+                expect(row.pinnedRank !== undefined && row.settledAt !== undefined).toBe(false);
+              }
+            }
+          }
+        } finally {
+          cache.dispose();
+          db.close();
+        }
+      },
+    ),
+    { numRuns: 5 },
+  );
 });

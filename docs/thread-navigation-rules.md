@@ -202,6 +202,16 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     for background task follow-ups before closing its idle query.
     The thread stays available for the next turn. Settle never calls the
     harness's archive.
+  - Settle revokes active messaging bindings (and pending intents) on the
+    settled thread with `origin: "thread-settle"`, mirroring archive cleanup
+    without permanent completion caching (an unsettled thread can be rebound
+    and settled again).
+  - Settle retires viewer remote mounts (`remote_thread_pins`): settling a
+    remote thread from a viewer's main window captures and removes its mount
+    (restored on Undo after the owner un-settles), and `RemoteThreadSummaryCache`
+    retires any mounted remote thread whose reachable owner reports
+    `settledAt` (token-guarded like archive retirement) so a settled remote
+    thread never stays pinned or mounted in another viewer's list.
   - Each project draws each thread in exactly one section: pins,
     **Unpinned**, then **Settled**. Settled appears only while the project
     has settled threads, starts folded, and uses the Unpinned divider's sticky top and
