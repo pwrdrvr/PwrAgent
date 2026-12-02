@@ -182,9 +182,10 @@ walk and cannot see scroller stops. Check those in headless Chromium.
 A `role="menu"` goes through
 [`useMenuNavigation`](../src/renderer/src/lib/useMenuNavigation.ts). The role
 promises the ARIA menu keyboard, and a screen-reader user told "menu" reaches
-for the arrows. Focus moves to the first item on open, the arrows, Home and
-End move between items, Escape closes and returns focus to the trigger, and
-Tab closes and moves on from the trigger. The sidebar's menus said
+for the arrows. Focus moves to the first item on open (except in a menu that
+starts at its end, below), the arrows, Home and End move between items,
+Escape closes and returns focus to the trigger, and Tab closes and moves on
+from the trigger. The sidebar's menus said
 `role="menu"` and did none of it: opening one left focus on the ⋮ button, and
 the menu renders after the whole thread list, so Tab reached it only after
 every later row.
@@ -205,6 +206,18 @@ every later row.
 - **`tabIndex={-1}` on the menu** when every item in it can be disabled at
   once, as the profile menu's can. Focus then lands on the menu, where Escape
   and Tab still work.
+- **A menu whose most-used rows are its last, beside the trigger, starts at
+  its end.** A menu that opens upward puts those rows nearest the pointer.
+  Call
+  [`startMenuAtEnd`](../src/renderer/src/features/composer/composer-menu-start-at-end.ts)
+  after the hook's first-row focus, or give `ComposerMenuCascade`
+  `align="end"`. It scrolls the menu to its end and focuses the last usable
+  checked row. Without one, it focuses the last usable radio or checkbox row,
+  and only then the last usable row.
+- **An action row never takes focus on open while a choice row can.** Enter
+  on a focused row activates it. If a command's Run button held focus, Enter
+  on open would run a command the user never chose. A choice row only
+  changes a selection.
 
 ### Selects
 
