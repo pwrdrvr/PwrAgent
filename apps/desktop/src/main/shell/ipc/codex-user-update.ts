@@ -67,11 +67,14 @@ export function registerCodexUserUpdateIpc(params: {
   });
 
   ipcMain.removeHandler(CODEX_USER_UPDATE_START_CHANNEL);
-  ipcMain.handle(CODEX_USER_UPDATE_START_CHANNEL, async (event): Promise<CodexUserUpdateState> => {
+  ipcMain.handle(CODEX_USER_UPDATE_START_CHANNEL, async (event, offerId: unknown): Promise<CodexUserUpdateState> => {
     if (isFederationWindowWebContents(event?.sender)) {
       throw new Error("A remote window cannot update this machine's Codex.");
     }
-    return await service.startUpdate();
+    if (typeof offerId !== "string") {
+      throw new Error("Check for a Codex update before starting it.");
+    }
+    return await service.startUpdate(offerId);
   });
 }
 

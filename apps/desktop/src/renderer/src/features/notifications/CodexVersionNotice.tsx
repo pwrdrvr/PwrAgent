@@ -278,14 +278,14 @@ function useCodexUserUpdate(
     setStarting(true);
     setError(undefined);
     try {
-      setState(await desktopApi.startCodexUserUpdate());
+      setState(await desktopApi.startCodexUserUpdate(state?.offerId));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
       inFlight.current = false;
       setStarting(false);
     }
-  }, [desktopApi]);
+  }, [desktopApi, state?.offerId]);
   // A window that cannot read the state has nothing to wait for.
   const loaded = read || desktopApi?.readCodexUserUpdate === undefined;
   return { state, loaded, starting, error, start };

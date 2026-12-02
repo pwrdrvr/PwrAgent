@@ -422,6 +422,64 @@ describe("CodexUserUpdateService", () => {
     }
   });
 
+  // The installer must still belong to the Codex the operator accepted.
+  it.each(["before click", "before click with another window read", "during check", "during check with another window read", "shutdown during check"] as const)(
+    "refuses a Homebrew update when selection becomes stale %s",
+    async (when) => {
+      const available = fakeSpawn({
+        code: 1,
+        output: JSON.stringify({ casks: [{ name: "codex", current_version: "0.173.0" }] }),
+      });
+      const checkStarted = Promise.withResolvers<void>();
+      const finishCheck = Promise.withResolvers<void>();
+      const spawn = vi.fn<SpawnCodexUpdate>((file, args, options) => {
+        if (file !== "/opt/homebrew/bin/brew" || args[0] !== "outdated" || spawn.mock.calls.length !== 2) {
+          return available.spawn(file, args, options);
+        }
+        const child = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        Object.assign(child, { stdout, stderr: new PassThrough(), kill: () => true });
+        checkStarted.resolve();
+        void finishCheck.promise.then(() => {
+          stdout.write(JSON.stringify({ casks: [{ name: "codex", current_version: "0.173.0" }] }));
+          child.emit("close", 1, null);
+        });
+        return child;
+      });
+      const h = harness({
+        overrides: {
+          spawn,
+          resolvePath: async (command) => command.replace("/bin/codex", "/Caskroom/codex/0.172.0/bin/codex"),
+        },
+      });
+      const switchSelection = () => {
+        h.target.current = { ...h.target.current!, command: "/usr/local/bin/codex" };
+      };
+      try {
+        const shown = await readUntilOffered(h.service);
+        expect(shown.offerId).toBeDefined();
+        const switchedBeforeClick = when.startsWith("before click");
+        if (switchedBeforeClick) switchSelection();
+        if (when === "before click with another window read") await h.service.readState();
+        const verdict = h.service.startUpdate(shown.offerId).then(() => "started", () => "refused");
+        if (!switchedBeforeClick) {
+          await checkStarted.promise;
+          if (when === "shutdown during check") h.service.dispose();
+          else switchSelection();
+          if (when === "during check with another window read") await h.service.readState();
+          finishCheck.resolve();
+        }
+        expect({
+          verdict: await verdict,
+          upgrades: spawn.mock.calls.filter(([, args]) => args[0] === "upgrade"),
+        }).toEqual({ verdict: "refused", upgrades: [] });
+      } finally {
+        finishCheck.resolve();
+        h.service.dispose();
+      }
+    },
+  );
+
   it.each([
     ["retains and restarts an in-place upgrade", "updated"],
     ["reports a timed-out probe as a verification failure", "timed_out"],

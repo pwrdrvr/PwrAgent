@@ -1,4 +1,5 @@
 import { spawn as spawnProcess, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parseCodexVersionCore } from "@pwragent/shared/codex-version";
 import {
@@ -88,6 +89,10 @@ export type CodexUpdateInvocation = {
   /** Variables to set (a string) or remove (`undefined`) on top of the spawn environment. */
   env: Record<string, string | undefined>;
   windowsVerbatimArguments?: boolean;
+};
+
+type ResolvedCodexUpdateInvocation = CodexUpdateInvocation & {
+  processEnv: NodeJS.ProcessEnv;
 };
 
 type ToolLookup = {
@@ -429,6 +434,19 @@ function readHomebrewAvailableVersion(output: string, cask: boolean): string | u
   return /^(\d+\.\d+\.\d+)(?:$|[_,])/u.exec(entry.current_version)?.[1];
 }
 
+function sameUpdateTarget(a: CodexUpdateTarget | undefined, b: CodexUpdateTarget): boolean {
+  return a?.command === b.command
+    && a.version === b.version
+    && a.managedByPwrAgent === b.managedByPwrAgent
+    && Boolean(a.openAiInstalledByPwrAgent) === Boolean(b.openAiInstalledByPwrAgent);
+}
+
+function sameUpdateTool(a: CodexUpdateInvocation | undefined, b: CodexUpdateInvocation): boolean {
+  return a?.file === b.file
+    && a.args.length === b.args.length
+    && a.args.every((arg, index) => arg === b.args[index]);
+}
+
 export type CodexUserUpdateServiceOptions = {
   readTarget: () => Promise<CodexUpdateTarget | undefined>;
   resolvePath: (command: string) => Promise<string | undefined>;
@@ -465,9 +483,10 @@ export class CodexUserUpdateService {
     version: Promise<string | undefined>;
   };
   private offer?: CodexUserUpdateOffer;
+  private offerId?: string;
   /** The Codex the offer describes. */
   private offerTarget?: CodexUpdateTarget;
-  private offerInvocation?: CodexUpdateInvocation;
+  private offerInvocation?: ResolvedCodexUpdateInvocation;
   /** Recomputes started, and the newest whose answer is the offer. */
   private offerAsks = 0;
   private offerAnswered = 0;
@@ -491,6 +510,7 @@ export class CodexUserUpdateService {
   snapshot(): CodexUserUpdateState {
     return {
       ...(this.offer ? { offer: this.offer } : {}),
+      ...(this.offerId ? { offerId: this.offerId } : {}),
       ...(this.run ? { run: this.run } : {}),
     };
   }
@@ -602,21 +622,23 @@ export class CodexUserUpdateService {
   private async resolveInvocation(
     target: CodexUpdateTarget,
     classification: CodexInstallerClassification,
-  ): Promise<CodexUpdateInvocation | undefined> {
+  ): Promise<ResolvedCodexUpdateInvocation | undefined> {
     if (!classification.upgradeCommand) return undefined;
-    return await resolveCodexUpdateInvocation({
+    const processEnv = await this.options.resolveEnv();
+    const invocation = await resolveCodexUpdateInvocation({
       classification,
       command: target.command,
       platform: this.platform,
-      env: await this.options.resolveEnv(),
+      env: processEnv,
       isExecutable: this.options.isExecutable,
       resolveOnPath: this.options.resolveOnPath,
     });
+    return invocation && { ...invocation, processEnv };
   }
 
   private readHomebrewVersion(
     target: CodexUpdateTarget,
-    invocation: CodexUpdateInvocation,
+    invocation: ResolvedCodexUpdateInvocation,
     refresh: boolean,
   ): Promise<string | undefined> {
     const cask = invocation.args.includes("--cask");
@@ -632,7 +654,7 @@ export class CodexUserUpdateService {
   }
 
   private async probeHomebrewVersion(
-    invocation: CodexUpdateInvocation,
+    invocation: ResolvedCodexUpdateInvocation,
     cask: boolean,
   ): Promise<string | undefined> {
     const result = await runCodexUpdateProcess({
@@ -646,7 +668,7 @@ export class CodexUserUpdateService {
         HOMEBREW_NO_ANALYTICS: "1",
       },
     }, {
-      env: await this.options.resolveEnv(),
+      env: invocation.processEnv,
       ...(this.options.spawn ? { spawn: this.options.spawn } : {}),
       platform: this.platform,
       timeoutMs: 15_000,
@@ -666,7 +688,7 @@ export class CodexUserUpdateService {
     const ask = this.offerAsks;
     const target = await this.options.readTarget().catch(() => undefined);
     let next: CodexUserUpdateOffer | undefined;
-    let invocation: CodexUpdateInvocation | undefined;
+    let invocation: ResolvedCodexUpdateInvocation | undefined;
     if (target) {
       const classification = await this.classifyTarget(target);
       let latest = this.latestVersion;
@@ -692,14 +714,22 @@ export class CodexUserUpdateService {
     }
     if (ask < this.offerAnswered) return false;
     this.offerAnswered = ask;
+    const sameInstall = target && invocation
+      && sameUpdateTarget(this.offerTarget, target)
+      && sameUpdateTool(this.offerInvocation, invocation);
     this.offerTarget = target;
     this.offerInvocation = invocation;
     // Compare with the offer as it is now, not as it was before the awaits:
     // another window's read may have changed it meanwhile, and only a change
     // reported here reaches the windows that did not ask.
     const changed = JSON.stringify(next ?? null) !== JSON.stringify(this.offer ?? null);
-    if (changed) this.offer = next;
-    return changed;
+    const offerId = next?.canRunUpdate
+      ? (!changed && sameInstall ? this.offerId : randomUUID())
+      : undefined;
+    const changedId = this.offerId !== offerId;
+    this.offer = next;
+    this.offerId = offerId;
+    return changed || changedId;
   }
 
   private setRun(phase: CodexUserUpdatePhase, patch: Partial<CodexUserUpdateRun> = {}): void {
@@ -717,12 +747,15 @@ export class CodexUserUpdateService {
    * started; progress and the outcome arrive as published states. Refuses
    * when nothing runnable is offered, rather than run anything else.
    */
-  async startUpdate(): Promise<CodexUserUpdateState> {
+  async startUpdate(offerId?: string): Promise<CodexUserUpdateState> {
     if (this.options.checksDisabled || this.disposed) {
       throw new Error("Codex updates are not available in this window.");
     }
     if (this.run && CODEX_USER_UPDATE_ACTIVE_PHASES.has(this.run.phase)) {
       return this.snapshot();
+    }
+    if (offerId !== undefined && offerId !== this.offerId) {
+      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
     }
     // Two windows can press Update together; the second joins the first
     // rather than starting another installer while this one resolves its tool.
@@ -733,6 +766,8 @@ export class CodexUserUpdateService {
   }
 
   private async beginUpdate(): Promise<CodexUserUpdateState> {
+    const requestedTarget = this.offer?.canRunUpdate ? this.offerTarget : undefined;
+    const requestedInvocation = requestedTarget ? this.offerInvocation : undefined;
     // Codex may have changed since the last read, say updated outside
     // PwrAgent. Every window learns the new offer, even when that refuses
     // this run; otherwise they keep offering an update that is gone.
@@ -743,6 +778,16 @@ export class CodexUserUpdateService {
     const invocation = this.offerInvocation;
     if (!offer?.canRunUpdate || !target || !invocation) {
       throw new Error("PwrAgent cannot run an update for this Codex. Update it the way it was installed.");
+    }
+    if (
+      this.disposed
+      || (requestedTarget && (
+        !sameUpdateTarget(requestedTarget, target)
+        || !sameUpdateTool(requestedInvocation, invocation)
+      ))
+      || (offer.installer === "homebrew" && !await this.homebrewTargetIsCurrent(target, invocation))
+    ) {
+      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
     }
     const startedAt = this.now();
     this.runCount += 1;
@@ -763,13 +808,30 @@ export class CodexUserUpdateService {
     return this.snapshot();
   }
 
-  private async executeRun(
+  private async homebrewTargetIsCurrent(
+    target: CodexUpdateTarget,
     invocation: CodexUpdateInvocation,
+  ): Promise<boolean> {
+    // Settings can change during a slow brew subprocess without another
+    // window having read update state yet.
+    const current = await this.options.readTarget().catch(() => undefined);
+    if (!sameUpdateTarget(current, target)) return false;
+    const classification = await this.classifyTarget(target);
+    const tool = await this.resolveInvocation(target, classification).catch(() => undefined);
+    return !this.disposed
+      && sameUpdateTool(tool, invocation)
+      && this.offer?.canRunUpdate === true
+      && sameUpdateTarget(this.offerTarget, target)
+      && sameUpdateTool(this.offerInvocation, invocation);
+  }
+
+  private async executeRun(
+    invocation: ResolvedCodexUpdateInvocation,
     offer: CodexUserUpdateOffer,
     command: string,
   ): Promise<void> {
     const result = await runCodexUpdateProcess(invocation, {
-      env: await this.options.resolveEnv(),
+      env: invocation.processEnv,
       ...(this.options.spawn ? { spawn: this.options.spawn } : {}),
       ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
       platform: this.platform,

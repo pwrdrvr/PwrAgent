@@ -2390,7 +2390,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Whether a newer stock Codex is out, and any update this machine is running. */
   readCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
   /** Run the offered Codex update; progress arrives through `onCodexUserUpdate`. */
-  startCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
+  startCodexUserUpdate?: (offerId?: string) => Promise<CodexUserUpdateState>;
   onCodexUserUpdate?: (
     callback: (state: CodexUserUpdateState) => void,
   ) => () => void;
