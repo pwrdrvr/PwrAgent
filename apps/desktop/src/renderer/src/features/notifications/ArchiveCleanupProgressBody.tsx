@@ -49,7 +49,7 @@ export function ArchiveCleanupProgressBody(props: {
           ) : (
             <li
               aria-hidden="true"
-              className="archive-cleanup-progress__slot archive-cleanup-progress__slot--idle"
+              className="archive-cleanup-progress__slot"
               data-slot={index}
               key={`slot-${index}`}
             />

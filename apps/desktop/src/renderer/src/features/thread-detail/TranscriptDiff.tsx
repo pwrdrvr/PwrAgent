@@ -203,7 +203,6 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
       className={[
         "transcript-diff",
         props.compact ? "transcript-diff--compact" : undefined,
-        effectiveViewMode === "split" ? "transcript-diff--split" : undefined,
       ]
         .filter(Boolean)
         .join(" ")}

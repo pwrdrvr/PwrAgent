@@ -74,7 +74,7 @@ export const ProjectHeaderCardHost = forwardRef<
   optionsRef.current = props.options;
   const bridgeCardRef = useRef<BridgedHoverCard>({ hide: () => undefined });
   const tooltip = useViewportTooltip({
-    className: "pr-status-card pr-status-card--actions project-card",
+    className: "pr-status-card project-card",
     placement: "beside",
     getAnchorRect: sidebarAnchorRect,
     interactive: {

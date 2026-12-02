@@ -173,7 +173,7 @@ function ChangedFilesSection(props: {
   // No inner `aria-label` — the rail-level complementary landmark
   // already names the surface with the section summary.
   return (
-    <section className="live-work-rail__section live-work-rail__section--changed">
+    <section className="live-work-rail__section">
       <ul className="live-work-rail__file-list live-work-rail__file-list--static">
         {props.entry.details.map((detail) => (
           <li

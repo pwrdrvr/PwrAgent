@@ -555,7 +555,7 @@ function ProfileDeleteDialog(props: {
         ref={dialogRef}
         aria-labelledby="delete-profile-heading"
         aria-modal="true"
-        className="settings-confirm-dialog settings-confirm-dialog--danger"
+        className="settings-confirm-dialog"
         role="dialog"
       >
         <h2 id="delete-profile-heading">Delete profile?</h2>

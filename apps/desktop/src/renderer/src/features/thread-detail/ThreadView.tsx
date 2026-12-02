@@ -3893,11 +3893,7 @@ export function ThreadView(props: ThreadViewProps) {
       <section
         data-markdown-renderer-available={incrementalMarkdownRenderer ? "incremental" : "standard"}
         className={`thread-view${
-          emptyView
-            ? " thread-view--empty"
-            : threadView
-              ? ""
-              : " thread-view--launchpad"
+          emptyView || threadView ? "" : " thread-view--launchpad"
         }`}
         style={
           emptyView

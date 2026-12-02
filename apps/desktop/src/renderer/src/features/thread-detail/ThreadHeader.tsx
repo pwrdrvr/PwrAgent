@@ -258,7 +258,7 @@ export function ThreadHeader(props: ThreadHeaderProps) {
             ) : null}
             {props.thread.automationSummary?.totalCount ? (
               <span
-                className="thread-row__chip thread-row__chip--automation"
+                className="thread-row__chip"
                 title={formatThreadAutomationTitle(props.thread)}
               >
                 {formatThreadAutomationChip(props.thread)}

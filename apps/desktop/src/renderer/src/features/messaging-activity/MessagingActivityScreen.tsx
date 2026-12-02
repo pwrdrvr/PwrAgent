@@ -151,7 +151,7 @@ export function MessagingActivityScreen(props: { desktopApi?: DesktopApi }) {
 
       {/* Primary list. */}
       <ActivitySection
-        className="messaging-activity__pane messaging-activity__pane--top"
+        className="messaging-activity__pane"
         style={paneStyleFor("top", collapsed, splitFraction)}
         title="Bound activity"
         emptyLabel="No bound conversations have sent messages recently."
@@ -176,7 +176,7 @@ export function MessagingActivityScreen(props: { desktopApi?: DesktopApi }) {
 
       {/* Secondary list — rejections, pairing, delivery diagnostics. */}
       <ActivitySection
-        className="messaging-activity__pane messaging-activity__pane--bottom"
+        className="messaging-activity__pane"
         style={paneStyleFor("bottom", collapsed, splitFraction)}
         title="Attention"
         emptyLabel="No rejected messages, pairing attempts, policy edits, or delivery diagnostics."

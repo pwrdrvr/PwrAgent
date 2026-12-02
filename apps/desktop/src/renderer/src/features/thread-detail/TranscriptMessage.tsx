@@ -344,7 +344,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     threadTitle?: string;
   }) => (
     <article
-      className="transcript-message transcript-message--injected transcript-message--monitor-result transcript-message--system-collapsed"
+      className="transcript-message transcript-message--injected transcript-message--monitor-result"
     >
       {renderMessageHeader({
         continuation: false,
@@ -449,7 +449,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     const count = reviewAutoFixOrigin.findingCount;
     return (
       <article
-        className="transcript-message transcript-message--injected transcript-message--monitor-result transcript-message--review-auto-fix"
+        className="transcript-message transcript-message--injected transcript-message--monitor-result"
       >
         {renderMessageHeader({
           continuation: false,
@@ -834,7 +834,6 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
       <div
         className={[
           "transcript-user-turn",
-          "transcript-user-turn--has-media",
           injected ? "transcript-user-turn--injected" : undefined,
         ]
           .filter(Boolean)
