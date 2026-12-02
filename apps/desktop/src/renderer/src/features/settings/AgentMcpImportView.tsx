@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   formatMcpCommandLine,
   type AgentMcpImportCandidate,
@@ -60,7 +60,7 @@ function renderEnvPreview(fields: readonly AgentMcpImportFieldPreview[] | undefi
 export function AgentMcpImportView(props: {
   desktopApi?: DesktopApi;
   disabled: boolean;
-  onCopied: (connection: McpConnectionStatus, authorize?: boolean) => Promise<void>;
+  onCopied: (connections: McpConnectionStatus | readonly McpConnectionStatus[], authorize?: boolean) => Promise<void>;
   onOpenCustom: (candidate: AgentMcpImportCandidate) => void;
   onOpenGithub: (name?: string) => void;
   onShowExisting: (connectionId: string) => void;
@@ -74,8 +74,11 @@ export function AgentMcpImportView(props: {
   const [bulkCopying, setBulkCopying] = useState(false);
   const [copiedIds, setCopiedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
+  const scanRequestIdRef = useRef(0);
 
   const runScan = useCallback(async (dirs: string[]) => {
+    const requestId = scanRequestIdRef.current + 1;
+    scanRequestIdRef.current = requestId;
     if (!props.desktopApi?.scanAgentMcpConfigs) {
       setScanError("Agent CLI import is unavailable in this build.");
       setScanning(false);
@@ -87,11 +90,15 @@ export function AgentMcpImportView(props: {
       const response = await props.desktopApi.scanAgentMcpConfigs(
         dirs.length > 0 ? { projectDirectories: dirs } : {},
       );
+      if (scanRequestIdRef.current !== requestId) return;
       setScan(response);
     } catch (error) {
+      if (scanRequestIdRef.current !== requestId) return;
       setScanError(error instanceof Error ? error.message : String(error));
     } finally {
-      setScanning(false);
+      if (scanRequestIdRef.current === requestId) {
+        setScanning(false);
+      }
     }
   }, [props.desktopApi]);
 
@@ -126,6 +133,7 @@ export function AgentMcpImportView(props: {
       if (
         !candidate.canDirectImport
         || candidate.hasPlaceholders
+        || candidate.disabled
         || copiedIds.has(candidate.importId)
       ) {
         continue;
@@ -152,6 +160,7 @@ export function AgentMcpImportView(props: {
       const response = await props.desktopApi.copyAgentMcpConfig({
         importId: candidate.importId,
         displayName: candidate.suggestedName,
+        ...(candidate.configPath ? { configPath: candidate.configPath } : {}),
         ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
       });
       setCopiedIds((current) => new Set([...current, candidate.importId]));
@@ -168,26 +177,73 @@ export function AgentMcpImportView(props: {
   };
 
   const copyAllReady = async () => {
-    if (!props.desktopApi?.copyAgentMcpConfig || copyingId || bulkCopying || readyCandidates.length === 0) {
+    if (
+      (!props.desktopApi?.copyAgentMcpConfigs && !props.desktopApi?.copyAgentMcpConfig)
+      || copyingId
+      || bulkCopying
+      || readyCandidates.length === 0
+    ) {
       return;
     }
     setBulkCopying(true);
+    setScanError(undefined);
     try {
-      for (const candidate of readyCandidates) {
+      const copiedConnections: McpConnectionStatus[] = [];
+      const newlyCopiedIds: string[] = [];
+      const nextErrors: Record<string, string> = {};
+
+      if (props.desktopApi.copyAgentMcpConfigs) {
+        // Single-scan batch copy: main resolves unique names and duplicates live across the batch.
         try {
-          const response = await props.desktopApi.copyAgentMcpConfig({
-            importId: candidate.importId,
-            displayName: candidate.suggestedName,
+          const response = await props.desktopApi.copyAgentMcpConfigs({
+            items: readyCandidates.map((candidate) => ({
+              importId: candidate.importId,
+              ...(candidate.configPath ? { configPath: candidate.configPath } : {}),
+            })),
             ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
           });
-          setCopiedIds((current) => new Set([...current, candidate.importId]));
-          await props.onCopied(response.connection);
+          for (const item of response.copied) {
+            newlyCopiedIds.push(item.importId);
+            copiedConnections.push(item.connection);
+          }
+          for (const item of response.failed) {
+            nextErrors[item.importId] = item.error;
+          }
         } catch (error) {
-          setRowErrors((current) => ({
-            ...current,
-            [candidate.importId]: error instanceof Error ? error.message : String(error),
-          }));
+          setScanError(error instanceof Error ? error.message : String(error));
+          return;
         }
+      } else if (props.desktopApi.copyAgentMcpConfig) {
+        for (const candidate of readyCandidates) {
+          try {
+            const response = await props.desktopApi.copyAgentMcpConfig({
+              importId: candidate.importId,
+              displayName: candidate.suggestedName,
+              ...(candidate.configPath ? { configPath: candidate.configPath } : {}),
+              ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
+            });
+            newlyCopiedIds.push(candidate.importId);
+            copiedConnections.push(response.connection);
+          } catch (error) {
+            nextErrors[candidate.importId] = error instanceof Error ? error.message : String(error);
+          }
+        }
+      }
+
+      if (newlyCopiedIds.length > 0) {
+        setCopiedIds((current) => new Set([...current, ...newlyCopiedIds]));
+      }
+      if (newlyCopiedIds.length > 0 || Object.keys(nextErrors).length > 0) {
+        setRowErrors((current) => {
+          const updated = { ...current };
+          for (const id of newlyCopiedIds) {
+            delete updated[id];
+          }
+          return { ...updated, ...nextErrors };
+        });
+      }
+      if (copiedConnections.length > 0) {
+        await props.onCopied(copiedConnections);
       }
       await runScan(projectDirs);
     } finally {

@@ -1955,9 +1955,30 @@ export type ScanAgentMcpConfigsResponse = {
 export type CopyAgentMcpConfigRequest = {
   importId: string;
   displayName?: string;
+  configPath?: string;
   projectDirectories?: string[];
 };
 
 export type CopyAgentMcpConfigResponse = {
   connection: McpConnectionStatus;
+};
+
+export type CopyAgentMcpConfigsRequest = {
+  items: Array<{
+    importId: string;
+    displayName?: string;
+    configPath?: string;
+  }>;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigsResponse = {
+  copied: Array<{
+    importId: string;
+    connection: McpConnectionStatus;
+  }>;
+  failed: Array<{
+    importId: string;
+    error: string;
+  }>;
 };

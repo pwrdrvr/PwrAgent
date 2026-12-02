@@ -339,6 +339,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({
         importId: "imp-claude-github",
         displayName: "github",
+        configPath: "/Users/operator/.claude.json",
       }),
     );
 
@@ -443,7 +444,11 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Import from Agent CLIs" }));
     fireEvent.click(await screen.findByRole("button", { name: "Copy & authorize" }));
     await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: remote.id }));
-    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "codex-atlas", displayName: "Atlas" });
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({
+      importId: "codex-atlas",
+      displayName: "Atlas",
+      configPath: "/Users/operator/.codex/config.toml",
+    });
   });
 
   it("deduplicates equivalent servers across CLIs in Copy all ready", async () => {
@@ -531,7 +536,216 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
 
     await waitFor(() => expect(api.copyAgentMcpConfig).toHaveBeenCalledTimes(2));
-    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "imp-claude-fetch", displayName: "fetch" });
-    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({ importId: "imp-codex-linear", displayName: "linear" });
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({
+      importId: "imp-claude-fetch",
+      displayName: "fetch",
+      configPath: "/Users/operator/.claude.json",
+    });
+    expect(api.copyAgentMcpConfig).toHaveBeenCalledWith({
+      importId: "imp-codex-linear",
+      displayName: "linear",
+      configPath: "/Users/operator/.codex/config.toml",
+    });
+  });
+
+  it("uses single-scan copyAgentMcpConfigs for bulk copy, skips disabled candidates, and ignores stale scan responses", async () => {
+    let resolveInitialScan!: (value: ScanAgentMcpConfigsResponse) => void;
+    let scanCallCount = 0;
+
+    const freshScan: ScanAgentMcpConfigsResponse = {
+      candidates: [
+        {
+          importId: "imp-fresh-a",
+          sourceId: "claude_code",
+          sourceLabel: "Claude Code",
+          scope: "user",
+          configPath: "/Users/alice/.claude.json",
+          serverName: "alpha",
+          suggestedName: "alpha",
+          kind: "remote",
+          serverUrl: "https://alpha.example.com/mcp",
+          transport: "http",
+          headers: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+        {
+          importId: "imp-fresh-b",
+          sourceId: "codex",
+          sourceLabel: "Codex",
+          scope: "user",
+          configPath: "/Users/alice/.codex/config.toml",
+          serverName: "beta",
+          suggestedName: "beta",
+          kind: "remote",
+          serverUrl: "https://beta.example.com/mcp",
+          transport: "http",
+          headers: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+        {
+          importId: "imp-disabled",
+          sourceId: "cursor",
+          sourceLabel: "Cursor",
+          scope: "user",
+          configPath: "/Users/alice/.cursor/mcp.json",
+          serverName: "muted",
+          suggestedName: "muted",
+          kind: "remote",
+          serverUrl: "https://muted.example.com/mcp",
+          transport: "http",
+          headers: [],
+          disabled: true,
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+      ],
+      sources: [],
+      warnings: [],
+    };
+
+    const staleScan: ScanAgentMcpConfigsResponse = {
+      candidates: [
+        {
+          importId: "imp-stale",
+          sourceId: "claude_code",
+          sourceLabel: "Claude Code",
+          scope: "user",
+          configPath: "/Users/alice/.claude.json",
+          serverName: "stale-server",
+          suggestedName: "stale-server",
+          kind: "remote",
+          serverUrl: "https://stale.example.com/mcp",
+          transport: "http",
+          headers: [],
+          secretCount: 0,
+          hasPlaceholders: false,
+          canDirectImport: true,
+          conflict: "none",
+          warnings: [],
+        },
+      ],
+      sources: [],
+      warnings: [],
+    };
+
+    const copyAgentMcpConfigs = vi.fn(async ({ items }) => ({
+      copied: items.map((item: { importId: string }) => ({
+        importId: item.importId,
+        connection: {
+          id: item.importId,
+          displayName: item.importId,
+          serverUrl: "https://example.com/mcp",
+          authMode: "oauth" as const,
+          kind: "remote" as const,
+          enabled: true,
+          toolApproval: "auto" as const,
+          state: "disconnected" as const,
+          hasStoredCredentials: false,
+          toolCount: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      })),
+      failed: [] as Array<{ importId: string; error: string }>,
+    }));
+
+    const api = createApi({
+      scanAgentMcpConfigs: vi.fn(async () => {
+        scanCallCount += 1;
+        if (scanCallCount === 1) {
+          return await new Promise<ScanAgentMcpConfigsResponse>((resolve) => {
+            resolveInitialScan = resolve;
+          });
+        }
+        return freshScan;
+      }),
+      copyAgentMcpConfigs,
+      pickDirectoryFromDisk: vi.fn(async () => ({ canceled: false, path: "/work/repo" })),
+    });
+
+    const onMcpGatewayEnabledChange = vi.fn(async () => undefined);
+    const snapshot = createSnapshot();
+    const { rerender } = render(
+      <PluginsSettings
+        desktopApi={api}
+        snapshot={snapshot}
+        onMcpGatewayEnabledChange={onMcpGatewayEnabledChange}
+      />,
+    );
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Import from Agent CLIs" }));
+    const dialog = screen.getByRole("dialog", { name: "Import from Agent CLIs" });
+    await waitFor(() => expect(scanCallCount).toBe(1));
+
+    // Trigger scan #2 while scan #1 is still in flight by passing a fresh desktopApi reference.
+    const api2 = { ...api };
+    rerender(
+      <PluginsSettings
+        desktopApi={api2}
+        snapshot={snapshot}
+        onMcpGatewayEnabledChange={onMcpGatewayEnabledChange}
+      />,
+    );
+    await waitFor(() => expect(scanCallCount).toBe(2));
+    // Scan #2 resolves immediately with freshScan before scan #1 finishes.
+    await waitFor(() => expect(within(dialog).getByText("alpha")).toBeInTheDocument());
+
+    // Now resolve the older scan #1 out of order; staleScan must NOT overwrite freshScan.
+    resolveInitialScan(staleScan);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(within(dialog).getByText("alpha")).toBeInTheDocument();
+    expect(within(dialog).queryByText("stale-server")).not.toBeInTheDocument();
+
+    // Disabled candidate ("muted") is excluded from "Copy all ready (2)"
+    expect(within(dialog).getByText("Disabled in source")).toBeInTheDocument();
+
+    // Verify uncaught IPC rejection in bulk copy surfaces an error banner cleanly.
+    copyAgentMcpConfigs.mockRejectedValueOnce(new Error("Only local owner windows can import."));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("Only local owner windows can import."),
+    );
+
+    // Partial/per-row failure records row errors, and a subsequent successful bulk copy clears them.
+    copyAgentMcpConfigs.mockResolvedValueOnce({
+      copied: [],
+      failed: [
+        { importId: "imp-fresh-a", error: "Transient A" },
+        { importId: "imp-fresh-b", error: "Transient B" },
+      ],
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+    await waitFor(() => expect(within(dialog).getByText("Transient A")).toBeInTheDocument());
+    expect(within(dialog).getByText("Transient B")).toBeInTheDocument();
+
+    const listCallsBefore = (api.listMcpConnections as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+
+    await waitFor(() => expect(within(dialog).queryByText("Transient A")).not.toBeInTheDocument());
+    expect(within(dialog).queryByText("Transient B")).not.toBeInTheDocument();
+    expect(copyAgentMcpConfigs).toHaveBeenLastCalledWith({
+      items: [
+        { importId: "imp-fresh-a", configPath: "/Users/alice/.claude.json" },
+        { importId: "imp-fresh-b", configPath: "/Users/alice/.codex/config.toml" },
+      ],
+    });
+    // Batch copy refreshes connections ONCE instead of once per copied item.
+    await waitFor(() =>
+      expect((api.listMcpConnections as ReturnType<typeof vi.fn>).mock.calls.length).toBe(listCallsBefore + 1),
+    );
   });
 });

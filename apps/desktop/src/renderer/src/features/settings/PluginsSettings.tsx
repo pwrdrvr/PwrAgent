@@ -2638,17 +2638,25 @@ export function PluginsSettings(props: {
                 <AgentMcpImportView
                   desktopApi={props.desktopApi}
                   disabled={Boolean(connectionPending)}
-                  onCopied={async (connection, authorize) => {
+                  onCopied={async (copied, authorize) => {
+                    const list = Array.isArray(copied) ? copied : [copied];
                     await loadConnections();
-                    if (authorize && connection.authMode === "oauth") {
-                      revealConnection(connection.id);
-                      await authorizeConnection(connection);
+                    if (authorize && list.length === 1 && list[0]!.authMode === "oauth") {
+                      revealConnection(list[0]!.id);
+                      await authorizeConnection(list[0]!);
                       return;
                     }
-                    setConnectionNotice({
-                      kind: "success",
-                      text: `${connection.displayName} was copied into PwrAgent.`,
-                    });
+                    if (list.length === 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list[0]!.displayName} was copied into PwrAgent.`,
+                      });
+                    } else if (list.length > 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list.length} MCP servers were copied into PwrAgent.`,
+                      });
+                    }
                   }}
                   onOpenBlankCustom={() => setStoreView("custom")}
                   onOpenCustom={openCustomFromImportCandidate}

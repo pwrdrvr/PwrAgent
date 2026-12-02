@@ -12,6 +12,8 @@ const FORMAT_LABELS: Record<McpPasteSourceFormat, string> = {
   stdio_command: "local command",
   json_single: "JSON snippet",
   json_multi: "multi-server JSON",
+  toml_single: "TOML snippet",
+  toml_multi: "multi-server TOML",
   cli_claude: "claude mcp add",
   cli_codex: "codex mcp add",
   cli_gemini: "gemini mcp add",
@@ -183,7 +185,7 @@ export function McpQuickPasteZone(props: {
           Quick paste
         </label>
         <span className="settings-mcp-paste__formats" id={hintId}>
-          URL · stdio command · JSON/JSONC · claude/codex/gemini mcp add
+          URL · stdio command · JSON/TOML · claude/codex/gemini mcp add
         </span>
         {text ? (
           <button

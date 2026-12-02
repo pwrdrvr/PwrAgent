@@ -369,6 +369,8 @@ import type {
   ScanAgentMcpConfigsResponse,
   CopyAgentMcpConfigRequest,
   CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -952,6 +954,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   copyAgentMcpConfig?: (
     request: CopyAgentMcpConfigRequest,
   ) => Promise<CopyAgentMcpConfigResponse>;
+  /** Batch-copy discovered external CLI servers in a single read-only config scan. */
+  copyAgentMcpConfigs?: (
+    request: CopyAgentMcpConfigsRequest,
+  ) => Promise<CopyAgentMcpConfigsResponse>;
   setMcpConnectionEnabled?: (
     request: SetMcpConnectionEnabledRequest,
   ) => Promise<MutateMcpConnectionResponse>;

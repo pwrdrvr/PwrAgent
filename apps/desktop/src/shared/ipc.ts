@@ -426,6 +426,8 @@ export const MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL =
   "mcp-connection:scan-agent-imports";
 export const MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL =
   "mcp-connection:copy-agent-import";
+export const MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL =
+  "mcp-connection:copy-agent-imports-batch";
 export const MCP_CONNECTION_SET_ENABLED_CHANNEL =
   "mcp-connection:set-enabled";
 export const MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL =
