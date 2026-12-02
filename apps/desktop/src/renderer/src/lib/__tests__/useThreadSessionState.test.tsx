@@ -2345,7 +2345,7 @@ describe("useThreadSessionState", () => {
     ]);
   });
 
-  it("drops retained review indexes when compaction resets loaded history", async () => {
+  it("drops retained review indexes when a rewind resets loaded history", async () => {
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
       | undefined;
@@ -2354,7 +2354,7 @@ describe("useThreadSessionState", () => {
       .fn()
       .mockResolvedValueOnce(readThreadResponse({
         entries: [
-          messageEntry({ id: "before-compact", text: duplicateText, createdAt: 300 }),
+          messageEntry({ id: "before-rewind", text: duplicateText, createdAt: 300 }),
         ],
         hasPreviousPage: true,
         previousCursor: "older",
@@ -2367,9 +2367,12 @@ describe("useThreadSessionState", () => {
       }))
       .mockResolvedValue(readThreadResponse({
         entries: [
-          messageEntry({ id: "after-compact", text: duplicateText, createdAt: 500 }),
+          messageEntry({ id: "after-rewind", text: duplicateText, createdAt: 500 }),
         ],
-        hasPreviousPage: false,
+        // The rewound history still has an older page, so only the reset
+        // keeps the discarded page off screen.
+        hasPreviousPage: true,
+        previousCursor: "after-rewind",
       }));
     const desktopApi: DesktopApi = {
       onAgentEvent: (listener) => {
@@ -2400,8 +2403,8 @@ describe("useThreadSessionState", () => {
       agentEventHandler?.({
         backend: "codex",
         notification: {
-          method: "thread/compacted",
-          params: { threadId: "thread-1" },
+          method: "thread/rewound",
+          params: { threadId: "thread-1", targetPromptIndex: 0, updatedAt: 2_000 },
         },
       });
     });
@@ -2409,7 +2412,7 @@ describe("useThreadSessionState", () => {
 
     await waitFor(() => {
       expect(result.current.entries.map((entry) => entry.id)).toEqual([
-        "after-compact",
+        "after-rewind",
       ]);
     });
   });
@@ -3225,7 +3228,10 @@ describe("useThreadSessionState", () => {
       });
     });
 
+    // Compaction keeps the loaded history, so the live turn follows it.
     expect(transcriptLabels(result.current.entries)).toEqual([
+      "message:Older history",
+      "message:Recent history",
       "message:Auto-fix started",
     ]);
 
@@ -3236,6 +3242,7 @@ describe("useThreadSessionState", () => {
     });
     await waitFor(() => {
       expect(transcriptLabels(result.current.entries)).toEqual([
+        "message:Older history",
         "message:Recent history",
         "message:Auto-fix started",
         "message:Auto-fix finished",
@@ -6804,7 +6811,11 @@ describe("useThreadSessionState", () => {
       });
     });
 
-    expect(result.current.transientMessages).toEqual([]);
+    // Compaction keeps the transcript, and the settled messages with it.
+    expect(result.current.transientMessages.map((message) => message.text)).toEqual([
+      "Inspecting the relevant file.",
+      "Found the relevant branch.",
+    ]);
 
     act(() => {
       for (let index = 1; index <= 51; index += 1) {
@@ -6848,7 +6859,10 @@ describe("useThreadSessionState", () => {
     expect(result.current.transientMessages[49]?.text).toBe(
       "Ephemeral segment 51.",
     );
-    expect(result.current.messages).toEqual([]);
+    // Compaction keeps the transcript; no transient segment joins it.
+    expect(
+      result.current.messages.map((message) => message.text)
+    ).toEqual(["The image flag is disabled."]);
     await flushReactUpdates();
   });
 
@@ -13301,7 +13315,7 @@ describe("useThreadSessionState", () => {
     ]);
   });
 
-  it("keeps non-focused compaction invalidations for cached threads", async () => {
+  it("keeps non-focused rewind invalidations for cached threads", async () => {
     const agentEventListeners = new Set<
       Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
     >();
@@ -13376,10 +13390,11 @@ describe("useThreadSessionState", () => {
         listener({
           backend: "codex",
           notification: {
-            method: "thread/compacted",
+            method: "thread/rewound",
             params: {
               threadId: "thread-2",
-              itemId: "compact-item-2",
+              targetPromptIndex: 0,
+              updatedAt: 1_000,
             },
           },
         });
@@ -13564,6 +13579,123 @@ describe("useThreadSessionState", () => {
     expect(result.current.pendingStatusText).toBe("Thinking");
     expect(result.current.activeTurnId).toBe("turn-1");
     expect(result.current.thinkingThreadKeys["codex:thread-1"]).toBe(true);
+  });
+
+  // An ACP read can carry a compaction row while it is still running. When
+  // that compaction fails, no `thread/compacted` follows, so the item's
+  // completion alone must clear the status, and the summary the read already
+  // streamed stays on the row.
+  it("settles a failed compaction a read already carried", async () => {
+    const backend = "acp:fake";
+    const rowId = "acp-compaction:thread-1:compact-1";
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+      readThread: async () => ({
+        ...readThreadResponse({
+          entries: [{
+            type: "activity",
+            id: rowId,
+            summary: "Compacting context",
+            status: "in_progress",
+            turn: { id: "turn-1" },
+            details: [{ id: `${rowId}:detail`, kind: "read", label: "Kept the open tasks", status: "in_progress" }],
+          }],
+          hasPreviousPage: false,
+        }),
+        backend,
+      }),
+    };
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread: { ...buildThread({ id: "thread-1", updatedAt: 1_000 }), source: backend },
+      })
+    );
+    await waitForThreadHydration(result);
+    const item = (method: "item/started" | "item/completed", fields: Record<string, unknown>) => {
+      emit({
+        backend,
+        notification: {
+          method,
+          params: { threadId: "thread-1", turnId: "turn-1", item: { id: rowId, type: "contextCompaction", ...fields } },
+        } as AgentEvent["notification"],
+      });
+    };
+
+    act(() => {
+      emit({
+        backend,
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "in_progress" } },
+        },
+      });
+      item("item/started", { status: "in_progress", title: "Compacting context" });
+    });
+    expect(result.current.pendingStatusText).toBe("Compacting context");
+
+    act(() => item("item/completed", { status: "failed", title: "Context compaction failed" }));
+
+    const row = result.current.entries.find((entry) => entry.id === rowId);
+    expect({
+      status: result.current.pendingStatusText,
+      row: row?.type === "activity"
+        ? { summary: row.summary, status: row.status, label: row.details[0]?.label }
+        : row,
+    }).toEqual({
+      status: "Thinking",
+      row: { summary: "Context compaction failed", status: "failed", label: "Kept the open tasks" },
+    });
+  });
+
+  it("shows a live compaction the owner would read as stopped as stopped", async () => {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+      readThread: async () => readThreadResponse({ entries: [], hasPreviousPage: false }),
+    };
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      })
+    );
+    await waitForThreadHydration(result);
+
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: "in_progress" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            item: { id: "compact-1", type: "contextCompaction", status: "interrupted" },
+          },
+        } as AgentEvent["notification"],
+      });
+    });
+
+    // The Codex owner reads `interrupted` as a stopped compaction.
+    const row = result.current.entries.find((entry) => entry.id === "context-compaction-compact-1");
+    expect(row?.type === "activity" ? [row.summary, row.status] : row).toEqual([
+      "Context compaction stopped",
+      "cancelled",
+    ]);
   });
 
   it("clears thinking state on a failed turn without stashing a transient error", async () => {

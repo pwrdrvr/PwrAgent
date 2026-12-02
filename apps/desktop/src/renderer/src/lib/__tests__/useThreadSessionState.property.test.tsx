@@ -421,9 +421,7 @@ class LedgerCommand implements fc.AsyncCommand<Model, Real> {
         }
         case "older": { real.track(real.result.current.loadOlder()); break; }
         case "compact": {
-          // Compaction replaces the transcript as a whole, and shows it again
-          // only once its own read lands. That is not a pruned live row.
-          real.visibility.live.clear();
+          // Compaction keeps the transcript, so every live row stays visible.
           real.emit("thread/compacted", {});
           break;
         }
@@ -656,7 +654,7 @@ it("acknowledges only the completed prefix of a growing live tool bucket", async
   } finally { real.unmount(); clock.mockRestore(); }
 });
 
-it("invalidates outstanding snapshots and page cursors when compaction resets history", async () => {
+it("keeps an older page requested before compaction in order with later turns", async () => {
   const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
   const model = initialModel();
   const real = await mount(model);
@@ -910,13 +908,14 @@ it("joins an admitted ledger case and its hook reads before retiring the rendere
     check: () => true,
     run: async (model, real) => {
       active = real;
-      await new LedgerCommand("older").run(model, real);
+      // The opening commands load every older page, so hold a reload.
+      await new LedgerCommand("read").run(model, real);
       expect(real.reads.length).toBeGreaterThan(0);
       enter();
       await held;
       real.checkpoint();
     },
-    toString: () => "held older read",
+    toString: () => "held read",
   };
   const work = ledgerLifetime.run(() => fc.check(fc.asyncProperty(fc.constant(null), async () => {
     ledgerLifetime.checkpoint();

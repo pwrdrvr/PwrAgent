@@ -20,6 +20,7 @@ type Command =
   | { kind: "steer" }
   | { kind: "compact" }
   | { kind: "complete" }
+  | { kind: "rewind" }
   | { kind: "navigationRefresh" }
   | { kind: "read" };
 
@@ -35,6 +36,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   fc.constant({ kind: "steer" as const }),
   fc.constant({ kind: "compact" as const }),
   fc.constant({ kind: "complete" as const }),
+  fc.constant({ kind: "rewind" as const }),
   fc.constant({ kind: "navigationRefresh" as const }),
   fc.constant({ kind: "read" as const }),
 );
@@ -43,11 +45,14 @@ const watchedId = "watched";
 const otherId = "other";
 const HISTORY_LIMIT = 5;
 
-function isNotice(entry: AppServerThreadEntry): boolean {
-  return entry.id.startsWith("notice:");
+const compactionIds = new Set<string>();
+
+function isCompaction(entry: AppServerThreadEntry): boolean {
+  return compactionIds.has(entry.id);
 }
 
-type Backend = "claude" | "codex";
+type Backend = "claude" | "codex" | "acp:fake";
+const backends: Backend[] = ["claude", "codex", "acp:fake"];
 
 function summary(id: string, updatedAt: number, backend: Backend): NavigationThreadSummary {
   return {
@@ -63,8 +68,8 @@ function summary(id: string, updatedAt: number, backend: Backend): NavigationThr
 }
 
 /**
- * Claude's owner pages history by turn, like `ClaudeTranscriptHistory.page`,
- * and streams a running turn's rows as live notifications.
+ * The owner pages history by turn, like `ClaudeTranscriptHistory.page`, and
+ * streams a running turn's rows as live notifications in the backend's shape.
  */
 function makeOwner(backend: Backend) {
   const entries: AppServerThreadEntry[] = [];
@@ -99,12 +104,12 @@ function makeOwner(backend: Backend) {
     }
     // The real owner folds consecutive tool rows of a turn into one entry
     // named by its first row; later rows become details of that entry. A
-    // notice, such as a compaction, stays its own row.
+    // compaction stays its own row.
     const page: AppServerThreadEntry[] = [];
     for (const entry of structuredClone(entries.slice(start, end))) {
       const previous = page.at(-1);
       if (entry.type === "activity" && previous?.type === "activity" && previous.turn?.id === entry.turn?.id
-        && !isNotice(entry) && !isNotice(previous)) {
+        && !isCompaction(entry) && !isCompaction(previous)) {
         page[page.length - 1] = { ...previous, details: [...previous.details, ...entry.details], summary: "Used tools" };
       } else {
         page.push(entry);
@@ -187,24 +192,62 @@ function makeOwner(backend: Backend) {
       } } }];
     },
     compact(): AgentEvent[] {
-      // Claude records the boundary as a row in PwrAgent's own transcript, so
-      // the owner's history keeps every earlier message after compaction.
-      // Codex's thread read also keeps earlier turns, but the renderer resets
-      // and rereads its transcript on that backend's compaction.
-      const uuid = `compact-${++sequence}`;
-      const id = `notice:${uuid}`;
-      const label = "100 tokens summarized";
-      entries.push({
-        type: "activity", id, status: "completed",
-        summary: "Compacted context", turn: turnMeta(),
-        details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
-      } as AppServerThreadEntry);
-      return [{ backend, notification: { method: "item/completed", params: {
-        threadId: watchedId, turnId: activeTurn!.id, item: { id, type: "contextCompaction", text: label },
-      } } }, { backend, notification: { method: "thread/compacted", params: {
-        // ClaudeBackend sends the compaction item's own id here. The Codex
-        // model reuses it; the renderer only keys live versions on it.
-        threadId: watchedId, itemId: id,
+      // Compaction keeps every earlier row in each backend's history and adds
+      // one boundary row (apps/desktop/docs/protocol-captures.md#compaction-and-history).
+      const raw = `compact-${++sequence}`;
+      const turnId = activeTurn!.id;
+      const row = (id: string, label: string) => {
+        compactionIds.add(id);
+        entries.push({
+          type: "activity", id, status: "completed",
+          summary: "Compacted context", turn: turnMeta(),
+          details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
+        } as AppServerThreadEntry);
+      };
+      const item = (method: "item/started" | "item/completed", fields: Record<string, unknown>): AgentEvent => ({
+        backend, notification: { method, params: {
+          threadId: watchedId, turnId, item: { type: "contextCompaction", ...fields },
+        } } as AgentEvent["notification"],
+      });
+      if (backend === "claude") {
+        // PwrAgent's own transcript stores the row under the item's id, and
+        // `thread/compacted` carries that same id.
+        const id = `notice:${raw}`;
+        const label = "100 tokens summarized";
+        row(id, label);
+        return [item("item/completed", { id, text: label }), { backend, notification: {
+          method: "thread/compacted", params: { threadId: watchedId, itemId: id },
+        } }];
+      }
+      if (backend === "codex") {
+        // Codex reads name the row after the item. Codex 0.173.0 no longer
+        // sends the deprecated `thread/compacted`; older builds still do.
+        row(`context-compaction-${raw}`, "Older context was summarized");
+        return [
+          item("item/started", { id: raw }),
+          item("item/completed", { id: raw }),
+          { backend, notification: { method: "thread/compacted", params: { threadId: watchedId } } },
+        ];
+      }
+      // An ACP v2 `compaction_update`, mapped by `acpLiveUpdateNotifications`;
+      // the session normalizer stores the row under the same id.
+      const id = `acp-compaction:${watchedId}:${raw}`;
+      const summary = "Kept the open tasks";
+      row(id, summary);
+      return [
+        item("item/started", { id, status: "in_progress", title: "Compacting context" }),
+        item("item/completed", { id, status: "completed", title: "Compacted context", summary }),
+        { backend, notification: { method: "thread/compacted", params: { threadId: watchedId, itemId: id } } },
+      ];
+    },
+    rewind(): AgentEvent[] {
+      // A rewind removes the latest turn from the owner's history.
+      const turnId = entries.at(-1)?.turn?.id;
+      if (!turnId) return [];
+      entries.splice(entries.findIndex((entry) => entry.turn?.id === turnId));
+      updatedAt += 1;
+      return [{ backend, notification: { method: "thread/rewound", params: {
+        threadId: watchedId, updatedAt,
       } } }];
     },
     complete(): AgentEvent[] {
@@ -266,9 +309,9 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
     if (selected !== "watched") return;
     // The first page holds the latest turns; older pages load on demand.
     const turnIds = [...new Set(owner.entries.map((entry) => entry.turn!.id))].slice(-HISTORY_LIMIT);
-    // Claude's compaction rows belong to the transcript like its messages.
+    // Compaction rows belong to the transcript like its messages.
     const expected = owner.entries
-      .filter((entry) => (entry.type === "message" || (backend === "claude" && isNotice(entry)))
+      .filter((entry) => (entry.type === "message" || isCompaction(entry))
         && turnIds.includes(entry.turn!.id))
       .map((entry) => entry.id);
     const visible = new Set(hook.result.current.entries.map((entry) => entry.id));
@@ -293,6 +336,9 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
         // A long agentic turn alternates tools and short replies, which pushes
         // the transcript past the settled-prefix retirement threshold.
         for (let index = 0; index < 20; index++) events.push(...owner.tool(), ...owner.reply());
+      } else if (cmd.kind === "rewind") {
+        if (owner.active) continue;
+        events = owner.rewind();
       } else if (cmd.kind === "tool" || cmd.kind === "reply" || cmd.kind === "steer"
         || cmd.kind === "compact" || cmd.kind === "complete") {
         if (!owner.active) continue;
@@ -306,10 +352,10 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
       }
       const shownBefore = hook.result.current.entries.map((entry) => entry.id);
       for (const event of events) act(() => emit(event));
-      if (cmd.kind === "compact" && selected === "watched" && backend === "claude") {
-        // Claude's compaction appends a row to a transcript that keeps every
-        // earlier one, so nothing on screen should drop out, even briefly,
-        // and the new row shows at once rather than when the turn ends.
+      if (cmd.kind === "compact" && selected === "watched") {
+        // Compaction appends a row to a transcript that keeps every earlier
+        // one, so nothing on screen should drop out, even briefly, and the
+        // new row shows at once rather than when the turn ends.
         const shown = new Set(hook.result.current.entries.map((entry) => entry.id));
         expect({
           label,
@@ -317,7 +363,7 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
           compaction: shown.has(owner.entries.at(-1)!.id),
         }).toEqual({ label, dropped: [], compaction: true });
       }
-      if (cmd.kind === "complete" || cmd.kind === "start") hook.rerender(props());
+      if (cmd.kind === "complete" || cmd.kind === "start" || cmd.kind === "rewind") hook.rerender(props());
     }
     await check("final");
   } finally {
@@ -328,33 +374,50 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
 // Thread 8409b6ff: Claude auto-compacted while the operator viewed another
 // thread. Live rows rebuilt the transcript before any read, and returning
 // mid-turn showed only those rows until the turn completed.
-it("restores history after a compaction while another thread was selected", () => replay([
+it.each(backends)("restores history after a %s compaction while another thread was selected", (backend) => replay([
   { kind: "start" },
   { kind: "select", target: 0 },
   { kind: "compact" },
   { kind: "burst" },
   { kind: "select", target: "watched" },
   { kind: "burst" },
-]));
+], backend));
 
-// A backend whose compaction resets the transcript must still reread it when
-// the operator returns mid-turn, rather than wait for the turn to complete.
-it("restores history after a resetting compaction while another thread was selected", () => replay([
+// Compaction used to discard the transcript and the running turn, so the
+// thread went blank until a fresh read landed.
+it.each(backends)("keeps the transcript on screen when %s compacts mid-turn", (backend) => replay([
   { kind: "start" },
-  { kind: "select", target: 0 },
+  { kind: "burst" },
   { kind: "compact" },
+], backend));
+
+// Found by the property below. A read that left before the compaction cannot
+// carry its row, but once the next turn started, the finished turn's row was
+// taken as settled and dropped until a later read.
+it.each(backends)("keeps a finished turn's %s compaction row while an earlier read is pending", (backend) => replay([
+  { kind: "navigationRefresh" },
+  { kind: "start" },
+  { kind: "compact" },
+  { kind: "complete" },
+  { kind: "start" },
+  { kind: "read" },
+], backend));
+
+// A rewind still resets the transcript. Returning mid-turn must reread it
+// rather than show only the rows streamed since, until the turn completes.
+it("restores history after a rewind while another thread was selected", () => replay([
+  { kind: "start" },
+  { kind: "burst" },
+  { kind: "complete" },
+  { kind: "start" },
+  { kind: "complete" },
+  { kind: "select", target: 0 },
+  { kind: "rewind" },
+  { kind: "start" },
   { kind: "burst" },
   { kind: "select", target: "watched" },
   { kind: "burst" },
 ], "codex"));
-
-// Compaction used to discard the transcript and the running turn, so the
-// thread went blank until a fresh read landed.
-it("keeps the transcript on screen when Claude compacts mid-turn", () => replay([
-  { kind: "start" },
-  { kind: "burst" },
-  { kind: "compact" },
-]));
 
 // The live compaction row outlived its turn only until the next turn's prompt
 // landed ahead of a read issued before the compaction; pruning then took the
@@ -385,8 +448,11 @@ it("keeps a live compaction row through a read in the next turn", () => replay([
 it("agrees with the owner's messages after returning to a thread", async () => {
   // This renders the real hook, so CI keeps it at the heavy-fixture budget.
   // Raise numRuns locally (500 passed) to search wider.
-  await fc.assert(fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 60, size: "max" }), (commands) => replay(commands)), {
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom(...backends),
+    fc.array(command, { minLength: 1, maxLength: 60, size: "max" }),
+    (backend, commands) => replay(commands, backend),
+  ), {
     numRuns: 5,
   });
 });
-
