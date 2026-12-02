@@ -660,22 +660,32 @@ export class MessagingStore {
     backend: MessagingBindingRecord["backend"];
     threadId: MessagingBindingRecord["threadId"];
   }): Promise<string[]> {
+    return await this.deletePendingIntentsForThreads([params]);
+  }
+
+  async deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: MessagingBindingRecord["backend"];
+      threadId: MessagingBindingRecord["threadId"];
+    }>,
+  ): Promise<string[]> {
+    if (threads.length === 0) return [];
+    const threadKeys = new Set(threads.map((thread) => `${thread.backend}\0${thread.threadId}`));
     return await this.withData((data) => {
       const bindingIds = new Set(
         Object.values(data.bindings)
-          .filter((binding) => {
-            if (binding.threadId !== params.threadId) return false;
-            return !binding.backend || binding.backend === params.backend;
-          })
+          .filter((binding) => (binding.backend
+            ? threadKeys.has(`${binding.backend}\0${binding.threadId}`)
+            : threads.some((thread) => thread.threadId === binding.threadId)))
           .map((binding) => binding.id),
       );
       const removed: string[] = [];
       for (const [intentId, intent] of Object.entries(data.pendingIntents)) {
         const requestContext = intent.intent.requestContext;
         if (
-          (requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId) ||
-          (intent.bindingId && bindingIds.has(intent.bindingId))
+          (requestContext?.backend && requestContext.threadId
+            && threadKeys.has(`${requestContext.backend}\0${requestContext.threadId}`))
+          || (intent.bindingId && bindingIds.has(intent.bindingId))
         ) {
           delete data.pendingIntents[intentId];
           removed.push(intentId);

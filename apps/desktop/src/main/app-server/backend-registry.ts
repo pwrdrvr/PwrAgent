@@ -13374,8 +13374,16 @@ export class DesktopBackendRegistry {
   async cleanupMessagingForSettledThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
+    federationTarget?: FederationTarget;
   }): Promise<MessagingArchiveCleanupResult> {
     return await this.threadArchiveCoordinator.cleanupMessagingForSettledThread(params);
+  }
+
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThreads(threads, federationTarget);
   }
 
   /**

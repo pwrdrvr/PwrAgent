@@ -3121,6 +3121,8 @@ export type AppServerNotification =
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
         threadId?: string;
+        threadIds?: string[];
+        settled?: boolean;
         sidebarEnrichmentRows?: readonly NavigationIdentity[];
         automationId?: string;
         runId?: string;

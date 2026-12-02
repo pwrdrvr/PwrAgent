@@ -123,7 +123,7 @@ export async function settleLocalDirectoryUnpinned(
     void registry.releaseSettledThreadSession(thread);
   }
   if (changed.length > 0) {
-    await Promise.allSettled(changed.map((thread) => registry.cleanupMessagingForSettledThread(thread)));
+    await registry.cleanupMessagingForSettledThreads(changed);
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length, ...(undoToken ? { undoToken } : {}) };
 }

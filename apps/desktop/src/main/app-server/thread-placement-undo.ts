@@ -118,10 +118,19 @@ async function announcePlacementRestore(changed: readonly ThreadPlacementChange[
       } });
     }
     const settled = threads.filter(({ before, after }) => before.settledAt !== after.settledAt);
-    if (settled.length) {
+    const newlySettled = settled.filter(({ after }) => after.settledAt !== undefined);
+    const newlyUnsettled = settled.filter(({ after }) => after.settledAt === undefined);
+    if (newlySettled.length) {
       await registry.publishLocalEvent({ backend, notification: { method: "thread/settled/updated", params: {
-        threadId: settled[0]!.threadId,
-        threadIds: settled.map(({ threadId }) => threadId),
+        threadId: newlySettled[0]!.threadId,
+        settledAt: newlySettled[0]!.after.settledAt,
+        ...(newlySettled.length > 1 ? { threadIds: newlySettled.map(({ threadId }) => threadId) } : {}),
+      } } });
+    }
+    if (newlyUnsettled.length) {
+      await registry.publishLocalEvent({ backend, notification: { method: "thread/settled/updated", params: {
+        threadId: newlyUnsettled[0]!.threadId,
+        ...(newlyUnsettled.length > 1 ? { threadIds: newlyUnsettled.map(({ threadId }) => threadId) } : {}),
       } } });
     }
     const snoozed = threads.filter(({ before, after }) => before.snoozedAt !== after.snoozedAt
@@ -132,11 +141,11 @@ async function announcePlacementRestore(changed: readonly ThreadPlacementChange[
         threadIds: snoozed.map(({ threadId }) => threadId),
       } } });
     }
-    for (const thread of settled) {
-      if (thread.after.settledAt !== undefined) {
-        void registry.releaseSettledThreadSession(thread);
-        void registry.cleanupMessagingForSettledThread(thread);
-      }
+    for (const thread of newlySettled) {
+      void registry.releaseSettledThreadSession(thread);
+    }
+    if (newlySettled.length) {
+      void registry.cleanupMessagingForSettledThreads(newlySettled);
     }
   }
 }

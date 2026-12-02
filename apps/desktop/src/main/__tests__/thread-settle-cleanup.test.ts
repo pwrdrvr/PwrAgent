@@ -36,12 +36,25 @@ afterEach(async () => {
 });
 
 function createMessagingStub() {
-  const revoked: Array<{ backend: string; threadId: string; origin: string }> = [];
+  const revoked: Array<{ backend: string; threadId: string; origin: string; federationTarget?: unknown }> = [];
+  const batchRevokes: Array<{ count: number; origin: string; federationTarget?: unknown }> = [];
   const deletedIntents: Array<{ backend: string; threadId: string }> = [];
+  const batchIntentDeletes: number[] = [];
   const cleaner = {
-    requestBindingRevokeAllForThread: vi.fn(async (params: { backend: string; threadId: string; origin: string }) => {
+    requestBindingRevokeAllForThread: vi.fn(async (params: { backend: string; threadId: string; origin: string; federationTarget?: unknown }) => {
       revoked.push(params);
       return { revokedCount: 1, notifiedCount: 1 };
+    }),
+    requestBindingRevokeAllForThreads: vi.fn(async (params: {
+      threads: ReadonlyArray<{ backend: string; threadId: string }>;
+      origin: string;
+      federationTarget?: unknown;
+    }) => {
+      batchRevokes.push({ count: params.threads.length, origin: params.origin, federationTarget: params.federationTarget });
+      for (const thread of params.threads) {
+        revoked.push({ ...thread, origin: params.origin, federationTarget: params.federationTarget });
+      }
+      return { revokedCount: params.threads.length, notifiedCount: params.threads.length };
     }),
   };
   const messagingStore = {
@@ -49,11 +62,17 @@ function createMessagingStub() {
       deletedIntents.push(params);
       return ["intent-1"];
     }),
+    deletePendingIntentsForThreads: vi.fn(async (threads: ReadonlyArray<{ backend: string; threadId: string }>) => {
+      batchIntentDeletes.push(threads.length);
+      for (const thread of threads) deletedIntents.push(thread);
+      return ["intent-1"];
+    }),
     findActiveBindingsForThread: vi.fn(async () => []),
     findActiveBindingsForBackend: vi.fn(async () => []),
+    findActiveBindings: vi.fn(async () => []),
     revokeBinding: vi.fn(async () => undefined),
   };
-  return { revoked, deletedIntents, cleaner, messagingStore };
+  return { revoked, batchRevokes, deletedIntents, batchIntentDeletes, cleaner, messagingStore };
 }
 
 it("revokes messaging bindings and pending intents on Settle, skips refused Settle, and repeats after Unsettle", async () => {
@@ -133,8 +152,59 @@ it("revokes messaging bindings for every thread settled by Settle Unpinned", asy
     threads: preview.candidates.map(({ backend, threadId }) => ({ backend, threadId })),
   });
   expect(result.settled).toBe(2);
+  // Bulk settle batches messaging revocation and pending-intent deletion in O(1)
+  // calls instead of once per settled thread.
+  expect(stub.batchRevokes).toEqual([{ count: 2, origin: "thread-settle", federationTarget: undefined }]);
+  expect(stub.batchIntentDeletes).toEqual([2]);
   expect(stub.revoked.map((entry) => `${entry.backend}:${entry.threadId}:${entry.origin}`).sort()).toEqual([
     `codex:${first}:thread-settle`,
     `codex:${second}:thread-settle`,
   ].sort());
+});
+
+it("does not revoke a remote messaging binding when settling a local thread with the same id", async () => {
+  ScriptedCodexTransport.reset();
+  const revokedIds: string[] = [];
+  const localBinding = {
+    id: "binding-local",
+    backend: "codex" as const,
+    threadId: "shared-id",
+    channel: { channel: "telegram" as const, conversation: { kind: "topic" as const, id: "1", title: "Local" } },
+  };
+  const remoteBinding = {
+    id: "binding-remote",
+    backend: "codex" as const,
+    threadId: "shared-id",
+    federatedThread: { backend: "codex" as const, threadId: "shared-id", target: { scope: "remote" as const, instanceId: "peer-b" } },
+    channel: { channel: "telegram" as const, conversation: { kind: "topic" as const, id: "2", title: "Remote" } },
+  };
+  const messagingStore = {
+    deletePendingIntentsForThread: vi.fn(async () => []),
+    deletePendingIntentsForThreads: vi.fn(async () => []),
+    findActiveBindingsForThread: vi.fn(async () => [localBinding, remoteBinding]),
+    findActiveBindingsForBackend: vi.fn(async () => [localBinding, remoteBinding]),
+    findActiveBindings: vi.fn(async () => [localBinding, remoteBinding]),
+    revokeBinding: vi.fn(async ({ bindingId }: { bindingId: string }) => {
+      revokedIds.push(bindingId);
+      return undefined;
+    }),
+  };
+  const fixture = await startDesktopOwnerFixture({
+    tempPrefix: "pwragent-settle-scope-msg",
+    runtimeInstanceId: "settle-scope-desktop",
+    messagingStore: messagingStore as never,
+  });
+  close = fixture.close;
+  state.registry = fixture.registry;
+  state.overlayStore = fixture.overlayStore;
+
+  await fixture.registry.cleanupMessagingForSettledThreads([{ backend: "codex", threadId: "shared-id" }]);
+  expect(revokedIds).toEqual(["binding-local"]);
+
+  revokedIds.length = 0;
+  await fixture.registry.cleanupMessagingForSettledThreads(
+    [{ backend: "codex", threadId: "shared-id" }],
+    { scope: "remote", instanceId: "peer-b" },
+  );
+  expect(revokedIds).toEqual(["binding-remote"]);
 });
