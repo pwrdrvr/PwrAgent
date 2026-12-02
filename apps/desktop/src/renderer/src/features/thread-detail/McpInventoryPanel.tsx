@@ -1,5 +1,4 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CodexMcpInventoryDetail, CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { describeMcpAuthStatus } from "@pwragent/shared/mcp-auth-status";
@@ -12,21 +11,7 @@ import { useViewportTooltip } from "../../lib/useViewportTooltip";
 export type McpInventoryPanelRequest = {
   detail: CodexMcpInventoryDetail;
   requestId: number;
-  servers?: CodexMcpServerSummary[];
 };
-
-/** A protocol failure or terminal login instruction can reveal the inventory.
- * Only the thread client's inventory can grant a row a Sign in action. */
-export function codexMcpSignInHint(notice: AppServerNotification): string | undefined {
-  if (notice.method === "mcpServer/startupStatus/updated" && notice.params.status === "failed") {
-    const name = notice.params.name ?? notice.params.serverName;
-    return typeof name === "string" ? name : undefined;
-  }
-  if (notice.method !== "item/completed") return undefined;
-  const item = notice.params.item as { type?: string; text?: string } | undefined;
-  if (item?.type !== "agentMessage" || typeof item.text !== "string") return undefined;
-  return /\bcodex mcp login\s+["']?([\w.-]+)/.exec(item.text)?.[1];
-}
 
 type McpInventoryPanelProps = {
   desktopApi?: DesktopApi;
@@ -95,12 +80,6 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
 
   useEffect(() => {
     let cancelled = false;
-    if (props.request.servers) {
-      setServers(props.request.servers);
-      setError(undefined);
-      setLoading(false);
-      return;
-    }
     setLoading(true);
     setError(undefined);
     setReloadStatus(undefined);
@@ -130,7 +109,6 @@ export function McpInventoryPanel(props: McpInventoryPanelProps) {
     props.desktopApi,
     props.request.detail,
     props.request.requestId,
-    props.request.servers,
     props.thread.id,
     props.thread.source,
   ]);
