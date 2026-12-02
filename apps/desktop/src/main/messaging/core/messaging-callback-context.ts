@@ -109,6 +109,9 @@ export interface MessagingCallbackHost {
   readonly presentHandoffBranchPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, pageIndex?: number) => Promise<void>;
   readonly executeHandoff: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
   readonly presentModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
+  readonly presentUnavailableModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, unavailableModel: string, options?: { targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
+  readonly applyUnavailableModelSelection: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
+  readonly cancelUnavailableModelRecovery: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;
   readonly presentReasoningPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly presentStatusAcpRuntimeModePicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;
   readonly setBindingModel: (binding: MessagingBindingRecord, event: MessagingInboundCallbackEvent) => Promise<void>;

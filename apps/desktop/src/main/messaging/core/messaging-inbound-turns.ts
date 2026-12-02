@@ -7,6 +7,10 @@ import { rememberBoundedMap } from "../../bounded-map";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { parseCodexTurnErrorMessage } from "@pwragent/shared/codex-turn-error";
+import {
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   CodexEnvironmentSetupProgressEvent,
@@ -1725,9 +1729,35 @@ export class MessagingInboundTurns {
         await this.revokeDefaultAgentRouteForFailedStart(params.binding);
       }
       await this.waitForPendingTurnFailureHandlers(params.binding);
-      const errorMessage = parseCodexTurnErrorMessage(
-        error instanceof Error ? error.message : String(error),
-      );
+      const rawErrorMessage = error instanceof Error ? error.message : String(error);
+      const unavailableModel = parseUnavailableModelError(rawErrorMessage);
+      if (unavailableModel) {
+        if (params.event) {
+          await this.context.host().presentUnavailableModelPicker(
+            params.binding,
+            params.event,
+            unavailableModel.model,
+          );
+          return "failed";
+        }
+        await this.context.host().deliver(
+          buildErrorIntent({
+            id: this.context.host().newIntentId("turn-start-model-unavailable"),
+            createdAt: this.context.now(),
+            title: "Model unavailable",
+            body: formatUnavailableModelRecoveryPrompt({
+              model: unavailableModel.model,
+              providerLabel: params.binding.backend,
+              hasContext: true,
+            }),
+            recoverable: true,
+          }),
+          params.binding,
+          params.event,
+        );
+        return "failed";
+      }
+      const errorMessage = parseCodexTurnErrorMessage(rawErrorMessage);
       if (startingOrigin?.reportedStartFailureText === errorMessage) {
         return "failed";
       }

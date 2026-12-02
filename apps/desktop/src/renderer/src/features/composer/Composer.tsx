@@ -25,6 +25,11 @@ import {
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import { findModelOption } from "@pwragent/shared/model-menu";
 import {
+  UNAVAILABLE_MODEL_SWITCH_COST_NOTE,
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
+import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
 } from "@pwragent/shared/contracts/navigation";
@@ -13497,8 +13502,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "launchpad",
-        label: "Couldn't start thread",
-        message: props.launchpadError,
+        label: parseUnavailableModelError(props.launchpadError) ? "Model unavailable" : "Couldn't start thread",
+        message: formatComposerUnavailableModelError(
+          props.launchpadError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          false,
+        ),
         onDismiss: props.onClearLaunchpadError,
       },
       {
@@ -13513,8 +13522,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "action",
-        label: "Action failed",
-        message: sendError,
+        label: parseUnavailableModelError(sendError) ? "Model unavailable" : "Action failed",
+        message: formatComposerUnavailableModelError(
+          sendError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
         occurrence: sendErrorState?.occurrence,
         onDismiss: clearSendError,
       },
@@ -13587,8 +13600,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "model-settings",
-        label: "Couldn't change model settings",
-        message: props.threadModelSettingsError,
+        label: parseUnavailableModelError(props.threadModelSettingsError) ? "Model unavailable" : "Couldn't change model settings",
+        message: formatComposerUnavailableModelError(
+          props.threadModelSettingsError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
         onDismiss: props.onClearThreadModelSettingsError,
       },
       {
@@ -13744,6 +13761,20 @@ function useComposerController(props: ComposerProps) {
         )}
         launchpad={Boolean(props.launchpad)}
         unavailableReason={props.unavailableReason}
+      />
+      <ComposerUnavailableModelRow
+        model={
+          props.thread
+          && !props.launchpad
+          && currentSettings?.model
+          && modelOptions.length > 0
+          && !findModelOption(modelOptions, currentSettings.model)
+            ? currentSettings.model
+            : undefined
+        }
+        providerLabel={
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined
+        }
       />
       {/* Topmost in the band after that: ambient agent work the operator did not just
           launch. Env action rows sit below it, nearer the input, because they
@@ -15778,7 +15809,14 @@ function useComposerController(props: ComposerProps) {
       }
       handleThreadModelSettingsPatch(patch);
     };
-    const modelLabel = selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
+    const selectedModelUnavailable = Boolean(
+      selectedModelOption
+      && modelOptions.length > 0
+      && !findModelOption(modelOptions, selectedModelOption.id),
+    );
+    const modelLabel = selectedModelUnavailable
+      ? `${selectedModelOption?.label ?? selectedModelOption?.id} (unavailable)`
+      : selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
     // A new thread can start on any provider, so it is offered the whole
     // settings recent threads started with, one click each.
     const recentRows = providerChoices && props.launchpad
@@ -15832,9 +15870,15 @@ function useComposerController(props: ComposerProps) {
         kind: backend.kind,
         models: modelOptions,
         thread: props.launchpad ? launchpadModelScope : props.thread,
-        leadingOptions: selectedModelOption && !modelOptions.some((option) => option.id === selectedModelOption.id)
-          ? [{ value: selectedModelOption.id, label: selectedModelOption.id, disabled: true,
-              description: "This model is absent from this provider's catalog. Choose an available model." }]
+        leadingOptions: selectedModelUnavailable && selectedModelOption
+          ? [{
+              value: selectedModelOption.id,
+              label: selectedModelOption.id,
+              disabled: true,
+              description: props.launchpad
+                ? "This model is absent from this provider's catalog. Choose an available model."
+                : `Not available in this provider's catalog. ${UNAVAILABLE_MODEL_SWITCH_COST_NOTE}`,
+            }]
           : [],
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: !hasModels,
@@ -17898,6 +17942,48 @@ function ComposerUnavailableRow({
             {draftingNote}
           </span>
         ) : null}
+      </div>
+    </div>
+  );
+}
+
+function formatComposerUnavailableModelError(
+  message: string | undefined,
+  providerLabel: string | undefined,
+  hasContext: boolean,
+): string | undefined {
+  const parsed = parseUnavailableModelError(message);
+  if (!parsed) return message;
+  return formatUnavailableModelRecoveryPrompt({
+    model: parsed.model,
+    providerLabel: providerLabel ?? parsed.backend ?? "this provider",
+    hasContext,
+  });
+}
+
+function ComposerUnavailableModelRow({
+  model,
+  providerLabel,
+}: {
+  model: string | undefined;
+  providerLabel: string | undefined;
+}): ReactNode {
+  if (!model) return null;
+  const provider = providerLabel ?? "this provider";
+  return (
+    <div
+      className="composer__queued composer__queued--unavailable composer__queued--failed"
+      role="group"
+      aria-label="Model unavailable"
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">Model unavailable</span>
+        <span className="composer__queued-text composer__queued-text--wrap">
+          {`Model "${model}" is not available for ${provider}. Choose a new model below to continue.`}
+        </span>
+        <span className="composer__queued-note">
+          {UNAVAILABLE_MODEL_SWITCH_COST_NOTE}
+        </span>
       </div>
     </div>
   );

@@ -33,6 +33,7 @@ export interface MessagingInboundHost {
   readonly interactionMapper: Pick<MessagingInteractionMapper, "mapText">;
   readonly callbackHandlers: Pick<MessagingCallbackHandlers, "handleCallback">;
   readonly presentSkillsBrowser: (binding: MessagingBindingRecord, event: MessagingInboundEvent, options?: { pageIndex?: number; query?: string; targetSurface?: MessagingSurfaceRef; }) => Promise<void>;
+  readonly presentUnavailableModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, unavailableModel: string) => Promise<void>;
   readonly handleReviewTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly handleQuestionnaireTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;
