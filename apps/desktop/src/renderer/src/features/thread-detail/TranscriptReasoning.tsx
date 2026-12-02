@@ -50,6 +50,7 @@ function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
 function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
   const ref = useRef<T>(null);
   const atLiveEdgeRef = useRef(true);
+  const followedElementRef = useRef<T | null>(null);
   const onScroll = useCallback(() => {
     const element = ref.current;
     if (!element) {
@@ -62,6 +63,12 @@ function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
   // each render must land on the new bottom before paint.
   useLayoutEffect(() => {
     const element = ref.current;
+    // A box mounted again (collapse after expand) opens at its top; a
+    // scroll-up in the box it replaced must not keep it from following.
+    if (element !== followedElementRef.current) {
+      followedElementRef.current = element;
+      atLiveEdgeRef.current = true;
+    }
     if (following && element && atLiveEdgeRef.current) {
       element.scrollTop = element.scrollHeight;
     }

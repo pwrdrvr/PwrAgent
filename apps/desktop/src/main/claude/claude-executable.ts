@@ -149,6 +149,13 @@ export function supportsClaudeMcpInitialize(version: string | undefined): boolea
   return version !== undefined && compareVersions(version, "2.1.330") >= 0;
 }
 
+export function supportsClaudeThinkingDisplay(version: string | undefined): boolean {
+  // SDK 0.3.321's own `thinking.display` option emits `--thinking-display`,
+  // so its CLI accepts it. An older CLI rejects the unknown option and fails
+  // every turn.
+  return version !== undefined && compareVersions(version, "2.1.321") >= 0;
+}
+
 async function runClaude(command: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal,
   options?: { timeout: number; cwd: string }): Promise<string> {
   signal?.throwIfAborted();

@@ -102,6 +102,19 @@ describe("Codex PRD 02 transcript item renderers", () => {
       height = 600;
       view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.\n\nThree.\n\nFour.")} />);
       expect(live.scrollTop).toBe(600);
+
+      // A scroll-up in one live box must not strand the box that replaces it
+      // after the reader expands and collapses the thought.
+      live.scrollTop = 100;
+      fireEvent.scroll(live);
+      const toggle = screen.getByRole("button", { name: /Thinking…/i });
+      fireEvent.click(toggle);
+      fireEvent.click(toggle);
+      height = 700;
+      view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.")} />);
+      const remounted = screen.getByRole("region", { name: "Latest thinking" });
+      expect(remounted).not.toBe(live);
+      expect(remounted.scrollTop).toBe(700);
     } finally {
       scrollTop.mockRestore();
       setScrollTop.mockRestore();
