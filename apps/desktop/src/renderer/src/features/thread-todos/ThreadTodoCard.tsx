@@ -107,6 +107,7 @@ import {
   threadTodosMarkdown,
 } from "./thread-todo-copy";
 import { PendingSpinner } from "../../components/PendingSpinner";
+import { reviewCouldNotRunReasonLabel } from "@pwragent/shared/review-output";
 
 const KIND_ICONS: Record<ThreadTodoKind, ComponentType<IconProps> | undefined> = {
   reminder: undefined,
@@ -368,6 +369,26 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
 
   const renderAction = () => {
     if (!review || review.status !== "open") return null;
+    // A review that never ran has nothing to mark handled: run it again, or
+    // dismiss it from the header. The new review replaces this card.
+    if (review.couldNotRun) {
+      if (!props.onStartReview) return null;
+      const pullRequest = review.context?.pullRequest?.url;
+      return (
+        <button
+          type="button"
+          className="button button--primary thread-todo-card__button"
+          disabled={busy || working}
+          onClick={() => props.onStartReview?.({
+            ...todo,
+            action: { type: "start_review", ...(pullRequest ? { pullRequest } : {}) },
+          })}
+        >
+          <ReviewIcon size={12} />
+          Run again
+        </button>
+      );
+    }
     if (openItems.length === 0) {
       return (
         <button
@@ -457,7 +478,11 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
             openCount={review.status === "open" ? openItems.length : 0}
           />
         ) : null}
-        {review && items.length === 0 ? (
+        {review?.couldNotRun ? (
+          <p className="review-todo__summary" data-status="could-not-run">
+            <span className="review-todo__count">{reviewCouldNotRunReasonLabel(review.couldNotRun.reason)}</span>
+          </p>
+        ) : review && items.length === 0 ? (
           <p className="review-todo__summary">
             <span className="review-todo__count">No findings to settle</span>
           </p>

@@ -13,3 +13,6 @@ Evidence and signal discipline:
 - Lead each finding's body with the concrete observable consequence or failure scenario, explain the mechanism in the code, and propose a specific fix when clear.
 - Suppress noise: do not report style or formatting nitpicks, speculative hypotheticals without a reachable failure path, issues already handled elsewhere, or unrelated pre-existing issues in untouched code that the diff does not newly expose.
 - Zero findings is valid when the change has no concrete defects.
+
+If you cannot review:
+- If a refused approval, the sandbox, or missing context (no diff, branch, or changed files) stops you from inspecting the change, do not explain it in prose and do not guess a verdict. Return `{"status":"could_not_run","reason":"sandbox","explanation":"..."}` instead, with a `reason` of `access_denied`, `sandbox`, `missing_context`, or `other`, and an `explanation` naming the command or path that was blocked.

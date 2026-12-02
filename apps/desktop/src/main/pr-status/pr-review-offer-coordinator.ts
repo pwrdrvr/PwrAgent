@@ -580,7 +580,8 @@ export class PrReviewOfferCoordinator {
   ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
-      .filter((review) => reviewMatchesPr(review, pr) && review.context?.headCommit)
+      // A review that never ran covers nothing, even after it is dismissed.
+      .filter((review) => reviewMatchesPr(review, pr) && review.context?.headCommit && !review.couldNotRun)
       .sort((left, right) => right.createdAt - left.createdAt)
       .slice(0, MAX_REVIEWS_CONSIDERED);
     const cwd = this.ports.directories(thread, pr)[0];

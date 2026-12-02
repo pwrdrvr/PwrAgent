@@ -47,6 +47,13 @@ async function createNestedReviewCheckout() {
   return { cwd, root: resolve(stdout.trim()) };
 }
 
+function isCompletedReviewResult(event: AgentEvent, id: string): boolean {
+  const { notification } = event;
+  return notification.method === "item/completed"
+    && "item" in notification.params
+    && (notification.params.item as { id?: string }).id === id;
+}
+
 describe("managed review ledger MCP isolation and approval", () => {
   it("exposes only the 4 auto-approved managed review tools to managedReview Antigravity clients and hides them from normal clients", async () => {
     const ledger = new ManagedReviewCandidateLedger();
@@ -1146,9 +1153,9 @@ describe("ManagedReviewService candidate ledger lifecycle integration", () => {
   });
 
   it.each([
-    { source: "text", text: '{"findings":[', published: '{"findings":[' },
-    { source: "none", text: "  ", published: "Review completed without output." },
-  ])("attributes unstructured fallback reviews to $source", async ({ source, text, published }) => {
+    { source: "text", text: '{"findings":[', explanation: "The reviewer's report was not valid review JSON." },
+    { source: "none", text: "  ", explanation: "The reviewer finished without submitting a verdict." },
+  ])("publishes a $source reply with no verdict as a review that could not run", async ({ source, text, explanation }) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
       models: [{ id: "gpt-6.1-terra", label: "GPT-6.1-Terra", current: true, supportsReasoning: true }],
@@ -1184,14 +1191,186 @@ describe("ManagedReviewService candidate ledger lifecycle integration", () => {
       });
       expect(upsertReview).toHaveBeenCalledWith(expect.objectContaining({
         threadId: parent.threadId,
-        entry: expect.objectContaining({ id: `managed-review:${review.turnId}:result`, review: published }),
+        entry: expect.objectContaining({
+          id: `managed-review:${review.turnId}:result`,
+          review: `Review could not run: ${explanation}`,
+          couldNotRun: { reason: "no_verdict", explanation },
+        }),
       }));
       expect(registryLogInfo).toHaveBeenCalledWith("managed review artifact published", expect.objectContaining({
         turnId: review.turnId,
         structured: false,
+        couldNotRun: "no_verdict",
         outputSource: source,
       }));
     } finally {
+      await registry.close();
+    }
+  });
+
+  // Rule: damaged JSON a reader can still recover findings from is published
+  // as the reviewer's text, not as a review that could not run.
+  it("publishes damaged review JSON with recoverable findings as the review", async () => {
+    const finding = (title: string) => JSON.stringify({
+      title, body: `${title} body.`, confidence_score: 1,
+      code_location: { absolute_file_path: "/repo/a.ts", line_range: { start: 70, end: 71 } },
+    });
+    const text = `{"findings":[${finding("Keep")},${finding("Damaged").replace('"start":70', '"start":7 + 63')}]}`;
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [{ id: "gpt-6.1-terra", label: "GPT-6.1-Terra", current: true, supportsReasoning: true }],
+    });
+    let nextThreadNumber = 0;
+    vi.spyOn(codexClient, "startThread").mockImplementation(async () => ({
+      threadId: `codex-fallback-thread-${++nextThreadNumber}`,
+    }));
+    const overlayStore = createOverlayStoreMock();
+    const upsertReview = vi.spyOn(overlayStore, "upsertManagedReviewEntry");
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      acpAgentStore: new AcpAgentStore(stateDb),
+      acpSessionStore: new AcpSessionStore(stateDb),
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+    try {
+      const parent = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      const review = await registry.startReview({
+        backend: "codex",
+        threadId: parent.threadId,
+        target: { type: "uncommittedChanges" },
+        runMode: "pwragent-sub-agent",
+      });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          turn: { id: review.turnId, status: "completed", output: [{ type: "text", text }] },
+        },
+      });
+      const entry = upsertReview.mock.calls
+        .map(([call]) => call.entry)
+        .find((candidate) => candidate.id === `managed-review:${review.turnId}:result`);
+      expect(entry).toBeDefined();
+      expect(entry).not.toHaveProperty("couldNotRun");
+      expect(entry?.review).toBe(text);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    {
+      source: "prose",
+      submit: undefined,
+      text: "I could not inspect the diff: the sandbox blocked git, and the bypass request was declined.",
+      couldNotRun: {
+        reason: "no_verdict",
+        explanation: "I could not inspect the diff: the sandbox blocked git, and the bypass request was declined.",
+      },
+      outputSource: "text",
+    },
+    {
+      source: "JSON in the final text",
+      submit: undefined,
+      text: 'Stopping here.\n{"status":"could_not_run","reason":"access_denied","explanation":"Reading /repo/src was denied."}',
+      couldNotRun: { reason: "access_denied", explanation: "Reading /repo/src was denied." },
+      outputSource: "text",
+    },
+    {
+      source: "submit_review_output",
+      submit: { status: "could_not_run", reason: "sandbox", explanation: "git diff was blocked by the sandbox." },
+      text: "",
+      couldNotRun: { reason: "sandbox", explanation: "git diff was blocked by the sandbox." },
+      outputSource: "tool",
+    },
+  ])("publishes a reviewer that could not run ($source) as inconclusive, never as a completed review", async ({
+    submit, text, couldNotRun, outputSource,
+  }) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [{ id: "gpt-6.1-terra", label: "GPT-6.1-Terra", current: true, supportsReasoning: true }],
+    });
+    let nextThreadNumber = 0;
+    vi.spyOn(codexClient, "startThread").mockImplementation(async () => ({
+      threadId: `codex-could-not-run-thread-${++nextThreadNumber}`,
+    }));
+    const overlayStore = createOverlayStoreMock();
+    const upsertReview = vi.spyOn(overlayStore, "upsertManagedReviewEntry");
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      acpAgentStore: new AcpAgentStore(stateDb),
+      acpSessionStore: new AcpSessionStore(stateDb),
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+    const events: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => { events.push(event); });
+    const observe = vi.fn();
+    try {
+      const parent = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      const review = await registry.startPinnedManagedBranchReview(parent.threadId, {
+        id: "pinned-attempt",
+        context: { workspacePath: "/repo", baseBranch: "main", baseCommit: "a".repeat(40), headCommit: "b".repeat(40) },
+        beforeTurn: async () => {},
+        observe,
+      });
+      if (submit) {
+        const submitted = await codexClient.emitRequest({
+          method: "item/tool/call",
+          params: {
+            threadId: review.reviewThreadId,
+            turnId: review.turnId,
+            requestId: "req-could-not-run",
+            callId: "call-could-not-run",
+            namespace: PWRAGENT_TOOL_NAMESPACE,
+            tool: "submit_review_output",
+            arguments: submit,
+          },
+        }) as { success: boolean };
+        expect(submitted.success).toBe(true);
+      }
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          turn: { id: review.turnId, status: "completed", output: text ? [{ type: "text", text }] : [] },
+        },
+      });
+
+      const resultId = `managed-review:${review.turnId}:result`;
+      expect(upsertReview).toHaveBeenCalledWith(expect.objectContaining({
+        threadId: parent.threadId,
+        entry: expect.objectContaining({
+          id: resultId,
+          review: `Review could not run: ${couldNotRun.explanation}`,
+          couldNotRun,
+          pinnedBranchReview: { attemptId: "pinned-attempt", verdict: "inconclusive" },
+        }),
+      }));
+      const published = upsertReview.mock.calls.map(([params]) => params.entry).find((entry) => entry.id === resultId);
+      expect(published?.output).toBeUndefined();
+      expect(observe).toHaveBeenCalledWith(review.reviewThreadId, review.turnId, "inconclusive");
+      expect(events.filter((event) => isCompletedReviewResult(event, resultId))).toEqual([
+        expect.objectContaining({ notification: expect.objectContaining({
+          params: expect.objectContaining({ item: expect.objectContaining({
+            data: expect.not.objectContaining({ reviewOutput: expect.anything() }),
+          }) }),
+        }) }),
+      ]);
+      expect(events.find((event) => isCompletedReviewResult(event, resultId))).toMatchObject({
+        notification: { params: { item: { data: { couldNotRun } } } },
+      });
+      expect(registryLogInfo).toHaveBeenCalledWith("managed review artifact published", expect.objectContaining({
+        turnId: review.turnId,
+        structured: false,
+        couldNotRun: couldNotRun.reason,
+        outputSource,
+      }));
+    } finally {
+      unsubscribe();
       await registry.close();
     }
   });

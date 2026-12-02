@@ -60,6 +60,7 @@ import {
   type AppServerThreadActivityDetail,
   type AppServerReviewContext,
   type PinnedBranchReviewVerdict,
+  type AppServerReviewCouldNotRun,
   type AppServerReviewOutput,
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
@@ -924,6 +925,8 @@ export type ReviewTerminal = {
   method: "turn/completed" | "turn/failed" | "turn/cancelled";
   output?: Extract<AppServerNotification, { method: "turn/completed" }>["params"]["turn"]["output"];
   submittedOutput?: AppServerReviewOutput;
+  /** The reviewer's own report that it could not review. */
+  submittedCouldNotRun?: AppServerReviewCouldNotRun;
   threadId: string;
   turnId: string;
 };

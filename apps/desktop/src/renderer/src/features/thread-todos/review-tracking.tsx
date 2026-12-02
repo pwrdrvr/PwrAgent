@@ -9,7 +9,8 @@ import type {
   UpdateThreadReviewRequest,
 } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { BanIcon, CheckIcon, ClockIcon, TodoIcon } from "../../icons";
+import { reviewCouldNotRunReasonLabel } from "@pwragent/shared/review-output";
+import { BanIcon, CheckIcon, ClockIcon, ReviewIcon, TodoIcon } from "../../icons";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -342,10 +343,50 @@ function ResolutionDetails(props: { outcome: string; resolution: ThreadReviewRes
 }
 
 /** The whole review's standing, under the transcript card's verdict. */
-export function ReviewStatusRow(props: { review: ThreadReview; busy: boolean; update: ReviewUpdate }) {
-  const { review, busy, update } = props;
+export function ReviewStatusRow(props: {
+  review: ThreadReview;
+  busy: boolean;
+  update: ReviewUpdate;
+  /** Opens a new review of the same target; offered when the review never ran. */
+  onRunAgain?: () => void;
+}) {
+  const { review, busy, update, onRunAgain } = props;
   const open = openReviewItems(review).length;
   const total = review.items.length;
+  // A review that never ran has nothing to mark handled: run it or drop it.
+  if (review.status === "open" && review.couldNotRun) {
+    return (
+      <div className="review-status" data-status="could-not-run">
+        <span className="review-status__state" data-status="could-not-run">
+          <span className="review-status__dot" aria-hidden="true" />
+          Review could not run
+          <span className="review-status__reason">· {reviewCouldNotRunReasonLabel(review.couldNotRun.reason)}</span>
+        </span>
+        <span className="review-status__note">{review.couldNotRun.explanation}</span>
+        <div className="review-status__actions">
+          <button
+            type="button"
+            className="button review-status__button review-status__button--quiet"
+            disabled={busy}
+            onClick={() => void update({ status: "dismissed" })}
+          >
+            Dismiss
+          </button>
+          {onRunAgain ? (
+            <button
+              type="button"
+              className="button button--secondary review-status__button"
+              disabled={busy}
+              onClick={onRunAgain}
+            >
+              <ReviewIcon size={12} />
+              Run again
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
   if (review.status === "open") {
     return (
       <div className="review-status" data-status="open">
