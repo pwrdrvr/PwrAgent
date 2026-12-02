@@ -8380,10 +8380,13 @@ export function useThreadSessionState(params: {
         });
       }
 
-      if (retainTranscript && (
-        event.notification.method === "thread/compacted"
-        || event.notification.method === "thread/rewound"
-      )) {
+      // Claude's history is PwrAgent's own transcript, and compaction only
+      // appends a "Compacted context" row to it. Earlier rows, cursors and the
+      // running turn all stay valid, so only a rewind, or another backend's
+      // compaction, resets the transcript.
+      const resetsTranscript = event.notification.method === "thread/rewound"
+        || (event.notification.method === "thread/compacted" && event.backend !== "claude");
+      if (retainTranscript && resetsTranscript) {
         // Reads and pagination cursors from before the reset cannot rebuild
         // the new history. Invalidate them before scheduling a fresh read.
         hydrationsRef.current.set(targetThreadKey, transitionThreadHydration(
@@ -9952,10 +9955,7 @@ export function useThreadSessionState(params: {
           }
         }
 
-        if (
-          event.notification.method === "thread/compacted"
-          || event.notification.method === "thread/rewound"
-        ) {
+        if (resetsTranscript) {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
           return {
             ...current,

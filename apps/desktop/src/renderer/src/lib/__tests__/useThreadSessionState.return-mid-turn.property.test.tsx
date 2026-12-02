@@ -284,7 +284,14 @@ async function replay(commands: Scenario) {
         await check(label);
         continue;
       }
+      const shownBefore = hook.result.current.entries.map((entry) => entry.id);
       for (const event of events) act(() => emit(event));
+      if (cmd.kind === "compact" && selected === "watched") {
+        // Claude's compaction appends a row to a transcript that keeps every
+        // earlier one, so nothing on screen should drop out, even briefly.
+        const shown = new Set(hook.result.current.entries.map((entry) => entry.id));
+        expect({ label, dropped: shownBefore.filter((id) => !shown.has(id)) }).toEqual({ label, dropped: [] });
+      }
       if (cmd.kind === "complete" || cmd.kind === "start") hook.rerender(props());
     }
     await check("final");
@@ -303,6 +310,14 @@ it("restores history after a compaction while another thread was selected", () =
   { kind: "burst" },
   { kind: "select", target: "watched" },
   { kind: "burst" },
+]));
+
+// Compaction used to discard the transcript and the running turn, so the
+// thread went blank until a fresh read landed.
+it("keeps the transcript on screen when Claude compacts mid-turn", () => replay([
+  { kind: "start" },
+  { kind: "burst" },
+  { kind: "compact" },
 ]));
 
 it("agrees with the owner's messages after returning to a thread", async () => {
