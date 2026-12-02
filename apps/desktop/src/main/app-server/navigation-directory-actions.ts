@@ -292,13 +292,18 @@ export async function removeLocalNavigationDirectory(
   } finally { unsubscribe(); }
   if (request.archiveThreads) {
     const cleanup: ArchiveThreadResponse["cleanup"] = [];
+    let skippedBusy = 0;
     for (const member of members) {
       const response = await archiveThread!(member);
+      // A working thread is skipped, never forced, as Settle Unpinned… does.
+      if (response?.refusal) skippedBusy += 1;
       cleanup.push(...(response?.cleanup ?? []));
     }
+    const skipped = skippedBusy > 0 ? { skippedBusy } : {};
     // Workspaces is a permanent navigation group, not a project registration.
-    if (archiveWorkspace) return { directoryKey: request.directoryKey, cleanup };
-    if (checkoutProject) return { directoryKey: request.directoryKey, cleanup, registrationRetained: true };
+    if (archiveWorkspace) return { directoryKey: request.directoryKey, cleanup, ...skipped };
+    // The project stays while it still holds a working thread.
+    if (checkoutProject || skippedBusy > 0) return { directoryKey: request.directoryKey, cleanup, registrationRetained: true, ...skipped };
     // Archiving can race new threads. Never hide a directory that still owns work.
     const response = await removeLocalNavigationDirectory({ ...request, archiveThreads: false });
     return { ...response, cleanup };

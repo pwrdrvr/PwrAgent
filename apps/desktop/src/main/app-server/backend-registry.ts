@@ -258,6 +258,7 @@ import {
   type ArchiveWorktreeResponse,
   type ArchiveThreadRequest,
   type ArchiveThreadResponse,
+  type ThreadBusyRefusal,
   type AppServerListSkillsRequest,
   type AppServerListSkillsResponse,
   type AppServerNotification,
@@ -2726,6 +2727,7 @@ export class DesktopBackendRegistry {
       get threadHandoffReservations() { return current().threadWorkspaceService.threadHandoffReservationRecords; },
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
+      threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => current().threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
@@ -8055,8 +8057,9 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.publishArchivedThreadAutomationRetirements(retired);
   }
 
+  /** `refuseBusy` re-checks {@link threadArchiveBusy} at the archive's mutation. */
   archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true },
   ): Promise<ArchiveThreadResponse> {
     const backend = request.backend ?? "codex";
     const result = this.threadArchiveCoordinator.archiveThread(request);
@@ -13302,6 +13305,20 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): boolean {
     return this.threadHasActiveTurn(params.threadId, params.backend);
+  }
+
+  /**
+   * Why an operator's, Agent's or peer's archive is held back from this
+   * thread now, on the signals that make its row working, as Settle is: a
+   * live turn, a running sub-agent or Claude background task, or a queued
+   * send. Its sub-threads are archived, or ungrouped, on their own.
+   */
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    if (this.threadHasActiveTurn(params.threadId, params.backend)
+      || (this.getInProgressThreadSnapshot().subAgentThreadKeys?.includes(key) ?? false)
+      || (params.backend === "claude" && this.claudeBackend.backgroundTaskThreadIds().includes(params.threadId))) return "running";
+    return this.threadTurnQueue.getQueuedEntries(params).length > 0 ? "queued" : undefined;
   }
 
   /**

@@ -1,4 +1,7 @@
 import {
+  archiveSkippedBusyText,
+  threadArchiveRefusalText,
+  threadSettleRefusal,
   threadSettleRefusalText,
   type SetThreadSettledResponse,
   type SettleDirectoryUnpinnedCandidate,
@@ -8959,6 +8962,9 @@ export function useThreadNavigation(
         });
         const notice = formatArchiveCleanupNotice(response.cleanup ?? []);
         if (notice) setArchiveThreadNotice(notice);
+        if (response.skippedBusy) {
+          failures.push(`${directoryKey.replace(/^directory:/, "")}: ${archiveSkippedBusyText(response.skippedBusy)}`);
+        }
         if (!directoryKey.startsWith("directory:") || response.registrationRetained) continue;
         updateRemovedDirectoryKey(directoryKey, true);
         setLocalLaunchpads((current) => {
@@ -9781,6 +9787,14 @@ export function useThreadNavigation(
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
+      // A working thread stays, and the notice says why; the owner checks
+      // again, since this row can lag its work.
+      const refusal = threadSettleRefusal(thread);
+      if (refusal) {
+        setArchiveThreadError({ message: threadArchiveRefusalText(refusal),
+          ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
+        return [];
+      }
 
       const threadKey = threadSummaryIdentityKey(thread);
       let targetThreads: readonly NavigationArchiveMember[];
@@ -9906,6 +9920,11 @@ export function useThreadNavigation(
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
             throw error;
+          }
+          // The owner holds a working thread back; nothing was archived.
+          if (response.refusal) {
+            archiveCleanupContexts.current.delete(cleanupContextKey);
+            throw new Error(threadArchiveRefusalText(response.refusal));
           }
           if (!response.cleanupPending) archiveCleanupContexts.current.delete(cleanupContextKey);
           presentArchiveCleanup(response.cleanup, context, {

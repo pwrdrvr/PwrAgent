@@ -4673,6 +4673,8 @@ export type RemoveNavigationDirectoryResponse = {
   directoryKey: string;
   cleanup?: ArchiveThreadCleanupResult[];
   registrationRetained?: true;
+  /** Archive Threads left these threads, and the project, because they were working. */
+  skippedBusy?: number;
 };
 
 /** Resolve complete directory membership on its owner; never accept a renderer row allowlist. */

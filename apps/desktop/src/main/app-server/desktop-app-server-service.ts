@@ -450,6 +450,7 @@ import {
   type SetThreadSnoozeRequest,
   type SetThreadSnoozeResponse,
 } from "@pwragent/shared/contracts/thread-snooze";
+import { archiveLocalThreadUnlessBusy } from "./thread-archive-refusal";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { undoLocalThreadPlacement } from "./thread-placement-undo";
@@ -1822,7 +1823,8 @@ class DesktopAppServerService {
       const original = await store?.readRemoteThreadPin(ref);
       const response = await getDesktopFederationRuntime()
         .remoteBackend(federationTarget)
-        .archiveThread(remoteRequest);
+        .archiveThread({ ...remoteRequest, acceptsRefusal: true });
+      if (response.refusal) return response;
       if (!store) return response;
       if (!original?.mountToken) return { ...response, viewerMount: null };
       const { mountToken, ...originalMount } = original;
@@ -1834,15 +1836,17 @@ class DesktopAppServerService {
       return { ...response, viewerMount };
     }
     const backend = request.backend ?? "codex";
-    await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
-      backend, parentThreadId: request.threadId, expectedParent: request.expectedParent,
+    const response = await archiveLocalThreadUnlessBusy({ ...request, backend }, async () => {
+      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+        backend, parentThreadId: request.threadId, expectedParent: request.expectedParent,
+      });
     });
-    const response = await getDesktopBackendRegistry().archiveThread({ ...request, backend });
 
     logDebug("archiveThread", {
       backend,
       threadId: request.threadId,
       cleanupCount: response.cleanup.length,
+      ...(response.refusal ? { refusal: response.refusal } : {}),
     });
 
     return response;

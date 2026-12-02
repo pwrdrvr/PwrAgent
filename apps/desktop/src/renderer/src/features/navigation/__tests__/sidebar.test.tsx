@@ -6265,8 +6265,9 @@ describe("Sidebar", () => {
     const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
     const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
       ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
-    // The child goes with its parent's tray and counts toward the label; the working thread stays.
-    expect(shape).toContainEqual(["Settle 3 Threads", "Archive 4 Threads"]);
+    // The child goes with its parent's tray and counts toward the label; the
+    // working thread stays out of both Settle and Archive.
+    expect(shape).toContainEqual(["Settle 3 Threads", "Archive 3 Threads"]);
     expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
     expect(within(menu).getByRole("menuitem", { name: "Settle 3 Threads. Skips 1 thread working" })).toBeInTheDocument();
     await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
@@ -6815,6 +6816,106 @@ describe("Sidebar", () => {
     expect(
       menu.querySelectorAll(".thread-context-menu__separator"),
     ).toHaveLength(4);
+  });
+
+  it("holds Archive back from a busy thread in its menu, its shortcut and a selection, as Settle does", async () => {
+    // Oracle: a thread is busy while a turn runs, a sub-agent or background
+    // task works, or a send waits in its queue. Each flag alone, then all.
+    const queued = [{ queueEntryId: "q1", origin: "manual" as const, displayText: "hi", createdAt: 1, position: 0 }];
+    const work: Array<[string, Partial<NavigationThreadSummary>]> = [
+      ["Idle", {}],
+      ["Turn", { threadStatus: "active" }],
+      ["SubAgent", { hasActiveSubAgent: true }],
+      ["Background", { hasBackgroundTasks: true }],
+      ["Queued", { queuedTurns: queued }],
+      ["Everything", { threadStatus: "active", hasActiveSubAgent: true, hasBackgroundTasks: true, queuedTurns: queued }],
+    ];
+    const busy = (state: Partial<NavigationThreadSummary>): boolean =>
+      state.threadStatus === "active"
+      || state.hasActiveSubAgent === true
+      || state.hasBackgroundTasks === true
+      || (state.queuedTurns?.length ?? 0) > 0;
+    // Each root stands alone; each parent is idle and holds one child in that state.
+    const roots: NavigationThreadSummary[] = work.map(([name, state], index) => ({
+      ...sharedThread, id: `root-${index}`, title: `Root ${name}`, updatedAt: sharedThread.updatedAt - index, ...state,
+    }));
+    const parents: NavigationThreadSummary[] = work.map(([name], index) => ({
+      ...sharedThread, id: `parent-${index}`, title: `Parent ${name}`, updatedAt: sharedThread.updatedAt - 100 - 2 * index,
+    }));
+    const children: NavigationThreadSummary[] = work.map(([name, state], index) => ({
+      ...sharedThread, id: `child-${index}`, title: `Child ${name}`, parentThreadId: `parent-${index}`,
+      updatedAt: sharedThread.updatedAt - 101 - 2 * index, ...state,
+    }));
+    const onArchiveThread = vi.fn(async (_thread: NavigationThreadSummary, _options?: unknown) => undefined);
+    // The list pages after 14 rows, so the roots and the groups render apart.
+    const renderThreads = (threads: NavigationThreadSummary[]) => render(
+      <Sidebar
+        backends={backends}
+        browseMode="recents"
+        directories={directories}
+        inboxThreads={threads}
+        loading={false}
+        threads={threads}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+        onArchiveThread={onArchiveThread}
+      />,
+    );
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    const menuItem = (label: string) => within(screen.getByRole("menu")).getAllByRole("menuitem")
+      .find((item) => item.querySelector("span")?.textContent === label)!;
+    const archivedIds = () => onArchiveThread.mock.calls.map(([thread]) => thread.id);
+    const chooseFromMenu = async (title: string, label: string, expectBusy: boolean) => {
+      onArchiveThread.mockClear();
+      fireEvent.contextMenu(row(title));
+      const item = menuItem(label);
+      expect({ title, label, disabled: item.getAttribute("aria-disabled") === "true" })
+        .toEqual({ title, label, disabled: expectBusy });
+      await act(async () => { fireEvent.click(item); });
+      if (screen.queryByRole("menu")) fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    };
+
+    const rootsView = renderThreads(roots);
+    for (const [index, [, state]] of work.entries()) {
+      await chooseFromMenu(roots[index]!.title, "Archive Thread", busy(state));
+      expect(archivedIds()).toEqual(busy(state) ? [] : [roots[index]!.id]);
+    }
+    for (const index of work.keys()) {
+      onArchiveThread.mockClear();
+      const target = row(roots[index]!.title);
+      target.focus();
+      await act(async () => {
+        target.dispatchEvent(new KeyboardEvent("keydown", {
+          bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", ctrlKey: true, shiftKey: true,
+        }));
+      });
+      // A busy thread alone still goes to the archive, whose refusal tells
+      // the operator why nothing happened; the shortcut is never silent.
+      expect({ title: roots[index]!.title, archived: archivedIds() })
+        .toEqual({ title: roots[index]!.title, archived: [roots[index]!.id] });
+    }
+
+    onArchiveThread.mockClear();
+    for (const root of roots) fireEvent.click(row(root.title), { metaKey: true });
+    fireEvent.contextMenu(row(roots[0]!.title));
+    const idleRoots = roots.filter((_root, index) => !busy(work[index]![1]));
+    const bulkLabel = `Archive ${idleRoots.length} Thread${idleRoots.length === 1 ? "" : "s"}`;
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: bulkLabel }));
+    });
+    expect(archivedIds().sort()).toEqual(idleRoots.map((root) => root.id).sort());
+    rootsView.unmount();
+
+    renderThreads([...parents, ...children]);
+    for (const [index, [, state]] of work.entries()) {
+      // Archiving only the parent leaves the child working where it is.
+      await chooseFromMenu(parents[index]!.title, "Archive Thread Only", false);
+      expect(archivedIds()).toEqual([parents[index]!.id]);
+      await chooseFromMenu(parents[index]!.title, "Archive Thread + Sub-Threads", busy(state));
+      expect(archivedIds()).toEqual(busy(state) ? [] : [parents[index]!.id]);
+    }
   });
 
   it("splits parent archive actions between ungrouping children and archiving the group", async () => {

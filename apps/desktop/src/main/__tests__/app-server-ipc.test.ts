@@ -1273,6 +1273,7 @@ vi.mock(import("../app-server/directory-registration-service"), async (importOri
 vi.mock("../app-server/backend-registry", () => {
   const registry = {
     archiveThread,
+    threadArchiveBusy: vi.fn(() => undefined),
     restoreThread,
     archiveWorktree,
     restoreWorktree,
@@ -8715,6 +8716,7 @@ describe("app server ipc", () => {
     expect(archiveThread).toHaveBeenCalledWith({
       backend: "codex",
       threadId: "thread-1",
+      refuseBusy: true,
     });
     expect(
       federationMock.runtime.ungroupRemoteChildrenOfArchivedThread,
@@ -8749,6 +8751,7 @@ describe("app server ipc", () => {
       federationTarget,
     );
     expect(federationMock.remoteBackend.archiveThread).toHaveBeenCalledWith({
+      acceptsRefusal: true,
       backend: "codex",
       threadId: "thread-remote",
     });

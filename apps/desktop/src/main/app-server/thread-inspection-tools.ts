@@ -1,5 +1,6 @@
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
+import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import {
   DEFAULT_THREAD_INSPECTION_RECENT_LIMIT,
@@ -1705,6 +1706,14 @@ export class ThreadInspectionTools {
           // An agent never sends an unlock approval: someone else's lock
           // keeps the worktree, and the result says so.
           const archived = await archiveThread({ backend: args.backend, threadId });
+          // The owner checks again under the thread's lock: work can start
+          // after the check above.
+          if (archived?.refusal) {
+            return threadInspectionFailure(
+              "forbidden",
+              `${threadLabel} was not archived: ${threadArchiveRefusalText(archived.refusal)}.`,
+            );
+          }
           keptWorktrees = (archived?.cleanup ?? []).flatMap((item) => item.kept ? [item.kept] : []);
         } else {
           await this.host().restoreThread({ backend: args.backend, threadId });
