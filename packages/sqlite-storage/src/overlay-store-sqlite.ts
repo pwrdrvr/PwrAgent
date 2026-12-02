@@ -2560,7 +2560,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       );
     };
     const unchangedSummaries = new Map<string, ThreadPricingSummary>();
+    let usageTurnUpsert: BetterSqlite3.Statement | undefined;
     let usageLineUpsert: BetterSqlite3.Statement | undefined;
+    let liveUsageLineUpdate: BetterSqlite3.Statement | undefined;
+    let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
     const upsertLine = (
       inputLine: ThreadUsageLineRecord,
     ): ThreadUsageLineRecord => {
@@ -2580,7 +2583,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         line = enriched;
       }
       this.boundPrecedingThreadUsageSync(line);
-      const existing = this.readThreadUsageLineSync(line.usageLineId);
+      const existingRow = this.selectThreadUsageLineSync(line.usageLineId);
+      const existing = existingRow && threadUsageLineFromRow(existingRow);
       if (existing && !finalized) {
         line = mergeThreadUsageLineForUpsert(line, existing);
       }
@@ -2667,8 +2671,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             line.usageLineId,
           );
       }
-      this.stateDb.raw
-        .prepare(
+      const rowParams = toThreadUsageLineRowParams(line);
+      // A billing refresh usually leaves turn metadata unchanged. Avoid
+      // touching the turn and its indexes for an updated_at-only refresh.
+      const { changes: turnChanges } = (usageTurnUpsert ??= this.stateDb.raw.prepare(
           `INSERT INTO thread_usage_turns (
             usage_turn_id,
             provider,
@@ -2763,182 +2769,48 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               ELSE MAX(thread_usage_turns.peak_context_tokens, excluded.peak_context_tokens)
             END,
             model_context_window = COALESCE(excluded.model_context_window, thread_usage_turns.model_context_window),
-            updated_at = excluded.updated_at`,
-        )
-        .run(toThreadUsageLineRowParams(line));
+            updated_at = excluded.updated_at
+          WHERE (thread_usage_turns.provider, thread_usage_turns.backend, thread_usage_turns.thread_id,
+              thread_usage_turns.parent_thread_id, thread_usage_turns.turn_id)
+            IS NOT (excluded.provider, excluded.backend, excluded.thread_id, excluded.parent_thread_id, excluded.turn_id)
+            OR (excluded.model IS NOT NULL AND thread_usage_turns.model IS NOT excluded.model)
+            OR (excluded.reasoning_effort IS NOT NULL AND thread_usage_turns.reasoning_effort IS NOT excluded.reasoning_effort)
+            OR (excluded.service_tier IS NOT NULL AND thread_usage_turns.service_tier IS NOT excluded.service_tier)
+            OR (excluded.fast_mode IS NOT NULL AND thread_usage_turns.fast_mode IS NOT excluded.fast_mode)
+            OR (excluded.settings_source != 'unknown' AND thread_usage_turns.settings_source IS NOT excluded.settings_source)
+            OR (excluded.settings_confidence != 'unknown' AND thread_usage_turns.settings_confidence IS NOT excluded.settings_confidence)
+            OR (excluded.started_at IS NOT NULL AND (thread_usage_turns.started_at IS NULL OR excluded.started_at < thread_usage_turns.started_at))
+            OR (excluded.completed_at IS NOT NULL AND (thread_usage_turns.completed_at IS NOT excluded.completed_at OR thread_usage_turns.completed_at_inferred IS NOT NULL))
+            OR excluded.observed_at < thread_usage_turns.observed_at
+            OR (excluded.observed_cold_replay_count IS NOT NULL AND thread_usage_turns.observed_cold_replay_count IS NOT excluded.observed_cold_replay_count)
+            OR (excluded.observed_cold_replay_uncached_tokens IS NOT NULL AND thread_usage_turns.observed_cold_replay_uncached_tokens IS NOT excluded.observed_cold_replay_uncached_tokens)
+            OR (excluded.observed_hot_replay_cached_tokens IS NOT NULL AND thread_usage_turns.observed_hot_replay_cached_tokens IS NOT excluded.observed_hot_replay_cached_tokens)
+            OR (excluded.observed_hot_replay_count IS NOT NULL AND thread_usage_turns.observed_hot_replay_count IS NOT excluded.observed_hot_replay_count)
+            OR (excluded.final_context_tokens IS NOT NULL AND thread_usage_turns.final_context_tokens IS NOT excluded.final_context_tokens)
+            OR (excluded.peak_context_tokens IS NOT NULL AND (thread_usage_turns.peak_context_tokens IS NULL OR excluded.peak_context_tokens > thread_usage_turns.peak_context_tokens))
+            OR (excluded.model_context_window IS NOT NULL AND thread_usage_turns.model_context_window IS NOT excluded.model_context_window)`,
+      )).run(rowParams);
 
-      (usageLineUpsert ??= this.stateDb.raw.prepare(
-          `INSERT INTO thread_usage_lines (
-            usage_line_id,
-            usage_turn_id,
-            provider,
-            account_key,
-            backend,
-            thread_id,
-            parent_thread_id,
-            turn_id,
-            source,
-            source_item_id,
-            scope,
-            status,
-            created_at,
-            completed_at,
-            model,
-            reasoning_effort,
-            service_tier,
-            fast_mode,
-            turn_usage_attributed,
-            settings_source,
-            settings_confidence,
-            input_tokens,
-            cache_write_input_tokens,
-            cached_input_tokens,
-            uncached_input_tokens,
-            output_tokens,
-            reasoning_output_tokens,
-            total_tokens,
-            cumulative_input_tokens,
-            cumulative_cache_write_input_tokens,
-            cumulative_cached_input_tokens,
-            cumulative_uncached_input_tokens,
-            cumulative_output_tokens,
-            cumulative_reasoning_output_tokens,
-            cumulative_total_tokens,
-            price_status,
-            price_unavailable_reason,
-            currency,
-            pricing_catalog_id,
-            pricing_catalog_version,
-            pricing_basis,
-            pricing_rate_id,
-            request_pricing,
-            uncached_input_cost_micros,
-            cache_write_input_cost_micros,
-            cached_input_cost_micros,
-            output_cost_micros,
-            total_cost_micros,
-            cumulative_total_cost_micros,
-            observed_cold_replay_count,
-            observed_cold_replay_uncached_tokens,
-            observed_hot_replay_cached_tokens,
-            observed_hot_replay_count,
-            updated_at
-          ) VALUES (
-            @usageLineId,
-            @usageTurnId,
-            @provider,
-            @accountKey,
-            @backend,
-            @threadId,
-            @parentThreadId,
-            @turnId,
-            @source,
-            @sourceItemId,
-            @scope,
-            @status,
-            @createdAt,
-            @completedAt,
-            @model,
-            @reasoningEffort,
-            @serviceTier,
-            @fastMode,
-            @turnUsageAttributed,
-            @settingsSource,
-            @settingsConfidence,
-            @inputTokens,
-            @cacheWriteInputTokens,
-            @cachedInputTokens,
-            @uncachedInputTokens,
-            @outputTokens,
-            @reasoningOutputTokens,
-            @totalTokens,
-            @cumulativeInputTokens,
-            @cumulativeCacheWriteInputTokens,
-            @cumulativeCachedInputTokens,
-            @cumulativeUncachedInputTokens,
-            @cumulativeOutputTokens,
-            @cumulativeReasoningOutputTokens,
-            @cumulativeTotalTokens,
-            @priceStatus,
-            @priceUnavailableReason,
-            @currency,
-            @pricingCatalogId,
-            @pricingCatalogVersion,
-            @pricingBasis,
-            @pricingRateId,
-            @requestPricing,
-            @uncachedInputCostMicros,
-            @cacheWriteInputCostMicros,
-            @cachedInputCostMicros,
-            @outputCostMicros,
-            @totalCostMicros,
-            @cumulativeTotalCostMicros,
-            @observedColdReplayCount,
-            @observedColdReplayUncachedTokens,
-            @observedHotReplayCachedTokens,
-            @observedHotReplayCount,
-            @updatedAt
-          )
-          ON CONFLICT(usage_line_id) DO UPDATE SET
-            usage_turn_id = excluded.usage_turn_id,
-            provider = excluded.provider,
-            account_key = COALESCE(thread_usage_lines.account_key, excluded.account_key),
-            backend = excluded.backend,
-            thread_id = excluded.thread_id,
-            parent_thread_id = excluded.parent_thread_id,
-            turn_id = excluded.turn_id,
-            source = excluded.source,
-            source_item_id = excluded.source_item_id,
-            scope = excluded.scope,
-            status = excluded.status,
-            created_at = MIN(thread_usage_lines.created_at, excluded.created_at),
-            completed_at = excluded.completed_at,
-            model = excluded.model,
-            reasoning_effort = excluded.reasoning_effort,
-            service_tier = excluded.service_tier,
-            fast_mode = excluded.fast_mode,
-            turn_usage_attributed = excluded.turn_usage_attributed,
-            settings_source = excluded.settings_source,
-            settings_confidence = excluded.settings_confidence,
-            input_tokens = excluded.input_tokens,
-            cache_write_input_tokens = excluded.cache_write_input_tokens,
-            cached_input_tokens = excluded.cached_input_tokens,
-            uncached_input_tokens = excluded.uncached_input_tokens,
-            output_tokens = excluded.output_tokens,
-            reasoning_output_tokens = excluded.reasoning_output_tokens,
-            total_tokens = excluded.total_tokens,
-            cumulative_input_tokens = excluded.cumulative_input_tokens,
-            cumulative_cache_write_input_tokens = excluded.cumulative_cache_write_input_tokens,
-            cumulative_cached_input_tokens = excluded.cumulative_cached_input_tokens,
-            cumulative_uncached_input_tokens = excluded.cumulative_uncached_input_tokens,
-            cumulative_output_tokens = excluded.cumulative_output_tokens,
-            cumulative_reasoning_output_tokens = excluded.cumulative_reasoning_output_tokens,
-            cumulative_total_tokens = excluded.cumulative_total_tokens,
-            price_status = excluded.price_status,
-            price_unavailable_reason = excluded.price_unavailable_reason,
-            currency = excluded.currency,
-            pricing_catalog_id = excluded.pricing_catalog_id,
-            pricing_catalog_version = excluded.pricing_catalog_version,
-            pricing_basis = excluded.pricing_basis,
-            pricing_rate_id = excluded.pricing_rate_id,
-            request_pricing = excluded.request_pricing,
-            uncached_input_cost_micros = excluded.uncached_input_cost_micros,
-            cache_write_input_cost_micros = excluded.cache_write_input_cost_micros,
-            cached_input_cost_micros = excluded.cached_input_cost_micros,
-            output_cost_micros = excluded.output_cost_micros,
-            total_cost_micros = excluded.total_cost_micros,
-            cumulative_total_cost_micros = excluded.cumulative_total_cost_micros,
-            -- DEPRECATED (see issue #947): dual-written for older builds; the new
-            -- build reads the tally from thread_usage_turns. COALESCE mirrors the
-            -- turn-record preserve so a tally-less re-upsert of the same line
-            -- (e.g. accumulator reset) does not wipe the persisted values.
-            observed_cold_replay_count = COALESCE(excluded.observed_cold_replay_count, thread_usage_lines.observed_cold_replay_count),
-            observed_cold_replay_uncached_tokens = COALESCE(excluded.observed_cold_replay_uncached_tokens, thread_usage_lines.observed_cold_replay_uncached_tokens),
-            observed_hot_replay_cached_tokens = COALESCE(excluded.observed_hot_replay_cached_tokens, thread_usage_lines.observed_hot_replay_cached_tokens),
-            observed_hot_replay_count = COALESCE(excluded.observed_hot_replay_count, thread_usage_lines.observed_hot_replay_count),
-            updated_at = excluded.updated_at`,
-        ))
-        .run(toThreadUsageLineRowParams(line));
+      if (line.source === "live" && line.scope === "turn" && line.turnId
+        && !params.fromReplay && existingRow
+        && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)
+      ) {
+        const changedReplayTally = THREAD_USAGE_LINE_REPLAY_BINDINGS.some(([column, parameter]) =>
+          rowParams[parameter] !== null && existingRow[column] !== rowParams[parameter],
+        );
+        if (changedReplayTally || !usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_ACCOUNTING_BINDINGS)) {
+          (liveUsageLineUpdate ??= this.stateDb.raw.prepare(UPDATE_LIVE_THREAD_USAGE_SQL)).run(rowParams);
+        } else if (turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt) {
+          // Startup repair uses the line timestamp to detect recent usage.
+          // A genuine metadata change is a fresh observation even when the
+          // accounting values match. Exact repeats skip both writes.
+          (liveUsageLineTouch ??= this.stateDb.raw.prepare(
+            "UPDATE thread_usage_lines SET updated_at = @updatedAt WHERE usage_line_id = @usageLineId",
+          )).run(rowParams);
+        }
+      } else {
+        (usageLineUpsert ??= this.stateDb.raw.prepare(THREAD_USAGE_LINE_UPSERT_SQL)).run(rowParams);
+      }
 
       if (existing?.totalTokens === 0 && line.totalTokens > 0) {
         this.boundPrecedingThreadUsageSync(line);
@@ -13334,10 +13206,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   private readThreadUsageLineSync(
     usageLineId: string,
   ): ThreadUsageLineRecord | undefined {
-    const row = this.stateDb.raw
+    const row = this.selectThreadUsageLineSync(usageLineId);
+    return row ? threadUsageLineFromRow(row) : undefined;
+  }
+
+  private selectThreadUsageLineSync(usageLineId: string): ThreadUsageLineRow | undefined {
+    return this.stateDb.raw
       .prepare("SELECT * FROM thread_usage_lines WHERE usage_line_id = ?")
       .get(usageLineId) as ThreadUsageLineRow | undefined;
-    return row ? threadUsageLineFromRow(row) : undefined;
   }
 
   private readThreadToolInvocationSync(
@@ -14335,6 +14211,115 @@ function clampTokenCount(value: number | undefined): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(0, Math.floor(value))
     : 0;
+}
+
+// Keep the common live update off stable B-tree keys. SQLite can rewrite an
+// index when its columns appear in SET, even if their values are unchanged.
+type UsageLineBinding = [column: keyof ThreadUsageLineRow, parameter: string];
+
+const THREAD_USAGE_LINE_STABLE_BINDINGS = Object.entries({
+  usage_line_id: "usageLineId",
+  usage_turn_id: "usageTurnId",
+  provider: "provider",
+  account_key: "accountKey",
+  backend: "backend",
+  thread_id: "threadId",
+  parent_thread_id: "parentThreadId",
+  turn_id: "turnId",
+  source: "source",
+  source_item_id: "sourceItemId",
+  scope: "scope",
+  status: "status",
+  created_at: "createdAt",
+  completed_at: "completedAt",
+  model: "model",
+  reasoning_effort: "reasoningEffort",
+  service_tier: "serviceTier",
+  fast_mode: "fastMode",
+  turn_usage_attributed: "turnUsageAttributed",
+  settings_source: "settingsSource",
+  settings_confidence: "settingsConfidence",
+  price_status: "priceStatus",
+  currency: "currency",
+} satisfies Partial<Record<keyof ThreadUsageLineRow, string>>) as UsageLineBinding[];
+
+const THREAD_USAGE_LINE_ACCOUNTING_BINDINGS = Object.entries({
+  input_tokens: "inputTokens",
+  cache_write_input_tokens: "cacheWriteInputTokens",
+  cached_input_tokens: "cachedInputTokens",
+  uncached_input_tokens: "uncachedInputTokens",
+  output_tokens: "outputTokens",
+  reasoning_output_tokens: "reasoningOutputTokens",
+  total_tokens: "totalTokens",
+  cumulative_input_tokens: "cumulativeInputTokens",
+  cumulative_cache_write_input_tokens: "cumulativeCacheWriteInputTokens",
+  cumulative_cached_input_tokens: "cumulativeCachedInputTokens",
+  cumulative_uncached_input_tokens: "cumulativeUncachedInputTokens",
+  cumulative_output_tokens: "cumulativeOutputTokens",
+  cumulative_reasoning_output_tokens: "cumulativeReasoningOutputTokens",
+  cumulative_total_tokens: "cumulativeTotalTokens",
+  price_unavailable_reason: "priceUnavailableReason",
+  pricing_catalog_id: "pricingCatalogId",
+  pricing_catalog_version: "pricingCatalogVersion",
+  pricing_basis: "pricingBasis",
+  pricing_rate_id: "pricingRateId",
+  request_pricing: "requestPricing",
+  uncached_input_cost_micros: "uncachedInputCostMicros",
+  cache_write_input_cost_micros: "cacheWriteInputCostMicros",
+  cached_input_cost_micros: "cachedInputCostMicros",
+  output_cost_micros: "outputCostMicros",
+  total_cost_micros: "totalCostMicros",
+  cumulative_total_cost_micros: "cumulativeTotalCostMicros",
+} satisfies Partial<Record<keyof ThreadUsageLineRow, string>>) as UsageLineBinding[];
+
+const THREAD_USAGE_LINE_REPLAY_BINDINGS = Object.entries({
+  observed_cold_replay_count: "observedColdReplayCount",
+  observed_cold_replay_uncached_tokens: "observedColdReplayUncachedTokens",
+  observed_hot_replay_cached_tokens: "observedHotReplayCachedTokens",
+  observed_hot_replay_count: "observedHotReplayCount",
+} satisfies Partial<Record<keyof ThreadUsageLineRow, string>>) as UsageLineBinding[];
+
+// Replay tallies are also stored on the turn. Keep dual-writing the line
+// columns for older builds (issue #947), preserving a tally omitted on refresh.
+const THREAD_USAGE_LINE_BINDINGS: UsageLineBinding[] = [
+  ...THREAD_USAGE_LINE_STABLE_BINDINGS,
+  ...THREAD_USAGE_LINE_ACCOUNTING_BINDINGS,
+  ...THREAD_USAGE_LINE_REPLAY_BINDINGS,
+  ["updated_at", "updatedAt"],
+];
+const THREAD_USAGE_LINE_CONFLICT_VALUES: Partial<Record<keyof ThreadUsageLineRow, string>> = {
+  account_key: "COALESCE(thread_usage_lines.account_key, excluded.account_key)",
+  created_at: "MIN(thread_usage_lines.created_at, excluded.created_at)",
+  ...Object.fromEntries(THREAD_USAGE_LINE_REPLAY_BINDINGS.map(([column]) =>
+    [column, `COALESCE(excluded.${column}, thread_usage_lines.${column})`],
+  )),
+};
+const THREAD_USAGE_LINE_UPSERT_SQL = [
+  "INSERT INTO thread_usage_lines (" + THREAD_USAGE_LINE_BINDINGS.map(([column]) => column).join(", ") + ")",
+  "VALUES (" + THREAD_USAGE_LINE_BINDINGS.map(([, binding]) => "@" + binding).join(", ") + ")",
+  "ON CONFLICT(usage_line_id) DO UPDATE SET",
+  THREAD_USAGE_LINE_BINDINGS.filter(([column]) => column !== "usage_line_id").map(([column]) =>
+    column + " = " + (THREAD_USAGE_LINE_CONFLICT_VALUES[column] ?? "excluded." + column),
+  ).join(", "),
+].join(" ");
+const UPDATE_LIVE_THREAD_USAGE_SQL = [
+  "UPDATE thread_usage_lines SET",
+  [
+    ...THREAD_USAGE_LINE_ACCOUNTING_BINDINGS.map(([column, parameter]) => column + " = @" + parameter),
+    ...THREAD_USAGE_LINE_REPLAY_BINDINGS.map(([column, parameter]) =>
+      column + " = COALESCE(@" + parameter + ", " + column + ")",
+    ),
+    "updated_at = @updatedAt",
+  ].join(", "),
+  "WHERE usage_line_id = @usageLineId",
+].join(" ");
+
+function usageLineBindingsMatch(
+  row: ThreadUsageLineRow,
+  values: Record<string, unknown>,
+  bindings: UsageLineBinding[],
+): boolean {
+  return bindings.every(([column, parameter]) => row[column] === values[parameter]);
 }
 
 function toThreadUsageLineRowParams(line: ThreadUsageLineRecord): Record<string, unknown> {

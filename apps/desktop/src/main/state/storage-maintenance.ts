@@ -1,8 +1,12 @@
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { setTimeout as pause } from "node:timers/promises";
 
 import { antigravityRolloutsCompactionDue, STORAGE_INTERVAL_MS } from "@pwragent/owner-core/storage-maintenance-storage";
 import type { StartupStorageMaintenanceWork, StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
+import { SQLITE_AUTO_VACUUM_INCREMENTAL, SQLITE_AUTO_VACUUM_NONE } from "./state-db.js";
+
 export { STORAGE_HISTORY_DEFAULT, STORAGE_MIN_BYTES, STORAGE_INTERVAL_MS, storageHistoryPolicy, storageMaintenanceDue } from "@pwragent/owner-core/storage-maintenance-storage";
 export type { StorageMaintenanceRecord, StorageThreadIdentity } from "@pwragent/owner-core/storage-maintenance-storage";
 
@@ -64,12 +68,86 @@ export function claimStorageMaintenance(
   }).immediate();
 }
 
-export function compactStorage(db: Database.Database): number {
-  db.pragma("auto_vacuum=INCREMENTAL");
-  db.exec("VACUUM");
-  const checkpoint = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
-  if (checkpoint[0].busy !== 0) throw new Error("Storage compaction is waiting for another database reader");
-  return (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number);
+const MIB = 1024 * 1024;
+const DAILY_RECLAIM_BYTES = 32 * MIB;
+const RECLAIM_SLICE_BYTES = MIB;
+// Relocating a page can also dirty its parent, pointer maps, and freelist
+// pages. Keep room for those frames before starting each 1 MiB slice.
+const RECLAIM_SLICE_WAL_HEADROOM_BYTES = 8 * MIB;
+const LEGACY_REBUILD_MIN_FREE_BYTES = 64 * MIB;
+
+type StorageCompaction = "skip" | "checkpoint" | "incremental" | "legacy-rebuild";
+
+export class StorageCompactionLowDiskError extends Error {
+  constructor() {
+    super("Not enough free disk space for the next incremental reclamation slice");
+  }
+}
+
+function hasUncheckpointedShrink(db: Database.Database): boolean {
+  if (db.memory) return false;
+  const physicalBytes = fs.statSync(db.name, { throwIfNoEntry: false })?.size ?? 0;
+  const pageCount = db.pragma("page_count", { simple: true }) as number;
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  return physicalBytes > pageCount * pageSize;
+}
+
+function truncateStorageWal(db: Database.Database): void {
+  const [checkpoint] = db.pragma("wal_checkpoint(TRUNCATE)") as Array<{ busy: number }>;
+  if (checkpoint.busy !== 0) throw new Error("Storage compaction is waiting for another database reader");
+}
+
+export function planStorageCompaction(db: Database.Database): StorageCompaction {
+  const freePages = db.pragma("freelist_count", { simple: true }) as number;
+  if (freePages === 0) {
+    // A blocked checkpoint can leave a committed shrink in the WAL even
+    // after incremental vacuum used the last free page.
+    return hasUncheckpointedShrink(db) ? "checkpoint" : "skip";
+  }
+  const mode = db.pragma("auto_vacuum", { simple: true });
+  if (mode === SQLITE_AUTO_VACUUM_INCREMENTAL) return "incremental";
+  if (mode !== SQLITE_AUTO_VACUUM_NONE) return "skip";
+
+  // A legacy profile needs one full rewrite to install pointer-map pages.
+  // Require enough whole free pages to justify rewriting the live database.
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  const pageCount = db.pragma("page_count", { simple: true }) as number;
+  return freePages * pageSize >= LEGACY_REBUILD_MIN_FREE_BYTES && freePages * 10 >= pageCount
+    ? "legacy-rebuild" : "skip";
+}
+
+export async function compactStorage(
+  db: Database.Database,
+  strategy = planStorageCompaction(db),
+): Promise<number> {
+  const pageSize = db.pragma("page_size", { simple: true }) as number;
+  if (strategy === "legacy-rebuild") {
+    db.pragma("auto_vacuum=INCREMENTAL");
+    db.exec("VACUUM");
+  } else if (strategy === "incremental") {
+    const slicePages = Math.floor(RECLAIM_SLICE_BYTES / pageSize);
+    const dailyPages = Math.floor(DAILY_RECLAIM_BYTES / pageSize);
+    let remaining = dailyPages;
+    while (remaining > 0) {
+      const freePages = db.pragma("freelist_count", { simple: true }) as number;
+      if (freePages === 0) break;
+      if (!db.memory) {
+        const { bavail, bsize } = fs.statfsSync(db.name);
+        if (bavail * bsize < RECLAIM_SLICE_WAL_HEADROOM_BYTES) {
+          if (remaining < dailyPages || hasUncheckpointedShrink(db)) truncateStorageWal(db);
+          throw new StorageCompactionLowDiskError();
+        }
+      }
+      const pages = Math.min(freePages, slicePages, remaining);
+      // This static PRAGMA cannot use parameters. The only input is a
+      // bounded page count from SQLite's own freelist.
+      db.pragma("incremental_vacuum(" + pages + ")");
+      remaining -= pages;
+      if (remaining > 0 && freePages > pages) await pause(5);
+    }
+  }
+  if (strategy !== "skip") truncateStorageWal(db);
+  return (db.pragma("page_count", { simple: true }) as number) * pageSize;
 }
 
 export function fenceStorageRetention(db: Database.Database, identity: StorageThreadIdentity): void {

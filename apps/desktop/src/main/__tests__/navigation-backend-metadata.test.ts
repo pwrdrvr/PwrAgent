@@ -138,7 +138,7 @@ describe("bounded backend navigation metadata", () => {
         worker.raw.transaction(() => operation.run()).immediate();
       }
       worker.cleanupExpired(Date.now(), 0);
-      compactStorage(worker.raw);
+      await compactStorage(worker.raw);
     } finally { worker.close(); }
     expect(stateDb.raw.prepare("SELECT count(*) AS count FROM token_miser_objects").get()).toEqual({ count: 0 });
     expect(stateDb.raw.prepare("SELECT payload FROM backends").get()).toEqual(backendBefore);

@@ -86,8 +86,8 @@ over preempting a possibly healthy process.
 
 ### Transcript accounting indexes
 
-The [usage flush budget](../src/main/__tests__/thread-usage-flush-write-budget.test.ts)
-measures 24 single-line storage flushes after seeding a 256-turn ledger.
+The original [usage flush budget](../src/main/__tests__/thread-usage-flush-write-budget.test.ts)
+measured 24 single-line storage flushes after seeding a 256-turn ledger.
 Each measured turn is inserted and then updated by three more observations.
 The control drops the three transcript accounting indexes. Both runs made
 24 commits per scenario.
@@ -104,6 +104,88 @@ for one hour per day. It multiplies measured bytes per flush by 3,600 and uses
 decimal MB. The priced root row is outside all three partial indexes. Its
 three-frame difference reflects SQLite page layout in this sample. An
 unpriced child turn row can enter all three indexes.
+
+### Live usage flushes on Dec 1, 2026
+
+A 30-minute M5 Max capture of packaged 1.6.0-prerelease.5 observed 4,824 WAL
+commits and 51 recycles. At least 203 MiB of WAL frames and 39.7 MiB of sampled
+checkpoint page copies accompanied 3.28 MiB of database growth. Usage lines,
+turns and their indexes dominated the repeatedly checkpointed pages.
+Antigravity rollouts grew 0.91 MiB. Startup maintenance had already
+reclaimed 158.6 MiB before the capture began.
+
+The matched replay sends synthetic Antigravity-style billing notifications
+through the owner to real SQLite. It seeds 128 settled turns outside the
+measurement and disables WAL auto-checkpointing so each phase's frame bytes
+and commit markers survive for inspection. The repeated scenario delivers
+each report three times in separate flush windows.
+
+| Workload | 1.5.2 WAL commits / statements / MiB | 1.6.0-prerelease.5 | Updated code |
+| --- | ---: | ---: | ---: |
+| 24 model calls in six turns | 30 / 54 / 1.505 | 30 / 54 / 1.615 | 30 / 54 / 0.695 |
+| Same calls, with 48 duplicate reports | 78 / 150 / 4.381 | 78 / 150 / 4.664 | 30 / 102 / 0.727 |
+| 240 tool-output chunks in 24 flush windows | 26 / 26 / 0.413 | 26 / 26 / 0.413 | 26 / 26 / 0.413 |
+| 30-minute idle usage and tool drain | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Of the prerelease's 1,693,320 active billing frame bytes, 1,240,120
+belonged to usage lines and their indexes, 346,080 to usage turns and their
+indexes, and 98,880 to pricing summaries. The updated code wrote 498,520,
+123,600 and 98,880 bytes to those groups, respectively. Each version
+executed 24 line statements and 30 turn statements, including six terminal
+writes. The summary trigger's pages are visible in the WAL attribution.
+Observed WAL growth also includes the 32-byte file header.
+One empty hourly expiry sweep executed 16 write statements and produced
+zero WAL frames on all three builds.
+
+Changed billing updates now leave stable usage-line keys and unchanged turn
+metadata out of the write. An exact repeat produces zero WAL frames when the
+aggregate and its pricing summary are current. When turn metadata changes
+without a billing change, the same transaction refreshes the usage line's
+timestamp so startup repair sees the recent observation. The new peak-context
+fixture wrote one commit, two statements, and 20.6 KB of WAL. At one such
+observation per second for one hour each day, the full operation projects
+about 74 MB/day. The generic instrumentation still counts an exact repeat's
+attempted turn upsert as a transaction. The real-storage budget checks the WAL directly
+to distinguish that attempt from a durable commit. At one model call per
+second for one active hour per day with the measured turn mix, the changing
+usage path projects about **109 MB/day** of WAL, down from **254 MB/day**.
+The workload controls compare versions and the patch. They do not estimate
+the share of each feature in the packaged capture.
+
+The existing Codex cadence runner provided a second control with 20,000
+seeded usage rows and five samples per case. During the active phase, median
+WAL bytes for 600 changing samples fell from 3,971,712 to 1,516,192, a **62%**
+reduction. Median bytes for 600 repeated samples fell from 3,971,712 to
+82,432, a **98%** reduction. With ten changing turns, median bytes fell from
+4,243,632 to 1,788,112, a **58%** reduction. The corresponding
+1.5.2 medians were 3,724,512, 3,724,512 and 3,996,432 bytes. The idle phase
+made zero writes.
+
+### Large-profile startup reclamation
+
+A generated 1.14 GiB incremental-auto-vacuum profile held about 49,500
+synthetic 24 KB gate records. Retention removed 6,650 eligible archived
+records and preserved the others. The delete phase made 670 prepared write
+statements and 666 WAL commits, wrote 24.9 MiB of frames, and left 156.1 MiB
+of freelist pages. Its separate truncating checkpoint copied about 1.53 MiB
+of distinct pages. Both paths passed SQLite integrity checking with all
+42,850 retained records and the archived records removed.
+
+| Reclamation phase | WAL commits | WAL frames (MiB) | Checkpoint page copies (MiB) | Database shrink (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Prerelease policy, full rebuild after retention | 2 | 1,015.1 | 1,009.2 | 156.49 |
+| Prerelease policy, full rebuild the next day | 1 | 1,015.1 | 1,009.2 | 0 |
+| Updated policy, first daily pass | 32 | 33.3 | 32.1 | 32.04 |
+| Updated policy, total across five daily passes | 157 | 162.1 | 156.5 | 156.26 |
+| Updated policy, sixth pass with no freelist pages | 0 | 0 | 0 | 0 |
+
+The bounded policy cut cumulative frame bytes by **84%** and checkpoint page
+copies by **84.5%** to recover nearly the same disk space on this layout.
+Under backlog, the first pass cost about 34.9 MB WAL plus 33.6 MB of
+checkpoint copies for one admitted day. The old rebuild cost about 1,064 MB
+WAL plus 1,058 MB of copies every admitted day, including days with no pages
+to reclaim. These are SQLite frame and page-copy counts. They exclude temporary
+VACUUM scratch I/O and filesystem or device write amplification.
 
 ### Antigravity compaction accounting
 
