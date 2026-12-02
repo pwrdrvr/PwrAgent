@@ -1,0 +1,1108 @@
+import type {
+  AssessFactoryPrToolArgs,
+  FactoryMergeMethod,
+  FactoryUiCommandInput,
+  FocusFactoryItemToolArgs,
+  FocusFactoryItemToolData,
+  MergeFactoryPrToolArgs,
+  PrepareFactoryPrToolArgs,
+  PwrAgentFactoryRequest,
+  PwrAgentFactoryResponse,
+  ReadFactoryPrEvidenceToolArgs,
+  ReadFactoryStateToolArgs,
+  ScheduleFactoryMergeAfterReadyToolArgs,
+} from "@pwragent/shared/contracts/factory-tools";
+import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { landingRisk, sensitiveKind } from "@pwragent/shared/factory-landing-risk";
+import type {
+  FactoryLinkedThreadSummary,
+  FactoryProjectOption,
+  FactoryProjectProjection,
+  FactoryProjectPullRequest,
+  FactoryProjectReadRequest,
+} from "@pwragent/shared/factory-projection";
+import { evaluateImmediateFactoryMergeGate } from "@pwragent/owner-core/factory-conditional-merge";
+import { evaluateSeats, matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
+import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
+import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
+import {
+  FACTORY_PR_PRESET,
+  factoryEvidenceProblem,
+  type FactoryDecisionAuthority,
+} from "../openai-decisions/factory-pr-assessment";
+import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
+import {
+  mapFactoryPrAssessmentToJevOverrides,
+  type GithubPrLiveSnapshot,
+} from "./factory-autopilot-live-pr";
+import type { ConditionalMergeCoordinator } from "./factory-conditional-merge-coordinator";
+import {
+  analyzeFactoryReviewStaleness,
+  type FactoryReviewStalenessReport,
+  type ReviewDiffReaderPorts,
+} from "./factory-review-staleness";
+
+const MAX_LISTED_PRS = 30;
+const MAX_LISTED_TODOS = 30;
+const MAX_LISTED_FILES = 60;
+const MAX_EVIDENCE_ITEMS = 64;
+
+export interface FactoryDispatchThreadResult {
+  mode: "local_thread" | "federated_thread" | "new_worktree";
+  threadRef: string;
+  backend: string;
+  threadId: string;
+  instanceId?: string;
+  turnId?: string;
+  queueEntryId?: string;
+}
+
+export interface FactoryAgentToolsDeps {
+  listProjects: () => Promise<FactoryProjectOption[]>;
+  readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
+  sendUiCommand: (command: FactoryUiCommandInput) => Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
+  readPolicy: (projectKey: string) => Promise<FactoryPolicy>;
+  readGuards: (lookup: {
+    projectKey: string;
+    repository?: string;
+    prUrl?: string;
+    threadId?: string;
+  }) => Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
+    | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
+  listProjectTodos?: (projectKey: string, repositoryKey?: string) => Promise<ThreadTodo[]>;
+  listAutopilotRuns?: (projectKey: string) => FactoryRun[];
+  readLivePrSnapshot?: (params: { repository: string; prNumber: number }) => Promise<GithubPrLiveSnapshot | undefined>;
+  readGithubCompare?: (params: {
+    repository: string;
+    reviewedHeadSha: string;
+    currentHeadSha: string;
+  }) => Promise<{ files: string[]; truncated?: boolean } | undefined>;
+  readThreadReviewsForPr?: (params: {
+    repository: string;
+    prNumber: number;
+    linkedThreads: readonly FactoryLinkedThreadSummary[];
+  }) => ThreadReview[];
+  reviewDiffPorts?: ReviewDiffReaderPorts;
+  resolveDecisionAuthority: () => Promise<FactoryDecisionAuthority | undefined>;
+  invokeFactoryAssessment: (
+    caller: { backend: string; threadId: string },
+    authority: FactoryDecisionAuthority,
+    input: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  recordAssessedRisk?: (params: {
+    projectKey: string;
+    runId: string;
+    commitOid: string;
+    projection: FactoryProjectProjection;
+    jevOverrides: ReturnType<typeof mapFactoryPrAssessmentToJevOverrides>;
+  }) => Promise<void>;
+  dispatchFollowUp: (params: {
+    project: FactoryProjectOption;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+    prTitle?: string;
+    headSha?: string;
+    prompt: string;
+    linkedThreads: readonly FactoryLinkedThreadSummary[];
+    createIsolatedWorktree?: boolean;
+  }) => Promise<FactoryDispatchThreadResult>;
+  mergePullRequest: (params: {
+    projectKey: string;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+    headOid: string;
+    method: FactoryMergeMethod;
+  }) => Promise<{ merged: boolean; queued?: boolean; summary: string }>;
+  conditionalMerge?: ConditionalMergeCoordinator;
+  now?: () => number;
+}
+
+function normalizeRepoSlug(value: string): string {
+  return value.trim().toLowerCase().replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "");
+}
+
+function projectRepoSlug(project: FactoryProjectOption): string | undefined {
+  return project.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+}
+
+function formatSkillToken(skill: string): string {
+  const trimmed = skill.trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("$") ? trimmed : `$${trimmed}`;
+}
+
+export function buildFollowUpPrompt(params: {
+  repository: string;
+  prNumber: number;
+  prUrl: string;
+  instructions: string;
+  skills?: readonly string[];
+}): string {
+  const skillTokens = (params.skills ?? []).map(formatSkillToken).filter(Boolean);
+  const header = `Factory follow-up for ${params.repository}#${params.prNumber} (${params.prUrl}):`;
+  const skillsLine = skillTokens.length > 0 ? `Run skills: ${skillTokens.join(" ")}` : undefined;
+  return [header, skillsLine, params.instructions].filter(Boolean).join("\n\n");
+}
+
+function laneForPr(pr: FactoryProjectPullRequest): "Needs you" | "Agents working" | "Waiting" | "Intake" {
+  const checks = pr.activity?.checks;
+  const review = pr.activity?.review;
+  const local = pr.localState;
+  if (
+    checks === "failed"
+    || review === "changes_requested"
+    || local?.mergeable === "conflicting"
+    || local?.managedReview === "open_findings"
+  ) {
+    return "Needs you";
+  }
+  if (local?.agentRunning || checks === "pending") {
+    return "Agents working";
+  }
+  if (pr.draft || local?.snoozed) {
+    return "Waiting";
+  }
+  return "Waiting";
+}
+
+function resolveProjectFromQuery(
+  projects: readonly FactoryProjectOption[],
+  query: { projectKey?: string; repository?: string },
+  focus: OperatorFocusSnapshot | undefined,
+): FactoryProjectOption | undefined {
+  if (query.projectKey) {
+    return projects.find((p) => p.key === query.projectKey);
+  }
+  if (query.repository) {
+    const target = normalizeRepoSlug(query.repository);
+    return projects.find((p) => {
+      const slug = projectRepoSlug(p)?.toLowerCase();
+      return slug === target || p.origin?.repository.toLowerCase() === target || p.label.trim().toLowerCase() === target;
+    });
+  }
+  if (focus?.view === "factory" && focus.factory) {
+    if (focus.factory.projectKey) {
+      const focused = projects.find((p) => p.key === focus.factory?.projectKey);
+      if (focused) return focused;
+    }
+    if (focus.factory.repository) {
+      const target = normalizeRepoSlug(focus.factory.repository);
+      const focused = projects.find((p) => projectRepoSlug(p)?.toLowerCase() === target);
+      if (focused) return focused;
+    }
+  }
+  return projects.find((p) => Boolean(p.origin)) ?? projects[0];
+}
+
+function pickLatestSettledReviewedHead(params: {
+  reviews: readonly ThreadReview[];
+  run?: FactoryRun;
+  githubReviewCommits?: readonly { state?: string; commitOid?: string }[];
+  currentHeadSha?: string;
+}): {
+  reviewedHeadSha?: string;
+  coversCurrentHead: boolean;
+  openBlockers: number;
+  settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }>;
+} {
+  const current = params.currentHeadSha?.toLowerCase();
+  let reviewedHeadSha: string | undefined;
+  let coversCurrentHead = false;
+  let openBlockers = 0;
+
+  const settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }> = [];
+  for (const review of params.reviews) {
+    // A managed review that could not run never covers a commit, even if dismissed/handled.
+    if (review.couldNotRun) continue;
+    const openItems = review.items.filter((item) => item.status === "open").length;
+    const open = Math.max(openFindingCount(review), openItems);
+    const headCommit = review.context?.headCommit?.toLowerCase();
+    const fixedThrough = review.fixedThroughCommit?.toLowerCase();
+    const effectiveSha = fixedThrough ?? headCommit;
+    settledReviews.push({
+      id: review.id,
+      status: review.status,
+      ...(headCommit ? { headCommit } : {}),
+      ...(fixedThrough ? { fixedThroughCommit: fixedThrough } : {}),
+      openFindings: open,
+    });
+    if (current && (headCommit === current || fixedThrough === current)) {
+      openBlockers += open;
+      if (open === 0 && review.status === "handled") {
+        coversCurrentHead = true;
+        reviewedHeadSha = current;
+      }
+    }
+    if (!reviewedHeadSha && effectiveSha && open === 0 && review.status === "handled") {
+      reviewedHeadSha = effectiveSha;
+    }
+  }
+
+  if (params.run?.review.lastReviewedHeadOid) {
+    const runHead = params.run.review.lastReviewedHeadOid.toLowerCase();
+    if (!reviewedHeadSha && params.run.review.settled && params.run.review.openBlockers === 0) {
+      reviewedHeadSha = runHead;
+    }
+    if (current && runHead === current) {
+      openBlockers = Math.max(openBlockers, params.run.review.openBlockers);
+      if (params.run.review.settled && params.run.review.openBlockers === 0) {
+        coversCurrentHead = true;
+        reviewedHeadSha = current;
+      }
+    }
+  }
+
+  for (const gh of params.githubReviewCommits ?? []) {
+    if (gh.state?.toUpperCase() !== "APPROVED" || !gh.commitOid) continue;
+    const sha = gh.commitOid.toLowerCase();
+    if (!reviewedHeadSha) reviewedHeadSha = sha;
+    if (current && sha === current) {
+      coversCurrentHead = true;
+      reviewedHeadSha = current;
+    }
+  }
+
+  return { reviewedHeadSha, coversCurrentHead, openBlockers, settledReviews };
+}
+
+function extractAssessmentAnswers(raw: Record<string, unknown>): {
+  impact?: string;
+  evidence_coverage?: string;
+  regression_risk?: string;
+} {
+  const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
+  const readVal = (field: unknown): string | undefined => {
+    if (typeof field === "string") return field;
+    if (field && typeof field === "object") {
+      const rec = field as Record<string, unknown>;
+      const val = rec.value ?? rec.choice ?? rec.label ?? rec.answer;
+      if (typeof val === "string") return val;
+    }
+    return undefined;
+  };
+  return {
+    impact: readVal(answers?.impact),
+    evidence_coverage: readVal(answers?.evidence_coverage),
+    regression_risk: readVal(answers?.regression_risk),
+  };
+}
+
+export function createFactoryAgentToolsHandler(
+  deps: FactoryAgentToolsDeps,
+): PwrAgentFactoryHandler {
+  async function loadPrProjection(
+    project: FactoryProjectOption,
+    prNumber: number,
+    refresh?: boolean,
+  ): Promise<{ projection: FactoryProjectProjection; repository: string; pr?: FactoryProjectPullRequest }> {
+    const repoSlug = projectRepoSlug(project);
+    if (!project.origin || !repoSlug) {
+      throw new Error(`Project "${project.label}" has no GitHub origin configured.`);
+    }
+    const baseProjection = await deps.readProject({
+      projectKey: project.key,
+      repository: project.origin.repository,
+      refresh: Boolean(refresh),
+    });
+    const repositoryId = baseProjection.repository.id;
+    const fullProjection = repositoryId
+      ? await deps.readProject({
+          projectKey: project.key,
+          repository: project.origin.repository,
+          refresh: Boolean(refresh),
+          selection: { repositoryId, number: prNumber },
+        })
+      : baseProjection;
+    const pr = fullProjection.pullRequests.find((entry) => entry.number === prNumber);
+    return { projection: fullProjection, repository: repoSlug, pr };
+  }
+
+  async function buildPrEvidencePayload(
+    project: FactoryProjectOption,
+    prNumber: number,
+    refresh?: boolean,
+  ): Promise<{
+    repository: string;
+    projection: FactoryProjectProjection;
+    pr?: FactoryProjectPullRequest;
+    liveSnapshot?: GithubPrLiveSnapshot;
+    headSha?: string;
+    baseSha?: string;
+    staleness: FactoryReviewStalenessReport;
+    coversCurrentHead: boolean;
+    openBlockers: number;
+    linkedThreads: FactoryLinkedThreadSummary[];
+    run?: FactoryRun;
+    policy: FactoryPolicy;
+    alwaysHumanMatches: string[];
+    sensitivePaths: Array<{ path: string; kind: string }>;
+    settledReviews: Array<{ id: string; status: string; headCommit?: string; fixedThroughCommit?: string; openFindings: number }>;
+  }> {
+    const [{ projection, repository, pr }, policy, liveSnapshot] = await Promise.all([
+      loadPrProjection(project, prNumber, refresh),
+      deps.readPolicy(project.key),
+      deps.readLivePrSnapshot ? deps.readLivePrSnapshot({ repository: projectRepoSlug(project)!, prNumber }).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
+    const headSha = (liveSnapshot?.headOid ?? pr?.revision?.headOid ?? selected?.evidence.revision?.headOid)?.toLowerCase();
+    const baseSha = (liveSnapshot?.baseOid ?? pr?.revision?.baseOid ?? selected?.evidence.revision?.baseOid)?.toLowerCase();
+    const linkedThreads = pr?.localState?.threads ?? [];
+    const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(project.key) : [];
+    const run = runs.find((candidate) => candidate.prNumber === prNumber);
+    const localReviews = deps.readThreadReviewsForPr
+      ? deps.readThreadReviewsForPr({ repository, prNumber, linkedThreads })
+      : [];
+    const githubReviewCommits = liveSnapshot?.humanApprovals.map((approval) => ({
+      state: "APPROVED",
+      commitOid: approval.commitOid,
+    })) ?? [];
+
+    const reviewSummary = pickLatestSettledReviewedHead({
+      reviews: localReviews,
+      run,
+      githubReviewCommits,
+      currentHeadSha: headSha,
+    });
+
+    const staleness = await analyzeFactoryReviewStaleness(
+      {
+        projectDir: project.path,
+        reviewedHeadSha: reviewSummary.reviewedHeadSha,
+        currentHeadSha: headSha,
+        baseSha,
+      },
+      {
+        ...deps.reviewDiffPorts,
+        ...(deps.readGithubCompare
+          ? {
+              readGithubCompare: ({ reviewedHeadSha, currentHeadSha }) =>
+                deps.readGithubCompare!({ repository, reviewedHeadSha, currentHeadSha }),
+            }
+          : {}),
+      },
+    );
+
+    const changedFilePaths: string[] = liveSnapshot?.changedFiles?.length
+      ? liveSnapshot.changedFiles
+      : (selected?.change?.files.map((f) => f.path) ?? run?.changedFiles ?? []);
+    const alwaysHumanMatches = matchAlwaysHumanPaths(changedFilePaths, policy);
+    const sensitivePaths = changedFilePaths
+      .map((filePath) => ({ path: filePath, kind: sensitiveKind(filePath) }))
+      .filter((entry): entry is { path: string; kind: NonNullable<ReturnType<typeof sensitiveKind>> } => Boolean(entry.kind));
+
+    return {
+      repository,
+      projection,
+      pr,
+      liveSnapshot,
+      headSha,
+      baseSha,
+      staleness,
+      coversCurrentHead: reviewSummary.coversCurrentHead,
+      openBlockers: reviewSummary.openBlockers,
+      linkedThreads,
+      run,
+      policy,
+      alwaysHumanMatches,
+      sensitivePaths,
+      settledReviews: reviewSummary.settledReviews,
+    };
+  }
+
+  async function handleReadState(args: ReadFactoryStateToolArgs): Promise<PwrAgentFactoryResponse> {
+    const projects = await deps.listProjects();
+    const focusEntry = deps.readFocus();
+    const focus = focusEntry?.focus;
+    const active = resolveProjectFromQuery(projects, args, focus);
+
+    const projectSummaries = projects.map((project) => ({
+      projectKey: project.key,
+      label: project.label,
+      repository: projectRepoSlug(project),
+      path: project.path,
+    }));
+
+    if (!active || !active.origin) {
+      return {
+        ok: true,
+        data: {
+          projects: projectSummaries,
+          focus: focus?.view === "factory" ? focus.factory : undefined,
+        },
+      };
+    }
+
+    const limit = Math.min(args.limit ?? MAX_LISTED_PRS, MAX_LISTED_PRS);
+    const [projection, policy, todos] = await Promise.all([
+      deps.readProject({
+        projectKey: active.key,
+        repository: active.origin.repository,
+        limit,
+        refresh: Boolean(args.refresh),
+      }),
+      deps.readPolicy(active.key),
+      (args.includeTodos !== false || args.includeBacklog !== false) && deps.listProjectTodos
+        ? deps.listProjectTodos(active.key, active.repositoryKey).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(active.key) : [];
+    const runByPr = new Map<number, FactoryRun>();
+    for (const run of runs) {
+      if (run.prNumber !== undefined && !runByPr.has(run.prNumber)) runByPr.set(run.prNumber, run);
+    }
+
+    const lanes: Record<string, Array<Record<string, unknown>>> = {
+      "Needs you": [],
+      "Agents working": [],
+      "Waiting": [],
+      "Intake": [],
+    };
+    for (const pr of projection.pullRequests.slice(0, limit)) {
+      const lane = laneForPr(pr);
+      const run = runByPr.get(pr.number);
+      lanes[lane]!.push({
+        number: pr.number,
+        title: pr.title,
+        url: pr.url,
+        draft: pr.draft,
+        headSha: pr.revision?.headOid,
+        baseSha: pr.revision?.baseOid,
+        checks: pr.activity?.checks,
+        review: pr.activity?.review,
+        managedReview: pr.localState?.managedReview,
+        openReviewFindings: pr.localState?.openReviewFindings,
+        agentRunning: pr.localState?.agentRunning ?? false,
+        linkedThreads: pr.localState?.threads ?? [],
+        conditionalMergeStatus: run?.conditionalMergeGate?.status,
+      });
+    }
+
+    const openTodos = todos.filter((t) => t.status === "open");
+    const decisionTodos = args.includeTodos === false
+      ? undefined
+      : openTodos
+          .filter((t) => t.action?.type !== "start_thread")
+          .slice(0, MAX_LISTED_TODOS)
+          .map((t) => ({
+            id: t.id,
+            kind: t.kind,
+            title: t.title,
+            detail: t.detail?.slice(0, 300),
+            actionType: t.action?.type,
+            instanceId: t.federationTarget?.scope === "remote" ? t.federationTarget.instanceId : undefined,
+          }));
+    const backlogTodos = args.includeBacklog === false
+      ? undefined
+      : openTodos
+          .filter((t) => t.action?.type === "start_thread")
+          .slice(0, MAX_LISTED_TODOS)
+          .map((t) => ({
+            id: t.id,
+            title: t.title,
+            detail: t.detail?.slice(0, 300),
+            instanceId: t.federationTarget?.scope === "remote" ? t.federationTarget.instanceId : undefined,
+          }));
+
+    return {
+      ok: true,
+      data: {
+        projects: projectSummaries,
+        activeProject: {
+          projectKey: active.key,
+          label: active.label,
+          repository: projectRepoSlug(active),
+          policyMode: policy.autopilot.mode,
+          alwaysHumanPaths: policy.seats.alwaysHuman,
+        },
+        pullRequestCount: projection.pullRequests.length,
+        truncated: projection.truncated,
+        lanes,
+        ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
+        ...(backlogTodos !== undefined ? { backlog: backlogTodos } : {}),
+        focus: focus?.view === "factory" ? focus.factory : undefined,
+      },
+    };
+  }
+
+  async function handleReadPrEvidence(args: ReadFactoryPrEvidenceToolArgs): Promise<PwrAgentFactoryResponse> {
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const built = await buildPrEvidencePayload(project, prNumber, args.refresh);
+    const { projection, pr, liveSnapshot, staleness } = built;
+    const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
+    const ciReceipts = (selected?.evidence.receipts ?? []).filter(
+      (receipt) => receipt.kind === "integration" || receipt.kind === "test",
+    );
+
+    return {
+      ok: true,
+      data: {
+        projectKey: project.key,
+        repository: built.repository,
+        pullRequest: {
+          number: prNumber,
+          title: pr?.title ?? built.run?.title ?? `Pull request #${prNumber}`,
+          url: pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`,
+          lifecycle: liveSnapshot?.lifecycle ?? pr?.lifecycle ?? "open",
+          draft: liveSnapshot?.draft ?? pr?.draft ?? false,
+          firstParty: pr?.firstParty ?? true,
+          headSha: built.headSha,
+          baseSha: built.baseSha,
+          mergeableState: liveSnapshot?.mergeableState ?? pr?.localState?.mergeable ?? built.run?.mergeableState,
+          author: pr?.activity?.author,
+        },
+        checks: {
+          rollup: pr?.activity?.checks ?? (selected?.evidence.ci === "passed" || selected?.evidence.ci === "failed" || selected?.evidence.ci === "pending" ? selected.evidence.ci : undefined),
+          evidenceCi: selected?.evidence.ci,
+          revisionState: selected?.evidence.revisionState,
+          contexts: ciReceipts.slice(0, 40),
+        },
+        change: selected?.change
+          ? {
+              additions: selected.change.additions,
+              deletions: selected.change.deletions,
+              changedFiles: selected.change.changedFiles,
+              visualProof: selected.change.visualProof,
+              truncated: selected.change.truncated,
+              files: selected.change.files.slice(0, MAX_LISTED_FILES),
+            }
+          : {
+              changedFiles: liveSnapshot?.changedFiles.length ?? 0,
+              files: (liveSnapshot?.changedFiles ?? []).slice(0, MAX_LISTED_FILES).map((path) => ({ path })),
+            },
+        alwaysHumanMatches: built.alwaysHumanMatches,
+        sensitivePaths: built.sensitivePaths,
+        reviews: {
+          githubDecision: liveSnapshot?.reviewDecision ?? pr?.activity?.review,
+          managedReview: pr?.localState?.managedReview,
+          openReviewBlockers: built.openBlockers,
+          coversCurrentHead: built.coversCurrentHead,
+          settledReviews: built.settledReviews,
+        },
+        reviewStaleness: staleness,
+        linkedThreads: built.linkedThreads,
+        autopilotRun: built.run
+          ? {
+              runId: built.run.id,
+              stage: built.run.stage,
+              status: built.run.status,
+              seats: built.run.seats,
+              conditionalMergeGate: built.run.conditionalMergeGate,
+            }
+          : undefined,
+      },
+    };
+  }
+
+  async function handleFocusItem(args: FocusFactoryItemToolArgs): Promise<PwrAgentFactoryResponse> {
+    const response = await deps.sendUiCommand({ kind: "focus_item", args });
+    if (!response) {
+      return {
+        ok: false,
+        error: {
+          code: "factory_not_open",
+          message: "The Factory window is not available. Ask the operator to open Factory.",
+        },
+      };
+    }
+    return response;
+  }
+
+  async function handleAssessPr(
+    args: AssessFactoryPrToolArgs,
+    caller?: { backend: string; threadId: string },
+  ): Promise<PwrAgentFactoryResponse> {
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const authority = await deps.resolveDecisionAuthority();
+    if (!authority) {
+      return {
+        ok: false,
+        error: {
+          code: "provider_unavailable",
+          message: "No decision provider (Jev or OpenAI) is ready to run factory_pr_review_v1. Configure one in Settings → AI Providers rather than scoring ad-hoc.",
+        },
+      };
+    }
+
+    const built = await buildPrEvidencePayload(project, prNumber, args.refresh);
+    if (!built.headSha || !built.baseSha) {
+      return {
+        ok: false,
+        error: {
+          code: "stale_head",
+          message: `Cannot run ${FACTORY_PR_PRESET} without confirmed full headSha and baseSha for PR #${prNumber}.`,
+        },
+      };
+    }
+
+    const selected = built.projection.selected?.kind === "observed" ? built.projection.selected : undefined;
+    const prUrl = built.pr?.url ?? `https://github.com/${built.repository}/pull/${prNumber}`;
+    const changedFilePaths: string[] = built.liveSnapshot?.changedFiles?.length
+      ? built.liveSnapshot.changedFiles
+      : (selected?.change?.files.map((f) => f.path) ?? []);
+    const evidenceItems: Array<{ kind: string; headSha: string; baseSha?: string; reference: string; observation: string }> = [];
+
+    const ciReceipts = (selected?.evidence.receipts ?? []).filter(
+      (receipt) => receipt.kind === "integration" || receipt.kind === "test",
+    );
+    if (selected?.evidence || ciReceipts.length > 0) {
+      const passed = ciReceipts.filter((c) => c.status === "current").length;
+      const failed = ciReceipts.filter((c) => c.status === "failed").length;
+      const pending = ciReceipts.filter((c) => c.status === "pending").length;
+      evidenceItems.push({
+        kind: "integration",
+        headSha: built.headSha,
+        baseSha: built.baseSha,
+        reference: `${prUrl}/checks`,
+        observation: `CI rollup=${built.pr?.activity?.checks ?? selected?.evidence.ci ?? "unknown"} (passed=${passed}, failed=${failed}, pending=${pending}).`,
+      });
+    }
+    for (const review of built.settledReviews.slice(0, 8)) {
+      if (review.headCommit !== built.headSha && review.fixedThroughCommit !== built.headSha) continue;
+      evidenceItems.push({
+        kind: "review",
+        headSha: built.headSha,
+        reference: `review:${review.id}`,
+        observation: `Independent review status=${review.status}, openFindings=${review.openFindings}.`,
+      });
+    }
+    for (const artifact of (built.run?.verification?.artifacts ?? []).slice(0, 8)) {
+      if (built.run?.verification?.headOid?.toLowerCase() !== built.headSha) continue;
+      evidenceItems.push({
+        kind: artifact.kind === "screenshot" || artifact.kind === "video" ? "ux" : "test",
+        headSha: built.headSha,
+        reference: artifact.reference || `artifact:${artifact.label}`,
+        observation: `${artifact.kind}: ${artifact.label}`,
+      });
+    }
+
+    const packet = {
+      pullRequest: prUrl,
+      headSha: built.headSha,
+      baseSha: built.baseSha,
+      outcome: (args.outcome ?? built.pr?.title ?? built.run?.title ?? `Pull request #${prNumber}`).slice(0, 4096),
+      change: `Changed files (${changedFilePaths.length}): ${changedFilePaths.slice(0, 40).join(", ") || "none listed"}. Review staleness: ${built.staleness.summary}`.slice(0, 4096),
+      evidence: evidenceItems.slice(0, MAX_EVIDENCE_ITEMS),
+    };
+    const problem = factoryEvidenceProblem(packet);
+    if (problem) {
+      return { ok: false, error: { code: "invalid_arguments", message: problem } };
+    }
+
+    const rawResponse = await deps.invokeFactoryAssessment(
+      caller ?? { backend: "codex", threadId: `factory-assess:${prNumber}` },
+      authority,
+      packet,
+    );
+    const answers = extractAssessmentAnswers(rawResponse);
+    const jevOverrides = mapFactoryPrAssessmentToJevOverrides(rawResponse);
+
+    const changeSummary = selected?.change ?? {
+      files: changedFilePaths.map((filePath) => ({ path: filePath, additions: 0, deletions: 0 })),
+      truncated: false,
+      additions: 0,
+      deletions: 0,
+      changedFiles: changedFilePaths.length,
+      visualProof: false,
+    };
+    const rollupPassed = built.pr?.activity?.checks === "passed";
+    const risk = landingRisk(changeSummary, selected?.evidence, rollupPassed, jevOverrides);
+    const seats = evaluateSeats({
+      policy: built.policy,
+      commitOid: built.headSha,
+      changedFiles: changedFilePaths,
+      band: risk.range.bands[1],
+      score: risk.range.high,
+      jevMissing: !jevOverrides,
+      sensitiveMatches: risk.sensitive,
+      approvals: built.liveSnapshot?.humanApprovals ?? built.run?.seats?.approvals ?? [],
+    });
+
+    if (built.run && deps.recordAssessedRisk) {
+      await deps.recordAssessedRisk({
+        projectKey: project.key,
+        runId: built.run.id,
+        commitOid: built.headSha,
+        projection: built.projection,
+        jevOverrides,
+      }).catch(() => undefined);
+    }
+
+    return {
+      ok: true,
+      data: {
+        preset: FACTORY_PR_PRESET,
+        provider: authority.provider,
+        model: authority.model,
+        repository: built.repository,
+        prNumber,
+        headSha: built.headSha,
+        baseSha: built.baseSha,
+        assessment: answers,
+        landingRisk: {
+          bandRange: risk.range.bands,
+          scoreRange: [risk.range.low, risk.range.high],
+          findings: risk.findings,
+          sensitive: risk.sensitive,
+        },
+        seats,
+        alwaysHumanMatches: built.alwaysHumanMatches,
+        reviewStaleness: built.staleness,
+      },
+    };
+  }
+
+  async function handlePreparePr(args: PrepareFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const { projection, repository, pr } = await loadPrProjection(project, prNumber, false);
+    const prUrl = pr?.url ?? `https://github.com/${repository}/pull/${prNumber}`;
+    const prompt = buildFollowUpPrompt({
+      repository,
+      prNumber,
+      prUrl,
+      instructions: args.instructions,
+      skills: args.skills,
+    });
+    const dispatched = await deps.dispatchFollowUp({
+      project,
+      repository,
+      prNumber,
+      prUrl,
+      prTitle: pr?.title,
+      headSha: pr?.revision?.headOid ?? (projection.selected?.kind === "observed" ? projection.selected.evidence.revision?.headOid : undefined),
+      prompt,
+      linkedThreads: pr?.localState?.threads ?? [],
+      createIsolatedWorktree: args.createIsolatedWorktree,
+    });
+
+    return {
+      ok: true,
+      data: {
+        dispatched: true,
+        repository,
+        prNumber,
+        prUrl,
+        headSha: pr?.revision?.headOid,
+        skills: (args.skills ?? []).map(formatSkillToken).filter(Boolean),
+        ...dispatched,
+      },
+    };
+  }
+
+  async function handleMergePr(args: MergeFactoryPrToolArgs): Promise<PwrAgentFactoryResponse> {
+    const focus = deps.readFocus()?.focus;
+    const projects = await deps.listProjects();
+    const project = resolveProjectFromQuery(projects, { repository: args.repository }, focus);
+
+    if (!project || !project.origin) {
+      // Run the focus gate first so missing focus reports focus_required cleanly.
+      const precheck = evaluateImmediateFactoryMergeGate({
+        args,
+        focus,
+        livePr: undefined,
+        guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
+      });
+      if (!precheck.allowed) {
+        return { ok: false, error: { code: precheck.code, message: precheck.reason } };
+      }
+      return { ok: false, error: { code: "not_found", message: `No registered Factory project matched ${args.repository}.` } };
+    }
+
+    // Fast focus check before any network read so un-focused / mismatched requests fail immediately.
+    const focusCheck = evaluateImmediateFactoryMergeGate({
+      args,
+      focus,
+      livePr: {
+        repository: args.repository,
+        prNumber: args.prNumber,
+        lifecycle: "open",
+        draft: false,
+        headSha: args.expectedHeadSha,
+        checksHeadOid: args.expectedHeadSha,
+        mergeableState: "clean",
+        checksState: "passed",
+        independentReviewCoversHead: true,
+        openReviewBlockers: 0,
+      },
+      guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
+    });
+    if (!focusCheck.allowed) {
+      return { ok: false, error: { code: focusCheck.code, message: focusCheck.reason } };
+    }
+
+    // Read fresh owner & forge evidence before merging.
+    const built = await buildPrEvidencePayload(project, args.prNumber, true);
+    const prUrl = built.pr?.url ?? `https://github.com/${built.repository}/pull/${args.prNumber}`;
+    const owningThread = built.linkedThreads[0] ? parseThreadUrl(built.linkedThreads[0].threadRef) : undefined;
+    const guards = await deps.readGuards({
+      projectKey: project.key,
+      repository: built.repository,
+      prUrl,
+      threadId: owningThread?.threadId,
+    });
+
+    // Re-read operator focus immediately before the final merge decision so focus changes
+    // during GitHub refresh cannot silently merge a PR that is no longer focused on screen.
+    const latestFocus = deps.readFocus()?.focus;
+    const selectedEvidence = built.projection.selected?.kind === "observed"
+      ? built.projection.selected.evidence
+      : undefined;
+    const selectedHead = selectedEvidence?.revision?.headOid?.toLowerCase();
+    const prHead = built.pr?.revision?.headOid?.toLowerCase();
+    const selectedEvidenceCi = selectedEvidence?.ci;
+    const mapEvidenceCi = (ci: typeof selectedEvidenceCi): "passed" | "failed" | "pending" | "absent" | "conflict" =>
+      ci === "passed" ? "passed"
+        : ci === "failed" ? "failed"
+          : ci === "pending" ? "pending"
+            : ci === "conflict" ? "conflict"
+              : "absent";
+
+    let checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined;
+    let checksHeadOid: string | undefined;
+    if (selectedEvidence && selectedHead && selectedHead === args.expectedHeadSha.trim().toLowerCase()) {
+      checksState = mapEvidenceCi(selectedEvidenceCi);
+      checksHeadOid = selectedHead;
+    } else if (built.pr?.activity?.checks && prHead) {
+      checksState = built.pr.activity.checks;
+      checksHeadOid = prHead;
+    } else if (selectedEvidence) {
+      checksState = mapEvidenceCi(selectedEvidenceCi);
+      checksHeadOid = selectedHead;
+    } else {
+      checksState = "absent";
+    }
+
+    const decision = evaluateImmediateFactoryMergeGate({
+      args,
+      focus: latestFocus,
+      livePr: {
+        repository: built.repository,
+        prNumber: args.prNumber,
+        lifecycle: built.liveSnapshot?.lifecycle ?? built.pr?.lifecycle ?? "open",
+        draft: built.liveSnapshot?.draft ?? built.pr?.draft ?? false,
+        headSha: built.headSha,
+        checksHeadOid,
+        mergeableState: (built.liveSnapshot?.mergeableState ?? built.pr?.localState?.mergeable ?? built.run?.mergeableState) as FactoryPrMergeableState | undefined,
+        checksState,
+        reviewDecision: built.liveSnapshot?.reviewDecision ?? built.pr?.activity?.review,
+        independentReviewCoversHead: built.coversCurrentHead,
+        openReviewBlockers: built.openBlockers,
+      },
+      guards,
+    });
+    if (!decision.allowed) {
+      return { ok: false, error: { code: decision.code, message: decision.reason } };
+    }
+
+    const merged = await deps.mergePullRequest({
+      projectKey: project.key,
+      repository: built.repository,
+      prNumber: decision.prNumber,
+      prUrl,
+      headOid: decision.headSha,
+      method: decision.method,
+    });
+    if (merged.queued) {
+      return {
+        ok: true,
+        data: {
+          merged: false,
+          queued: true,
+          repository: built.repository,
+          prNumber: decision.prNumber,
+          prUrl,
+          headSha: decision.headSha,
+          method: decision.method,
+          summary: merged.summary,
+        },
+      };
+    }
+    if (!merged.merged) {
+      return {
+        ok: false,
+        error: {
+          code: "policy_blocked",
+          message: merged.summary || `GitHub did not complete merge for PR #${decision.prNumber}.`,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        merged: true,
+        queued: false,
+        repository: built.repository,
+        prNumber: decision.prNumber,
+        prUrl,
+        headSha: decision.headSha,
+        method: decision.method,
+        summary: merged.summary,
+      },
+    };
+  }
+
+  async function handleScheduleMergeAfterReady(
+    args: ScheduleFactoryMergeAfterReadyToolArgs,
+  ): Promise<PwrAgentFactoryResponse> {
+    if (!deps.conditionalMerge) {
+      return {
+        ok: false,
+        error: {
+          code: "internal_error",
+          message: "Durable conditional merge coordinator requires an active Factory owner profile.",
+        },
+      };
+    }
+
+    const projects = await deps.listProjects();
+    const focus = deps.readFocus()?.focus;
+    const project = resolveProjectFromQuery(projects, args, focus);
+    if (!project || !project.origin) {
+      return { ok: false, error: { code: "not_found", message: "No registered Factory project with a GitHub origin was found." } };
+    }
+    const prNumber = args.prNumber ?? (focus?.view === "factory" ? focus.factory?.focusedPr?.number : undefined);
+    if (!prNumber) {
+      return { ok: false, error: { code: "focus_required", message: "Provide prNumber or focus a pull request in the Factory window." } };
+    }
+
+    const { projection, repository, pr } = await loadPrProjection(project, prNumber, false);
+    const currentHead = (
+      pr?.revision?.headOid
+      ?? (projection.selected?.kind === "observed" ? projection.selected.evidence.revision?.headOid : undefined)
+    )?.toLowerCase();
+    if (args.expectedHeadSha && currentHead && currentHead !== args.expectedHeadSha.toLowerCase()) {
+      return {
+        ok: false,
+        error: {
+          code: "stale_head",
+          message: `Pull request #${prNumber} head moved from ${args.expectedHeadSha.slice(0, 7)} to ${currentHead.slice(0, 7)}. Refresh before arming conditional merge.`,
+        },
+      };
+    }
+
+    const prUrl = pr?.url ?? `https://github.com/${repository}/pull/${prNumber}`;
+    const normalizedSkills = (args.skills ?? []).map(formatSkillToken).filter(Boolean);
+    const prompt = buildFollowUpPrompt({
+      repository,
+      prNumber,
+      prUrl,
+      instructions: args.instructions,
+      skills: normalizedSkills,
+    });
+    // Pre-read policy before dispatch so armGate has zero async readPolicy window after dispatch.
+    const policy = await deps.readPolicy(project.key);
+    const dispatched = await deps.dispatchFollowUp({
+      project,
+      repository,
+      prNumber,
+      prUrl,
+      prTitle: pr?.title,
+      headSha: currentHead,
+      prompt,
+      linkedThreads: pr?.localState?.threads ?? [],
+      createIsolatedWorktree: args.createIsolatedWorktree,
+    });
+
+    const { gate } = await deps.conditionalMerge.armGate({
+      projectKey: project.key,
+      repository,
+      repositoryId: projection.repository.id,
+      prNumber,
+      prUrl,
+      prTitle: pr?.title,
+      method: args.method ?? "squash",
+      requestedSkills: normalizedSkills,
+      instructions: args.instructions,
+      initialHeadOid: currentHead,
+      baseOid: pr?.revision?.baseOid,
+      threadRef: dispatched.threadRef,
+      threadBackend: dispatched.backend,
+      threadId: dispatched.threadId,
+      threadInstanceId: dispatched.instanceId,
+      turnId: dispatched.turnId,
+      queueEntryId: dispatched.queueEntryId,
+      policy,
+    });
+
+    return {
+      ok: true,
+      data: {
+        scheduled: true,
+        gateId: gate.id,
+        status: gate.status,
+        repository,
+        prNumber,
+        prUrl,
+        method: gate.method,
+        skills: normalizedSkills,
+        dispatch: dispatched,
+      },
+    };
+  }
+
+  return async (request: PwrAgentFactoryRequest): Promise<PwrAgentFactoryResponse> => {
+    try {
+      switch (request.operation) {
+        case "read_factory_state":
+          return await handleReadState(request.args);
+        case "read_factory_pr_evidence":
+          return await handleReadPrEvidence(request.args);
+        case "focus_factory_item":
+          return await handleFocusItem(request.args);
+        case "assess_factory_pr":
+          return await handleAssessPr(request.args, request.context?.caller);
+        case "prepare_factory_pr":
+          return await handlePreparePr(request.args);
+        case "merge_factory_pr":
+          return await handleMergePr(request.args);
+        case "schedule_factory_merge_after_ready":
+          return await handleScheduleMergeAfterReady(request.args);
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: "internal_error",
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  };
+}

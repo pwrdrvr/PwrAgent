@@ -63,6 +63,8 @@ type GithubMergeOptions = {
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
   checkStackOrder?: boolean;
+  /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
+  expectedHeadSha?: string;
   deadlineAt?: number;
   /** An explicit operator confirmation backed by a revision-bound Factory plan. */
   confirmedQueue?: {
@@ -413,6 +415,14 @@ export class GithubPrFetcher {
     }
     const checkedBase = checked?.base;
     const checkedHead = checked?.headSha;
+    const expectedHead = params.expectedHeadSha?.trim();
+    if (expectedHead && checkedHead && checkedHead.toLowerCase() !== expectedHead.toLowerCase()) {
+      throw new ForgeReadError(
+        "head_changed",
+        `Pull request #${reference.number} head moved from ${expectedHead.slice(0, 7)} to ${checkedHead.slice(0, 7)} before merge.`,
+      );
+    }
+    const matchHead = expectedHead || checkedHead;
     const label = `#${reference.number}`;
     if (params.confirmedQueue) {
       if (checked?.nativeStack) {
@@ -433,18 +443,18 @@ export class GithubPrFetcher {
     }
     // GitHub's own stacks merge only through its asynchronous merge, which
     // also takes a required merge queue.
-    if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, checked.headSha, checked.nativeStack);
+    if (checked?.nativeStack) return await this.mergeAsynchronously(reference, params, run, matchHead, checked.nativeStack);
     // A repository never seen with a queue merges exactly as before.
     const queueRepository = isMergeQueueRepository(reference.provider, reference.org, reference.repo);
     if (queueRepository) {
-      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, checkedHead);
+      const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
       if (queued) return queued;
     }
     await recheckDetachedMergeBase(checked, reference.number, this.githubGet(reference, run, signal));
     let output: { stdout: string; stderr?: string };
     try {
       output = await run(["pr", "merge", mergeTarget, `--${params.method}`,
-        ...(checkedHead ? ["--match-head-commit", checkedHead] : []),
+        ...(matchHead ? ["--match-head-commit", matchHead] : []),
       ], 60_000);
     } catch (error) {
       const err = error as { stderr?: string; message?: string; killed?: boolean };
@@ -456,7 +466,7 @@ export class GithubPrFetcher {
         const pull = await get(`/pulls/${reference.number}`) as GithubStackPull;
         // The order check passed at one base; a stack GitHub formed since may have retargeted it.
         if (checkedBase !== undefined) assertStackMergeBaseUnchanged(checkedBase, pull?.base?.ref);
-        if (checkedHead && checkedHead !== pull?.head?.sha) {
+        if (matchHead && pull?.head?.sha && matchHead.toLowerCase() !== pull.head.sha.toLowerCase()) {
           throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
         }
         // Learned from the refusal: read the whole stack, so the decision and
@@ -466,12 +476,12 @@ export class GithubPrFetcher {
           repository: { provider: "github", host: reference.provider, owner: reference.org, repo: reference.repo },
           ...(params.mergeOpenLayersBelow ? { mergeOpenLayersBelow: params.mergeOpenLayersBelow } : {}),
         });
-        return await this.mergeAsynchronously(reference, params, run, pull?.head?.sha, stack);
+        return await this.mergeAsynchronously(reference, params, run, matchHead ?? pull?.head?.sha, stack);
       }
       // Refused for want of the queue: learn the repository and queue it.
       if (!queueRepository && mentionsMergeQueue(detail)) {
         noteMergeQueueRepository(reference.provider, reference.org, reference.repo);
-        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, checkedHead);
+        const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, matchHead);
         if (queued) return queued;
       }
       return await this.reportFailedMerge(reference, params, error, "gh pr merge failed", `gh pr merge did not finish ${label} within 60 seconds`);

@@ -54,12 +54,20 @@ describe("PwrAgent task monitor agent tools", () => {
     // 104 with decisions_batch_results and decisions_batch_cancel,
     // 105 with schedule_follow_up, 106 with agent_memory, 107 with list_stacks, 110 with local stack operations.
     // 111 with publish_stack_layer, 112 with notify_operator, 113 with create_pull_request_stack,
-    // 115 with list_thread_terminals and read_terminal_output.
-    expect(dynamicTools).toHaveLength(115);
+    // 115 with list_thread_terminals and read_terminal_output,
+    // 122 with the seven Factory co-pilot tools.
+    expect(dynamicTools).toHaveLength(122);
     for (const name of [
       "agent_memory",
       "list_thread_terminals",
       "read_terminal_output",
+      "read_factory_state",
+      "read_factory_pr_evidence",
+      "focus_factory_item",
+      "assess_factory_pr",
+      "prepare_factory_pr",
+      "merge_factory_pr",
+      "schedule_factory_merge_after_ready",
       "scan_thread_maintenance",
       "apply_thread_maintenance",
       "open_thread_maintenance",

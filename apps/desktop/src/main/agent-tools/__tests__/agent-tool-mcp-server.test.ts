@@ -392,6 +392,9 @@ describe("AgentToolMcpServer", () => {
         "scan_thread_maintenance",
         "decisions_list",
         "decisions_batch_results",
+        "read_factory_state",
+        "read_factory_pr_evidence",
+        "assess_factory_pr",
       ].sort();
       expect(tools.filter((tool) => tool.annotations?.readOnlyHint).map((tool) => tool.name).sort()).toEqual(readOnlyNames);
       // Every advertised tool has an explicit classification, including mixed tools

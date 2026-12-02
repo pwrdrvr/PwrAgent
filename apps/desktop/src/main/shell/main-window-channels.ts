@@ -120,6 +120,7 @@ export function mainWindowEventChannels(
  * a custom worktree base directory).
  */
 export const FACTORY_WINDOW_EVENT_CHANNELS = [
+  AGENT_EVENT_CHANNEL,
   APPEARANCE_CHANGED_EVENT_CHANNEL,
   THREAD_TODOS_CHANGED_EVENT_CHANNEL,
   SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,

@@ -30,8 +30,9 @@ Search when the user wants to:
 - Manage PwrAgent MCP connections and app access; inspect what connections a thread received.
 - Discover or invoke live tools from this thread's selected MCP connections, including tools added after registration. Use search_mcp_tools and call_mcp_tool.
 - Read or navigate the Star Map, locate thread cards or project clouds, highlight threads, change the map lens or filters.
+- Inspect or drive Factory PRs, review staleness, factory_pr_review_v1 risk assessment, skills dispatch, and gated/conditional merges.
 - List or read output from the current thread's integrated terminals.
-- Retrieve exact output preserved by Token Miser, including searching, reading lines, or reading grouped results.
+- Retrieve exact output preserved by Token Miser (search, read lines, or grouped results).
 Use a short action query, or exact tool names. Each exact tool name is always returned. Search separately for unrelated tasks. Otherwise returns up to 3 matching tools (maximum 5), within an 8,000-character budget; a single larger definition stays complete. No match means the catalog lacks a matching capability. Follow returned instructions and permissions. Search performs no action.
 In Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})). Emit the returned string directly so schemas stay intact. Then call the returned codeModeName on tools with arguments matching inputSchema. Deferred tools remain callable. Prefer a bulk tool when available; otherwise batch repeated calls in one cell and print compact aggregate results. Respect noMatchReason; do not invent tool names.`;
 
@@ -113,6 +114,13 @@ const SEARCH_ALIASES: Record<string, string> = {
   decisions_delete: "decision decisions remove retire",
   decisions_batch_results: "decision decisions batch results answers read page progress status background failed skipped",
   decisions_batch_cancel: "decision decisions batch cancel stop abort background",
+  read_factory_state: "factory board lanes projects todos backlog pr pull requests queue status",
+  read_factory_pr_evidence: "factory pr evidence checks ci reviews staleness logic diff rebase docs tests federated thread",
+  focus_factory_item: "factory window focus show open switch project mode board prepare todos walkthrough policy pr drawer next item queue",
+  assess_factory_pr: "factory pr assess risk evaluate decision model factory_pr_review_v1 jev impact regression evidence coverage",
+  prepare_factory_pr: "factory pr prepare follow up instructions skills mbt scaling audit dispatch thread worktree",
+  merge_factory_pr: "factory pr merge land squash rebase focused head sha immediate",
+  schedule_factory_merge_after_ready: "factory pr conditional merge schedule after ready skills mbt scaling ci green review",
 };
 
 const STOP_WORDS = new Set(["a", "an", "and", "can", "for", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "please", "the", "to", "use", "want", "with"]);
@@ -322,6 +330,13 @@ export const VOICE_MANAGER_EAGER_TOOLS: ReadonlySet<string> = new Set([
   "create_instance_thread",
   "get_thread_status",
   "read_thread",
+  "read_factory_state",
+  "read_factory_pr_evidence",
+  "focus_factory_item",
+  "assess_factory_pr",
+  "prepare_factory_pr",
+  "merge_factory_pr",
+  "schedule_factory_merge_after_ready",
 ]);
 
 /** Messaging surface tools plus the most-called PwrAgent tools in the default profile's logs. */

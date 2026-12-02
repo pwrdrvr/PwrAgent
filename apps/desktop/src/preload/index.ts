@@ -151,7 +151,8 @@ import {
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
-  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -2936,6 +2937,24 @@ const desktopApi = Object.freeze({
   openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
+  onFactoryUiCommand: (
+    callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand,
+    ): void => {
+      callback(command);
+    };
+    ipcRenderer.on(FACTORY_UI_COMMAND_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(FACTORY_UI_COMMAND_CHANNEL, listener);
+    };
+  },
+  reportFactoryUiCommandResult: async (
+    result: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommandResult,
+  ): Promise<void> =>
+    await ipcRenderer.invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, result),
   readThreadFamilyPricing: async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> =>
     await ipcRenderer.invoke(THREAD_FAMILY_PRICING_READ_CHANNEL, request),
   analyzeUsageActivity: async (request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> =>

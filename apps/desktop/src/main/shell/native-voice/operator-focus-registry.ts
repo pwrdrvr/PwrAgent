@@ -1,6 +1,7 @@
 import type { WebContents } from "electron";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { OPERATOR_FOCUS_VIEWS, type OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
+import { isOperatorFocusFactory } from "@pwragent/shared/contracts/factory-tools";
+import { OPERATOR_FOCUS_VIEWS, type OperatorFocusFactory, type OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 
 /**
  * Latest published operator focus, per local main window.
@@ -10,10 +11,11 @@ import { OPERATOR_FOCUS_VIEWS, type OperatorFocusSnapshot } from "@pwragent/shar
  * window republishes when it gains focus, so the answer tracks the window the
  * operator last used rather than the one that changed last in the background.
  */
-type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
+type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number; seq: number };
 
 const entries = new Map<number, Entry>();
 const observers = new Set<(entry: Entry) => void>();
+let publishSeq = 0;
 
 /** Observe selection acknowledgements without polling or persisting UI state. */
 export function observeOperatorFocus(observer: (entry: Entry) => void): () => void {
@@ -29,7 +31,12 @@ export function publishOperatorFocus(params: {
   if (params.webContents.isDestroyed()) return;
   const id = params.webContents.id;
   if (!entries.has(id)) params.webContents.once("destroyed", () => { entries.delete(id); });
-  const entry = { focus: copyOperatorFocus(params.focus), webContents: params.webContents, receivedAt: params.now ?? Date.now() };
+  const entry = {
+    focus: copyOperatorFocus(params.focus),
+    webContents: params.webContents,
+    receivedAt: params.now ?? Date.now(),
+    seq: ++publishSeq,
+  };
   entries.set(id, entry);
   for (const observer of observers) observer(entry);
 }
@@ -44,16 +51,49 @@ export function currentOperatorFocusWebContents(): WebContents | undefined {
   return latestOperatorFocusEntry()?.webContents;
 }
 
-function latestOperatorFocusEntry(): Entry | undefined {
+/** Latest main-window (non-Factory) focus target, so `open_thread` never targets the Factory window. */
+export function currentLocalMainOperatorFocusWebContents(): WebContents | undefined {
+  return latestOperatorFocusEntry((entry) => entry.focus.view !== "factory")?.webContents;
+}
+
+function latestOperatorFocusEntry(predicate?: (entry: Entry) => boolean): Entry | undefined {
   let latest: Entry | undefined;
   for (const [id, entry] of entries) {
     if (entry.webContents.isDestroyed()) {
       entries.delete(id);
       continue;
     }
-    if (!latest || entry.receivedAt > latest.receivedAt) latest = entry;
+    if (predicate && !predicate(entry)) continue;
+    if (
+      !latest
+      || entry.receivedAt > latest.receivedAt
+      || (entry.receivedAt === latest.receivedAt && entry.seq > latest.seq)
+    ) {
+      latest = entry;
+    }
   }
   return latest;
+}
+
+function copyFocusFactory(factory: OperatorFocusFactory): OperatorFocusFactory {
+  return {
+    mode: factory.mode,
+    ...(factory.projectKey !== undefined ? { projectKey: factory.projectKey } : {}),
+    ...(factory.repository !== undefined ? { repository: factory.repository } : {}),
+    ...(factory.focusedTodoId !== undefined ? { focusedTodoId: factory.focusedTodoId } : {}),
+    ...(factory.queuePrNumbers !== undefined ? { queuePrNumbers: [...factory.queuePrNumbers] } : {}),
+    ...(factory.focusedPr
+      ? {
+          focusedPr: {
+            number: factory.focusedPr.number,
+            ...(factory.focusedPr.url !== undefined ? { url: factory.focusedPr.url } : {}),
+            ...(factory.focusedPr.headSha !== undefined ? { headSha: factory.focusedPr.headSha } : {}),
+            ...(factory.focusedPr.baseSha !== undefined ? { baseSha: factory.focusedPr.baseSha } : {}),
+            ...(factory.focusedPr.title !== undefined ? { title: factory.focusedPr.title } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 /**
@@ -76,6 +116,7 @@ function copyOperatorFocus(focus: OperatorFocusSnapshot): OperatorFocusSnapshot 
           ]),
         }
       : {}),
+    ...(focus.factory ? { factory: copyFocusFactory(focus.factory) } : {}),
   };
 }
 
@@ -99,7 +140,13 @@ export function isOperatorFocusSnapshot(value: unknown): value is OperatorFocusS
   const focus = value as Record<string, unknown>;
   if (!OPERATOR_FOCUS_VIEWS.includes(focus.view as OperatorFocusSnapshot["view"])) return false;
   if (focus.lens !== undefined && !boundedString(focus.lens)) return false;
-  return (focus.thread === undefined || isFocusThread(focus.thread))
+  if (focus.view === "factory") {
+    return focus.thread === undefined
+      && focus.launchpad === undefined
+      && isOperatorFocusFactory(focus.factory);
+  }
+  return focus.factory === undefined
+    && (focus.thread === undefined || isFocusThread(focus.thread))
     && (focus.launchpad === undefined || isFocusLaunchpad(focus.launchpad));
 }
 

@@ -3191,3 +3191,207 @@ it("scopes board rows to the active project so switching projects never bleeds t
   expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
   expect(screen.getByText("All clear in Project to-dos")).toBeVisible();
 });
+
+it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode changes, and handles focus_factory_item commands before resolving", async () => {
+  const publishOperatorFocus = vi.fn(async () => {});
+  const reportFactoryUiCommandResult = vi.fn(async () => {});
+  const callOrder: string[] = [];
+  publishOperatorFocus.mockImplementation(async () => {
+    callOrder.push("publishOperatorFocus");
+  });
+  reportFactoryUiCommandResult.mockImplementation(async () => {
+    callOrder.push("reportFactoryUiCommandResult");
+  });
+
+  let commandHandler: ((command: unknown) => void) | undefined;
+  const openVoiceManager = vi.fn(async () => ({ status: "ready", threadId: "voice-manager-1", created: false }));
+
+  const inventory = list(2);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventory),
+    publishOperatorFocus,
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+    nativeVoiceCapability: vi.fn(async () => ({ supported: true, platform: "darwin" })),
+    openVoiceManager,
+    startNativeVoice: vi.fn(async () => ({ sessionId: "s-1" })),
+    stopNativeVoice: vi.fn(async () => ({})),
+    sendNativeVoiceText: vi.fn(async () => ({})),
+    sendNativeVoiceAudio: vi.fn(async () => ({})),
+    onNativeVoiceEvent: vi.fn(() => () => {}),
+    onAgentEvent: vi.fn(() => () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  // DirectorVoiceButton is mounted in the Factory titlebar.
+  expect(screen.getByRole("button", { name: /director voice/i })).toBeVisible();
+
+  // Initial Factory focus snapshot was published with view="factory".
+  await waitFor(() => {
+    expect(publishOperatorFocus).toHaveBeenCalledWith(expect.objectContaining({
+      view: "factory",
+      factory: expect.objectContaining({
+        projectKey: aster.key,
+        repository: "northwind-labs/Aster",
+        mode: "board",
+      }),
+    }));
+  });
+
+  // Drive FactoryWindow via focus_item to open PR #2 and check order:
+  // publishOperatorFocus MUST happen before reportFactoryUiCommandResult!
+  callOrder.length = 0;
+  expect(commandHandler).toBeDefined();
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-pr-2",
+      kind: "focus_item",
+      args: { prNumber: 2 },
+    });
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-pr-2",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({
+              mode: "board",
+              focusedPr: expect.objectContaining({ number: 2 }),
+            }),
+          }),
+        }),
+      }),
+    }));
+  });
+  expect(callOrder.indexOf("publishOperatorFocus")).toBeGreaterThanOrEqual(0);
+  expect(callOrder.indexOf("publishOperatorFocus")).toBeLessThan(callOrder.indexOf("reportFactoryUiCommandResult"));
+
+  // Drive mode switch to "todos".
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-todos",
+      kind: "focus_item",
+      args: { mode: "todos" },
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-todos",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({ mode: "todos" }),
+          }),
+        }),
+      }),
+    }));
+  });
+});
+
+it("queues cold-open focus_factory_item commands arriving before listFactoryProjects resolves and answers not_found when no projects exist", async () => {
+  let resolveProjects!: (projects: Array<typeof aster>) => void;
+  const projectsPromise = new Promise<Array<typeof aster>>((resolve) => { resolveProjects = resolve; });
+  const reportFactoryUiCommandResult = vi.fn(async () => {});
+  let commandHandler: ((command: unknown) => void) | undefined;
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: () => projectsPromise,
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(2)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  expect(commandHandler).toBeDefined();
+
+  // Command arrives during cold open while projects are still loading -> must be queued, not dropped!
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      args: { mode: "policy" },
+    });
+    await Promise.resolve();
+  });
+  expect(reportFactoryUiCommandResult).not.toHaveBeenCalled();
+
+  // Projects finish loading -> FactoryBoard mounts and drains the queued command immediately!
+  await act(async () => {
+    resolveProjects([aster]);
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({ mode: "policy" }),
+          }),
+        }),
+      }),
+    }));
+  });
+
+  // Clean up and verify empty projects list answers not_found immediately instead of hanging.
+  cleanup();
+  reportFactoryUiCommandResult.mockClear();
+  commandHandler = undefined;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(0)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  await waitFor(() => expect(screen.getByText(/Add a project/i)).toBeVisible());
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      args: { prNumber: 1 },
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: false,
+        error: expect.objectContaining({ code: "not_found" }),
+      }),
+    }));
+  });
+});

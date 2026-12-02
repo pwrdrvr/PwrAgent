@@ -1614,6 +1614,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
   openFactoryThread?: (reference: string) => Promise<void>;
+  onFactoryUiCommand?: (
+    callback: (command: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommand) => void,
+  ) => () => void;
+  reportFactoryUiCommandResult?: (
+    result: import("@pwragent/shared/contracts/factory-tools").FactoryUiCommandResult,
+  ) => Promise<void>;
   readResourceCheckouts?: () => Promise<ResourceCheckoutsSnapshot>;
   /** Marker event; re-read with `readResourceCheckouts`. */
   onResourceCheckoutsChanged?: (

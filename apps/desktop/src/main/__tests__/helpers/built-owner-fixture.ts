@@ -122,7 +122,7 @@ export async function buildOwnerFixture(
         export const readMessagingInstallTarget = () => undefined, getCurrentQuitBlockers = () => ({ count: 0 });
         export const subscribeAppUpdateNotices = () => () => {};
         export const downloadAppUpdate = () => {}, cancelAppUpdateDownload = () => ({ canceled: false });
-        export const sendStarMapCommand = () => {}, readStarMapView = () => {}, readOperatorFocus = () => {};
+        export const sendStarMapCommand = () => {}, readStarMapView = () => {}, readOperatorFocus = () => {}, sendFactoryUiCommand = async () => undefined;
         export const integratedTerminalOutputSource = () => undefined;`, loader: "js" }));
       builder.onResolve({ filter: /acp-instance-discovery$/ }, () => ({ path: "acp", namespace: "no-installed-agents" }));
       builder.onLoad({ filter: /.*/, namespace: "no-installed-agents" }, () => ({ contents: "export const discoverLocalAcpAgentRecords = async () => [];", loader: "js" }));
