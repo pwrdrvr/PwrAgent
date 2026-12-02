@@ -1,4 +1,5 @@
-import { memo, useId, useState } from "react";
+import { memo, useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import type { ComponentProps } from "react";
 import {
   hasReasoningEntryText,
   summarizeReasoningPreview,
@@ -7,15 +8,35 @@ import type { AppServerThreadReasoningEntry } from "@pwragent/shared/contracts/n
 import type { DesktopApi } from "../../lib/desktop-api";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { useTranscriptReasoningBody } from "../../lib/useTranscriptReasoningBody";
+import { ThreadMarkdown } from "./ThreadMarkdown";
+import {
+  REASONING_LIVE_TAIL_MAX_CHARS,
+  createReasoningFenceScan,
+  joinReasoningParts,
+  selectReasoningLiveTail,
+} from "./reasoning-text";
 
 export { summarizeReasoningPreview };
 
+type ThreadMarkdownProps = ComponentProps<typeof ThreadMarkdown>;
+
 type TranscriptReasoningProps = {
+  applications?: ThreadMarkdownProps["applications"];
+  desktopApi?: Pick<DesktopApi, "readThread"> & ThreadMarkdownProps["desktopApi"];
   entry: AppServerThreadReasoningEntry;
-  defaultExpanded?: boolean;
-  desktopApi?: Pick<DesktopApi, "readThread">;
+  /** Controlled expansion, keyed by entry id so it survives remounts. */
+  expanded?: boolean;
+  fileViewerContext?: ThreadMarkdownProps["fileViewerContext"];
   instanceId?: string;
+  onExpandedChange?: (entryId: string, expanded: boolean) => void;
+  skills?: ThreadMarkdownProps["skills"];
+  threadLinkSource?: ThreadMarkdownProps["threadLinkSource"];
 };
+
+type ReasoningMarkdownContext = Omit<ThreadMarkdownProps, "text" | "variant" | "className">;
+
+/** Within this many pixels of the bottom counts as following the live edge. */
+const LIVE_EDGE_PX = 8;
 
 function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
   if (entry.status === "in_progress") {
@@ -27,14 +48,57 @@ function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
   return "Thought";
 }
 
+/**
+ * Keeps a scroll box pinned to its bottom while `following`, until the
+ * reader scrolls up; scrolling back to the bottom resumes following.
+ * `scrolledUp` re-renders only when the reader leaves or regains the bottom.
+ */
+function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
+  const ref = useRef<T>(null);
+  const atLiveEdgeRef = useRef(true);
+  const followedElementRef = useRef<T | null>(null);
+  // The box the reader scrolled up in; a box mounted in its place is not.
+  const [scrolledUpIn, setScrolledUpIn] = useState<T | null>(null);
+  const onScroll = useCallback(() => {
+    const element = ref.current;
+    if (!element) {
+      return;
+    }
+    atLiveEdgeRef.current =
+      element.scrollHeight - element.scrollTop - element.clientHeight <= LIVE_EDGE_PX;
+    setScrolledUpIn(atLiveEdgeRef.current ? null : element);
+  }, []);
+  // No dependency list: every streamed delta re-renders this component, and
+  // each render must land on the new bottom before paint.
+  useLayoutEffect(() => {
+    const element = ref.current;
+    // A box mounted again (collapse after expand) opens at its top; a
+    // scroll-up in the box it replaced must not keep it from following.
+    if (element !== followedElementRef.current) {
+      followedElementRef.current = element;
+      atLiveEdgeRef.current = true;
+    }
+    if (following && element && atLiveEdgeRef.current) {
+      element.scrollTop = element.scrollHeight;
+    }
+  });
+  return { ref, onScroll, scrolledUp: scrolledUpIn !== null && scrolledUpIn === ref.current };
+}
+
 export const TranscriptReasoning = memo(function TranscriptReasoning({
-  entry: rawEntry,
-  defaultExpanded = false,
+  applications,
   desktopApi,
+  entry: rawEntry,
+  expanded: controlledExpanded,
+  fileViewerContext,
   instanceId,
+  onExpandedChange,
+  skills,
+  threadLinkSource,
 }: TranscriptReasoningProps) {
   const bodyId = useId();
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const expanded = controlledExpanded ?? uncontrolledExpanded;
   const reasoningBody = useTranscriptReasoningBody({
     entry: rawEntry,
     expanded,
@@ -44,17 +108,47 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
   const entry = reasoningBody.entry;
   const hasText = hasReasoningEntryText(entry);
   const isInProgress = entry.status === "in_progress";
+  const [fenceScan] = useState(createReasoningFenceScan);
+  const latestTail = isInProgress && !expanded && hasText
+    ? selectReasoningLiveTail(entry, REASONING_LIVE_TAIL_MAX_CHARS, fenceScan)
+    : "";
+  const live = useFollowLiveEdge<HTMLDivElement>(latestTail.length > 0);
+  const body = useFollowLiveEdge<HTMLDivElement>(isInProgress && expanded);
+  // Each delta re-cuts the tail and drops text from its top. While the
+  // reader is scrolled up in the live box, keep the text they are reading;
+  // back at the bottom, the box shows the latest tail again.
+  const shownTailRef = useRef("");
+  const liveTail = live.scrolledUp && latestTail && shownTailRef.current
+    ? shownTailRef.current
+    : latestTail;
+  useLayoutEffect(() => {
+    shownTailRef.current = liveTail;
+  });
 
   if (!hasText && !isInProgress) {
     return null;
   }
 
+  const toggle = () => {
+    if (controlledExpanded !== undefined && onExpandedChange) {
+      onExpandedChange(rawEntry.id, !expanded);
+      return;
+    }
+    setUncontrolledExpanded(!expanded);
+  };
+  const markdownContext: ReasoningMarkdownContext = {
+    applications,
+    desktopApi,
+    fileViewerContext,
+    skills,
+    threadLinkSource,
+  };
   const heading = formatReasoningHeading(entry);
-  const preview = !expanded ? summarizeReasoningPreview(entry) : undefined;
-  const summaryParts =
-    expanded && hasText ? entry.summary.filter((part) => /\S/.test(part)) : [];
-  const contentParts =
-    expanded && hasText ? entry.content.filter((part) => /\S/.test(part)) : [];
+  // A live tail replaces the one-line preview; a deferred in-progress body
+  // with no streamed text still falls back to the preview.
+  const preview = !expanded && !liveTail ? summarizeReasoningPreview(entry) : undefined;
+  const summaryMarkdown = expanded && hasText ? joinReasoningParts(entry.summary) : "";
+  const contentMarkdown = expanded && hasText ? joinReasoningParts(entry.content) : "";
 
   return (
     <aside
@@ -69,7 +163,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
             className="transcript-reasoning__toggle"
             aria-controls={bodyId}
             aria-expanded={expanded}
-            onClick={() => setExpanded((current) => !current)}
+            onClick={toggle}
           >
             <span className="transcript-activity__chevron" aria-hidden="true" />
             <span className="transcript-reasoning__label">{heading}</span>
@@ -84,8 +178,26 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
         )}
       </header>
 
+      {liveTail ? (
+        <div
+          ref={live.ref}
+          aria-label="Latest thinking"
+          className="transcript-reasoning__live"
+          role="region"
+          tabIndex={0}
+          onScroll={live.onScroll}
+        >
+          <ThreadMarkdown {...markdownContext} text={liveTail} variant="summary" />
+        </div>
+      ) : null}
+
       {expanded && hasText ? (
-        <div id={bodyId} className="transcript-reasoning__body">
+        <div
+          ref={body.ref}
+          id={bodyId}
+          className="transcript-reasoning__body"
+          onScroll={body.onScroll}
+        >
           {reasoningBody.error ? (
             <div className="transcript-reasoning__status" role="alert">
               <span>{reasoningBody.error}</span>
@@ -109,23 +221,21 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
             </p>
           ) : (
             <>
-              {summaryParts.length > 0 ? (
-                <div className="transcript-reasoning__section">
-                  {summaryParts.map((part, index) => (
-                    <p key={`summary-${index}`} className="transcript-reasoning__paragraph">
-                      {part}
-                    </p>
-                  ))}
-                </div>
+              {summaryMarkdown ? (
+                <ThreadMarkdown
+                  {...markdownContext}
+                  className="transcript-reasoning__section"
+                  text={summaryMarkdown}
+                  variant="summary"
+                />
               ) : null}
-              {contentParts.length > 0 ? (
-                <div className="transcript-reasoning__section transcript-reasoning__section--raw">
-                  {contentParts.map((part, index) => (
-                    <p key={`content-${index}`} className="transcript-reasoning__paragraph">
-                      {part}
-                    </p>
-                  ))}
-                </div>
+              {contentMarkdown ? (
+                <ThreadMarkdown
+                  {...markdownContext}
+                  className="transcript-reasoning__section transcript-reasoning__section--raw"
+                  text={contentMarkdown}
+                  variant="summary"
+                />
               ) : null}
             </>
           )}

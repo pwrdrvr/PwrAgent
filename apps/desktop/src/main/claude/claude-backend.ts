@@ -63,7 +63,7 @@ import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
-import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
+import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
 import { ClaudeGatewaySignInSession, claudeUserSettingsPath, normalizeClaudeGatewayUrl, restoreClaudeGatewaySettingFile, writeClaudeGatewaySetting, type ClaudeGatewaySpawn } from "./claude-gateway";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
@@ -1773,6 +1773,11 @@ export class ClaudeBackend {
         allowDangerouslySkipPermissions: true,
         model: config.wireModel,
         ...(config.effort ? { effort: config.effort } : {}),
+        // Newer models default thinking display to "omitted": blocks arrive
+        // with no text and the transcript shows an empty "Thinking…". Ask
+        // for summaries, which bill the same. Only the display is set, so
+        // Claude Code still chooses whether and how much to think.
+        ...(supportsClaudeThinkingDisplay(version) ? { extraArgs: { "thinking-display": "summarized" } } : {}),
         abortController: controller,
         stderr: (data) => { current.stderr = (current.stderr + data).slice(-MAX_TURN_STDERR_LENGTH); },
         ...(initializeMcp ? { mcpServers: config.mcpServers, mcpServersDelivery: "initialize" } : {}),

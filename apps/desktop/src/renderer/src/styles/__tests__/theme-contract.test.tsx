@@ -791,6 +791,10 @@ describe("Tangerine Terminal theme contract", () => {
       // Live run strip row height — defined on `.live-strip`, not `:root`.
       // The four-row scroll cap is derived from it, so the two cannot drift.
       "live-strip-row-h",
+      // Thought panel line height — defined on the reasoning live box and
+      // body, not `:root`. The live box's four-line cap is derived from it,
+      // so the two cannot drift. Layout, not theme.
+      "transcript-reasoning-line-height",
       // Transcript pinned headers and fitted command panes — defined on
       // `.transcript-list__items` and the command card's panes, not `:root`.
       // The step each open disclosure level adds to the pinned stack, and

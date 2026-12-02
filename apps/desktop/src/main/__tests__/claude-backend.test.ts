@@ -2190,7 +2190,9 @@ describe("Claude SDK backend", () => {
       settingSources: ["user", "project", "local"],
       permissionMode: "default",
       includePartialMessages: true,
+      extraArgs: { "thinking-display": "summarized" },
     });
+    expect(f.queries[0]).not.toHaveProperty("thinking");
     const {
       PWRAGENT_BACKEND: queryBackend,
       PWRAGENT_THREAD_ID: queryThreadId,
@@ -2218,6 +2220,22 @@ describe("Claude SDK backend", () => {
     expect(f.queries[1].resume).toBe("5a85c1ad-85c1-4930-ae19-50f721ad13dd");
     expect(f.queries[1]).not.toHaveProperty("sessionId");
     expect(f.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks for thinking summaries only from a CLI that accepts the flag", async () => {
+    // An older CLI rejects `--thinking-display` as an unknown option, which
+    // would fail every turn.
+    const f = await fixture();
+    for (const version of ["2.1.320", undefined]) {
+      const backend = f.openBackend({
+        ...f.backendOptions,
+        inspectInstallation: async () => ({ executable: "/fixture/claude", version, authStatus: "signed-in" as const }),
+      });
+      const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }] });
+      await f.waitForTurn();
+      expect(f.queries.at(-1)).not.toHaveProperty("extraArgs");
+    }
   });
 
   it("does not start a query when no usable binary exists or the selected CLI is logged out", async () => {

@@ -30,7 +30,7 @@ describe("Codex PRD 02 transcript item renderers", () => {
     expect(screen.getByText("Checking pending-request-response.ts mappings.")).toBeTruthy();
   });
 
-  it("shows the latest thought line as a live ephemeral preview while thinking is in progress", () => {
+  it("streams an in-progress thought into a live markdown box instead of a one-line preview", () => {
     render(
       <TranscriptReasoning
         entry={{
@@ -39,7 +39,7 @@ describe("Codex PRD 02 transcript item renderers", () => {
           status: "in_progress",
           summary: [],
           content: [
-            "Preparing a concise comparison of keel designs.\n\nChecking catamaran hulls and daggerboards.",
+            "Preparing a concise comparison of keel designs.\n\nChecking **catamaran** hulls and daggerboards.\n\n",
           ],
         }}
       />,
@@ -47,8 +47,185 @@ describe("Codex PRD 02 transcript item renderers", () => {
 
     const toggle = screen.getByRole("button", { name: /Thinking…/i });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.textContent).toContain("Checking catamaran hulls and daggerboards.");
-    expect(toggle.textContent).not.toContain("Preparing a concise comparison");
+    expect(toggle.textContent).toBe("Thinking…");
+    const live = screen.getByRole("region", { name: "Latest thinking" });
+    const paragraphs = [...live.querySelectorAll("p")].map((paragraph) => paragraph.textContent);
+    expect(paragraphs).toEqual([
+      "Preparing a concise comparison of keel designs.",
+      "Checking catamaran hulls and daggerboards.",
+    ]);
+    expect(live.querySelector("strong")?.textContent).toBe("catamaran");
+
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
+  });
+
+  it("keeps the live box on its newest line until the reader scrolls up, and resumes at the bottom", () => {
+    const scrollTops = new WeakMap<Element, number>();
+    const scrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return scrollTops.get(this) ?? 0;
+      });
+    const setScrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "set")
+      .mockImplementation(function (this: HTMLElement, value: number) {
+        scrollTops.set(this, value);
+      });
+    let height = 300;
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => height);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(() => 80);
+    try {
+      const entry = (text: string) => ({
+        type: "reasoning" as const,
+        id: "reason-live-follow",
+        status: "in_progress" as const,
+        summary: [],
+        content: [text],
+      });
+      const view = render(<TranscriptReasoning entry={entry("One.")} />);
+      const live = screen.getByRole("region", { name: "Latest thinking" });
+      expect(live.scrollTop).toBe(300);
+
+      height = 400;
+      view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.")} />);
+      expect(live.scrollTop).toBe(400);
+
+      live.scrollTop = 100;
+      fireEvent.scroll(live);
+      height = 500;
+      view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.\n\nThree.")} />);
+      expect(live.scrollTop).toBe(100);
+
+      live.scrollTop = 420;
+      fireEvent.scroll(live);
+      height = 600;
+      view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.\n\nThree.\n\nFour.")} />);
+      expect(live.scrollTop).toBe(600);
+
+      // A scroll-up in one live box must not strand the box that replaces it
+      // after the reader expands and collapses the thought.
+      live.scrollTop = 100;
+      fireEvent.scroll(live);
+      const toggle = screen.getByRole("button", { name: /Thinking…/i });
+      fireEvent.click(toggle);
+      fireEvent.click(toggle);
+      height = 700;
+      view.rerender(<TranscriptReasoning entry={entry("One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.")} />);
+      const remounted = screen.getByRole("region", { name: "Latest thinking" });
+      expect(remounted).not.toBe(live);
+      expect(remounted.scrollTop).toBe(700);
+    } finally {
+      scrollTop.mockRestore();
+      setScrollTop.mockRestore();
+      scrollHeight.mockRestore();
+      clientHeight.mockRestore();
+    }
+  });
+
+  it("keeps the text a reader scrolled up to while new deltas cut the live tail", () => {
+    // Each delta re-cuts the tail to its last 1,200 characters, dropping
+    // paragraphs from the top. A reader scrolled up must keep the paragraph
+    // they are reading until they return to the bottom.
+    const scrollTops = new WeakMap<Element, number>();
+    const scrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return scrollTops.get(this) ?? 0;
+      });
+    const setScrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "set")
+      .mockImplementation(function (this: HTMLElement, value: number) {
+        scrollTops.set(this, value);
+      });
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => 600);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(() => 80);
+    try {
+      const paragraph = (label: string) => `${label} ${"step ".repeat(100).trim()}`;
+      const entry = (labels: string[]) => ({
+        type: "reasoning" as const,
+        id: "reason-live-hold",
+        status: "in_progress" as const,
+        summary: [],
+        content: [labels.map(paragraph).join("\n\n")],
+      });
+      const starts = (element: HTMLElement) =>
+        [...element.querySelectorAll("p")].map((node) => node.textContent?.split(" ")[0]);
+      const view = render(<TranscriptReasoning entry={entry(["Alpha", "Bravo"])} />);
+      const live = screen.getByRole("region", { name: "Latest thinking" });
+      expect(starts(live)).toEqual(["Alpha", "Bravo"]);
+
+      live.scrollTop = 0;
+      fireEvent.scroll(live);
+      view.rerender(<TranscriptReasoning entry={entry(["Alpha", "Bravo", "Charlie"])} />);
+      view.rerender(<TranscriptReasoning entry={entry(["Alpha", "Bravo", "Charlie", "Delta"])} />);
+      expect(starts(live)).toEqual(["Alpha", "Bravo"]);
+      expect(live.scrollTop).toBe(0);
+
+      live.scrollTop = 520;
+      fireEvent.scroll(live);
+      expect(starts(live)).toEqual(["Charlie", "Delta"]);
+      expect(live.scrollTop).toBe(600);
+    } finally {
+      scrollTop.mockRestore();
+      setScrollTop.mockRestore();
+      scrollHeight.mockRestore();
+      clientHeight.mockRestore();
+    }
+  });
+
+  it("renders an expanded thought as markdown with no blank lines at its edges", () => {
+    // Antigravity over ACP streams each thought part with its separator
+    // still attached; pre-wrap paragraphs painted it as an empty line.
+    const { container } = render(
+      <TranscriptReasoning
+        entry={{
+          type: "reasoning",
+          id: "reason-acp-spacing",
+          status: "completed",
+          durationMs: 2_000,
+          summary: ["\n**Planning** the `keel` comparison\n\n"],
+          content: ["Checking catamaran hulls.\n\n", "\n\n", "Daggerboards next.\n\n"],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Thought for 2s/i }));
+    const body = container.querySelector(".transcript-reasoning__body");
+    expect(body).not.toBeNull();
+    const blankEdged = [...(body?.querySelectorAll("*") ?? [])]
+      .filter((element) => /^\s|\s$/u.test(element.textContent ?? ""))
+      .map((element) => JSON.stringify(element.textContent));
+    expect(blankEdged).toEqual([]);
+    expect(body?.querySelector("strong")?.textContent).toBe("Planning");
+    expect(body?.querySelector("code")?.textContent).toBe("keel");
+    expect([...(body?.querySelectorAll("p") ?? [])].map((paragraph) => paragraph.textContent)).toEqual([
+      "Planning the keel comparison",
+      "Checking catamaran hulls.",
+      "Daggerboards next.",
+    ]);
+  });
+
+  it("keeps a thought's expansion in the transcript's per-entry state across remounts", () => {
+    const onExpandedChange = vi.fn();
+    const entry = {
+      type: "reasoning" as const,
+      id: "reason-controlled",
+      status: "completed" as const,
+      durationMs: 4_000,
+      summary: ["Reading the queue model."],
+      content: [],
+    };
+    const first = render(
+      <TranscriptReasoning entry={entry} expanded={false} onExpandedChange={onExpandedChange} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Thought for 4s/i }));
+    expect(onExpandedChange).toHaveBeenCalledWith("reason-controlled", true);
+    first.unmount();
+
+    render(<TranscriptReasoning entry={entry} expanded onExpandedChange={onExpandedChange} />);
+    expect(screen.getByRole("button", { name: /Thought for 4s/i }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Reading the queue model.")).toBeTruthy();
   });
 
   it("renders TranscriptGuardianReview override button and invokes approveGuardianDeniedAction", async () => {
