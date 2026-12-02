@@ -596,9 +596,6 @@ async function readNavigationQueryIndex(
 ): Promise<NavigationQueryIndex> {
   params.signal?.throwIfAborted();
   const registry = params.registry ?? getDesktopBackendRegistry();
-  if (!params.refreshProviders && !params.requireVerifiedDirectories) {
-    registry.requestStartupNavigationArchiveMetadata?.(params.backend, params.callerReason);
-  }
   const overlayStore = getDesktopOverlayStore();
   const backend = params.backend ?? "all";
   const reads = params.requireVerifiedDirectories ? actionIndexReads : indexReads;
@@ -816,7 +813,6 @@ export async function loadSidebarNavigationQueryIndex(
   params.signal?.throwIfAborted();
   if (params.requireVerifiedDirectories || params.refreshProviders) return loadLocalNavigationQueryIndex(params);
   const registry = params.registry ?? getDesktopBackendRegistry();
-  registry.requestStartupNavigationArchiveMetadata?.(params.backend, params.callerReason);
   const backend = params.backend ?? "all";
   const overlay = getDesktopOverlayStore();
   const live = liveOwnerIndex(registry, backend, params.callerReason, overlay, !params.registry);
@@ -1377,6 +1373,7 @@ async function buildLocalNavigationQueryIndex(params: {
   const provider = backend === "all" ? undefined : backend;
   const saved = params.useSavedStartupInventory && !params.refreshProviders && !params.requireVerifiedDirectories
     ? registry.readStartupNavigationThreads?.(provider) : undefined;
+  if (saved) params.archiveDisplay.bind((caller) => registry.requestStartupNavigationArchiveMetadata?.(provider, caller));
   // Membership refreshes also run on navigation and directory-announcer
   // timers. Opening a thread counts through its own foreground read.
   const listedThreads = await (saved ?? withCodexRequestActivity({ countsAsActivity: false }, () =>
@@ -1619,6 +1616,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       const provider = scope === "all" ? undefined : scope;
       const checking = registry.getStartupProviderRefreshStatus?.()?.state === "checking";
       const saved = (seed || checking) && (registry.readSavedNavigationThreads?.(provider) ?? registry.readStartupNavigationThreads?.(provider));
+      if (saved) archiveDisplay?.bind((caller) => registry.requestStartupNavigationArchiveMetadata?.(provider, caller));
       const rows = await (saved || withCodexRequestActivity({ countsAsActivity: false }, () => registry.listThreads({
         backend: provider, callerReason, cacheOnlyArchivedMetadata: true, archiveDisplay,
         enrichDirectories: false, skipPendingDirectoryEnrichment: true, ...(forceRefresh ? { forceRefresh } : {}),

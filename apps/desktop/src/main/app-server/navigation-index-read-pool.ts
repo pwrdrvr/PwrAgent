@@ -264,7 +264,16 @@ export class NavigationIndexReadPool {
   }
 
   private create(load: Load, version: string | undefined, projection: boolean, retentionMs: number): Pending {
-    const owned: Pending = { display: new ArchiveDisplayDemand(), projection, controller: new AbortController(), members: new Set(), version, retentionMs, stale: false, inherited: false,
+    const members = new Set<Member>();
+    // A queued scan (including a nested projection's source) takes demand
+    // from its surviving readers when it binds to the provider.
+    const display = new ArchiveDisplayDemand(() => {
+      for (const member of members) {
+        const caller = member.display?.currentCaller;
+        if (caller !== undefined) return caller;
+      }
+    });
+    const owned: Pending = { display, projection, controller: new AbortController(), members, version, retentionMs, stale: false, inherited: false,
       started: false, load, promise: undefined as unknown as Promise<NavigationQueryIndex> };
     owned.promise = new Promise<NavigationQueryIndex>((resolve, reject) => { owned.settle = { resolve, reject }; });
     // A reader that leaves sees its own rejection; no one else awaits this.

@@ -6,15 +6,20 @@
 export class ArchiveDisplayDemand {
   private schedule?: (caller: string) => void;
 
-  constructor(private caller?: string) {}
+  constructor(private caller?: string | (() => string | undefined)) {}
+
+  get currentCaller(): string | undefined {
+    return typeof this.caller === "function" ? this.caller() : this.caller;
+  }
 
   readonly request = (caller: string): void => {
-    this.caller = caller;
+    if (typeof this.caller !== "function") this.caller = caller;
     this.schedule?.(caller);
   };
 
   bind(schedule: (caller: string) => void): void {
     this.schedule = schedule;
-    if (this.caller !== undefined) schedule(this.caller);
+    const caller = this.currentCaller;
+    if (caller !== undefined) schedule(caller);
   }
 }

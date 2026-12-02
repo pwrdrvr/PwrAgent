@@ -1154,6 +1154,8 @@ export type McpGatewayConversationConsent = {
 export type ArchivedMetadataObservation = {
   cleanupGeneration: number;
   scheduledGeneration?: number;
+  /** Recheck admitted displays only if this listing changes its own membership fence. */
+  pendingMembership?: Map<ThreadListCacheState, () => void>;
 };
 
 export type ThreadListCacheState = {

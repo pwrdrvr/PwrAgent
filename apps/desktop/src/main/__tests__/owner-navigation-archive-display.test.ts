@@ -277,6 +277,30 @@ it("transfers a waiting display when an invalidated index hands its readers to a
   } finally { await f.close(); }
 });
 
+it.each([false, true])("starts a queued passive index with only surviving displays (survivor=%s)", async (survivor) => {
+  const f = await fixture();
+  try {
+    f.transport.holdNextListing(false);
+    const owner = loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    await f.transport.whenListing(false);
+    await f.restore();
+    const followup = loadLocalNavigationQueryIndex({ callerReason: "directory-set-announcer" });
+    const remaining = survivor && loadLocalNavigationQueryIndex({ callerReason: "federation-navigation-query", archiveDisplay: true });
+    const controller = new AbortController();
+    const cancelled = loadLocalNavigationQueryIndex({
+      callerReason: "renderer-navigation-query", archiveDisplay: true, signal: controller.signal,
+    });
+    controller.abort();
+    await expect(cancelled).rejects.toThrow();
+    f.transport.releaseListings(false);
+    await Promise.all([owner, followup, remaining]);
+    await flushAsync();
+    expect(f.cursors()).toEqual(survivor ? [undefined, "50"] : []);
+    expect(f.schedules.mock.calls.map(([, diagnostics]) => diagnostics?.callerReason))
+      .toEqual(survivor ? ["federation-navigation-query"] : []);
+  } finally { await f.close(); }
+});
+
 it("coalesces display waiters at the shared active observation while provider pages are pending", async () => {
   const f = await fixture();
   try {
@@ -309,6 +333,44 @@ it("renews expired archive metadata on a cached sidebar without a second active 
     await flushAsync();
     expect(f.lists.mock.calls).toHaveLength(calls);
     expect(f.cursors()).toEqual([undefined, "50", undefined, "50"]);
+  } finally { clock.mockRestore(); await f.close(); }
+});
+
+it("keeps the owning display's queued walk when the active pages add an ID", async () => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    clock.mockReturnValue(start + 301_000);
+    f.transport.rows!.active.push({ id: "new", cwd: "/fixture/added" });
+    await f.display("renderer");
+    await flushAsync();
+    expect(f.cursors()).toEqual([undefined, "50"]);
+  } finally { clock.mockRestore(); await f.close(); }
+});
+
+it.each(["codex", "all"] as const)("retries a failed archive walk from an ordinary cached %s inventory", async (scope) => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    f.transport.listReply = ({ archived }) => archived !== false ? { error: { code: -32602, message: "fixture archive unavailable" } } : undefined;
+    await f.service.listThreads({ backend: scope === "all" ? undefined : scope });
+    await flushAsync();
+    const attempts = f.cursors().length;
+    expect(attempts).toBeGreaterThan(0);
+    const active = f.transport.listings.filter(({ archived }) => archived === false).length;
+    await f.display("renderer", "main-sidebar");
+    await flushAsync();
+    expect(f.cursors()).toHaveLength(attempts);
+
+    clock.mockReturnValue(start + 60_000);
+    f.transport.listReply = undefined;
+    await f.display("Federation", "main-sidebar");
+    await flushAsync();
+    expect(f.transport.listings.filter(({ archived }) => archived === false)).toHaveLength(active);
+    expect(f.cursors().slice(attempts)).toEqual([undefined, "50"]);
   } finally { clock.mockRestore(); await f.close(); }
 });
 
