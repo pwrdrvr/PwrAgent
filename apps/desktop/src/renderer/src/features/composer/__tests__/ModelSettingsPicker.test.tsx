@@ -330,4 +330,20 @@ describe("ModelSettingsPicker Recent tab", () => {
     expect(within(reopened).getByRole("button", { name: "Other Models" })).toHaveAttribute("aria-expanded", "true");
     expect(within(reopened).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
   });
+
+  it("checks the Default context window's variant for a thread saved with a bare Claude id", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus-5-5", label: "Opus 5.5", kind: "claude", models, onChange: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" })).toHaveAttribute("aria-selected", "false");
+  });
 });

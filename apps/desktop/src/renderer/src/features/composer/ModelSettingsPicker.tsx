@@ -12,7 +12,13 @@ import { createPortal } from "react-dom";
 import { CODEX_SPEED_LABELS, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
-import { buildModelMenu, modelMenuOtherLabel } from "@pwragent/shared/model-menu";
+import {
+  buildModelMenu,
+  findModelOption,
+  isOneMillionModelId,
+  modelContextBaseId,
+  modelMenuOtherLabel,
+} from "@pwragent/shared/model-menu";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
@@ -782,8 +788,10 @@ function ProviderRail({ choices, recent, onActivate }: {
   );
 }
 
-const ONE_MILLION_MODEL_SUFFIX = /\[1m\]$/i;
-
+/**
+ * Pair a Claude model's standard row (`X[200k]`, or a bare `X` from a peer
+ * that predates it) with its `X[1m]` row as one line with inline chips.
+ */
 function toModelChoices(
   options: readonly BackendModelOption[],
   toChoice: (option: BackendModelOption) => ModelSettingsChoice,
@@ -791,37 +799,32 @@ function toModelChoices(
   const standardByBase = new Map<string, BackendModelOption>();
   const oneMillionByBase = new Map<string, BackendModelOption>();
   for (const option of options) {
-    if (ONE_MILLION_MODEL_SUFFIX.test(option.id)) {
-      const base = option.id.replace(ONE_MILLION_MODEL_SUFFIX, "").toLowerCase();
-      if (!oneMillionByBase.has(base)) oneMillionByBase.set(base, option);
-    } else {
-      const base = option.id.toLowerCase();
-      if (!standardByBase.has(base)) standardByBase.set(base, option);
-    }
+    const base = modelContextBaseId(option.id).toLowerCase();
+    const byBase = isOneMillionModelId(option.id) ? oneMillionByBase : standardByBase;
+    if (!byBase.has(base)) byBase.set(base, option);
   }
-  const pairedOneMillion = new Set<BackendModelOption>();
   const choices: ModelSettingsChoice[] = [];
   for (const option of options) {
-    if (ONE_MILLION_MODEL_SUFFIX.test(option.id)) {
-      const base = option.id.replace(ONE_MILLION_MODEL_SUFFIX, "").toLowerCase();
-      if (standardByBase.has(base) && oneMillionByBase.get(base) === option) continue;
+    const base = modelContextBaseId(option.id).toLowerCase();
+    const paired1m = oneMillionByBase.get(base);
+    const pairedStandard = standardByBase.get(base);
+    if (!paired1m || !pairedStandard) {
       choices.push(toChoice(option));
       continue;
     }
-    const paired1m = oneMillionByBase.get(option.id.toLowerCase());
-    if (paired1m && !pairedOneMillion.has(paired1m)) {
-      pairedOneMillion.add(paired1m);
-      choices.push({
-        ...toChoice(option),
-        contextPair: {
-          standardValue: option.id,
-          oneMillionValue: paired1m.id,
-          oneMillionLabel: paired1m.label ?? `${option.label ?? option.id} 1M`,
-        },
-      });
-    } else {
+    if (option === paired1m) continue;
+    if (option !== pairedStandard) {
       choices.push(toChoice(option));
+      continue;
     }
+    choices.push({
+      ...toChoice(option),
+      contextPair: {
+        standardValue: option.id,
+        oneMillionValue: paired1m.id,
+        oneMillionLabel: paired1m.label ?? `${option.label ?? option.id} 1M`,
+      },
+    });
   }
   return choices;
 }
@@ -842,6 +845,9 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   const other = toModelChoices(menu.other, toChoice);
   const groups = menu.providerGroups.map((group) => ({ label: group.label, choices: toModelChoices(group.models, toChoice) }));
   const otherLabel = modelMenuOtherLabel(model.kind);
+  // A saved bare Claude id runs the Default context window, so it selects
+  // that window's chip of its 200k / 1M pair.
+  const value = findModelOption(model.models, model.value)?.id ?? model.value;
   const onPick = (value: string) => {
     if (!model.disabled) model.onChange(value);
   };
@@ -852,16 +858,16 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
         groups={[{ choices: primary }, ...groups]}
         label="Model"
         list="model"
-        value={model.value}
+        value={value}
         onPick={onPick}
       />
       {other.length > 0 ? (
-        <Disclosure label={otherLabel} startOpen={other.some((choice) => choiceMatchesValue(choice, model.value))}>
+        <Disclosure label={otherLabel} startOpen={other.some((choice) => choiceMatchesValue(choice, value))}>
           <ChoiceListbox
             groups={[{ choices: other }]}
             label={`Model: ${otherLabel}`}
             list="model"
-            value={model.value}
+            value={value}
             onPick={onPick}
           />
         </Disclosure>

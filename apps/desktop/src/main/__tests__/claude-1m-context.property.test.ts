@@ -5,6 +5,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { ModelInfo, Query, query } from "@anthropic-ai/claude-agent-sdk";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import { findModelOption } from "@pwragent/shared/model-menu";
 import { ClaudeBackend } from "../claude/claude-backend";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import {
@@ -80,7 +81,10 @@ const TURN_MODELS = [
   "claude-opus-5-5",
   "claude-opus-5-5[1m]",
   "claude-opus-5-5[1M]",
+  "claude-opus-5-5[200k]",
+  "opus[200k]",
   "claude-sonnet-4-6",
+  "claude-sonnet-4-6[200k]",
   "claude-sonnet-4-6[1m]",
   "claude-sonnet-4-6[1M]",
   "custom-gateway-route",
@@ -173,7 +177,7 @@ async function replayBackend(commands: BackendCmd[]): Promise<{ discoverCalls: n
           expect({ step, defaultWindow, currentIds }).toEqual({
             step,
             defaultWindow,
-            currentIds: [defaultWindow === "1m" ? "opus[1m]" : "opus"],
+            currentIds: [defaultWindow === "1m" ? "opus[1m]" : "opus[200k]"],
           });
         }
       } else {
@@ -190,14 +194,17 @@ async function replayBackend(commands: BackendCmd[]): Promise<{ discoverCalls: n
         if (discoverModels.mock.calls.length > 0) rawCatalogReceived = true;
 
         // Oracle: startTurn receives a per-turn model override (or falls back to session.thread.model, here undefined).
+        // `[1m]` and `[200k]` choose a window; every other id, a bare model
+        // saved before the picker offered both windows included, runs the
+        // Default context window.
         const selected = cmd.model;
-        const expectedWindow: "1m" | "standard" =
-          !selected || selected === "default" || selected === "custom-gateway-route"
-            || (selected === "opus" && !hasCatalogBeforeTurn)
-            ? defaultWindow
-            : /\[1m\]$/i.test(selected)
-              ? "1m"
-              : "standard";
+        const expectedWindow: "1m" | "standard" = !selected
+          ? defaultWindow
+          : /\[1m\]$/i.test(selected)
+            ? "1m"
+            : /\[200k\]$/i.test(selected)
+              ? "standard"
+              : defaultWindow;
         const expectedDisable1m = expectedWindow === "standard" ? "1" : undefined;
         const expectedWireModel = !selected
           ? undefined
@@ -207,7 +214,7 @@ async function replayBackend(commands: BackendCmd[]): Promise<{ discoverCalls: n
               ? "claude-sonnet-4-6[1m]"
               : /^opus\[1m\]$/i.test(selected)
                 ? (hasCatalogBeforeTurn ? "opus" : "opus[1m]")
-                : selected;
+                : selected.replace(/\[200k\]$/i, "");
 
         const relaunched = fake.launches.length > launchesBefore;
         if (relaunched) {
@@ -261,7 +268,7 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       model("claude-opus-5-5", "Opus 5.5"),
       model("claude-opus-5-5", "Opus 5.5"),
     ]);
-    expect(dupes.map((o) => o.id)).toEqual(["claude-opus-5-5", "claude-opus-5-5[1m]"]);
+    expect(dupes.map((o) => o.id)).toEqual(["claude-opus-5-5[200k]", "claude-opus-5-5[1m]"]);
 
     const preLabeled = claudeModelOptions([
       model("claude-opus-5-5", "Model 0 1M"),
@@ -343,17 +350,17 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       wireModel: "opus[1m]",
       contextWindow: "1m",
     });
-    // Bare alias "opus" without a discovered catalog inherits defaultContextWindow;
-    // once the discovered picker pairs it with "opus[1m]", it resolves to standard (200k).
+    // A bare id inherits defaultContextWindow; only `[200k]` chooses 200k.
     expect(resolveClaudeWireModel("opus", { defaultContextWindow: "1m" })).toEqual({
       wireModel: "opus",
       contextWindow: "1m",
     });
-    expect(resolveClaudeWireModel("opus", {
-      pickerModelIds: new Set(["opus", "opus[1m]"]),
-      defaultContextWindow: "1m",
-    })).toEqual({
+    expect(resolveClaudeWireModel("opus[200k]", { defaultContextWindow: "1m" })).toEqual({
       wireModel: "opus",
+      contextWindow: "standard",
+    });
+    expect(resolveClaudeWireModel("claude-sonnet-4-6[200K]", { defaultContextWindow: "1m" })).toEqual({
+      wireModel: "claude-sonnet-4-6",
       contextWindow: "standard",
     });
     expect(supportsClaude1mContext(model("custom-1m", "Opus 5.5 (1M context)"))).toBe(false);
@@ -370,9 +377,9 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       const oneMillionDefault = claudeModelOptions(catalog, { source: "discovery", defaultContextWindow: "1m" });
       expect(oneMillionDefault.filter((o) => o.current).map((o) => o.id)).toEqual(["sonnet[1m]"]);
       const standardDefault = claudeModelOptions(catalog, { source: "discovery", defaultContextWindow: "standard" });
-      expect(standardDefault.filter((o) => o.current).map((o) => o.id)).toEqual(["sonnet"]);
+      expect(standardDefault.filter((o) => o.current).map((o) => o.id)).toEqual(["sonnet[200k]"]);
       expect(applyClaudeDefaultContextWindow(oneMillionDefault, "standard").filter((o) => o.current).map((o) => o.id))
-        .toEqual(["sonnet"]);
+        .toEqual(["sonnet[200k]"]);
       expect(applyClaudeDefaultContextWindow(standardDefault, "1m").filter((o) => o.current).map((o) => o.id))
         .toEqual(["sonnet[1m]"]);
     }
@@ -397,5 +404,58 @@ describe("Claude 1M context MBT and scaling invariants", () => {
       const options: BackendModelOption[] = claudeModelOptions(catalog, { source: "discovery", gatewayPresentation: "grouped" });
       expect(options.length).toBe(2 * n);
     }
+  });
+
+  // Pinned counterexample (#4925 regression): a thread saved as bare
+  // `claude-opus-5-5` before the picker offered 200k and 1M ran 1M under the
+  // default Default context window. Once the catalog paired it with
+  // `claude-opus-5-5[1m]`, the same saved id resolved to 200k.
+  it("pinned: a saved bare id keeps the Default context window after pairing", () => {
+    const options = claudeModelOptions([model("claude-opus-5-5", "Opus 5.5")], {
+      source: "discovery", defaultContextWindow: "1m",
+    });
+    expect(options.map((o) => o.id)).toEqual(["claude-opus-5-5[200k]", "claude-opus-5-5[1m]"]);
+    expect(resolveClaudeWireModel("claude-opus-5-5", { defaultContextWindow: "1m" })).toEqual({
+      wireModel: "claude-opus-5-5", contextWindow: "1m",
+    });
+    expect(findModelOption(options, "claude-opus-5-5")?.id).toBe("claude-opus-5-5[1m]");
+  });
+
+  // Differential oracle: the picker row a saved id selects and the backend's
+  // resolution of that id must run the same window, and a bare id must run
+  // the Default context window, whatever the catalog shape and setting.
+  it("the row a saved id selects runs the window the backend runs for that id", () => {
+    const ids = ["claude-opus-5-5", "claude-sonnet-4-6", "opus", "claude-haiku-4-5", "custom-route"];
+    fc.assert(fc.property(
+      fc.subarray(ids, { minLength: 1 }),
+      fc.subarray(["claude-sonnet-4-6", "opus"]),
+      fc.constantFrom("1m" as const, "standard" as const),
+      fc.constantFrom("1m" as const, "standard" as const),
+      fc.boolean(),
+      fc.constantFrom("", "[1m]", "[200k]"),
+      (present, sdk1m, discoveredUnder, defaultContextWindow, sdkOrder, savedSuffix) => {
+        const catalog = present.flatMap((id) => [
+          model(id, id === "opus" ? "Opus" : id, id === "opus" ? { resolvedModel: "claude-opus-4-7" } : {}),
+          ...(sdk1m.includes(id) ? [model(`${id}[1m]`, `${id} (1M context)`)] : []),
+        ]);
+        const discovered = claudeModelOptions(catalog, {
+          source: "discovery",
+          defaultContextWindow: discoveredUnder,
+          ...(sdkOrder ? { gatewayPresentation: "sdk-order" as const } : {}),
+        });
+        const options = applyClaudeDefaultContextWindow(discovered, defaultContextWindow);
+        for (const id of present) {
+          const saved = `${id}${savedSuffix}`;
+          const backend = resolveClaudeWireModel(saved, { defaultContextWindow });
+          if (savedSuffix === "") expect(backend.contextWindow).toBe(defaultContextWindow);
+          const row = findModelOption(options, saved);
+          if (!row || row.id.toLowerCase().replace(/\[(?:1m|200k)\]$/, "") !== id) continue;
+          const paired = options.filter((o) => o.id.replace(/\[(?:1m|200k)\]$/, "") === id).length === 2;
+          if (!paired) continue;
+          expect({ saved, row: row.id, window: resolveClaudeWireModel(row.id, { defaultContextWindow }).contextWindow })
+            .toEqual({ saved, row: row.id, window: backend.contextWindow });
+        }
+      },
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 50) });
   });
 });

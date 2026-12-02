@@ -48,7 +48,7 @@ const FALLBACK = ["sonnet", "opus", "haiku"];
 
 function catalogFor(account: Account, contextWindow: ContextWindow): BackendModelOption[] {
   return [
-    { id: `${account}-model`, label: `${account} model`, current: contextWindow === "standard" },
+    { id: `${account}-model[200k]`, label: `${account} model`, current: contextWindow === "standard" },
     { id: `${account}-model[1m]`, label: `${account} model 1M`, current: contextWindow === "1m" },
   ];
 }

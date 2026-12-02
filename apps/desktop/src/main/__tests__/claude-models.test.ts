@@ -20,10 +20,10 @@ describe("Claude model catalog", () => {
       model("haiku", "Haiku", { resolvedModel: "claude-haiku-5-5" }),
     ]);
     expect(options.map(({ id, label }) => ({ id, label }))).toEqual([
-      { id: "opus", label: "Opus 5.5" },
+      { id: "opus[200k]", label: "Opus 5.5" },
       { id: "opus[1m]", label: "Opus 5.5 1M" },
       { id: "claude-fable-5-1[1m]", label: "Fable 5.1 (1M context)" },
-      { id: "sonnet", label: "Sonnet 5.5" },
+      { id: "sonnet[200k]", label: "Sonnet 5.5" },
       { id: "sonnet[1m]", label: "Sonnet 5.5 1M" },
       { id: "haiku", label: "Haiku 5.5" },
     ]);
@@ -32,7 +32,7 @@ describe("Claude model catalog", () => {
       model("default", "Default (recommended)", { resolvedModel: "claude-opus-5-5" }),
       model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
     ], { source: "discovery", defaultContextWindow: "standard" });
-    expect(standardDefault.filter((option) => option.current).map((option) => option.id)).toEqual(["opus"]);
+    expect(standardDefault.filter((option) => option.current).map((option) => option.id)).toEqual(["opus[200k]"]);
   });
 
   it("groups resolved older versions and preserves explicit, custom, and unresolved labels", () => {
@@ -95,7 +95,7 @@ describe("Claude model catalog", () => {
       addedContextVariantCount: withVariant ? 2 : 3,
     }));
     expect(options.map(({ id }) => id)).toEqual([
-      "opus", "opus[1m]", "claude-opus-5", "claude-opus-5[1m]", "claude-sonnet-4-6", "claude-sonnet-4-6[1m]",
+      "opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "claude-sonnet-4-6[200k]", "claude-sonnet-4-6[1m]",
     ]);
   });
 
@@ -115,8 +115,8 @@ describe("Claude model catalog", () => {
       .toEqual(["Opus 5.5", "Opus 5.5 1M", "Fable 5.1", "Fable 5.1 1M", "Sonnet 5.5", "Sonnet 5.5 1M", "Haiku 5.5"]);
     expect(options.filter((option) => option.other).map((option) => option.id))
       .toEqual([
-        "claude-opus-4-8", "claude-opus-4-8[1m]", "claude-sonnet-5", "claude-sonnet-5[1m]",
-        "claude-fable-5", "claude-fable-5[1m]", "claude-haiku-4-5-20251001",
+        "claude-opus-4-8[200k]", "claude-opus-4-8[1m]", "claude-sonnet-5[200k]", "claude-sonnet-5[1m]",
+        "claude-fable-5[200k]", "claude-fable-5[1m]", "claude-haiku-4-5-20251001",
       ]);
     expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["fable[1m]"]);
   });
@@ -144,7 +144,7 @@ describe("Claude model catalog", () => {
     const close = vi.fn();
     const run = vi.fn(() => ({ supportedModels: async () => [model("fable", "Fable 5.1")], close }) as unknown as Query);
     await expect(discoverClaudeModels({ executable: "/fixture/claude", env: { PATH: "/fixture" }, query: run }))
-      .resolves.toMatchObject([{ id: "fable", label: "Fable 5.1" }, { id: "fable[1m]", label: "Fable 5.1 1M" }]);
+      .resolves.toMatchObject([{ id: "fable[200k]", label: "Fable 5.1" }, { id: "fable[1m]", label: "Fable 5.1 1M" }]);
     const args = (run.mock.calls as unknown as [Parameters<typeof query>[0]][])[0][0];
     expect(args.options).toMatchObject({ pathToClaudeCodeExecutable: "/fixture/claude", persistSession: false,
       systemPrompt: { type: "preset", preset: "claude_code" }, settingSources: ["user"],
@@ -163,7 +163,7 @@ describe("Claude model catalog", () => {
       close: vi.fn(),
     }) as unknown as Query);
     await expect(discoverClaudeModels({ executable: "/fixture/claude", env: {}, query: run }))
-      .resolves.toMatchObject([{ id: "opus" }, { id: "opus[1m]" }, { id: "haiku" }]);
+      .resolves.toMatchObject([{ id: "opus[200k]" }, { id: "opus[1m]" }, { id: "haiku" }]);
     await expect(readClaudeMetadata({ executable: "/fixture/claude", env: {}, query: run,
       cwd: "/fixture/restricted-project", read: (session) => session.supportedModels(), timeoutMessage: "Fixture timeout",
     })).resolves.toEqual(projectModels);
@@ -201,7 +201,7 @@ describe("Claude model catalog", () => {
     const pending = discoverClaudeModels({ executable: "/fixture/claude", env: {}, query: run, signal: controller.signal });
     const assertion = outcome === "cancel"
       ? expect(pending).rejects.toThrow("Metadata cancelled")
-      : expect(pending).resolves.toMatchObject([{ id: "fable" }, { id: "fable[1m]" }]);
+      : expect(pending).resolves.toMatchObject([{ id: "fable[200k]" }, { id: "fable[1m]" }]);
     let settled = false;
     void pending.then(() => { settled = true; }, () => { settled = true; });
     if (outcome === "cancel") controller.abort(new Error("Metadata cancelled"));

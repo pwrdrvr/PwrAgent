@@ -135,7 +135,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
       servesNewest ? "Opus 5.5" : "Opus 5", servesNewest ? "Opus 5.5 1M" : "Opus 5 1M",
       "Fable 5.2", "Fable 5.2 1M", "Sonnet 5.5", "Sonnet 5.5 1M", "Haiku 5.5",
     ]);
-    expect(options[0]).toMatchObject({ id: servesNewest ? "claude-opus-5-5" : "claude-opus-5", reasoningEfforts: ["default", "high"] });
+    expect(options[0]).toMatchObject({ id: servesNewest ? "claude-opus-5-5[200k]" : "claude-opus-5[200k]", reasoningEfforts: ["default", "high"] });
     expect(options.filter((row) => row.other).map((row) => row.label).sort()).toEqual([
       "Opus 4.7", "Opus 4.7 1M", "Opus 4.8", "Opus 4.8 1M",
       ...(servesNewest ? ["Opus 5", "Opus 5 1M"] : []), "Fable 5.1", "Fable 5.1 1M", "Haiku 4.5",
@@ -245,7 +245,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
       const result = discovery.then((rows) => rows.map((row) => row.id), (error: Error) => error.message);
       await stalled.promise;
       await vi.advanceTimersByTimeAsync(40_000);
-      expect(await result).toEqual(["claude-opus-5-5", "claude-opus-5-5[1m]", "sonnet", "sonnet[1m]", "opus", "opus[1m]"]);
+      expect(await result).toEqual(["claude-opus-5-5[200k]", "claude-opus-5-5[1m]", "sonnet[200k]", "sonnet[1m]", "opus[200k]", "opus[1m]"]);
     } finally {
       vi.useRealTimers();
     }
@@ -287,13 +287,13 @@ describe("Claude model discovery under a gateway sign-in", () => {
       bootstrapWait: { ...wait, quietMs: 0 }, context: { authMethod: "gateway" },
     });
     expect(options.filter((option) => !option.other).map(({ id }) => id)).toEqual([
-      offersLatest ? "claude-opus-5-5" : "opus", offersLatest ? "claude-opus-5-5[1m]" : "opus[1m]",
-      "claude-fable-5-2", "claude-fable-5-2[1m]", "sonnet", "sonnet[1m]", "haiku",
+      offersLatest ? "claude-opus-5-5[200k]" : "opus[200k]", offersLatest ? "claude-opus-5-5[1m]" : "opus[1m]",
+      "claude-fable-5-2[200k]", "claude-fable-5-2[1m]", "sonnet[200k]", "sonnet[1m]", "haiku",
     ]);
     expect(options.filter((option) => option.other).map(({ id }) => id)).toEqual([
-      ...(offersLatest ? ["opus", "opus[1m]"] : []), "claude-fable-5-1", "claude-fable-5-1[1m]", "fixture-claude-custom",
+      ...(offersLatest ? ["opus[200k]", "opus[1m]"] : []), "claude-fable-5-1[200k]", "claude-fable-5-1[1m]", "fixture-claude-custom",
     ]);
-    expect(options.filter((option) => !option.id.endsWith("[1m]")).map(({ id }) => id).sort())
+    expect(options.filter((option) => !option.id.endsWith("[1m]")).map(({ id }) => id.replace(/\[200k\]$/, "")).sort())
       .toEqual(initial.map(({ value }) => value).sort());
     if (offersLatest) expect(options[0].reasoningEfforts).toEqual(["default", "high", "max"]);
   });
@@ -385,7 +385,7 @@ describe("Claude model discovery under a gateway sign-in", () => {
     const { run, reinitialize } = gatewaySession(GATEWAY_OFF_LOG, builtIn, fromGateway);
     const options = await discoverClaudeModels({ executable: "/fixture/claude", env: {}, query: run, bootstrapWait: wait });
     expect(reinitialize).not.toHaveBeenCalled();
-    expect(options.map((option) => option.id)).toEqual(["opus", "opus[1m]", "sonnet", "sonnet[1m]"]);
+    expect(options.map((option) => option.id)).toEqual(["opus[200k]", "opus[1m]", "sonnet[200k]", "sonnet[1m]"]);
   });
 
   it("removes its debug log folder", async () => {
@@ -452,15 +452,18 @@ describe("paired 200k and 1M context variants", () => {
       fc.boolean(),
       (id, defaultContextWindow, sdkAdvertised1m) => {
         const sdkCatalogIds = new Set(sdkAdvertised1m ? [id, `${id}[1m]`] : [id]);
-        const pickerModelIds = new Set([id, `${id}[1m]`]);
-        const standardResolved = resolveClaudeWireModel(id, { sdkCatalogIds, pickerModelIds, defaultContextWindow });
+        const standardResolved = resolveClaudeWireModel(`${id}[200k]`, { sdkCatalogIds, defaultContextWindow });
         expect(standardResolved).toEqual({ wireModel: id, contextWindow: "standard" });
 
-        const oneMillionResolved = resolveClaudeWireModel(`${id}[1m]`, { sdkCatalogIds, pickerModelIds, defaultContextWindow });
+        // A bare id (a thread saved before the explicit 200k row) runs the Default window.
+        const bareResolved = resolveClaudeWireModel(id, { sdkCatalogIds, defaultContextWindow });
+        expect(bareResolved).toEqual({ wireModel: id, contextWindow: defaultContextWindow });
+
+        const oneMillionResolved = resolveClaudeWireModel(`${id}[1m]`, { sdkCatalogIds, defaultContextWindow });
         expect(oneMillionResolved.contextWindow).toBe("1m");
         expect(oneMillionResolved.wireModel).toBe(!sdkAdvertised1m && isNativeClaude1mModel(id) ? id : `${id}[1m]`);
 
-        const defaultResolved = resolveClaudeWireModel("default", { sdkCatalogIds, pickerModelIds, defaultContextWindow });
+        const defaultResolved = resolveClaudeWireModel("default", { sdkCatalogIds, defaultContextWindow });
         expect(defaultResolved).toEqual({ wireModel: "default", contextWindow: defaultContextWindow });
 
         // Without an SDK catalog, native-1M models still strip [1m] while opt-in models keep it.
@@ -495,7 +498,7 @@ describe("paired 200k and 1M context variants", () => {
       model("claude-sonnet-4-6[1m]", "Sonnet 4.6 (1M context)"),
     ]);
     expect(options.map(({ id, label, contextWindow }) => ({ id, label, contextWindow }))).toEqual([
-      { id: "claude-sonnet-4-6", label: "Sonnet 4.6", contextWindow: 200_000 },
+      { id: "claude-sonnet-4-6[200k]", label: "Sonnet 4.6", contextWindow: 200_000 },
       { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", contextWindow: 1_000_000 },
     ]);
   });
