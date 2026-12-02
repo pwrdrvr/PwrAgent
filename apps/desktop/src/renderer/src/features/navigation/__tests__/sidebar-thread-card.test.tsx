@@ -1570,3 +1570,108 @@ it("switches between multiple open PRs on one thread inside the hover card Facto
   fireEvent.click(within(switcher).getByRole("button", { name: "#7" }));
   expect(within(shown).getByRole("button", { name: "Started in thread" })).toBeDisabled();
 });
+
+it("preserves typed feedback across revision updates, isolates concurrent per-PR inspects, guards double-submit, and disambiguates duplicate cross-repo PR numbers", async () => {
+  type ReadDeferred = { resolve: (value: unknown) => void };
+  const inspectCalls: ReadDeferred[] = [];
+  const read = vi.fn(() => new Promise((resolve) => { inspectCalls.push({ resolve }); }));
+  let resolveSubmit!: (value: { queueStatus: "started" | "queued" }) => void;
+  const submit = vi.fn(() => new Promise<{ queueStatus: "started" | "queued" }>((resolve) => {
+    resolveSubmit = resolve;
+  }));
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+
+  const prOrbit7: PrSummary = {
+    ...pr(7),
+    repo: "orbit",
+    url: "https://github.com/acme/orbit/pull/7",
+    title: "Orbit change",
+    headSha: "1111111",
+    baseSha: "aaaaaaa",
+  };
+  const prDocs7: PrSummary = {
+    ...pr(7),
+    repo: "docs",
+    url: "https://github.com/acme/docs/pull/7",
+    title: "Docs change",
+    headSha: "2222222",
+    baseSha: "bbbbbbb",
+  };
+
+  const view = renderSidebar({
+    threads: [thread("concurrent-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [prOrbit7, prDocs7],
+    })],
+  });
+  const shown = hoverOpen("concurrent-pr-thread");
+  const switcher = within(shown).getByRole("group", { name: "Pull requests on this thread" });
+  expect(within(switcher).getAllByRole("button").map((button) => button.textContent)).toEqual(["docs#7", "orbit#7"]);
+  fireEvent.click(within(switcher).getByRole("button", { name: "orbit#7" }));
+
+  // Open feedback note and type feedback, then update PR headSha/baseSha in the background.
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Keep migration idempotent" } });
+  const updatedOrbit7: PrSummary = { ...prOrbit7, headSha: "3333333", baseSha: "ccccccc" };
+  view.rerender(sidebarElement({
+    threads: [thread("concurrent-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [updatedOrbit7, prDocs7],
+    })],
+  }));
+  expect(within(shown).getByLabelText("Feedback for #7")).toHaveValue("Keep migration idempotent");
+
+  // Rapid double-click on Prepare sends only one submitThreadReply and does not mark pill prepared until accepted.
+  const prepareBtn = within(shown).getByRole("button", { name: "Prepare #7 for final merge" });
+  fireEvent.click(prepareBtn);
+  fireEvent.click(prepareBtn);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(within(switcher).getByRole("button", { name: "orbit#7" })).not.toHaveAttribute("data-prepared", "true");
+  await act(async () => { resolveSubmit({ queueStatus: "started" }); });
+  expect(within(switcher).getByRole("button", { name: "orbit#7" })).toHaveAttribute("data-prepared", "true");
+
+  // Start concurrent inspects on orbit#7 and docs#7, switch back to orbit#7 before either settles,
+  // and resolve docs#7 before orbit#7.
+  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(switcher).getByRole("button", { name: "docs#7" }));
+  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(switcher).getByRole("button", { name: "orbit#7" }));
+  expect(within(shown).getByRole("button", { name: "Reading…" })).toBeDisabled();
+  expect(read).toHaveBeenCalledTimes(2);
+
+  // Resolve docs#7 inventory + detail first while orbit#7 is active.
+  await act(async () => {
+    inspectCalls[1]!.resolve({ repository: { owner: "acme", name: "docs", id: "R-docs" }, pullRequests: [] });
+  });
+  await act(async () => {
+    inspectCalls[2]!.resolve({
+      pullRequests: [],
+      selected: {
+        kind: "observed",
+        evidence: { revisionState: "current", revision: { headOid: "2222222", baseOid: "bbbbbbb" }, ci: "passing", receipts: [], pullRequest: {} },
+      },
+    });
+  });
+  // Active orbit#7 is still reading and has not received docs#7's result.
+  expect(shown).not.toHaveTextContent("Head 2222222");
+  expect(within(shown).getByRole("button", { name: "Reading…" })).toBeDisabled();
+
+  // Resolve orbit#7 inventory + detail.
+  await act(async () => {
+    inspectCalls[0]!.resolve({ repository: { owner: "acme", name: "orbit", id: "R-orbit" }, pullRequests: [] });
+  });
+  await act(async () => {
+    inspectCalls[3]!.resolve({
+      pullRequests: [],
+      selected: {
+        kind: "observed",
+        evidence: { revisionState: "current", revision: { headOid: "3333333", baseOid: "ccccccc" }, ci: "pending", receipts: [], pullRequest: {} },
+      },
+    });
+  });
+  expect(shown).toHaveTextContent("Head 3333333 · Checks pending");
+
+  // Switching to docs#7 shows docs#7's independently completed inspection result.
+  fireEvent.click(within(switcher).getByRole("button", { name: "docs#7" }));
+  expect(shown).toHaveTextContent("Head 2222222 · Checks passing");
+});

@@ -27,7 +27,7 @@ import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { factoryTaskStarter } from "./factory-start-task";
-import { onFactoryHandoffsChanged, readFactoryHandoffs, sameFactoryProjectKey } from "./factory-handoffs";
+import { onFactoryHandoffsChanged, projectRecentHandoffs, readFactoryHandoffs } from "./factory-handoffs";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
@@ -435,7 +435,7 @@ function FactoryBoard(props: {
   }, [onSettingsRuntimeChanged, readSettings]);
 
   const projectHandoffs = useMemo(
-    () => (projectKey ? handoffs.filter((item) => sameFactoryProjectKey(item.projectKey, projectKey)) : []),
+    () => projectRecentHandoffs(handoffs, projectKey),
     [handoffs, projectKey],
   );
   const preparedPrUrls = useMemo(
@@ -447,8 +447,6 @@ function FactoryBoard(props: {
     [projectHandoffs],
   );
 
-  const projectHandoffsRef = useRef(projectHandoffs);
-  projectHandoffsRef.current = projectHandoffs;
   type TodosListResult = Awaited<ReturnType<NonNullable<DesktopApi["listThreadTodos"]>>>;
   const [rawOpenTodos, setRawOpenTodos] = useState<TodosListResult["todos"]>();
   const [todoMergeMethods, setTodoMergeMethods] = useState<TodosListResult["mergeMethods"]>();
@@ -518,7 +516,7 @@ function FactoryBoard(props: {
       return;
     }
     void worktreeFolderRevision;
-    const matched = filterProjectDecisionTodos(rawOpenTodos, projectKey, projectHandoffsRef.current);
+    const matched = filterProjectDecisionTodos(rawOpenTodos, projectKey, projectHandoffs);
     setOpenDecisionCount(matched?.length ?? 0);
   }, [projectHandoffs, projectKey, rawOpenTodos, worktreeFolderRevision]);
 

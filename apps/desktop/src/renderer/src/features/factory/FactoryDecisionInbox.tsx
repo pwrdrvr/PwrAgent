@@ -16,6 +16,7 @@ import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryRow } from "./factory-board";
 import {
   onFactoryHandoffsChanged,
+  projectRecentHandoffs,
   readFactoryHandoffs,
   sameFactoryProjectKey,
   type FactoryHandoff,
@@ -33,11 +34,16 @@ export function filterProjectDecisionTodos(
   recent: readonly FactoryHandoff[],
 ): ThreadTodo[] | undefined {
   if (!todos) return undefined;
-  const threads = new Set(recent.map((item) => item.threadRef));
-  const openPrThreads = new Set(
-    recent.filter((item) => item.kind === "policy" || item.kind === "brief").map((item) => item.threadRef),
-  );
-  const prs = new Set(recent.map((item) => prUrlKey(item.prUrl)).filter(Boolean));
+  const scoped = projectRecentHandoffs(recent, projectKey);
+  const threads = new Set<string>();
+  const openPrThreads = new Set<string>();
+  const prs = new Set<string>();
+  for (const item of scoped) {
+    threads.add(item.threadRef);
+    if (item.kind === "policy" || item.kind === "brief") openPrThreads.add(item.threadRef);
+    const key = prUrlKey(item.prUrl);
+    if (key) prs.add(key);
+  }
   return todos.filter((card) => {
     if (card.federationTarget) return false;
     if (card.targetProject) return sameFactoryProjectKey(card.targetProject.key, projectKey);
@@ -97,7 +103,7 @@ export function handoffLiveStatus(
   index: HandoffStatusIndex,
 ): { label: string; tone: "success" | "warning" | "accent" | "info" | "neutral" } {
   const prKey = prUrlKey(item.prUrl);
-  if (index.mergeThreads.has(item.threadRef) || (prKey && index.mergePrUrls.has(prKey))) {
+  if (prKey ? index.mergePrUrls.has(prKey) : index.mergeThreads.has(item.threadRef)) {
     return { label: "Ready for merge", tone: "success" };
   }
   if (index.decisionThreads.has(item.threadRef)) {
@@ -126,6 +132,8 @@ export interface SharedFactoryTodos {
   refresh: () => void;
 }
 
+const EMPTY_ROWS: readonly FactoryRow[] = [];
+
 export function FactoryDecisionInbox(props: {
   projectKey: string;
   rows?: readonly FactoryRow[];
@@ -148,8 +156,11 @@ export function FactoryDecisionInbox(props: {
   const [confirmMergeId, setConfirmMergeId] = useState<string>();
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
   const requestSeqRef = useRef(0);
-  const { list, onCountChange, onTodosChanged, projectKey, sharedTodos, worktreeFolderRevision = 0 } = props;
-  const rows = props.rows ?? [];
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  const { list, onCountChange, onTodosChanged, openThread, projectKey, resolveTodo, runAction, sharedTodos, worktreeFolderRevision = 0 } = props;
+  const rows = props.rows ?? EMPTY_ROWS;
   const todos = sharedTodos ? sharedTodos.todos : localTodos;
   const mergeMethods = sharedTodos ? sharedTodos.mergeMethods : localMergeMethods;
   const loadError = sharedTodos ? sharedTodos.loadError : localLoadError;
@@ -159,20 +170,10 @@ export function FactoryDecisionInbox(props: {
     else setRefresh((value) => value + 1);
   }, [sharedTodos]);
 
-  const recent = useMemo(() => {
-    const seen = new Set<string>();
-    const filtered: FactoryHandoff[] = [];
-    for (const item of handoffs) {
-      if (!sameFactoryProjectKey(item.projectKey, projectKey)) continue;
-      const dedupeKey = item.kind === "brief" || item.kind === "policy"
-        ? `${item.kind}:${item.threadRef}`
-        : `pr:${prUrlKey(item.prUrl)}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      filtered.push(item);
-    }
-    return filtered;
-  }, [handoffs, projectKey]);
+  const recent = useMemo(
+    () => projectRecentHandoffs(handoffs, projectKey),
+    [handoffs, projectKey],
+  );
   const cards = useMemo(() => {
     void worktreeFolderRevision;
     return filterProjectDecisionTodos(todos, projectKey, recent);
@@ -225,13 +226,15 @@ export function FactoryDecisionInbox(props: {
   }, [list, projectKey, refresh, sharedTodos]);
 
   const handleMerge = useCallback(async (card: ThreadTodo) => {
-    if (!props.runAction) return;
+    if (!runAction || busyRef.current) return;
+    busyRef.current = true;
     setBusyId(card.id);
     setActionError("");
     setNotice("");
     try {
       const mergeMethod = resolveThreadTodoMergeMethod(card, mergeMethods);
-      const response = await props.runAction({ id: card.id, mergeMethod });
+      const response = await runAction({ id: card.id, mergeMethod });
+      if (!mountedRef.current) return;
       setConfirmMergeId(undefined);
       if (response.todo.error || response.todo.status !== "done") {
         setActionError(formatFactoryError(response.todo.error, "Could not merge pull request."));
@@ -240,34 +243,45 @@ export function FactoryDecisionInbox(props: {
       }
       triggerReload();
     } catch (cause) {
-      setActionError(formatFactoryError(cause, "Could not merge pull request."));
+      if (mountedRef.current) {
+        setActionError(formatFactoryError(cause, "Could not merge pull request."));
+      }
     } finally {
-      setBusyId(undefined);
+      busyRef.current = false;
+      if (mountedRef.current) setBusyId(undefined);
     }
-  }, [mergeMethods, props, triggerReload]);
+  }, [mergeMethods, runAction, triggerReload]);
 
   const handleResolve = useCallback(async (card: ThreadTodo, status: "done" | "dismissed") => {
-    if (!props.resolveTodo) return;
+    if (!resolveTodo || busyRef.current) return;
+    busyRef.current = true;
     setBusyId(card.id);
     setActionError("");
     setNotice("");
     try {
-      await props.resolveTodo({ id: card.id, status });
+      await resolveTodo({ id: card.id, status });
+      if (!mountedRef.current) return;
       setConfirmMergeId(undefined);
       setNotice(status === "done" ? `Marked done: ${card.title}` : `Dismissed: ${card.title}`);
       triggerReload();
     } catch (cause) {
-      setActionError(formatFactoryError(cause, "Could not update to-do."));
+      if (mountedRef.current) {
+        setActionError(formatFactoryError(cause, "Could not update to-do."));
+      }
     } finally {
-      setBusyId(undefined);
+      busyRef.current = false;
+      if (mountedRef.current) setBusyId(undefined);
     }
-  }, [props, triggerReload]);
+  }, [resolveTodo, triggerReload]);
 
   const openCardThread = useCallback((ref: string) => {
     setActionError("");
-    void props.openThread(ref).catch((cause: unknown) =>
-      setActionError(formatFactoryError(cause, "Could not open thread.")));
-  }, [props]);
+    void openThread(ref).catch((cause: unknown) => {
+      if (mountedRef.current) {
+        setActionError(formatFactoryError(cause, "Could not open thread."));
+      }
+    });
+  }, [openThread]);
 
   const bannerError = actionError || loadError;
 

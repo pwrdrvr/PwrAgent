@@ -14,7 +14,8 @@ import {
   preparationMessage,
 } from "./prepare-for-merge";
 
-type PrDeliveryState = Partial<Record<"prepare" | "assess", string>>;
+type PrDeliveryEntry = { status: "sending" | "accepted"; label: string };
+type PrDeliveryState = Partial<Record<"prepare" | "assess", PrDeliveryEntry>>;
 type PrInspectionState = { summary: string; reasons: string[] };
 
 function prUrlKey(url: string): string {
@@ -60,25 +61,45 @@ export function ThreadFactoryActions({
   onLayoutChange?: () => void;
 }) {
   const eligiblePrs = useMemo(() => eligibleThreadFactoryPrs(prs, pr), [prs, pr]);
+  const duplicateNumbers = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const candidate of eligiblePrs) {
+      counts.set(candidate.number, (counts.get(candidate.number) ?? 0) + 1);
+    }
+    const duplicates = new Set<number>();
+    for (const [number, count] of counts) {
+      if (count > 1) duplicates.add(number);
+    }
+    return duplicates;
+  }, [eligiblePrs]);
   const threadScopeKey = `${thread.source}:${thread.id}`;
   const [prevThreadScopeKey, setPrevThreadScopeKey] = useState(threadScopeKey);
   const [selectedPrKey, setSelectedPrKey] = useState<string>();
   const [deliveryByKey, setDeliveryByKey] = useState<Record<string, PrDeliveryState>>({});
   const [inspectionByKey, setInspectionByKey] = useState<Record<string, PrInspectionState>>({});
-  const [feedbackByKey, setFeedbackByKey] = useState<Record<string, string>>({});
-  const [showNoteByKey, setShowNoteByKey] = useState<Record<string, boolean>>({});
+  const [feedbackByPrKey, setFeedbackByPrKey] = useState<Record<string, string>>({});
+  const [showNoteByPrKey, setShowNoteByPrKey] = useState<Record<string, boolean>>({});
   const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
-  const [reading, setReading] = useState(false);
+  const [readingByKey, setReadingByKey] = useState<Record<string, boolean>>({});
+
+  const threadSeqRef = useRef(0);
+  const inFlightDispatchRef = useRef(new Set<string>());
+  const inFlightInspectRef = useRef(new Set<string>());
+  const inspectSeqByKeyRef = useRef(new Map<string, number>());
 
   if (prevThreadScopeKey !== threadScopeKey) {
     setPrevThreadScopeKey(threadScopeKey);
     setSelectedPrKey(undefined);
     setDeliveryByKey({});
     setInspectionByKey({});
-    setFeedbackByKey({});
-    setShowNoteByKey({});
+    setFeedbackByPrKey({});
+    setShowNoteByPrKey({});
     setErrorByKey({});
-    setReading(false);
+    setReadingByKey({});
+    threadSeqRef.current += 1;
+    inFlightDispatchRef.current.clear();
+    inFlightInspectRef.current.clear();
+    inspectSeqByKeyRef.current.clear();
   }
 
   const activePr = (selectedPrKey
@@ -86,17 +107,11 @@ export function ThreadFactoryActions({
     : undefined) ?? eligiblePrs[0];
   const activePrKey = activePr ? prUrlKey(activePr.url) : "";
   const identityKey = activePr ? prIdentityKey(thread, activePr) : "";
-  const [prevIdentityKey, setPrevIdentityKey] = useState(identityKey);
-  if (prevIdentityKey !== identityKey) {
-    setPrevIdentityKey(identityKey);
-    setReading(false);
-  }
 
   const activeThreadScopeRef = useRef(threadScopeKey);
   activeThreadScopeRef.current = threadScopeKey;
   const activeIdentityRef = useRef(identityKey);
   activeIdentityRef.current = identityKey;
-  const inspectSeqRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
 
@@ -119,21 +134,29 @@ export function ThreadFactoryActions({
   const target = { backend, threadId: thread.id };
   const delivery = deliveryByKey[identityKey] ?? {};
   const inspection = inspectionByKey[identityKey];
-  const feedback = feedbackByKey[identityKey] ?? "";
-  const showNote = Boolean(showNoteByKey[identityKey]);
+  const feedback = feedbackByPrKey[activePrKey] ?? "";
+  const showNote = Boolean(showNoteByPrKey[activePrKey]);
   const error = errorByKey[identityKey] ?? "";
+  const reading = Boolean(readingByKey[identityKey]);
 
   async function dispatch(action: "prepare" | "assess") {
     if (!api.submitThreadReply) return;
     const requestedScope = threadScopeKey;
+    const requestedThreadSeq = threadSeqRef.current;
     const requestedIdentity = identityKey;
+    const requestedPrKey = activePrKey;
     const requestedPr = currentPr;
     const requestedProjectKey = projectKey;
     const requestedFeedback = feedback;
-    const isSameThread = () => mountedRef.current && activeThreadScopeRef.current === requestedScope;
+    const dispatchKey = `${requestedIdentity}:${action}`;
+    if (inFlightDispatchRef.current.has(dispatchKey)) return;
+    inFlightDispatchRef.current.add(dispatchKey);
+    const isSameThread = () => mountedRef.current
+      && activeThreadScopeRef.current === requestedScope
+      && threadSeqRef.current === requestedThreadSeq;
     setDeliveryByKey((previous) => ({
       ...previous,
-      [requestedIdentity]: { ...previous[requestedIdentity], [action]: "Sending…" },
+      [requestedIdentity]: { ...previous[requestedIdentity], [action]: { status: "sending", label: "Sending…" } },
     }));
     setErrorByKey((previous) => (previous[requestedIdentity] ? { ...previous, [requestedIdentity]: "" } : previous));
     try {
@@ -145,15 +168,16 @@ export function ThreadFactoryActions({
         hasFeedback: action === "prepare" && Boolean(requestedFeedback.trim()),
       });
       if (!isSameThread()) return;
-      const message = started ? "Started in thread" : "Queued in thread";
+      const label = started ? "Started in thread" : "Queued in thread";
       setDeliveryByKey((previous) => ({
         ...previous,
-        [requestedIdentity]: { ...previous[requestedIdentity], [action]: message },
+        [requestedIdentity]: { ...previous[requestedIdentity], [action]: { status: "accepted", label } },
       }));
       if (action === "prepare") {
-        setShowNoteByKey((previous) => (previous[requestedIdentity] ? { ...previous, [requestedIdentity]: false } : previous));
+        setShowNoteByPrKey((previous) => (previous[requestedPrKey] ? { ...previous, [requestedPrKey]: false } : previous));
+        setFeedbackByPrKey((previous) => (previous[requestedPrKey] ? { ...previous, [requestedPrKey]: "" } : previous));
       }
-      if (activeIdentityRef.current === requestedIdentity) onLayoutChange?.();
+      if (activeIdentityRef.current === requestedIdentity) onLayoutChangeRef.current?.();
     } catch (cause) {
       if (!isSameThread()) return;
       setDeliveryByKey((previous) => ({
@@ -164,19 +188,29 @@ export function ThreadFactoryActions({
         ...previous,
         [requestedIdentity]: formatFactoryError(cause, "Could not send to thread."),
       }));
-      if (activeIdentityRef.current === requestedIdentity) onLayoutChange?.();
+      if (activeIdentityRef.current === requestedIdentity) onLayoutChangeRef.current?.();
+    } finally {
+      if (threadSeqRef.current === requestedThreadSeq) {
+        inFlightDispatchRef.current.delete(dispatchKey);
+      }
     }
   }
 
   async function inspect() {
     if (!projectKey || !api.readFactoryProject) return;
+    const requestedScope = threadScopeKey;
+    const requestedThreadSeq = threadSeqRef.current;
     const requestedIdentity = identityKey;
     const requestedPr = currentPr;
-    const seq = ++inspectSeqRef.current;
+    if (inFlightInspectRef.current.has(requestedIdentity)) return;
+    inFlightInspectRef.current.add(requestedIdentity);
+    const seq = (inspectSeqByKeyRef.current.get(requestedIdentity) ?? 0) + 1;
+    inspectSeqByKeyRef.current.set(requestedIdentity, seq);
     const isCurrent = () => mountedRef.current
-      && activeIdentityRef.current === requestedIdentity
-      && inspectSeqRef.current === seq;
-    setReading(true);
+      && activeThreadScopeRef.current === requestedScope
+      && threadSeqRef.current === requestedThreadSeq
+      && inspectSeqByKeyRef.current.get(requestedIdentity) === seq;
+    setReadingByKey((previous) => ({ ...previous, [requestedIdentity]: true }));
     setInspectionByKey((previous) => {
       if (!(requestedIdentity in previous)) return previous;
       const next = { ...previous };
@@ -221,16 +255,21 @@ export function ThreadFactoryActions({
         reasons.unshift(`Review evidence: ${evidence.review.replaceAll("_", " ")}.`);
       }
       setInspectionByKey((previous) => ({ ...previous, [requestedIdentity]: { summary, reasons } }));
-      onLayoutChange?.();
+      if (activeIdentityRef.current === requestedIdentity) onLayoutChangeRef.current?.();
     } catch (cause) {
       if (!isCurrent()) return;
       setErrorByKey((previous) => ({
         ...previous,
         [requestedIdentity]: formatFactoryError(cause, "Could not read Factory evidence."),
       }));
-      onLayoutChange?.();
+      if (activeIdentityRef.current === requestedIdentity) onLayoutChangeRef.current?.();
     } finally {
-      if (isCurrent()) setReading(false);
+      if (threadSeqRef.current === requestedThreadSeq) {
+        inFlightInspectRef.current.delete(requestedIdentity);
+      }
+      if (isCurrent()) {
+        setReadingByKey((previous) => (previous[requestedIdentity] ? { ...previous, [requestedIdentity]: false } : previous));
+      }
     }
   }
 
@@ -247,8 +286,8 @@ export function ThreadFactoryActions({
             className="thread-factory-actions__note-toggle"
             aria-expanded={showNote}
             onClick={() => {
-              setShowNoteByKey((previous) => ({ ...previous, [identityKey]: !previous[identityKey] }));
-              onLayoutChange?.();
+              setShowNoteByPrKey((previous) => ({ ...previous, [activePrKey]: !previous[activePrKey] }));
+              onLayoutChangeRef.current?.();
             }}
           >
             {showNote ? "Hide note" : feedback.trim() ? "Edit note" : "+ Feedback"}
@@ -261,7 +300,10 @@ export function ThreadFactoryActions({
             const candidateKey = prUrlKey(candidate.url);
             const candidateIdentity = prIdentityKey(thread, candidate);
             const isSelected = candidateKey === activePrKey;
-            const prepared = Boolean(deliveryByKey[candidateIdentity]?.prepare);
+            const prepared = deliveryByKey[candidateIdentity]?.prepare?.status === "accepted";
+            const pillLabel = duplicateNumbers.has(candidate.number)
+              ? `${candidate.repo}#${candidate.number}`
+              : `#${candidate.number}`;
             return (
               <button
                 key={candidateKey}
@@ -269,10 +311,10 @@ export function ThreadFactoryActions({
                 className="thread-factory-actions__pr-pill"
                 aria-pressed={isSelected}
                 data-prepared={prepared ? "true" : undefined}
-                title={candidate.title ? `#${candidate.number} · ${candidate.title}` : `#${candidate.number}`}
+                title={candidate.title ? `${pillLabel} · ${candidate.title}` : pillLabel}
                 onClick={() => setSelectedPrKey(candidateKey)}
               >
-                #{candidate.number}
+                {pillLabel}
               </button>
             );
           })}
@@ -289,7 +331,7 @@ export function ThreadFactoryActions({
           aria-label={`Feedback for #${currentPr.number}`}
           placeholder="Optional feedback for this PR…"
           value={feedback}
-          onChange={(event) => setFeedbackByKey((previous) => ({ ...previous, [identityKey]: event.target.value }))}
+          onChange={(event) => setFeedbackByPrKey((previous) => ({ ...previous, [activePrKey]: event.target.value }))}
         />
       ) : null}
       {api.submitThreadReply && !thread.lock ? (
@@ -300,7 +342,7 @@ export function ThreadFactoryActions({
             disabled={Boolean(delivery.prepare)}
             onClick={() => void dispatch("prepare")}
           >
-            {delivery.prepare || `Prepare #${currentPr.number} for final merge`}
+            {delivery.prepare?.label || `Prepare #${currentPr.number} for final merge`}
           </button>
         </div>
       ) : null}
@@ -312,7 +354,7 @@ export function ThreadFactoryActions({
             disabled={Boolean(delivery.assess)}
             onClick={() => void dispatch("assess")}
           >
-            {delivery.assess ? `Assessment · ${delivery.assess}` : "Request review & risk assessment"}
+            {delivery.assess ? `Assessment · ${delivery.assess.label}` : "Request review & risk assessment"}
           </button>
         ) : null}
         {api.readFactoryProject && projectKey ? (

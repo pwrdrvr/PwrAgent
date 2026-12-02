@@ -7,9 +7,10 @@ import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { chooseSelectOption } from "../../../test/select";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
+import { FactoryDecisionInbox } from "../FactoryDecisionInbox";
 import { FactoryPolicyPanel, semiAutoPolicyPrPrompt } from "../FactoryPolicyPanel";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
-import { projectBriefMessage } from "../FactoryProjectBrief";
+import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
 import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
 import { ThreadFactoryActions } from "../ThreadFactoryActions";
 import { FactoryWindow } from "../FactoryWindow";
@@ -2510,4 +2511,89 @@ it("clears walkthrough queue and open PR drawer when opening Project to-dos from
   expect(screen.getByRole("heading", { level: 1, name: "Project to-dos" })).toBeVisible();
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(screen.queryByRole("region", { name: /Walkthrough/i })).toBeNull();
+});
+
+it("records an attention brief handoff on turnStartFailure, upgrades on retry, and guards Confirm merge against double-clicks", async () => {
+  const materializeDirectoryLaunchpad = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "brief-fail-1",
+    executionMode: "default" as const,
+    workMode: "local" as const,
+    turnStartFailure: { message: "Provider busy", phase: "turn" as const },
+  }));
+  const submitThreadReply = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "brief-fail-1",
+    queueStatus: "started" as const,
+    queueEntryId: "q-brief-1",
+  }));
+  const api = {
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+    })),
+    materializeDirectoryLaunchpad,
+    submitThreadReply,
+    openFactoryThread: vi.fn(async () => {}),
+  } as never;
+
+  const briefView = render(<FactoryProjectBrief project={aster} api={api} />);
+  fireEvent.change(screen.getByLabelText(/What should Aster deliver/i), {
+    target: { value: "Add graceful shutdown timeout" },
+  });
+  await click(screen.getByRole("button", { name: "Draft specification" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Provider busy");
+  expect(readFactoryHandoffs()).toEqual([expect.objectContaining({
+    kind: "brief",
+    projectKey: aster.key,
+    threadRef: "pwragent://thread/brief-fail-1?backend=codex",
+    delivery: "attention",
+  })]);
+
+  await click(screen.getByRole("button", { name: "Draft specification" }));
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+  expect(submitThreadReply).toHaveBeenCalledOnce();
+  expect(readFactoryHandoffs()).toEqual([expect.objectContaining({
+    kind: "brief",
+    projectKey: aster.key,
+    threadRef: "pwragent://thread/brief-fail-1?backend=codex",
+    delivery: "started",
+  })]);
+  briefView.unmount();
+
+  let resolveMerge!: (value: { todo: { status: "done"; result: string } }) => void;
+  const runAction = vi.fn(() => new Promise<{ todo: { status: "done"; result: string } }>((resolve) => {
+    resolveMerge = resolve;
+  }));
+  const todo = {
+    id: "todo-merge-guard",
+    backend: "codex" as const,
+    threadId: "t-merge",
+    kind: "merge" as const,
+    status: "open" as const,
+    title: "Merge PR #42",
+    sourceProject: { key: aster.key, label: aster.label, path: aster.path },
+    action: { type: "merge_pull_request" as const, pullRequest: "https://github.com/northwind-labs/Aster/pull/42" },
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+  render(
+    <FactoryDecisionInbox
+      projectKey={aster.key}
+      sharedTodos={{
+        todos: [todo],
+        mergeMethods: { defaultMethod: "squash", byProject: {} },
+        loadError: "",
+        refresh: vi.fn(),
+      }}
+      list={vi.fn(async () => ({ todos: [todo], mergeMethods: { defaultMethod: "squash", byProject: {} } })) as never}
+      runAction={runAction as never}
+      openThread={vi.fn(async () => {})}
+    />,
+  );
+  await click(screen.getByRole("button", { name: "Squash merge #42" }));
+  const confirmBtn = screen.getByRole("button", { name: "Confirm squash merge #42" });
+  fireEvent.click(confirmBtn);
+  fireEvent.click(confirmBtn);
+  expect(runAction).toHaveBeenCalledTimes(1);
+  await act(async () => { resolveMerge({ todo: { status: "done", result: "Merged" } }); });
 });

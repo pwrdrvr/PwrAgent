@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
@@ -25,17 +25,44 @@ export function FactoryProjectBrief({
   api: DesktopApi;
   onOpenDecisions?: () => void;
 }) {
+  const [prevProjectKey, setPrevProjectKey] = useState(project.key);
   const [brief, setBrief] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [thread, setThread] = useState<MaterializeDirectoryLaunchpadResponse>();
   const [sent, setSent] = useState(false);
   const submitting = useRef(false);
+  const requestSeqRef = useRef(0);
+  const activeProjectKeyRef = useRef(project.key);
+  activeProjectKeyRef.current = project.key;
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+
+  if (prevProjectKey !== project.key) {
+    setPrevProjectKey(project.key);
+    setBrief("");
+    setBusy(false);
+    setError("");
+    setThread(undefined);
+    setSent(false);
+    submitting.current = false;
+    requestSeqRef.current += 1;
+  }
+
   if (!api.materializeDirectoryLaunchpad || !api.submitThreadReply || !api.getNavigationLaunchpadConfig) return null;
 
+  const envFailure = Boolean(
+    thread?.codexEnvironmentStartupFailure || thread?.codexSkillProfilePersistenceFailure,
+  );
+
   async function submit() {
-    if (submitting.current || !brief.trim()) return;
+    if (submitting.current || envFailure || !brief.trim()) return;
     submitting.current = true;
+    const requestedProjectKey = project.key;
+    const seq = ++requestSeqRef.current;
+    const isCurrent = () => mountedRef.current
+      && activeProjectKeyRef.current === requestedProjectKey
+      && requestSeqRef.current === seq;
     setBusy(true);
     setError("");
     try {
@@ -46,19 +73,27 @@ export function FactoryProjectBrief({
         await api.submitThreadReply!({ backend: activeThread.backend, threadId: activeThread.threadId, input: [{ type: "text", text }] });
       } else {
         const start = await factoryTaskStarter(api, project);
+        if (!isCurrent()) return;
         const result = await start(text, false);
         activeThread = result;
-        setThread(result);
+        if (isCurrent()) setThread(result);
         const failure = result.turnStartFailure ?? result.codexEnvironmentStartupFailure ?? result.codexSkillProfilePersistenceFailure;
-        if (failure) throw new Error(failure.message);
+        if (failure) {
+          void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(result), "attention");
+          throw new Error(failure.message);
+        }
       }
-      void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(activeThread));
-      setSent(true);
+      void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(activeThread), "started");
+      if (isCurrent()) setSent(true);
     } catch (cause) {
-      setError(formatFactoryError(cause, "Could not send the project brief."));
+      if (isCurrent()) {
+        setError(formatFactoryError(cause, "Could not send the project brief."));
+      }
     } finally {
-      submitting.current = false;
-      setBusy(false);
+      if (isCurrent()) {
+        submitting.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -98,8 +133,12 @@ export function FactoryProjectBrief({
               type="button"
               className={sent ? "button button--primary" : "button button--secondary"}
               onClick={() => {
-                void api.openFactoryThread!(buildThreadUrl(thread)).catch((cause: unknown) =>
-                  setError(formatFactoryError(cause, "Could not open planning thread.")));
+                const requestedProjectKey = project.key;
+                void api.openFactoryThread!(buildThreadUrl(thread)).catch((cause: unknown) => {
+                  if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+                    setError(formatFactoryError(cause, "Could not open planning thread."));
+                  }
+                });
               }}
             >
               Open planning thread
@@ -115,6 +154,8 @@ export function FactoryProjectBrief({
               className="button button--secondary"
               type="button"
               onClick={() => {
+                requestSeqRef.current += 1;
+                submitting.current = false;
                 setBrief(""); setThread(undefined); setSent(false); setError("");
               }}
             >

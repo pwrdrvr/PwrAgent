@@ -60,10 +60,14 @@ export function FactoryPolicyPanel(props: {
 
   const submittingRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const copyTimerRef = useRef<number | undefined>(undefined);
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
   const mountedRef = useRef(true);
-  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => () => {
+    mountedRef.current = false;
+    window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   if (prevProjectKey !== projectKey) {
     setPrevProjectKey(projectKey);
@@ -74,6 +78,8 @@ export function FactoryPolicyPanel(props: {
     setSent(false);
     submittingRef.current = false;
     requestSeqRef.current += 1;
+    window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = undefined;
   }
 
   const shortOid = policy.source.commitOid.slice(0, 7);
@@ -102,7 +108,7 @@ export function FactoryPolicyPanel(props: {
   async function startPolicyPrInApp() {
     const project = props.project;
     const api = props.api;
-    if (submittingRef.current || !project || !api?.materializeDirectoryLaunchpad || !api.getNavigationLaunchpadConfig) return;
+    if (submittingRef.current || envFailure || !project || !api?.materializeDirectoryLaunchpad || !api.getNavigationLaunchpadConfig) return;
     submittingRef.current = true;
     const requestedProjectKey = projectKey;
     const seq = ++requestSeqRef.current;
@@ -239,8 +245,12 @@ export function FactoryPolicyPanel(props: {
                     type="button"
                     className={sent ? "button button--primary" : "button button--secondary"}
                     onClick={() => {
-                      void props.api!.openFactoryThread!(buildThreadUrl(createdThread)).catch((cause: unknown) =>
-                        setError(formatFactoryError(cause, "Could not open policy PR thread.")));
+                      const requestedProjectKey = projectKey;
+                      void props.api!.openFactoryThread!(buildThreadUrl(createdThread)).catch((cause: unknown) => {
+                        if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+                          setError(formatFactoryError(cause, "Could not open policy PR thread."));
+                        }
+                      });
                     }}
                   >
                     Open PR thread
@@ -264,9 +274,17 @@ export function FactoryPolicyPanel(props: {
                   type="button"
                   className="button button--secondary"
                   onClick={() => {
+                    const requestedProjectKey = projectKey;
                     void copyText(SEMI_AUTO_SNIPPET).then(() => {
+                      if (!mountedRef.current || activeProjectKeyRef.current !== requestedProjectKey) return;
+                      window.clearTimeout(copyTimerRef.current);
                       setCopied(true);
-                      window.setTimeout(() => setCopied(false), 1_500);
+                      copyTimerRef.current = window.setTimeout(() => {
+                        copyTimerRef.current = undefined;
+                        if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+                          setCopied(false);
+                        }
+                      }, 1_500);
                     }).catch(() => {});
                   }}
                 >

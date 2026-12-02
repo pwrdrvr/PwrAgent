@@ -62,6 +62,25 @@ function normalizedPrKey(url: string): string {
   return normalizeFactoryPrUrl(url) ?? url.toLowerCase();
 }
 
+export function projectRecentHandoffs(
+  handoffs: readonly FactoryHandoff[],
+  projectKey: string | undefined,
+): FactoryHandoff[] {
+  if (!projectKey) return [];
+  const seen = new Set<string>();
+  const filtered: FactoryHandoff[] = [];
+  for (const item of handoffs) {
+    if (!sameFactoryProjectKey(item.projectKey, projectKey)) continue;
+    const dedupeKey = item.kind === "brief" || item.kind === "policy"
+      ? `${item.kind}:${item.threadRef}`
+      : `pr:${normalizedPrKey(item.prUrl)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    filtered.push(item);
+  }
+  return filtered;
+}
+
 export async function rememberFactoryHandoffs(entries: readonly FactoryPrHandoffInput[]): Promise<void> {
   const now = Date.now();
   const receipts: FactoryHandoff[] = [];
@@ -108,6 +127,7 @@ export async function rememberFactoryBriefHandoff(
   projectKey: string | undefined,
   title: string,
   threadRef: string,
+  delivery: FactoryHandoffDelivery = "started",
 ): Promise<void> {
   if (!projectKey) return;
   const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
@@ -120,11 +140,13 @@ export async function rememberFactoryBriefHandoff(
     title: trimmed || "Project specification",
     threadRef,
     acceptedAt: Date.now(),
-    delivery: "started",
+    delivery,
   };
   await writeHandoffs(
     [receipt],
-    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.threadRef !== threadRef,
+    (item) => item.kind !== "brief"
+      || !sameFactoryProjectKey(item.projectKey, normalizedProjectKey)
+      || item.threadRef !== threadRef,
   );
 }
 
@@ -149,7 +171,9 @@ export async function rememberFactoryPolicyHandoff(
   };
   await writeHandoffs(
     [receipt],
-    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.threadRef !== threadRef,
+    (item) => item.kind !== "policy"
+      || !sameFactoryProjectKey(item.projectKey, normalizedProjectKey)
+      || item.threadRef !== threadRef,
   );
 }
 
