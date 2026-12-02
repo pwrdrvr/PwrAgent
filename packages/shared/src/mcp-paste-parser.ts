@@ -529,8 +529,8 @@ function parseHttpUrlParts(raw: string): ParsedHttpUrl | undefined {
     }
     const bareHost = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
     const lastLabel = bareHost.split(".").pop() ?? "";
-    // WHATWG URL treats a host whose final label is numeric as an IPv4 address.
-    if (/^(?:\d+|0x[0-9a-f]+)$/i.test(lastLabel) && !isValidIpv4Address(bareHost)) {
+    // WHATWG URL treats a host whose final label is numeric (including bare `0x`) as an IPv4 address.
+    if (/^(?:\d+|0x[0-9a-f]*)$/i.test(lastLabel) && !isValidIpv4Address(bareHost)) {
       return undefined;
     }
   }
@@ -754,10 +754,21 @@ function buildRemoteDraft(input: {
   };
 }
 
+const DOCKER_RUN_VALUE_FLAGS = new Set([
+  "-v", "--volume", "-p", "--publish", "--name", "--network", "--net", "--mount",
+  "-w", "--workdir", "-u", "--user", "--env-file", "--entrypoint", "--platform",
+  "--add-host", "--pull", "-l", "--label", "--label-file", "-h", "--hostname",
+  "-m", "--memory", "--cpus", "--restart", "--cap-add", "--cap-drop",
+  "--security-opt", "--device", "--dns", "--group-add", "--ipc", "--pid",
+  "--uts", "--shm-size", "--ulimit", "--log-driver", "--log-opt", "--tmpfs",
+  "--volumes-from", "--cidfile", "--stop-signal", "--stop-timeout",
+]);
+
 /**
- * Extract secret `-e KEY=VAL` / `--env KEY=VAL` arguments from `docker run` or
- * `podman run` into vaulted `env` entries, rewriting each flag to `-e KEY` so
- * the container inherits the secret from PwrAgent's encrypted vault instead of
+ * Extract secret `-e KEY=VAL` / `--env KEY=VAL` / `-e=KEY=VAL` / `-eKEY=VAL`
+ * arguments from `docker run` or `podman run` into vaulted `env` entries,
+ * rewriting each flag to pass-through form (`-e KEY` / `--env=KEY`) so the
+ * container inherits the secret from PwrAgent's encrypted vault instead of
  * storing credentials in plaintext command arguments.
  */
 function extractContainerRunSecretEnvArgs(
@@ -769,6 +780,18 @@ function extractContainerRunSecretEnvArgs(
   if ((baseCommand !== "docker" && baseCommand !== "podman") || args[0] !== "run") {
     return [...args];
   }
+  const extractSecretKeyFromPair = (pair: string): string | undefined => {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) return undefined;
+    const key = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1);
+    if (!MCP_STDIO_ENV_NAME_PATTERN.test(key)) return undefined;
+    const classified = classifyMcpEnvEntry(key, value);
+    if (!classified.secret) return undefined;
+    upsertEnvEntry(env, classified);
+    return key;
+  };
+
   const rewritten: string[] = [args[0]!];
   let pastOptions = false;
   for (let i = 1; i < args.length; i += 1) {
@@ -784,50 +807,29 @@ function extractContainerRunSecretEnvArgs(
     }
     if ((token === "-e" || token === "--env") && i + 1 < args.length) {
       const pair = args[i + 1]!;
-      const eq = pair.indexOf("=");
-      if (eq > 0) {
-        const key = pair.slice(0, eq).trim();
-        const value = pair.slice(eq + 1);
-        if (MCP_STDIO_ENV_NAME_PATTERN.test(key)) {
-          const classified = classifyMcpEnvEntry(key, value);
-          if (classified.secret) {
-            upsertEnvEntry(env, classified);
-            rewritten.push(token, key);
-            i += 1;
-            continue;
-          }
-        }
-      }
-      rewritten.push(token, pair);
+      const secretKey = extractSecretKeyFromPair(pair);
+      rewritten.push(token, secretKey ?? pair);
       i += 1;
       continue;
     }
     if (token.startsWith("--env=")) {
-      const pair = token.slice("--env=".length);
-      const eq = pair.indexOf("=");
-      if (eq > 0) {
-        const key = pair.slice(0, eq).trim();
-        const value = pair.slice(eq + 1);
-        if (MCP_STDIO_ENV_NAME_PATTERN.test(key)) {
-          const classified = classifyMcpEnvEntry(key, value);
-          if (classified.secret) {
-            upsertEnvEntry(env, classified);
-            rewritten.push(`--env=${key}`);
-            continue;
-          }
-        }
+      const secretKey = extractSecretKeyFromPair(token.slice("--env=".length));
+      rewritten.push(secretKey ? `--env=${secretKey}` : token);
+      continue;
+    }
+    if (token.startsWith("-e") && token.length > 2) {
+      const rest = token.slice(2);
+      const pair = rest.startsWith("=") ? rest.slice(1) : rest;
+      const secretKey = extractSecretKeyFromPair(pair);
+      if (secretKey) {
+        rewritten.push("-e", secretKey);
+        continue;
       }
       rewritten.push(token);
       continue;
     }
     // Flags known to consume a separate value token so we don't mistake their value for the image name.
-    if (
-      (token === "-v" || token === "--volume" || token === "-p" || token === "--publish"
-        || token === "--name" || token === "--network" || token === "--mount"
-        || token === "-w" || token === "--workdir" || token === "-u" || token === "--user"
-        || token === "--env-file" || token === "--entrypoint" || token === "--platform")
-      && i + 1 < args.length
-    ) {
+    if (DOCKER_RUN_VALUE_FLAGS.has(token) && i + 1 < args.length) {
       rewritten.push(token, args[i + 1]!);
       i += 1;
       continue;
@@ -1302,38 +1304,53 @@ function upsertEnvEntry(list: ParsedMcpEnvEntry[], entry: ParsedMcpEnvEntry): vo
   }
 }
 
+function isEnvWrapperToken(token: string): boolean {
+  const base = token.trim().split(/[/\\]/).pop()?.toLowerCase() ?? "";
+  return base === "env" || base === "env.exe";
+}
+
 /**
- * Peel optional `env [flags]` wrapper and leading `KEY=VALUE` assignments from
- * an argv list, returning the remaining `[command, ...args]` or an error when
- * no executable follows the assignments.
+ * Peel optional `env [flags]` (including `/usr/bin/env` and `-S`/`--split-string`)
+ * wrappers and leading `KEY=VALUE` assignments in any order from an argv list,
+ * returning the remaining `[command, ...args]` or an error when no executable
+ * follows the assignments.
  */
 function peelEnvWrapperAndAssignments(
   tokens: readonly string[],
   env: ParsedMcpEnvEntry[],
 ): { ok: true; command: string; args: string[]; cwd?: string } | { ok: false; error: string } {
+  const queue = [...tokens];
   let index = 0;
   let envCwd: string | undefined;
+  let consumedAssignment = false;
 
-  while (index < tokens.length && tokens[index] === "env") {
+  while (index < queue.length) {
+    const word = queue[index]!;
+    const equals = word.indexOf("=");
+    const envName = equals > 0 ? word.slice(0, equals) : "";
+    if (MCP_STDIO_ENV_NAME_PATTERN.test(envName)) {
+      upsertEnvEntry(env, classifyMcpEnvEntry(envName, word.slice(equals + 1)));
+      consumedAssignment = true;
+      index += 1;
+      continue;
+    }
+
+    if (!isEnvWrapperToken(word)) {
+      break;
+    }
+
     index += 1;
-    while (index < tokens.length) {
-      const flag = tokens[index]!;
+    while (index < queue.length) {
+      const flag = queue[index]!;
       if (flag === "--") {
         index += 1;
         break;
       }
-      if (
-        flag === "-i"
-        || flag === "--ignore-environment"
-        || flag === "-0"
-        || flag === "--null"
-        || flag === "-S"
-        || flag === "--split-string"
-      ) {
+      if (flag === "-i" || flag === "--ignore-environment" || flag === "-0" || flag === "--null") {
         index += 1;
         continue;
       }
-      if ((flag === "-u" || flag === "--unset") && index + 1 < tokens.length) {
+      if ((flag === "-u" || flag === "--unset") && index + 1 < queue.length) {
         index += 2;
         continue;
       }
@@ -1341,8 +1358,8 @@ function peelEnvWrapperAndAssignments(
         index += 1;
         continue;
       }
-      if ((flag === "-C" || flag === "--chdir") && index + 1 < tokens.length) {
-        envCwd = tokens[index + 1]!;
+      if ((flag === "-C" || flag === "--chdir") && index + 1 < queue.length) {
+        envCwd = queue[index + 1]!;
         index += 2;
         continue;
       }
@@ -1351,22 +1368,27 @@ function peelEnvWrapperAndAssignments(
         index += 1;
         continue;
       }
+      if ((flag === "-S" || flag === "--split-string") && index + 1 < queue.length) {
+        const split = splitMcpCommandLine(queue[index + 1]!);
+        if (!split) {
+          return { ok: false, error: "A quote in the pasted command is not closed." };
+        }
+        queue.splice(index, 2, ...split);
+        continue;
+      }
+      if (flag.startsWith("--split-string=")) {
+        const split = splitMcpCommandLine(flag.slice("--split-string=".length));
+        if (!split) {
+          return { ok: false, error: "A quote in the pasted command is not closed." };
+        }
+        queue.splice(index, 1, ...split);
+        continue;
+      }
       break;
     }
   }
 
-  let consumedAssignment = false;
-  while (index < tokens.length) {
-    const word = tokens[index]!;
-    const equals = word.indexOf("=");
-    const envName = equals > 0 ? word.slice(0, equals) : "";
-    if (!MCP_STDIO_ENV_NAME_PATTERN.test(envName)) break;
-    upsertEnvEntry(env, classifyMcpEnvEntry(envName, word.slice(equals + 1)));
-    consumedAssignment = true;
-    index += 1;
-  }
-
-  if (index >= tokens.length) {
+  if (index >= queue.length) {
     return {
       ok: false,
       error: consumedAssignment
@@ -1377,8 +1399,8 @@ function peelEnvWrapperAndAssignments(
 
   return {
     ok: true,
-    command: tokens[index]!,
-    args: tokens.slice(index + 1),
+    command: queue[index]!,
+    args: queue.slice(index + 1),
     ...(envCwd?.trim() ? { cwd: envCwd.trim() } : {}),
   };
 }

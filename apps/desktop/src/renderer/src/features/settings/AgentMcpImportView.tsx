@@ -186,6 +186,7 @@ export function AgentMcpImportView(props: {
       return;
     }
     setBulkCopying(true);
+    setScanError(undefined);
     try {
       const copiedConnections: McpConnectionStatus[] = [];
       const newlyCopiedIds: string[] = [];
@@ -193,19 +194,24 @@ export function AgentMcpImportView(props: {
 
       if (props.desktopApi.copyAgentMcpConfigs) {
         // Single-scan batch copy: main resolves unique names and duplicates live across the batch.
-        const response = await props.desktopApi.copyAgentMcpConfigs({
-          items: readyCandidates.map((candidate) => ({
-            importId: candidate.importId,
-            ...(candidate.configPath ? { configPath: candidate.configPath } : {}),
-          })),
-          ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
-        });
-        for (const item of response.copied) {
-          newlyCopiedIds.push(item.importId);
-          copiedConnections.push(item.connection);
-        }
-        for (const item of response.failed) {
-          nextErrors[item.importId] = item.error;
+        try {
+          const response = await props.desktopApi.copyAgentMcpConfigs({
+            items: readyCandidates.map((candidate) => ({
+              importId: candidate.importId,
+              ...(candidate.configPath ? { configPath: candidate.configPath } : {}),
+            })),
+            ...(projectDirs.length > 0 ? { projectDirectories: projectDirs } : {}),
+          });
+          for (const item of response.copied) {
+            newlyCopiedIds.push(item.importId);
+            copiedConnections.push(item.connection);
+          }
+          for (const item of response.failed) {
+            nextErrors[item.importId] = item.error;
+          }
+        } catch (error) {
+          setScanError(error instanceof Error ? error.message : String(error));
+          return;
         }
       } else if (props.desktopApi.copyAgentMcpConfig) {
         for (const candidate of readyCandidates) {
@@ -227,8 +233,14 @@ export function AgentMcpImportView(props: {
       if (newlyCopiedIds.length > 0) {
         setCopiedIds((current) => new Set([...current, ...newlyCopiedIds]));
       }
-      if (Object.keys(nextErrors).length > 0) {
-        setRowErrors((current) => ({ ...current, ...nextErrors }));
+      if (newlyCopiedIds.length > 0 || Object.keys(nextErrors).length > 0) {
+        setRowErrors((current) => {
+          const updated = { ...current };
+          for (const id of newlyCopiedIds) {
+            delete updated[id];
+          }
+          return { ...updated, ...nextErrors };
+        });
       }
       if (copiedConnections.length > 0) {
         await props.onCopied(copiedConnections);

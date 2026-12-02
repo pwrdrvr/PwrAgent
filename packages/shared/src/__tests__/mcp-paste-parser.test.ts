@@ -582,6 +582,10 @@ describe("mcp-paste-parser", () => {
         `claude mcp add github -- env GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
         `env -u HOME GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
         `env -- GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `/usr/bin/env GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `FOO=1 env GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github`,
+        `env -S "GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github"`,
+        `env --split-string="GITHUB_TOKEN=${secret} npx -y @modelcontextprotocol/server-github"`,
         `export A=1\nB=2\nexport GITHUB_TOKEN=${secret}\nnpx -y @modelcontextprotocol/server-github`,
         `export A=1 && export GITHUB_TOKEN=${secret}\nnpx -y @modelcontextprotocol/server-github`,
       ];
@@ -593,11 +597,19 @@ describe("mcp-paste-parser", () => {
         expect(draft?.kind).toBe("stdio");
         if (draft?.kind !== "stdio") continue;
         expect(draft.command).toBe("npx");
+        expect(draft.args).toEqual(["-y", "@modelcontextprotocol/server-github"]);
         expect(draft.args.join(" ")).not.toContain(secret);
         expect(draft.env.find((e) => e.name === "GITHUB_TOKEN")).toMatchObject({
           secret: true,
           value: secret,
         });
+      }
+
+      const splitCmdOnly = parseMcpPaste('env -S "npx -y demo-mcp"');
+      expect(splitCmdOnly.ok).toBe(true);
+      if (splitCmdOnly.ok && splitCmdOnly.drafts[0]?.kind === "stdio") {
+        expect(splitCmdOnly.drafts[0].command).toBe("npx");
+        expect(splitCmdOnly.drafts[0].args).toEqual(["-y", "demo-mcp"]);
       }
 
       const missingCmd = parseMcpPaste(`claude mcp add github -- GITHUB_TOKEN=${secret}`);
@@ -629,12 +641,30 @@ describe("mcp-paste-parser", () => {
         secret: true,
         value: secret,
       });
+
+      const attachedAndFlagCases = [
+        `docker run --add-host host.docker.internal:host-gateway --pull always -e=GITHUB_TOKEN=${secret} ghcr.io/example/demo`,
+        `podman run -l app=mcp -m 512m -eGITHUB_TOKEN=${secret} ghcr.io/example/demo`,
+      ];
+      for (const cmd of attachedAndFlagCases) {
+        const parsed = parseMcpPaste(cmd);
+        expect(parsed.ok).toBe(true);
+        if (!parsed.ok || parsed.drafts[0]?.kind !== "stdio") continue;
+        expect(parsed.drafts[0].args.join(" ")).not.toContain(secret);
+        expect(parsed.drafts[0].args).toContain("GITHUB_TOKEN");
+        expect(parsed.drafts[0].env.find((e) => e.name === "GITHUB_TOKEN")).toMatchObject({
+          secret: true,
+          value: secret,
+        });
+      }
     });
 
-    it("rejects malformed hostnames like http://<) as remote URLs and flags <password> placeholders", () => {
-      const badUrl = parseMcpPaste("http://<)");
-      if (badUrl.ok) {
-        expect(badUrl.format).not.toBe("remote_url");
+    it("rejects malformed hostnames like http://<) and https://foo.0x/mcp as remote URLs and flags <password> placeholders", () => {
+      for (const invalidUrl of ["http://<)", "https://foo.0x/mcp"]) {
+        const badUrl = parseMcpPaste(invalidUrl);
+        if (badUrl.ok) {
+          expect(badUrl.format).not.toBe("remote_url");
+        }
       }
 
       const dbUrl = parseMcpPaste("DATABASE_URL=postgres://user:<password>@localhost:5432/db npx -y mcp-postgres");

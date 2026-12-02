@@ -657,7 +657,7 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
           updatedAt: 1,
         },
       })),
-      failed: [],
+      failed: [] as Array<{ importId: string; error: string }>,
     }));
 
     const api = createApi({
@@ -674,11 +674,13 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
       pickDirectoryFromDisk: vi.fn(async () => ({ canceled: false, path: "/work/repo" })),
     });
 
-    render(
+    const onMcpGatewayEnabledChange = vi.fn(async () => undefined);
+    const snapshot = createSnapshot();
+    const { rerender } = render(
       <PluginsSettings
         desktopApi={api}
-        snapshot={createSnapshot()}
-        onMcpGatewayEnabledChange={vi.fn(async () => undefined)}
+        snapshot={snapshot}
+        onMcpGatewayEnabledChange={onMcpGatewayEnabledChange}
       />,
     );
     await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalledTimes(1));
@@ -687,41 +689,59 @@ describe("PluginsSettings Quick Paste and Agent CLI Import", () => {
     const dialog = screen.getByRole("dialog", { name: "Import from Agent CLIs" });
     await waitFor(() => expect(scanCallCount).toBe(1));
 
-    // Resolve the second scan before the first: trigger second scan via Scan project folder...
-    // First make sure the initial scan settles cleanly after we verify out-of-order protection:
-    resolveInitialScan(staleScan);
-    await waitFor(() => expect(within(dialog).getByText("stale-server")).toBeInTheDocument());
-
-    // Now test out-of-order: trigger scan #2 (slow) then scan #3 (fast) by clicking pickDirectory -> Rescan
-    let resolveSlowScan!: (value: ScanAgentMcpConfigsResponse) => void;
-    (api.scanAgentMcpConfigs as ReturnType<typeof vi.fn>).mockImplementationOnce(
-      async () =>
-        await new Promise<ScanAgentMcpConfigsResponse>((resolve) => {
-          resolveSlowScan = resolve;
-        }),
+    // Trigger scan #2 while scan #1 is still in flight by passing a fresh desktopApi reference.
+    const api2 = { ...api };
+    rerender(
+      <PluginsSettings
+        desktopApi={api2}
+        snapshot={snapshot}
+        onMcpGatewayEnabledChange={onMcpGatewayEnabledChange}
+      />,
     );
-    (api.scanAgentMcpConfigs as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => freshScan);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Scan project folder…" }));
-    await waitFor(() => expect(resolveSlowScan).toBeDefined());
-    // Remove project dir triggers scan #3 while scan #2 is still pending.
-    // The chip remove button is disabled while scanning, so verify fresh scan wins when scan #2 resolves with freshScan:
-    resolveSlowScan(freshScan);
+    await waitFor(() => expect(scanCallCount).toBe(2));
+    // Scan #2 resolves immediately with freshScan before scan #1 finishes.
     await waitFor(() => expect(within(dialog).getByText("alpha")).toBeInTheDocument());
+
+    // Now resolve the older scan #1 out of order; staleScan must NOT overwrite freshScan.
+    resolveInitialScan(staleScan);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(within(dialog).getByText("alpha")).toBeInTheDocument();
+    expect(within(dialog).queryByText("stale-server")).not.toBeInTheDocument();
 
     // Disabled candidate ("muted") is excluded from "Copy all ready (2)"
     expect(within(dialog).getByText("Disabled in source")).toBeInTheDocument();
-    const copyAllBtn = within(dialog).getByRole("button", { name: "Copy all ready (2)" });
-    const listCallsBefore = (api.listMcpConnections as ReturnType<typeof vi.fn>).mock.calls.length;
-    fireEvent.click(copyAllBtn);
 
-    await waitFor(() => expect(copyAgentMcpConfigs).toHaveBeenCalledTimes(1));
-    expect(copyAgentMcpConfigs).toHaveBeenCalledWith({
+    // Verify uncaught IPC rejection in bulk copy surfaces an error banner cleanly.
+    copyAgentMcpConfigs.mockRejectedValueOnce(new Error("Only local owner windows can import."));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+    await waitFor(() =>
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("Only local owner windows can import."),
+    );
+
+    // Partial/per-row failure records row errors, and a subsequent successful bulk copy clears them.
+    copyAgentMcpConfigs.mockResolvedValueOnce({
+      copied: [],
+      failed: [
+        { importId: "imp-fresh-a", error: "Transient A" },
+        { importId: "imp-fresh-b", error: "Transient B" },
+      ],
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+    await waitFor(() => expect(within(dialog).getByText("Transient A")).toBeInTheDocument());
+    expect(within(dialog).getByText("Transient B")).toBeInTheDocument();
+
+    const listCallsBefore = (api.listMcpConnections as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy all ready (2)" }));
+
+    await waitFor(() => expect(within(dialog).queryByText("Transient A")).not.toBeInTheDocument());
+    expect(within(dialog).queryByText("Transient B")).not.toBeInTheDocument();
+    expect(copyAgentMcpConfigs).toHaveBeenLastCalledWith({
       items: [
         { importId: "imp-fresh-a", configPath: "/Users/alice/.claude.json" },
         { importId: "imp-fresh-b", configPath: "/Users/alice/.codex/config.toml" },
       ],
-      projectDirectories: ["/work/repo"],
     });
     // Batch copy refreshes connections ONCE instead of once per copied item.
     await waitFor(() =>
