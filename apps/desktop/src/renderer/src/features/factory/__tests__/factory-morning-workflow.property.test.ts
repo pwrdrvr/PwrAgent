@@ -1,13 +1,39 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRow } from "../factory-board";
-import { buildHandoffStatusIndex, handoffLiveStatus } from "../FactoryDecisionInbox";
-import type { FactoryHandoff, FactoryHandoffDelivery } from "../factory-handoffs";
+import { buildHandoffStatusIndex, filterProjectDecisionTodos, handoffLiveStatus } from "../FactoryDecisionInbox";
+import {
+  projectRecentHandoffs,
+  readFactoryHandoffs,
+  rememberFactoryBriefHandoff,
+  rememberFactoryHandoffs,
+  rememberFactoryPolicyHandoff,
+  sameFactoryProjectKey,
+  type FactoryHandoff,
+  type FactoryHandoffDelivery,
+} from "../factory-handoffs";
+import { canPrepareAttachedPr } from "../prepare-for-merge";
 import { sidebarPreparationItems } from "../SidebarPreparationDialog";
+import { eligibleThreadFactoryPrs } from "../ThreadFactoryActions";
+
+function installMemoryStorage() {
+  const store = new Map<string, string>();
+  const win = {
+    localStorage: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => { store.clear(); },
+    },
+    dispatchEvent: () => true,
+  };
+  (globalThis as { window?: unknown }).window = win;
+  return win;
+}
 
 function naiveHandoffLiveStatus(
   item: FactoryHandoff,
@@ -15,21 +41,20 @@ function naiveHandoffLiveStatus(
   rows: readonly FactoryRow[],
 ): { label: string; tone: "success" | "warning" | "accent" | "info" | "neutral" } {
   const prKey = item.prUrl ? (normalizeFactoryPrUrl(item.prUrl) ?? item.prUrl.toLowerCase()) : "";
-  const matchingCards = cards.filter((card) => {
-    if (buildThreadUrl(card) === item.threadRef) return true;
-    if (
-      prKey
-      && card.action?.type === "merge_pull_request"
-      && (normalizeFactoryPrUrl(card.action.pullRequest) ?? card.action.pullRequest.toLowerCase()) === prKey
-    ) {
-      return true;
+  // Domain promise: a PR handoff is Ready for merge iff an open merge_pull_request
+  // card targets THAT PR's URL; a brief/policy handoff (no PR URL yet) is Ready for
+  // merge iff its owning thread has an open merge_pull_request card.
+  const hasMatchingMerge = cards.some((card) => {
+    if (card.action?.type !== "merge_pull_request") return false;
+    if (prKey) {
+      return (normalizeFactoryPrUrl(card.action.pullRequest) ?? card.action.pullRequest.toLowerCase()) === prKey;
     }
-    return false;
+    return buildThreadUrl(card) === item.threadRef;
   });
-  if (matchingCards.some((card) => card.action?.type === "merge_pull_request")) {
+  if (hasMatchingMerge) {
     return { label: "Ready for merge", tone: "success" };
   }
-  if (matchingCards.length > 0) {
+  if (cards.some((card) => card.action?.type !== "merge_pull_request" && buildThreadUrl(card) === item.threadRef)) {
     return { label: item.kind === "brief" ? "Spec ready to review" : "Needs decision", tone: "warning" };
   }
   if (prKey) {
@@ -84,6 +109,16 @@ const handoffArb: fc.Arbitrary<FactoryHandoff> = fc.oneof(
     prUrl: "",
     number: 0,
     title: "Spec",
+    threadRef: `pwragent://thread/${threadId}?backend=codex`,
+    acceptedAt: 1_790_000_000_000,
+    ...(delivery ? { delivery } : {}),
+  })),
+  fc.tuple(threadIdArb, deliveryArb).map(([threadId, delivery]): FactoryHandoff => ({
+    kind: "policy",
+    projectKey: "directory:/aster",
+    prUrl: "",
+    number: 0,
+    title: "Add .pwragent/factory.toml (semi_auto)",
     threadRef: `pwragent://thread/${threadId}?backend=codex`,
     acceptedAt: 1_790_000_000_000,
     ...(delivery ? { delivery } : {}),
@@ -145,6 +180,9 @@ const rowArb: fc.Arbitrary<FactoryRow> = fc.tuple(
 );
 
 describe("Factory morning workflow properties & scaling bounds", () => {
+  afterEach(() => {
+    delete (globalThis as { window?: unknown }).window;
+  });
   it("indexed handoffLiveStatus matches the naive reference scan across arbitrary handoffs, cards, and rows", () => {
     fc.assert(
       fc.property(
@@ -253,5 +291,338 @@ describe("Factory morning workflow properties & scaling bounds", () => {
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 40) },
     );
+  });
+
+  it("eligibleThreadFactoryPrs deduplicates URLs, excludes ineligible PRs, and keeps an eligible lead PR first", () => {
+    const candidateArb: fc.Arbitrary<PrSummary> = fc.tuple(
+      fc.integer({ min: 1, max: 6 }),
+      fc.constantFrom("github.com", "gitlab.com"),
+      fc.constantFrom("passing", "pending", "failing", "merged", "closed"),
+      fc.boolean(),
+      fc.constantFrom("", "/", "#discussion_r1"),
+    ).map(([number, provider, state, isFork, suffix]): PrSummary => ({
+      provider,
+      number,
+      org: "Northwind",
+      repo: "Aster",
+      url: `https://${provider}/Northwind/Aster/pull/${number}${suffix}`,
+      title: `PR ${number}`,
+      state: state as PrSummary["state"],
+      ...(isFork ? { sourceRepository: { provider, org: "external", repo: "Aster" } } : {}),
+    }));
+
+    fc.assert(
+      fc.property(
+        fc.array(candidateArb, { maxLength: 10 }),
+        fc.option(candidateArb, { nil: undefined }),
+        (prs, leadPr) => {
+          const result = eligibleThreadFactoryPrs(prs, leadPr);
+          const keys = result.map((item) => normalizeFactoryPrUrl(item.url) ?? item.url.toLowerCase());
+          expect(new Set(keys).size).toBe(keys.length);
+          for (const item of result) {
+            expect(canPrepareAttachedPr(item)).toBe(true);
+          }
+          if (leadPr && canPrepareAttachedPr(leadPr)) {
+            expect(keys[0]).toBe(normalizeFactoryPrUrl(leadPr.url) ?? leadPr.url.toLowerCase());
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("filterProjectDecisionTodos includes worktree merge cards from policy handoffs while isolating unrelated PR handoffs", () => {
+    const policyHandoff: FactoryHandoff = {
+      kind: "policy",
+      projectKey: "directory:/aster",
+      prUrl: "",
+      number: 0,
+      title: "Add .pwragent/factory.toml (semi_auto)",
+      threadRef: "pwragent://thread/wt-pol?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+      delivery: "new_worktree",
+    };
+    const prHandoff: FactoryHandoff = {
+      kind: "pr",
+      projectKey: "directory:/aster",
+      prUrl: "https://github.com/northwind/aster/pull/10",
+      number: 10,
+      title: "PR 10",
+      threadRef: "pwragent://thread/wt-pr?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+      delivery: "new_worktree",
+    };
+    const policyMergeCard: ThreadTodo = {
+      id: "todo-pol-merge",
+      backend: "codex",
+      threadId: "wt-pol",
+      kind: "merge",
+      status: "open",
+      title: "Merge semi-auto policy PR",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/abc/aster", label: "aster", path: "/Users/op/.pwragent/worktrees/abc/aster" },
+      action: { type: "merge_pull_request", pullRequest: "https://github.com/northwind/aster/pull/99" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const unrelatedPrMergeCard: ThreadTodo = {
+      id: "todo-other-merge",
+      backend: "codex",
+      threadId: "wt-pr",
+      kind: "merge",
+      status: "open",
+      title: "Merge unrelated PR",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/def/other", label: "other", path: "/Users/op/.pwragent/worktrees/def/other" },
+      action: { type: "merge_pull_request", pullRequest: "https://github.com/other/repo/pull/55" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const matched = filterProjectDecisionTodos(
+      [policyMergeCard, unrelatedPrMergeCard],
+      "directory:/aster",
+      [policyHandoff, prHandoff],
+    );
+    expect(matched?.map((card) => card.id)).toEqual(["todo-pol-merge"]);
+  });
+
+  // Pinned MBT counterexample: on a multi-PR thread, a merge card for PR #1 must
+  // never mark PR #2 on the same thread as "Ready for merge".
+  it("keeps multi-PR thread handoffLiveStatus isolated per PR URL", () => {
+    const pr2Handoff: FactoryHandoff = {
+      kind: "pr",
+      projectKey: "directory:/aster",
+      prUrl: "https://github.com/northwind/aster/pull/2",
+      number: 2,
+      title: "PR 2",
+      threadRef: "pwragent://thread/t1?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+      delivery: "queued",
+    };
+    const pr1MergeCard: ThreadTodo = {
+      id: "m-pr1",
+      backend: "codex",
+      threadId: "t1",
+      kind: "merge",
+      status: "open",
+      title: "Merge #1",
+      action: { type: "merge_pull_request", pullRequest: "https://github.com/northwind/aster/pull/1" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const index = buildHandoffStatusIndex([pr1MergeCard], []);
+    expect(handoffLiveStatus(pr2Handoff, index)).toEqual({ label: "Queued in thread", tone: "info" });
+  });
+
+  // Pinned MBT counterexample: writing a brief or policy handoff on (project, thread)
+  // must preserve an existing PR handoff on that same (project, thread).
+  it("preserves cross-kind handoffs on the same thread and matches the handoff storage model", async () => {
+    const win = installMemoryStorage();
+    const canonicalKey = (item: FactoryHandoff) => {
+      const proj = item.projectKey.replace(/^directory:\/private\/var\//, "directory:/var/");
+      const kind = item.kind === "brief" ? "brief" : item.kind === "policy" ? "policy" : "pr";
+      return kind === "pr"
+        ? `${proj}|pr|${normalizeFactoryPrUrl(item.prUrl) ?? item.prUrl.toLowerCase()}`
+        : `${proj}|${kind}|${item.threadRef}`;
+    };
+
+    // Pinned shrunk sequence: pr(aster, t1, #1) -> brief(aster, t1) -> policy(aster, t1)
+    await rememberFactoryHandoffs([{
+      projectKey: "directory:/aster",
+      pr: { url: "https://github.com/northwind/aster/pull/1", number: 1, title: "PR 1" },
+      threadRef: "pwragent://thread/t1?backend=codex",
+      meta: { delivery: "started" },
+    }]);
+    await rememberFactoryBriefHandoff("directory:/aster", "Spec", "pwragent://thread/t1?backend=codex", "attention");
+    await rememberFactoryPolicyHandoff("directory:/aster", "Policy", "pwragent://thread/t1?backend=codex", "new_worktree");
+    expect(new Set(readFactoryHandoffs().map(canonicalKey))).toEqual(new Set([
+      "directory:/aster|pr|https://github.com/northwind/aster/pull/1",
+      "directory:/aster|brief|pwragent://thread/t1?backend=codex",
+      "directory:/aster|policy|pwragent://thread/t1?backend=codex",
+    ]));
+
+    type Cmd =
+      | { kind: "pr"; project: string; thread: string; prNum: number; suffix: string; delivery: FactoryHandoffDelivery }
+      | { kind: "brief"; project: string; thread: string; delivery: FactoryHandoffDelivery }
+      | { kind: "policy"; project: string; thread: string; delivery: FactoryHandoffDelivery };
+
+    const cmdArb: fc.Arbitrary<Cmd> = fc.oneof(
+      fc.record({
+        kind: fc.constant("pr" as const),
+        project: fc.constantFrom("directory:/aster", "directory:/private/var/aster", "directory:/birch"),
+        thread: fc.constantFrom("t1", "t2", "t3"),
+        prNum: fc.integer({ min: 1, max: 4 }),
+        suffix: fc.constantFrom("", "/", "#r1"),
+        delivery: fc.constantFrom<FactoryHandoffDelivery>("started", "queued", "new_worktree", "attention"),
+      }),
+      fc.record({
+        kind: fc.constant("brief" as const),
+        project: fc.constantFrom("directory:/aster", "directory:/birch"),
+        thread: fc.constantFrom("t1", "t2", "t3"),
+        delivery: fc.constantFrom<FactoryHandoffDelivery>("started", "attention"),
+      }),
+      fc.record({
+        kind: fc.constant("policy" as const),
+        project: fc.constantFrom("directory:/aster", "directory:/birch"),
+        thread: fc.constantFrom("t1", "t2", "t3"),
+        delivery: fc.constantFrom<FactoryHandoffDelivery>("new_worktree", "attention"),
+      }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(fc.array(cmdArb, { minLength: 2, maxLength: 16, size: "max" }), async (cmds) => {
+        win.localStorage.clear();
+        const model = new Map<string, FactoryHandoffDelivery>();
+        for (const cmd of cmds) {
+          const normProj = cmd.project.replace(/^directory:\/private\/var\//, "directory:/var/");
+          const threadRef = `pwragent://thread/${cmd.thread}?backend=codex`;
+          if (cmd.kind === "pr") {
+            const url = `https://github.com/northwind/aster/pull/${cmd.prNum}${cmd.suffix}`;
+            await rememberFactoryHandoffs([{
+              projectKey: cmd.project,
+              pr: { url, number: cmd.prNum, title: `PR ${cmd.prNum}` },
+              threadRef,
+              meta: { delivery: cmd.delivery },
+            }]);
+            model.set(`${normProj}|pr|https://github.com/northwind/aster/pull/${cmd.prNum}`, cmd.delivery);
+          } else if (cmd.kind === "brief") {
+            await rememberFactoryBriefHandoff(cmd.project, "Spec", threadRef, cmd.delivery);
+            model.set(`${normProj}|brief|${threadRef}`, cmd.delivery);
+          } else {
+            await rememberFactoryPolicyHandoff(cmd.project, "Policy", threadRef, cmd.delivery);
+            model.set(`${normProj}|policy|${threadRef}`, cmd.delivery);
+          }
+          const stored = readFactoryHandoffs();
+          expect(stored.length).toBe(model.size);
+          expect(new Map(stored.map((item) => [canonicalKey(item), item.delivery]))).toEqual(model);
+        }
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 40) },
+    );
+  });
+
+  // Pinned MBT counterexample + property: filterProjectDecisionTodos must isolate
+  // projects even when passed unfiltered handoffs and stay in lockstep with projectRecentHandoffs.
+  it("filterProjectDecisionTodos isolates projects across unfiltered handoffs and matches projectRecentHandoffs", () => {
+    const birchHandoff: FactoryHandoff = {
+      kind: "pr",
+      projectKey: "directory:/birch",
+      prUrl: "https://github.com/northwind/birch/pull/1",
+      number: 1,
+      title: "Birch PR",
+      threadRef: "pwragent://thread/t3?backend=codex",
+      acceptedAt: 1_790_000_000_000,
+    };
+    const birchWorktreeTodo: ThreadTodo = {
+      id: "todo-birch-wt",
+      backend: "codex",
+      threadId: "t3",
+      kind: "reminder",
+      status: "open",
+      title: "Birch blocker",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/x/birch", label: "birch", path: "/Users/op/.pwragent/worktrees/x/birch" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    expect(filterProjectDecisionTodos([birchWorktreeTodo], "directory:/aster", [birchHandoff])).toEqual([]);
+
+    const scopedHandoffArb = fc.record({
+      kind: fc.constantFrom<"pr" | "brief" | "policy">("pr", "brief", "policy"),
+      projectKey: fc.constantFrom("directory:/aster", "directory:/birch"),
+      threadId: fc.constantFrom("t1", "t2", "t3"),
+      prNum: fc.integer({ min: 1, max: 4 }),
+    }).map(({ kind, projectKey, threadId, prNum }): FactoryHandoff => ({
+      kind,
+      projectKey,
+      prUrl: kind === "pr" ? `https://github.com/northwind/repo/pull/${prNum}` : "",
+      number: kind === "pr" ? prNum : 0,
+      title: "H",
+      threadRef: `pwragent://thread/${threadId}?backend=codex`,
+      acceptedAt: 1_790_000_000_000,
+    }));
+
+    const worktreeTodoArb = fc.record({
+      threadId: fc.constantFrom("t1", "t2", "t3"),
+      isMerge: fc.boolean(),
+      prNum: fc.integer({ min: 1, max: 4 }),
+    }).map(({ threadId, isMerge, prNum }): ThreadTodo => ({
+      id: `todo-${threadId}-${isMerge}-${prNum}`,
+      backend: "codex",
+      threadId,
+      kind: isMerge ? "merge" : "reminder",
+      status: "open",
+      title: "Card",
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/x/repo", label: "repo", path: "/Users/op/.pwragent/worktrees/x/repo" },
+      ...(isMerge ? { action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/northwind/repo/pull/${prNum}` } } : {}),
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+
+    fc.assert(
+      fc.property(
+        fc.array(scopedHandoffArb, { minLength: 1, maxLength: 10 }),
+        fc.array(worktreeTodoArb, { minLength: 1, maxLength: 10 }),
+        (allHandoffs, todos) => {
+          const asterRecent = projectRecentHandoffs(allHandoffs, "directory:/aster");
+          expect(asterRecent.every((item) => sameFactoryProjectKey(item.projectKey, "directory:/aster"))).toBe(true);
+          expect(filterProjectDecisionTodos(todos, "directory:/aster", allHandoffs)?.map((c) => c.id))
+            .toEqual(filterProjectDecisionTodos(todos, "directory:/aster", asterRecent)?.map((c) => c.id));
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("filterProjectDecisionTodos and eligibleThreadFactoryPrs scale linearly with inputs", () => {
+    const H = 80;
+    const T = 160;
+    let todoReads = 0;
+    const handoffs: FactoryHandoff[] = Array.from({ length: H }, (_, i) => ({
+      kind: i % 3 === 0 ? "policy" : "pr",
+      projectKey: "directory:/aster",
+      prUrl: i % 3 === 0 ? "" : `https://github.com/northwind/aster/pull/${i + 1}`,
+      number: i % 3 === 0 ? 0 : i + 1,
+      title: `Handoff ${i}`,
+      threadRef: `pwragent://thread/t${i}?backend=codex`,
+      acceptedAt: 1_790_000_000_000 - i,
+    }));
+    const todos: ThreadTodo[] = Array.from({ length: T }, (_, i) => new Proxy({
+      id: `todo-${i}`,
+      backend: "codex" as const,
+      threadId: `other-${i}`,
+      kind: "merge" as const,
+      status: "open" as const,
+      title: `Merge ${i}`,
+      action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/northwind/aster/pull/${10_000 + i}` },
+      sourceProject: { key: "directory:/Users/op/.pwragent/worktrees/w/aster", label: "aster", path: "/Users/op/.pwragent/worktrees/w/aster" },
+      createdAt: 1,
+      updatedAt: 1,
+    }, {
+      get(target, prop, receiver) {
+        if (prop === "threadId") todoReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    }));
+    filterProjectDecisionTodos(todos, "directory:/aster", handoffs);
+    expect(todoReads).toBeLessThanOrEqual(T);
+
+    const P = 120;
+    let prUrlReads = 0;
+    const prs: PrSummary[] = Array.from({ length: P }, (_, i) => new Proxy({
+      provider: "github.com",
+      number: i + 1,
+      org: "northwind",
+      repo: "aster",
+      url: `https://github.com/northwind/aster/pull/${i + 1}`,
+      title: `PR ${i + 1}`,
+      state: "passing" as const,
+      lifecycleState: "open" as const,
+    }, {
+      get(target, prop, receiver) {
+        if (prop === "url") prUrlReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    }));
+    expect(eligibleThreadFactoryPrs(prs, prs[0])).toHaveLength(P);
+    expect(prUrlReads).toBeLessThanOrEqual(P * 4);
   });
 });

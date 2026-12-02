@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { MaterializeDirectoryLaunchpadResponse } from "@pwragent/shared/contracts/agent";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
@@ -7,6 +7,14 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { rememberFactoryBriefHandoff } from "./factory-handoffs";
 import { factoryTaskStarter } from "./factory-start-task";
 import { formatFactoryError } from "./prepare-for-merge";
+
+export function projectBriefMessage(projectLabel: string, brief: string): string {
+  return [
+    `Draft a project specification for ${projectLabel} from this brief:`,
+    brief.trim(),
+    "Keep this pass planning-only: do not edit files or start implementation yet. Include the intended outcome, acceptance criteria, constraints, risks and open decisions in this thread. Raise one to-do card with a stable key summarizing the open decisions for me to review before implementation (omit unchecked items unless there are concrete decisions I must settle).",
+  ].join("\n\n");
+}
 
 export function FactoryProjectBrief({
   project,
@@ -17,43 +25,75 @@ export function FactoryProjectBrief({
   api: DesktopApi;
   onOpenDecisions?: () => void;
 }) {
+  const [prevProjectKey, setPrevProjectKey] = useState(project.key);
   const [brief, setBrief] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [thread, setThread] = useState<MaterializeDirectoryLaunchpadResponse>();
   const [sent, setSent] = useState(false);
   const submitting = useRef(false);
+  const requestSeqRef = useRef(0);
+  const activeProjectKeyRef = useRef(project.key);
+  activeProjectKeyRef.current = project.key;
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+
+  if (prevProjectKey !== project.key) {
+    setPrevProjectKey(project.key);
+    setBrief("");
+    setBusy(false);
+    setError("");
+    setThread(undefined);
+    setSent(false);
+    submitting.current = false;
+    requestSeqRef.current += 1;
+  }
+
   if (!api.materializeDirectoryLaunchpad || !api.submitThreadReply || !api.getNavigationLaunchpadConfig) return null;
 
+  const envFailure = Boolean(
+    thread?.codexEnvironmentStartupFailure || thread?.codexSkillProfilePersistenceFailure,
+  );
+
   async function submit() {
-    if (submitting.current || !brief.trim()) return;
+    if (submitting.current || envFailure || !brief.trim()) return;
     submitting.current = true;
+    const requestedProjectKey = project.key;
+    const seq = ++requestSeqRef.current;
+    const isCurrent = () => mountedRef.current
+      && activeProjectKeyRef.current === requestedProjectKey
+      && requestSeqRef.current === seq;
     setBusy(true);
     setError("");
     try {
       const trimmed = brief.trim();
-      const text = [
-        `Draft a project specification for ${project.label} from this brief:`, trimmed,
-        "Include the intended outcome, acceptance criteria, constraints, risks and open decisions. Put the spec in this thread and raise a to-do for me to review it before implementation.",
-      ].join("\n\n");
+      const text = projectBriefMessage(project.label, trimmed);
       let activeThread = thread;
       if (activeThread) {
         await api.submitThreadReply!({ backend: activeThread.backend, threadId: activeThread.threadId, input: [{ type: "text", text }] });
       } else {
         const start = await factoryTaskStarter(api, project);
+        if (!isCurrent()) return;
         const result = await start(text, false);
         activeThread = result;
-        setThread(result);
+        if (isCurrent()) setThread(result);
         const failure = result.turnStartFailure ?? result.codexEnvironmentStartupFailure ?? result.codexSkillProfilePersistenceFailure;
-        if (failure) throw new Error(failure.message);
+        if (failure) {
+          void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(result), "attention");
+          throw new Error(failure.message);
+        }
       }
-      void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(activeThread));
-      setSent(true);
+      void rememberFactoryBriefHandoff(project.key, trimmed, buildThreadUrl(activeThread), "started");
+      if (isCurrent()) setSent(true);
     } catch (cause) {
-      setError(formatFactoryError(cause, "Could not send the project brief."));
+      if (isCurrent()) {
+        setError(formatFactoryError(cause, "Could not send the project brief."));
+      }
     } finally {
-      submitting.current = false;
-      setBusy(false);
+      if (isCurrent()) {
+        submitting.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -93,8 +133,12 @@ export function FactoryProjectBrief({
               type="button"
               className={sent ? "button button--primary" : "button button--secondary"}
               onClick={() => {
-                void api.openFactoryThread!(buildThreadUrl(thread)).catch((cause: unknown) =>
-                  setError(formatFactoryError(cause, "Could not open planning thread.")));
+                const requestedProjectKey = project.key;
+                void api.openFactoryThread!(buildThreadUrl(thread)).catch((cause: unknown) => {
+                  if (mountedRef.current && activeProjectKeyRef.current === requestedProjectKey) {
+                    setError(formatFactoryError(cause, "Could not open planning thread."));
+                  }
+                });
               }}
             >
               Open planning thread
@@ -110,6 +154,8 @@ export function FactoryProjectBrief({
               className="button button--secondary"
               type="button"
               onClick={() => {
+                requestSeqRef.current += 1;
+                submitting.current = false;
                 setBrief(""); setThread(undefined); setSent(false); setError("");
               }}
             >
