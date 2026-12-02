@@ -2502,8 +2502,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     ) : null}
                     {settledSectionDrawn ? (
                       <>
-                        {selectedSettledThreads.map(renderUnpinnedRow)}
                         {renderSectionDivider("settled")}
+                        {selectedSettledThreads.map(renderUnpinnedRow)}
                         {settledResource && !settledCollapsed && (settledResource.state.page?.rangeStart ?? 0) > 0 && !settledResource.state.rebaselineRequired ? (
                           <div className="directory-row__threads-slot" role="listitem">
                             <SidebarShowMore kind="reload" busy={Boolean(settledResource.loadingMore)} label="Show settled threads from beginning" onClick={() => void props.pagedNavigation?.restart(settledResourceId)} />

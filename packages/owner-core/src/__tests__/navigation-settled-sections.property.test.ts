@@ -152,6 +152,8 @@ describe("Settled sections in a project", () => {
       const { inSettled, section, displayParent } = model(nodes);
       const hasSettledDemand = navigationSettledThreadResolver(snapshot);
       expect(threads.map(hasSettledDemand)).toEqual(nodes.map((_, i) => inSettled(i)));
+      expect(entries(snapshot, { kind: "lens", lens: "inbox" }).map(({ row }) => row.id).sort())
+        .toEqual(threads.filter((_row, i) => !inSettled(i)).map((row) => row.id).sort());
       const { drawn, trayCounts, projectedRows } = draw(snapshot, { settled: "exclude" });
       expect(drawn.map((row) => row.thread).sort()).toEqual(nodes.map((_, i) => id(i)).sort());
       for (const row of drawn) {
@@ -411,4 +413,18 @@ describe("Settled sections across projects", () => {
       }
     }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
   });
+});
+
+it("keeps a settled, unread tray out of ordinary sidebar pages and their Attention badge", () => {
+  const root = { root: true, parent: -1, pinned: false, settled: true };
+  const nodes = [root, { ...root, root: false, parent: 0, settled: false }, { ...root, settled: false }];
+  const snapshot = index(buildThreads(nodes, true).map((row) => ({ ...row, inbox: { inInbox: true } })));
+  const identities = snapshot.threads.map((thread) => ({ backend: thread.source, threadId: thread.id }));
+  const queries: NavigationQuery[] = [
+    ...(["attention", "inbox", "recents"] as const).map((lens) => ({ kind: "lens" as const, lens })),
+    { kind: "exact", identities, includeAncestry: true, settled: "exclude" },
+  ];
+  for (const query of queries) expect(entries(snapshot, query).map(({ row }) => row.id)).toEqual(["t2"]);
+  expect(entries(snapshot, { kind: "children", parent: identities[0]!, settled: "exclude" })).toEqual([]);
+  expect(projectNavigationQuery({ index: snapshot, request: request({ kind: "directory-index" }) }).counts.review).toBe(1);
 });

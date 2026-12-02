@@ -6292,6 +6292,7 @@ describe("Sidebar", () => {
       title: "Settled Parent",
       updatedAt: sharedThread.updatedAt,
       settledAt: 1_000,
+      subthreadsCollapsed: false,
       inbox: { inInbox: false },
     };
     const child: NavigationThreadSummary = {
@@ -6303,6 +6304,8 @@ describe("Sidebar", () => {
       inbox: { inInbox: false },
     };
     const threads = [parent, child];
+    const project: NavigationDirectorySummary = { ...directories[0]!,
+      threadKeys: threads.map((row) => `${row.source}:${row.id}`), settledCollapsed: false };
     const onSetThreadSettled = vi.fn(async (
       thread: NavigationThreadSummary,
       _settled: boolean,
@@ -6310,7 +6313,8 @@ describe("Sidebar", () => {
       backend: thread.source,
       threadId: thread.id,
     }));
-    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+    render(<Sidebar backends={backends} browseMode="directories"
+      directories={[project]}
       inboxThreads={threads} threads={threads} loading={false}
       onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
       onSetThreadParent={async () => undefined}
@@ -6318,6 +6322,7 @@ describe("Sidebar", () => {
       onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
 
     const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.click(screen.getByRole("button", { name: "PwrAgent" }));
     fireEvent.click(row("Settled Parent"), { metaKey: true });
     fireEvent.click(row("Tray Child"), { metaKey: true });
     fireEvent.contextMenu(row("Tray Child"));

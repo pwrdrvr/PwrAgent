@@ -255,6 +255,7 @@ import {
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
+import { inSettledLive, isSettledThread } from "./paged-directory-presentation";
 import { completedStartInAttention } from "./pending-thread-starts";
 import { type BridgedHoverCard, sidebarPrCardBridge } from "../../lib/hover-card-bridge";
 import {
@@ -1464,9 +1465,10 @@ function SidebarContent(props: SidebarProps) {
     // page goes through the owner's own predicate here, so a narrowed lens
     // never lists what its strip says it hides; a page that honoured the
     // scope passes through unchanged.
+    const hasSettledRows = props.threads.some(isSettledThread);
     const inScope = (key: string) => {
       const row = rowsByKey.get(key);
-      if (!row) return false;
+      if (!row || (hasSettledRows && inSettledLive(row, rowsByKey))) return false;
       if (!attentionScope) return true;
       // Approval and structured-input scopes are only offered when the owner
       // itself counted them, so its page already filtered them.
@@ -1500,6 +1502,7 @@ function SidebarContent(props: SidebarProps) {
   }, [
     props.pagedNavigation?.resources,
     props.browseMode,
+    props.threads,
     pinnedGroupShown,
     rowsByKey,
     attentionScope,
@@ -1597,7 +1600,7 @@ function SidebarContent(props: SidebarProps) {
         const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
         // A missing collection row can also mean the owner has yet to publish
         // it. Only known thread state establishes that the start left Attention.
-        return !thread || completedStartInAttention(thread, attentionScope);
+        return !thread || (!inSettledLive(thread, rowsByKey) && completedStartInAttention(thread, attentionScope));
       });
       if (eligible.length !== creations.length) creations = eligible;
     }
@@ -1898,9 +1901,10 @@ function SidebarContent(props: SidebarProps) {
     jumpSelectionRef.current = selectedItemKey;
     if (jumpedThreadKey && selectedItemKey !== jumpedThreadKey) setJumpedThread(undefined);
   }, [jumpedThreadKey, selectedItemKey]);
-  const visitingThread = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
+  const visitingCandidate = browseMode !== "directories" && jumpedThreadKey && jumpedThreadKey === selectedItemKey
     ? navigationThreadByKey.get(jumpedThreadKey) ?? jumpedThread
     : undefined;
+  const visitingThread = visitingCandidate && !inSettledLive(visitingCandidate, rowsByKey) ? visitingCandidate : undefined;
 
   // The open thread, for the dock that stands in for its row once the row
   // has scrolled out of the list or has no place in it. The row's project

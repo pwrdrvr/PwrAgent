@@ -17,7 +17,7 @@ export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRan
  * Whether live summaries file a thread in Settled: its own settle, or a
  * loaded ancestor's. Pages can lag a Settle or Unsettle; this does not.
  */
-function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
+export function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
   const seen = new Set<NavigationThreadSummary>();
   for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
     if (isSettledThread(current)) return true;
@@ -76,7 +76,7 @@ export type PagedDirectoryPresentation = {
   nextSnoozeWakeAt?: number;
   /** Settled roots, below Snoozed. Empty while the section is folded. */
   settledThreads: NavigationThreadSummary[];
-  /** The open thread when it is settled and its section is folded, drawn above that section's header. */
+  /** The open thread when it is settled and its section is folded, drawn below that section's header. */
   selectedSettledThreads: NavigationThreadSummary[];
   settledCollapsed: boolean;
   /** Owner count of the Settled section; zero draws no section. */

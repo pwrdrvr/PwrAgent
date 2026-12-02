@@ -138,7 +138,7 @@ it("reads every instance's drafts in one viewer request that main resolves per o
   const drafts = [...demand].filter(([id]) => id.startsWith("drafts:"));
   // A peer's own request failed while it was offline; a viewer read never awaits one.
   expect(drafts).toEqual([["drafts:0", expect.objectContaining({ inventory: "viewer",
-    query: { kind: "exact", identities: [remote, local, other], includeAncestry: true, resolveFromOwners: true } })]]);
+    query: { kind: "exact", identities: [remote, local, other], includeAncestry: true, settled: "exclude", resolveFromOwners: true } })]]);
   expect(drafts[0]![1].federationTarget).toBeUndefined();
 
   const many = Array.from({ length: 150 }, (_, index) => ({ backend: "codex" as const, threadId: `t${index}`,
