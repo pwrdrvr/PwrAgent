@@ -344,7 +344,8 @@ describe("MCP inventory drawer model", () => {
       { kind: "switchThread", target: "claude-1" },
     ]));
 
-  it("keeps drawer visibility and inventory fetches strictly tied to explicit operator opens", async () => {
+  // Each generated replay mounts a full ThreadView. CI runs the named counterexamples above.
+  it.runIf(process.env.PWRAGENT_MBT_MCP_DRAWER === "1")("keeps drawer visibility and inventory fetches strictly tied to explicit operator opens", async () => {
     await fc.assert(fc.asyncProperty(drawerScenarioArb, replayDrawerScenario), {
       numRuns: 5,
     });

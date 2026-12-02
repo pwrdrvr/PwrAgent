@@ -136,7 +136,7 @@ import {
   threadComposerScope,
   type ComposerSlotLineage,
 } from "./composer-slot";
-import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
 import type {
@@ -1692,12 +1692,17 @@ export function ThreadView(props: ThreadViewProps) {
       }
     }
   };
+  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
+  const mcpFederationTarget = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget : undefined;
+  const mcpThreadOwnerKey = selectedThread
+    ? buildThreadOwnerKey(selectedThread, mcpFederationTarget?.instanceId)
+    : undefined;
   const [mcpInventoryRequest, setMcpInventoryRequest] =
-    useState<McpInventoryPanelRequest & { threadKey: string }>();
+    useState<McpInventoryPanelRequest & { threadOwnerKey: string }>();
   const mcpInventoryRequestSequence = useRef(0);
   useEffect(() => {
     setMcpInventoryRequest(undefined);
-  }, [selectedThreadKey]);
+  }, [mcpThreadOwnerKey]);
   // MCP access is a per-thread execution setting, so it opens from the
   // composer's thread options the same way sandbox and approval do, and it
   // closes when the operator moves to another thread.
@@ -1769,7 +1774,7 @@ export function ThreadView(props: ThreadViewProps) {
     }
   }, [launchpadConnectionsDock]);
   const [threadMcpAccessKey, setThreadMcpAccessKey] = useState<string>();
-  const threadMcpAccessOpen = selectedThreadKey !== undefined && threadMcpAccessKey === selectedThreadKey;
+  const threadMcpAccessOpen = mcpThreadOwnerKey !== undefined && threadMcpAccessKey === mcpThreadOwnerKey;
   const [waitingHeadingThreadId, setWaitingHeadingThreadId] = useState<string>();
   // The Details tab's folder menu opens the composer's handoff dialog.
   const [workspaceHandoffRequest, setWorkspaceHandoffRequest] = useState<WorkspaceHandoffRequest>();
@@ -1787,8 +1792,6 @@ export function ThreadView(props: ThreadViewProps) {
   // have changed; re-reading then keeps the composer badge honest without
   // subscribing to every write.
   const threadMcpAccessSupported = supportsThreadMcpAccess(selectedThread?.federation);
-  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const mcpFederationTarget = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget : undefined;
   const threadMcpConnectionCount = useThreadMcpConnectionCount({
     backend: selectedThread?.source ?? "codex",
     desktopApi: props.desktopApi,
@@ -1800,7 +1803,7 @@ export function ThreadView(props: ThreadViewProps) {
   useEffect(() => {
     setLaunchpadMcpAccessOpen(false);
     setThreadMcpAccessKey(undefined);
-  }, [selectedThreadKey]);
+  }, [mcpThreadOwnerKey]);
   const onOpenPluginSettings = props.onOpenPluginSettings;
   const openMcpConnectionSettings = useMemo(
     () =>
@@ -1816,17 +1819,17 @@ export function ThreadView(props: ThreadViewProps) {
   );
   const showMcpInventory = useCallback(
     (detail: McpInventoryPanelRequest["detail"]): void => {
-      if (!selectedThreadKey) {
+      if (!mcpThreadOwnerKey) {
         return;
       }
       mcpInventoryRequestSequence.current += 1;
       setMcpInventoryRequest({
         detail,
         requestId: mcpInventoryRequestSequence.current,
-        threadKey: selectedThreadKey,
+        threadOwnerKey: mcpThreadOwnerKey,
       });
     },
-    [selectedThreadKey],
+    [mcpThreadOwnerKey],
   );
   const onSetThreadLock = props.onSetThreadLock;
   const lockThreadFromComposer = useMemo(
@@ -2234,6 +2237,10 @@ export function ThreadView(props: ThreadViewProps) {
     handleReplySubmissionSettled,
     handleAsyncQuestionsDismissedChange,
   } = useThreadQuestionReplies(props, setPendingRequestError);
+  const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
+    threadOwnerKey === mcpThreadOwnerKey
+      ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
+      : Promise.resolve(false));
   const handleBeforeStartTurn = useEventCallback(async (signal?: AbortSignal) => {
     const drifted = await checkSelectedThreadBranchDrift("turn", signal);
     // An aborted check reports no drift. It must still prevent sending.
@@ -3101,7 +3108,7 @@ export function ThreadView(props: ThreadViewProps) {
   });
 
   const showLaunchpadMcpAccess = useCallback(() => setLaunchpadMcpAccessOpen(true), []);
-  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessKey(selectedThreadKey), [selectedThreadKey]);
+  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessKey(mcpThreadOwnerKey), [mcpThreadOwnerKey]);
 
   const launchpadBackend = composerLaunchpad
     ? props.backends.find(
@@ -3742,17 +3749,15 @@ export function ThreadView(props: ThreadViewProps) {
           ) : null}
 
           {mcpInventoryRequest
-            && mcpInventoryRequest.threadKey === selectedThreadKey
+            && mcpInventoryRequest.threadOwnerKey === mcpThreadOwnerKey
             && (selectedThread?.source === "codex"
               || selectedThread?.source === "claude") ? (
             <McpInventoryPanel
               desktopApi={props.desktopApi}
               onDismiss={() => setMcpInventoryRequest(undefined)}
-              key={selectedThreadKey}
+              key={mcpThreadOwnerKey}
               onOpenImport={props.onOpenMcpImport}
-              onRetry={() => selectedThreadKeyRef.current === selectedThreadKey
-                ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
-                : Promise.resolve(false)}
+              onRetry={() => retryMcpSignIn(mcpInventoryRequest.threadOwnerKey)}
               request={mcpInventoryRequest}
               thread={selectedThread}
             />
@@ -3763,6 +3768,7 @@ export function ThreadView(props: ThreadViewProps) {
             && selectedThread
             && threadMcpAccessSupported ? (
             <ThreadMcpAccessPanel
+              key={`access:${mcpThreadOwnerKey}`}
               backend={selectedThread.source}
               desktopApi={props.desktopApi}
               threadId={selectedThread.id}

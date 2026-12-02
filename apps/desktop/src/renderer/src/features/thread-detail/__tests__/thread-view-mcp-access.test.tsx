@@ -106,6 +106,37 @@ describe("ThreadView remote MCP access", () => {
     expect(screen.queryByRole("complementary", { name: "PwrAgent MCPs" })).not.toBeInTheDocument();
   });
 
+  it.each([/^Codex MCPs/, /^PwrAgent MCPs/])("closes %s on an owner-only switch", async (drawer) => {
+    const readThreadMcpConnections = vi.fn<NonNullable<DesktopApi["readThreadMcpConnections"]>>(async () => ({
+      connectionIds: [],
+      providerServersEnabled: true,
+    }));
+    const listThreadMcpServers = vi.fn<NonNullable<DesktopApi["listThreadMcpServers"]>>(async () => ({
+      backend: "codex", threadId: remoteThread.id, detail: "toolsAndAuthOnly", servers: [],
+    }));
+    const desktopApi = { readThreadMcpConnections, listThreadMcpServers };
+    const localThread = { ...remoteThread, federation: undefined };
+    const view = (selectedThread: NavigationThreadSummary) => (
+      <ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={selectedThread} />
+    );
+    const { rerender } = render(view(localThread));
+    fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+    const menuItem = await screen.findByRole("menuitem", { name: drawer });
+    await act(async () => { fireEvent.click(menuItem); });
+    expect(screen.getByRole("complementary", { name: drawer })).toBeInTheDocument();
+    listThreadMcpServers.mockClear();
+    readThreadMcpConnections.mockClear();
+
+    await act(async () => rerender(view(remoteThread)));
+    expect(listThreadMcpServers).not.toHaveBeenCalled();
+    expect(readThreadMcpConnections).toHaveBeenCalledExactlyOnceWith({
+      backend: remoteThread.source, threadId: remoteThread.id, federationTarget: target,
+    });
+    expect(screen.queryByRole("complementary", { name: drawer })).not.toBeInTheDocument();
+    await act(async () => rerender(view(localThread)));
+    expect(screen.queryByRole("complementary", { name: drawer })).not.toBeInTheDocument();
+  });
+
   it("keeps gateway controls hidden for an owner without protocol support", () => {
     const read = vi.fn();
     render(<ThreadView
