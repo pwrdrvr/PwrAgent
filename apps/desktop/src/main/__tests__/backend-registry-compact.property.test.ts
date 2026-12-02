@@ -373,7 +373,7 @@ describe("DesktopBackendRegistry.compactThread routing and admission", () => {
         backend: "claude",
         notification: {
           method: "thread/compacted",
-          params: { threadId, itemId: "boundary-claude-1" },
+          params: { threadId, itemId: "notice:boundary-claude-1" },
         },
       });
     } finally {

@@ -5838,6 +5838,31 @@ function appendPendingAssistantMessage(
   ]);
 }
 
+/**
+ * Claude's owner stores a compaction boundary as its own activity row and
+ * sends that row's id and label live. Build the same row so a later read
+ * replaces it by id.
+ */
+function claudeCompactionEntry(
+  item: Record<string, unknown> | undefined,
+  turn: AppServerThreadTurnMetadata | undefined,
+): AppServerThreadActivityEntry | undefined {
+  const id = typeof item?.id === "string" ? item.id : undefined;
+  if (!id) {
+    return undefined;
+  }
+  const label = typeof item?.text === "string" && item.text ? item.text : "Compacted context";
+  return {
+    type: "activity",
+    id,
+    createdAt: Date.now(),
+    summary: "Compacted context",
+    status: "completed",
+    details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
+    ...(turn ? { turn } : {}),
+  };
+}
+
 function reviewEntryFromCompletedItem(params: {
   turnId?: string;
   item?: {
@@ -8380,10 +8405,13 @@ export function useThreadSessionState(params: {
         });
       }
 
-      if (retainTranscript && (
-        event.notification.method === "thread/compacted"
-        || event.notification.method === "thread/rewound"
-      )) {
+      // Claude's history is PwrAgent's own transcript, and compaction only
+      // appends a "Compacted context" row to it. Earlier rows, cursors and the
+      // running turn all stay valid, so only a rewind, or another backend's
+      // compaction, resets the transcript.
+      const resetsTranscript = event.notification.method === "thread/rewound"
+        || (event.notification.method === "thread/compacted" && event.backend !== "claude");
+      if (retainTranscript && resetsTranscript) {
         // Reads and pagination cursors from before the reset cannot rebuild
         // the new history. Invalidate them before scheduling a fresh read.
         hydrationsRef.current.set(targetThreadKey, transitionThreadHydration(
@@ -9394,6 +9422,36 @@ export function useThreadSessionState(params: {
           }
 
           if (isContextCompactionItemNotification(event.notification)) {
+            // Claude's compaction keeps the transcript, so its boundary row
+            // appears now rather than after a reread at the end of the turn.
+            const compactionEntry = event.backend === "claude"
+              ? claudeCompactionEntry(item, assistantTurn)
+              : undefined;
+            // The owner stores the row before sending it, so a read can
+            // already carry it.
+            if (compactionEntry
+              && !current.response?.replay.entries.some((entry) => entry.id === compactionEntry.id)) {
+              // Pruning reads a row's details to tell whether a read issued
+              // before the row could cover it. Without this, the row vanishes
+              // once a later turn's message lands ahead of that read.
+              for (const detail of compactionEntry.details) recordLiveItemVersion(detail.id);
+              const flushed = flushPendingAssistantToOptimistic(current);
+              return {
+                ...flushed,
+                activeTurnId: flushed.activeTurnId ?? event.notification.params.turnId,
+                expectOwnUpdate: true,
+                interacted: true,
+                lastTouchedAt: nextLastTouchedAt,
+                nextLiveEntrySequence: flushed.nextLiveEntrySequence + 1,
+                optimisticEntries: mergeItems(flushed.optimisticEntries, [
+                  withRendererSequence(compactionEntry, flushed.nextLiveEntrySequence),
+                ]),
+                pendingStatusText:
+                  flushed.activeTurnId || event.notification.params.turnId
+                    ? "Thinking"
+                    : undefined,
+              };
+            }
             return {
               ...current,
               activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
@@ -9952,10 +10010,7 @@ export function useThreadSessionState(params: {
           }
         }
 
-        if (
-          event.notification.method === "thread/compacted"
-          || event.notification.method === "thread/rewound"
-        ) {
+        if (resetsTranscript) {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
           return {
             ...current,
@@ -9975,6 +10030,11 @@ export function useThreadSessionState(params: {
             activeTurnStartedAt: undefined,
             contextWindow: event.backend === "claude" ? current.contextWindow : undefined,
             failedHydrationVersion: undefined,
+            // Live rows can rebuild `response` before the next read, and the
+            // active-turn guard then holds that read back until the turn
+            // ends, leaving only post-reset rows on screen. Without an owner
+            // snapshot the selection effect reads the thread regardless.
+            hydratedFromOwner: undefined,
             hydratedUpdatedAt: undefined,
             lastTouchedAt: nextLastTouchedAt,
             loadedHistory: undefined,
