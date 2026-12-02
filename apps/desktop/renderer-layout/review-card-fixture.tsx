@@ -513,10 +513,17 @@ window.measureReviewCardLayout = () => {
         break;
       }
     }
-    // Check hit test for controls that are vertically in view inside panel and not inside a scrolled PR picker.
+    // Check hit test for controls that are vertically in view inside panel and not inside a scrolled container.
     const inPrPicker = Boolean(control.closest(".review-pr-picker"));
+    const bodyEl = control.closest(".composer__review-body");
+    const clippedByBody = bodyEl
+      ? (() => {
+          const bodyEdges = clippingEdges(bodyEl);
+          return rect.top < bodyEdges.top - TOLERANCE || rect.bottom > bodyEdges.bottom + TOLERANCE;
+        })()
+      : false;
     const verticallyInPanel = rect.top >= panelBounds.top - TOLERANCE && rect.bottom <= panelBounds.bottom + TOLERANCE;
-    if (!inPrPicker && verticallyInPanel && rect.top >= layoutRect.top && rect.bottom <= layoutRect.bottom) {
+    if (!inPrPicker && !clippedByBody && verticallyInPanel && rect.top >= layoutRect.top && rect.bottom <= layoutRect.bottom) {
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
       const hit = document.elementFromPoint(cx, cy);
@@ -524,6 +531,28 @@ window.measureReviewCardLayout = () => {
         findings.push(
           `Control obscured at center (${cx.toFixed(0)},${cy.toFixed(0)}) by ${hit ? describeEl(hit) : "nothing"}: ${describeEl(control)}`,
         );
+      }
+    }
+  }
+
+  // 3b. `.composer__review-body` must never paint its children over Reviewer or Actions.
+  const reviewBody = panel.querySelector(".composer__review-body");
+  const reviewFooterAnchor =
+    panel.querySelector(".composer__review-reviewer") ?? panel.querySelector(".composer__review-actions");
+  if (reviewBody && reviewFooterAnchor && isVisible(reviewBody) && isVisible(reviewFooterAnchor)) {
+    const bodyStyle = getComputedStyle(reviewBody);
+    const bodyClipsY = bodyStyle.overflowY !== "visible";
+    const footerTop = reviewFooterAnchor.getBoundingClientRect().top;
+    if (!bodyClipsY) {
+      for (const child of reviewBody.querySelectorAll("*")) {
+        if (!isVisible(child)) continue;
+        const childRect = child.getBoundingClientRect();
+        if (childRect.height > 0 && childRect.bottom > footerTop + TOLERANCE) {
+          findings.push(
+            `Review body overflows over ${describeEl(reviewFooterAnchor)} by ${(childRect.bottom - footerTop).toFixed(1)}px: ${describeEl(child)}`,
+          );
+          break;
+        }
       }
     }
   }

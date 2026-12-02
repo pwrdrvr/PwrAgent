@@ -59096,6 +59096,10 @@ button.stepped-bar__tick:focus-visible {
   background: var(--bg-panel);
 }
 
+/* Scroll inside `.composer__review-body` on every target when vertical space is
+   tight. Branch and commit menus portal to `document.body`, and Reviewer and
+   Actions sit outside this container, so neither popovers nor actions clip or
+   overlap. */
 .composer__review-body {
   display: flex;
   flex: 0 1 auto;
@@ -59103,12 +59107,6 @@ button.stepped-bar__tick:focus-visible {
   gap: inherit;
   min-width: 0;
   min-height: 0;
-}
-
-/* Scroll only when no in-body absolute popover (branch or commit picker) is
-   mounted; Reviewer and Actions sit outside this container so their popovers
-   and buttons stay unclipped and reachable even in a 640px window. */
-.composer__review-body:not(:has(.review-branch-picker, .review-commit-picker)) {
   margin: -3px;
   padding: 3px;
   overflow-y: auto;
@@ -59475,6 +59473,14 @@ select.composer__review-input {
   border-radius: 8px;
   background: var(--bg-panel-elevated);
   box-shadow: var(--shadow-popover);
+}
+
+.review-branch-picker__menu--portal,
+.review-commit-picker__menu--portal {
+  position: fixed;
+  top: auto;
+  right: auto;
+  z-index: 150;
 }
 
 .review-commit-picker__option {

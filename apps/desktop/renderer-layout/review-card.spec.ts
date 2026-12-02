@@ -36,7 +36,7 @@ const prArb = fc.record({
 const scenarioArb: fc.Arbitrary<ReviewCardScenario> = fc
   .record({
     paneWidth: fc.constantFrom(280, 300, 340, 380, 412, 440, 480, 520, 560, 594, 620, 760),
-    paneHeight: fc.constantFrom(540, 640, 720, 900),
+    paneHeight: fc.constantFrom(380, 540, 640, 720, 900),
     withContextRail: fc.boolean(),
     theme: fc.constantFrom("dark" as const, "light" as const),
     threadBackend: fc.constantFrom("codex" as const, "claude" as const, "acp:antigravity" as const),
@@ -273,14 +273,102 @@ const shortWindowMultiPrBatchScenario: ReviewCardScenario = {
   autoFixSupported: true,
 };
 
+let pageErrors: string[] = [];
+
+async function expectUnclippedMenu(
+  page: Page,
+  menuSelector: string,
+  minVisibleHeight: number,
+) {
+  const menu = page.locator(menuSelector);
+  await expect(menu).toBeVisible();
+  const report = await menu.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    let visLeft = Math.max(0, rect.left);
+    let visRight = Math.min(window.innerWidth, rect.right);
+    let visTop = Math.max(0, rect.top);
+    let visBottom = Math.min(window.innerHeight, rect.bottom);
+
+    const isFixed = getComputedStyle(element).position === "fixed";
+    const clippedBy: string[] = [];
+    for (let ancestor = element.parentElement; ancestor && ancestor !== document.documentElement; ancestor = ancestor.parentElement) {
+      const style = getComputedStyle(ancestor);
+      if (isFixed) {
+        // Only a containing block (transform/filter/contain: layout|paint) clips a fixed element.
+        const trapsFixed =
+          style.transform !== "none"
+          || style.filter !== "none"
+          || style.contain.includes("paint")
+          || style.contain.includes("layout");
+        if (!trapsFixed) continue;
+      }
+      const clipsX = style.overflowX !== "visible";
+      const clipsY = style.overflowY !== "visible";
+      if (!clipsX && !clipsY) continue;
+      const aRect = ancestor.getBoundingClientRect();
+      const aLeft = aRect.left + ancestor.clientLeft;
+      const aTop = aRect.top + ancestor.clientTop;
+      const aRight = aLeft + ancestor.clientWidth;
+      const aBottom = aTop + ancestor.clientHeight;
+      if (clipsX) {
+        if (aLeft > visLeft + 1 || aRight < visRight - 1) {
+          clippedBy.push(`${ancestor.tagName.toLowerCase()}.${[...ancestor.classList].join(".")} (x)`);
+        }
+        visLeft = Math.max(visLeft, aLeft);
+        visRight = Math.min(visRight, aRight);
+      }
+      if (clipsY) {
+        if (aTop > visTop + 1 || aBottom < visBottom - 1) {
+          clippedBy.push(`${ancestor.tagName.toLowerCase()}.${[...ancestor.classList].join(".")} (y)`);
+        }
+        visTop = Math.max(visTop, aTop);
+        visBottom = Math.min(visBottom, aBottom);
+      }
+    }
+
+    const visibleWidth = Math.max(0, visRight - visLeft);
+    const visibleHeight = Math.max(0, visBottom - visTop);
+    const topProbeX = visLeft + visibleWidth / 2;
+    const topProbeY = visTop + Math.min(16, visibleHeight / 2);
+    const midProbeY = visTop + visibleHeight / 2;
+    const topHit = visibleWidth > 0 && visibleHeight > 0
+      ? document.elementFromPoint(topProbeX, topProbeY)
+      : null;
+    const midHit = visibleWidth > 0 && visibleHeight > 0
+      ? document.elementFromPoint(topProbeX, midProbeY)
+      : null;
+    return {
+      rawWidth: rect.width,
+      rawHeight: rect.height,
+      visibleWidth,
+      visibleHeight,
+      clippedBy,
+      topHitInside: Boolean(topHit && (element === topHit || element.contains(topHit))),
+      midHitInside: Boolean(midHit && (element === midHit || element.contains(midHit))),
+    };
+  });
+
+  expect(report.clippedBy, `${menuSelector} clipped by ancestor`).toEqual([]);
+  expect(report.visibleWidth, `${menuSelector} visible width`).toBeGreaterThanOrEqual(report.rawWidth - 2);
+  expect(report.visibleHeight, `${menuSelector} visible height`).toBeGreaterThanOrEqual(
+    Math.max(minVisibleHeight, report.rawHeight - 2),
+  );
+  expect(report.topHitInside, `${menuSelector} top area painted and hittable`).toBe(true);
+  expect(report.midHitInside, `${menuSelector} middle area painted and hittable`).toBe(true);
+}
+
 test.beforeEach(async ({ page }) => {
-  const pageErrors: string[] = [];
+  pageErrors = [];
   page.on("pageerror", (error) => {
     pageErrors.push(error.stack ?? error.message);
   });
   await page.goto("/review-card.html");
   await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
   expect(pageErrors).toEqual([]);
+});
+
+test.afterEach(() => {
+  expect(pageErrors, "uncaught pageerror during scenario").toEqual([]);
 });
 
 test("keeps the narrow review card and its actions inside a pane beside a pinned rail", async ({ page }) => {
@@ -304,8 +392,30 @@ test("keeps Start review and the composer footer reachable in a 640px window", a
   expect(result.findings).toEqual([]);
 });
 
+test("scrolls baseBranch and commit fields without overlapping Reviewer in a tight pane", async ({ page }) => {
+  for (const selectTarget of ["baseBranch", "commit"] as const) {
+    const result = await runScenario(page, {
+      ...reportedNarrowRailScenario,
+      paneWidth: 300,
+      paneHeight: 380,
+      withContextRail: false,
+      selectTarget,
+    });
+    expect(result.findings, `${selectTarget} in 300x380 pane`).toEqual([]);
+    const scrolled = await page.locator(".composer__review-body").evaluate((body) => ({
+      overflowY: getComputedStyle(body).overflowY,
+      scrollHeight: body.scrollHeight,
+      clientHeight: body.clientHeight,
+    }));
+    expect(scrolled.overflowY, `${selectTarget} body scrolls`).toBe("auto");
+    expect(scrolled.scrollHeight, `${selectTarget} body actually overflows vertically`).toBeGreaterThan(
+      scrolled.clientHeight,
+    );
+  }
+});
+
 test("keeps upward pickers unclipped inside the narrow review card", async ({ page }) => {
-  // Base branch picker
+  // Base branch picker (portalled out of scrollable `.composer__review-body`)
   await runScenario(page, {
     ...reportedNarrowRailScenario,
     paneWidth: 380,
@@ -313,25 +423,19 @@ test("keeps upward pickers unclipped inside the narrow review card", async ({ pa
     selectTarget: "baseBranch",
   });
   await page.locator(".review-branch-picker .composer__review-input").click();
-  const branchMenu = page.locator(".review-branch-picker__menu");
-  await expect(branchMenu).toBeVisible();
-  expect((await branchMenu.boundingBox())!.height).toBeGreaterThan(150);
+  await expectUnclippedMenu(page, ".review-branch-picker__menu", 150);
   await page.keyboard.press("Escape");
 
-  // Commit picker
+  // Commit picker (portalled out of scrollable `.composer__review-body`)
   await page.locator('.composer__review-option[data-review-target="commit"]').click();
   await page.locator(".review-commit-picker .composer__review-input").click();
-  const commitMenu = page.locator(".review-commit-picker__menu");
-  await expect(commitMenu).toBeVisible();
-  expect((await commitMenu.boundingBox())!.height).toBeGreaterThan(50);
+  await expectUnclippedMenu(page, ".review-commit-picker__menu", 50);
   await page.keyboard.press("Escape");
 
   // Reviewer model settings picker (sits outside `.composer__review-body`)
   await page.locator('.composer__review-option[data-review-target="pullRequest"]').click();
   await page.locator(".composer__review-reviewer .model-settings__pill").click();
-  const modelPanel = page.locator(".composer__review-reviewer .model-settings__panel");
-  await expect(modelPanel).toBeVisible();
-  expect((await modelPanel.boundingBox())!.height).toBeGreaterThan(180);
+  await expectUnclippedMenu(page, ".composer__review-reviewer .model-settings__panel", 180);
   await page.keyboard.press("Escape");
 
   // Review location dropdown (also sits outside `.composer__review-body`)
@@ -343,9 +447,7 @@ test("keeps upward pickers unclipped inside the narrow review card", async ({ pa
     selectTarget: "pullRequest",
   });
   await page.locator(".composer__review-location-chip .composer-dropdown__button").click();
-  const locationMenu = page.locator(".composer__review-location-chip .composer-dropdown__menu");
-  await expect(locationMenu).toBeVisible();
-  expect((await locationMenu.boundingBox())!.height).toBeGreaterThan(60);
+  await expectUnclippedMenu(page, ".composer__review-location-chip .composer-dropdown__menu", 60);
 });
 
 test("review card stays contained and readable across generated widths, targets, and copy", async ({ page }) => {
