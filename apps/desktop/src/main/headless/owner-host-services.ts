@@ -43,6 +43,7 @@ export function createHeadlessOwnerHostServices(options: {
     notifications: { notifyAttention: () => {}, notifyTerminal: () => {}, notifyApproval: () => {}, clearAttentionKey: () => {} },
     ui: { isWindowVisible: () => false, pickFiles: async () => ({ canceled: true, filePaths: [] }), explainLocalNetwork: async () => {} },
     starMap: { sendCommand: async () => undefined, readView: () => undefined, readFocus: () => undefined },
+    factory: { sendCommand: async () => undefined, readFocus: () => undefined },
     updates: { check: async () => unavailable(), read: unavailable, install: async () => unavailable(), requestQuit: async () => unavailable() },
     workers: { forkClaudeSessionReader: async (file, env) => forkOwnerWorker(file, env) },
     storageMaintenance: {

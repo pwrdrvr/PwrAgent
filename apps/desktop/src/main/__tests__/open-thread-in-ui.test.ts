@@ -3,7 +3,7 @@ import type { WebContents } from "electron";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createOpenThreadInUi } from "../shell/native-voice/open-thread-in-ui";
-import { publishOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
+import { publishOperatorFocus, readOperatorFocus, resetOperatorFocusRegistry } from "../shell/native-voice/operator-focus-registry";
 
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: () => undefined }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: vi.fn() }));
@@ -101,6 +101,36 @@ describe("open_thread in the graphical main window", () => {
     send.mockReturnValue(undefined as never);
     expect(await open(args)).toMatchObject({ ok: false, error: { code: "ui_not_available" } });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("still targets the local main window for open_thread after Factory publishes view='factory' focus", async () => {
+    const main = windowContents(1);
+    const factory = windowContents(2);
+    publishOperatorFocus({ webContents: main, focus: { view: "thread" }, now: 1 });
+    publishOperatorFocus({
+      webContents: factory,
+      focus: {
+        view: "factory",
+        factory: {
+          projectKey: "directory:/example/aster",
+          repository: "northwind-labs/Aster",
+          mode: "board",
+          focusedPr: { number: 42, headSha: "a".repeat(40), title: "PR 42" },
+        },
+      },
+      now: 2,
+    });
+    expect(readOperatorFocus()?.focus).toMatchObject({
+      view: "factory",
+      factory: { repository: "northwind-labs/Aster", mode: "board", focusedPr: { number: 42 } },
+    });
+
+    const send = vi.fn(() => main);
+    const open = createOpenThreadInUi({ send, localInstanceId: async () => "local" });
+    const result = open(args);
+    expect(send).toHaveBeenCalledWith(args, { preferWebContents: main, requirePreferred: true });
+    publishOperatorFocus({ webContents: main, focus, now: 3 });
+    expect((await result).ok).toBe(true);
   });
 
   it("settles and cleans up when dispatch throws", async () => {

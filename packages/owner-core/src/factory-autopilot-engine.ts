@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   type FactoryApprovalRecord,
   type FactoryAutopilotProjectSnapshot,
+  type FactoryConditionalMergeGate,
   type FactoryObserveEntry,
   type FactoryObserveStepKind,
   type FactoryObserveSummary,
@@ -54,6 +55,7 @@ export interface FactoryAutopilotStore {
   readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
   listRuns(projectKey: string, limit?: number): FactoryRun[];
   listRunsByPrNumber?(prNumber: number, limit?: number): FactoryRun[];
+  listActiveConditionalMergeRuns?(limit?: number): FactoryRun[];
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,
@@ -247,6 +249,11 @@ export type FactoryRunEvent =
     kind: "client_merge_status_updated";
     status: "waiting" | "merging" | "merged" | "cancelled" | "blocked";
     reason?: string;
+    at: number;
+  }
+  | {
+    kind: "conditional_merge_updated";
+    gate: FactoryConditionalMergeGate;
     at: number;
   }
   | {
@@ -1687,6 +1694,45 @@ export function reduceFactoryRun(
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
+    case "conditional_merge_updated": {
+      next.conditionalMergeGate = structuredClone(event.gate);
+      if (event.gate.status === "merged") {
+        next.prLifecycle = "merged";
+        next.stage = "land";
+        next.status = "completed";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        pushStep({
+          id: `conditional-merged:${event.gate.id}`,
+          stage: "land",
+          kind: "client_merged",
+          status: "done",
+          title: `Merged #${event.gate.prNumber} after conditional gate`,
+          detail: event.gate.reason ?? `Merged commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} after follow-up, review, and CI passed.`,
+          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+          startedAt: event.at,
+          completedAt: event.at,
+        });
+      } else if (event.gate.status === "aborted") {
+        next.status = "needs_you";
+        next.blockerKind = "enqueue_failed";
+        next.blockerReason = event.gate.reason ?? "Conditional auto-merge aborted";
+        pushStep({
+          id: `conditional-aborted:${event.gate.id}`,
+          stage: "land",
+          kind: "client_merge_cancelled",
+          status: "gate",
+          title: `Parked conditional merge for #${event.gate.prNumber}`,
+          detail: event.gate.reason ?? "Conditional auto-merge aborted and raised a Project to-do decision card.",
+          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+          startedAt: event.at,
+          completedAt: event.at,
+        });
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
     case "spend_recorded": {
       const normalized = roundUsd(Math.max(0, event.totalSpendUsd));
       if (normalized <= next.spendUsd) {
@@ -2166,6 +2212,14 @@ export class FactoryAutopilotEngine {
 
   listRuns(projectKey: string, limit?: number): FactoryRun[] {
     return this.store.listRuns(projectKey, limit);
+  }
+
+  listRunsByPrNumber(prNumber: number, limit?: number): FactoryRun[] {
+    return this.store.listRunsByPrNumber?.(prNumber, limit) ?? [];
+  }
+
+  listActiveConditionalMergeRuns(limit?: number): FactoryRun[] {
+    return this.store.listActiveConditionalMergeRuns?.(limit) ?? [];
   }
 
   readProjectSnapshot(input: {

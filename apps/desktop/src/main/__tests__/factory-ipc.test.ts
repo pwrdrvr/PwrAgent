@@ -2,9 +2,10 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
+import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
 import { registerWindowChannels, WINDOW_KIND_FACTORY, WINDOW_KIND_MAIN } from "../shell/window-channels";
 
 type Invoke = { sender: { mainFrame: object }; senderFrame: object | undefined };
@@ -163,4 +164,46 @@ it("passes Autopilot commands only from the local operator's top-level windows",
   await expect(invoke(FACTORY_AUTOPILOT_CHANNEL, factory, request)).resolves.toEqual({ runs: [] });
   await expect(invoke(FACTORY_AUTOPILOT_CHANNEL, local, request)).resolves.toEqual({ runs: [] });
   expect(autopilot.mock.calls).toEqual([[request], [request]]);
+});
+
+it("accepts Factory UI command results only from the top-level Factory window with valid payloads", async () => {
+  resetFactoryCommandBus();
+  const main = windowFrame(WINDOW_KIND_MAIN);
+  const factory = windowFrame(WINDOW_KIND_FACTORY);
+  const factoryWc = Object.assign(factory.sender, {
+    id: 501,
+    isDestroyed: () => false,
+    send: vi.fn(),
+    once: vi.fn(),
+    removeListener: vi.fn(),
+  });
+  Object.assign(main.sender, { id: 502 });
+
+  const pending = sendFactoryUiCommand(
+    { kind: "focus_item", args: { prNumber: 42 } },
+    { webContents: () => factoryWc as never, timeoutMs: 2_000, newRequestId: () => "req-42" },
+  );
+  await Promise.resolve();
+  expect(factoryWc.send).toHaveBeenCalledTimes(1);
+
+  const validResult = {
+    requestId: "req-42",
+    kind: "focus_item" as const,
+    response: {
+      ok: true as const,
+      data: {
+        actionSummary: "Opened PR #42",
+        focus: { view: "factory" as const, factory: { mode: "board" as const, focusedPr: { number: 42 } } },
+      },
+    },
+  };
+  // Main window, subframe, and malformed payloads are ignored.
+  invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, main, validResult);
+  invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, { ...factory, senderFrame: {} }, validResult);
+  invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, factory, { requestId: "req-42", kind: "focus_item", response: "bad" });
+
+  // Valid result from top-level Factory window resolves the command.
+  invoke(FACTORY_UI_COMMAND_RESULT_CHANNEL, factory, validResult);
+  await expect(pending).resolves.toEqual(validResult.response);
+  resetFactoryCommandBus();
 });

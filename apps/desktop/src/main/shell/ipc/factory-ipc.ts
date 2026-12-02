@@ -1,5 +1,6 @@
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { isFactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import {
@@ -10,8 +11,10 @@ import {
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
+  FACTORY_UI_COMMAND_RESULT_CHANNEL,
 } from "../../../shared/ipc";
 import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { resolveFactoryUiCommand } from "../factory-command-bus";
 import { showFactoryWindow } from "../factory-window";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
@@ -25,6 +28,7 @@ const channels = [
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_UI_COMMAND_RESULT_CHANNEL,
 ];
 
 function isTopFrame(event: IpcMainInvokeEvent): boolean {
@@ -109,6 +113,11 @@ export function registerFactoryIpcHandlers(
       ...(remoteInstanceId ? { federationTarget: { scope: "remote", instanceId: remoteInstanceId } } : {}),
     }, { preferWebContents: target, requirePreferred: true });
     if (!routed) throw new Error("Open the main PwrAgent window to view this thread.");
+  });
+  ipcMain.handle(FACTORY_UI_COMMAND_RESULT_CHANNEL, (event, result: unknown) => {
+    if (!isTopFrame(event) || !isFactoryWindowWebContents(event.sender)) return;
+    if (!isFactoryUiCommandResult(result)) return;
+    resolveFactoryUiCommand({ senderId: event.sender.id, result });
   });
 }
 

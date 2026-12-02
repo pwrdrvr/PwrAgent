@@ -16,6 +16,7 @@ export const AGENT_TOOL_CATALOG_IDS = [
   "star_map",
   "thread_todos",
   "openai_decisions",
+  "factory",
 ] as const;
 
 export type AgentToolCatalogId = (typeof AGENT_TOOL_CATALOG_IDS)[number];

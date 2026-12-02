@@ -1,4 +1,4 @@
-import { BrowserWindow } from "electron";
+import { BrowserWindow, type WebContents } from "electron";
 import { readBootstrapAppearance, themedWindowAdditionalArguments } from "../settings/appearance-bootstrap";
 import {
   auxiliaryWindowChromeOptions,
@@ -14,6 +14,10 @@ import { registerWindowChannels, WINDOW_KIND_FACTORY } from "./window-channels";
 import { placementForSourceDisplay, positionWindowForSourceDisplay, type WindowPlacementSource } from "./window-placement";
 
 let factoryWindow: BrowserWindow | undefined;
+
+export function factoryWindowWebContents(): WebContents | undefined {
+  return factoryWindow && !factoryWindow.isDestroyed() ? factoryWindow.webContents : undefined;
+}
 
 export function showFactoryWindow(source: WindowPlacementSource): void {
   if (factoryWindow && !factoryWindow.isDestroyed()) {

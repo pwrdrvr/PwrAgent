@@ -1,0 +1,525 @@
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { landingRisk } from "@pwragent/shared/factory-landing-risk";
+import { readyDecisionProviders } from "@pwragent/shared/decision-models";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { getMainLogger } from "../log";
+import type { OpenAIDecisionsService } from "../openai-decisions/openai-decisions-service";
+import { readDecisionProvidersReadiness } from "../openai-decisions/decision-provider-targets";
+import type { OwnerHostServices } from "../owner-host";
+import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
+import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
+import type { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { createThreadReviewStorage } from "../storage/desktop-runtime-storage";
+import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
+import {
+  createFactoryAgentToolsHandler,
+  type FactoryDispatchThreadResult,
+} from "./factory-agent-tools-service";
+import type { FactoryAutopilotLanding } from "./factory-autopilot-landing";
+import { evaluateProjectAutopilotGuards } from "./factory-autopilot-landing";
+import {
+  fetchGithubPrLiveSnapshot,
+  mapFactoryPrAssessmentToJevOverrides,
+  parseGithubRepositorySlug,
+} from "./factory-autopilot-live-pr";
+import type { FactoryAutopilotRuntime } from "./factory-autopilot-runtime";
+import {
+  createFactoryConditionalMergeCoordinator,
+  type ConditionalMergeCoordinator,
+} from "./factory-conditional-merge-coordinator";
+
+const log = getMainLogger("pwragent:factory-tools");
+
+export interface WireOwnerFactoryToolsOptions {
+  host: OwnerHostServices;
+  registry: DesktopBackendRegistry;
+  service: ReturnType<typeof getDesktopAppServerService>;
+  settings: DesktopSettingsService;
+  federationRuntime: DesktopFederationRuntime;
+  decisionHandler: Pick<OpenAIDecisionsService, "invokeFactoryAssessment">;
+  factoryAutopilot?: FactoryAutopilotRuntime;
+  factoryAutopilotLanding?: FactoryAutopilotLanding;
+  recordTerminalPrLifecycle: (prUrl: string, lifecycle: "closed" | "merged") => void;
+  ownerSubscriptions: Set<() => void>;
+}
+
+function reviewMatchesRepositoryPr(review: ThreadReview, repository: string, prNumber: number): boolean {
+  const [owner = "", repo = ""] = repository.split("/");
+  const named = review.context?.pullRequests?.length
+    ? review.context.pullRequests
+    : review.context?.pullRequest ? [review.context.pullRequest] : [];
+  return named.some((candidate) =>
+    candidate.provider === "github.com"
+    && candidate.org.toLowerCase() === owner.toLowerCase()
+    && candidate.repo.toLowerCase() === repo.toLowerCase()
+    && candidate.number === prNumber,
+  );
+}
+
+export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
+  conditionalMerge?: ConditionalMergeCoordinator;
+} {
+  const {
+    host,
+    registry,
+    service,
+    settings,
+    federationRuntime,
+    decisionHandler,
+    factoryAutopilot,
+    factoryAutopilotLanding,
+    recordTerminalPrLifecycle,
+    ownerSubscriptions,
+  } = options;
+
+  const resolveDecisionAuthority = async () => {
+    const readiness = await readDecisionProvidersReadiness(settings);
+    const ready = readyDecisionProviders(readiness);
+    const provider = ready.includes("jev") ? "jev" as const : ready.includes("openai") ? "openai" as const : undefined;
+    if (!provider) return undefined;
+    const model = provider === "jev" ? "jev-latest" : "gpt-4o-mini";
+    return {
+      provider,
+      model,
+      prepareDispatch: async () => () => {},
+    };
+  };
+
+  const readThreadReviewsForPr = (params: {
+    repository: string;
+    prNumber: number;
+    linkedThreads: readonly { threadRef: string; instanceId?: string }[];
+  }): ThreadReview[] => {
+    try {
+      const store = createThreadReviewStorage();
+      const reviews: ThreadReview[] = [];
+      const seen = new Set<string>();
+      for (const linked of params.linkedThreads) {
+        if (linked.instanceId) continue;
+        const parsed = parseThreadUrl(linked.threadRef);
+        if (!parsed?.backend || !parsed.threadId) continue;
+        let count = 0;
+        for (const review of store.iterate({ backend: parsed.backend, threadId: parsed.threadId, status: "all" })) {
+          count += 1;
+          if (count > 20) break;
+          if (seen.has(review.id)) continue;
+          if (!reviewMatchesRepositoryPr(review, params.repository, params.prNumber)) continue;
+          seen.add(review.id);
+          reviews.push(review);
+        }
+      }
+      return reviews;
+    } catch {
+      return [];
+    }
+  };
+
+  const mergePullRequest = async (params: {
+    projectKey: string;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+    headOid: string;
+    method: "squash" | "merge" | "rebase";
+  }): Promise<{ merged: boolean; summary: string }> => {
+    if (!settings.isForgeEnabled("github")) {
+      throw new Error("GitHub mutations are disabled in Settings.");
+    }
+    const live = await fetchGithubPrLiveSnapshot({
+      requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+      repository: params.repository,
+      prNumber: params.prNumber,
+    });
+    if (!live || live.lifecycle !== "open" || live.draft) {
+      return {
+        merged: false,
+        summary: !live
+          ? `Could not confirm PR #${params.prNumber} on GitHub.`
+          : live.draft
+            ? `PR #${params.prNumber} is a draft.`
+            : `PR #${params.prNumber} is already ${live.lifecycle}.`,
+      };
+    }
+    if (!live.headOid || live.headOid.toLowerCase() !== params.headOid.toLowerCase()) {
+      return {
+        merged: false,
+        summary: `PR #${params.prNumber} head moved from ${params.headOid.slice(0, 7)} to ${live.headOid?.slice(0, 7) ?? "unknown"} before merge.`,
+      };
+    }
+    const fetcher = new GithubPrFetcher();
+    const result = await fetcher.mergePullRequest({
+      pullRequest: params.prUrl,
+      method: params.method,
+      assertCanMerge: () => {},
+      checkStackOrder: true,
+    });
+    recordTerminalPrLifecycle(params.prUrl, "merged");
+    return { merged: true, summary: result.summary };
+  };
+
+  const conditionalMerge = factoryAutopilot
+    ? createFactoryConditionalMergeCoordinator(factoryAutopilot.engine, {
+        readPolicy: async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy,
+        readGuards: (run) => evaluateProjectAutopilotGuards({
+          projectKey: run.projectKey,
+          repository: run.repository,
+          prUrl: run.prUrl,
+          threadId: run.conditionalMergeGate?.threadId,
+        }),
+        readLiveObservation: async (gate) => {
+          const live = settings.isForgeEnabled("github")
+            ? await fetchGithubPrLiveSnapshot({
+                requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+                repository: gate.repository,
+                prNumber: gate.prNumber,
+              }).catch(() => undefined)
+            : undefined;
+          const headOid = (live?.headOid ?? gate.targetHeadOid ?? gate.initialHeadOid)?.toLowerCase();
+          const [owner = "", repo = ""] = gate.repository.split("/");
+          const projection = owner && repo
+            ? await service.readFactoryProject({
+                projectKey: gate.projectKey,
+                repository: repo,
+                refresh: true,
+              }).catch(() => undefined)
+            : undefined;
+          const prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+          const checksState = prRow?.activity?.checks;
+          const linkedThreads = prRow?.localState?.threads ?? [
+            { threadRef: gate.threadRef, ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}) },
+          ];
+          const reviews = readThreadReviewsForPr({
+            repository: gate.repository,
+            prNumber: gate.prNumber,
+            linkedThreads,
+          });
+          let coversHead = false;
+          let openBlockers = 0;
+          if (headOid) {
+            for (const review of reviews) {
+              if (review.couldNotRun) continue;
+              const rHead = review.context?.headCommit?.toLowerCase();
+              const rFixed = review.fixedThroughCommit?.toLowerCase();
+              if (rHead !== headOid && rFixed !== headOid) continue;
+              const open = Math.max(openFindingCount(review), review.items.filter((i) => i.status === "open").length);
+              openBlockers += open;
+              if (open === 0 && review.status === "handled") coversHead = true;
+            }
+            if (live?.humanApprovals.some((a) => a.commitOid.toLowerCase() === headOid)) {
+              coversHead = true;
+            }
+          }
+          let assessmentImpact: "limited" | "disruptive" | "severe" | "unknown" | undefined;
+          let jevOverrides;
+          if (headOid && live?.baseOid) {
+            const authority = await resolveDecisionAuthority();
+            if (authority) {
+              try {
+                const raw = await decisionHandler.invokeFactoryAssessment(
+                  { backend: "codex", threadId: gate.threadId },
+                  authority,
+                  {
+                    pullRequest: gate.prUrl,
+                    headSha: headOid,
+                    baseSha: live.baseOid,
+                    outcome: `Conditional merge verification for ${gate.repository}#${gate.prNumber}`,
+                    change: `Changed files (${live.changedFiles.length}): ${live.changedFiles.slice(0, 40).join(", ") || "none listed"}`,
+                    evidence: [],
+                  },
+                  AbortSignal.timeout(45_000),
+                );
+                const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
+                const rawImpact = typeof answers.impact === "string"
+                  ? answers.impact
+                  : typeof (answers.impact as { value?: unknown } | undefined)?.value === "string"
+                    ? String((answers.impact as { value?: unknown }).value)
+                    : undefined;
+                if (
+                  rawImpact === "limited"
+                  || rawImpact === "disruptive"
+                  || rawImpact === "severe"
+                  || rawImpact === "unknown"
+                ) {
+                  assessmentImpact = rawImpact;
+                }
+                jevOverrides = mapFactoryPrAssessmentToJevOverrides(raw);
+              } catch {
+                // Fall back to deterministic landingRisk + policy evaluation.
+              }
+            }
+          }
+          const changedFiles = live?.changedFiles ?? [];
+          const risk = landingRisk(
+            {
+              files: changedFiles.map((filePath) => ({ path: filePath, additions: 0, deletions: 0 })),
+              truncated: false,
+              additions: 0,
+              deletions: 0,
+              changedFiles: changedFiles.length,
+              visualProof: false,
+            },
+            undefined,
+            checksState === "passed",
+            jevOverrides,
+          );
+          const filledHumanSeats = headOid
+            ? new Set((live?.humanApprovals ?? []).filter((a) => a.commitOid.toLowerCase() === headOid).map((a) => a.actor.toLowerCase())).size
+            : 0;
+          return {
+            lifecycle: live?.lifecycle ?? prRow?.lifecycle,
+            draft: live?.draft ?? prRow?.draft,
+            headOid,
+            checksHeadOid: prRow?.revision?.headOid?.toLowerCase(),
+            checksState,
+            mergeableState: live?.mergeableState ?? prRow?.localState?.mergeable,
+            reviewDecision: live?.reviewDecision ?? prRow?.activity?.review,
+            independentReviewCoversHead: coversHead,
+            openReviewBlockers: openBlockers,
+            changedFiles,
+            assessmentImpact,
+            riskBand: risk.range.bands[1],
+            filledHumanSeats,
+          };
+        },
+        triggerIndependentReview: async (gate) => {
+          if (gate.threadInstanceId) return;
+          if (!isAppServerBackendKind(gate.threadBackend)) return;
+          await registry.submitReview({
+            backend: gate.threadBackend,
+            threadId: gate.threadId,
+            target: { type: "pullRequest", url: gate.prUrl },
+          });
+        },
+        mergePullRequest,
+        raiseDecisionTodo: async ({ gate, violationKind, reason, targetHeadOid }) => {
+          const todoService = getThreadTodoService();
+          const backend: AppServerBackendKind = isAppServerBackendKind(gate.threadBackend) ? gate.threadBackend : "codex";
+          const label = gate.repository.split("/")[1] || gate.repository;
+          const added = todoService.add({
+            backend,
+            threadId: gate.threadId,
+            sourceProject: { key: gate.projectKey, label, path: gate.projectKey },
+            input: {
+              key: `factory-conditional-merge:${gate.repository}#${gate.prNumber}:${gate.id}`,
+              title: `Decision needed: conditional merge parked for PR #${gate.prNumber} (${violationKind})`,
+              detail: `${reason}\n\nPR: ${gate.prUrl}${targetHeadOid ? `\nHead: ${targetHeadOid}` : ""}`,
+              items: [
+                `Inspect ${gate.repository}#${gate.prNumber} in Factory`,
+                "Resolve the blocker or approve live merge explicitly",
+              ],
+            },
+          });
+          return { todoId: added.todo.id };
+        },
+        onError: (message, details) => log.warn(message, details),
+      })
+    : undefined;
+
+  if (conditionalMerge) {
+    ownerSubscriptions.add(service.onPrStatusTransition((event) => {
+      if (!event.pr.number) return;
+      void conditionalMerge.observePrEvent({
+        prNumber: event.pr.number,
+      }).catch((error) => {
+        log.warn("Conditional merge PR observer failed", {
+          prNumber: event.pr.number,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }));
+
+    ownerSubscriptions.add(registry.onEvent((event) => {
+      const method = event.notification.method;
+      const params = (event.notification.params ?? {}) as Record<string, unknown>;
+      const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
+      if (!threadId) return;
+      if (method === "thread/archived") {
+        void conditionalMerge.observeTurnEvent({
+          backend: event.backend,
+          threadId,
+          status: "archived",
+        }).catch(() => undefined);
+        return;
+      }
+      if (method === "thread/turnQueue/updated") {
+        const queueEntryId = typeof params.queueEntryId === "string" ? params.queueEntryId : undefined;
+        const status = typeof params.status === "string" ? params.status : undefined;
+        const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
+        if (queueEntryId && (status === "started" || status === "cancelled" || status === "failed")) {
+          void conditionalMerge.observeTurnEvent({
+            backend: event.backend,
+            threadId,
+            queueEntryId,
+            turnId,
+            status: status === "started" ? "started" : status === "cancelled" ? "cancelled" : "failed",
+          }).catch(() => undefined);
+        }
+        return;
+      }
+      if (method === "turn/completed" || method === "turn/failed" || method === "turn/interrupted") {
+        const turn = params.turn as { id?: string } | undefined;
+        const turnId = turn?.id ?? (typeof params.turnId === "string" ? params.turnId : undefined);
+        void conditionalMerge.observeTurnEvent({
+          backend: event.backend,
+          threadId,
+          turnId,
+          status: method === "turn/completed" ? "completed" : method === "turn/failed" ? "failed" : "interrupted",
+        }).catch(() => undefined);
+      }
+      if (method === "item/completed") {
+        const item = params.item as { type?: string } | undefined;
+        if (item?.type === "exitedReviewMode") {
+          void conditionalMerge.observeThreadReviewSettled?.({
+            backend: event.backend,
+            threadId,
+          }).catch(() => undefined);
+        }
+      }
+    }));
+  }
+
+  const factoryHandler = createFactoryAgentToolsHandler({
+    listProjects: () => service.listFactoryProjects(),
+    readProject: (request) => service.readFactoryProject(request),
+    readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),
+    sendUiCommand: (command) => host.factory ? host.factory.sendCommand(command) : Promise.resolve(undefined),
+    readPolicy: async (projectKey) => factoryAutopilot
+      ? (await factoryAutopilot.readPolicy(projectKey)).policy
+      : defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: "0000000000000000000000000000000000000000", found: false }),
+    readGuards: (lookup) => evaluateProjectAutopilotGuards(lookup),
+    listProjectTodos: async (projectKey) => {
+      try {
+        const all: ThreadTodo[] = getThreadTodoService().list({ status: "open" });
+        return all.filter((todo) =>
+          todo.sourceProject?.key === projectKey
+          || todo.targetProject?.key === projectKey,
+        );
+      } catch {
+        return [];
+      }
+    },
+    listAutopilotRuns: (projectKey) => factoryAutopilot ? factoryAutopilot.engine.listRuns(projectKey, 50) : [],
+    readLivePrSnapshot: async ({ repository, prNumber }) => {
+      if (!settings.isForgeEnabled("github")) return undefined;
+      return await fetchGithubPrLiveSnapshot({
+        requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+        repository,
+        prNumber,
+      });
+    },
+    readGithubCompare: async ({ repository, reviewedHeadSha, currentHeadSha }) => {
+      if (!settings.isForgeEnabled("github")) return undefined;
+      const slug = parseGithubRepositorySlug(repository);
+      if (!slug) return undefined;
+      const raw = await service.getForgeCiClient().requestGithub(slug, {
+        path: `repos/${encodeURIComponent(slug.owner)}/${encodeURIComponent(slug.repo)}/compare/${encodeURIComponent(reviewedHeadSha)}...${encodeURIComponent(currentHeadSha)}`,
+      }) as { files?: Array<{ filename?: string }> } | undefined;
+      if (!raw || !Array.isArray(raw.files)) return undefined;
+      const files = raw.files
+        .map((entry) => (typeof entry?.filename === "string" ? entry.filename : ""))
+        .filter(Boolean);
+      return { files, truncated: raw.files.length >= 300 };
+    },
+    readThreadReviewsForPr,
+    resolveDecisionAuthority,
+    invokeFactoryAssessment: (caller, authority, input) =>
+      decisionHandler.invokeFactoryAssessment(
+        { backend: isAppServerBackendKind(caller.backend) ? caller.backend : "codex", threadId: caller.threadId },
+        authority,
+        input,
+        AbortSignal.timeout(60_000),
+      ),
+    recordAssessedRisk: factoryAutopilotLanding
+      ? async ({ projectKey, runId, commitOid, projection, jevOverrides }) => {
+          const selected = projection.selected?.kind === "observed" ? projection.selected : undefined;
+          if (!selected?.change) return;
+          await factoryAutopilotLanding.assessPullRequestRisk({
+            projectKey,
+            runId,
+            commitOid,
+            change: selected.change,
+            evidence: selected.evidence,
+            rollupPassed: selected.evidence.ci === "passed",
+            jevOverrides,
+          });
+        }
+      : undefined,
+    dispatchFollowUp: async ({ project, prompt, linkedThreads, createIsolatedWorktree }): Promise<FactoryDispatchThreadResult> => {
+      const target = !createIsolatedWorktree ? linkedThreads[0] : undefined;
+      if (target) {
+        const parsed = parseThreadUrl(target.threadRef);
+        if (parsed?.backend && parsed.threadId) {
+          if (target.instanceId) {
+            if (target.peerStatus && target.peerStatus !== "connected") {
+              throw new Error(`Owning peer ${target.instanceLabel ?? target.instanceId} is ${target.peerStatus}.`);
+            }
+            const response = await federationRuntime
+              .remoteBackend({ scope: "remote", instanceId: target.instanceId })
+              .startTurn({
+                backend: parsed.backend,
+                threadId: parsed.threadId,
+                input: [{ type: "text", text: prompt }],
+              });
+            return {
+              mode: "federated_thread",
+              threadRef: target.threadRef,
+              backend: parsed.backend,
+              threadId: parsed.threadId,
+              instanceId: target.instanceId,
+              ...(response.turnId ? { turnId: response.turnId } : {}),
+              ...(response.queueEntryId ? { queueEntryId: response.queueEntryId } : {}),
+            };
+          }
+          const submitted = await registry.submitTurn({
+            backend: parsed.backend,
+            threadId: parsed.threadId,
+            input: [{ type: "text", text: prompt }],
+            origin: "manual",
+          }, "desktop");
+          return {
+            mode: "local_thread",
+            threadRef: target.threadRef,
+            backend: parsed.backend,
+            threadId: parsed.threadId,
+            ...(submitted.status === "started" ? { turnId: submitted.turnId } : {}),
+            ...(submitted.status === "queued" ? { queueEntryId: submitted.entry.id } : {}),
+          };
+        }
+      }
+
+      const started = await registry.startThread({
+        backend: "codex",
+        cwd: project.path,
+        directoryKey: project.key,
+        workMode: "worktree",
+        requiredWorkMode: "worktree",
+      });
+      const submitted = await registry.submitTurn({
+        backend: started.backend,
+        threadId: started.threadId,
+        input: [{ type: "text", text: prompt }],
+        origin: "manual",
+      }, "desktop");
+      return {
+        mode: "new_worktree",
+        threadRef: buildThreadUrl({ backend: started.backend, threadId: started.threadId }),
+        backend: started.backend,
+        threadId: started.threadId,
+        ...(submitted.status === "started" ? { turnId: submitted.turnId } : {}),
+        ...(submitted.status === "queued" ? { queueEntryId: submitted.entry.id } : {}),
+      };
+    },
+    mergePullRequest,
+    conditionalMerge,
+  });
+
+  registry.setPwrAgentFactoryHandler(factoryHandler);
+  return { conditionalMerge };
+}

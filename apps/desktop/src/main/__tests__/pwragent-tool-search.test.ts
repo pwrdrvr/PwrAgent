@@ -78,11 +78,11 @@ describe("PwrAgent tool discovery", () => {
         .toEqual(["tool_search", ...eager].sort());
       expect(tools).toHaveLength(names.length + 1);
       // Each eager schema is sent on every turn. Character budget, not tokens.
-      // Raised from 20,000 for open_thread's warning that it moves the
-      // operator's window, which other threads must read before calling it.
+      // Raised from 20,000 for open_thread's warning, and from 20,500 to
+      // 24,500 when the seven Factory co-pilot tools joined Director Voice.
       const eagerCharacters = tools.filter((tool) => eager.has(tool.name))
         .reduce((total, tool) => total + JSON.stringify(tool).length, 0);
-      expect(eagerCharacters).toBeLessThan(20_500);
+      expect(eagerCharacters).toBeLessThan(24_500);
     }
   });
 
@@ -121,6 +121,16 @@ describe("PwrAgent tool discovery", () => {
     expect(names("run a decision classifier on new input")).toContain("decisions_invoke");
     expect(names("list registered decisions")[0]).toBe("decisions_list");
     expect(names("register a Jev decision")[0]).toBe("decisions_register");
+  });
+
+  it("finds Factory co-pilot tools from natural Factory voice queries", () => {
+    const names = (query: string, limit = 5) =>
+      searchPwrAgentTools(catalog, query, limit).map((tool) => tool.name);
+    expect(names("factory board lanes backlog todos")).toContain("read_factory_state");
+    expect(names("factory pr review staleness logic diff")).toContain("read_factory_pr_evidence");
+    expect(names("factory risk assessment factory_pr_review_v1")).toContain("assess_factory_pr");
+    expect(names("focus factory pr drawer next item")).toContain("focus_factory_item");
+    expect(names("conditional merge after ci green skills")).toContain("schedule_factory_merge_after_ready");
   });
 
   it("returns every exact tool name in a query regardless of limit", () => {

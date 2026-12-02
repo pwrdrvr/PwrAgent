@@ -55,6 +55,10 @@ import {
   buildPwrAgentOpenAIDecisionsToolRouter,
   type PwrAgentOpenAIDecisionsHandler,
 } from "./pwragent-openai-decisions-agent-tools.js";
+import {
+  buildPwrAgentFactoryToolRouter,
+  type PwrAgentFactoryHandler,
+} from "./pwragent-factory-agent-tools.js";
 import { buildPwrAgentToolGuideDefinition } from "./pwragent-tool-guide.js";
 import { buildCurrentTurnInputSourceTool, type CurrentTurnInputSourceHandler } from "./current-turn-input-source-tool";
 import { AgentToolRouter } from "./agent-tool-router.js";
@@ -95,6 +99,7 @@ export function resolveAgentToolCatalogs(params: {
   threadTodoHandler?: PwrAgentThreadTodoHandler;
   terminalOutputHandler?: TerminalOutputToolHandler;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
+  factoryHandler?: PwrAgentFactoryHandler;
   researchHandler?: ResearchAgentHandler;
   researchDecisionsReady?: boolean;
   checkoutHandler?: CheckoutToolHandler;
@@ -180,6 +185,8 @@ export function resolveAgentToolCatalogs(params: {
     params.openAIDecisionsHandler,
   );
   const openAIDecisionsDynamicTools = openAIDecisionsRouter.buildDynamicToolSpecs();
+  const factoryRouter = buildPwrAgentFactoryToolRouter(params.factoryHandler);
+  const factoryDynamicTools = factoryRouter.buildDynamicToolSpecs();
   return [
     {
       id: "automation_inspection",
@@ -328,6 +335,25 @@ export function resolveAgentToolCatalogs(params: {
           id: "openai_decisions",
           namespace: PWRAGENT_TOOL_NAMESPACE,
           tools: openAIDecisionsDynamicTools,
+        }),
+      },
+    },
+    {
+      id: "factory",
+      dynamicTools: factoryDynamicTools,
+      router: factoryRouter,
+      summary: {
+        id: "factory",
+        namespace: PWRAGENT_TOOL_NAMESPACE,
+        enabled: Boolean(params.factoryHandler),
+        toolCount: countDynamicTools(factoryDynamicTools),
+        ...(!params.factoryHandler
+          ? { unavailableReason: "Factory tools are unavailable in this PwrAgent runtime." }
+          : {}),
+        fingerprint: buildCatalogFingerprint({
+          id: "factory",
+          namespace: PWRAGENT_TOOL_NAMESPACE,
+          tools: factoryDynamicTools,
         }),
       },
     },

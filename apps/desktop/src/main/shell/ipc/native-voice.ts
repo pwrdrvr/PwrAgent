@@ -22,7 +22,7 @@ import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
 import { NativeVoiceSessionManager } from "../../codex-app-server/native-voice-session";
 import { isVoiceManagerThread, openVoiceManagerThread } from "../../native-voice/voice-manager-thread";
 import { isOperatorFocusSnapshot, publishOperatorFocus } from "../native-voice/operator-focus-registry";
-import { isLocalMainWindowWebContents } from "../window-channels";
+import { isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
 import { allowsDictationMicrophone, dictationActive } from "./audio-transcription";
 
 const cameraLog = getMainLogger("pwragent:voice-camera");
@@ -129,15 +129,20 @@ export function registerNativeVoiceIpcHandlers(): void {
   });
   ipcMain.handle(NATIVE_VOICE_OPEN_MANAGER_CHANNEL, async (event) => {
     // Local only: director voice reaches peers through its tools.
-    if (!isLocalMainWindowWebContents(event.sender)) {
-      return { status: "failed", error: "Director voice is available from a local main window." };
+    if (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender)) {
+      return { status: "failed", error: "Director voice is available from a local main or Factory window." };
     }
     return await openVoiceManagerThread();
   });
   ipcMain.handle(OPERATOR_FOCUS_PUBLISH_CHANNEL, async (event, focus: unknown) => {
     // The sender is checked, not just the payload: the preload is shared by
     // every window, and this is served to a model as the operator's screen.
-    if (!isLocalMainWindowWebContents(event.sender) || !isOperatorFocusSnapshot(focus)) return;
+    if (!isOperatorFocusSnapshot(focus)) return;
+    if (focus.view === "factory") {
+      if (!isFactoryWindowWebContents(event.sender)) return;
+    } else if (!isLocalMainWindowWebContents(event.sender)) {
+      return;
+    }
     publishOperatorFocus({ focus, webContents: event.sender });
   });
   ipcMain.handle(NATIVE_VOICE_STOP_CHANNEL, async (event, request: NativeVoiceStop) => {

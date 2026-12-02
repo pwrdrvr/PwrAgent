@@ -55,6 +55,7 @@ export async function installTestOwnerHost(): Promise<void> {
       explainLocalNetwork: async () => {},
     },
     starMap: { sendCommand: async () => undefined, readView: () => undefined, readFocus: () => undefined },
+    factory: { sendCommand: async () => undefined, readFocus: () => undefined },
     updates: { check: unavailable, read: unavailable, install: unavailable, requestQuit: unavailable },
     workers: { forkClaudeSessionReader: unavailable },
     storageMaintenance: { createView: unavailable, forkWorker: unavailable },

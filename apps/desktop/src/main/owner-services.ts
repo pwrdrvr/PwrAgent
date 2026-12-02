@@ -14,6 +14,7 @@ import {
   writeRevertEvalCaseToCohortFile,
 } from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
   createClientAutoMergeCoordinator,
@@ -649,6 +650,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
   let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
   let factoryClientAutoMergeRef: ReturnType<typeof createClientAutoMergeCoordinator> | undefined;
+  let factoryConditionalMergeRef: ReturnType<typeof wireOwnerFactoryTools>["conditionalMerge"];
   const MAX_TRACKED_AUTOPILOT_HOOKS = 200;
   const setBoundedMap = <K, V>(map: Map<K, V>, key: K, value: V) => {
     map.set(key, value);
@@ -1262,6 +1264,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
                 findings,
                 threadRef: reviewerRef,
               });
+              if (run.prNumber !== undefined) {
+                await factoryConditionalMergeRef?.observeReviewSettled({
+                  projectKey: run.projectKey,
+                  prNumber: run.prNumber,
+                });
+              }
             })().catch((error) => {
               mainLog.warn("Factory Autopilot failed to ingest pinned managed review verdict", {
                 runId: run.id,
@@ -1416,6 +1424,18 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       }
     }));
   }
+  factoryConditionalMergeRef = wireOwnerFactoryTools({
+    host,
+    registry,
+    service,
+    settings,
+    federationRuntime,
+    decisionHandler,
+    factoryAutopilot,
+    factoryAutopilotLanding: factoryAutopilotLandingRef,
+    recordTerminalPrLifecycle,
+    ownerSubscriptions,
+  }).conditionalMerge;
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
