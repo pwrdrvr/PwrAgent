@@ -85,8 +85,26 @@ export const OPENAI_GPT56_ULTRA_REASONING_EFFORTS = [
 
 export const OPENAI_FALLBACK_MODELS: BackendModelOption[] = [
   {
+    id: "gpt-6.2-astra",
+    label: "GPT-6.2-Astra",
+    defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+    reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
+    supportsReasoning: true,
+    supportsFast: true,
+    supportsSteering: true,
+  },
+  {
     id: "gpt-6-astra",
     label: "GPT-6-Astra",
+    defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+    reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
+    supportsReasoning: true,
+    supportsFast: true,
+    supportsSteering: true,
+  },
+  {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2-Sol",
     defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
     reasoningEfforts: OPENAI_GPT56_REASONING_EFFORTS,
     supportsReasoning: true,

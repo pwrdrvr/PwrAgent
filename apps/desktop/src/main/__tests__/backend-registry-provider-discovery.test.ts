@@ -601,8 +601,20 @@ describe("DesktopBackendRegistry", () => {
         launchpadOptions: {
           models: [
             {
+              id: "gpt-6.2-astra",
+              label: "GPT-6.2-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
               id: "gpt-6-astra",
               label: "GPT-6-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
+              id: "gpt-6.2-sol",
+              label: "GPT-6.2-Sol",
               supportsReasoning: true,
               supportsFast: true,
             },
