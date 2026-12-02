@@ -252,3 +252,122 @@ it("leaves metadata refresh to the next display when a restore overtakes the sha
     await registry.close();
   }
 });
+
+const archiveSchedule = fc.oneof(
+  fc.shuffledSubarray(["display", "active", "workers", "restore"] as const, { minLength: 4, maxLength: 4 })
+    .filter((steps) => steps.indexOf("active") < steps.indexOf("workers") && steps.indexOf("display") < steps.indexOf("restore")),
+  fc.shuffledSubarray(["display", "active", "workers"] as const, { minLength: 3, maxLength: 3 })
+    .filter((steps) => steps.indexOf("active") < steps.indexOf("workers")),
+);
+
+async function checkArchiveSchedule(steps: readonly ("display" | "active" | "workers" | "restore")[]) {
+  const { client, registry } = createOwner();
+  const transport = ArchiveCleanupTransport.latest;
+  const discoveredMembership = !steps.includes("restore");
+  const started = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(started);
+  const restoreSeen = Promise.withResolvers<void>();
+  const unsubscribe = registry.onEvent(({ notification }) => {
+    if (notification.method === "thread/unarchived") restoreSeen.resolve();
+  });
+  const handoff = (threadId: string) => expect(registry.handoffThreadWorkspace({
+    backend: "codex", threadId, direction: "local-to-worktree", baseRef: "main",
+  })).rejects.toThrow("fixture stopped at Git handoff");
+  const display = () => registry.listThreads({ backend: "codex", callerReason: "federation-navigation-query" });
+  try {
+    await client.getInitializeResult();
+    const target = { id: "target", name: "Active title", cwd: "/fixture/source", updatedAt: 1 };
+    const existing = { ...target, id: "existing" };
+    const activeRows = discoveredMembership ? [existing] : [target];
+    const activeRequested = Promise.withResolvers<void>();
+    const workerRequested = Promise.withResolvers<void>();
+    const archiveRequests: string[] = [];
+    let archiveTitle = "Prior archive title";
+    let holdWorker = false;
+    transport.listReply = ({ archived, sourceKinds }) => {
+      if (archived) {
+        archiveRequests.push(archiveTitle);
+        if (archiveTitle === "Prior archive title") transport.holdNextListing(true);
+        return { result: { data: [{ ...target, name: archiveTitle, updatedAt: 2 }], nextCursor: null } };
+      }
+      if (sourceKinds?.includes("subAgentThreadSpawn")) {
+        if (holdWorker) {
+          holdWorker = false;
+          transport.holdNextListing(false);
+          workerRequested.resolve();
+        }
+        return { result: { data: [], nextCursor: null } };
+      }
+      if (holdWorker) activeRequested.resolve();
+      return { result: { data: activeRows, nextCursor: null } };
+    };
+    if (discoveredMembership) {
+      await handoff(existing.id);
+      // The next workspace read adds an ID to the last complete inventory.
+      clock.mockReturnValue(started + 301_000);
+      activeRows.push(target);
+    }
+    holdWorker = true;
+    transport.holdNextListing(false);
+    const workspace = handoff(target.id);
+    await activeRequested.promise;
+    let pendingDisplay: ReturnType<typeof display> | undefined;
+    for (const step of steps) {
+      if (step === "display") pendingDisplay = display();
+      if (step === "active") {
+        transport.releaseListings(false);
+        await workerRequested.promise;
+      }
+      if (step === "workers") {
+        transport.releaseListings(false);
+        await workspace;
+        if (discoveredMembership) archiveTitle = "Current archive title";
+      }
+      if (step === "restore") {
+        archiveTitle = "Current archive title";
+        transport.emitNotification({ method: "thread/unarchived", params: { threadId: "other-thread" } });
+        await restoreSeen.promise;
+      }
+      await flushAsync();
+      await flushAsync();
+    }
+    expect((await pendingDisplay)?.some(({ id }) => id === target.id)).toBe(true);
+
+    // Both demand and active pages must arrive before the generation changes
+    // to start the old walk. The old response is held through that change.
+    const fence = steps.indexOf(discoveredMembership ? "workers" : "restore");
+    const startsOldWalk = Math.max(steps.indexOf("active"), steps.indexOf("display")) < fence;
+    const startsCurrentWalk = discoveredMembership && steps.indexOf("display") > fence;
+    const initialRequests = [
+      ...(startsOldWalk ? ["Prior archive title"] : []),
+      ...(startsCurrentWalk ? ["Current archive title"] : []),
+    ];
+    expect(archiveRequests).toEqual(initialRequests);
+    transport.releaseListings(true);
+    await flushAsync();
+    const cachedTitle = async () => (await client.listThreads({
+      enrichDirectories: false, cacheOnlyArchivedMetadata: true,
+    })).find(({ id }) => id === target.id)?.title;
+    expect(await cachedTitle()).toBe(startsCurrentWalk ? "Current archive title" : target.name);
+
+    await display();
+    await flushAsync();
+    expect(await cachedTitle()).toBe("Current archive title");
+    expect(archiveRequests).toEqual([
+      ...(startsOldWalk ? ["Prior archive title"] : []), "Current archive title",
+    ]);
+  } finally {
+    clock.mockRestore();
+    unsubscribe();
+    transport.releaseListings();
+    await registry.close();
+  }
+}
+
+it("rejects an in-flight archive result when the shared workspace read adds active membership", async () => {
+  await checkArchiveSchedule(["display", "active", "workers"]);
+});
+
+it("publishes archive metadata only from the current generation across display and Codex reply orderings", async () => {
+  await fc.assert(fc.asyncProperty(archiveSchedule, checkArchiveSchedule), { numRuns: 5 });
+});
