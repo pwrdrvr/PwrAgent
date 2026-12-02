@@ -1,15 +1,15 @@
 ---
 name: loc-accounting
-description: Count and compare repository lines of code using Git-tracked files, with product, test, documentation, generated, and vendored breakdowns. Use for LOC reports, historical comparisons, or evaluating cloc against loccount.
+description: Count and compare repository lines of code with loccount, using Git-tracked files and product, test, documentation, generated, and vendored breakdowns. Use for LOC reports and historical comparisons.
 ---
 
 # Repository LOC accounting
 
-Produce a reproducible, read-only snapshot of the requested repository. The
-Pwr suite has used `cloc` code lines as its common baseline; a line is counted
-as code rather than blank or comment. Use the user's requested metric and
-exclusions when they differ. LOC and test-to-product ratios measure size, not
-feature completeness, test coverage, quality, or engineering effort.
+Produce a reproducible, read-only snapshot of the requested repository. Use
+Eric S. Raymond's [loccount](https://gitlab.com/esr/loccount) source-line
+count (SLOC) as the default; use another metric when the user requests it.
+LOC and test-to-product ratios measure size, not feature completeness, test
+coverage, quality, or engineering effort.
 
 ## Pin and select the input
 
@@ -37,30 +37,32 @@ feature completeness, test coverage, quality, or engineering effort.
 
 ## Count and classify
 
-Use `cloc` from PATH (on the operator's Mac it has been at
-`/opt/homebrew/bin/cloc`). Make one file list from the pinned tracked selection
-and choose a delimiter absent from every path passed to `cloc` and from its
-language names. Run `cloc --list-file=<list> --by-file --csv
---csv-delimiter=<delimiter> --report-file=<report>` once. `cloc` may emit
-filenames without CSV quoting, so commas and quotes in filenames can break a
-standard CSV parser. Split data rows on the chosen literal delimiter instead;
-verify each row's fields and reconcile their numeric totals to SUM. If no safe
-delimiter can be selected, report the limitation rather than guessing.
+Use `loccount` from PATH (on the operator's Mac it may be at
+`~/.local/bin/loccount`) and record its version. If it is unavailable, report
+the blocker rather than silently switching tools. Do not install or update it
+without the appropriate authorization.
 
-Capture diagnostics as well as the exit status; `cloc` can exit successfully
-while omitting timed-out files. Do not pass lockfiles or the excluded license
-report in the list. A list file is line-delimited: detect filenames containing
-newlines and use a safe alternative or report the limitation. Avoid printing
-unbounded per-file output.
+Count the selected tracked paths in one invocation with `loccount -k -i
+--no-duplicates <paths>`. The explicit paths and `-k` avoid repeated Git
+lookups; `--no-duplicates` is comparable to the earlier reports' duplicate
+policy. Loccount's own default counts all copies. Check the operating system's
+argument limit first: do not split the list into invocations and sum them,
+because that loses global duplicate handling. If the list is too large, use
+directory mode on an isolated tracked-file snapshot with the same exclusions,
+and report its differences. Check for filenames that the chosen output format
+cannot represent unambiguously.
 
-Keep `cloc`'s default duplicate handling for comparisons with the previous Pwr
-suite reports. Derive both language totals and exclusive category totals from
-the **same by-file run**, and reconcile them to its SUM. Separate invocations
-can select different copies of identical files, affecting category totals and
-sometimes the total itself. Record timeouts, unknown formats, duplicates and
-other omissions; do not present an incomplete result as exact. If `cloc` is
-unavailable, report the blocker or use a clearly labeled alternative rather
-than silently changing methods.
+In loccount 2.29, `-i` emits per-file text records with path, language, SLOC,
+and LLOC separated by colons; parse from the right and validate paths and
+numbers against the selection. Even with `-j`, `-i` emits text, not JSON.
+Derive the total, languages, and exclusive categories from the same per-file
+run so duplicate selection cannot silently change the subtotals. Capture and
+summarize scanner errors and warnings, including successful exits, and report
+unknown or skipped files. Loccount can skip hidden paths, README files,
+symlinks, and generated files. Do not describe an incomplete count as exact.
+Loccount does not report comment or blank totals. Its LLOC support is
+language-specific; never present a partial LLOC sum as the whole project's
+logical-line count.
 
 Classify paths against the repository's actual layout, inspecting large and
 ambiguous entries. Make the buckets mutually exclusive and report precedence
@@ -77,36 +79,29 @@ where paths overlap:
   fixtures, generated code or vendor files. Documentation inside test or
   design paths requires an explicit precedence, especially when excluded.
 
-Report files and code lines per language, comment total, category counts and
-paths, and test/product ratio using the stated test and product buckets.
-Identify large generated or vendored files counted by `cloc`; count SQL
+Report files and SLOC per language, category counts and paths, and the
+test/product ratio using the stated test and product buckets. Identify large
+generated or vendored files included or skipped by loccount; count SQL
 migration versions when meaningful, distinguishing an initial schema from
 subsequent migrations. Explain changes in methodology before comparing with a
 past result. Preserve snapshot-specific results as dated evidence, not as
 current repository facts.
 
-## Optional loccount comparison
+## Optional cloc comparison
 
-If requested or useful, compare Eric S. Raymond's
-[loccount](https://gitlab.com/esr/loccount) with `cloc` on the same selection.
-An operator may already have `~/.local/bin/loccount`; check its version. Do not
-install or update tools without the appropriate authorization.
+Use `cloc` only when the user explicitly requests it, such as to compare with
+an earlier cloc baseline. Keep the tools' counts labeled separately and do not
+assume their inputs or classifications match. `cloc` can be slow or time out;
+capture diagnostics even when it exits successfully and report omissions.
 
-Loccount's `--no-duplicates` is its closest counterpart to `cloc`'s default;
-its own default counts copies. `-j` emits JSON lines, and `-k` is needed when
-passing explicit paths inside a Git checkout. Check the operating system's
-argument limit before passing a large list; do not naively split invocations
-and sum them, because that loses global duplicate handling. A directory-mode
-run can be used with documented exclusions and limitations if it cannot accept
-the list.
-
-Even with the same paths, loccount may skip hidden paths, README files,
-symlinks and generated files, and its language identification differs. Capture
-and summarize scanner errors and warnings, including successful exits. It does
-not report comment or blank totals. Its LLOC support is language-specific;
-never present a partial LLOC sum as the whole project's logical-line count.
-Investigate large tool discrepancies rather than attributing them to one
-cause without evidence.
+For a requested comparison, use the same pinned tracked selection and one
+`cloc --list-file=<list> --by-file --csv --csv-delimiter=<delimiter>
+--report-file=<report>` run. Choose a delimiter absent from the paths and
+language names. `cloc` may emit unquoted filenames; split data rows on the
+literal delimiter, validate fields and reconcile to SUM. List files are
+line-delimited, so detect filenames with newlines. Keep default duplicate
+handling to compare with earlier Pwr suite cloc reports. Do not combine its
+comment counts or per-file categories with loccount totals.
 
 ## Comparisons and reporting
 
