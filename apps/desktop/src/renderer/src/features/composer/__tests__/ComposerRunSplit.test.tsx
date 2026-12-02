@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComposerRunSplit, type ComposerRunSplitProps } from "../ComposerRunSplit";
 import { ComposerWhere } from "../ComposerWhere";
+import { menuEndTarget } from "../composer-menu-start-at-end";
 
 afterEach(() => {
   cleanup();
@@ -127,6 +128,49 @@ describe("ComposerRunSplit", () => {
     renderRunSplit({ runDisabled: true, editAction: { label: "Edit environments…", onSelect: vi.fn() } });
     const menu = openMenu();
     expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Demo" }));
+  });
+
+  it("never opens on a command's ▶ when no usable row is checked", () => {
+    // The selected environment is gone from the workspace (checked but
+    // aria-disabled) and no command is selected: Enter on open must not run.
+    renderRunSplit({ environmentId: "gone", selectedCommandId: undefined });
+    const menu = openMenu();
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Test" }));
+  });
+
+  it("opens any menu on a usable row, choosing a checked one, then a choice, before an action", () => {
+    const row = fc.record({
+      role: fc.constantFrom("menuitem", "menuitemradio", "menuitemcheckbox"),
+      checked: fc.boolean(),
+      off: fc.constantFrom("no", "disabled", "aria-disabled"),
+    });
+    fc.assert(fc.property(fc.array(row, { maxLength: 8 }), (specs) => {
+      const menu = document.createElement("div");
+      for (const spec of specs) {
+        const button = document.createElement("button");
+        button.setAttribute("role", spec.role);
+        if (spec.role !== "menuitem") button.setAttribute("aria-checked", String(spec.checked));
+        if (spec.off === "disabled") button.disabled = true;
+        if (spec.off === "aria-disabled") button.setAttribute("aria-disabled", "true");
+        menu.append(button);
+      }
+      const usable = specs.flatMap((spec, index) => (spec.off === "no" ? [index] : []));
+      const checked = usable.filter((index) => specs[index].role !== "menuitem" && specs[index].checked);
+      const choices = usable.filter((index) => specs[index].role !== "menuitem");
+      const target = menuEndTarget(menu);
+      const expected = checked.at(-1) ?? choices.at(-1) ?? usable.at(-1);
+      expect(target).toBe(expected === undefined ? undefined : menu.children[expected]);
+    }), {
+      numRuns: 5,
+      examples: [
+        // A checked but unavailable environment, then a command and its ▶.
+        [[
+          { role: "menuitemradio", checked: true, off: "aria-disabled" },
+          { role: "menuitemradio", checked: false, off: "no" },
+          { role: "menuitem", checked: false, off: "no" },
+        ]],
+      ],
+    });
   });
 
   it("orders any menu as Edit environments, environments, then commands", () => {

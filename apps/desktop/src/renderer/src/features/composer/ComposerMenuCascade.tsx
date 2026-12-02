@@ -41,7 +41,8 @@ export function isInsideComposerSubmenu(target: EventTarget | null, menuId: stri
  * width clamp can move it with a transform, so a submenu inside it would be
  * clipped to it. Hover opens it, and leaving both the row and the submenu
  * closes it after the hover grace. Enter, Space, ArrowRight or a click open
- * it with focus on its first row; ArrowLeft and Escape return to the row.
+ * it with focus inside, on its first row (but see `align` below); ArrowLeft
+ * and Escape return to the row.
  *
  * `children` receives `close`, which closes the whole menu with focus back
  * on this row first, so the menu hands focus back to its trigger as it does
