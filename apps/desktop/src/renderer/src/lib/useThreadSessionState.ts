@@ -5838,6 +5838,31 @@ function appendPendingAssistantMessage(
   ]);
 }
 
+/**
+ * Claude's owner stores a compaction boundary as its own activity row and
+ * sends that row's id and label live. Build the same row so a later read
+ * replaces it by id.
+ */
+function claudeCompactionEntry(
+  item: Record<string, unknown> | undefined,
+  turn: AppServerThreadTurnMetadata | undefined,
+): AppServerThreadActivityEntry | undefined {
+  const id = typeof item?.id === "string" ? item.id : undefined;
+  if (!id) {
+    return undefined;
+  }
+  const label = typeof item?.text === "string" && item.text ? item.text : "Compacted context";
+  return {
+    type: "activity",
+    id,
+    createdAt: Date.now(),
+    summary: "Compacted context",
+    status: "completed",
+    details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
+    ...(turn ? { turn } : {}),
+  };
+}
+
 function reviewEntryFromCompletedItem(params: {
   turnId?: string;
   item?: {
@@ -9397,6 +9422,29 @@ export function useThreadSessionState(params: {
           }
 
           if (isContextCompactionItemNotification(event.notification)) {
+            // Claude's compaction keeps the transcript, so its boundary row
+            // appears now rather than after a reread at the end of the turn.
+            const compactionEntry = event.backend === "claude"
+              ? claudeCompactionEntry(item, assistantTurn)
+              : undefined;
+            // The owner stores the row before sending it, so a read can
+            // already carry it.
+            if (compactionEntry
+              && !current.response?.replay.entries.some((entry) => entry.id === compactionEntry.id)) {
+              const flushed = flushPendingAssistantToOptimistic(current);
+              return {
+                ...flushed,
+                activeTurnId: flushed.activeTurnId ?? event.notification.params.turnId,
+                expectOwnUpdate: true,
+                interacted: true,
+                lastTouchedAt: nextLastTouchedAt,
+                nextLiveEntrySequence: flushed.nextLiveEntrySequence + 1,
+                optimisticEntries: mergeItems(flushed.optimisticEntries, [
+                  withRendererSequence(compactionEntry, flushed.nextLiveEntrySequence),
+                ]),
+                pendingStatusText: "Thinking",
+              };
+            }
             return {
               ...current,
               activeTurnId: current.activeTurnId ?? event.notification.params.turnId,

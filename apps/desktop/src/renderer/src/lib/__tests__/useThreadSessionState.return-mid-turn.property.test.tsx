@@ -43,6 +43,10 @@ const watchedId = "watched";
 const otherId = "other";
 const HISTORY_LIMIT = 5;
 
+function isNotice(entry: AppServerThreadEntry): boolean {
+  return entry.id.startsWith("notice:");
+}
+
 type Backend = "claude" | "codex";
 
 function summary(id: string, updatedAt: number, backend: Backend): NavigationThreadSummary {
@@ -94,11 +98,13 @@ function makeOwner(backend: Backend) {
       }
     }
     // The real owner folds consecutive tool rows of a turn into one entry
-    // named by its first row; later rows become details of that entry.
+    // named by its first row; later rows become details of that entry. A
+    // notice, such as a compaction, stays its own row.
     const page: AppServerThreadEntry[] = [];
     for (const entry of structuredClone(entries.slice(start, end))) {
       const previous = page.at(-1);
-      if (entry.type === "activity" && previous?.type === "activity" && previous.turn?.id === entry.turn?.id) {
+      if (entry.type === "activity" && previous?.type === "activity" && previous.turn?.id === entry.turn?.id
+        && !isNotice(entry) && !isNotice(previous)) {
         page[page.length - 1] = { ...previous, details: [...previous.details, ...entry.details], summary: "Used tools" };
       } else {
         page.push(entry);
@@ -185,14 +191,18 @@ function makeOwner(backend: Backend) {
       // the owner's history keeps every earlier message after compaction.
       // Codex's thread read also keeps earlier turns, but the renderer resets
       // and rereads its transcript on that backend's compaction.
-      const id = `compact-${++sequence}`;
+      const uuid = `compact-${++sequence}`;
+      const id = `notice:${uuid}`;
+      const label = "100 tokens summarized";
       entries.push({
         type: "activity", id, status: "completed",
         summary: "Compacted context", turn: turnMeta(),
-        details: [{ id: `${id}:detail`, kind: "read", label: "Compacted context", status: "completed" }],
+        details: [{ id: `${id}:detail`, kind: "read", label, status: "completed" }],
       } as AppServerThreadEntry);
-      return [{ backend, notification: { method: "thread/compacted", params: {
-        threadId: watchedId, itemId: id,
+      return [{ backend, notification: { method: "item/completed", params: {
+        threadId: watchedId, turnId: activeTurn!.id, item: { id, type: "contextCompaction", text: label },
+      } } }, { backend, notification: { method: "thread/compacted", params: {
+        threadId: watchedId, itemId: uuid,
       } } }];
     },
     complete(): AgentEvent[] {
@@ -254,8 +264,10 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
     if (selected !== "watched") return;
     // The first page holds the latest turns; older pages load on demand.
     const turnIds = [...new Set(owner.entries.map((entry) => entry.turn!.id))].slice(-HISTORY_LIMIT);
+    // Claude's compaction rows belong to the transcript like its messages.
     const expected = owner.entries
-      .filter((entry) => entry.type === "message" && turnIds.includes(entry.turn!.id))
+      .filter((entry) => (entry.type === "message" || (backend === "claude" && isNotice(entry)))
+        && turnIds.includes(entry.turn!.id))
       .map((entry) => entry.id);
     const visible = new Set(hook.result.current.entries.map((entry) => entry.id));
     expect({ label, missing: expected.filter((id) => !visible.has(id)) }).toEqual({ label, missing: [] });
@@ -294,9 +306,14 @@ async function replay(commands: Scenario, backend: Backend = "claude") {
       for (const event of events) act(() => emit(event));
       if (cmd.kind === "compact" && selected === "watched" && backend === "claude") {
         // Claude's compaction appends a row to a transcript that keeps every
-        // earlier one, so nothing on screen should drop out, even briefly.
+        // earlier one, so nothing on screen should drop out, even briefly,
+        // and the new row shows at once rather than when the turn ends.
         const shown = new Set(hook.result.current.entries.map((entry) => entry.id));
-        expect({ label, dropped: shownBefore.filter((id) => !shown.has(id)) }).toEqual({ label, dropped: [] });
+        expect({
+          label,
+          dropped: shownBefore.filter((id) => !shown.has(id)),
+          compaction: shown.has(owner.entries.at(-1)!.id),
+        }).toEqual({ label, dropped: [], compaction: true });
       }
       if (cmd.kind === "complete" || cmd.kind === "start") hook.rerender(props());
     }

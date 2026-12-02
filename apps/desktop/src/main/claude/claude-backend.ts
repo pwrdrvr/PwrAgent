@@ -3805,7 +3805,16 @@ export class ClaudeBackend {
         const tokens = after !== undefined
           ? `${before.toLocaleString()} → ${after.toLocaleString()} tokens`
           : `${before.toLocaleString()} tokens summarized`;
-        await record("Compacted context", trigger === "auto" ? `${tokens}, automatically` : tokens);
+        const label = trigger === "auto" ? `${tokens}, automatically` : tokens;
+        await record("Compacted context", label);
+        if (turn) {
+          // The transcript keeps its rows across compaction, so the stored
+          // row is shown live under its own id rather than by a reread.
+          await this.emit({ method: "item/completed", params: {
+            threadId, turnId: turn.turnId,
+            item: { id: `notice:${message.uuid}`, type: "contextCompaction", text: label },
+          } });
+        }
         await this.emit({ method: "thread/compacted", params: { threadId, itemId: message.uuid } });
         return;
       }

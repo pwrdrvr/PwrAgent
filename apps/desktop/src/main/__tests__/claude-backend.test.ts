@@ -5211,6 +5211,11 @@ describe("Claude transcript fidelity", () => {
     await f.waitForTurn();
     expect(f.events.find((event) => event.notification.method === "thread/compacted")?.notification.params)
       .toEqual({ threadId, itemId: "boundary-1" });
+    // The live row carries the stored row's id, so a later read replaces it in place.
+    expect(f.events.find((event) => event.notification.method === "item/completed"
+      && (event.notification.params as { item: { type: string } }).item.type === "contextCompaction")
+      ?.notification.params)
+      .toMatchObject({ threadId, item: { id: "notice:boundary-1", text: "180,000 → 12,000 tokens, automatically" } });
     const warnings = f.events.filter((event) => event.notification.method === "warning").map((event) => event.notification.params);
     expect(warnings).toEqual([
       { threadId, message: "Claude is compacting the conversation.", presentation: "activity-only" },
@@ -5220,7 +5225,10 @@ describe("Claude transcript fidelity", () => {
     expect(activities.map((entry) => entry.type === "activity" ? entry.summary : "")).toEqual([
       "Read a.ts", "Compacted context", "Read b.ts",
     ]);
-    expect(activities[1]).toMatchObject({ details: [{ label: "180,000 → 12,000 tokens, automatically" }] });
+    expect(activities[1]).toMatchObject({
+      id: "notice:boundary-1",
+      details: [{ id: "notice:boundary-1:detail", kind: "read", label: "180,000 → 12,000 tokens, automatically" }],
+    });
   });
 });
 
