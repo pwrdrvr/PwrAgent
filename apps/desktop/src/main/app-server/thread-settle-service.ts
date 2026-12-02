@@ -70,7 +70,10 @@ export async function setLocalThreadSettled(
   if (refusal) return { ...ref, refusal };
   const undoToken = capturePlacementUndo(changed);
   await announceSettleChanges(changed, request.seenUpdatedAt);
-  if (request.settled) void registry.releaseSettledThreadSession(ref);
+  if (request.settled) {
+    void registry.releaseSettledThreadSession(ref);
+    if (changed.length > 0) await registry.cleanupMessagingForSettledThread(ref);
+  }
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
   return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}), ...(undoToken ? { undoToken } : {}) };
 }
@@ -118,6 +121,9 @@ export async function settleLocalDirectoryUnpinned(
   await announceDirectorySettle(request.directoryKey, changed);
   for (const thread of changed) {
     void registry.releaseSettledThreadSession(thread);
+  }
+  if (changed.length > 0) {
+    await registry.cleanupMessagingForSettledThreads(changed);
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length, ...(undoToken ? { undoToken } : {}) };
 }

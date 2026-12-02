@@ -863,6 +863,7 @@ import {
   type LocalPullRequestAuthorityResolver,
   type McpProjectToolApprovalCardOffer,
   type MessagingArchiveCleaner,
+  type MessagingArchiveCleanupResult,
   type MessagingArchiveCleanupStore,
   type ModelSettings,
   type ObservedCodexSettings,
@@ -13363,6 +13364,26 @@ export class DesktopBackendRegistry {
         backend, threadId, error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * Revoke active messaging bindings and pending intents for a settled thread,
+   * mirroring archive cleanup without caching permanent completion (a settled
+   * thread can later be unsettled, rebound, and settled again).
+   */
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThread(params);
+  }
+
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThreads(threads, federationTarget);
   }
 
   /**

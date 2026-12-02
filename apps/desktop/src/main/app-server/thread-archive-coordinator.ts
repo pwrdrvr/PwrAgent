@@ -2922,11 +2922,122 @@ export class ThreadArchiveCoordinator {
     return buildThreadIdentityKey(params.backend, params.threadId);
   }
 
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.cleanupMessagingForSettledThreads([params], params.federationTarget);
+  }
+
+  /**
+   * Batch messaging cleanup for one or many settled threads. Uses batch store
+   * and runtime entry points when available so `Settle Unpinned…` scans active
+   * bindings, pending intents, and offline Telegram stores once instead of once
+   * per settled thread.
+   */
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    if (threads.length === 0) return { pendingIntentCount: 0, revokedCount: 0 };
+    if (threads.length === 1 && !federationTarget) {
+      return await this.runMessagingCleanupForArchivedThread({
+        ...threads[0]!,
+        origin: "thread-settle",
+      });
+    }
+    try {
+      const store = this.resolveMessagingArchiveCleanupStore();
+      let pendingIntentCount = 0;
+      if (store && !federationTarget) {
+        if (typeof store.deletePendingIntentsForThreads === "function") {
+          pendingIntentCount = (await store.deletePendingIntentsForThreads(threads)).length;
+        } else {
+          for (const thread of threads) {
+            pendingIntentCount += (await store.deletePendingIntentsForThread(thread)).length;
+          }
+        }
+      }
+      if (this.messagingArchiveCleaner) {
+        const revokeResult = typeof this.messagingArchiveCleaner.requestBindingRevokeAllForThreads === "function"
+          ? await this.messagingArchiveCleaner.requestBindingRevokeAllForThreads({
+              threads,
+              origin: "thread-settle",
+              federationTarget,
+            })
+          : await (async () => {
+              let revokedCount = 0;
+              let notifiedCount = 0;
+              for (const thread of threads) {
+                const res = await this.messagingArchiveCleaner!.requestBindingRevokeAllForThread({
+                  backend: thread.backend,
+                  threadId: thread.threadId,
+                  origin: "thread-settle",
+                  federationTarget,
+                });
+                revokedCount += res.revokedCount;
+                notifiedCount += res.notifiedCount;
+              }
+              return { revokedCount, notifiedCount };
+            })();
+        if (revokeResult.revokedCount > 0 || pendingIntentCount > 0) {
+          backendRegistryLog.info("settled thread messaging cleanup completed", {
+            count: threads.length,
+            notifiedCount: revokeResult.notifiedCount,
+            origin: "thread-settle",
+            pendingIntentCount,
+            revokedCount: revokeResult.revokedCount,
+          });
+        }
+        return {
+          notifiedCount: revokeResult.notifiedCount,
+          pendingIntentCount,
+          revokedCount: revokeResult.revokedCount,
+        };
+      }
+      if (!store) return { pendingIntentCount: 0, revokedCount: 0 };
+      const targetKeys = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+      const matchedBindings = typeof store.findActiveBindings === "function"
+        ? (await store.findActiveBindings()).filter((binding) => {
+            const targetMatches = federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote";
+            return targetMatches && targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId));
+          })
+        : (await Promise.all(threads.map((thread) => store.findActiveBindingsForThread(thread)))).flat().filter((binding) =>
+            federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote");
+      for (const binding of matchedBindings) {
+        await store.revokeBinding({ bindingId: binding.id });
+        await this.recordMessagingBindingUnbound({
+          backend: binding.backend,
+          binding,
+          threadId: binding.threadId,
+        });
+      }
+      return { pendingIntentCount, revokedCount: matchedBindings.length };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      backendRegistryLog.warn("settled thread messaging cleanup failed", {
+        count: threads.length,
+        error: message,
+        origin: "thread-settle",
+      });
+      return { error: message, pendingIntentCount: 0, revokedCount: 0 };
+    }
+  }
+
   private async runMessagingCleanupForArchivedThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "state-refresh" | "thread-archive";
+    origin: "state-refresh" | "thread-archive" | "thread-settle";
   }): Promise<MessagingArchiveCleanupResult> {
+    const revokeOrigin = params.origin === "thread-settle" ? "thread-settle" : "thread-archive";
+    const logPrefix = params.origin === "thread-settle" ? "settled" : "archived";
     try {
       const store = this.resolveMessagingArchiveCleanupStore();
       const pendingIntentIds = store
@@ -2941,11 +3052,11 @@ export class ThreadArchiveCoordinator {
           await this.messagingArchiveCleaner.requestBindingRevokeAllForThread({
             backend: params.backend,
             threadId: params.threadId,
-            origin: "thread-archive",
+            origin: revokeOrigin,
           });
 
         if (revokeResult.revokedCount > 0 || pendingIntentIds.length > 0) {
-          backendRegistryLog.info("archived thread messaging cleanup completed", {
+          backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
             backend: params.backend,
             notifiedCount: revokeResult.notifiedCount,
             origin: params.origin,
@@ -2966,10 +3077,10 @@ export class ThreadArchiveCoordinator {
         return { pendingIntentCount: 0, revokedCount: 0 };
       }
 
-      const bindings = await store.findActiveBindingsForThread({
+      const bindings = (await store.findActiveBindingsForThread({
         backend: params.backend,
         threadId: params.threadId,
-      });
+      })).filter((binding) => binding.federatedThread?.target.scope !== "remote");
 
       for (const binding of bindings) {
         await store.revokeBinding({ bindingId: binding.id });
@@ -2981,7 +3092,7 @@ export class ThreadArchiveCoordinator {
       }
 
       if (bindings.length > 0 || pendingIntentIds.length > 0) {
-        backendRegistryLog.info("archived thread messaging cleanup completed", {
+        backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
           backend: params.backend,
           origin: params.origin,
           pendingIntentCount: pendingIntentIds.length,
@@ -2996,7 +3107,7 @@ export class ThreadArchiveCoordinator {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      backendRegistryLog.warn("archived thread messaging cleanup failed", {
+      backendRegistryLog.warn(`${logPrefix} thread messaging cleanup failed`, {
         backend: params.backend,
         error: message,
         origin: params.origin,

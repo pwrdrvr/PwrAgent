@@ -219,6 +219,13 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
     threadId: Records["binding"]["threadId"];
   }): Promise<string[]>;
 
+  deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: Records["binding"]["backend"];
+      threadId: Records["binding"]["threadId"];
+    }>,
+  ): Promise<string[]>;
+
   cleanupExpiredPendingIntents(options?: {
     now?: number;
   }): Promise<string[]>;
@@ -332,6 +339,7 @@ export type MessagingStoreLike<Records extends MessagingStorageRecords> = Pick<
   | "deletePendingIntent"
   | "deletePendingIntentsForChannel"
   | "deletePendingIntentsForThread"
+  | "deletePendingIntentsForThreads"
   | "cleanupExpiredPendingIntents"
   | "upsertBrowseSession"
   | "getBrowseSession"

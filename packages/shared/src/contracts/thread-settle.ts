@@ -1,5 +1,5 @@
 import type { FederationCapability, FederationTarget } from "./federation";
-import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "./navigation";
+import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary, type RemoteThreadPin } from "./navigation";
 import type { AppServerBackendKind, ThreadBusyRefusal, ThreadIdentifier } from "./normalized-app-server";
 
 /**
@@ -100,6 +100,8 @@ export type SetThreadSettledRequest = {
    * read watermark never moves past output they have not seen.
    */
   seenUpdatedAt?: number;
+  /** Main-window Settle on a remote thread captures and removes its viewer mount for Undo. */
+  captureViewerMount?: boolean;
 };
 
 export type SetThreadSettledResponse = {
@@ -110,6 +112,8 @@ export type SetThreadSettledResponse = {
   /** Settle was refused; nothing changed. */
   refusal?: ThreadSettleRefusal;
   undoToken?: string;
+  /** Removed viewer mount when `captureViewerMount` was set (`null` if none existed). */
+  viewerMount?: RemoteThreadPin | null;
 };
 
 export type SettleDirectoryUnpinnedCandidate = {

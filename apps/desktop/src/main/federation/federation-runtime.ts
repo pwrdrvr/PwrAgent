@@ -1095,7 +1095,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         // One Settle or Snooze commit can change many threads; each moves a page anchor.
         ...((event.notification.method === "thread/settled/updated"
           || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
-          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
+          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter((id): id is string => Boolean(id)) } : {}),
+        ...(event.notification.method === "thread/settled/updated" && params.settledAt !== undefined
+          ? { settled: true } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
           ? { directoryKey: identity(params.directoryKey) } : {}),
@@ -1315,8 +1317,23 @@ export function eventMatchesThreadSelection(
     return true;
   }
   const params = event.notification.params as Record<string, unknown> | undefined;
-  if (eventClass === "navigation" && event.notification.method === "navigation/invalidated"
-    && navigationInvalidationMayChangeMembership(params?.sourceMethod)) return true;
+  if (eventClass === "navigation" && event.notification.method === "navigation/invalidated") {
+    const sourceMethod = params?.sourceMethod;
+    if (sourceMethod === "thread/settled/updated") {
+      // Settle/Unsettle never creates or reparents threads, so sparse thread
+      // subscribers only need invalidations naming one of their subscribed IDs.
+      const batchIds = Array.isArray(params?.threadIds)
+        ? params.threadIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      const targetIds = batchIds.length > 0
+        ? batchIds
+        : (typeof params?.threadId === "string" && params.threadId ? [params.threadId] : []);
+      if (targetIds.length === 0) return true;
+      const selectedKeys = threadSelectionKeySet(selection.threads);
+      return targetIds.some((id) => selectedKeys.has(buildThreadIdentityKey(event.backend, id)));
+    }
+    if (navigationInvalidationMayChangeMembership(sourceMethod)) return true;
+  }
   const nestedThread = params?.thread as Record<string, unknown> | undefined;
   const scheduledAction =
     event.notification.method === "thread/scheduledAction/updated"
@@ -4403,17 +4420,28 @@ export class DesktopFederationRuntime {
             });
           });
       },
-      onArchivedMountRemoved: ({ backend, threadId, target }) => {
-        if (!isRemoteFederationTarget(target)) return;
-        void getDesktopBackendRegistry().publishLocalEvent({
-          backend,
-          notification: {
-            method: "navigation/remoteThreadPins/changed",
-            params: { instanceId: target.instanceId, threadId, pinned: false },
-          },
-        }).catch((error: unknown) => {
-          log.warn("archived mount removal publish failed", { error: String(error) });
-        });
+      onArchivedMountsRemoved: (refs) => {
+        const byInstance = new Map<string, Array<(typeof refs)[number]>>();
+        for (const ref of refs) {
+          if (!isRemoteFederationTarget(ref.target)) continue;
+          const group = byInstance.get(ref.target.instanceId);
+          if (group) group.push(ref);
+          else byInstance.set(ref.target.instanceId, [ref]);
+        }
+        for (const [instanceId, group] of byInstance) {
+          const single = group.length === 1 ? group[0] : undefined;
+          void getDesktopBackendRegistry().publishLocalEvent({
+            backend: single?.backend ?? "codex",
+            notification: {
+              method: "navigation/remoteThreadPins/changed",
+              params: single
+                ? { instanceId, threadId: single.threadId, pinned: false }
+                : { instanceId, pinned: false, membershipChanged: true },
+            },
+          }).catch((error: unknown) => {
+            log.warn("archived mount removal publish failed", { error: String(error) });
+          });
+        }
       },
     });
     return this.remoteThreadSummaryCache;
@@ -8130,7 +8158,7 @@ async function mountRemoteParentForLocalChild(
   const summary = parentPage.entries.find(({ row }) => row.ref.backend === parentBackend
     && row.ref.threadId === parentThreadId && row.ref.ownerInstanceId === parentInstanceId
     && row.source === parentBackend && row.id === parentThreadId)?.row;
-  if (!summary || summary.archivedAt !== undefined) return;
+  if (!summary || summary.archivedAt !== undefined || summary.settledAt !== undefined) return;
   const ref = buildFederatedThreadRef({
     backend: parentBackend,
     instanceId: parentInstanceId,

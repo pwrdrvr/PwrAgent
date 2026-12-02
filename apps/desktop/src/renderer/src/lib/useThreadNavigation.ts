@@ -3775,7 +3775,7 @@ export function useThreadNavigation(
     thread: NavigationThreadSummary,
     settled: boolean,
     options?: { keepError?: boolean },
-  ) => Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined>;
+  ) => Promise<SetThreadSettledResponse | undefined>;
   /**
    * Snooze or unsnooze a thread on its owner. Passing `null` clears the snooze.
    * Snooze keeps the thread's pin and restores its pinned slot on wake.
@@ -11067,9 +11067,10 @@ export function useThreadNavigation(
       thread: NavigationThreadSummary,
       settled: boolean,
       options?: { keepError?: boolean },
-    ): Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined> => {
+    ): Promise<SetThreadSettledResponse | undefined> => {
       if (!setThreadSettledRequest) return undefined;
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
+      const captureViewerMount = settled && !readRendererFederationTarget() && Boolean(thread.federation);
       if (!options?.keepError) publishThreadActionError("settle-thread");
       try {
         const response = await setThreadSettledRequest({
@@ -11078,33 +11079,30 @@ export function useThreadNavigation(
           settled,
           ...(settled && thread.updatedAt !== undefined ? { seenUpdatedAt: thread.updatedAt } : {}),
           ...(federationTarget ? { federationTarget } : {}),
+          ...(captureViewerMount ? { captureViewerMount: true } : {}),
         });
         // The owner checks the whole tray, which this window may not have
         // loaded, so a refusal the menu could not foresee still says why.
-        let viewerPinCleared: true | undefined;
         if (response.refusal) {
           publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
-        } else if (settled && response.settledAt !== undefined
-          && thread.federation && !readRendererFederationTarget()
-          && thread.pinnedRank && setRemoteThreadLocalPinRequest) {
-          // The peer accepted Settle. Only now clear this window's own pin.
+        } else if (captureViewerMount && response.settledAt !== undefined
+          && response.viewerMount === undefined && thread.federation?.ref && removeRemoteThreadPinRequest) {
+          // Settle retires remote mounts like archive does. Remove the local
+          // mount if the bridge did not already capture and remove it.
           try {
-            const cleared = await setRemoteThreadLocalPinRequest({
-              ref: thread.federation.ref, pinned: false, expectedPinnedRank: thread.pinnedRank,
-            });
-            if (cleared.applied === true) viewerPinCleared = true;
+            await removeRemoteThreadPinRequest({ ref: thread.federation.ref });
           } catch (error) {
             publishThreadActionError("settle-thread", error);
           }
         }
         invalidateNavigation();
-        return viewerPinCleared ? { ...response, viewerPinCleared } : response;
+        return response;
       } catch (error) {
         publishThreadActionError("settle-thread", error);
         return undefined;
       }
     },
-    [invalidateNavigation, publishThreadActionError, setRemoteThreadLocalPinRequest, setThreadSettledRequest],
+    [invalidateNavigation, publishThreadActionError, removeRemoteThreadPinRequest, setThreadSettledRequest],
   );
 
   const setThreadSnooze = useCallback(

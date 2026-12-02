@@ -44,6 +44,7 @@ type ThreadCardSettleInput = Pick<
   NavigationThreadSummary,
   | "codexNativeSubAgent"
   | "federation"
+  | "pinnedRank"
   | "settledAt"
   | "snoozedUntil"
   | "threadStatus"
@@ -101,7 +102,7 @@ export function resolveThreadCardSettleButtonState(
   const snoozeSupported = canSnooze && threadSnoozeOffered(thread, options.windowOwnerTakesSettle);
   if (!settleSupported && !snoozeSupported) return undefined;
 
-  if (thread.settledAt !== undefined) {
+  if (thread.settledAt !== undefined && !thread.pinnedRank) {
     return {
       kind: "settled",
       primaryLabel: "Unsettle",

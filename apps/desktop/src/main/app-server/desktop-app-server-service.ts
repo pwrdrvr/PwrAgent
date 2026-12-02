@@ -648,6 +648,7 @@ type AppServerOverlayStoreLike = OverlayStoreLike &
     | "hasRemoteThreadPin"
     | "listPinnedThreadOverlayRanks"
     | "removeRemoteThreadPin"
+    | "removeRemoteThreadPins"
     | "setRemoteThreadLocalPin"
     | "listRemoteThreadPins"
     | "updateRemoteThreadPinSnapshots"
@@ -2817,12 +2818,23 @@ class DesktopAppServerService {
             },
           ),
         };
-        if (resolution.archived.length > 0) {
-          await Promise.all(
-            archivedRemoteThreadPinMounts(pins, resolution.archived).map(async (mount) => {
-              if (await overlayStore.removeRemoteThreadPin(mount)) resolution.acknowledgeArchiveDeletion?.(mount);
-            }),
-          );
+        const mountsToRemove = archivedRemoteThreadPinMounts(
+          pins,
+          [...resolution.archived, ...(resolution.settled ?? [])],
+        );
+        if (mountsToRemove.length > 0) {
+          const deleted = typeof overlayStore.removeRemoteThreadPins === "function"
+            ? await overlayStore.removeRemoteThreadPins(mountsToRemove)
+            : (await Promise.all(mountsToRemove.map(async (mount) =>
+                (await overlayStore.removeRemoteThreadPin(mount)) ? mount : undefined))).filter(
+                  (mount): mount is (typeof mountsToRemove)[number] => mount !== undefined);
+          if (deleted.length > 0) {
+            if (resolution.acknowledgeArchiveDeletions) {
+              resolution.acknowledgeArchiveDeletions(deleted);
+            } else {
+              for (const mount of deleted) resolution.acknowledgeArchiveDeletion?.(mount);
+            }
+          }
         }
         if (resolution.refreshed.length > 0) {
           await this.getOverlayStore().updateRemoteThreadPinSnapshots(
@@ -8443,8 +8455,28 @@ class DesktopAppServerService {
    */
   async setThreadSettled(request: SetThreadSettledRequest): Promise<SetThreadSettledResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
-      const { federationTarget, ...remoteRequest } = request;
-      return await remoteSettleOwner(federationTarget).setThreadSettledV1(remoteRequest);
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const backend = request.backend ?? "codex";
+      const ref = { backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount && request.settled ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await remoteSettleOwner(federationTarget).setThreadSettledV1(remoteRequest);
+      if (response.refusal || response.settledAt === undefined) return response;
+      if (request.settled) {
+        await getDesktopBackendRegistry().cleanupMessagingForSettledThreads(
+          [{ backend, threadId: request.threadId }],
+          federationTarget,
+        );
+      }
+      if (!store) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can observe the same settle first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
     }
     const response = await setLocalThreadSettled(request);
     logDebug("setThreadSettled", {

@@ -978,14 +978,37 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
   }): Promise<string[]> {
-    const bindingRows = this.stateDb.raw
-      .prepare("SELECT payload FROM bindings WHERE thread_id = ?")
-      .all(params.threadId) as { payload: string }[];
+    return await this.deletePendingIntentsForThreads([params]);
+  }
+
+  async deletePendingIntentsForThreads(
+    threads: ReadonlyArray<{
+      backend: Records["binding"]["backend"];
+      threadId: Records["binding"]["threadId"];
+    }>,
+  ): Promise<string[]> {
+    if (threads.length === 0) return [];
+    const rows = this.stateDb.raw
+      .prepare("SELECT intent_id, binding_id, payload FROM pending_intents")
+      .all() as { intent_id: string; binding_id: string; payload: string }[];
+    if (rows.length === 0) return [];
+
+    const threadKeys = new Set(threads.map((thread) => `${thread.backend}\0${thread.threadId}`));
+    const bindingRows = threads.length === 1
+      ? (this.stateDb.raw
+          .prepare("SELECT payload FROM bindings WHERE thread_id = ?")
+          .all(threads[0]!.threadId) as { payload: string }[])
+      : (this.stateDb.raw
+          .prepare("SELECT payload FROM bindings")
+          .all() as { payload: string }[]);
     const bindingIds = new Set<string>();
     for (const row of bindingRows) {
       try {
         const binding = JSON.parse(row.payload) as Records["binding"];
-        if (!binding.backend || binding.backend === params.backend) {
+        const matches = binding.backend
+          ? threadKeys.has(`${binding.backend}\0${binding.threadId}`)
+          : threads.some((thread) => thread.threadId === binding.threadId);
+        if (matches) {
           bindingIds.add(binding.id);
         }
       } catch {
@@ -993,18 +1016,15 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
       }
     }
 
-    const rows = this.stateDb.raw
-      .prepare("SELECT intent_id, binding_id, payload FROM pending_intents")
-      .all() as { intent_id: string; binding_id: string; payload: string }[];
     const removed: string[] = [];
     for (const row of rows) {
       try {
         const intent = JSON.parse(row.payload) as Records["pendingIntent"];
         const requestContext = intent.intent.requestContext;
         if (
-          (requestContext?.backend === params.backend &&
-            requestContext.threadId === params.threadId) ||
-          (row.binding_id && bindingIds.has(row.binding_id))
+          (requestContext?.backend && requestContext.threadId
+            && threadKeys.has(`${requestContext.backend}\0${requestContext.threadId}`))
+          || (row.binding_id && bindingIds.has(row.binding_id))
         ) {
           removed.push(row.intent_id);
         }

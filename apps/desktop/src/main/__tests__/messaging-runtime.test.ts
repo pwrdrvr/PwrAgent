@@ -4644,6 +4644,87 @@ describe("DesktopMessagingRuntime", () => {
     });
   });
 
+  it("revokes a remote messaging binding when its owner settles the thread without touching local bindings", async () => {
+    await prepareRuntimeStore();
+    const { getDesktopMessagingStore } = await import("../messaging/desktop-messaging-store");
+    const store = getDesktopMessagingStore();
+    const telegramAdapter = createAdapter("telegram");
+    let backendListener: ((event: import("@pwragent/shared/contracts/agent").AgentEvent) => void | Promise<void>) | undefined;
+    const bridge = {
+      ...createBackendBridge(),
+      onEvent: (listener: (event: import("@pwragent/shared/contracts/agent").AgentEvent) => void | Promise<void>) => {
+        backendListener = listener;
+        return () => { backendListener = undefined; };
+      },
+      setRemoteEventSubscriptions: vi.fn(),
+    };
+    const { DesktopMessagingRuntime: Runtime } = await import(
+      "../messaging/messaging-runtime"
+    );
+    const runtime = new Runtime({
+      adapterFactory: () => [telegramAdapter],
+      backendBridge: bridge,
+      config: {
+        inputDebounceMs: 0,
+        telegram: {
+          channel: "telegram",
+          botToken: "telegram-token",
+          authorizedActorIds: [{ id: "user-1", displayName: "" }],
+        },
+      },
+    });
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-mini" };
+    await store.upsertBinding({
+      id: "binding-local-shared",
+      channel: { channel: "telegram", conversation: { kind: "topic", id: "local-topic", title: "Local" } },
+      backend: "codex",
+      threadId: "shared-thread",
+      authorizedActorIds: ["user-1"],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await store.upsertBinding({
+      id: "binding-remote-shared",
+      channel: { channel: "telegram", conversation: { kind: "topic", id: "remote-topic", title: "Remote" } },
+      backend: "codex",
+      threadId: "shared-thread",
+      federatedThread: { backend: "codex", threadId: "shared-thread", target: remoteTarget },
+      authorizedActorIds: ["user-1"],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await runtime.start();
+    await vi.waitFor(() => expect(backendListener).toBeDefined());
+
+    // Local settle must not touch the remote binding on peer-mini.
+    const localResult = await runtime.requestBindingRevokeAllForThread({
+      backend: "codex",
+      threadId: "shared-thread",
+      origin: "thread-settle",
+    });
+    expect(localResult.revokedCount).toBe(1);
+    expect((await store.getBinding("binding-local-shared"))?.revokedAt).toBeDefined();
+    expect((await store.getBinding("binding-remote-shared"))?.revokedAt).toBeUndefined();
+
+    // Remote owner settles the thread: navigation/invalidated with settled: true revokes the remote binding.
+    await backendListener!({
+      backend: "codex",
+      federationTarget: remoteTarget,
+      notification: {
+        method: "navigation/invalidated",
+        params: {
+          sourceMethod: "thread/settled/updated",
+          threadId: "shared-thread",
+          settled: true,
+        },
+      },
+    });
+    await vi.waitFor(async () => {
+      expect((await store.getBinding("binding-remote-shared"))?.revokedAt).toBeDefined();
+    });
+    await runtime.stop();
+  });
+
   it("stops the started adapter instances without rebuilding the factory", async () => {
     await prepareRuntimeStore();
     const adapter = createAdapter("telegram");

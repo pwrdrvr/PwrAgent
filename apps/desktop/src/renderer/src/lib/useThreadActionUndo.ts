@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
-import type { FederationTarget, FederatedThreadRef } from "@pwragent/shared/contracts/federation";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import type { NavigationThreadSummary, RemoteThreadPin } from "@pwragent/shared/contracts/navigation";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 import type { DesktopApi } from "./desktop-api";
 import { isAccelLetter, isEditableTarget, isPlatformPrimaryAccel } from "./keyboard-accel";
@@ -18,7 +18,7 @@ export type ThreadPlacementUndoEntry = {
   federationTarget?: FederationTarget;
   thread?: NavigationThreadSummary;
   count: number;
-  viewerPin?: { ref: FederatedThreadRef; rank: string };
+  viewerMount?: RemoteThreadPin;
 };
 
 export type ThreadPlacementActionOptions = { keepError?: boolean; undo?: ThreadPlacementUndoEntry[] };

@@ -1,4 +1,5 @@
 import type { LivePricingLines } from "./live-pricing-lines";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
 import { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
@@ -1222,13 +1223,22 @@ export type MessagingArchiveCleanupStore = Pick<
   | "findActiveBindingsForBackend"
   | "findActiveBindingsForThread"
   | "revokeBinding"
->;
+> & Partial<Pick<MessagingStoreLike, "deletePendingIntentsForThreads" | "findActiveBindings">>;
 
 export type MessagingArchiveCleaner = {
   requestBindingRevokeAllForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "thread-archive";
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
+  }): Promise<{
+    notifiedCount: number;
+    revokedCount: number;
+  }>;
+  requestBindingRevokeAllForThreads?(params: {
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>;
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
   }): Promise<{
     notifiedCount: number;
     revokedCount: number;

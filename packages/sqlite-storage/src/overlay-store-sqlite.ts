@@ -6639,6 +6639,19 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.deleteRemoteThreadPin(params.ref, params.mountToken);
   }
 
+  /**
+   * Delete multiple retired remote thread pins in a single SQLite commit and
+   * return the mounts whose guarded deletion matched a live row.
+   */
+  async removeRemoteThreadPins<T extends { ref: FederatedThreadRef; mountToken?: string }>(
+    mounts: readonly T[],
+  ): Promise<T[]> {
+    if (!mounts.length) return [];
+    return this.stateDb.raw.transaction(() =>
+      mounts.filter((mount) => this.deleteRemoteThreadPin(mount.ref, mount.mountToken)),
+    ).immediate();
+  }
+
   private deleteRemoteThreadPin(ref: FederatedThreadRef, mountToken?: string): boolean {
     const identity = [remotePinInstanceId(ref), ref.backend, ref.threadId];
     const result = mountToken === undefined

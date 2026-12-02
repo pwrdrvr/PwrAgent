@@ -1616,6 +1616,8 @@ wireOwnerRendererEvents();
   getDesktopBackendRegistry().setMessagingArchiveCleaner({
     requestBindingRevokeAllForThread: (request) =>
       messagingRuntime.requestBindingRevokeAllForThread(request),
+    requestBindingRevokeAllForThreads: (request) =>
+      messagingRuntime.requestBindingRevokeAllForThreads(request),
   });
   getDesktopBackendRegistry().setMessagingAgentToolService(messagingRuntime);
   if (bootMode === "active-profile") registry.setMessagingWorkingUpdatesSettings(settings);

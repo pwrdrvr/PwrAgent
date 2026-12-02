@@ -4794,16 +4794,20 @@ function SidebarContent(props: SidebarProps) {
           // menu renders rather than `snoozeClockNow`, which only ticks on
           // snooze wake transitions.
           const menuSnoozeNow = Date.now();
+          const contextMenuThreadSettled = Boolean(
+            contextMenuPinThread && contextMenuPinThread.settledAt !== undefined && !contextMenuPinThread.pinnedRank,
+          );
           const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
             setContextMenu(undefined);
-            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, thread.settledAt === undefined));
+            const settled = thread.settledAt !== undefined && !thread.pinnedRank;
+            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, !settled));
           };
           const contextMenuCanSettle = Boolean(
             contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
-              && (contextMenuPinThread.settledAt !== undefined
+              && (contextMenuThreadSettled
                 || !hasSettledAncestor(contextMenuPinThread, navigationThreadByKey)),
           );
-          const contextMenuSettleRefusal = contextMenuCanSettle && contextMenuPinThread!.settledAt === undefined
+          const contextMenuSettleRefusal = contextMenuCanSettle && !contextMenuThreadSettled
             ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
             : undefined;
           const threadCanSnooze = (thread: NavigationThreadSummary): boolean =>
@@ -5187,7 +5191,7 @@ function SidebarContent(props: SidebarProps) {
                               type="button"
                               onClick={() => settleFromContextMenu(contextMenuPinThread!)}
                             >
-                              {contextMenuPinThread!.settledAt !== undefined ? "Unsettle" : "Settle"}
+                              {contextMenuThreadSettled ? "Unsettle" : "Settle"}
                             </button>
                           )}
                         {contextMenuCanArchive && contextMenuHasChildThreads ? (
