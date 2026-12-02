@@ -123,6 +123,57 @@ describe("Codex PRD 02 transcript item renderers", () => {
     }
   });
 
+  it("keeps the text a reader scrolled up to while new deltas cut the live tail", () => {
+    // Each delta re-cuts the tail to its last 1,200 characters, dropping
+    // paragraphs from the top. A reader scrolled up must keep the paragraph
+    // they are reading until they return to the bottom.
+    const scrollTops = new WeakMap<Element, number>();
+    const scrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return scrollTops.get(this) ?? 0;
+      });
+    const setScrollTop = vi.spyOn(HTMLElement.prototype, "scrollTop", "set")
+      .mockImplementation(function (this: HTMLElement, value: number) {
+        scrollTops.set(this, value);
+      });
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockImplementation(() => 600);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(() => 80);
+    try {
+      const paragraph = (label: string) => `${label} ${"step ".repeat(100).trim()}`;
+      const entry = (labels: string[]) => ({
+        type: "reasoning" as const,
+        id: "reason-live-hold",
+        status: "in_progress" as const,
+        summary: [],
+        content: [labels.map(paragraph).join("\n\n")],
+      });
+      const starts = (element: HTMLElement) =>
+        [...element.querySelectorAll("p")].map((node) => node.textContent?.split(" ")[0]);
+      const view = render(<TranscriptReasoning entry={entry(["Alpha", "Bravo"])} />);
+      const live = screen.getByRole("region", { name: "Latest thinking" });
+      expect(starts(live)).toEqual(["Alpha", "Bravo"]);
+
+      live.scrollTop = 0;
+      fireEvent.scroll(live);
+      view.rerender(<TranscriptReasoning entry={entry(["Alpha", "Bravo", "Charlie"])} />);
+      view.rerender(<TranscriptReasoning entry={entry(["Alpha", "Bravo", "Charlie", "Delta"])} />);
+      expect(starts(live)).toEqual(["Alpha", "Bravo"]);
+      expect(live.scrollTop).toBe(0);
+
+      live.scrollTop = 520;
+      fireEvent.scroll(live);
+      expect(starts(live)).toEqual(["Charlie", "Delta"]);
+      expect(live.scrollTop).toBe(600);
+    } finally {
+      scrollTop.mockRestore();
+      setScrollTop.mockRestore();
+      scrollHeight.mockRestore();
+      clientHeight.mockRestore();
+    }
+  });
+
   it("renders an expanded thought as markdown with no blank lines at its edges", () => {
     // Antigravity over ACP streams each thought part with its separator
     // still attached; pre-wrap paragraphs painted it as an empty line.

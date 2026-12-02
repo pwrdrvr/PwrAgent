@@ -9,7 +9,12 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { useTranscriptReasoningBody } from "../../lib/useTranscriptReasoningBody";
 import { ThreadMarkdown } from "./ThreadMarkdown";
-import { joinReasoningParts, selectReasoningLiveTail } from "./reasoning-text";
+import {
+  REASONING_LIVE_TAIL_MAX_CHARS,
+  createReasoningFenceScan,
+  joinReasoningParts,
+  selectReasoningLiveTail,
+} from "./reasoning-text";
 
 export { summarizeReasoningPreview };
 
@@ -46,11 +51,14 @@ function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
 /**
  * Keeps a scroll box pinned to its bottom while `following`, until the
  * reader scrolls up; scrolling back to the bottom resumes following.
+ * `scrolledUp` re-renders only when the reader leaves or regains the bottom.
  */
 function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
   const ref = useRef<T>(null);
   const atLiveEdgeRef = useRef(true);
   const followedElementRef = useRef<T | null>(null);
+  // The box the reader scrolled up in; a box mounted in its place is not.
+  const [scrolledUpIn, setScrolledUpIn] = useState<T | null>(null);
   const onScroll = useCallback(() => {
     const element = ref.current;
     if (!element) {
@@ -58,6 +66,7 @@ function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
     }
     atLiveEdgeRef.current =
       element.scrollHeight - element.scrollTop - element.clientHeight <= LIVE_EDGE_PX;
+    setScrolledUpIn(atLiveEdgeRef.current ? null : element);
   }, []);
   // No dependency list: every streamed delta re-renders this component, and
   // each render must land on the new bottom before paint.
@@ -73,7 +82,7 @@ function useFollowLiveEdge<T extends HTMLElement>(following: boolean) {
       element.scrollTop = element.scrollHeight;
     }
   });
-  return { ref, onScroll };
+  return { ref, onScroll, scrolledUp: scrolledUpIn !== null && scrolledUpIn === ref.current };
 }
 
 export const TranscriptReasoning = memo(function TranscriptReasoning({
@@ -99,9 +108,22 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
   const entry = reasoningBody.entry;
   const hasText = hasReasoningEntryText(entry);
   const isInProgress = entry.status === "in_progress";
-  const liveTail = isInProgress && !expanded && hasText ? selectReasoningLiveTail(entry) : "";
-  const live = useFollowLiveEdge<HTMLDivElement>(liveTail.length > 0);
+  const [fenceScan] = useState(createReasoningFenceScan);
+  const latestTail = isInProgress && !expanded && hasText
+    ? selectReasoningLiveTail(entry, REASONING_LIVE_TAIL_MAX_CHARS, fenceScan)
+    : "";
+  const live = useFollowLiveEdge<HTMLDivElement>(latestTail.length > 0);
   const body = useFollowLiveEdge<HTMLDivElement>(isInProgress && expanded);
+  // Each delta re-cuts the tail and drops text from its top. While the
+  // reader is scrolled up in the live box, keep the text they are reading;
+  // back at the bottom, the box shows the latest tail again.
+  const shownTailRef = useRef("");
+  const liveTail = live.scrolledUp && latestTail && shownTailRef.current
+    ? shownTailRef.current
+    : latestTail;
+  useLayoutEffect(() => {
+    shownTailRef.current = liveTail;
+  });
 
   if (!hasText && !isInProgress) {
     return null;
