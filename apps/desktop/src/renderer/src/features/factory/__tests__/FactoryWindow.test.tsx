@@ -2681,7 +2681,7 @@ it("folds federated PR ownership into Kanban and Prepare, prevents duplicate loc
   expect(screen.getByText("Running on Mac Studio")).toBeVisible();
   expect(screen.getByText("Linux Outpost · offline")).toBeVisible();
 
-  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Prepare" }));
   // None of the 3 remotely-owned PRs should offer a duplicate local New worktree.
   expect(screen.queryByText("New worktree")).toBeNull();
   expect(screen.getByText("Existing thread · Mac Studio")).toBeVisible();
@@ -2901,7 +2901,7 @@ it("renders three federated Project to-do lanes, excludes basename collisions, g
   render(<FactoryWindow />);
   await load();
   // 5 matched cards (excluding collidingBasenameOtherRepo).
-  await click(await screen.findByRole("button", { name: /^Project to-dos\s+5$/ }));
+  await click(await screen.findByRole("button", { name: /^To-dos\s+5$/ }));
 
   // Colliding basename from another org must NEVER appear.
   expect(screen.queryByText("Different org same folder basename")).toBeNull();
@@ -3111,7 +3111,7 @@ it("updates stale cards and Start-on peer options live when peer connectivity ch
 
   render(<FactoryWindow />);
   await load();
-  await click(await screen.findByRole("button", { name: /^Project to-dos\s+2$/ }));
+  await click(await screen.findByRole("button", { name: /^To-dos\s+2$/ }));
   const decisionRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
   expect(decisionRegion.getByText("Outpost blocker resolved while offline")).toBeVisible();
 
@@ -3177,7 +3177,7 @@ it("scopes board rows to the active project so switching projects never bleeds t
   render(<FactoryWindow />);
   await load();
   // Project A shows the 1 matched federated to-do.
-  expect(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^To-dos\s+1$/ })).toBeVisible();
 
   // Switch to Project B (no GitHub origin, so board still holds Project A's inventory).
   await click(screen.getByRole("button", { name: "Project: Aster" }));
@@ -3185,9 +3185,9 @@ it("scopes board rows to the active project so switching projects never bleeds t
 
   // Project A's board rows must NOT bleed Aster's repo or federated to-do into LocalOnly.
   await waitFor(() => {
-    expect(screen.getByRole("button", { name: "Project to-dos" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "To-dos" })).toBeVisible();
   });
-  await click(screen.getByRole("button", { name: "Project to-dos" }));
+  await click(screen.getByRole("button", { name: "To-dos" }));
   expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
   expect(screen.getByText("All clear in Project to-dos")).toBeVisible();
 });
