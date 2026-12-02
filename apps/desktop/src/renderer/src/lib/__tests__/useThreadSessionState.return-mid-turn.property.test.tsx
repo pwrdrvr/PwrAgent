@@ -432,6 +432,19 @@ it("keeps a live compaction row after a later turn starts", () => replay([
   { kind: "reply" },
 ]));
 
+// The same pruning defect, reached from the first turn: a read captured before
+// the compaction settled during the next turn, and pruning took the live
+// compaction row for one that read already covered.
+it("keeps a live compaction row through a read in the next turn", () => replay([
+  { kind: "navigationRefresh" },
+  { kind: "start" },
+  { kind: "compact" },
+  { kind: "complete" },
+  { kind: "start" },
+  { kind: "read" },
+  { kind: "complete" },
+]));
+
 it("agrees with the owner's messages after returning to a thread", async () => {
   // This renders the real hook, so CI keeps it at the heavy-fixture budget.
   // Raise numRuns locally (500 passed) to search wider.
