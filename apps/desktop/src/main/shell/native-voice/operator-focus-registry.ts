@@ -11,10 +11,11 @@ import { OPERATOR_FOCUS_VIEWS, type OperatorFocusFactory, type OperatorFocusSnap
  * window republishes when it gains focus, so the answer tracks the window the
  * operator last used rather than the one that changed last in the background.
  */
-type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number };
+type Entry = { focus: OperatorFocusSnapshot; webContents: WebContents; receivedAt: number; seq: number };
 
 const entries = new Map<number, Entry>();
 const observers = new Set<(entry: Entry) => void>();
+let publishSeq = 0;
 
 /** Observe selection acknowledgements without polling or persisting UI state. */
 export function observeOperatorFocus(observer: (entry: Entry) => void): () => void {
@@ -30,7 +31,12 @@ export function publishOperatorFocus(params: {
   if (params.webContents.isDestroyed()) return;
   const id = params.webContents.id;
   if (!entries.has(id)) params.webContents.once("destroyed", () => { entries.delete(id); });
-  const entry = { focus: copyOperatorFocus(params.focus), webContents: params.webContents, receivedAt: params.now ?? Date.now() };
+  const entry = {
+    focus: copyOperatorFocus(params.focus),
+    webContents: params.webContents,
+    receivedAt: params.now ?? Date.now(),
+    seq: ++publishSeq,
+  };
   entries.set(id, entry);
   for (const observer of observers) observer(entry);
 }
@@ -58,7 +64,13 @@ function latestOperatorFocusEntry(predicate?: (entry: Entry) => boolean): Entry 
       continue;
     }
     if (predicate && !predicate(entry)) continue;
-    if (!latest || entry.receivedAt > latest.receivedAt) latest = entry;
+    if (
+      !latest
+      || entry.receivedAt > latest.receivedAt
+      || (entry.receivedAt === latest.receivedAt && entry.seq > latest.seq)
+    ) {
+      latest = entry;
+    }
   }
   return latest;
 }
