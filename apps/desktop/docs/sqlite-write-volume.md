@@ -48,7 +48,8 @@ over both frame headers and payloads.
   write iterators, `db.transaction()`, `db.exec()` and `db.pragma()`.
   When an `exec()` batch leaves a transaction open, the collector counts the
   batch's commit markers at the next successful sample, typically after
-  `COMMIT` or `ROLLBACK`.
+  `COMMIT` or `ROLLBACK`. Attaching another connection to the same path
+  preserves the pending sample.
   Prepared DML attempts exclude opaque `exec()` batches and failed prepares.
   The WAL figures include observable commits from `exec()` and maintenance such as
   `incremental_vacuum` and `optimize`. An `exec()` batch that checkpoints

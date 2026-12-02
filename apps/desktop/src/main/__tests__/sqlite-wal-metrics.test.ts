@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import BetterSqlite3 from "better-sqlite3";
@@ -221,6 +221,36 @@ it.each([
       walSampleErrors: 0,
     });
   } finally {
+    close();
+  }
+});
+
+it("keeps pending WAL commits when another connection attaches to the same file", async () => {
+  const { db, walPath, close } = openFixture();
+  const peer = new BetterSqlite3(db.name);
+  try {
+    const before = readWal(walPath);
+    const { writes } = await measureSqliteWrites(() => {
+      db.exec("INSERT INTO entries VALUES (1, NULL); BEGIN; INSERT INTO entries VALUES (2, NULL);");
+
+      const read = vi.spyOn(fs, "readSync");
+      try {
+        attachSqliteWriteMetrics({ db: peer, dbPath: db.name });
+        expect.soft(read.mock.calls).toHaveLength(0);
+      } finally {
+        read.mockRestore();
+      }
+
+      db.prepare("COMMIT").run();
+    });
+    const after = readWal(walPath);
+    expect(after.commits - before.commits).toBe(2);
+    expect(writes).toMatchObject({
+      walCommits: 2, walFrames: after.frames - before.frames, walBytes: after.bytes - before.bytes,
+      walSampleErrors: 0,
+    });
+  } finally {
+    peer.close();
     close();
   }
 });

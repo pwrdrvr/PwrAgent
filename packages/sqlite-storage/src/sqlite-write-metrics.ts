@@ -150,6 +150,7 @@ const attached = new WeakSet<BetterSqlite3.Database>();
 const sampledFiles = new Map<string, {
   sampler: SqliteWalSampler;
   connections: number;
+  baselined: boolean;
   pendingMultiple: boolean;
 }>();
 
@@ -174,17 +175,17 @@ function attachWalSampler(
   const file = sampledFiles.get(walPath) ?? {
     sampler: new SqliteWalSampler(walPath),
     connections: 0,
+    baselined: false,
     pendingMultiple: false,
   };
   sampledFiles.set(walPath, file);
   file.connections++;
-  let baselined = false;
   const sample = (mode: "baseline" | "single" | "multiple") => {
     try {
       const status = readEndMark.get();
       if (!status || status.busy !== 0) throw new Error("SQLite WAL end mark unavailable");
-      active.recordWal(file.sampler.observe(status.log, baselined ? mode : "baseline"));
-      baselined = true;
+      active.recordWal(file.sampler.observe(status.log, file.baselined ? mode : "baseline"));
+      file.baselined = true;
       if (mode !== "baseline") file.pendingMultiple = false;
     } catch {
       // Profiling must never alter the SQL result or surface its own errors.
@@ -192,7 +193,9 @@ function attachWalSampler(
       if (mode !== "baseline") file.pendingMultiple = true;
     }
   };
-  sample("baseline");
+  // A peer may attach before the connection that ran an exec batch can
+  // sample it. Keep the shared cursor until those commits are counted.
+  if (!file.pendingMultiple) sample("baseline");
 
   const originalClose = db.close.bind(db);
   db.close = (() => {
