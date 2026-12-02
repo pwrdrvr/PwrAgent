@@ -2128,7 +2128,7 @@ function CommandLine(props: {
 
 function AgentMark(props: { mark: AgentDefinition["mark"] }) {
   return (
-    <span aria-hidden="true" className={`get-started__mark get-started__mark--${props.mark}`}>
+    <span aria-hidden="true" className="get-started__mark">
       {props.mark === "codex" ? <OpenAIIcon /> : props.mark === "grok" ? <GrokIcon /> : <TerminalIcon />}
     </span>
   );

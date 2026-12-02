@@ -16,10 +16,12 @@ import { describe, expect, it } from "vitest";
  * The scan parses every non-test renderer module with the TypeScript parser
  * and splits each string literal and each static part of a template literal
  * on whitespace, so comments never count. A token that runs into `${` is a
- * prefix (`review-todo__priority--p${priority}`) and passes when some class
- * starts with it; a token that follows `}` without a space is the tail of an
- * interpolation and is skipped. Selectors come from every `.css` file under the
- * renderer source.
+ * prefix (`review-todo__priority--p${priority}`, or `pr-chip--${state}`) and
+ * passes when some class starts with it, so a prefix proves only that one
+ * value of the family is styled. A token that follows `}` without a space is
+ * the tail of an interpolation and is skipped. Selectors come from every
+ * `.css` file under the renderer source; test helpers under `src/test/` are
+ * not scanned.
  *
  * Only modifiers are checked. Unstyled block and element classes are often
  * deliberate test or layout hooks and stay out of scope.
@@ -29,10 +31,14 @@ const RENDERER_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 
 const MODIFIER = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:__[a-z0-9]+(?:-[a-z0-9]+)*)?--[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+/** The static start of a fully dynamic modifier: `block--` in `block--${tone}`. */
+const MODIFIER_STEM = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:__[a-z0-9]+(?:-[a-z0-9]+)*)?--$/;
+
 /**
  * Modifiers that are applied without a selector on purpose. Each entry says
  * who reads it. An entry that gains a selector or leaves the source fails the
- * test, so the list cannot go stale.
+ * test, so the list cannot go stale. An entry ending in `--` is the stem of a
+ * dynamic family and goes stale once any class in that family is styled.
  */
 const UNSTYLED_MODIFIER_HOOKS: ReadonlyMap<string, string> = new Map([
   ["app-update-banner--progress", "update-check e2e spec and banner unit test locate the progress state"],
@@ -45,6 +51,7 @@ const UNSTYLED_MODIFIER_HOOKS: ReadonlyMap<string, string> = new Map([
   ["star-map__anchor--overview", "star-map cluster chrome test checks the overview anchor"],
   ["status-dot--blink", "lib/status-pulse.ts pulses the dot from JS; status-pulse.test forbids a CSS animation"],
   ["thread-header--placeholder", "thread-view test and e2e specs exclude the placeholder header"],
+  ["thread-markdown--", "known gap: the summary variant is unstyled; to-do card thread-markdown-summary-variant decides"],
   ["thread-row__chip--binding", "thread-row chip tests find the binding chip"],
   ["thread-view--launchpad", "launchpad composer bounds e2e spec scopes to the launchpad view"],
   ["thread-view--pending", "app-shell test waits for the pending view"],
@@ -58,6 +65,8 @@ type ModifierUse = { token: string; prefix: boolean; file: string };
 function walk(dir: string, accept: (file: string) => boolean, out: string[] = []): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "__tests__" || entry.name === "node_modules") continue;
+    // `src/test/` holds test helpers and fixtures, not shipped markup.
+    if (dir === RENDERER_SRC && entry.name === "test") continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(full, accept, out);
     else if (accept(full)) out.push(full);
@@ -85,7 +94,9 @@ function tokensOf(
     if (token === "") return;
     if (index === 0 && closesFrom) return;
     const prefix = opensInto && index === parts.length - 1;
-    if (MODIFIER.test(token)) out.push({ token, prefix, file });
+    if (MODIFIER.test(token) || (prefix && MODIFIER_STEM.test(token))) {
+      out.push({ token, prefix, file });
+    }
   });
 }
 
@@ -161,7 +172,9 @@ describe("BEM modifier selectors", () => {
   it("keeps every listed hook applied and unstyled", () => {
     const applied = new Set(uses.map((use) => use.token));
     const stale = [...UNSTYLED_MODIFIER_HOOKS.keys()].filter(
-      (token) => !applied.has(token) || classes.has(token),
+      (token) =>
+        !applied.has(token)
+        || isStyled({ token, prefix: token.endsWith("--"), file: "" }, classes),
     );
     expect(stale).toEqual([]);
   });
