@@ -2324,6 +2324,7 @@ function buildChildCounts(
   threads: readonly NavigationThreadSummary[] | ReadonlySet<NavigationThreadSummary>,
   prepared: Pick<ProjectionIndex, "threadsByIdentity" | "parentCandidates">,
   onWork?: NavigationProjectionWork,
+  pinnedSettledChildCounts?: Map<string, number>,
 ): ChildCounts {
   const childCountByParent = new Map<string, number>();
   const viewerChildCountByParent = new Map<string, number>();
@@ -2332,11 +2333,14 @@ function buildChildCounts(
   for (const thread of threads) {
     const parent = parentIdentity(thread, prepared.parentCandidates);
     if (!parent || !isOrdinaryThread(thread)) continue;
-    if (scoped) {
-      const parentThread = prepared.threadsByIdentity.get(identityKey(parent));
-      if (!parentThread || !scoped.has(parentThread)) continue;
-    }
     const key = identityKey(parent);
+    if (scoped) {
+      const parentThread = prepared.threadsByIdentity.get(key);
+      if (!parentThread || !scoped.has(parentThread)) continue;
+      if (pinnedSettledChildCounts && parentThread.pinnedRank !== undefined && isSettledDirectoryRoot(thread)) {
+        pinnedSettledChildCounts.set(key, (pinnedSettledChildCounts.get(key) ?? 0) + 1);
+      }
+    }
     childCountByParent.set(key, (childCountByParent.get(key) ?? 0) + 1);
     if (parent.ownerInstanceId && navigationIdentity(thread).ownerInstanceId !== parent.ownerInstanceId) {
       viewerChildCountByParent.set(key, (viewerChildCountByParent.get(key) ?? 0) + 1);
@@ -2802,8 +2806,12 @@ export function projectNavigationQuery(params: {
   const scopedTray = trays && scopedDirectory
     ? scopedTrayProjection(trays, scopedDirectory, params.index, prepared, snapshot?.trayBudget ?? MAX_TRAY_PROJECTION_BYTES, onWork) : undefined;
   const scopedMembers = scopedTray?.members ?? (scopedDirectory ? new Set(directoryMemberThreads(scopedDirectory, threadsByLegacyKey)) : undefined);
+  // The Pins page can keep the same query when Settled appears. A pinned
+  // root cannot be in Settled, so each directly settled child leaves its tray.
+  const pinnedSettledChildCounts = query.kind === "directory" && query.roots === "pinned" && query.settled === undefined
+    ? new Map<string, number>() : undefined;
   const { childCountByParent, viewerChildCountByParent } = scopedTray?.counts ?? (scopedMembers
-    ? buildChildCounts(scopedMembers, prepared, onWork)
+    ? buildChildCounts(scopedMembers, prepared, onWork, pinnedSettledChildCounts)
     : snapshot?.acceleration.projection ?? buildChildCounts(params.index.threads, prepared, onWork));
   const lensRootOf = query.kind === "lens" && query.roots
     ? lensRootResolver({ threadsByIdentity, parentCandidates }) : undefined;
@@ -2955,7 +2963,8 @@ export function projectNavigationQuery(params: {
       ? availableParentIdentity(thread, parentCandidates, params.index.coverage) : parent;
     const identity = threadKey(thread);
     const childCount = childCountByParent.get(identity) ?? 0;
-    const settledChildCount = settledChildCounts.get(identity);
+    const settledChildCount = settledChildCounts.get(identity)
+      ?? (placementParent === undefined ? pinnedSettledChildCounts?.get(identity) : undefined);
     const snoozedChildCount = snoozedChildCounts.get(identity);
     const viewerChildCount = params.request.inventory === "viewer" && navigationIdentity(thread).ownerInstanceId
       ? viewerChildCountByParent.get(identity) ?? 0 : undefined;

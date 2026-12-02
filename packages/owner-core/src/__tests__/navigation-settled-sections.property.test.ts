@@ -104,7 +104,7 @@ function directoryRow(snapshot: NavigationSnapshot) {
 
 const directory = { kind: "directory", directoryKey: "directory:/repo" } as const;
 const SECTIONS = {
-  pinned: { ...directory, roots: "pinned", settled: "exclude" },
+  pinned: { ...directory, roots: "pinned" },
   unpinned: { ...directory, roots: "unpinned", settled: "exclude" },
   settled: { ...directory, roots: "unpinned", settled: "only" },
 } as const;
@@ -347,7 +347,7 @@ function spreadModel(nodes: readonly SpreadNode[], dir: 0 | 1) {
 function drawSpread(snapshot: NavigationSnapshot, dir: 0 | 1) {
   const key = dirKey(dir);
   const sections = {
-    pinned: { kind: "directory", directoryKey: key, roots: "pinned", settled: "exclude" },
+    pinned: { kind: "directory", directoryKey: key, roots: "pinned" },
     unpinned: { kind: "directory", directoryKey: key, roots: "unpinned", settled: "exclude" },
     settled: { kind: "directory", directoryKey: key, roots: "unpinned", settled: "only" },
   } as const;
