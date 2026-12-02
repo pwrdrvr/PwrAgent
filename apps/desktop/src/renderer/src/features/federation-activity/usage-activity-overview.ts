@@ -152,6 +152,12 @@ export type StackedAreaBand = {
   upper: number[];
   /** This series's own non-cumulative contribution at each trend bucket. */
   values: number[];
+  /**
+   * Whether the band is thick enough at each bucket to draw its upper edge.
+   * A sliver's edge sits on the band below it, so stroking it would paint a
+   * near-zero provider's color along that band's top (or along the total).
+   */
+  stroked: boolean[];
 };
 
 export type UsageActivityOverview = {
@@ -169,6 +175,8 @@ export type UsageActivityOverview = {
 };
 
 const MAX_CHARTED_PROVIDERS = 5;
+/** Bands thinner than this share of the chart's peak get no edge line. */
+export const MIN_STROKED_BAND_SHARE = 0.01;
 const HOUR = 3_600_000;
 
 const isPricedUsd = (line: ThreadUsageLineRecord): boolean =>
@@ -578,7 +586,7 @@ export function buildUsageActivityOverview(params: {
   ];
 
   const running = Array<number>(trend.length).fill(0);
-  const stackedBands: StackedAreaBand[] = bandSpecs.map((spec) => {
+  const unstrokedBands = bandSpecs.map((spec) => {
     const lower = [...running];
     const values = trend.map((point) => {
       const entry = point.byProvider[spec.key];
@@ -592,6 +600,11 @@ export function buildUsageActivityOverview(params: {
     return { ...spec, lower, upper, values };
   });
   const stackedPeak = running.reduce((peak, value) => Math.max(peak, value), 0);
+  const minStrokedValue = stackedPeak * MIN_STROKED_BAND_SHARE;
+  const stackedBands: StackedAreaBand[] = unstrokedBands.map((band) => ({
+    ...band,
+    stroked: band.values.map((value) => value > 0 && value >= minStrokedValue),
+  }));
 
   const totalInput = cachedInputTokens + uncachedInputTokens;
   return {

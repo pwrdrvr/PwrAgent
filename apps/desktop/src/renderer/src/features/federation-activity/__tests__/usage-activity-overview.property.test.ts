@@ -6,6 +6,7 @@ import {
   estimateRowCacheSavingsMicros,
   lineTokenPartition,
   matchesTriStateFilter,
+  MIN_STROKED_BAND_SHARE,
   removeTriStateFilterKey,
   type TriStateFilter,
 } from "../usage-activity-overview";
@@ -148,6 +149,10 @@ describe("usage activity overview properties and oracles", () => {
               if (b > 0) expect(stackedBands[b].lower[i]).toBe(stackedBands[b - 1].upper[i]);
               expect(stackedBands[b].upper[i]).toBe(stackedBands[b].lower[i] + stackedBands[b].values[i]);
               expect(stackedBands[b].values[i]).toBeGreaterThanOrEqual(0);
+              expect(stackedBands[b].stroked[i]).toBe(
+                stackedBands[b].values[i] > 0
+                && stackedBands[b].values[i] >= stackedPeak * MIN_STROKED_BAND_SHARE,
+              );
             }
             const expectedTotal = metric === "tokens" ? trend[i].totalTokens : trend[i].totalCostMicros;
             expect(stackedBands.at(-1)!.upper[i]).toBe(expectedTotal);
@@ -292,6 +297,38 @@ describe("usage activity overview properties and oracles", () => {
         expect(colors("cost")).toEqual(colors("tokens"));
       },
     ));
+  });
+
+  it("draws no edge line for a sliver band stacked on top, so its color never traces the total", () => {
+    // Counterexample from the 30-day chart: OpenAI Decisions used ~1e-6 of the
+    // day's tokens, ranked last, stacked on top, and its yellow line drew the total.
+    const from = START;
+    const to = START + DAY_MS;
+    const turns = [
+      { provider: "openai", tokens: 1_800_000_000 },
+      { provider: "google", tokens: 1_600_000_000 },
+      { provider: "anthropic", tokens: 1_100_000_000 },
+      { provider: "openai-decisions", tokens: 938_400 },
+    ];
+    const rows: OwnedUsageRow[] = turns.map((turn, index) => ({
+      ...usageFixture({
+        usageLineId: `sliver-${index}`, threadId: `sliver-t-${index}`, turnId: `sliver-turn-${index}`,
+        provider: turn.provider, model: `${turn.provider}-model`, modelLabel: `${turn.provider}-model`,
+        createdAt: START + 60_000, startedAt: START + 60_000, completedAt: START + 120_000,
+        uncachedInputTokens: turn.tokens, cacheWriteInputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
+        totalTokens: turn.tokens, totalCostMicros: 0,
+      }),
+      owner: "M5 Max",
+      target: { scope: "local" },
+    }));
+    const overview = buildUsageActivityOverview({ groups: summarizeUsageActivity(rows, from, to).groups, from, to, metric: "tokens" });
+    const top = overview.stackedBands.at(-1)!;
+    expect(top.key).toBe("openai-decisions");
+    expect(top.values.some((value) => value > 0)).toBe(true);
+    expect(top.stroked.every((stroked) => !stroked)).toBe(true);
+    for (const band of overview.stackedBands.slice(0, -1)) {
+      expect(band.stroked.some(Boolean)).toBe(true);
+    }
   });
 
   it("clamps oversized cacheWriteInputTokens defensively and returns zero savings for unpriced or uncached rows", () => {
