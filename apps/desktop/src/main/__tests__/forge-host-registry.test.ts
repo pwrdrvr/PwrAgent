@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { ForgeHostDiscoverySnapshot } from "@pwragent/shared/forge-hosts";
 import {
   cleanGhAuthEnv,
   discoverGhHosts,
@@ -6,6 +7,43 @@ import {
   parseGhAllHostsStatus,
   parseGlabAllHostsStatus,
 } from "../pr-status/forge-host-registry";
+
+it("joins superseded discovery probes and discards their results on shutdown", async () => {
+  const probes = Array.from({ length: 2 }, () => Promise.withResolvers<ForgeHostDiscoverySnapshot>());
+  const signals: AbortSignal[] = [];
+  const registry = new ForgeHostRegistry({
+    discover: (_kind, signal) => {
+      const probe = probes[signals.length];
+      signals.push(signal);
+      return probe.promise;
+    },
+  });
+  const older = registry.discover("gitlab");
+  const newer = registry.discover("gitlab", { force: true });
+  const joined = registry.discover("gitlab");
+  const closing = registry.close();
+  let closed = false;
+  void closing.then(() => { closed = true; });
+  const result: ForgeHostDiscoverySnapshot = {
+    state: "ready",
+    hosts: [{ kind: "gitlab", host: "forge.example.com", accounts: ["fixture"] }],
+  };
+  const unavailable = { state: "unavailable", hosts: [] };
+  try {
+    expect(signals.map(signal => signal.aborted)).toEqual([true, true]);
+    expect(registry.close()).toBe(closing);
+    expect(await registry.discover("gitlab", { force: true })).toEqual(unavailable);
+    probes[1].resolve(result);
+    expect(await newer).toEqual(unavailable);
+    expect(await joined).toEqual(unavailable);
+    expect(closed).toBe(false);
+  } finally {
+    for (const probe of probes) probe.resolve(result);
+    await closing;
+  }
+  expect(await older).toEqual(unavailable);
+  expect(registry.getDiscoveredHosts()).toEqual([]);
+});
 
 describe("forge-host-registry discovery parsers and host classification", () => {
   it("parses github.com, *.ghe.com, and self-hosted GHE hosts from gh auth status --json hosts", () => {

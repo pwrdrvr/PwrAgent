@@ -1,5 +1,3 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import {
   canonicalForgeHost,
   isForgeHostEnabled,
@@ -12,26 +10,33 @@ import {
 import { FORGE_KINDS, FORGE_PRODUCTS, forgeKindForRemoteHost, type ForgeKind } from "@pwragent/shared/forge-product";
 import { isGithubEnterpriseLogin, MIN_GH_ENTERPRISE_DISCOVERY_MINOR } from "@pwragent/shared/github-enterprise-hosts";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { runOwnedTextCommand } from "../owned-text-command";
+import { CommandDiscoveryLifetime } from "../settings/command-discovery-lifetime";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { discoverGlabCommands } from "../settings/glab-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 
-const execFileAsync = promisify(execFile);
 const DISCOVERY_CACHE_TTL_MS = 5 * 60_000;
 const ENTERPRISE_TOKEN_NAMES = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] as const;
 const SAAS_TOKEN_NAMES = ["GH_TOKEN", "GITHUB_TOKEN"] as const;
 
-type RunCli = (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string }>;
+type RunCli = (command: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<{ stdout: string; stderr: string }>;
 
-const defaultRunCli: RunCli = async (command, args, env) => {
-  const result = await execFileAsync(command, args, {
-    env,
-    timeout: 15_000,
-    maxBuffer: 1024 * 1024,
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+const defaultRunCli: RunCli = async (command, args, env, signal) => {
+  signal?.throwIfAborted();
+  const job = process.platform === "win32" ? wrapCommandInWindowsJob({
+    command, args, env, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
+  }) : undefined;
+  try {
+    return await runOwnedTextCommand({
+      jobName: "forge auth", launch: job ?? { command, args, env }, windowsJob: job,
+      signal, timeout: 15_000, maxBuffer: 1024 * 1024,
+    });
+  } finally {
+    job?.cleanup();
+  }
 };
 
 /** Strip gh host and token env vars so subprocess calls never leak another host's token. */
@@ -143,10 +148,13 @@ async function runGhStatusStdout(
   command: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
+  signal?.throwIfAborted();
   try {
-    return (await runCli(command, args, env)).stdout;
+    return (await runCli(command, args, env, signal)).stdout;
   } catch (error) {
+    signal?.throwIfAborted();
     // gh auth status --json hosts exits 1 whenever ANY single host fails auth
     // or network reachability (e.g. a VPN-only GHE host), while still writing
     // the full JSON host map to stdout.
@@ -162,13 +170,15 @@ export async function discoverGhHosts(options: {
   configuredCommand?: string;
   env?: NodeJS.ProcessEnv;
   runCli?: RunCli;
+  signal?: AbortSignal;
   discover?: () => Promise<Awaited<ReturnType<typeof discoverGhCommands>>>;
 } = {}): Promise<ForgeHostDiscoverySnapshot> {
   const env = options.env ?? process.env;
   const runCli = options.runCli ?? defaultRunCli;
   const discovery = options.discover
     ? await options.discover()
-    : await discoverGhCommands({ configuredCommand: options.configuredCommand });
+    : await discoverGhCommands({ configuredCommand: options.configuredCommand, signal: options.signal });
+  options.signal?.throwIfAborted();
   const command = discovery.selectedCommand;
   if (!command) return { state: "missing", hosts: [] };
   const version = discovery.candidates.find((candidate) => candidate.selected)?.version;
@@ -178,7 +188,7 @@ export async function discoverGhHosts(options: {
   }
 
   const clean = cleanGhAuthEnv(env);
-  const stdout = await runGhStatusStdout(runCli, command, ["auth", "status", "--json", "hosts"], clean);
+  const stdout = await runGhStatusStdout(runCli, command, ["auth", "status", "--json", "hosts"], clean, options.signal);
   if (stdout === undefined) {
     return { state: "unavailable", hosts: [] };
   }
@@ -208,6 +218,7 @@ export async function discoverGhHosts(options: {
         ...(targetHost !== saasHost ? { GH_HOST: targetHost } : {}),
         [tokenName]: env[tokenName]!.trim(),
       },
+      options.signal,
     );
     let scoped: DiscoveredForgeHost[] = [];
     if (scopedOut) {
@@ -238,18 +249,21 @@ export async function discoverGlabHosts(options: {
   configuredCommand?: string;
   env?: NodeJS.ProcessEnv;
   runCli?: RunCli;
+  signal?: AbortSignal;
 } = {}): Promise<ForgeHostDiscoverySnapshot> {
   const env = options.env ?? process.env;
   const runCli = options.runCli ?? defaultRunCli;
-  const discovery = await discoverGlabCommands({ configuredCommand: options.configuredCommand });
+  const discovery = await discoverGlabCommands({ configuredCommand: options.configuredCommand, signal: options.signal });
+  options.signal?.throwIfAborted();
   const command = discovery.selectedCommand;
   if (!command) return { state: "missing", hosts: [] };
 
   const clean = buildPwrAgentChildProcessEnv(env);
   try {
-    const { stdout, stderr } = await runCli(command, ["auth", "status", "--all"], clean);
+    const { stdout, stderr } = await runCli(command, ["auth", "status", "--all"], clean, options.signal);
     return { state: "ready", hosts: parseGlabAllHostsStatus(`${stderr}\n${stdout}`) };
   } catch (error) {
+    options.signal?.throwIfAborted();
     // glab exits non-zero whenever ANY configured instance fails auth/network,
     // while still printing every host it successfully reached to stderr.
     const err = error as { stdout?: unknown; stderr?: unknown; killed?: boolean };
@@ -266,7 +280,7 @@ export async function discoverGlabHosts(options: {
 export type ForgeHostRegistryDeps = {
   readSelection?: (kind: ForgeKind) => ForgeHostSelectionConfig;
   readExtraKnownHosts?: (kind: ForgeKind) => string[];
-  discover?: (kind: ForgeKind) => Promise<ForgeHostDiscoverySnapshot>;
+  discover?: (kind: ForgeKind, signal: AbortSignal) => Promise<ForgeHostDiscoverySnapshot>;
   now?: () => number;
   onHostsChanged?: () => void;
 };
@@ -279,10 +293,11 @@ export type ForgeHostRegistryDeps = {
 export class ForgeHostRegistry {
   private readonly cache = new Map<ForgeKind, { at: number; snapshot: ForgeHostDiscoverySnapshot }>();
   private readonly inFlight = new Map<ForgeKind, Promise<ForgeHostDiscoverySnapshot>>();
+  private readonly discoveryLifetime = new CommandDiscoveryLifetime();
   private readonly now: () => number;
   private readonly readSelection: (kind: ForgeKind) => ForgeHostSelectionConfig;
   private readonly readExtraKnownHosts: (kind: ForgeKind) => string[];
-  private readonly runDiscovery: (kind: ForgeKind) => Promise<ForgeHostDiscoverySnapshot>;
+  private readonly runDiscovery: NonNullable<ForgeHostRegistryDeps["discover"]>;
   private readonly onHostsChanged?: () => void;
 
   constructor(deps: ForgeHostRegistryDeps = {}) {
@@ -304,11 +319,11 @@ export class ForgeHostRegistry {
         return [];
       }
     });
-    this.runDiscovery = deps.discover ?? (async (kind) => {
+    this.runDiscovery = deps.discover ?? (async (kind, signal) => {
       const settings = getDesktopSettingsService();
       return kind === "github"
-        ? discoverGhHosts({ configuredCommand: settings.resolveGhCommandPreference() })
-        : discoverGlabHosts({ configuredCommand: settings.resolveGlabCommandPreference() });
+        ? discoverGhHosts({ configuredCommand: settings.resolveGhCommandPreference(), signal })
+        : discoverGlabHosts({ configuredCommand: settings.resolveGlabCommandPreference(), signal });
     });
     this.onHostsChanged = deps.onHostsChanged;
   }
@@ -326,6 +341,9 @@ export class ForgeHostRegistry {
   }
 
   async discover(kind: ForgeKind, options: { force?: boolean } = {}): Promise<ForgeHostDiscoverySnapshot> {
+    const { signal } = this.discoveryLifetime;
+    const unavailable: ForgeHostDiscoverySnapshot = { state: "unavailable", hosts: [] };
+    if (signal.aborted) return unavailable;
     const cached = this.cache.get(kind);
     if (!options.force && cached && this.now() - cached.at < DISCOVERY_CACHE_TTL_MS) {
       return cached.snapshot;
@@ -335,15 +353,23 @@ export class ForgeHostRegistry {
       if (pending) return pending;
     }
     const previous = this.hostSignature();
-    const pending = this.runDiscovery(kind).then((snapshot) => {
+    const pending = this.discoveryLifetime.run(() => this.runDiscovery(kind, signal).then((snapshot) => {
+      if (signal.aborted) return unavailable;
       this.cache.set(kind, { at: this.now(), snapshot });
       if (this.hostSignature() !== previous) this.onHostsChanged?.();
       return snapshot;
+    }, (error: unknown) => {
+      if (signal.aborted) return unavailable;
+      throw error;
     }).finally(() => {
       if (this.inFlight.get(kind) === pending) this.inFlight.delete(kind);
-    });
+    }), unavailable);
     this.inFlight.set(kind, pending);
     return pending;
+  }
+
+  close(): Promise<void> {
+    return this.discoveryLifetime.close();
   }
 
   async discoverAll(options: { force?: boolean } = {}): Promise<Record<ForgeKind, ForgeHostDiscoverySnapshot>> {
@@ -425,6 +451,15 @@ let defaultRegistry: ForgeHostRegistry | undefined;
 export function getForgeHostRegistry(): ForgeHostRegistry {
   defaultRegistry ??= new ForgeHostRegistry();
   return defaultRegistry;
+}
+
+export function closeForgeHostDiscovery(): Promise<void> {
+  return getForgeHostRegistry().close();
+}
+
+export async function resetForgeHostDiscovery(): Promise<void> {
+  await closeForgeHostDiscovery();
+  defaultRegistry = undefined;
 }
 
 export function setForgeHostRegistryForTesting(registry: ForgeHostRegistry | undefined): void {
