@@ -70,7 +70,7 @@ it("runs grok update once, refreshes discovery, then stores the confirmed status
       readTarget: () => target,
       resolveEnv: async () => ({}),
       record,
-      plan: async () => runnable,
+      plan: async () => ({ ...runnable, installedVersion: "1.0.95" }),
       run,
     },
   });
@@ -78,7 +78,7 @@ it("runs grok update once, refreshes discovery, then stores the confirmed status
     const call = mock.handle.mock.calls[0]![1];
     await expect(call(owner(), { action: "read-external-update" })).resolves.toEqual({
       ok: true,
-      externalUpdate: { canRunUpdate: true, upgradeCommand: "grok update" },
+      externalUpdate: { canRunUpdate: true, installedVersion: "1.0.95", upgradeCommand: "grok update" },
     });
     const first = call(owner(), { action: "update-external" });
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));

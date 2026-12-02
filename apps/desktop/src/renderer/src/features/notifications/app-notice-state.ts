@@ -28,7 +28,18 @@ export type AppNoticeAction =
   | { type: "dismiss"; id: string }
   | { type: "dismiss-notice"; notice: AppNoticeToastNotice }
   | { type: "dismiss-ids"; ids: readonly string[] }
-  | { type: "dismiss-prefix"; prefix: string };
+  | { type: "dismiss-prefix"; prefix: string; exceptId?: string };
+
+export function syncAppNoticeFamily(
+  dispatch: (action: AppNoticeAction) => void,
+  prefixes: readonly string[],
+  notice: AppNoticeToastNotice | undefined,
+): void {
+  for (const prefix of prefixes) {
+    dispatch({ type: "dismiss-prefix", prefix, exceptId: notice?.id });
+  }
+  if (notice) dispatch({ type: "show", notice });
+}
 
 export const INITIAL_APP_NOTICE_STATE: AppNoticeState = {
   durable: [],
@@ -94,7 +105,7 @@ export function appNoticeReducer(
       || notice.warningSuppressionId !== action.notice.warningSuppressionId
       || notice.skillQuestionsWarning !== action.notice.skillQuestionsWarning;
   } else {
-    keep = (notice) => !notice.id.startsWith(action.prefix);
+    keep = (notice) => notice.id === action.exceptId || !notice.id.startsWith(action.prefix);
   }
   const durable = state.durable.filter(keep);
   const transient = state.transient.filter(keep);

@@ -95,11 +95,12 @@ export function registerGrokSetupIpc(options: {
   async function readExternalUpdate(): Promise<GrokSetupResult> {
     const planned = await planExternal(false);
     if (!planned) return accepted;
-    const { canRunUpdate, manager, upgradeCommand } = planned.plan;
+    const { canRunUpdate, installedVersion, manager, upgradeCommand } = planned.plan;
     return {
       ok: true,
       externalUpdate: {
         canRunUpdate,
+        ...(installedVersion ? { installedVersion } : {}),
         ...(manager ? { manager } : {}),
         ...(upgradeCommand ? { upgradeCommand } : {}),
       },

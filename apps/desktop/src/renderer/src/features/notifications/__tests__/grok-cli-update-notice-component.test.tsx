@@ -45,6 +45,51 @@ const updates = (spy: ReturnType<typeof vi.fn>) =>
 describe("xAI Grok CLI update notice", () => {
   afterEach(cleanup);
 
+  it("withholds a cached offer while inspecting the active executable and after it has advanced", async () => {
+    const plan = Promise.withResolvers<GrokSetupResult>();
+    const { api } = noticeApi(async () => ({ ok: true }));
+    api.grokSetup = async (request) => request.action === "read-external-update"
+      ? await plan.promise
+      : { ok: true };
+    const onNoticeChanged = vi.fn();
+    await act(async () => {
+      render(<GrokCliUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} />);
+    });
+    expect(lastNotice(onNoticeChanged)).toBeUndefined();
+    await act(async () => plan.resolve({
+      ok: true,
+      externalUpdate: { canRunUpdate: true, installedVersion: "1.0.96" },
+    }));
+    expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
+  });
+
+  it.each(["snooze", "dismiss"] as const)("keeps a successful %s across an older plan read", async (action) => {
+    const { api, grokSetup, setEntry } = noticeApi(async () => ({ ok: true }));
+    const entry = xaiEntry("1.0.96");
+    const update = {
+      ...entry.update!,
+      ...(action === "dismiss" ? { dismissedAt: Date.now() } : { snoozedUntil: Date.now() + 86_400_000 }),
+    };
+    api.acknowledgeAcpAgentUpdate = async () => {
+      setEntry({ ...entry, update });
+      return { applied: true, update };
+    };
+    const changed = vi.fn();
+    render(<GrokCliUpdateNotice desktopApi={api} onNoticeChanged={changed} />);
+    await waitFor(() => expect(lastNotice(changed)?.actions?.[0]?.label).toBe("Update to 1.0.96"));
+    const pending = Promise.withResolvers<GrokSetupResult>();
+    grokSetup.mockImplementationOnce(async () => await pending.promise);
+    await act(async () => window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT)));
+    await act(async () => {
+      const offered = lastNotice(changed)!;
+      if (action === "dismiss") offered.onDismiss!();
+      else offered.actions!.find((button) => button.label === "Tomorrow")!.onClick();
+    });
+    expect(lastNotice(changed)).toBeUndefined();
+    await act(async () => pending.resolve({ ok: true, externalUpdate: { canRunUpdate: true } }));
+    expect(lastNotice(changed)).toBeUndefined();
+  });
+
   // Caught: a second click before the toast re-rendered sent a second
   // request; main refused it as already running, and that refusal turned the
   // toast back to an idle offer with an error while the first run continued.

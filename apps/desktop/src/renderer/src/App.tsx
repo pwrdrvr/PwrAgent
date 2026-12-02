@@ -290,6 +290,7 @@ import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueue
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
 import {
   appNoticeReducer,
+  syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
 } from "./features/notifications/app-notice-state";
 import {
@@ -1001,40 +1002,20 @@ function DesktopAppShell(props: {
     const syncGrokCliUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // Sweep every id family this producer can emit, not just the vendor one:
-      // both its notices are durable, so one left standing after its condition
-      // cleared would sit on screen until the window reloaded.
-      for (const prefix of GROK_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, GROK_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncAntigravityUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncCodexVersionNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // A notice whose condition cleared (Codex updated, or the managed build
-      // took over) must leave the screen, so sweep before showing the current one.
-      for (const prefix of CODEX_VERSION_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_VERSION_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const syncRestartGateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
@@ -1046,13 +1027,8 @@ function DesktopAppShell(props: {
     const syncCodexRestartNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of CODEX_RESTART_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_RESTART_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const openCodexSettings = useCallback(() => {
       openSettingsSection("models", "codex");
     }, [openSettingsSection]);
