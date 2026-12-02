@@ -782,4 +782,82 @@ describe("AppNoticeToast", () => {
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  describe("a fixed-shape notice with texts", () => {
+    const question = "Approve apple-signing for this run? PwrAgent checks GitHub again first.";
+    const texts = ["GitHub holds this run.", question, "Approving…"];
+    const shaped = (over: Record<string, unknown>) => ({
+      id: "gate", title: "Deployment approval gate reached", message: "GitHub holds this run.", autoDismiss: false,
+      fixedShape: { factRows: 5, texts }, ...over,
+    });
+
+    it("sizes its text for every text it can show, without reading them out", () => {
+      const { container } = render(<AppNoticeToast notice={shaped({ message: question })} onDismiss={() => {}} />);
+      const sizers = [...container.querySelectorAll(".app-notice-toast__text-sizer")];
+      expect(sizers.map((sizer) => sizer.getAttribute("data-text"))).toEqual(texts);
+      // Generated content only: one copy of the shown text, and none read aloud.
+      expect(sizers.every((sizer) => sizer.getAttribute("aria-hidden") === "true" && sizer.textContent === "")).toBe(true);
+      expect(screen.getAllByText(question)).toHaveLength(1);
+    });
+
+    it("shows a status in the same block, in place of the message", () => {
+      const { container } = render(<AppNoticeToast
+        notice={shaped({ status: { label: "Approving…", state: "progress" } })} onDismiss={() => {}} />);
+      const slot = container.querySelector(".app-notice-toast__text-slot")!;
+      expect(slot.querySelector(".app-notice-toast__message")).toHaveTextContent("Approving…");
+      expect(screen.queryByText("GitHub holds this run.")).not.toBeInTheDocument();
+    });
+
+    it("names a text cut to fewer lines than it wraps to", () => {
+      const refusal = "GitHub returned HTTP 422 and a reason longer than any text the block is sized for.";
+      render(<AppNoticeToast notice={shaped({ status: { label: refusal, state: "error" } })} onDismiss={() => {}} />);
+      const line = screen.getByText(refusal);
+      // jsdom has no layout: a line one row tall holding two rows.
+      Object.defineProperty(line, "clientHeight", { configurable: true, value: 17 });
+      Object.defineProperty(line, "scrollHeight", { configurable: true, value: 34 });
+      fireEvent.pointerOver(line);
+      expect(line).toHaveAttribute("data-tooltip", refusal);
+    });
+
+    it("holds a button's place for each of its labels, and disables one in place", () => {
+      const { container } = render(<AppNoticeToast notice={shaped({ actions: [
+        { label: "Cancel", tone: "secondary", onClick: () => {}, labels: ["Review on GitHub", "Cancel"] },
+        { label: "Approve", tone: "primary", onClick: () => {}, disabled: true },
+      ] })} onDismiss={() => {}} />);
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      expect([...cancel.querySelectorAll(".app-notice-toast__label-sizer")].map((sizer) => sizer.getAttribute("data-text")))
+        .toEqual(["Review on GitHub", "Cancel"]);
+      expect(screen.queryByRole("button", { name: /Review on GitHub/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+      expect(container.querySelectorAll(".app-notice-toast__footer button")).toHaveLength(2);
+    });
+
+    it("disables a split pill in place, as a plain button", () => {
+      const onClick = vi.fn();
+      render(<AppNoticeToast notice={shaped({ actions: [
+        { label: "Review", onClick, disabled: true, menu: { label: "Answer options",
+          entries: [{ kind: "item", id: "allow", label: "Allow once", onSelect: () => {} }] } },
+      ] })} onDismiss={() => {}} />);
+      const review = screen.getByRole("button", { name: "Review" });
+      expect(review).toBeDisabled();
+      fireEvent.click(review);
+      expect(onClick).not.toHaveBeenCalled();
+    });
+
+    it("sizes a repeated text or label once", () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { container } = render(<AppNoticeToast notice={shaped({
+          fixedShape: { factRows: 5, texts: [...texts, question] },
+          actions: [{ label: "Cancel", onClick: () => {}, labels: ["Cancel", "Cancel"] }],
+        })} onDismiss={() => {}} />);
+        expect([...container.querySelectorAll(".app-notice-toast__text-sizer")].map((sizer) => sizer.getAttribute("data-text")))
+          .toEqual(texts);
+        expect(container.querySelectorAll(".app-notice-toast__label-sizer")).toHaveLength(1);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
+  });
 });
