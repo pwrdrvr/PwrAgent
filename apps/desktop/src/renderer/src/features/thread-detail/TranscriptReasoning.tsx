@@ -187,7 +187,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
           tabIndex={0}
           onScroll={live.onScroll}
         >
-          <ThreadMarkdown {...markdownContext} text={liveTail} variant="summary" />
+          <ThreadMarkdown {...markdownContext} text={liveTail} />
         </div>
       ) : null}
 
@@ -226,7 +226,6 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
                   {...markdownContext}
                   className="transcript-reasoning__section"
                   text={summaryMarkdown}
-                  variant="summary"
                 />
               ) : null}
               {contentMarkdown ? (
@@ -234,7 +233,6 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
                   {...markdownContext}
                   className="transcript-reasoning__section transcript-reasoning__section--raw"
                   text={contentMarkdown}
-                  variant="summary"
                 />
               ) : null}
             </>

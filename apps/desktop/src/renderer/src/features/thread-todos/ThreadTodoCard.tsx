@@ -1429,7 +1429,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                   tabIndex={promptExpanded ? 0 : undefined}
                   inert={!promptExpanded}
                 >
-                  <ThreadMarkdown text={prompt} variant="summary" />
+                  <ThreadMarkdown text={prompt} />
                 </div>
                 <button
                   type="button"

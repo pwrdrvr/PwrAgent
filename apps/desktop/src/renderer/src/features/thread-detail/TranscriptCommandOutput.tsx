@@ -164,7 +164,6 @@ export function TranscriptThreadToolActivity(props: {
                 skills={props.skills}
                 text={presentation.prompt}
                 threadLinkSource={props.threadLinkSource}
-                variant="summary"
               />
             </section>
           ) : null}
@@ -200,7 +199,6 @@ export function TranscriptThreadToolActivity(props: {
                   skills={props.skills}
                   text={message.text}
                   threadLinkSource={props.threadLinkSource}
-                  variant="summary"
                 />
               </section>
             );

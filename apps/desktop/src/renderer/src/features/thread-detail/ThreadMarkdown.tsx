@@ -162,7 +162,6 @@ type ThreadMarkdownProps = {
   skills?: AppServerSkillSummary[];
   text: string;
   threadLinkSource?: ThreadLinkSource;
-  variant?: "message" | "summary";
 };
 
 type EditorApplication = DesktopApplicationsSnapshot["editors"][number];
@@ -1545,7 +1544,6 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
       className={[
         props.className,
         "thread-markdown",
-        `thread-markdown--${props.variant ?? "message"}`,
       ]
         .filter(Boolean)
         .join(" ")}
@@ -1598,7 +1596,6 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
                 skills={props.skills}
                 text={tableViewerTarget.markdown}
                 threadLinkSource={props.threadLinkSource}
-                variant="summary"
               />
             </TableViewerConfigContext.Provider>
           )}
@@ -1805,7 +1802,6 @@ function MarkdownDocumentModal(props: {
               fileViewerContext={props.fileViewerContext}
               skills={props.skills}
               text={loadState.content}
-              variant="summary"
             />
           )) : null}
         </div>
