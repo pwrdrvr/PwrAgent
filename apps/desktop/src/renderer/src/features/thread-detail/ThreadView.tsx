@@ -1693,9 +1693,13 @@ export function ThreadView(props: ThreadViewProps) {
     }
   };
   const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const mcpFederationTarget = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget : undefined;
+  const mcpOwnerInstanceId = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget.instanceId : undefined;
+  const mcpFederationTarget = useMemo<FederationRemoteTarget | undefined>(
+    () => mcpOwnerInstanceId === undefined ? undefined : { scope: "remote", instanceId: mcpOwnerInstanceId },
+    [mcpOwnerInstanceId],
+  );
   const mcpThreadOwnerKey = selectedThread
-    ? buildThreadOwnerKey(selectedThread, mcpFederationTarget?.instanceId)
+    ? buildThreadOwnerKey(selectedThread, mcpOwnerInstanceId)
     : undefined;
   const [mcpInventoryRequest, setMcpInventoryRequest] =
     useState<McpInventoryPanelRequest & { threadOwnerKey: string }>();

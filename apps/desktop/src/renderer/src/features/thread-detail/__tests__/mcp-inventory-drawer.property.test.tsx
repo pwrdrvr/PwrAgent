@@ -101,12 +101,15 @@ async function replayDrawerScenario(commands: DrawerCommand[]): Promise<void> {
   const expectedInventoryCalls: string[] = [];
   const actualInventoryCalls: string[] = [];
   const pendingRpcs: Array<{ threadId: string; resolve: () => void }> = [];
-  let agentEventHandler: ((event: AgentEvent) => void) | undefined;
+  const agentEventHandlers = new Set<(event: AgentEvent) => void>();
+  function emitAgentEvent(event: AgentEvent) {
+    for (const handle of agentEventHandlers) handle(event);
+  }
 
   const desktopApi: NonNullable<ThreadViewProps["desktopApi"]> = {
     onAgentEvent: (callback) => {
-      agentEventHandler = callback as typeof agentEventHandler;
-      return () => undefined;
+      agentEventHandlers.add(callback);
+      return () => { agentEventHandlers.delete(callback); };
     },
     listThreadMcpServers: vi.fn((request) => {
       actualInventoryCalls.push(`${request.backend}:${request.threadId}`);
@@ -227,7 +230,7 @@ async function replayDrawerScenario(commands: DrawerCommand[]): Promise<void> {
             ? activeThreadId
             : activeThreadId === "codex-1" ? "codex-2" : "codex-1";
         await act(async () => {
-          agentEventHandler?.({
+          emitAgentEvent({
             backend: "codex",
             notification: {
               method: "mcpServer/startupStatus/updated",
@@ -243,7 +246,7 @@ async function replayDrawerScenario(commands: DrawerCommand[]): Promise<void> {
         });
       } else if (cmd.kind === "loginHintMessage") {
         await act(async () => {
-          agentEventHandler?.({
+          emitAgentEvent({
             backend: "codex",
             notification: {
               method: "item/completed",
@@ -260,7 +263,7 @@ async function replayDrawerScenario(commands: DrawerCommand[]): Promise<void> {
         });
       } else if (cmd.kind === "oauthCompleted") {
         await act(async () => {
-          agentEventHandler?.({
+          emitAgentEvent({
             backend: "codex",
             notification: {
               method: "mcpServer/oauthLogin/completed",

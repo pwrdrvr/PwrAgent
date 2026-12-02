@@ -106,6 +106,30 @@ describe("ThreadView remote MCP access", () => {
     expect(screen.queryByRole("complementary", { name: "PwrAgent MCPs" })).not.toBeInTheDocument();
   });
 
+  it("keeps an open access panel's owner reads stable across an equivalent summary refresh", async () => {
+    const desktopApi = {
+      readThreadMcpConnections: vi.fn(async () => ({ connectionIds: [], providerServersEnabled: true })),
+      listMcpConnections: vi.fn(async () => ({ connections: [] })),
+      describeThreadMcpConnections: vi.fn(async () => ({
+        backend: "codex" as const, threadId: remoteThread.id, connections: [],
+        providerServersEnabled: true, appliesAt: "next_turn" as const, agentInventoryAvailable: true,
+      })),
+    };
+    const view = (selectedThread: NavigationThreadSummary) => (
+      <ThreadView {...baseProps} desktopApi={desktopApi} selectedThread={selectedThread} />
+    );
+    const { rerender } = render(view(remoteThread));
+    fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+    const menuItem = await screen.findByRole("menuitem", { name: /PwrAgent MCPs/ });
+    await act(async () => { fireEvent.click(menuItem); });
+    expect(desktopApi.describeThreadMcpConnections).toHaveBeenCalledOnce();
+    for (const read of Object.values(desktopApi)) read.mockClear();
+
+    await act(async () => rerender(view(structuredClone(remoteThread))));
+    expect(screen.getByRole("complementary", { name: "PwrAgent MCPs" })).toBeInTheDocument();
+    for (const read of Object.values(desktopApi)) expect(read).not.toHaveBeenCalled();
+  });
+
   it.each([/^Codex MCPs/, /^PwrAgent MCPs/])("closes %s on an owner-only switch", async (drawer) => {
     const readThreadMcpConnections = vi.fn<NonNullable<DesktopApi["readThreadMcpConnections"]>>(async () => ({
       connectionIds: [],
