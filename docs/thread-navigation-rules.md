@@ -195,6 +195,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     and heads its own row at the top of Settled. Its parent link is never
     edited, so Unsettle returns it to the tray it left, as long as that
     parent still exists and is not settled.
+  - While a thread or its tray is filed away, passive navigation serves
+    saved PR summaries and uses observations that other active requests have
+    already made. It does not validate attachments, refresh checkout status,
+    or start polling or Auto-fix for the filed-away rows. Opening, expanding,
+    or refreshing a specific thread can still read what that action needs.
+    An already registered PR watch still observes and can wake its thread.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker

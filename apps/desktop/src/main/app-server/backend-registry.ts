@@ -2001,7 +2001,7 @@ export class DesktopBackendRegistry {
   canonicalizeNavigationThreadPullRequests(
     threads: NavigationSnapshot["threads"],
     demand?: PrMetadataDemand,
-    verifyAttachments = true,
+    verifyAttachments: boolean | ((thread: NavigationSnapshot["threads"][number]) => boolean) = true,
   ): Promise<NavigationSnapshot["threads"]> {
     return this.forgeToolBridge.canonicalizeNavigationThreadPullRequests(threads, demand, verifyAttachments);
   }

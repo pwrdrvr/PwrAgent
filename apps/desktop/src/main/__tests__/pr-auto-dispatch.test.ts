@@ -110,6 +110,7 @@ function createHarness(options: {
   targetStore?: SqliteOverlayStore;
   busy?: boolean;
   gate?: boolean;
+  isThreadEligible?: () => boolean;
   currentPr?: PrSummary;
   pauseGateWhenBudgetPaused?: boolean;
   onPendingChanged?: (pending: ThreadPrAutoDispatchPending | null) => void;
@@ -151,6 +152,7 @@ function createHarness(options: {
     },
     isPrAttached: () => true,
     isBackgroundPollingEnabled: () => gate,
+    isThreadEligible: options.isThreadEligible,
     ...(options.allowsEventKind
       ? { allowsEventKind: (_identity, kind) => options.allowsEventKind!(kind) }
       : {}),
@@ -206,6 +208,22 @@ it("keeps an upper-layer failure from spending an attempt when its parent become
   expect(harness.submitTurnIfIdle.mock.calls[0]?.[0].input[0]).toMatchObject({
     text: expect.stringContaining("Automatic attempt: 1/2"),
   });
+});
+
+it("leaves an already pending repair dormant while the thread is filed away", async () => {
+  let eligible = true;
+  const harness = createHarness({ isThreadEligible: () => eligible });
+  await observe(harness.coordinator, pr());
+  eligible = false;
+  await runCountdown();
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  await harness.coordinator.resume(true);
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  eligible = true;
+  await harness.coordinator.resume(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledOnce();
+  harness.coordinator.close();
 });
 
 it("records duplicate held incidents without SQLite writes, then reads the current head", async () => {

@@ -491,9 +491,9 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, isSidebarDisplayQuery, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isSidebarDisplayQuery, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
-import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { updateLocalSubthreadOrder } from "../app-server/subthread-order-actions";
 import { getDesktopNavigationDetailService } from "../app-server/navigation-detail-service";
 import {
@@ -1458,6 +1458,11 @@ class DesktopAppServerService {
   private ownerNavigationMetadataVersion = 0;
   private ownerNavigationMetadataRead: Promise<void> | undefined;
   private ownerNavigationMetadataAbort: AbortController | undefined;
+  private ownerNavigationPrInventory: { abort: AbortController; supersede: () => void } | undefined;
+  private settledNavigationThreadKeys = new Set<string>();
+  private ownerNavigationDemandReady = false;
+  private autoFixEligibilityChanged = false;
+  private autoFixDisplayChanged = false;
   private readonly primaryPrThreadsByKey = new PrThreadIndex();
   /** Owner thread→PR attachments plus the primary workspace's repository. */
   private readonly attachedPrsByThreadKey = new Map<string, ThreadPrAttachment>();
@@ -2287,7 +2292,8 @@ class DesktopAppServerService {
     const sidebar = isSidebarDisplayQuery(request);
     return await getDesktopNavigationQueryStore().readPage({
       incremental: sidebar,
-      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: sidebar, backend: request.backend }),
+      pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: rpcOptions?.signal, backgroundValidation: sidebar, backend: request.backend,
+        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
         await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason,
@@ -2614,11 +2620,15 @@ class DesktopAppServerService {
     });
     await this.loadPrStatusRegistry();
     await this.threadPullRequestLookup.loadPrLookupRegistry();
-    this.seedPrStatusRegistryFromThreads(snapshot.threads);
+    const inSettled = navigationSettledThreadResolver(snapshot);
+    const isActive = (thread: NavigationSnapshot["threads"][number]) =>
+      !inSettled(thread) && !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(thread.source, thread.id));
+    this.seedPrStatusRegistryFromThreads(snapshot.threads.filter(isActive));
     const canonicalSnapshot = this.applyCanonicalPrStatuses(snapshot.threads);
+    const activeThreads = canonicalSnapshot.threads.filter(isActive);
     const replaceThreadPrAttachments =
       backend === "all" && !request.filter?.trim();
-    await this.rememberThreadPrAttachments(canonicalSnapshot.threads, {
+    await this.rememberThreadPrAttachments(activeThreads, {
       replace: replaceThreadPrAttachments,
       resolveUnattached: true,
     });
@@ -2645,19 +2655,20 @@ class DesktopAppServerService {
     this.previousDirectoriesByBackend.set(backend, directories);
     this.directoryGitStatus.startDirectoryGitStatusRefresh({
       automatic: true,
-      directories: ownerDirectories,
+      directories: this.automaticNavigationDirectories(ownerDirectories,
+        new Set(canonicalSnapshot.threads.filter((thread) => !isActive(thread)).map((thread) => buildThreadIdentityKey(thread.source, thread.id)))),
       requestKey: getNavigationSnapshotRequestKey(request),
     });
 
     await this.loadThreadGitWorkingStateCache();
-    this.rememberThreadWorktreePaths(canonicalSnapshot.threads);
-    this.rememberThreadPrRefreshContexts(canonicalSnapshot.threads);
+    this.rememberThreadWorktreePaths(activeThreads);
+    this.rememberThreadPrRefreshContexts(activeThreads);
     this.syncPrPollingSchedulerState();
     const detachedPrsByThreadKey = await this.readDetachedPrsByThreadKey(
-      canonicalSnapshot.threads,
+      activeThreads,
     );
     this.rememberPublishedPrCommitShas(
-      canonicalSnapshot.threads,
+      activeThreads,
       detachedPrsByThreadKey,
     );
     const threadsWithWorkingState = await getDesktopBackendRegistry()
@@ -2670,14 +2681,14 @@ class DesktopAppServerService {
     // messaging, and federated navigation. Focused, user, and event-driven
     // refreshes still use this window's single-worktree lane below.
     void getDesktopBackendRegistry()
-      .refreshThreadGitWorkingStates(canonicalSnapshot.threads)
+      .refreshThreadGitWorkingStates(activeThreads)
       .catch((error) => {
         logDebug("worktreeWorkingStateRefresh:failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
 
-    const { stacks } = await this.stackReader.read(threadsWithWorkingState, this.knownStackPullRequests(), undefined,
+    const { stacks } = await this.stackReader.read(threadsWithWorkingState.filter(isActive), this.knownStackPullRequests(), undefined,
       (key) => this.stackThreadActivity(key), new StackReadObservation({}, { source: "owner-navigation" }));
     if (replaceThreadPrAttachments) this.publishedStacks = stacks;
     const memberships = stackMemberships(stacks);
@@ -3046,7 +3057,7 @@ class DesktopAppServerService {
     const identity = parseThreadIdentityKey(threadKey);
     // An in-flight lookup can finish after archive removed the subscription.
     if (attachment && identity && getDesktopBackendRegistry().getThreadInfo(identity)?.archived === true) attachment = undefined;
-    this.primaryPrThreadsByKey.set(threadKey, (attachment?.prs ?? [])
+    this.primaryPrThreadsByKey.set(threadKey, (this.settledNavigationThreadKeys.has(threadKey) ? [] : attachment?.prs ?? [])
       .filter((pr) => this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey))
       .map((pr) => getPrStatusKey(this.prRepositoryAliases.canonicalize(pr))));
     if (attachment) this.attachedPrsByThreadKey.set(threadKey, attachment);
@@ -3055,7 +3066,8 @@ class DesktopAppServerService {
 
   private async rememberThreadPrAttachments(
     threads: NavigationSnapshot["threads"],
-    options: { replace: boolean; isCurrent?: () => boolean; resolveUnattached?: boolean; inventoryDemand?: PrMetadataDemand },
+    options: { replace: boolean; isCurrent?: () => boolean; resolveUnattached?: boolean;
+      inventoryDemand?: { reusable: PrMetadataDemand; checkout: PrMetadataDemand } },
   ): Promise<void> {
     const inventoryConfig = options.inventoryDemand && createInventoryRemoteConfigReader();
     const primaryRepoResolutionByPath = new Map<string, Promise<string | undefined>>();
@@ -3078,10 +3090,11 @@ class DesktopAppServerService {
       // from peers. A saved origin can also name an unexpanded SSH alias.
       const unresolved = !stored.key || (live.length > 0
         && !live.some((pr) => this.matchesPrimaryRepository(pr, stored.key)));
+      const demand = workspaceChanged || !inventoryConfig ? options.inventoryDemand.checkout : options.inventoryDemand.reusable;
       return workspaceChanged || (stored.canProbe && unresolved)
         ? prGitSubprocessCaller.run("pr-owner-navigation-inventory", () =>
             resolvePrimaryThreadRepoKey(thread, workspaceChanged ? freshPrimaryRepoResolutionByPath : primaryRepoResolutionByPath, {
-              demand: options.inventoryDemand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
+              demand, ...(workspaceChanged ? { fresh: true } : { inventoryConfig }),
             }))
         : stored.key;
     }));
@@ -3114,6 +3127,9 @@ class DesktopAppServerService {
         if (options.isCurrent && !options.isCurrent()) return;
         if (!liveThreadKeys.has(threadKey)) {
           this.setThreadPrAttachment(threadKey, undefined);
+          // Park existing durable election membership. It cannot win while
+          // Settled, and reactivation reconciles it with the current checkout.
+          if (this.settledNavigationThreadKeys.has(threadKey)) continue;
           const identity = parseThreadIdentityKey(threadKey);
           if (identity) {
             candidates.push({ ...identity, prKeys: [] });
@@ -3134,6 +3150,7 @@ class DesktopAppServerService {
   }): Promise<void> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const current = this.attachedPrsByThreadKey.get(threadKey);
+    if (this.settledNavigationThreadKeys.has(threadKey)) return;
     // Write the PR list before any await so overlapping updates keep their
     // arrival order.
     this.setThreadPrAttachment(
@@ -3810,6 +3827,7 @@ class DesktopAppServerService {
       this.setThreadPrAttachment(buildThreadIdentityKey(event.backend, event.notification.params.threadId), undefined);
     }
     if (["navigation/providerThreads/refreshed", "thread/started", "thread/archived", "thread/unarchived",
+      "thread/settled/updated", "thread/pin/added", "thread/snooze/updated",
       "navigation/threadDirectories/updated", "navigation/directory/removed", "thread/parent/set", "thread/parent/cleared",
       "thread/branch/updated"].includes(event.notification.method)) {
       if (this.ownerNavigationActive) void this.refreshOwnerNavigationMetadata().catch((error) => {
@@ -3818,7 +3836,7 @@ class DesktopAppServerService {
       return;
     }
     if (event.notification.method !== "thread/pullRequests/updated") return;
-    this.ownerNavigationMetadataVersion += 1;
+    this.invalidateOwnerNavigationMetadata();
     const params = event.notification.params as {
       threadId: string;
       prs: PrSummary[];
@@ -3837,6 +3855,7 @@ class DesktopAppServerService {
   }
 
   async startOwnerNavigation(): Promise<void> {
+    if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
     this.installCiDeploymentReviewer();
     // Continue After waits while a quiet restart's continuations go first.
@@ -3851,6 +3870,7 @@ class DesktopAppServerService {
     });
     // Gates read Forge Automation from memory; load it before polling starts.
     await this.hydrateProjectForgeAutomation();
+    if (!this.ownerNavigationActive) return;
     this.syncPrPollingSchedulerState();
     const state = getDesktopBackendRegistry().getStartupProviderRefreshStatus()?.state;
     if (state === "ready" || state === "degraded") {
@@ -3870,8 +3890,52 @@ class DesktopAppServerService {
     }
   }
 
-  private refreshOwnerNavigationMetadata(): Promise<void> {
+  private invalidateOwnerNavigationMetadata(): void {
     this.ownerNavigationMetadataVersion += 1;
+    this.ownerNavigationPrInventory?.supersede();
+  }
+
+  private readonly canUseAutomaticPrAttachment = ({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }): boolean =>
+    !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(backend, threadId));
+
+  private readActiveOwnerNavigationThreads(index: NavigationQueryIndex, complete: boolean): NavigationSnapshot["threads"] {
+    const inSettled = navigationSettledThreadResolver(index);
+    const settled = complete ? new Set<string>() : new Set(this.settledNavigationThreadKeys);
+    const active = index.threads.filter((thread) => {
+      const key = buildThreadIdentityKey(thread.source, thread.id);
+      if (inSettled(thread)) {
+        settled.add(key);
+        return false;
+      }
+      return !settled.has(key);
+    });
+    const previous = this.settledNavigationThreadKeys;
+    this.settledNavigationThreadKeys = settled;
+    const changed = previous.size !== settled.size || [...settled].some((key) => !previous.has(key));
+    if (changed && this.ownerNavigationDemandReady) this.autoFixDisplayChanged = true;
+    if (changed || !this.ownerNavigationDemandReady) {
+      this.autoFixEligibilityChanged = true;
+    }
+    this.ownerNavigationDemandReady = true;
+    for (const key of settled) {
+      if (previous.has(key)) continue;
+      this.primaryPrThreadsByKey.set(key, []);
+      this.worktreePathByThreadKey.delete(key);
+      this.prRefreshContextByThreadKey.delete(key);
+      this.prDiscoveryAccessByThreadKey.delete(key);
+    }
+    return active;
+  }
+
+  private automaticNavigationDirectories(
+    directories: NavigationSnapshot["directories"], settled: ReadonlySet<string>,
+  ): NavigationSnapshot["directories"] {
+    return settled.size ? directories.filter((directory) =>
+      !directory.threadKeys.length || directory.threadKeys.some((key) => !settled.has(key))) : directories;
+  }
+
+  private refreshOwnerNavigationMetadata(): Promise<void> {
+    this.invalidateOwnerNavigationMetadata();
     if (this.ownerNavigationMetadataRead) {
       return this.ownerNavigationMetadataAbort?.signal.aborted
         ? this.ownerNavigationMetadataRead.then(() => this.ownerNavigationActive ? this.refreshOwnerNavigationMetadata() : undefined)
@@ -3898,19 +3962,44 @@ class DesktopAppServerService {
         if (!isCurrent()) continue;
         // Polls address stored attachments by forge repository and number.
         // Branch and default-ref validation belongs to demand-driven reads.
-        this.seedPrStatusRegistryFromThreads(index.threads);
-        const canonical = this.applyCanonicalPrStatuses(index.threads);
         const complete = !index.coverage || index.coverage.state === "complete";
-        await this.rememberThreadPrAttachments(canonical.threads, {
-          replace: complete, isCurrent, inventoryDemand: { signal: abort.signal, priority: () => PR_METADATA_PRIORITY.background },
+        const active = this.readActiveOwnerNavigationThreads(index, complete);
+        this.seedPrStatusRegistryFromThreads(active);
+        const canonical = this.applyCanonicalPrStatuses(active);
+        const previous = this.ownerNavigationPrInventory;
+        const inventory = new AbortController();
+        const checkout = new AbortController();
+        const superseded = Promise.withResolvers<void>();
+        this.ownerNavigationPrInventory = {
+          abort: inventory,
+          supersede: () => {
+            superseded.resolve();
+            checkout.abort();
+          },
+        };
+        // Invalidation pauses queued work and lets the successor build its
+        // snapshot. Register its readers before releasing the old ones so
+        // required checkout reads and their existing evidence can carry over.
+        const attachments = this.rememberThreadPrAttachments(canonical.threads, {
+          replace: complete, isCurrent,
+          inventoryDemand: {
+            reusable: { signal: inventory.signal,
+              priority: () => isCurrent() ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.paused },
+            // Re-read changed workspace authority for the current generation.
+            checkout: { signal: AbortSignal.any([inventory.signal, checkout.signal]) },
+          },
         });
+        previous?.abort.abort();
+        await Promise.race([attachments, superseded.promise]);
         if (!isCurrent()) continue;
+        this.ownerNavigationPrInventory = undefined;
         const ownerThreads = this.applyPrimaryGitRepositories(canonical.threads);
         this.rememberPublishedPrimaryGitRepositories(ownerThreads, { replace: complete });
         await Promise.all([this.directoryGitStatus.loadDirectoryGitStatusCache(), this.loadThreadGitWorkingStateCache()]);
         if (!isCurrent()) continue;
         for (const directory of index.directories) this.lastDirectoriesByKey.set(directory.key, directory);
-        this.directoryGitStatus.startDirectoryGitStatusRefresh({ automatic: true, directories: index.directories, requestKey: "owner-navigation-metadata" });
+        this.directoryGitStatus.startDirectoryGitStatusRefresh({ automatic: true,
+          directories: this.automaticNavigationDirectories(index.directories, this.settledNavigationThreadKeys), requestKey: "owner-navigation-metadata" });
         this.rememberThreadWorktreePaths(ownerThreads);
         this.rememberThreadPrRefreshContexts(ownerThreads);
         for (const thread of ownerThreads) {
@@ -3935,11 +4024,21 @@ class DesktopAppServerService {
           const liveDirectories = new Set(index.directories.map((directory) => directory.key));
           for (const key of this.lastDirectoriesByKey.keys()) if (!liveDirectories.has(key)) this.lastDirectoriesByKey.delete(key);
         }
-        await this.getPrAutoDispatchCoordinator().resume();
+        const refreshAutoFixEligibility = this.autoFixEligibilityChanged;
+        this.autoFixEligibilityChanged = false;
+        if (this.autoFixDisplayChanged) {
+          this.autoFixDisplayChanged = false;
+          await this.publishPrAutoFixStatesChanged();
+        }
+        await this.getPrAutoDispatchCoordinator().resume(refreshAutoFixEligibility);
         if (isCurrent()) return;
       }
     })().catch((error: unknown) => { if (!abort.signal.aborted) throw error; }).finally(() => {
-      if (this.ownerNavigationMetadataRead === read) this.ownerNavigationMetadataRead = undefined;
+      if (this.ownerNavigationMetadataRead === read) {
+        this.ownerNavigationPrInventory?.abort.abort();
+        this.ownerNavigationPrInventory = undefined;
+        this.ownerNavigationMetadataRead = undefined;
+      }
     });
     this.ownerNavigationMetadataRead = read;
     return read;
@@ -5570,7 +5669,11 @@ class DesktopAppServerService {
    */
   private async listThreadPrAutoFixStates(thread?: { backend: AppServerBackendKind; threadId: string }): Promise<ThreadPrAutoFixState[]> {
     if (!this.backgroundPrPollingEnabled || !this.prAutoDispatchAllowed) return [];
-    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates(thread);
+    if (thread && !this.canUseAutomaticPrAttachment(thread)) return [];
+    const store = this.getOverlayStore();
+    const candidates = this.settledNavigationThreadKeys.size
+      ? await store.listPrAutoDispatchCandidates(thread, this.canUseAutomaticPrAttachment)
+      : await store.listPrAutoDispatchCandidates(thread);
     const winners = new Map<string, (typeof candidates)[number]>();
     for (const candidate of candidates) {
       if (!winners.has(candidate.prKey)) winners.set(candidate.prKey, candidate);
@@ -5608,7 +5711,7 @@ class DesktopAppServerService {
 
   /** Auto-fix's states changed: opted-in threads' windows re-list them. */
   private async publishPrAutoFixStatesChanged(): Promise<void> {
-    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates();
+    const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates(undefined, this.canUseAutomaticPrAttachment);
     const threads = new Map(candidates.map((candidate) => [
       buildThreadIdentityKey(candidate.backend, candidate.threadId),
       { backend: candidate.backend, threadId: candidate.threadId },
@@ -7083,6 +7186,10 @@ class DesktopAppServerService {
   preparePrPollingShutdown(): void {
     if (this.prPollingShuttingDown) return;
     this.prPollingShuttingDown = true;
+    this.ownerNavigationActive = false;
+    this.invalidateOwnerNavigationMetadata();
+    this.ownerNavigationPrInventory?.abort.abort();
+    this.ownerNavigationMetadataAbort?.abort();
     this.prPollingSettingsSyncGeneration += 1;
     this.backgroundPrPollingEnabled = false;
     this.prAutoDispatchAllowed = false;
@@ -7121,7 +7228,7 @@ class DesktopAppServerService {
     }
     appServerLog.debug("creating PR polling scheduler");
     const scheduler = new PrPollingScheduler({
-      listTargets: () => this.collectPrPollTargets(),
+      listTargets: async () => await this.collectPrPollTargetsWithWatches(),
       getFocusedThreadKeys: () => this.prPollingFocus.union(),
       isWindowVisible: () =>
         getOwnerHostServices().ui.isWindowVisible(),
@@ -7150,19 +7257,24 @@ class DesktopAppServerService {
         await this.fetchForgePullRequests(refs, { reconnect: true, gitlabPoll }),
       getObservationTimestamp: () => this.nextPrObservationTimestamp(),
       onTargetsHandled: (keys) => this.transcriptPrSubscriptions.markHandled(keys),
-      applyResults: async (prs, fetchedAt, fetchedAtByKey) => {
+      applyResults: async (prs, fetchedAt, fetchedAtByKey, watchKeys) => {
         // Mention-only results must never enter persistence, transitions, or
         // automatic repair. The registry supplies the status for attached PRs.
         const attached: PrSummary[] = [];
         const mentions: PrSummary[] = [];
+        const watched = new Set<string>();
         for (const pr of prs) {
-          (this.primaryPrThreadsByKey.has(getPrStatusKey(pr)) ? attached : mentions).push(pr);
+          const key = getPrStatusKey(pr);
+          const hasWatch = watchKeys && (watchKeys.has(key)
+            || this.prRepositoryAliases.equivalentStatusKeys(key).some((alias) => watchKeys.has(alias)));
+          if (hasWatch) watched.add(key);
+          (hasWatch || this.primaryPrThreadsByKey.has(key) ? attached : mentions).push(pr);
         }
         if (!attached.length) {
           this.transcriptPrSubscriptions.observe(mentions, fetchedAt, fetchedAtByKey);
           return [];
         }
-        return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions);
+        return await this.applyPolledPrStatuses(attached, fetchedAt, fetchedAtByKey, mentions, watched);
       },
     });
     this.prPollingScheduler = scheduler;
@@ -7418,6 +7530,7 @@ class DesktopAppServerService {
 
     for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
       if (!this.backgroundPrPollingEnabled) break;
+      if (this.settledNavigationThreadKeys.has(threadKey)) continue;
       // A paused project's PRs are not polled; their chips keep the last
       // status. Another project's thread on the same PR still polls it.
       if (!projectAllowsForgePolling(this.threadKeyForgeAutomation(threadKey))) continue;
@@ -7460,6 +7573,39 @@ class DesktopAppServerService {
         subscriptionTier: target.subscriptionTier,
         ...(fetchedAt > 0 ? { fetchedAt } : {}),
       } : target);
+    }
+    return [...byKey.values()];
+  }
+
+  private async collectPrPollTargetsWithWatches(): Promise<PrPollTarget[]> {
+    const watches = this.backgroundPrPollingEnabled
+      ? await this.getOverlayStore().listAllActiveThreadPrStatusWatches() : [];
+    if (this.prPollingShuttingDown) return [];
+    const targets = this.collectPrPollTargets();
+    if (!this.backgroundPrPollingEnabled) return targets;
+    const byKey = new Map(targets.map((target) => [target.prKey, target]));
+    for (const watch of watches) {
+      if (getDesktopBackendRegistry().getThreadInfo(watch)?.archived === true) continue;
+      const project = this.threadForgeAutomation(watch);
+      if (!projectAllowsForgePolling(project) || !projectAllowsPrWatches(project)) continue;
+      const url = this.prRepositoryAliases.canonicalizeUrl(watch.prUrl);
+      const ref = parsePrRefFromUrl(url);
+      if (!ref) continue;
+      const key = this.prRepositoryAliases.canonicalizeKey(watch.prKey);
+      const known = this.prStatusRegistry.get(key);
+      if (known && isTerminalPullRequest(known.pr)) continue;
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.durableWatch = true;
+        continue;
+      }
+      if (!this.settledNavigationThreadKeys.has(buildThreadIdentityKey(watch.backend, watch.threadId))) continue;
+      this.prPollBackendByKey.set(key, watch.backend);
+      byKey.set(key, { prKey: key, durableWatch: true, subscriptionTier: "cold",
+        threadKeys: [buildThreadIdentityKey(watch.backend, watch.threadId)],
+        pr: known?.pr ?? { provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number, url, state: "pending" },
+        fetchedAt: known?.fetchedAt,
+      });
     }
     return [...byKey.values()];
   }
@@ -7574,8 +7720,9 @@ class DesktopAppServerService {
     const eventKinds = getPrAutoDispatchEventKinds(pr);
     const hasProjectRules = getProjectForgeAutomationIndex().hasAny();
     const validate = this.isPrAutoDispatchAvailable() && Boolean(pr.headSha) && eventKinds.length > 0;
+    const active = this.canUseAutomaticPrAttachment;
     if (eventKinds.length === 0 || (!validate && !hasProjectRules)) {
-      return await store.getPrAutoDispatchCandidateWinner({ prKey });
+      return await store.getPrAutoDispatchCandidateWinner({ prKey, accepts: active });
     }
     // A thread whose project leaves this PR hands-off cannot claim it ahead
     // of a thread in a project that repairs it.
@@ -7586,14 +7733,14 @@ class DesktopAppServerService {
     };
     const winner = await store.getPrAutoDispatchCandidateWinner({
       prKey,
-      accepts: (candidate) => allowsRepair(candidate)
+      accepts: (candidate) => active(candidate) && allowsRepair(candidate)
         && (!validate || this.isPrimaryPrAttached({ ...candidate, prKey }, false)),
     });
     if (winner) return winner;
     // A project-blocked candidate can still report the gate and cancel a
     // pending repair. It cannot claim the same incident ahead of a valid one.
     return hasProjectRules ? await store.getPrAutoDispatchCandidateWinner({
-      prKey, accepts: (candidate) => !allowsRepair(candidate),
+      prKey, accepts: (candidate) => active(candidate) && !allowsRepair(candidate),
     }) : undefined;
   }
 
@@ -7602,13 +7749,16 @@ class DesktopAppServerService {
     observedAt: number,
     operatorInitiated = false,
     fetchedAtByKey?: ReadonlyMap<string, number>,
+    watchedPrKeys?: ReadonlySet<string>,
   ): Promise<void> {
     await this.refreshPrAutoDispatchBudgetSafetyStop();
     const coordinator = this.getPrAutoDispatchCoordinator();
     for (const pr of prs) {
       const prKey = getPrStatusKey(pr);
       const prObservedAt = fetchedAtByKey?.get(prKey) ?? observedAt;
-      const winner = await this.getPrAutoDispatchWinner(pr, prKey);
+      const hasWatch = watchedPrKeys?.has(prKey);
+      const watchOnly = hasWatch && !this.primaryPrThreadsByKey.has(prKey);
+      const winner = watchOnly ? undefined : await this.getPrAutoDispatchWinner(pr, prKey);
       const threadKeys = winner
         ? [buildThreadIdentityKey(winner.backend, winner.threadId)]
         : [];
@@ -7621,7 +7771,7 @@ class DesktopAppServerService {
             operatorInitiated,
           })
         : [];
-      if (!winner) {
+      if (!winner && !watchOnly) {
         this.prActivity.record({
           category: "repair",
           source: "Auto-fix",
@@ -7655,7 +7805,7 @@ class DesktopAppServerService {
         && [...watchThreadKeys!].every((threadKey) =>
           !projectAllowsPrWatches(this.threadKeyForgeAutomation(threadKey))
         );
-      if (this.backgroundPrPollingEnabled && !watchesHeld) {
+      if (this.backgroundPrPollingEnabled && (hasWatch || !watchesHeld)) {
         const failureCoveredThreadKeys = new Set(
           outcomes.flatMap((outcome) =>
             outcome.status === "scheduled"
@@ -7673,7 +7823,7 @@ class DesktopAppServerService {
           });
         }
       }
-      if (isTerminalPullRequest(pr)) {
+      if (!watchOnly && isTerminalPullRequest(pr)) {
         this.startSandboxCleanupForPr(prKey);
       }
     }
@@ -7686,6 +7836,7 @@ class DesktopAppServerService {
    */
   private startSandboxCleanupForPr(prKey: string): void {
     for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
+      if (this.settledNavigationThreadKeys.has(threadKey)) continue;
       if (!attachment.prs.some((candidate) => getPrStatusKey(candidate) === prKey)) continue;
       const identity = parseThreadIdentityKey(threadKey);
       if (!identity) continue;
@@ -8048,6 +8199,7 @@ class DesktopAppServerService {
     fetchedAt: number,
     fetchedAtByKey?: ReadonlyMap<string, number>,
     transcriptOnlyPrs?: PrSummary[],
+    watchedPrKeys?: ReadonlySet<string>,
   ): Promise<string[]> {
     // The GraphQL client fetches only the PR's head commit (see the cost note
     // in github-graphql-client). Union forward so a status poll does not
@@ -8070,7 +8222,7 @@ class DesktopAppServerService {
       && !changedKeys.has(getPrStatusKey(pr))
       && hasCurrentObservation(pr)));
     this.recordPrCheck(canonical, "background poll");
-    await this.handlePrAutoDispatchSnapshots(canonical, fetchedAt, false, fetchedAtByKey);
+    await this.handlePrAutoDispatchSnapshots(canonical, fetchedAt, false, fetchedAtByKey, watchedPrKeys);
     // An unchanged accepted poll refreshes CI freshness without publishing a
     // field-change event. Dependencies still need that observation for admission.
     const fresh = canonical.filter(hasCurrentObservation);
@@ -8078,7 +8230,10 @@ class DesktopAppServerService {
     // watch handler waits. Its still-current transition needs a stack read.
     const currentMergeChanges = changed.flatMap((pr) =>
       pr.lifecycleState === "merged" && !hasCurrentObservation(pr) ? this.matchingPrStatus(pr)?.pr ?? [] : []);
-    this.queueStackAdvance([...fresh, ...currentMergeChanges]);
+    this.queueStackAdvance([...fresh, ...currentMergeChanges].filter((pr) => {
+      const key = getPrStatusKey(pr);
+      return !watchedPrKeys?.has(key) || this.primaryPrThreadsByKey.has(key);
+    }));
     const freshPrUrls = fresh.map((pr) => pr.url);
     // Evaluation can start a continuation turn; the poll must not wait on it.
     if (freshPrUrls.length > 0) {
@@ -10067,12 +10222,9 @@ class DesktopAppServerService {
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();
-    this.ownerNavigationActive = false;
     for (const pending of this.stackPublishActive.values()) pending.abort();
     this.stackPublishAttempts.clear();
     this.stackPublishAwaitingObservation.clear();
-    this.ownerNavigationMetadataVersion += 1;
-    this.ownerNavigationMetadataAbort?.abort();
     this.prFetcher = undefined;
     this.forgeCiClient = undefined;
     this.localFilePoller?.dispose();
@@ -10112,6 +10264,7 @@ class DesktopAppServerService {
     this.prStatusWatchCoordinator = undefined;
     this.sandboxerPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
+    this.settledNavigationThreadKeys.clear();
     this.prDiscoveryAccessByThreadKey.clear();
     this.primaryPrThreadsByKey.clear();
     this.publishedPrimaryGitRepositoriesByThreadKey.clear();
@@ -10177,6 +10330,9 @@ class DesktopAppServerService {
           ? (listener) => registry.onProviderConcurrencyAdmitted(listener)
           : undefined,
         isBackgroundPollingEnabled: () => this.isPrAutoDispatchAvailable(),
+        isThreadEligible: (thread) =>
+          (!this.ownerNavigationActive || this.ownerNavigationDemandReady)
+          && this.canUseAutomaticPrAttachment(thread),
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
         onActivity: (event) => this.prActivity.record(event),
         stackHold: (pr) => this.prStackHold(pr, this.createPrStackScopeReader("auto-fix")),

@@ -10,6 +10,7 @@ import type {
 import {
   createNavigationQuerySnapshot,
   listNavigationDirectoryUnpinnedRoots,
+  navigationSettledThreadResolver,
   navigationThreadDescendantsResolver,
   projectNavigationQuery,
   type NavigationQueryIndex,
@@ -135,11 +136,22 @@ function draw(snapshot: NavigationQueryIndex, trayQuery: { settled?: "exclude" }
 }
 
 describe("Settled sections in a project", () => {
+  it("keeps the 32-edge tray boundary independent of which row is read first", () => {
+    const threads = buildThreads(Array.from({ length: 34 }, (_, index) =>
+      ({ parent: index - 1, root: index === 0, pinned: false, settled: index === 0 })), true);
+    const inSettled = navigationSettledThreadResolver(index(threads));
+    expect(inSettled(threads[33]!)).toBe(false);
+    expect(inSettled(threads[32]!)).toBe(true);
+    expect(inSettled(threads[1]!)).toBe(true);
+  });
+
   it("draws each thread once, in its section, under the parent that section shows", () => {
     fc.assert(fc.property(forests, (nodes) => {
       const threads = buildThreads(nodes, true);
       const snapshot = index(threads);
       const { inSettled, section, displayParent } = model(nodes);
+      const hasSettledDemand = navigationSettledThreadResolver(snapshot);
+      expect(threads.map(hasSettledDemand)).toEqual(nodes.map((_, i) => inSettled(i)));
       const { drawn, trayCounts, projectedRows } = draw(snapshot, { settled: "exclude" });
       expect(drawn.map((row) => row.thread).sort()).toEqual(nodes.map((_, i) => id(i)).sort());
       for (const row of drawn) {

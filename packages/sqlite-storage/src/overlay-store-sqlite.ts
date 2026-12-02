@@ -9065,12 +9065,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   async listPrAutoDispatchCandidates(thread?: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
-  }): Promise<PrAutoDispatchCandidate[]> {
+  }, accepts?: (thread: { backend: ThreadOverlayState["backend"]; threadId: string }) => boolean): Promise<PrAutoDispatchCandidate[]> {
     type CandidateRow = { backend: ThreadOverlayState["backend"]; eligible_since: number; pr_key: string; thread_id: string };
     const eligibility = new Map<string, boolean>();
     const eligible = (row: CandidateRow): boolean => {
       const key = buildThreadIdentityKey(row.backend, row.thread_id);
-      if (!eligibility.has(key)) eligibility.set(key, isPrAutoDispatchCandidateEligible(this.getThread(key)));
+      if (!eligibility.has(key)) eligibility.set(key,
+        accepts?.({ backend: row.backend, threadId: row.thread_id }) !== false && isPrAutoDispatchCandidateEligible(this.getThread(key)));
       return eligibility.get(key)!;
     };
     const candidate = (row: CandidateRow): PrAutoDispatchCandidate => ({

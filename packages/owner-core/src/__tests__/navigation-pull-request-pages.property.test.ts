@@ -92,6 +92,38 @@ it("uses verified membership for a Star Map PR filter before choosing its first 
   expect(loadPullRequests).toHaveBeenCalledWith(threads.map((row) => row.prs));
 });
 
+it("passes inherited settled attachment demand to a cold Star Map and a retained cursor", async () => {
+  const threads = [thread(0), { ...thread(1), settledAt: 2 }, { ...thread(2), parentThreadId: "thread-1" }];
+  const seen = new Map<string, boolean>();
+  const pullRequests: NavigationPullRequestProjection = {
+    read: async (refs, settled) => refs.map(({ backend, threadId }) => {
+      seen.set(threadId, settled?.has(`${backend}:${threadId}`) ?? false);
+      return threads.find((row) => row.id === threadId)?.prs ?? [];
+    }),
+    verify: async (batches, refs, settled) => {
+      await pullRequests.read(refs ?? [], settled);
+      return batches;
+    },
+  };
+  const store = new NavigationQueryStore();
+  const index = createNavigationQuerySnapshot({ threads, directories: [] });
+  const loadIndex = vi.fn(async () => index);
+  await store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
+    protocol: 2, consumer: "star-map", pageSize: 1, query: { kind: "star-map", filters: {} },
+  } });
+  expect([...seen]).toEqual([["thread-0", false], ["thread-1", true], ["thread-2", true]]);
+  seen.clear();
+  const page = (cursor?: string) => store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
+    protocol: 2, consumer: "remote-window", pageSize: 2, query: { kind: "lens", lens: "inbox" }, cursor,
+  } });
+  const first = await page();
+  loadIndex.mockClear();
+  const continuation = await page(first.nextCursor);
+  expect(loadIndex).not.toHaveBeenCalled();
+  expect(seen.get("thread-2")).toBe(true);
+  expect(continuation.entries[0]?.row.prs).toEqual(threads[2]!.prs);
+});
+
 it("refreshes a tail after an unproven read while retaining its old cursor observations", async () => {
   await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 12 }), fc.boolean(), async (count, proveFront) => {
     const threads = Array.from({ length: count }, (_, index) => thread(index));

@@ -1,6 +1,7 @@
+import { navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { createHash, randomUUID } from "node:crypto";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
-import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
@@ -358,7 +359,8 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
         }
         options.signal.throwIfAborted();
         return getDesktopNavigationQueryStore().readPage({ request, scopeKey: "renderer-local",
-          pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: options.signal, registry: this.registry }),
+          pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal: options.signal, registry: this.registry,
+            backend: request.backend, explicitSettledDemand: isExplicitSettledPrRequest(request) }),
           loadIndex: async () => {
             await awaitStartupProviderCoverage({ query: request.query, deadlineAt: options.deadlineAt,
               registry: this.registry, signal: options.signal });
@@ -430,10 +432,11 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     // this bridge — the serving path for federation remote viewers and
     // messaging browse — has to do the same or viewers get stale chips
     // that never converge.
-    const canonicalThreads =
-      await this.registry.canonicalizeNavigationThreadPullRequests(
-        snapshot.threads,
-      );
+    const inSettled = navigationSettledThreadResolver(snapshot);
+    const probeWorkingStates = request.probeWorkingStates === true;
+    const canonicalThreads = snapshot.threads.some(inSettled) && !probeWorkingStates
+      ? await this.registry.canonicalizeNavigationThreadPullRequests(snapshot.threads, undefined, (thread) => !inSettled(thread))
+      : await this.registry.canonicalizeNavigationThreadPullRequests(snapshot.threads);
     // Working state is chip data for almost every caller, and the review
     // picker is the exception that has to await it: it compares dirt and
     // base-branch drift across a thread's workspaces to pick one
@@ -442,14 +445,13 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     // does (ipc/app-server.ts) and lets a bounded background probe converge
     // the rest, instead of holding every messaging command and every remote
     // viewer's snapshot behind a Git fleet.
-    const probeWorkingStates = request.probeWorkingStates === true;
     const threads = await this.registry.hydrateThreadGitWorkingStates(
       canonicalThreads,
       { probeMissing: probeWorkingStates },
     );
     if (!probeWorkingStates) {
       void this.registry
-        .refreshThreadGitWorkingStates(canonicalThreads)
+        .refreshThreadGitWorkingStates(canonicalThreads.filter((thread) => !inSettled(thread)))
         .catch(() => {
           // Background convergence: the next snapshot reads whatever landed.
         });

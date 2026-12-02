@@ -6,6 +6,7 @@ import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_QUERY_PROTOCOL_VERSION,
+  buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
 import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
@@ -18,6 +19,7 @@ import {
   projectRetainedAttention,
   navigationAttentionDelta,
   navigationQuerySnapshotToken,
+  navigationSettledThreadResolver,
   type NavigationEntrySources,
   type NavigationQueryIndex,
   type NavigationQueryMaterialization,
@@ -80,6 +82,7 @@ type NavigationQueryGeneration = {
   /** Membership and attachment presence, independent of read-time PR projection. */
   sourceRevision?: string;
   pullRequests?: Map<number, ReturnType<typeof projectNavigationPullRequests>>;
+  settledPrKeys?: ReadonlySet<string>;
   attentionRows?: NavigationAttentionPageRows;
   attentionRevision?: symbol;
 };
@@ -107,9 +110,26 @@ type CompleteAttentionProjection = Pick<NavigationQueryGeneration,
   "scopeKey" | "attentionViewId" | "lastAccessedAt" | "attentionRows" | "attentionRevision" | "projectionRequest" | "retainedBytes">;
 
 export type NavigationPullRequestProjection = {
-  read: (threads: NavigationIdentity[]) => Promise<PrSummary[][]>;
-  verify: (batches: PrSummary[][]) => Promise<PrSummary[][]>;
+  read: (threads: NavigationIdentity[], settled?: ReadonlySet<string>) => Promise<PrSummary[][]>;
+  verify: (batches: PrSummary[][], threads?: NavigationIdentity[], settled?: ReadonlySet<string>) => Promise<PrSummary[][]>;
 };
+
+const settledPrKeysByIndex = new WeakMap<NavigationQueryIndex, ReadonlySet<string>>();
+
+function navigationSettledPrKeys(index: NavigationQueryIndex): ReadonlySet<string> | undefined {
+  let keys = settledPrKeysByIndex.get(index);
+  if (!keys) {
+    const inSettled = navigationSettledThreadResolver(index);
+    keys = new Set(index.threads.filter(inSettled)
+      .map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    settledPrKeysByIndex.set(index, keys);
+  }
+  return keys.size ? keys : undefined;
+}
+
+function sameSettledPrKeys(current: ReadonlySet<string> | undefined, next: ReadonlySet<string> | undefined): boolean {
+  return current === next || Boolean(current && next && current.size === next.size && [...current].every((key) => next.has(key)));
+}
 type PullRequestObservation = readonly [number, ReturnType<typeof projectNavigationPullRequests>];
 
 function pullRequestPositions(generation: NavigationQueryGeneration, start: number, count: number): number[] {
@@ -129,7 +149,8 @@ function pullRequestPositions(generation: NavigationQueryGeneration, start: numb
 
 async function readPullRequestPositions(generation: NavigationQueryGeneration, positions: number[], load: NavigationPullRequestProjection["read"]): Promise<PullRequestObservation[]> {
   if (!positions.length) return [];
-  const results = await load(positions.map((position) => entryAt(generation, position)!.row.ref));
+  const refs = positions.map((position) => entryAt(generation, position)!.row.ref);
+  const results = generation.settledPrKeys ? await load(refs, generation.settledPrKeys) : await load(refs);
   return positions.map((position, index) => [
     position,
     projectNavigationPullRequests(results[index], entryAt(generation, position)!.row.stackLeadPrKey),
@@ -594,13 +615,17 @@ export class NavigationQueryStore {
       const readStartedAt = currentNavigationObservation();
       let index = await params.loadIndex();
       const pullRequests = params.pullRequests;
+      const settledPrKeys = pullRequests ? navigationSettledPrKeys(index) : undefined;
       // Star Map filters and facets depend on PR state before selecting rows.
       // Give that resource a verified inventory for its own read.
       const needsPullRequestMembership = params.request.query.kind === "star-map";
       if (needsPullRequestMembership && pullRequests) {
         const attached = index.threads.filter((thread) => !thread.federation && thread.prs?.length);
         if (attached.length) {
-          const verified = await pullRequests.verify(attached.map((thread) => thread.prs!));
+          const batches = attached.map((thread) => thread.prs!);
+          const verified = settledPrKeys ? await pullRequests.verify(batches, attached.map((thread) => ({
+            backend: thread.source, threadId: thread.id,
+          })), settledPrKeys) : await pullRequests.verify(batches);
           const byThread = new Map(attached.map((thread, i) => [thread, verified[i]!]));
           index = { ...index, threads: index.threads.map((thread) => byThread.has(thread)
             ? { ...thread, prs: byThread.get(thread) } : thread) };
@@ -680,7 +705,9 @@ export class NavigationQueryStore {
             viewerRowOwners,
             childRowDependencies,
             directoryGitProof,
-            retainedBytes,
+            retainedBytes: retainedBytes + (deferPullRequests && settledPrKeys
+              ? [...settledPrKeys].reduce((bytes, key) => bytes + 24 + Buffer.byteLength(key), 0) : 0),
+            settledPrKeys: deferPullRequests ? settledPrKeys : undefined,
             scopeKey: params.scopeKey,
             attentionViewId: params.request.attentionView?.id,
             snapshotToken,
@@ -688,7 +715,7 @@ export class NavigationQueryStore {
             attentionRows: attention?.rows,
             attentionRevision,
           };
-          if (retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+          if (generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
             throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
           }
           newCurrentKey = currentKey;
@@ -836,7 +863,8 @@ export class NavigationQueryStore {
   }): Promise<{ reused?: NavigationQueryGeneration; projected: PullRequestObservation[] }> {
     const { current, generation, request, pageOffset, load } = params;
     const pagePositions = pullRequestPositions(generation, pageOffset, request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS);
-    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests) {
+    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests
+      && sameSettledPrKeys(current.settledPrKeys, generation.settledPrKeys)) {
       const range = request.retainedRange;
       const proof = range?.ownerEpoch === this.ownerEpoch && range.revision === current.completeRevision
         ? pullRequestPositions(generation, range.start, range.count)

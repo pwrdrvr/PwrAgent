@@ -23,7 +23,7 @@ import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-re
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
-import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads } from "@pwragent/owner-core/navigation-query-projection";
+import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationPullRequestProjection } from "@pwragent/owner-core/navigation-query-store";
 import { resolveScratchProjectsRoots } from "./scratch-projects";
 import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bindings-snapshot";
@@ -223,29 +223,46 @@ export function navigationPullRequestProjection(options: {
   registry?: DesktopBackendRegistry;
   backgroundValidation?: boolean;
   backend?: AppServerBackendScope;
+  explicitSettledDemand?: boolean;
 }): NavigationPullRequestProjection {
   const priority = options.kind === "star-map" ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.page;
-  const verify = (batches: PrSummary[][], refs?: NavigationIdentity[]) => {
+  const verify = (batches: PrSummary[][], refs?: NavigationIdentity[], settled?: ReadonlySet<string>) => {
     const registry = options.registry ?? getDesktopBackendRegistry();
     const demand = { signal: options.signal, priority: () => priority };
-    return Promise.all(batches.map((prs, i) => options.backgroundValidation
-      ? readSidebarPullRequests(registry, prs, demand, refs?.[i])
-      : registry.canonicalizeNavigationPullRequests(prs, demand)));
+    const owner = liveOwners.get(registry);
+    const localInventory = owner?.scopes.get("all")?.reference.deref()
+      ?? owner?.scopes.get(options.backend ?? "all")?.reference.deref();
+    return Promise.all(batches.map((prs, i) => {
+      const ref = refs?.[i];
+      if (!options.explicitSettledDemand && ref && !ref.ownerInstanceId
+        && (settled?.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || localInventory?.isThreadSettled(ref))) {
+        return registry.canonicalizeNavigationPullRequests(prs, demand, false);
+      }
+      return options.backgroundValidation
+        ? readSidebarPullRequests(registry, prs, demand, ref)
+        : registry.canonicalizeNavigationPullRequests(prs, demand);
+    }));
   };
   return {
     verify,
-    read: (threads) => {
+    read: (threads, settled) => {
       options.signal?.throwIfAborted();
       const overlay = getDesktopOverlayStore();
       if (options.backgroundValidation) {
         const registry = options.registry ?? getDesktopBackendRegistry();
         const owner = liveOwners.get(registry);
         const live = owner?.overlay === overlay ? owner.scopes.get(options.backend ?? "all")?.reference.deref() : undefined;
-        if (live) return verify(threads.map((ref) => live.attachments(ref)), threads);
+        if (live) return verify(threads.map((ref) => live.attachments(ref)), threads, settled);
       }
-      return verify(overlay.readNavigationPullRequests(threads), threads);
+      return verify(overlay.readNavigationPullRequests(threads), threads, settled);
     },
   };
+}
+
+export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
+  const { query } = request;
+  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
+    || query.kind === "directory" && query.settled === "only");
 }
 
 const pendingSidebarNotifications = new WeakMap<DesktopBackendRegistry, Set<string> | null>();
@@ -551,6 +568,7 @@ export async function loadLocalNavigationQueryIndex(params: {
   requireVerifiedDirectories?: boolean;
   /** This caller renders thread stack membership. */
   includeStacks?: boolean;
+  stackDetailRef?: NavigationIdentity;
   registry?: DesktopBackendRegistry;
   signal?: AbortSignal;
   /** Viewer projection shares this pass's fences, lifetime and byte budget.
@@ -579,7 +597,8 @@ export async function loadLocalNavigationQueryIndex(params: {
     ...(params.includeStacks
       ? params.stackLeaseScope
         ? ["stacks", sourceId(params.stackLeaseScope)]
-        : selectedStackDetail ? ["stacks", "selected-stack-detail"] : ["stacks"]
+        : selectedStackDetail ? ["stacks", "selected-stack-detail", params.stackDetailRef?.backend ?? "",
+          params.stackDetailRef?.threadId ?? ""] : ["stacks"]
       : []),
   ]);
   // An index's coverage reads the startup refresh state, so an index built
@@ -677,13 +696,15 @@ export async function loadLocalNavigationQueryIndex(params: {
       const priority = params.callerReason === "selected-stack-detail"
         ? PR_METADATA_PRIORITY.selected
         : PR_METADATA_PRIORITY.background;
-      const { index: projected, prScope } = await projectNavigationIndexStacks(local, registry, sourceVersion, priority, signal, previous);
+      const { index: projected, prScope } = await projectNavigationIndexStacks(
+        local, registry, sourceVersion, priority, signal, previous, params.stackDetailRef,
+      );
       stackPrScope = prScope;
       if (prScope) stackPrScopes.set(projected, prScope);
       // Owner and viewer leases project the same native stacks, so either can
       // answer a later stack detail read. A slower read that started before
       // a newer one must not replace it.
-      if (epoch !== undefined && !((latestStackProjections.get(registry)?.epoch ?? -1) > epoch)) {
+      if (!selectedStackDetail && epoch !== undefined && !((latestStackProjections.get(registry)?.epoch ?? -1) > epoch)) {
         latestStackProjections.set(registry, {
           stacks: projected.stacks ?? [], prScope, overlayStore, epoch, version: sourceVersion, completedAt: Date.now(),
         });
@@ -1074,6 +1095,7 @@ async function projectNavigationIndexStacks(
   priority: number,
   signal: AbortSignal,
   previous: () => NavigationQueryIndex | undefined,
+  detailRef?: NavigationIdentity,
 ): Promise<{ index: NavigationQueryIndex; prScope: StackPrRelevanceScope | undefined }> {
   const nativeRows = navigationQuerySnapshotSharedThreads(local);
   const pins = nativeRows && local.threads !== nativeRows ? local.threads.slice(nativeRows.length) : [];
@@ -1085,7 +1107,7 @@ async function projectNavigationIndexStacks(
   const { projection, prScope } = share
     ? await readActiveNavigationStacks(nativeRows!, observedAt!, registry, version, priority, signal)
     : await projectNavigationStacks(local.threads, registry, priority, signal,
-      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation");
+      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation", undefined, detailRef);
   if (!projection) return { index: local, prScope };
   return {
     index: createNavigationQuerySnapshot({
@@ -1138,6 +1160,7 @@ async function projectNavigationStacks(
   signal: AbortSignal,
   source: StackCheckoutSource,
   sidebar?: { backend: AppServerBackendScope; checkGitDemand: () => void; checkoutWaitChanged: (waiting: boolean) => void },
+  detailRef?: NavigationIdentity,
 ): Promise<NavigationStackProjection> {
   const prKeys = new Set<string>();
   const repositories = new Set<string>();
@@ -1147,7 +1170,10 @@ async function projectNavigationStacks(
     const repo = normalizedPullRequestRepository(key);
     if (repo) repositories.add(repo);
   };
-  const candidates = threads.filter((thread) => !thread.federation && (thread.linkedDirectories?.some((directory) =>
+  const inSettled = navigationSettledThreadResolver({ threads });
+  const candidates = threads.filter((thread) => !thread.federation
+    && (!inSettled(thread) || detailRef?.backend === thread.source && detailRef.threadId === thread.id)
+    && (thread.linkedDirectories?.some((directory) =>
     directory.gitBranch || directory.worktreePath || directory.repositoryKey)
     || ((thread.observedGitBranch || thread.gitBranch) && thread.linkedDirectories?.length)));
   if (!candidates.length) {
@@ -1265,9 +1291,15 @@ function stackRevision(stack: StackSummary): string {
 export async function readNavigationStackLayers(ref: NavigationIdentity, signal?: AbortSignal) {
   // A sidebar read usually projected these stacks moments ago. Only when no
   // current projection exists does a detail read observe Git itself.
-  const current = currentStackProjection(getDesktopBackendRegistry());
-  if (current) return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
-  const index = await loadLocalNavigationQueryIndex({ callerReason: "selected-stack-detail", includeStacks: true, signal });
+  const registry = getDesktopBackendRegistry();
+  const current = currentStackProjection(registry);
+  const inventory = liveOwners.get(registry)?.scopes.get("all")?.reference.deref();
+  if (current && !inventory?.isThreadSettled(ref)) {
+    return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
+  }
+  const index = await loadLocalNavigationQueryIndex({
+    callerReason: "selected-stack-detail", includeStacks: true, stackDetailRef: ref, signal,
+  });
   return projectSelectedStackLayers(index, ref);
 }
 
