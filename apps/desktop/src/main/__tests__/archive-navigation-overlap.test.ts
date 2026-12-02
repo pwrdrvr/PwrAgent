@@ -106,11 +106,14 @@ it("shares a cold workspace provider read and the archive walk across Federation
     const display = Promise.all([read("exact-viewer", "codex"), read("all-viewer")]);
     await displayRequested.promise;
     await flushAsync();
+    await flushAsync();
+    const cursorsWhileWorkerPending = archivedCursors();
     transport.releaseListings(false);
     const pages = await display;
     expect(await workspace).toBe("/fixture/project");
     for (const page of pages) expect(page.entries.map(({ row }) => row.id)).toEqual(["active"]);
     expect(activeRequests).toEqual([["cli", "vscode"], ["subAgent", "subAgentThreadSpawn"]]);
+    expect(cursorsWhileWorkerPending).toEqual([undefined]);
     await transport.whenListing(true);
     expect(archivedCursors()).toEqual([undefined]);
     transport.releaseListings(true);

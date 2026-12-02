@@ -874,6 +874,7 @@ import {
   type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
+  type ArchivedMetadataObservation,
   type StartingTurnOrigin,
   type StartupProviderThreadRefresh,
   type ThreadGitWorkingStateRefreshHandler,
@@ -4838,8 +4839,13 @@ export class DesktopBackendRegistry {
         source: cached.source,
         threadCount: cached.threadCount,
       });
+      if (cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState);
+      }
       const threads = await cached.value;
-      this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
+      if (!cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
+      }
       return select(threads, cachedState);
     }
 
@@ -4865,7 +4871,7 @@ export class DesktopBackendRegistry {
       cacheOnlyArchivedMetadata: normalizedParams.cacheOnlyArchivedMetadata,
       ...(params.cacheOnlyArchivedMetadata && normalizedParams.cacheOnlyArchivedMetadata
         && params.backend === "codex" && !normalizedParams.filter?.trim()
-        ? { archivedMetadataObservation: {} } : {}),
+        ? { archivedMetadataObservation: Promise.withResolvers<ArchivedMetadataObservation | undefined>() } : {}),
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -4944,6 +4950,7 @@ export class DesktopBackendRegistry {
         return threads;
       })
       .catch((error) => {
+        pendingState.archivedMetadataObservation?.resolve(undefined);
         if (this.threadListCache.get(cacheKey) === pendingState) {
           this.threadListCache.delete(cacheKey);
         }
@@ -5697,6 +5704,7 @@ export class DesktopBackendRegistry {
       displayMetadataObservationSequence,
     );
     if (durableThreads) {
+      cache.pendingState.archivedMetadataObservation?.resolve(undefined);
       return durableThreads;
     }
     if (params.forceRefresh && !params.skipArchivedMetadataRefresh) {
@@ -5726,8 +5734,10 @@ export class DesktopBackendRegistry {
         || sibling.archivedMetadataObservation
         ? sibling?.providerRead : undefined;
       if (reusableRead && sibling) {
+        cache.pendingState.archivedMetadataObservation?.resolve(sibling.archivedMetadataObservation?.promise);
         cache.pendingState.cacheOnlyArchivedMetadata = sibling.cacheOnlyArchivedMetadata;
         cache.pendingState.archivedMetadataObservation = sibling.archivedMetadataObservation;
+        this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState);
       }
       const providerRead = reusableRead ?? {
         observationSequence: displayMetadataObservationSequence,
@@ -5737,7 +5747,6 @@ export class DesktopBackendRegistry {
       };
       if (canShareProviderRead) cache.pendingState.providerRead = providerRead;
       const listed = await providerRead.result;
-      if (reusableRead) this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState, listed.threads);
       const threads = enrichEnvironmentOptions
         ? this.inheritThreadListReadState(
           await this.withThreadEnvironmentOptions(listed.threads),
@@ -5806,22 +5815,27 @@ export class DesktopBackendRegistry {
     params: Pick<RegistryThreadListParams, "cacheOnlyArchivedMetadata" | "callerReason" | "filter">,
     cacheKey: string,
     state: ThreadListCacheState,
-    threads: AppServerThreadSummary[],
+    threads?: AppServerThreadSummary[],
   ): void {
-    if (!state.cacheOnlyArchivedMetadata || params.cacheOnlyArchivedMetadata
-      || this.closed || this.threadListCache.get(cacheKey) !== state) return;
-    const observation = state.archivedMetadataObservation;
-    // The active provider read normally schedules metadata before native
-    // workers or projections can fail. A display joining that read inherits
-    // the same eligibility, even if the final inventory is incomplete.
-    if (observation
-      ? observation.cleanupGeneration !== this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")
-      : this.isIncompleteThreadList(threads)) return;
-    const scheduled = this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
-      callerReason: params.callerReason ?? "thread-list",
-      ownerId: this.threadListCacheOwnerId,
-    });
-    if (scheduled) state.cacheOnlyArchivedMetadata = false;
+    if (!state.cacheOnlyArchivedMetadata || params.cacheOnlyArchivedMetadata) return;
+    const schedule = () => !this.closed && this.threadListCache.get(cacheKey) === state
+      && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
+        callerReason: params.callerReason ?? "thread-list",
+        ownerId: this.threadListCacheOwnerId,
+      });
+    if (state.archivedMetadataObservation) {
+      // A display needs only the active pages to request its sidecar. Its
+      // result still waits for the normal worker and overlay projection.
+      void state.archivedMetadataObservation.promise.then((observation) => {
+        const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+        if (observation?.cleanupGeneration === generation
+          && observation.scheduledGeneration !== generation && schedule()) {
+          observation.scheduledGeneration = generation;
+        }
+      });
+    } else if (threads && !this.isIncompleteThreadList(threads) && schedule()) {
+      state.cacheOnlyArchivedMetadata = false;
+    }
   }
 
   /**
@@ -5872,7 +5886,8 @@ export class DesktopBackendRegistry {
     }
     if (backend === "codex") {
       const archiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
-      const listed = await this.listCodexThreads({
+      const observation = archivedMetadataObservation && { cleanupGeneration: archiveGeneration };
+      const list = this.listCodexThreads({
         archived: params.archived,
         enrichDirectories: params.enrichDirectories,
         ...(params.enrichDirectories && params.forceRefresh ? { revalidateDirectories: true } : {}),
@@ -5881,7 +5896,8 @@ export class DesktopBackendRegistry {
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
         ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
-      }, diagnostics, archivedMetadataObservation ? () => { archivedMetadataObservation.cleanupGeneration = archiveGeneration; } : undefined);
+      }, diagnostics, archivedMetadataObservation && (() => archivedMetadataObservation.resolve(observation)));
+      const listed = await (archivedMetadataObservation ? list.finally(() => archivedMetadataObservation.resolve(undefined)) : list);
       const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
           archived: params.archived,
@@ -5905,6 +5921,9 @@ export class DesktopBackendRegistry {
             && !this.isIncompleteThreadList(threads),
           threads,
         });
+        // This read can itself advance the fence by discovering changed
+        // membership. The cleanup updates it synchronously before yielding.
+        if (observation) observation.cleanupGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
       }
       return { threads, enriched: params.enrichDirectories };
     }

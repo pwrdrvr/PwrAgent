@@ -181,3 +181,74 @@ it("lets a display reuse the handoff inventory and refresh metadata after native
     await registry.close();
   }
 });
+
+it("refreshes display metadata when the shared workspace read discovers an added active thread", async () => {
+  const { client, registry } = createOwner();
+  const started = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(started);
+  const handoff = (threadId: string) => registry.handoffThreadWorkspace({
+    backend: "codex", threadId, direction: "local-to-worktree", baseRef: "main",
+  });
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.rows = {
+      active: [{ id: "target", cwd: "/fixture/source" }],
+      archived: [{ id: "archived", cwd: "/fixture/old" }],
+    };
+    await expect(handoff("target")).rejects.toThrow("fixture stopped at Git handoff");
+    // A new native row appears after the existing active list's reuse window.
+    clock.mockReturnValue(started + 301_000);
+    transport.rows.active.push({ id: "new-target", cwd: "/fixture/added" });
+    await expect(handoff("new-target")).rejects.toThrow("fixture stopped at Git handoff");
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+
+    const rows = await registry.listThreads({ backend: "codex", callerReason: "federation-navigation-query" });
+    expect(rows.map(({ id }) => id)).toEqual(["target", "new-target"]);
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => !archived)).toHaveLength(4);
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+  } finally {
+    clock.mockRestore();
+    await registry.close();
+  }
+});
+
+it("leaves metadata refresh to the next display when a restore overtakes the shared active read", async () => {
+  const { client, registry } = createOwner();
+  await client.getInitializeResult();
+  const transport = ArchiveCleanupTransport.latest;
+  const restored = Promise.withResolvers<void>();
+  const unsubscribe = registry.onEvent(({ notification }) => {
+    if (notification.method === "thread/unarchived") restored.resolve();
+  });
+  const display = () => registry.listThreads({ backend: "codex", callerReason: "federation-navigation-query" });
+  try {
+    transport.rows = {
+      active: [{ id: "target", cwd: "/fixture/source" }],
+      archived: [{ id: "archived", cwd: "/fixture/old" }],
+    };
+    transport.holdNextListing(false);
+    const workspace = registry.resolveThreadWorkspaceCwd("codex", "target");
+    await transport.whenListing(false);
+    const oldDisplay = display();
+    await flushAsync();
+    transport.emitNotification({ method: "thread/unarchived", params: { threadId: "other-thread" } });
+    await restored.promise;
+
+    transport.releaseListings(false);
+    expect(await workspace).toBe("/fixture/source");
+    expect((await oldDisplay).map(({ id }) => id)).toEqual(["target"]);
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(0);
+
+    expect((await display()).map(({ id }) => id)).toEqual(["target"]);
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+  } finally {
+    unsubscribe();
+    transport.releaseListings();
+    await registry.close();
+  }
+});

@@ -1145,13 +1145,18 @@ export type McpGatewayConversationConsent = {
   approved: boolean;
 };
 
+export type ArchivedMetadataObservation = {
+  cleanupGeneration: number;
+  scheduledGeneration?: number;
+};
+
 export type ThreadListCacheState = {
   archived: boolean;
   backend?: AppServerBackendKind;
   /** Display readers can request a refresh separately when reusing this observation. */
   cacheOnlyArchivedMetadata?: boolean;
-  /** Records the archive fence at which the active provider read succeeded. */
-  archivedMetadataObservation?: { cleanupGeneration?: number };
+  /** Settles at the active provider read, ahead of worker and overlay discovery. */
+  archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;
