@@ -333,7 +333,9 @@ for (const theme of themes) {
       }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
       await queue.getByRole("button", { name: "Prepare 2 for final merge", exact: true }).click();
       await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(2);
-      await prepare.click();
+      // Board, not a second Prepare click, returns from a task view.
+      await queue.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();
+      await expect(prepare).toHaveAttribute("aria-pressed", "false");
 
       // Expand Snoozed / Intake and verify PR #409 appears.
       await snoozedToggle.click();
