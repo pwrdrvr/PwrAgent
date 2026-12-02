@@ -434,6 +434,7 @@ import {
   findSlashCommandTrigger,
   isComposerCompactDraft,
   isComposerCompactSuggestion,
+  normalizeSlashCommandName,
 } from "./composer-slash-commands";
 import {
   forkCommandCompletion,
@@ -1291,18 +1292,16 @@ function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
   backends: BackendSummary[] = [],
 ): SlashCommandSuggestion {
-  const commandName = command.name.startsWith("/")
-    ? command.name.slice(1)
-    : command.name;
+  const commandName = normalizeSlashCommandName(command.name);
   const sourceLabel = command.backend === "codex" && commandName === "goal"
     ? "Codex"
     : command.backend ? formatBackendLabel(command.backend, backends) : "Provider";
   return {
-    id: `provider:${command.backend ?? "unknown"}:${commandName}`,
+    id: `provider:${command.backend ?? "unknown"}:${command.name}`,
     label: `/${commandName}`,
     insertText: `/${commandName}`,
     description: command.description ?? "Provider command",
-    aliases: command.aliases,
+    aliases: command.aliases?.map(normalizeSlashCommandName),
     skill: command.skill,
     ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
     source: "provider",
@@ -1312,15 +1311,13 @@ function providerCommandToSlashSuggestion(
 
 function slashCommandMatchesText(
   command: SlashCommandSuggestion,
-  text: string,
+  normalizedText: string,
+  match: "exact" | "prefix",
 ): boolean {
-  const normalizedText = text.toLowerCase();
-  return (
-    command.label.toLowerCase() === normalizedText ||
-    (command.aliases ?? []).some(
-      (alias) => `/${alias}`.toLowerCase() === normalizedText,
-    )
-  );
+  const matches = (name: string): boolean => match === "exact"
+    ? name.toLowerCase() === normalizedText
+    : name.toLowerCase().startsWith(normalizedText);
+  return matches(command.label) || (command.aliases ?? []).some((alias) => matches(`/${alias}`));
 }
 
 const REVIEW_TARGET_OPTIONS: Array<{
@@ -3629,8 +3626,8 @@ function useComposerController(props: ComposerProps) {
     setComposerSelectionRequest,
     activeSkillIndex,
     setActiveSkillIndex,
-    activeSlashIndex,
-    setActiveSlashIndex,
+    selectedSlashId,
+    setSelectedSlashId,
     activeDirectoryRefIndex,
     setActiveDirectoryRefIndex,
     dismissedAutocompleteKey,
@@ -4104,7 +4101,7 @@ function useComposerController(props: ComposerProps) {
       index: number;
     }>();
     const [activeSkillIndex, setActiveSkillIndex] = useState(0);
-    const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+    const [selectedSlashId, setSelectedSlashId] = useState<string>();
     const [activeDirectoryRefIndex, setActiveDirectoryRefIndex] = useState(0);
     const [dismissedAutocompleteKey, setDismissedAutocompleteKey] = useState<string>();
 
@@ -4385,8 +4382,8 @@ function useComposerController(props: ComposerProps) {
       setComposerSelectionRequest,
       activeSkillIndex,
       setActiveSkillIndex,
-      activeSlashIndex,
-      setActiveSlashIndex,
+      selectedSlashId,
+      setSelectedSlashId,
       activeDirectoryRefIndex,
       setActiveDirectoryRefIndex,
       dismissedAutocompleteKey,
@@ -6341,17 +6338,26 @@ function useComposerController(props: ComposerProps) {
       return [];
     }
 
-    const typed = `/${slashTrigger.query}`.toLowerCase();
     const query = slashTrigger.query.toLowerCase();
-    return slashCommandSuggestions.filter((command) => {
-      const aliases = command.aliases ?? [];
-      return (
-        command.label.toLowerCase().startsWith(typed) ||
-        aliases.some((alias) => `/${alias}`.toLowerCase().startsWith(typed)) ||
-        command.description.toLowerCase().includes(query)
-      );
-    });
+    const typed = `/${query}`;
+    const exact: SlashCommandSuggestion[] = [];
+    const prefixes: SlashCommandSuggestion[] = [];
+    const descriptions: SlashCommandSuggestion[] = [];
+    for (const command of slashCommandSuggestions) {
+      if (slashCommandMatchesText(command, typed, "exact")) {
+        exact.push(command);
+      } else if (slashCommandMatchesText(command, typed, "prefix")) {
+        prefixes.push(command);
+      } else if (command.description.toLowerCase().includes(query)) {
+        descriptions.push(command);
+      }
+    }
+    return [...exact, ...prefixes, ...descriptions];
   }, [slashCommandSuggestions, slashTrigger?.query]);
+  const selectedSlashIndex = selectedSlashId === undefined
+    ? -1
+    : filteredSlashCommands.findIndex((command) => command.id === selectedSlashId);
+  const activeSlashIndex = Math.max(0, selectedSlashIndex);
   const filteredDirectoryRefs = useMemo(() => {
     if (!directoryRefTrigger) {
       return [];
@@ -7087,7 +7093,7 @@ function useComposerController(props: ComposerProps) {
   }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
 
   useEffect(() => {
-    setActiveSlashIndex(0);
+    setSelectedSlashId(undefined);
   }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
 
   useEffect(() => {
@@ -8344,7 +8350,7 @@ function useComposerController(props: ComposerProps) {
     updateVisibleDraft("/review");
     setDismissedAutocompleteKey(autocompleteKey);
     setActiveSkillIndex(0);
-    setActiveSlashIndex(0);
+    setSelectedSlashId(undefined);
     setSendError(undefined);
   };
 
@@ -10941,7 +10947,7 @@ function useComposerController(props: ComposerProps) {
     flushSync(() => {
       setSkillTokens(nextSkillTokens);
       setDraft(nextDraft);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setDismissedAutocompleteKey(
         lingeringTrigger
           ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
@@ -13101,7 +13107,23 @@ function useComposerController(props: ComposerProps) {
       (toNewWorktree &&
         localHandoffStrategy === "fresh-from-base" && !freshBaseRef.trim());
 
-    const commitActiveAutocomplete = (): void => {
+    const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
+      if (runOpensReviewPanel(command)) {
+        return enterReviewComposer;
+      }
+      if (isComposerCompactSuggestion(command, compactCommand)) {
+        return submitCompactThread;
+      }
+      if (command.id === "codex-mcp") {
+        return () => showMcpInventory("toolsAndAuthOnly");
+      }
+      if (command.id === "codex-mcp-verbose") {
+        return () => showMcpInventory("full");
+      }
+      return undefined;
+    };
+
+    const commitActiveAutocomplete = (key: string): void => {
       if (autocompleteKind === "skills") {
         const active = filteredSkills[activeSkillIndex] ?? filteredSkills[0];
         if (active) applySkill(active);
@@ -13146,62 +13168,20 @@ function useComposerController(props: ComposerProps) {
         return;
       }
 
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      const exactSlashCommand = currentSlashText
-        ? filteredSlashCommands.find((command) =>
-            slashCommandMatchesText(command, currentSlashText)
-          )
-        : undefined;
-      applySlashCommand(
-        exactSlashCommand ??
-          filteredSlashCommands[activeSlashIndex] ??
-          filteredSlashCommands[0]!
-      );
-    };
-
-    const runSlashCommand = (command: SlashCommandSuggestion): boolean => {
-      if (runOpensReviewPanel(command)) {
-        enterReviewComposer();
-        return true;
+      const command = filteredSlashCommands[activeSlashIndex];
+      if (!command) return;
+      const action = key === "Enter" ? immediateSlashAction(command) : undefined;
+      if (action) {
+        // A description hit is visible for discovery. Running it requires a
+        // name or alias prefix, or an explicit choice in this listbox.
+        const typedNamePrefix = slashTrigger?.query
+          && slashCommandMatchesText(command, `/${slashTrigger.query.toLowerCase()}`, "prefix");
+        if (selectedSlashIndex >= 0 || typedNamePrefix) {
+          void action();
+        }
+        return;
       }
-
-      if (isComposerCompactSuggestion(command, compactCommand)) {
-        void submitCompactThread();
-        return true;
-      }
-
-      if (command.id === "codex-mcp") {
-        showMcpInventory("toolsAndAuthOnly");
-        return true;
-      }
-
-      if (command.id === "codex-mcp-verbose") {
-        showMcpInventory("full");
-        return true;
-      }
-
-      return false;
-    };
-
-    const getActiveSlashCommand = (): SlashCommandSuggestion | undefined => {
-      if (autocompleteKind !== "slash") {
-        return undefined;
-      }
-
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      return (
-        (currentSlashText
-          ? filteredSlashCommands.find((candidate) =>
-              slashCommandMatchesText(candidate, currentSlashText)
-            )
-          : undefined) ??
-        filteredSlashCommands[activeSlashIndex] ??
-        filteredSlashCommands[0]
-      );
+      applySlashCommand(command);
     };
 
     const restoreDeletedSkillToken = (
@@ -13237,7 +13217,7 @@ function useComposerController(props: ComposerProps) {
       }
       setDismissedAutocompleteKey(autocompleteKey);
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
       clearHashReferenceSelection();
       emojiAutocomplete.setActiveIndex(0);
@@ -13283,7 +13263,7 @@ function useComposerController(props: ComposerProps) {
         } else if (autocompleteKind === "hash-references") {
           selectHashReferenceOption(updater(activeHashReferenceIndex));
         } else {
-          setActiveSlashIndex(updater);
+          setSelectedSlashId(filteredSlashCommands[updater(activeSlashIndex)]?.id);
         }
       };
 
@@ -13343,17 +13323,7 @@ function useComposerController(props: ComposerProps) {
           return;
         }
         event.preventDefault();
-        const slashCommand =
-          event.key === "Enter" && autocompleteKind === "slash"
-            ? getActiveSlashCommand()
-            : undefined;
-        if (
-          slashCommand &&
-          runSlashCommand(slashCommand)
-        ) {
-          return;
-        }
-        commitActiveAutocomplete();
+        commitActiveAutocomplete(event.key);
       }
     };
 
@@ -13474,7 +13444,7 @@ function useComposerController(props: ComposerProps) {
     };
     const handleComposerClick = (): void => {
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
       emojiAutocomplete.setActiveIndex(0);
     };
@@ -15316,7 +15286,7 @@ function useComposerController(props: ComposerProps) {
                 applySlashCommand(command);
               }}
               onFocus={() => {
-                setActiveSlashIndex(index);
+                setSelectedSlashId(command.id);
               }}
               onKeyDown={handleAutocompleteKeyDown}
             >
