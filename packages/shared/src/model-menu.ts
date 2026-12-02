@@ -106,6 +106,11 @@ export function findModelOption<T extends { id: string; defaultContextVariant?: 
   if (id === modelContextBaseId(id)) {
     const defaultVariant = sameModel.find((option) => option.defaultContextVariant);
     if (defaultVariant) return defaultVariant;
+  } else {
+    // `X[1M]` asked for 1M and `X[200K]` for 200k, whatever the pair's order.
+    const oneMillion = isOneMillionModelId(id);
+    const sameWindow = sameModel.find((option) => isOneMillionModelId(option.id) === oneMillion);
+    if (sameWindow) return sameWindow;
   }
   return sameModel[0];
 }

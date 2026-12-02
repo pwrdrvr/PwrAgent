@@ -346,4 +346,30 @@ describe("ModelSettingsPicker Recent tab", () => {
     expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
     expect(within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" })).toHaveAttribute("aria-selected", "false");
   });
+
+  // The automation editor lists a saved id its catalog lacks as a leading row
+  // and names it in the pill; the list must check that row, not a guess.
+  it("checks a leading row that names the saved id over the pair it would resolve to", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{
+          value: "claude-opus-5-5",
+          label: "claude-opus-5-5 (not in this provider's catalog)",
+          kind: "claude",
+          models,
+          leadingOptions: [{ label: "claude-opus-5-5 (not in this provider's catalog)", value: "claude-opus-5-5" }],
+          onChange: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "claude-opus-5-5 (not in this provider's catalog)" }))
+      .toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "false");
+  });
 });

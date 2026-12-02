@@ -846,8 +846,10 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   const groups = menu.providerGroups.map((group) => ({ label: group.label, choices: toModelChoices(group.models, toChoice) }));
   const otherLabel = modelMenuOtherLabel(model.kind);
   // A saved bare Claude id runs the Default context window, so it selects
-  // that window's chip of its 200k / 1M pair.
-  const value = findModelOption(model.models, model.value)?.id ?? model.value;
+  // that window's chip of its 200k / 1M pair, unless a leading row names it.
+  const value = leading.some((choice) => choice.value === model.value)
+    ? model.value
+    : findModelOption(model.models, model.value)?.id ?? model.value;
   const onPick = (value: string) => {
     if (!model.disabled) model.onChange(value);
   };
