@@ -186,6 +186,7 @@ import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TranscriptReviewActionContext } from "./TranscriptReviewActionContext";
 import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
@@ -2225,6 +2226,7 @@ export function ThreadView(props: ThreadViewProps) {
     handleAnswerAsyncQuestions,
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
     handleReviewSetupChange,
     handleReviewRequestHandled,
@@ -3590,6 +3592,9 @@ export function ThreadView(props: ThreadViewProps) {
                   : undefined
               }
             >
+            <TranscriptReviewActionContext.Provider
+              value={selectedThread && !selectedThread.lock ? runReviewAgain : undefined}
+            >
             <TranscriptList
               entries={visibleTranscriptEntries}
               prContextThread={selectedThread}
@@ -3700,6 +3705,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </TranscriptReviewActionContext.Provider>
             </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
               <TranscriptError desktopApi={props.desktopApi} text={pendingRequestError} />
@@ -4913,6 +4919,18 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  // A review that could not run opens the same panel on the selected thread,
+  // with no card to resolve once the new review starts.
+  const runReviewAgain = useEventCallback((request: { pullRequest?: string }) => {
+    if (!selectedThread || selectedThread.lock) return;
+    setTodoReviewRequest({
+      id: ++todoReviewRequestId.current,
+      threadId: selectedThread.id,
+      backend: selectedThread.source,
+      ...(selectedThread.federation ? { federationTarget: selectedThread.federation.ref.target } : {}),
+      ...(request.pullRequest ? { pullRequest: request.pullRequest } : {}),
+    });
+  });
   useEffect(() => {
     if (!selectedThread?.lock) return;
     setTodoReviewRequest((current) => (
@@ -4954,7 +4972,13 @@ function useThreadQuestionReplies(
     if (!pending || threadTodoThreadKey(pending.todo) !== threadKey) return;
     pendingReviewTodos.current.delete(requestId);
     // The original owner's acceptance can arrive after navigation changes.
-    void props.threadTodos?.resolve(pending.todo, "done", undefined, pending.options).catch(
+    // A review card run again is replaced by the new review, not handled.
+    void props.threadTodos?.resolve(
+      pending.todo,
+      pending.todo.reviewId ? "dismissed" : "done",
+      undefined,
+      pending.options,
+    ).catch(
       (error: unknown) => setPendingRequestError(String(error)),
     );
   });
@@ -5065,6 +5089,7 @@ function useThreadQuestionReplies(
     handleAnswerAsyncQuestions,
     todoReviewRequest,
     startTodoReview,
+    runReviewAgain,
     todoReviewSetup,
     handleReviewSetupChange,
     handleReviewRequestHandled,

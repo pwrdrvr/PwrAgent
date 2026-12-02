@@ -905,6 +905,29 @@ describe("PR review and merge offers", () => {
     }
   });
 
+  it("never counts a review that could not run as covering the head, even once dismissed", async () => {
+    const harness = createHarness();
+    const refusal = async () => await harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY);
+    try {
+      const { world } = harness;
+      world.ci = "passing";
+      await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      const blocked = recordReview(world, 0);
+      const entry = world.reviews.find(({ review }) => review.id === blocked.id)!;
+      entry.review = {
+        ...blocked,
+        couldNotRun: { reason: "sandbox", explanation: "git diff was blocked by the sandbox." },
+        status: "dismissed",
+        resolution: { note: "Dismissed.", actor: "user", at: world.clock },
+      };
+      await reviewChanged(harness, entry.review);
+      expect(await refusal()).toContain("has no review covering its head");
+      expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
+    } finally {
+      harness.close();
+    }
+  });
+
   it("withdraws a merge card when a newer review opens findings while CI is failing", async () => {
     const harness = createHarness();
     try {

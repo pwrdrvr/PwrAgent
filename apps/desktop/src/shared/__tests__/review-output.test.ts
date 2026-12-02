@@ -2,8 +2,12 @@ import type { AppServerReviewOutput } from "@pwragent/shared/contracts/normalize
 import { describe, expect, it } from "vitest";
 import {
   formatReviewOutputText,
+  parseReviewCouldNotRunText,
   REVIEW_OUTPUT_INSTRUCTIONS,
+  REVIEW_OUTPUT_TOOL_INSTRUCTIONS,
+  reviewCouldNotRunReasonLabel,
   reviewEntryFindings,
+  reviewFieldsFromItem,
   reviewFindingTag,
   withoutRedundantPriorityTag,
 } from "../review-output";
@@ -143,5 +147,50 @@ describe("REVIEW_OUTPUT_INSTRUCTIONS", () => {
     expect(REVIEW_OUTPUT_INSTRUCTIONS).toMatch(/2 \(P2\):/);
     expect(REVIEW_OUTPUT_INSTRUCTIONS).toMatch(/3 \(P3\):/);
     expect(REVIEW_OUTPUT_INSTRUCTIONS).toContain("Put the numeric priority in the priority field");
+  });
+});
+
+describe("parseReviewCouldNotRunText", () => {
+  it("reads a could-not-run report from the final text, after prose or in a fence", () => {
+    expect(parseReviewCouldNotRunText(
+      'The sandbox stopped me.\n```json\n{"status":"could_not_run","reason":"sandbox","explanation":" git diff was blocked. "}\n```',
+    )).toEqual({ reason: "sandbox", explanation: "git diff was blocked." });
+  });
+
+  it("files an unknown reason under other, and needs an explanation", () => {
+    expect(parseReviewCouldNotRunText('{"status":"could_not_run","reason":"tired","explanation":"No network."}'))
+      .toEqual({ reason: "other", explanation: "No network." });
+    expect(parseReviewCouldNotRunText('{"status":"could_not_run","reason":"sandbox","explanation":"  "}'))
+      .toBeUndefined();
+  });
+
+  it("ignores reviews and objects that do not say could_not_run", () => {
+    expect(parseReviewCouldNotRunText(JSON.stringify({
+      findings: [], overall_correctness: "patch is correct", overall_explanation: "Fine.",
+    }))).toBeUndefined();
+    expect(parseReviewCouldNotRunText('{"status":"completed","explanation":"Done."}')).toBeUndefined();
+    expect(parseReviewCouldNotRunText("No JSON here.")).toBeUndefined();
+    expect(parseReviewCouldNotRunText(undefined)).toBeUndefined();
+  });
+});
+
+describe("could-not-run review items", () => {
+  it("restores the report from a published item, including a reply with no verdict", () => {
+    const couldNotRun = { reason: "no_verdict", explanation: "I could not read the diff." };
+    expect(reviewFieldsFromItem({ data: { couldNotRun } }, "Review could not run: I could not read the diff."))
+      .toEqual({ review: "Review could not run: I could not read the diff.", couldNotRun });
+  });
+
+  it("names each reason for the card", () => {
+    expect(reviewCouldNotRunReasonLabel("sandbox")).toBe("Blocked by sandbox");
+    expect(reviewCouldNotRunReasonLabel("no_verdict")).toBe("No verdict");
+  });
+
+  it("tells reviewers to report a review they cannot run instead of answering in prose", () => {
+    expect(REVIEW_OUTPUT_INSTRUCTIONS).toContain('"status":"could_not_run"');
+    expect(REVIEW_OUTPUT_TOOL_INSTRUCTIONS).toContain('status: "could_not_run"');
+    for (const reason of ["access_denied", "sandbox", "missing_context", "other"]) {
+      expect(REVIEW_OUTPUT_TOOL_INSTRUCTIONS).toContain(reason);
+    }
   });
 });

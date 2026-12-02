@@ -212,6 +212,23 @@ describe("persistent thread reviews", () => {
     expect(completedThreadReview({ backend: "codex", notification: { method: "item/completed", params: { threadId: THREAD.threadId, turnId: "turn", item: { id: "started", type: "enteredReviewMode" } } } })).toBeUndefined();
   });
 
+  it("keeps a review that could not run open, with its reason, until it is run again or dismissed", () => {
+    const couldNotRun = { reason: "access_denied" as const, explanation: "PwrAgent declined the git approval." };
+    const entry: AppServerThreadReviewEntry = {
+      type: "review", id: "blocked", createdAt: clock, review: `Review could not run: ${couldNotRun.explanation}`,
+      couldNotRun, pinnedBranchReview: { verdict: "inconclusive" },
+    } as AppServerThreadReviewEntry;
+    const review = service.importEntry(THREAD, entry, "live")!;
+    expect(review).toMatchObject({ status: "open", couldNotRun, items: [] });
+    expect(review.resolution).toBeUndefined();
+    expect(threadReviewTodo(review)).toMatchObject({
+      status: "open", title: "Review could not run", detail: couldNotRun.explanation,
+    });
+    expect(service.list(THREAD).map((open) => open.id)).toEqual([review.id]);
+    // A replayed artifact finds the open record and leaves it alone.
+    expect(service.importEntry(THREAD, entry)).toEqual(review);
+  });
+
   it("does not track an interrupted review that left an empty artifact", () => {
     expect(service.importEntry(THREAD, { type: "review", id: "interrupted", review: "  " }, "live")).toBeUndefined();
     expect(service.list({ ...THREAD, status: "all" })).toEqual([]);

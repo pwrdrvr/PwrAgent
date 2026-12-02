@@ -1,9 +1,12 @@
 import { recoverReviewFindings, validReviewLocation } from "./review-finding-recovery";
-import type {
-  AppServerReviewOutput,
-  AppServerReviewFinding,
-  AppServerThreadReviewEntry,
-} from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  REVIEW_COULD_NOT_RUN_REASONS,
+  type AppServerReviewCouldNotRun,
+  type AppServerReviewCouldNotRunReason,
+  type AppServerReviewOutput,
+  type AppServerReviewFinding,
+  type AppServerThreadReviewEntry,
+} from "./contracts/normalized-app-server";
 
 /**
  * Exiting review mode is not proof that a review completed. Codex emits its
@@ -47,6 +50,9 @@ const REVIEW_OUTPUT_RUBRIC_LINES = [
 const EXPLICIT_REVIEW_FINDING_FIELDS =
   "Each explicit finding must contain title, body, confidence_score (0 to 1, reflecting certainty that the issue is real and verified in the code), priority (integer 0-3), and code_location with absolute_file_path plus line_range.start/end. Put the numeric priority in the priority field and leave the [P0]-[P3] tag out of the title.";
 
+const REVIEW_COULD_NOT_RUN_REASON_TEXT =
+  `reason is one of ${REVIEW_COULD_NOT_RUN_REASONS.map((reason) => `"${reason}"`).join(", ")}: access_denied when a permission or approval was refused, sandbox when the sandbox blocked a command or file you needed, missing_context when the diff, branch, or files to review were not available, other for anything else. explanation says in one or two sentences what blocked you, naming the command or path.`;
+
 /**
  * The structured review contract a PwrAgent Sub Agent child answers in when no
  * managed review tool is attached. Main parses the child's reply into the
@@ -58,6 +64,9 @@ export const REVIEW_OUTPUT_INSTRUCTIONS = [
   EXPLICIT_REVIEW_FINDING_FIELDS,
   ...REVIEW_OUTPUT_RUBRIC_LINES,
   "Do not wrap the JSON in Markdown fences and do not include prose outside it.",
+  "If access, the sandbox, or missing context stops you from reviewing the change, do not describe the problem in prose and do not guess a verdict. Return this JSON object instead:",
+  '{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked by the sandbox."}',
+  REVIEW_COULD_NOT_RUN_REASON_TEXT,
 ].join("\n");
 
 /**
@@ -74,6 +83,9 @@ export const REVIEW_OUTPUT_TOOL_INSTRUCTIONS = [
   EXPLICIT_REVIEW_FINDING_FIELDS,
   ...REVIEW_OUTPUT_RUBRIC_LINES,
   "After `submit_review_output` succeeds, end your turn with a brief one-sentence confirmation rather than repeating the JSON in plain text.",
+  "If access, the sandbox, or missing context stops you from reviewing the change, do not describe the problem in prose and do not guess a verdict. Call `submit_review_output` with `status: \"could_not_run\"` instead:",
+  '{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked by the sandbox."}',
+  REVIEW_COULD_NOT_RUN_REASON_TEXT,
 ].join("\n");
 
 /**
@@ -179,6 +191,54 @@ export function normalizeReviewOutputRecord(
   };
 }
 
+/**
+ * Reads a reviewer's report that it could not review. Requires
+ * `status: "could_not_run"` and a non-empty explanation; a reason PwrAgent
+ * does not know becomes `other` rather than discarding the report.
+ */
+export function normalizeReviewCouldNotRunRecord(value: unknown): AppServerReviewCouldNotRun | undefined {
+  const record = asRecord(value);
+  if (record?.status !== "could_not_run") return undefined;
+  const explanation = typeof record.explanation === "string" ? record.explanation.trim() : "";
+  if (!explanation) return undefined;
+  return { reason: readCouldNotRunReason(record.reason), explanation };
+}
+
+function readCouldNotRunReason(value: unknown): AppServerReviewCouldNotRunReason {
+  return (REVIEW_COULD_NOT_RUN_REASONS as readonly unknown[]).includes(value)
+    ? value as AppServerReviewCouldNotRunReason
+    : "other";
+}
+
+/** Reads the published `couldNotRun` field back from an item or entry. */
+export function readReviewCouldNotRun(value: unknown): AppServerReviewCouldNotRun | undefined {
+  const record = asRecord(value);
+  const explanation = typeof record?.explanation === "string" ? record.explanation.trim() : "";
+  if (!record || !explanation) return undefined;
+  return { reason: record.reason === "no_verdict" ? "no_verdict" : readCouldNotRunReason(record.reason), explanation };
+}
+
+const COULD_NOT_RUN_OBJECT_START = /\{\s*"(?:status|reason|explanation)"\s*:/;
+
+/** Finds a could-not-run report in a reviewer's final text, fenced or not. */
+export function parseReviewCouldNotRunText(text: string | undefined): AppServerReviewCouldNotRun | undefined {
+  const start = text ? COULD_NOT_RUN_OBJECT_START.exec(text) : undefined;
+  if (!text || !start) return undefined;
+  return normalizeReviewCouldNotRunRecord(readReviewArtifactObject(text.slice(start.index)));
+}
+
+const COULD_NOT_RUN_REASON_LABELS: Record<AppServerReviewCouldNotRunReason, string> = {
+  access_denied: "Access denied",
+  sandbox: "Blocked by sandbox",
+  missing_context: "Missing context",
+  other: "Blocked",
+  no_verdict: "No verdict",
+};
+
+export function reviewCouldNotRunReasonLabel(reason: AppServerReviewCouldNotRunReason): string {
+  return COULD_NOT_RUN_REASON_LABELS[reason] ?? COULD_NOT_RUN_REASON_LABELS.other;
+}
+
 /** The provider and older snapshots use both field spellings and locations. */
 export function reviewOutputFromItem(item: Record<string, unknown>): unknown {
   const data = asRecord(item.data);
@@ -188,7 +248,9 @@ export function reviewOutputFromItem(item: Record<string, unknown>): unknown {
 /** Preserve damaged provider objects as evidence for the text recovery path. */
 export function reviewFieldsFromItem(
   item: Record<string, unknown>, text: string,
-): Pick<AppServerThreadReviewEntry, "review" | "output"> {
+): Pick<AppServerThreadReviewEntry, "review" | "output" | "couldNotRun"> {
+  const couldNotRun = readReviewCouldNotRun(asRecord(item.data)?.couldNotRun);
+  if (couldNotRun) return { review: text || couldNotRun.explanation, couldNotRun };
   const raw = reviewOutputFromItem(item);
   if (raw == null) return { review: text };
   const output = normalizeReviewOutputRecord(raw);

@@ -369,6 +369,28 @@ describe("ManagedReviewCandidateLedger model properties", () => {
     },
   );
 
+  it("records a could-not-run report in place of a verdict and rejects an incomplete one", () => {
+    const ledger = new ManagedReviewCandidateLedger();
+    const turn = { backend: "acp:antigravity", threadId: "review", turnId: "turn" } as const;
+    expect(ledger.submitOutput(turn, { status: "could_not_run", reason: "no_verdict", explanation: "Blocked." }))
+      .toMatchObject({ ok: false, code: "invalid_arguments", message: expect.stringContaining("reason") });
+    expect(ledger.submitOutput(turn, { status: "could_not_run", reason: "sandbox", explanation: "  " }))
+      .toMatchObject({ ok: false, code: "invalid_arguments", message: expect.stringContaining("explanation") });
+    expect(ledger.submitOutput(turn, { status: "skipped" } as never))
+      .toMatchObject({ ok: false, code: "invalid_arguments", message: expect.stringContaining("status") });
+    expect(ledger.submittedCouldNotRun(turn)).toBeUndefined();
+
+    expect(ledger.submitOutput(turn, {
+      findings: [], overall_correctness: "patch is correct", overall_explanation: "Looked fine.",
+    })).toMatchObject({ ok: true });
+    expect(ledger.submitOutput(turn, {
+      status: "could_not_run", reason: "sandbox", explanation: " git diff was blocked. ",
+    })).toMatchObject({ ok: true });
+    expect(ledger.submittedCouldNotRun(turn)).toEqual({ reason: "sandbox", explanation: "git diff was blocked." });
+    // The report replaces the verdict submitted before it.
+    expect(ledger.submittedOutput(turn)).toBeUndefined();
+  });
+
   it("enforces field validation, bounding, and per-turn capacity limits without mutating state", () => {
     const ledger = new ManagedReviewCandidateLedger();
     const turn: ManagedReviewCandidateTurnKey = {
