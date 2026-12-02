@@ -242,10 +242,14 @@ export function useFactoryFederationTodos(params: {
   const mergedDisconnectedIds = useMemo(() => {
     const set = new Set(snapshot.disconnectedInstanceIds);
     for (const [id, info] of peerDirectory.statusMap) {
-      if (!info.connected) set.add(id);
+      // Do not re-mark a peer disconnected from stale health when the latest
+      // to-do snapshot already received live cards from that peer.
+      if (!info.connected && !(snapshot.cardsByOwner.has(id) && !snapshot.disconnectedInstanceIds.has(id))) {
+        set.add(id);
+      }
     }
     return set;
-  }, [peerDirectory.statusMap, snapshot.disconnectedInstanceIds]);
+  }, [peerDirectory.statusMap, snapshot.cardsByOwner, snapshot.disconnectedInstanceIds]);
 
   const sharedTodos = useMemo<SharedFactoryTodos>(
     () => ({

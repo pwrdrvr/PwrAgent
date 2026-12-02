@@ -21,15 +21,40 @@ function threadOptionLabel(thread: NavigationThreadSummary, hostLabel?: string, 
   return offline ? `${base} · ${hostLabel} (offline)` : `${base} · ${hostLabel}`;
 }
 
+interface SidebarThreadCandidate {
+  option: PreparationThreadOption;
+  running: boolean;
+  offline: boolean;
+  isRemote: boolean;
+  projectKey?: string;
+}
+
+function compareSidebarCandidates(left: SidebarThreadCandidate, right: SidebarThreadCandidate): number {
+  const rank = (entry: SidebarThreadCandidate) => (entry.offline ? 2 : entry.running ? 1 : 0);
+  const diff = rank(left) - rank(right);
+  if (diff !== 0) return diff;
+  const remoteDiff = (left.isRemote ? 1 : 0) - (right.isRemote ? 1 : 0);
+  if (remoteDiff !== 0) return remoteDiff;
+  return 0;
+}
+
+function sidebarTargetLabel(candidate: SidebarThreadCandidate): string {
+  const host = candidate.option.hostLabel;
+  if (!host) return candidate.running ? "Agent running" : "Existing thread";
+  if (candidate.offline) return `Offline · ${host}`;
+  return candidate.running ? `Running on ${host}` : `Existing thread · ${host}`;
+}
+
 export function sidebarPreparationItems(threads: readonly NavigationThreadSummary[], prUrl?: string) {
   const filterKey = prUrl ? (normalizeFactoryPrUrl(prUrl) ?? prUrl.toLowerCase()) : undefined;
-  const byPr = new Map<string, { item: PreparationItem; options: PreparationThreadOption[]; seenThreads: Set<string> }>();
+  const byPr = new Map<string, { item: PreparationItem; candidates: SidebarThreadCandidate[]; seenThreads: Set<string> }>();
   for (const thread of threads) {
     if (thread.lock || !isAppServerBackendKind(thread.source)) continue;
     const remoteRef = thread.federation?.ref;
     const federationTarget = remoteRef?.target.scope === "remote" ? remoteRef.target : undefined;
     const hostLabel = federationTarget ? (thread.federation?.instanceLabel?.trim() || federationTarget.instanceId) : undefined;
     const offline = Boolean(federationTarget && thread.federation?.peerStatus && thread.federation.peerStatus !== "connected");
+    const running = !offline && thread.threadStatus === "active";
     for (const pr of thread.prs ?? []) {
       if (!canPrepareAttachedPr(pr)) continue;
       const key = normalizeFactoryPrUrl(pr.url) ?? pr.url.toLowerCase();
@@ -47,43 +72,48 @@ export function sidebarPreparationItems(threads: readonly NavigationThreadSummar
         ...(hostLabel ? { hostLabel } : {}),
         ...(offline ? { offline: true } : {}),
       };
+      const candidate: SidebarThreadCandidate = {
+        option,
+        running,
+        offline,
+        isRemote: Boolean(federationTarget),
+        projectKey: attachedPrProjectKey(thread, pr),
+      };
       const existing = byPr.get(key);
       if (existing) {
         if (!existing.seenThreads.has(threadRef)) {
           existing.seenThreads.add(threadRef);
-          existing.options.push(option);
-          const onlineOptions = existing.options.filter((candidate) => !candidate.offline);
-          if (onlineOptions.length > 0) {
-            existing.item.target = onlineOptions[0]!.target;
-            existing.item.reason = undefined;
-            existing.item.hostLabel = onlineOptions[0]!.hostLabel;
-            existing.item.targetLabel = onlineOptions[0]!.hostLabel
-              ? `Existing thread · ${onlineOptions[0]!.hostLabel}`
-              : "Existing thread";
-            existing.item.threadOptions = onlineOptions.length > 1 ? onlineOptions : undefined;
-          }
+          existing.candidates.push(candidate);
         }
         continue;
       }
-      const running = !offline && thread.threadStatus === "active";
       byPr.set(key, {
         item: {
-          projectKey: attachedPrProjectKey(thread, pr),
+          projectKey: candidate.projectKey,
           key,
           revisionKey: key,
           pr: { number: pr.number, url: pr.url, title: `${pr.org}/${pr.repo} · ${pr.title ?? thread.title}` },
-          ...(offline ? { reason: `${hostLabel ?? "Remote peer"} is offline` } : { target }),
-          ...(hostLabel ? { hostLabel } : {}),
-          targetLabel: hostLabel
-            ? (offline ? `Offline · ${hostLabel}` : running ? `Running on ${hostLabel}` : `Existing thread · ${hostLabel}`)
-            : "Existing thread",
         },
-        options: [option],
+        candidates: [candidate],
         seenThreads: new Set([threadRef]),
       });
     }
   }
-  return [...byPr.values()].map(({ item }) => item);
+  return [...byPr.values()].map(({ item, candidates }) => {
+    const ordered = [...candidates].sort(compareSidebarCandidates);
+    const online = ordered.filter((entry) => !entry.offline);
+    const primary = online[0] ?? ordered[0]!;
+    return {
+      ...item,
+      projectKey: primary.projectKey,
+      ...(primary.offline
+        ? { reason: `${primary.option.hostLabel ?? "Remote peer"} is offline` }
+        : { target: primary.option.target }),
+      ...(primary.option.hostLabel ? { hostLabel: primary.option.hostLabel } : {}),
+      targetLabel: sidebarTargetLabel(primary),
+      ...(online.length > 1 ? { threadOptions: online.map((entry) => entry.option) } : {}),
+    };
+  });
 }
 
 export function sidebarPrepareMenuSection(

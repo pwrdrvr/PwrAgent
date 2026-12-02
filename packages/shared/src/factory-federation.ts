@@ -11,13 +11,23 @@ const GITLAB_MR_URL = /^https:\/\/([^/\s?#]+)\/([^/\s?#]+(?:\/[^/\s?#]+)+)\/-\/m
  */
 export function normalizeCanonicalRepositoryKey(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
-  const trimmed = value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").replace(/\.git$/i, "");
-  if (!trimmed || /\s/.test(trimmed)) return undefined;
-  const parts = trimmed.split("/").filter(Boolean);
+  let normalized = value.trim();
+  if (!normalized || /\s/.test(normalized)) return undefined;
+  // Normalize standard URL schemes (`https://`, `http://`, `ssh://`, `git://`)
+  // and SCP-style SSH remotes (`git@github.com:org/repo.git`).
+  normalized = normalized.replace(/^(?:https?|ssh|git):\/\//i, "");
+  const scpMatch = /^(?:[^/@:]+@)?([^/:]+):([^/].*)$/.exec(normalized);
+  if (scpMatch) {
+    normalized = `${scpMatch[1]}/${scpMatch[2]}`;
+  } else {
+    normalized = normalized.replace(/^[^/@]+@/, "");
+  }
+  normalized = normalized.replace(/\/+$/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+  const parts = normalized.split("/").filter(Boolean);
   if (parts.length < 3) return undefined;
-  const host = parts[0]!;
+  const host = parts[0]!.replace(/:\d+$/, "");
   if (!host.includes(".") && host.toLowerCase() !== "localhost") return undefined;
-  return parts.join("/").toLowerCase();
+  return [host, ...parts.slice(1)].join("/").toLowerCase();
 }
 
 /** Canonical `host/owner/repo` key for a GitHub (or compatible forge) repository. */

@@ -204,6 +204,10 @@ export class FederatedThreadTodoService {
           return remoteResponse.todos;
         } catch (error) {
           const failure = expectedNavigationReadFailure(error);
+          if (failure?.code === "navigation_busy") {
+            busyThreads.push({ federationTarget: peerTarget, backend: "codex", threadId: "*" });
+            return [];
+          }
           if (failure?.code === "FEDERATION_PEER_UNAVAILABLE") {
             unavailableInstances.set(peer.instanceId, {
               instanceId: peer.instanceId,
@@ -254,11 +258,16 @@ export class FederatedThreadTodoService {
     }));
     const seenIds = new Set<string>();
     const combined: ThreadTodo[] = [];
-    for (const todo of [...listed.todos, ...peerTodos.flat(), ...remote.flat()]) {
-      if (seenIds.has(todo.id)) continue;
-      seenIds.add(todo.id);
-      combined.push(todo);
-    }
+    const appendUnique = (items: readonly ThreadTodo[]) => {
+      for (const todo of items) {
+        if (seenIds.has(todo.id)) continue;
+        seenIds.add(todo.id);
+        combined.push(todo);
+      }
+    };
+    appendUnique(listed.todos);
+    for (const bucket of peerTodos) appendUnique(bucket);
+    for (const bucket of remote) appendUnique(bucket);
     combined.sort((a, b) => b.createdAt - a.createdAt);
     return {
       ...listed,

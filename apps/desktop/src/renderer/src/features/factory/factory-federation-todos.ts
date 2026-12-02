@@ -81,6 +81,17 @@ export function reconcileFederatedTodoSnapshot(
   const peerLabels = new Map(state.peerLabels);
   const disconnected = new Set<string>();
   const busyOwners = new Set<string>();
+  const incomingByOwner = new Map<string, ThreadTodo[]>();
+
+  for (const card of incoming.response.todos) {
+    const owner = todoOwnerKey(card);
+    let bucket = incomingByOwner.get(owner);
+    if (!bucket) {
+      bucket = [];
+      incomingByOwner.set(owner, bucket);
+    }
+    bucket.push(card);
+  }
 
   for (const instance of incoming.response.unavailableInstances ?? []) {
     peerLabels.set(instance.instanceId, instance.label);
@@ -90,21 +101,14 @@ export function reconcileFederatedTodoSnapshot(
   }
   for (const [instanceId, info] of incoming.peerStatuses ?? []) {
     if (info.label) peerLabels.set(instanceId, info.label);
-    if (!info.connected) disconnected.add(instanceId);
+    // Live cards served directly by this peer in the current snapshot supersede
+    // a stale disconnected flag from an earlier readFederationHealth read.
+    if (!info.connected && !incomingByOwner.has(instanceId)) {
+      disconnected.add(instanceId);
+    }
   }
   for (const busy of incoming.response.busyThreads ?? []) {
     busyOwners.add(busy.federationTarget.instanceId);
-  }
-
-  const incomingByOwner = new Map<string, ThreadTodo[]>();
-  for (const card of incoming.response.todos) {
-    const owner = todoOwnerKey(card);
-    let bucket = incomingByOwner.get(owner);
-    if (!bucket) {
-      bucket = [];
-      incomingByOwner.set(owner, bucket);
-    }
-    bucket.push(card);
   }
 
   const nextByOwner = new Map<string, readonly ThreadTodo[]>();
@@ -216,6 +220,13 @@ export function filterProjectDecisionTodos(
     const cardThread = threadTodoUrl(card);
 
     if (card.federationTarget) {
+      // An explicit targetProject overrides the raising thread's repository;
+      // never fall back to sourceProject or boardThreadRefs when targetProject
+      // points at a different or unkeyed remote project.
+      if (card.targetProject) {
+        const targetRepos = todoProjectCanonicalRepositoryKeys(card.targetProject);
+        return hasProjectRepo && targetRepos.length > 0 && sharesCanonicalRepository(targetRepos, repoSet);
+      }
       // Never collide distinct repositories sharing a basename or path.
       if (cardRepos.length > 0) {
         return hasProjectRepo && sharesCanonicalRepository(cardRepos, repoSet);
