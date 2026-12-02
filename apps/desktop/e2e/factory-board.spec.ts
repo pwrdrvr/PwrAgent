@@ -11,6 +11,7 @@ import {
   factoryBranch as branch, factoryIssue as issue, factoryRepositoryName, factoryRepositoryOwner as repositoryOwner,
   factoryReviewId as reviewId, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
 } from "./fixtures/factory-board";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
 const captureDir = process.env.PWRAGENT_FACTORY_CAPTURE_DIR;
@@ -64,7 +65,7 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     await expect(factory.getByText("Brief delivered to the planning thread.")).toBeVisible();
     await expect(factory.getByRole("button", { name: "Open planning thread" })).toBeEnabled();
     const repository = { host: "github.com", owner: repositoryOwner, name: factoryRepositoryName, id: "R_factory" } as const;
-    await app.electronApp.evaluate(({ ipcMain }, input) => {
+    await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
       ipcMain.removeHandler(input.channel);
       ipcMain.handle(input.channel, (_event, request: FactoryProjectReadRequest): FactoryProjectProjection => ({
         projectKey: request.projectKey, repository: input.repository, inventory: "observed", truncated: false,
@@ -74,7 +75,7 @@ test("starts a planning thread and an isolated PR worktree through the owner and
           title: "Fix import cancellation", lifecycle: "open", draft: false, firstParty: true,
         }],
       }));
-    }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository });
+    }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository }));
     await factory.getByRole("button", { name: "Refresh pull requests" }).click();
     await factory.getByRole("button", { name: "Prepare pull requests" }).click();
     await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();

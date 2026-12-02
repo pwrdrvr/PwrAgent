@@ -325,12 +325,12 @@ for (const theme of themes) {
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-prepare-${theme}.png`) });
       }
       // These fixture PRs name synthetic threads. Accept their messages at the owner's IPC boundary.
-      await app.electronApp.evaluate(({ ipcMain }, channel) => {
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, channel) => {
         ipcMain.removeHandler(channel);
         ipcMain.handle(channel, (_event, request: { threadId: string }) => ({
           threadId: request.threadId, backend: "codex", queueStatus: "queued", queueEntryId: `fixture-${request.threadId}`,
         }));
-      }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL);
+      }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
       await queue.getByRole("button", { name: "Prepare 2 for final merge", exact: true }).click();
       await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(2);
       await prepare.click();
