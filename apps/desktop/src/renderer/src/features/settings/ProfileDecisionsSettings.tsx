@@ -130,7 +130,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
             ref={confirmRef}
             aria-labelledby="delete-profile-decision-heading"
             aria-modal="true"
-            className="settings-confirm-dialog settings-confirm-dialog--danger"
+            className="settings-confirm-dialog"
             role="dialog"
           >
             <h2 id="delete-profile-decision-heading">Delete {candidate.name}?</h2>

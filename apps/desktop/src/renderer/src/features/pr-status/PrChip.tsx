@@ -106,7 +106,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
   const cardActions = Boolean(props.cardActions);
   const tooltipController = useViewportTooltip(cardActions
     ? {
-      className: "pr-status-card pr-status-card--actions",
+      className: "pr-status-card",
       placement: "beside",
       getAnchorRect: sidebarAnchorRect,
       interactive: {

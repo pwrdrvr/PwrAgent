@@ -16,7 +16,7 @@ export function CompactMcpConnectionRow(props: {
 }) {
   return (
     <article
-      className="settings-mcp-row settings-mcp-row--managed settings-mcp-row--compact"
+      className="settings-mcp-row settings-mcp-row--managed"
       data-connection-id={props.connectionId}
     >
       <div className="settings-mcp-row__main">

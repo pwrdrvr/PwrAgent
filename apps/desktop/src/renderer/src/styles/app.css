@@ -22570,8 +22570,10 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
-/* Shared by the profile Delete button and the confirm dialogs that
-   follow it (and by the Plugins pane's remove action). */
+/* The destructive action in Settings: the profile Delete button, the
+   confirm button of every Settings delete or remove dialog, and the
+   Plugins pane's Remove server and Remove connection. The dialog frame stays
+   neutral; only this button carries the danger tone. */
 .settings-danger-button {
   border-color: var(--danger-border);
   color: var(--danger-text);

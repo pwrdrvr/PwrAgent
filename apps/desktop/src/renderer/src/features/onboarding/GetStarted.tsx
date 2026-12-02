@@ -2094,11 +2094,11 @@ function AgentStatus(props: { state: GetStartedAgentState }) {
     case "needs-sign-in":
       return <span className="get-started__status get-started__status--warn">Needs sign-in</span>;
     case "off":
-      return <span className="get-started__status get-started__status--muted">Installed, off</span>;
+      return <span className="get-started__status">Installed, off</span>;
     case "error":
       return <span className="get-started__status get-started__status--warn">Can&rsquo;t start</span>;
     case "not-installed":
-      return <span className="get-started__status get-started__status--muted">Not installed</span>;
+      return <span className="get-started__status">Not installed</span>;
   }
 }
 

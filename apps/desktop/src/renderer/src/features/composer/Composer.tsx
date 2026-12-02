@@ -14562,7 +14562,7 @@ function useComposerController(props: ComposerProps) {
               previewState?.status === "error" ? "Retry preview" : "Preview";
             return (
               <div
-                className="composer__attachment composer__attachment--pdf"
+                className="composer__attachment"
                 key={reference.path}
               >
                 <div className="composer__attachment-thumb">

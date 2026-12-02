@@ -506,9 +506,9 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
         </ul>
       ) : null}
       {gitTarget || hasRecordedDirectory ? (
-        <ul className="details-rows details-rows--git" aria-label={gitTarget ? `Git for ${gitTarget.label}` : "Git"}>
+        <ul className="details-rows" aria-label={gitTarget ? `Git for ${gitTarget.label}` : "Git"}>
           {branch ? (
-            <li className="details-row details-row--branch">
+            <li className="details-row">
               {onPrimary && switchApi ? (
                 // Never disabled while switching: a disabled trigger drops
                 // keyboard focus to <body>. `switchBranch` ignores a second pick.

@@ -242,7 +242,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     tooltipNode: cardNode,
     getElement: getCardElement,
   } = useViewportTooltip({
-    className: "pr-status-card pr-status-card--actions",
+    className: "pr-status-card",
     placement: "beside",
     getAnchorRect: (target) =>
       popoverRef.current?.getBoundingClientRect() ?? target.getBoundingClientRect(),

@@ -129,7 +129,7 @@ export function StartingThreadRow(props: {
           <span className="thread-row__heading">
             <span
               aria-label="Starting"
-              className="thread-row__status-indicator thread-row__status-indicator--thinking"
+              className="thread-row__status-indicator"
               data-thread-status="starting"
               role="img"
               title="Starting"

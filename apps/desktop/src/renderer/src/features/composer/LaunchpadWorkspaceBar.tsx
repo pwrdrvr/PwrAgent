@@ -148,7 +148,7 @@ export function LaunchpadWorkspaceBar(
             <button
               type="button"
               aria-pressed="true"
-              className="composer__checkout-option composer__checkout-option--worktree is-active"
+              className="composer__checkout-option is-active"
               disabled
             >
               <WorktreeIcon size={12} aria-hidden="true" />
@@ -178,7 +178,7 @@ export function LaunchpadWorkspaceBar(
                 aria-describedby={visible && worktreeTooltip ? tooltipId : undefined}
                 aria-description={worktreeTooltip}
                 aria-pressed={props.workspaceValue === "worktree"}
-                className={`composer__checkout-option composer__checkout-option--worktree${
+                className={`composer__checkout-option${
                   props.workspaceValue === "worktree" ? " is-active" : ""
                 }`}
                 data-work-mode="worktree"
