@@ -111,17 +111,20 @@ Reclamation runs after the retention and ordinary expiry sweeps. An
 incremental-auto-vacuum database with free pages reclaims up to 32 MiB of
 freelist pages per admitted run. Each transaction requests up to 1 MiB of
 freelist pages, with a five-millisecond yield between transactions. SQLite can
-also remove pointer-map pages as the file shrinks. The worker checkpoints and
-truncates the WAL after the last slice. A pinned checkpoint prevents reporting
-successful reclamation.
+also remove pointer-map pages as the file shrinks. Before each slice, the worker
+checks for at least 8 MiB of free disk space to accommodate WAL frames for
+relocated pages and their bookkeeping. If it runs low, it checkpoints any
+committed reclamation and defers the remaining slices. A pinned checkpoint
+prevents reporting successful reclamation.
 
 An older database without auto-vacuum is eligible for one full rebuild when
 its freelist spans at least 64 MiB and at least 10% of the database. The rebuild
 enables incremental auto-vacuum for later runs and retains the existing free
-disk check of three times the pre-cleanup logical size. Below the threshold,
-SQLite can reuse the free pages for later writes. A profile with no
-reclaimable pages skips the reclamation phase. SQLite performs all page
-movement and index rebuilding. Cancellation terminates the worker and keeps
+disk check of three times the larger of the logical and on-disk sizes before
+cleanup. Below the threshold, SQLite can reuse the free pages for later writes. An empty freelist skips
+reclamation once the database file reflects the logical size. If the file is
+still larger, the worker retries the truncating checkpoint. SQLite performs
+all page movement and index rebuilding. Cancellation terminates the worker and keeps
 committed changes.
 
 ## Validation and repeatable checks

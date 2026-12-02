@@ -2563,6 +2563,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     let usageTurnUpsert: BetterSqlite3.Statement | undefined;
     let usageLineUpsert: BetterSqlite3.Statement | undefined;
     let liveUsageLineUpdate: BetterSqlite3.Statement | undefined;
+    let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
     const upsertLine = (
       inputLine: ThreadUsageLineRecord,
     ): ThreadUsageLineRecord => {
@@ -2673,7 +2674,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const rowParams = toThreadUsageLineRowParams(line);
       // A billing refresh usually leaves turn metadata unchanged. Avoid
       // touching the turn and its indexes for an updated_at-only refresh.
-      (usageTurnUpsert ??= this.stateDb.raw.prepare(
+      const { changes: turnChanges } = (usageTurnUpsert ??= this.stateDb.raw.prepare(
           `INSERT INTO thread_usage_turns (
             usage_turn_id,
             provider,
@@ -2790,8 +2791,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             OR (excluded.model_context_window IS NOT NULL AND thread_usage_turns.model_context_window IS NOT excluded.model_context_window)`,
       )).run(rowParams);
 
-      // An identical aggregate adds no usage to the activity window. Keep
-      // its last-change timestamp along with the existing billing values.
       if (line.source === "live" && line.scope === "turn" && line.turnId
         && !params.fromReplay && existingRow
         && usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_STABLE_BINDINGS)
@@ -2801,6 +2800,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         );
         if (changedReplayTally || !usageLineBindingsMatch(existingRow, rowParams, THREAD_USAGE_LINE_ACCOUNTING_BINDINGS)) {
           (liveUsageLineUpdate ??= this.stateDb.raw.prepare(UPDATE_LIVE_THREAD_USAGE_SQL)).run(rowParams);
+        } else if (turnChanges > 0 && existingRow.updated_at !== rowParams.updatedAt) {
+          // Startup repair uses the line timestamp to detect recent usage.
+          // A genuine metadata change is a fresh observation even when the
+          // accounting values match. Exact repeats skip both writes.
+          (liveUsageLineTouch ??= this.stateDb.raw.prepare(
+            "UPDATE thread_usage_lines SET updated_at = @updatedAt WHERE usage_line_id = @usageLineId",
+          )).run(rowParams);
         }
       } else {
         (usageLineUpsert ??= this.stateDb.raw.prepare(THREAD_USAGE_LINE_UPSERT_SQL)).run(rowParams);

@@ -142,3 +142,46 @@ it("persists changing live usage without rewriting stable turn or identity pages
     vi.unstubAllEnvs();
   }
 });
+
+it("keeps a metadata-only usage refresh visible to a second connection's startup repair", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const fixture = createTempStateDb("usage-startup-peer-freshness-");
+  const state = openFreshStateDb(fixture.dbPath);
+  const peer = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(state);
+  const peerStore = new SqliteOverlayStore(peer);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+  const initial = usageLine(0, 0, false, true);
+  const observed = { ...initial, peakContextTokens: 300 };
+  const lastWriteBefore = epoch + 1_000;
+  try {
+    await store.upsertThreadUsageLines({ lines: [initial] });
+    state.raw.pragma("wal_autocheckpoint=0");
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+    clock.mockReturnValue(lastWriteBefore);
+    const { writes } = await measureSqliteWrites(() =>
+      store.upsertThreadUsageLines({ lines: [observed] }));
+    expectSqliteWriteBudget({
+      scenario: "stable-live-usage-metadata-change",
+      note: "A new peak context observation refreshes the turn and the live usage timestamp in the same transaction.",
+      writes,
+    });
+
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    clock.mockReturnValue(lastWriteBefore + 1);
+    await store.upsertThreadUsageLines({ lines: [observed] });
+    expect(writtenPages(readFileSync(fixture.dbPath + "-wal"))).toEqual([]);
+
+    expect(await peerStore.repairUnfinishedThreadUsageTurns({ lastWriteBefore, limit: 10 }))
+      .toEqual({ repaired: 0, remaining: false, datedByFirstWrite: 0 });
+    expect(await peerStore.repairUnfinishedThreadUsageTurns({ lastWriteBefore: lastWriteBefore + 1, limit: 10 }))
+      .toEqual({ repaired: 1, remaining: false, datedByFirstWrite: 0 });
+  } finally {
+    clock.mockRestore();
+    peer.close();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+    vi.unstubAllEnvs();
+  }
+});

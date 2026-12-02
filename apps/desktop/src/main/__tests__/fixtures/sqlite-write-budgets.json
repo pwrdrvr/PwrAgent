@@ -1,4 +1,5 @@
 {
+  "stable-live-usage-metadata-change": {"commits": 1, "note": "A new peak context observation refreshes the turn and the live usage timestamp in the same transaction.", "observedWalBytes": 20632, "rowsChanged": 2, "statements": 2},
   "stable-live-usage-repeat": {"commits": 1, "note": "Identical live usage snapshot in a later flush. No WAL frames.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 1},
   "stable-live-usage-change": {"commits": 1, "note": "One changing live snapshot after seeding the turn. Stable turn and usage identity pages are untouched.", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 2},
   "storage-maintenance-no-reclaimable-pages": {"commits": 0, "note": "Daily reclamation phase on an already compact database. No SQLite writes or checkpoint.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

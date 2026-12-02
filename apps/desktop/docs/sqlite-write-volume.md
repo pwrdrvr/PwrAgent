@@ -139,8 +139,13 @@ zero WAL frames on all three builds.
 
 Changed billing updates now leave stable usage-line keys and unchanged turn
 metadata out of the write. An exact repeat produces zero WAL frames when the
-aggregate and its pricing summary are current. The generic instrumentation still counts the attempted
-turn upsert as a transaction. The real-storage budget checks the WAL directly
+aggregate and its pricing summary are current. When turn metadata changes
+without a billing change, the same transaction refreshes the usage line's
+timestamp so startup repair sees the recent observation. The new peak-context
+fixture wrote one commit, two statements, and 20.6 KB of WAL. At one such
+observation per second for one hour each day, the full operation projects
+about 74 MB/day. The generic instrumentation still counts an exact repeat's
+attempted turn upsert as a transaction. The real-storage budget checks the WAL directly
 to distinguish that attempt from a durable commit. At one model call per
 second for one active hour per day with the measured turn mix, the changing
 usage path projects about **109 MB/day** of WAL, down from **254 MB/day**.

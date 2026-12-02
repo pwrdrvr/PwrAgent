@@ -5,7 +5,7 @@ import { getMainLogger } from "../log.js";
 import { StateDb } from "./state-db.js";
 import {
   claimStorageMaintenance, compactStorage, createStorageArchiveGraceReader, eligibleStorageThreads, fenceStorageRetention,
-  observeStorageArchive, planStorageCompaction, readStorageMaintenance, storageDetailSlices, storageProcessAlive, writeStorageMaintenance,
+  observeStorageArchive, planStorageCompaction, readStorageMaintenance, StorageCompactionLowDiskError, storageDetailSlices, storageProcessAlive, writeStorageMaintenance,
   type StorageThreadIdentity,
 } from "./storage-maintenance.js";
 import type { StorageMaintenanceStatus } from "../../shared/storage-maintenance.js";
@@ -15,6 +15,7 @@ type Request = {
   historyEnabled: boolean; archived: StorageThreadIdentity[]; active: StorageThreadIdentity[];
 };
 const storageLog = getMainLogger("pwragent:storage-maintenance");
+const lowDiskMessage = "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later.";
 const sleep = () => new Promise((resolve) => setTimeout(resolve, 5));
 let started = false;
 process.on("message", (request: Request) => {
@@ -31,7 +32,10 @@ async function run(request: Request): Promise<void> {
   const db = state.raw;
   db.pragma("busy_timeout=100");
   db.pragma("wal_autocheckpoint=0");
-  const databaseBeforeBytes = (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number);
+  const databaseBeforeBytes = Math.max(
+    fs.statSync(request.dbPath).size,
+    (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number),
+  );
   let status: StorageMaintenanceStatus = {
     phase: "cleanup", historyEnabled: request.historyEnabled,
     beforeBytes: databaseBeforeBytes,
@@ -140,7 +144,7 @@ async function run(request: Request): Promise<void> {
       const available = fs.statfsSync(request.dbPath);
       const required = databaseBeforeBytes * 3;
       if (available.bavail * available.bsize < required) {
-        send({ phase: "deferred", message: "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later." });
+        send({ phase: "deferred", message: lowDiskMessage });
         return;
       }
     }
@@ -148,7 +152,14 @@ async function run(request: Request): Promise<void> {
       send({ phase: "vacuum" });
       await sleep();
     }
-    const afterBytes = await compactStorage(db, strategy) + rolloutAfterBytes;
+    let afterBytes: number;
+    try {
+      afterBytes = await compactStorage(db, strategy) + rolloutAfterBytes;
+    } catch (error) {
+      if (!(error instanceof StorageCompactionLowDiskError)) throw error;
+      send({ phase: "deferred", message: lowDiskMessage });
+      return;
+    }
     updateRecord({ completedAt: Date.now(), ownerPid: undefined });
     send({ phase: "complete", afterBytes });
   } finally {

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { readFileSync, writeFileSync } from "node:fs";
+import fs, { readFileSync, statSync, writeFileSync } from "node:fs";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { storageHistoryPolicy, setStorageHistoryPreference, claimStorageMaintenance, compactStorage, createTokenMiserGateSlice, eligibleStorageThreads, fenceStorageRetention, observeStorageArchive, planStorageCompaction, readStorageMaintenance, STORAGE_GRACE_MS, STORAGE_INTERVAL_MS, STORAGE_MIN_BYTES, storageDetailSlices, storageMaintenanceDue, writeStorageMaintenance } from "../state/storage-maintenance";
@@ -410,6 +410,68 @@ it("bounds incremental reclamation and keeps remaining free pages for later pass
     expect(pending()).toBe(0);
     expect(db.prepare("SELECT id FROM reclaim_fixture").all()).toEqual([{ id: 2 }]);
   } finally {
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it.each([0, 1])("defers incremental reclamation when space runs low after %i slices", async (completedSlices) => {
+  const fixture = createTempStateDb("storage-reclaim-headroom-");
+  const state = StateDb.open(fixture.dbPath);
+  const db = state.raw;
+  const disk = fs.statfsSync(fixture.dbPath);
+  const space = vi.spyOn(fs, "statfsSync").mockImplementation(() => ({
+    ...disk, bavail: 1,
+  }));
+  try {
+    for (let slice = 0; slice < completedSlices; slice++) {
+      space.mockReturnValueOnce({ ...disk, bavail: disk.blocks });
+    }
+    db.pragma("wal_autocheckpoint=0");
+    db.exec("CREATE TABLE reclaim_fixture(payload BLOB); INSERT INTO reclaim_fixture VALUES (zeroblob(3145728)); DELETE FROM reclaim_fixture");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const freePages = () => db.pragma("freelist_count", { simple: true }) as number;
+    const before = freePages();
+    const execution = vi.spyOn(db, "pragma");
+
+    await expect(compactStorage(db)).rejects.toThrow(/free disk space/);
+    expect(execution.mock.calls.filter(([sql]) => sql.startsWith("incremental_vacuum("))).toHaveLength(completedSlices);
+    const pageSize = db.pragma("page_size", { simple: true }) as number;
+    expect(freePages()).toBe(before - completedSlices * (1024 * 1024 / pageSize));
+    expect(statSync(fixture.dbPath + "-wal").size).toBe(0);
+  } finally {
+    space.mockRestore();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it("retries the truncating checkpoint after the freelist was drained behind a reader", async () => {
+  const fixture = createTempStateDb("storage-checkpoint-retry-");
+  const state = StateDb.open(fixture.dbPath);
+  const db = state.raw;
+  const reader = StateDb.open(fixture.dbPath);
+  try {
+    db.pragma("wal_autocheckpoint=0");
+    db.pragma("busy_timeout=0");
+    db.exec("CREATE TABLE reclaim_fixture(payload BLOB); INSERT INTO reclaim_fixture VALUES (zeroblob(262144)); DELETE FROM reclaim_fixture");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const onDisk = statSync(fixture.dbPath).size;
+    reader.raw.exec("BEGIN");
+    expect(reader.raw.prepare("SELECT COUNT(*) AS count FROM reclaim_fixture").get()).toEqual({ count: 0 });
+
+    await expect(compactStorage(db)).rejects.toThrow(/another database reader/);
+    expect(db.pragma("freelist_count", { simple: true })).toBe(0);
+    expect(statSync(fixture.dbPath).size).toBe(onDisk);
+    await expect(compactStorage(db)).rejects.toThrow(/another database reader/);
+
+    reader.raw.exec("ROLLBACK");
+    const reclaimedSize = await compactStorage(db);
+    expect(statSync(fixture.dbPath).size).toBe(reclaimedSize);
+    expect(reclaimedSize).toBeLessThan(onDisk);
+    expect(statSync(fixture.dbPath + "-wal").size).toBe(0);
+  } finally {
+    reader.close();
     state.close();
     removeTempStateDbDir(fixture.tempDir);
   }
