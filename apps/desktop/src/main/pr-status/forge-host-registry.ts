@@ -12,6 +12,7 @@ import {
 import { FORGE_KINDS, FORGE_PRODUCTS, forgeKindForRemoteHost, type ForgeKind } from "@pwragent/shared/forge-product";
 import { isGithubEnterpriseLogin, MIN_GH_ENTERPRISE_DISCOVERY_MINOR } from "@pwragent/shared/github-enterprise-hosts";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { runSharedCommandDiscovery } from "../settings/command-discovery";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { discoverGlabCommands } from "../settings/glab-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
@@ -24,13 +25,23 @@ const SAAS_TOKEN_NAMES = ["GH_TOKEN", "GITHUB_TOKEN"] as const;
 type RunCli = (command: string, args: string[], env: NodeJS.ProcessEnv) => Promise<{ stdout: string; stderr: string }>;
 
 const defaultRunCli: RunCli = async (command, args, env) => {
-  const result = await execFileAsync(command, args, {
-    env,
-    timeout: 15_000,
-    maxBuffer: 1024 * 1024,
-    encoding: "utf8",
-    windowsHide: true,
+  const result = await runSharedCommandDiscovery(async (signal) => {
+    const request = execFileAsync(command, args, {
+      env,
+      signal,
+      // Auth status is a read-only network probe. It may outlast owner shutdown.
+      killSignal: "SIGKILL",
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    // execFile rejects on abort before the child's stdio has closed.
+    const closed = new Promise<void>((resolve) => request.child.once("close", () => resolve()));
+    try { return await request; }
+    finally { await closed; }
   });
+  if (!result) throw new DOMException("Command discovery is closed.", "AbortError");
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 };
 

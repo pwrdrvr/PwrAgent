@@ -18,6 +18,53 @@ function deferred() {
 }
 
 describe("shared command discovery shutdown", () => {
+  it.skipIf(process.platform === "win32")("cancels and closes an in-flight forge auth probe before owner shutdown returns", async () => {
+    const { closeSharedCommandDiscovery } = await import("../settings/command-discovery");
+    const root = await mkdtemp(path.join(os.tmpdir(), "shared-forge-probe-"));
+    roots.push(root);
+    const command = path.join(root, "fixture-glab");
+    await writeFile(command, `#!/usr/bin/env node
+process.stdout.write("auth probe ready");
+setInterval(() => {}, 60_000);
+`, { mode: 0o700 });
+    vi.doMock("../settings/glab-discovery", () => ({
+      discoverGlabCommands: async () => ({ selectedCommand: command }),
+    }));
+    const { discoverGlabHosts } = await import("../pr-status/forge-host-registry");
+    const ready = deferred();
+    let child: ChildProcess | undefined;
+    let childClosed = false;
+    let launches = 0;
+    const spawned = channel("child_process");
+    const onSpawn = (message: unknown) => {
+      const candidate = (message as { process?: unknown })?.process;
+      if (!(candidate instanceof ChildProcess)) return;
+      candidate.once("spawn", () => {
+        if (candidate.spawnfile !== command) return;
+        launches += 1;
+        child = candidate;
+        candidate.stdout!.once("data", () => ready.resolve());
+        candidate.once("close", () => { childClosed = true; });
+      });
+    };
+    spawned.subscribe(onSpawn);
+    const running = discoverGlabHosts();
+    try {
+      await Promise.race([ready.promise, running.then(() => { throw new Error("Forge auth probe completed before readiness"); })]);
+      await closeSharedCommandDiscovery();
+      expect(childClosed).toBe(true);
+      expect(await running).toEqual({ state: "unavailable", hosts: [] });
+      expect(await discoverGlabHosts()).toEqual({ state: "unavailable", hosts: [] });
+      expect(launches).toBe(1);
+    } finally {
+      child?.kill("SIGKILL");
+      await running;
+      await closeSharedCommandDiscovery();
+      spawned.unsubscribe(onSpawn);
+      vi.doUnmock("../settings/glab-discovery");
+    }
+  });
+
   it("drains a real probe started outside Settings through actual child and stdio close", async () => {
     const { buildCommandDiscoveryCandidate, closeSharedCommandDiscovery } =
       await import("../settings/command-discovery");
