@@ -4402,6 +4402,30 @@ function sameMergePlacement(
   );
 }
 
+/**
+ * True when a new tool can join this live row: the row renders last, and no
+ * assistant message or thought of its turn has a later renderer sequence. A
+ * tool that starts after commentary belongs below that commentary, even when
+ * the merge has placed the older row underneath it.
+ */
+function isOpenLiveToolRow(
+  merged: AppServerThreadEntry[],
+  row: AppServerThreadActivityEntry,
+): boolean {
+  if (merged.at(-1)?.id !== row.id) {
+    return false;
+  }
+  const rowSequence = readRendererSequence(row);
+  if (typeof rowSequence !== "number") {
+    return true;
+  }
+  const followsRow = (entry: AppServerThreadEntry) =>
+    (entry.type === "reasoning" || (entry.type === "message" && entry.role === "assistant"))
+    && entry.turn?.id === row.turn?.id
+    && (readRendererSequence(entry) ?? -Infinity) > rowSequence;
+  return !merged.some(followsRow);
+}
+
 function upsertLiveActivityEntry(
   current: ThreadSessionEntry,
   params: {
@@ -4475,15 +4499,20 @@ function upsertLiveActivityEntry(
   const lastOptimisticEntry = flushed.optimisticEntries[flushed.optimisticEntries.length - 1];
   const responseEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
   // New detail joins the last live tool row only while nothing renders below
-  // it. The cheap checks run first; the merge answers the rest, once per
-  // change to the response or to the other live rows.
+  // it and no commentary or thought of its turn was observed after it. Other
+  // live activity rows, such as a compaction notice, never take tools. The
+  // cheap checks run first; the merge answers the rest, once per change to
+  // the response or to the other live rows.
   const canMergeWithLastActivity =
     lastOptimisticEntry?.type === "activity" &&
+    lastOptimisticEntry.id.startsWith("live-tools-") &&
     lastOptimisticEntry.turn?.id === params.turn?.id &&
     (
       lastLiveActivityVerifiedAgainst.get(flushed.optimisticEntries) === responseEntries
-      || mergeTranscriptEntries(responseEntries, flushed.optimisticEntries)
-        .at(-1)?.id === lastOptimisticEntry.id
+      || isOpenLiveToolRow(
+        mergeTranscriptEntries(responseEntries, flushed.optimisticEntries),
+        lastOptimisticEntry,
+      )
     );
 
   if (canMergeWithLastActivity) {
