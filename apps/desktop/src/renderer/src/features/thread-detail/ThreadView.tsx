@@ -1768,7 +1768,8 @@ export function ThreadView(props: ThreadViewProps) {
       connectionsDockButtonRef.current?.focus();
     }
   }, [launchpadConnectionsDock]);
-  const [threadMcpAccessOpen, setThreadMcpAccessOpen] = useState(false);
+  const [threadMcpAccessKey, setThreadMcpAccessKey] = useState<string>();
+  const threadMcpAccessOpen = selectedThreadKey !== undefined && threadMcpAccessKey === selectedThreadKey;
   const [waitingHeadingThreadId, setWaitingHeadingThreadId] = useState<string>();
   // The Details tab's folder menu opens the composer's handoff dialog.
   const [workspaceHandoffRequest, setWorkspaceHandoffRequest] = useState<WorkspaceHandoffRequest>();
@@ -1798,7 +1799,7 @@ export function ThreadView(props: ThreadViewProps) {
   });
   useEffect(() => {
     setLaunchpadMcpAccessOpen(false);
-    setThreadMcpAccessOpen(false);
+    setThreadMcpAccessKey(undefined);
   }, [selectedThreadKey]);
   const onOpenPluginSettings = props.onOpenPluginSettings;
   const openMcpConnectionSettings = useMemo(
@@ -1806,7 +1807,7 @@ export function ThreadView(props: ThreadViewProps) {
       onOpenPluginSettings
         ? (connectionId?: string) => {
             setLaunchpadMcpAccessOpen(false);
-            setThreadMcpAccessOpen(false);
+            setThreadMcpAccessKey(undefined);
             // A click handler's event is not a connection.
             onOpenPluginSettings(typeof connectionId === "string" ? connectionId : undefined);
           }
@@ -3100,7 +3101,7 @@ export function ThreadView(props: ThreadViewProps) {
   });
 
   const showLaunchpadMcpAccess = useCallback(() => setLaunchpadMcpAccessOpen(true), []);
-  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessOpen(true), []);
+  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessKey(selectedThreadKey), [selectedThreadKey]);
 
   const launchpadBackend = composerLaunchpad
     ? props.backends.find(
@@ -3766,7 +3767,7 @@ export function ThreadView(props: ThreadViewProps) {
               desktopApi={props.desktopApi}
               threadId={selectedThread.id}
               federationTarget={mcpFederationTarget}
-              onDismiss={() => setThreadMcpAccessOpen(false)}
+              onDismiss={() => setThreadMcpAccessKey(undefined)}
               onOpenSettings={mcpFederationTarget ? undefined : openMcpConnectionSettings}
             />
           ) : null}

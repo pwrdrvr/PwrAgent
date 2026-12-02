@@ -7,6 +7,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { McpInventoryPanel } from "../McpInventoryPanel";
 
@@ -266,6 +267,48 @@ describe("McpInventoryPanel", () => {
       screen.getByRole("button", { name: "Show 1 more Resources" }),
     );
     expect(panel).toHaveTextContent("resource-4");
+  });
+
+  it("keeps loaded inventory across summary refreshes and reads again on an owner change", async () => {
+    const listThreadMcpServers = vi.fn<NonNullable<DesktopApi["listThreadMcpServers"]>>(async (request) => ({
+      backend: request.backend,
+      threadId: request.threadId,
+      detail: "toolsAndAuthOnly",
+      servers: [],
+    }));
+    const desktopApi = { listThreadMcpServers };
+    const view = (instanceId?: string) => (
+      <McpInventoryPanel
+        desktopApi={desktopApi}
+        onDismiss={vi.fn()}
+        request={{ detail: "toolsAndAuthOnly", requestId: 1 }}
+        thread={{
+          ...thread,
+          federation: {
+            ref: buildFederatedThreadRef({ backend: thread.source, threadId: thread.id, instanceId }),
+            instanceLabel: instanceId ?? "Local",
+            peerStatus: "connected",
+          },
+        }}
+      />
+    );
+    const { rerender } = render(view("first"));
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view("first"));
+    expect(listThreadMcpServers).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("No MCP servers available.")).toBeInTheDocument();
+
+    rerender(view("second"));
+    expect(screen.getByText("Reading MCP inventory…")).toBeInTheDocument();
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view());
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view());
+    expect(listThreadMcpServers.mock.calls.map(([request]) => request.federationTarget)).toEqual([
+      { scope: "remote", instanceId: "first" },
+      { scope: "remote", instanceId: "second" },
+      { scope: "local" },
+    ]);
   });
 
   it("keeps the federation-window target stable across state updates", async () => {

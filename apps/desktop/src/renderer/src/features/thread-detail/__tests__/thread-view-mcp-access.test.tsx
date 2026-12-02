@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
@@ -80,6 +80,30 @@ describe("ThreadView remote MCP access", () => {
     expect(screen.getByRole("button", { name: "Set up in Settings" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Manage connections" })).not.toBeInTheDocument();
     expect(openSettings).not.toHaveBeenCalled();
+  });
+
+  it("reads only the composer badge when switching away from an open access panel", async () => {
+    const readThreadMcpConnections = vi.fn<NonNullable<DesktopApi["readThreadMcpConnections"]>>(async () => ({
+      connectionIds: [],
+      providerServersEnabled: true,
+    }));
+    const desktopApi = { readThreadMcpConnections };
+    const view = (id: string) => <ThreadView
+      {...baseProps}
+      desktopApi={desktopApi}
+      selectedThread={{ ...remoteThread, federation: undefined, id }}
+    />;
+    const { rerender } = render(view("first"));
+    fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /PwrAgent MCPs/ }));
+    expect(screen.getByRole("complementary", { name: "PwrAgent MCPs" })).toBeInTheDocument();
+    readThreadMcpConnections.mockClear();
+
+    await act(async () => rerender(view("second")));
+    expect(readThreadMcpConnections).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "second" });
+    expect(screen.queryByRole("complementary", { name: "PwrAgent MCPs" })).not.toBeInTheDocument();
+    await act(async () => rerender(view("first")));
+    expect(screen.queryByRole("complementary", { name: "PwrAgent MCPs" })).not.toBeInTheDocument();
   });
 
   it("keeps gateway controls hidden for an owner without protocol support", () => {
