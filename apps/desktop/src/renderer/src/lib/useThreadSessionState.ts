@@ -9442,7 +9442,10 @@ export function useThreadSessionState(params: {
                 optimisticEntries: mergeItems(flushed.optimisticEntries, [
                   withRendererSequence(compactionEntry, flushed.nextLiveEntrySequence),
                 ]),
-                pendingStatusText: "Thinking",
+                pendingStatusText:
+                  flushed.activeTurnId || event.notification.params.turnId
+                    ? "Thinking"
+                    : undefined,
               };
             }
             return {

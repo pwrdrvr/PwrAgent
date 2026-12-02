@@ -3807,15 +3807,18 @@ export class ClaudeBackend {
           : `${before.toLocaleString()} tokens summarized`;
         const label = trigger === "auto" ? `${tokens}, automatically` : tokens;
         await record("Compacted context", label);
+        // The usage ledger counts a compaction item and `thread/compacted`
+        // as one boundary only when both carry the same item id.
+        const itemId = `notice:${message.uuid}`;
         if (turn) {
           // The transcript keeps its rows across compaction, so the stored
           // row is shown live under its own id rather than by a reread.
           await this.emit({ method: "item/completed", params: {
             threadId, turnId: turn.turnId,
-            item: { id: `notice:${message.uuid}`, type: "contextCompaction", text: label },
+            item: { id: itemId, type: "contextCompaction", text: label },
           } });
         }
-        await this.emit({ method: "thread/compacted", params: { threadId, itemId: message.uuid } });
+        await this.emit({ method: "thread/compacted", params: { threadId, itemId } });
         return;
       }
       case "status":
