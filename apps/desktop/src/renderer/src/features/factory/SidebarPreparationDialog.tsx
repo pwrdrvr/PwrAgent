@@ -1,32 +1,57 @@
 import { useRef, type RefObject } from "react";
 import { isAppServerBackendKind, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { useModalDialog } from "../../lib/useModalDialog";
-import { FactoryPreparation, type PreparationItem } from "./FactoryPreparation";
+import { FactoryPreparation, type PreparationItem, type PreparationThreadOption } from "./FactoryPreparation";
 export type { PreparationItem };
 import { attachedPrProjectKey, canPrepareAttachedPr, type SubmitPreparation } from "./prepare-for-merge";
 
+function threadOptionLabel(thread: NavigationThreadSummary): string {
+  const title = thread.title?.trim();
+  if (title) return title.length > 32 ? `${title.slice(0, 30)}…` : title;
+  return thread.id.length > 18 ? `${thread.id.slice(0, 16)}…` : thread.id;
+}
+
 export function sidebarPreparationItems(threads: readonly NavigationThreadSummary[], prUrl?: string) {
-  const byPr = new Map<string, PreparationItem>();
+  const filterKey = prUrl ? (normalizeFactoryPrUrl(prUrl) ?? prUrl.toLowerCase()) : undefined;
+  const byPr = new Map<string, { item: PreparationItem; options: PreparationThreadOption[]; seenThreads: Set<string> }>();
   for (const thread of threads) {
     if (thread.federation?.ref || thread.lock || !isAppServerBackendKind(thread.source)) continue;
     for (const pr of thread.prs ?? []) {
-      if (!canPrepareAttachedPr(pr) || (prUrl && pr.url !== prUrl)) continue;
-      const key = pr.url.toLowerCase();
+      if (!canPrepareAttachedPr(pr)) continue;
+      const key = normalizeFactoryPrUrl(pr.url) ?? pr.url.toLowerCase();
+      if (filterKey && key !== filterKey) continue;
+      const target = { backend: thread.source, threadId: thread.id };
+      const threadRef = buildThreadUrl(target);
+      const option: PreparationThreadOption = {
+        threadRef,
+        label: threadOptionLabel(thread),
+        target,
+      };
       const existing = byPr.get(key);
       if (existing) {
-        if (existing.target?.threadId !== thread.id || existing.target.backend !== thread.source) {
-          existing.reason = "Select one owning thread for this PR";
+        if (!existing.seenThreads.has(threadRef)) {
+          existing.seenThreads.add(threadRef);
+          existing.options.push(option);
+          existing.item.threadOptions = existing.options;
         }
         continue;
       }
       byPr.set(key, {
-        projectKey: attachedPrProjectKey(thread, pr),
-        key, pr: { number: pr.number, url: pr.url, title: `${pr.org}/${pr.repo} · ${pr.title ?? thread.title}` },
-        target: { backend: thread.source, threadId: thread.id },
+        item: {
+          projectKey: attachedPrProjectKey(thread, pr),
+          key,
+          revisionKey: key,
+          pr: { number: pr.number, url: pr.url, title: `${pr.org}/${pr.repo} · ${pr.title ?? thread.title}` },
+          target,
+        },
+        options: [option],
+        seenThreads: new Set([threadRef]),
       });
     }
   }
-  return [...byPr.values()];
+  return [...byPr.values()].map(({ item }) => item);
 }
 
 export function sidebarPrepareMenuSection(

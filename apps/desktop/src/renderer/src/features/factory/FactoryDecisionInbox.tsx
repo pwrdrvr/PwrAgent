@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   resolveThreadTodoMergeMethod,
@@ -7,6 +7,7 @@ import {
   type ThreadTodo,
   type ThreadTodoMergeMethodPreferences,
 } from "@pwragent/shared/contracts/thread-todos";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { EXPLICIT_REVIEW_PULL_REQUEST_URL } from "@pwragent/shared/pull-request-review";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -21,6 +22,11 @@ import {
 } from "./factory-handoffs";
 import { formatFactoryError } from "./prepare-for-merge";
 
+function prUrlKey(url: string | undefined): string {
+  if (!url) return "";
+  return normalizeFactoryPrUrl(url) ?? url.toLowerCase();
+}
+
 export function filterProjectDecisionTodos(
   todos: readonly ThreadTodo[] | undefined,
   projectKey: string,
@@ -28,7 +34,7 @@ export function filterProjectDecisionTodos(
 ): ThreadTodo[] | undefined {
   if (!todos) return undefined;
   const threads = new Set(recent.map((item) => item.threadRef));
-  const prs = new Set(recent.filter((item) => item.prUrl).map((item) => item.prUrl.toLowerCase()));
+  const prs = new Set(recent.map((item) => prUrlKey(item.prUrl)).filter(Boolean));
   return todos.filter((card) => {
     if (card.federationTarget) return false;
     if (card.targetProject) return sameFactoryProjectKey(card.targetProject.key, projectKey);
@@ -36,32 +42,62 @@ export function filterProjectDecisionTodos(
     // A new worktree can file its card under its own checkout. Recover the project
     // from this operator's accepted handoff while respecting explicit destinations.
     if (!threads.has(buildThreadUrl(card))) return false;
-    if (card.action?.type === "merge_pull_request") return prs.has(card.action.pullRequest.toLowerCase());
+    if (card.action?.type === "merge_pull_request") return prs.has(prUrlKey(card.action.pullRequest));
     return !card.sourceProject || isToolManagedWorktreePath(card.sourceProject.path);
   });
 }
 
-function handoffLiveStatus(
-  item: FactoryHandoff,
+export interface HandoffStatusIndex {
+  mergeThreads: ReadonlySet<string>;
+  decisionThreads: ReadonlySet<string>;
+  mergePrUrls: ReadonlySet<string>;
+  rowsByPrUrl: ReadonlyMap<string, FactoryRow>;
+}
+
+/**
+ * Pre-indexes open decision cards and board rows in O(T + R) so resolving live
+ * status for H handoffs runs in O(H + T + R) instead of O(H × (T + R)).
+ */
+export function buildHandoffStatusIndex(
   cards: readonly ThreadTodo[] | undefined,
   rows: readonly FactoryRow[],
-): { label: string; tone: "success" | "warning" | "accent" | "info" | "neutral" } {
-  const prUrlLower = item.prUrl.toLowerCase();
-  const matchingCards = (cards ?? []).filter((card) => {
-    if (buildThreadUrl(card) === item.threadRef) return true;
-    if (prUrlLower && card.action?.type === "merge_pull_request" && card.action.pullRequest.toLowerCase() === prUrlLower) {
-      return true;
+): HandoffStatusIndex {
+  const mergeThreads = new Set<string>();
+  const decisionThreads = new Set<string>();
+  const mergePrUrls = new Set<string>();
+  if (cards) {
+    for (const card of cards) {
+      const ref = buildThreadUrl(card);
+      if (card.action?.type === "merge_pull_request") {
+        mergeThreads.add(ref);
+        const key = prUrlKey(card.action.pullRequest);
+        if (key) mergePrUrls.add(key);
+      } else {
+        decisionThreads.add(ref);
+      }
     }
-    return false;
-  });
-  if (matchingCards.some((card) => card.action?.type === "merge_pull_request")) {
+  }
+  const rowsByPrUrl = new Map<string, FactoryRow>();
+  for (const row of rows) {
+    const key = prUrlKey(row.pr?.url);
+    if (key && !rowsByPrUrl.has(key)) rowsByPrUrl.set(key, row);
+  }
+  return { mergeThreads, decisionThreads, mergePrUrls, rowsByPrUrl };
+}
+
+export function handoffLiveStatus(
+  item: FactoryHandoff,
+  index: HandoffStatusIndex,
+): { label: string; tone: "success" | "warning" | "accent" | "info" | "neutral" } {
+  const prKey = prUrlKey(item.prUrl);
+  if (index.mergeThreads.has(item.threadRef) || (prKey && index.mergePrUrls.has(prKey))) {
     return { label: "Ready for merge", tone: "success" };
   }
-  if (matchingCards.length > 0) {
+  if (index.decisionThreads.has(item.threadRef)) {
     return { label: item.kind === "brief" ? "Spec ready to review" : "Needs decision", tone: "warning" };
   }
-  if (prUrlLower) {
-    const row = rows.find((candidate) => candidate.pr?.url.toLowerCase() === prUrlLower);
+  if (prKey) {
+    const row = index.rowsByPrUrl.get(prKey);
     if (row?.pr?.lifecycle === "merged") return { label: "Merged", tone: "success" };
     if (row?.pr?.localState?.agentRunning || row?.linkedThread?.running || row?.run?.status === "active") {
       return { label: "Agent running", tone: "accent" };
@@ -76,10 +112,18 @@ function handoffLiveStatus(
   }
 }
 
+export interface SharedFactoryTodos {
+  todos: readonly ThreadTodo[] | undefined;
+  mergeMethods?: ThreadTodoMergeMethodPreferences;
+  loadError: string;
+  refresh: () => void;
+}
+
 export function FactoryDecisionInbox(props: {
   projectKey: string;
   rows?: readonly FactoryRow[];
   worktreeFolderRevision?: number;
+  sharedTodos?: SharedFactoryTodos;
   list: NonNullable<DesktopApi["listThreadTodos"]>;
   runAction?: DesktopApi["runThreadTodoAction"];
   resolveTodo?: DesktopApi["resolveThreadTodo"];
@@ -88,23 +132,32 @@ export function FactoryDecisionInbox(props: {
   openThread: (ref: string) => Promise<void>;
 }) {
   const [refresh, setRefresh] = useState(0);
-  const [todos, setTodos] = useState<ThreadTodo[]>();
-  const [mergeMethods, setMergeMethods] = useState<ThreadTodoMergeMethodPreferences>();
-  const [loadError, setLoadError] = useState("");
+  const [localTodos, setLocalTodos] = useState<ThreadTodo[]>();
+  const [localMergeMethods, setLocalMergeMethods] = useState<ThreadTodoMergeMethodPreferences>();
+  const [localLoadError, setLocalLoadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState<string>();
   const [confirmMergeId, setConfirmMergeId] = useState<string>();
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
-  const { list, onCountChange, onTodosChanged, projectKey, worktreeFolderRevision = 0 } = props;
+  const requestSeqRef = useRef(0);
+  const { list, onCountChange, onTodosChanged, projectKey, sharedTodos, worktreeFolderRevision = 0 } = props;
   const rows = props.rows ?? [];
+  const todos = sharedTodos ? sharedTodos.todos : localTodos;
+  const mergeMethods = sharedTodos ? sharedTodos.mergeMethods : localMergeMethods;
+  const loadError = sharedTodos ? sharedTodos.loadError : localLoadError;
+
+  const triggerReload = useCallback(() => {
+    if (sharedTodos) sharedTodos.refresh();
+    else setRefresh((value) => value + 1);
+  }, [sharedTodos]);
 
   const recent = useMemo(() => {
     const seen = new Set<string>();
     const filtered: FactoryHandoff[] = [];
     for (const item of handoffs) {
       if (!sameFactoryProjectKey(item.projectKey, projectKey)) continue;
-      const dedupeKey = item.kind === "brief" ? `brief:${item.threadRef}` : `pr:${item.prUrl.toLowerCase()}`;
+      const dedupeKey = item.kind === "brief" ? `brief:${item.threadRef}` : `pr:${prUrlKey(item.prUrl)}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
       filtered.push(item);
@@ -123,6 +176,10 @@ export function FactoryDecisionInbox(props: {
     () => (cards ?? []).filter((card) => card.action?.type !== "merge_pull_request"),
     [cards],
   );
+  const handoffStatusIndex = useMemo(
+    () => buildHandoffStatusIndex(cards, rows),
+    [cards, rows],
+  );
 
   useEffect(() => {
     if (cards && onCountChange) onCountChange(cards.length);
@@ -131,20 +188,24 @@ export function FactoryDecisionInbox(props: {
   useEffect(() => onFactoryHandoffsChanged(() => setHandoffs(readFactoryHandoffs())), []);
 
   useEffect(() => {
-    if (!onTodosChanged) return undefined;
+    if (sharedTodos || !onTodosChanged) return undefined;
     return onTodosChanged(() => setRefresh((value) => value + 1));
-  }, [onTodosChanged]);
+  }, [onTodosChanged, sharedTodos]);
 
   useEffect(() => {
+    if (sharedTodos) return undefined;
     let active = true;
-    setLoadError("");
+    const seq = ++requestSeqRef.current;
+    setLocalLoadError("");
     void list({ status: "open" }).then((result) => {
-      if (!active) return;
-      setTodos(result.todos);
-      setMergeMethods(result.mergeMethods);
-      setLoadError(result.errors?.join(" · ") ?? "");
+      if (!active || requestSeqRef.current !== seq) return;
+      setLocalTodos(result.todos);
+      setLocalMergeMethods(result.mergeMethods);
+      setLocalLoadError(result.errors?.join(" · ") ?? "");
     }, (cause: unknown) => {
-      if (active) setLoadError(formatFactoryError(cause, "Could not load project to-dos."));
+      if (active && requestSeqRef.current === seq) {
+        setLocalLoadError(formatFactoryError(cause, "Could not load project to-dos."));
+      }
     });
     const reload = () => setRefresh((value) => value + 1);
     window.addEventListener("focus", reload);
@@ -152,7 +213,7 @@ export function FactoryDecisionInbox(props: {
       active = false;
       window.removeEventListener("focus", reload);
     };
-  }, [list, projectKey, refresh]);
+  }, [list, projectKey, refresh, sharedTodos]);
 
   const handleMerge = useCallback(async (card: ThreadTodo) => {
     if (!props.runAction) return;
@@ -168,13 +229,13 @@ export function FactoryDecisionInbox(props: {
       } else {
         setNotice(response.todo.result ? `${card.title} — ${response.todo.result}` : `Merged: ${card.title}`);
       }
-      setRefresh((value) => value + 1);
+      triggerReload();
     } catch (cause) {
       setActionError(formatFactoryError(cause, "Could not merge pull request."));
     } finally {
       setBusyId(undefined);
     }
-  }, [mergeMethods, props]);
+  }, [mergeMethods, props, triggerReload]);
 
   const handleResolve = useCallback(async (card: ThreadTodo, status: "done" | "dismissed") => {
     if (!props.resolveTodo) return;
@@ -185,13 +246,13 @@ export function FactoryDecisionInbox(props: {
       await props.resolveTodo({ id: card.id, status });
       setConfirmMergeId(undefined);
       setNotice(status === "done" ? `Marked done: ${card.title}` : `Dismissed: ${card.title}`);
-      setRefresh((value) => value + 1);
+      triggerReload();
     } catch (cause) {
       setActionError(formatFactoryError(cause, "Could not update to-do."));
     } finally {
       setBusyId(undefined);
     }
-  }, [props]);
+  }, [props, triggerReload]);
 
   const openCardThread = useCallback((ref: string) => {
     setActionError("");
@@ -216,7 +277,7 @@ export function FactoryDecisionInbox(props: {
           className="button button--secondary"
           onClick={() => {
             setActionError("");
-            setRefresh((value) => value + 1);
+            triggerReload();
           }}
         >
           Refresh to-dos
@@ -396,13 +457,13 @@ export function FactoryDecisionInbox(props: {
           </div>
           <ul className="factory-handoff-list">
             {recent.map((item) => {
-              const live = handoffLiveStatus(item, cards, rows);
+              const live = handoffLiveStatus(item, handoffStatusIndex);
               const isBrief = item.kind === "brief";
               const buttonLabel = isBrief
                 ? `Open planning thread · ${item.title}`
                 : `Open thread for #${item.number}${item.title ? ` · ${item.title}` : ""}`;
               return (
-                <li key={isBrief ? `brief:${item.threadRef}` : `pr:${item.prUrl.toLowerCase()}`} className="factory-handoff-row">
+                <li key={isBrief ? `brief:${item.threadRef}` : `pr:${prUrlKey(item.prUrl)}`} className="factory-handoff-row">
                   <div className="factory-handoff-row__main">
                     <span className="factory-card-pill" data-tone={live.tone}>{live.label}</span>
                     {isBrief ? (

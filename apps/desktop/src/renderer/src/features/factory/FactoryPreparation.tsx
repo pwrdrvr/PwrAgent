@@ -1,14 +1,20 @@
 import { useRef, useState } from "react";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { Select } from "../../components/Select";
 import { factoryCardStatus, type FactoryCardTone, type FactoryRow } from "./factory-board";
 import type { factoryTaskStarter } from "./factory-start-task";
-import { rememberFactoryHandoff, type FactoryHandoffDelivery } from "./factory-handoffs";
+import {
+  rememberFactoryHandoffs,
+  type FactoryHandoffDelivery,
+  type FactoryPrHandoffInput,
+} from "./factory-handoffs";
 import { formatFactoryError, prepareForFinalMerge, preparationMessage, type SubmitPreparation } from "./prepare-for-merge";
 
 import "./factory-preparation.css";
 
-type Entry = { selected?: boolean; feedback?: string; error?: string; threadRef?: string };
+type LocalTarget = NonNullable<Parameters<typeof prepareForFinalMerge>[1]>;
+type Entry = { selected?: boolean; feedback?: string; error?: string; threadRef?: string; createdTarget?: LocalTarget };
 type Receipt = { receipt: string; delivery: FactoryHandoffDelivery; threadRef: string; error?: string };
 type BatchOutcome = {
   total: number;
@@ -91,9 +97,10 @@ export function boardPreparationItems(rows: FactoryRow[], canStart: boolean, pro
       : target || createThread ? undefined
         : threads.length > 1 ? "Choose a thread from the sidebar" : "Attach this PR to a thread to prepare it";
     const cardStatus = factoryCardStatus(row);
+    const prKey = normalizeFactoryPrUrl(pr.url) ?? pr.url.toLowerCase();
     return [{
-      key: JSON.stringify([pr.url, pr.revision?.headOid, singleRef ?? localThreadOptions.map((o) => o.threadRef).join(",")]),
-      revisionKey: JSON.stringify([pr.url, pr.revision?.headOid]),
+      key: prKey,
+      revisionKey: JSON.stringify([prKey, pr.revision?.headOid]),
       pr,
       target,
       ...(hasPicker ? { threadOptions: localThreadOptions } : {}),
@@ -166,15 +173,22 @@ export function FactoryPreparation(props: {
       attention: 0,
       failedNumbers: [],
     };
+    const pendingHandoffs: FactoryPrHandoffInput[] = [];
     try {
       // All new threads in one handoff share one read of this project's settings.
       let starter: ReturnType<typeof factoryTaskStarter> | undefined;
       await Promise.all(batch.map(async ({ key, revisionKey = key, resolvedTarget, pr, entry, createThread, projectKey }) => {
         const hasFeedback = Boolean(entry?.feedback?.trim());
+        const retryTarget = entry?.createdTarget;
         function accepted(result: Receipt) {
-          void rememberFactoryHandoff(projectKey, pr, result.threadRef, { delivery: result.delivery, hasFeedback });
+          pendingHandoffs.push({
+            projectKey,
+            pr,
+            threadRef: result.threadRef,
+            meta: { delivery: result.delivery, hasFeedback },
+          });
           setReceipts((prev) => ({ ...prev, [revisionKey]: result }));
-          update(key, { selected: false, error: undefined });
+          update(key, { selected: false, error: undefined, createdTarget: undefined });
           summary.sent += 1;
           if (result.delivery === "new_worktree") summary.newWorktrees += 1;
           else if (result.delivery === "attention") summary.attention += 1;
@@ -182,25 +196,43 @@ export function FactoryPreparation(props: {
           else summary.queued += 1;
         }
         try {
-          if (createThread && props.starter) {
+          if (createThread && !retryTarget && props.starter) {
             starter ??= props.starter();
             const start = await starter;
             const result = await start(preparationMessage(pr.url, entry?.feedback), true);
-            const problem = result.turnStartFailure?.message ?? result.codexEnvironmentStartupFailure?.message
+            const threadRef = buildThreadUrl(result);
+            const startupProblem = result.codexEnvironmentStartupFailure?.message
               ?? result.codexSkillProfilePersistenceFailure?.message;
+            if (!startupProblem && result.turnStartFailure) {
+              const target = { backend: result.backend, threadId: result.threadId };
+              pendingHandoffs.push({
+                projectKey,
+                pr,
+                threadRef,
+                meta: { delivery: "attention", hasFeedback },
+              });
+              summary.failedNumbers.push(pr.number);
+              update(key, {
+                selected: true,
+                createdTarget: target,
+                error: formatFactoryError(result.turnStartFailure.message, "Could not start turn in new worktree."),
+              });
+              return;
+            }
             accepted({
-              threadRef: buildThreadUrl(result),
-              error: problem ? formatFactoryError(problem, problem) : undefined,
-              delivery: problem ? "attention" : "new_worktree",
-              receipt: problem ? "Thread needs attention" : "Started in new worktree",
+              threadRef,
+              error: startupProblem ? formatFactoryError(startupProblem, startupProblem) : undefined,
+              delivery: startupProblem ? "attention" : "new_worktree",
+              receipt: startupProblem ? "Thread needs attention" : "Started in new worktree",
             });
             return;
           }
-          if (!resolvedTarget) throw new Error("Choose an owning thread for this pull request.");
-          const result = await prepareForFinalMerge(props.submit, resolvedTarget, pr.url, entry?.feedback);
+          const target = retryTarget ?? resolvedTarget;
+          if (!target) throw new Error("Choose an owning thread for this pull request.");
+          const result = await prepareForFinalMerge(props.submit, target, pr.url, entry?.feedback);
           const started = result.queueStatus === "started";
           accepted({
-            threadRef: buildThreadUrl(resolvedTarget),
+            threadRef: buildThreadUrl(target),
             delivery: started ? "started" : "queued",
             receipt: started ? "Started in thread" : "Queued in thread",
           });
@@ -212,6 +244,9 @@ export function FactoryPreparation(props: {
           setProgress({ done, total });
         }
       }));
+      if (pendingHandoffs.length > 0) {
+        await rememberFactoryHandoffs(pendingHandoffs);
+      }
       summary.failedNumbers.sort((a, b) => a - b);
       setOutcome(summary);
       if (summary.sent > 0) props.onDispatched?.();

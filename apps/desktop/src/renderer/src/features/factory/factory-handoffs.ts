@@ -1,4 +1,5 @@
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 
 export type FactoryHandoffKind = "pr" | "brief";
 export type FactoryHandoffDelivery = "started" | "queued" | "new_worktree" | "attention";
@@ -50,30 +51,57 @@ export function readFactoryHandoffs(): FactoryHandoff[] {
   }
 }
 
+export interface FactoryPrHandoffInput {
+  projectKey: string | undefined;
+  pr: { url: string; number: number; title?: string };
+  threadRef: string;
+  meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean };
+}
+
+function normalizedPrKey(url: string): string {
+  return normalizeFactoryPrUrl(url) ?? url.toLowerCase();
+}
+
+export async function rememberFactoryHandoffs(entries: readonly FactoryPrHandoffInput[]): Promise<void> {
+  const now = Date.now();
+  const receipts: FactoryHandoff[] = [];
+  const seenKeys = new Set<string>();
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (!entry.projectKey) continue;
+    const normalizedProjectKey = normalizeFactoryProjectKey(entry.projectKey) ?? entry.projectKey;
+    const prKey = normalizedPrKey(entry.pr.url);
+    const dedupeKey = `${normalizedProjectKey}\0${prKey}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    receipts.push({
+      kind: "pr",
+      projectKey: normalizedProjectKey,
+      prUrl: entry.pr.url,
+      number: entry.pr.number,
+      title: entry.pr.title ?? "",
+      threadRef: entry.threadRef,
+      acceptedAt: now,
+      ...(entry.meta?.delivery ? { delivery: entry.meta.delivery } : {}),
+      ...(entry.meta?.hasFeedback ? { hasFeedback: true } : {}),
+    });
+  }
+  if (!receipts.length) return;
+  receipts.reverse();
+  await writeHandoffs(receipts, (item) => {
+    if (item.kind === "brief") return true;
+    const itemProject = normalizeFactoryProjectKey(item.projectKey) ?? item.projectKey;
+    return !seenKeys.has(`${itemProject}\0${normalizedPrKey(item.prUrl)}`);
+  });
+}
+
 export async function rememberFactoryHandoff(
   projectKey: string | undefined,
   pr: { url: string; number: number; title?: string },
   threadRef: string,
   meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean },
 ): Promise<void> {
-  if (!projectKey) return;
-  const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
-  const prUrlLower = pr.url.toLowerCase();
-  const receipt: FactoryHandoff = {
-    kind: "pr",
-    projectKey: normalizedProjectKey,
-    prUrl: pr.url,
-    number: pr.number,
-    title: pr.title ?? "",
-    threadRef,
-    acceptedAt: Date.now(),
-    ...(meta?.delivery ? { delivery: meta.delivery } : {}),
-    ...(meta?.hasFeedback ? { hasFeedback: true } : {}),
-  };
-  await writeHandoff(
-    receipt,
-    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.prUrl.toLowerCase() !== prUrlLower,
-  );
+  await rememberFactoryHandoffs([{ projectKey, pr, threadRef, meta }]);
 }
 
 export async function rememberFactoryBriefHandoff(
@@ -94,16 +122,16 @@ export async function rememberFactoryBriefHandoff(
     acceptedAt: Date.now(),
     delivery: "started",
   };
-  await writeHandoff(
-    receipt,
+  await writeHandoffs(
+    [receipt],
     (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.threadRef !== threadRef,
   );
 }
 
-async function writeHandoff(receipt: FactoryHandoff, keep: (item: FactoryHandoff) => boolean): Promise<void> {
+async function writeHandoffs(receipts: readonly FactoryHandoff[], keep: (item: FactoryHandoff) => boolean): Promise<void> {
   function write() {
     const previous = readFactoryHandoffs().filter(keep);
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([receipt, ...previous].slice(0, LIMIT)));
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([...receipts, ...previous].slice(0, LIMIT)));
     window.dispatchEvent(new Event(STORAGE_KEY));
   }
   try {

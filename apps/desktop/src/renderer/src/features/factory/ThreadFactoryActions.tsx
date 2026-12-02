@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { landingRisk } from "@pwragent/shared/factory-landing-risk";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { rollupPassedAtHead } from "./factory-board";
@@ -24,12 +25,27 @@ export function ThreadFactoryActions({
   api: DesktopApi;
   onLayoutChange?: () => void;
 }) {
+  const identityKey = `${thread.source}:${thread.id}:${normalizeFactoryPrUrl(pr.url) ?? pr.url}:${pr.headSha ?? ""}`;
+  const [prevIdentityKey, setPrevIdentityKey] = useState(identityKey);
   const [delivery, setDelivery] = useState<Partial<Record<"prepare" | "assess", string>>>({});
   const [inspection, setInspection] = useState<{ summary: string; reasons: string[] }>();
   const [feedback, setFeedback] = useState("");
   const [showNote, setShowNote] = useState(false);
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
+  const activeIdentityRef = useRef(identityKey);
+  activeIdentityRef.current = identityKey;
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  if (prevIdentityKey !== identityKey) {
+    setPrevIdentityKey(identityKey);
+    setDelivery({});
+    setInspection(undefined);
+    setFeedback("");
+    setShowNote(false);
+    setError("");
+    setReading(false);
+  }
   const projectKey = attachedPrProjectKey(thread, pr);
   const backend = thread.source;
   if (!canPrepareAttachedPr(pr) || !isAppServerBackendKind(backend)) return null;
@@ -37,6 +53,8 @@ export function ThreadFactoryActions({
 
   async function dispatch(action: "prepare" | "assess") {
     if (!api.submitThreadReply) return;
+    const requestedIdentity = identityKey;
+    const isCurrent = () => mountedRef.current && activeIdentityRef.current === requestedIdentity;
     setDelivery((previous) => ({ ...previous, [action]: "Sending…" }));
     setError("");
     try {
@@ -47,11 +65,13 @@ export function ThreadFactoryActions({
         delivery: started ? "started" : "queued",
         hasFeedback: action === "prepare" && Boolean(feedback.trim()),
       });
+      if (!isCurrent()) return;
       const message = started ? "Started in thread" : "Queued in thread";
       setDelivery((previous) => ({ ...previous, [action]: message }));
       if (action === "prepare") setShowNote(false);
       onLayoutChange?.();
     } catch (cause) {
+      if (!isCurrent()) return;
       setDelivery((previous) => ({ ...previous, [action]: undefined }));
       setError(formatFactoryError(cause, "Could not send to thread."));
       onLayoutChange?.();
@@ -60,12 +80,15 @@ export function ThreadFactoryActions({
 
   async function inspect() {
     if (!projectKey || !api.readFactoryProject) return;
+    const requestedIdentity = identityKey;
+    const isCurrent = () => mountedRef.current && activeIdentityRef.current === requestedIdentity;
     setReading(true);
     setInspection(undefined);
     setError("");
     try {
       const scope = { projectKey, repository: pr.repo };
       const inventory = await api.readFactoryProject(scope);
+      if (!isCurrent()) return;
       if (inventory.repository.owner.toLowerCase() !== pr.org.toLowerCase()
         || inventory.repository.name.toLowerCase() !== pr.repo.toLowerCase() || !inventory.repository.id) {
         throw new Error("This PR belongs to a different Factory project.");
@@ -74,6 +97,7 @@ export function ThreadFactoryActions({
         repositoryId: inventory.repository.id, number: pr.number,
         expected: pr.headSha && pr.baseSha ? { headOid: pr.headSha, baseOid: pr.baseSha } : undefined,
       } });
+      if (!isCurrent()) return;
       const detail = result.selected;
       if (detail?.kind !== "observed" || detail.evidence.revisionState !== "current" || !detail.evidence.revision
         || (pr.headSha && detail.evidence.revision.headOid !== pr.headSha)
@@ -98,10 +122,11 @@ export function ThreadFactoryActions({
       setInspection({ summary, reasons });
       onLayoutChange?.();
     } catch (cause) {
+      if (!isCurrent()) return;
       setError(formatFactoryError(cause, "Could not read Factory evidence."));
       onLayoutChange?.();
     } finally {
-      setReading(false);
+      if (isCurrent()) setReading(false);
     }
   }
 

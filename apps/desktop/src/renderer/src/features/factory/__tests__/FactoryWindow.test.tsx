@@ -6,8 +6,10 @@ import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/facto
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { chooseSelectOption } from "../../../test/select";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
-import { rememberFactoryHandoff } from "../factory-handoffs";
+import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
 import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
+import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
+import { ThreadFactoryActions } from "../ThreadFactoryActions";
 import { FactoryWindow } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -2008,4 +2010,235 @@ it("encodes slash default branches per segment and hides semi-auto setup in enfo
   } finally {
     openSpy.mockRestore();
   }
+});
+
+it("preserves typed feedback across board refreshes and retries worktree turnStartFailure on the created thread in FactoryPreparation", async () => {
+  const pr = {
+    number: 401,
+    title: "Fix retry",
+    url: `https://github.com/${repo.owner}/${repo.name}/pull/401`,
+    lifecycle: "open" as const,
+    draft: false,
+    firstParty: true,
+    revision: { headOid, baseOid },
+  };
+  const rowBefore = {
+    key: "pr:401",
+    lane: "Needs you" as const,
+    reason: "Checks failed",
+    title: pr.title,
+    context: "#401",
+    pr,
+  };
+  const rowAfter = {
+    ...rowBefore,
+    pr: {
+      ...pr,
+      localState: {
+        threads: [{ threadRef: "pwragent://thread/t401?backend=codex", running: false, snoozed: false, settled: false }],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+      },
+    },
+  };
+  const startFn = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "wt-401",
+    executionMode: "default" as const,
+    workMode: "worktree" as const,
+    turnStartFailure: { message: "Codex turn failed to start", phase: "turn" as const },
+  }));
+  const submit = vi.fn(async () => ({
+    threadId: "wt-401",
+    backend: "codex" as const,
+    queueStatus: "started" as const,
+    queueEntryId: "q-401",
+  }));
+
+  const { rerender } = render(
+    <FactoryPreparation
+      items={boardPreparationItems([rowBefore], true, projectKey)}
+      submit={submit}
+      starter={async () => startFn}
+    />,
+  );
+  await click(screen.getByRole("checkbox"));
+  fireEvent.change(screen.getByLabelText("Feedback for #401"), { target: { value: "Keep backoff capped at 30s" } });
+
+  // Refreshing the board when a thread attaches must not erase selection or typed feedback.
+  rerender(
+    <FactoryPreparation
+      items={boardPreparationItems([rowAfter], true, projectKey)}
+      submit={submit}
+      starter={async () => startFn}
+    />,
+  );
+  expect(screen.getByRole("checkbox")).toBeChecked();
+  expect(screen.getByLabelText("Feedback for #401")).toHaveValue("Keep backoff capped at 30s");
+
+  // Unlinked worktree turnStartFailure must stay retryable on the created thread without creating a second worktree.
+  rerender(
+    <FactoryPreparation
+      items={boardPreparationItems([rowBefore], true, projectKey)}
+      submit={submit}
+      starter={async () => startFn}
+    />,
+  );
+  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  const retryBtn = await screen.findByRole("button", { name: "Retry 1 failed" });
+  await click(retryBtn);
+  expect(startFn).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "wt-401" }));
+});
+
+it("batches handoff storage writes for multi-PR preparation and deduplicates trailing-slash/hash PR URLs", async () => {
+  await rememberFactoryHandoff(
+    "directory:/private/var/aster/",
+    { url: "https://github.com/Northwind/Aster/pull/1/", number: 1, title: "A" },
+    "pwragent://thread/t1?backend=codex",
+  );
+  await rememberFactoryHandoff(
+    "directory:/var/aster",
+    { url: "https://github.com/northwind/aster/pull/1#discussion_r1", number: 1, title: "A" },
+    "pwragent://thread/t1?backend=codex",
+  );
+  expect(readFactoryHandoffs()).toHaveLength(1);
+  window.localStorage.clear();
+
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+  try {
+    const rows = Array.from({ length: 10 }, (_, i) => ({
+      key: `pr:${i + 1}`,
+      lane: "Waiting" as const,
+      reason: "Checks passed",
+      title: `PR ${i + 1}`,
+      context: `#${i + 1}`,
+      pr: {
+        number: i + 1,
+        title: `PR ${i + 1}`,
+        url: `https://github.com/${repo.owner}/${repo.name}/pull/${i + 1}`,
+        lifecycle: "open" as const,
+        draft: false,
+        firstParty: true,
+        localState: {
+          threads: [{ threadRef: `pwragent://thread/t${i + 1}?backend=codex`, running: false, snoozed: false, settled: false }],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+        },
+      },
+    }));
+    const submit = vi.fn(async ({ threadId }: { threadId: string }) => ({
+      threadId,
+      backend: "codex" as const,
+      queueStatus: "queued" as const,
+      queueEntryId: `q-${threadId}`,
+    }));
+    render(<FactoryPreparation items={boardPreparationItems(rows, true, projectKey)} submit={submit} />);
+    await click(screen.getByRole("button", { name: "Select eligible" }));
+    setItemSpy.mockClear();
+    await click(screen.getByRole("button", { name: "Prepare 10 for final merge" }));
+    const handoffWrites = setItemSpy.mock.calls.filter(([k]) => k === "pwragent.factory.recentHandoffs.v1").length;
+    expect(handoffWrites).toBe(1);
+    expect(readFactoryHandoffs()).toHaveLength(10);
+  } finally {
+    setItemSpy.mockRestore();
+  }
+});
+
+it("coalesces to-do broadcast bursts with one listener, ignores stale listThreadTodos responses, and skips redundant focus readSettings", async () => {
+  const todoListeners = new Set<() => void>();
+  const pending: Array<(v: { todos: unknown[]; mergeMethods: { defaultMethod: "squash"; byProject: Record<string, never> } }) => void> = [];
+  const listThreadTodos = vi.fn(() => new Promise((resolve) => { pending.push(resolve as never); }));
+  const readSettings = vi.fn(async () => ({ snapshot: { worktrees: {} } }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => list(0)),
+    openFactoryThread: vi.fn(async () => {}),
+    listThreadTodos,
+    onThreadTodosChanged: (cb: () => void) => {
+      todoListeners.add(cb);
+      return () => { todoListeners.delete(cb); };
+    },
+    readSettings,
+    onSettingsRuntimeChanged: () => () => {},
+  });
+  render(<FactoryWindow />);
+  await load();
+  while (pending.length) {
+    await act(async () => {
+      pending.shift()!({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } });
+    });
+  }
+  await click(screen.getByRole("button", { name: /^Project to-dos/ }));
+  expect(todoListeners.size).toBe(1);
+
+  const callsBeforeBurst = listThreadTodos.mock.calls.length;
+  const settingsBeforeFocus = readSettings.mock.calls.length;
+  await act(async () => {
+    for (let i = 0; i < 10; i++) {
+      for (const cb of todoListeners) cb();
+    }
+    window.dispatchEvent(new Event("focus"));
+    await Promise.resolve();
+  });
+  expect(listThreadTodos.mock.calls.length - callsBeforeBurst).toBe(1);
+  expect(readSettings.mock.calls.length - settingsBeforeFocus).toBe(0);
+
+  // Trigger a second refresh while the first is still in flight; resolve fresh BEFORE stale.
+  const staleResolver = pending.shift()!;
+  await click(screen.getByRole("button", { name: "Refresh to-dos" }));
+  const freshResolver = pending.shift()!;
+  await act(async () => {
+    freshResolver({
+      todos: [{
+        id: "fresh-1", backend: "codex", threadId: "t1", kind: "reminder", status: "open",
+        title: "Fresh blocker", sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
+      }],
+      mergeMethods: { defaultMethod: "squash", byProject: {} },
+    });
+  });
+  await act(async () => {
+    staleResolver({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } });
+  });
+  expect(screen.getByText("Fresh blocker")).toBeVisible();
+});
+
+it("resets ThreadFactoryActions state when PR changes and ignores stale inspect responses", async () => {
+  let resolveInspect1!: (v: unknown) => void;
+  const readFactoryProject = vi.fn(() => new Promise((r) => { resolveInspect1 = r; }));
+  const submitThreadReply = vi.fn(async () => ({ threadId: "t1", backend: "codex" as const, queueStatus: "started" as const }));
+  const api = { submitThreadReply, readFactoryProject } as never;
+  const thread = {
+    id: "t1",
+    source: "codex",
+    title: "T1",
+    linkedDirectories: [{ path: "/example/aster", label: "Aster" }],
+    homeProject: { directoryKey: projectKey },
+  } as never;
+  const pr1 = {
+    number: 401, org: repo.owner, repo: repo.name,
+    url: `https://github.com/${repo.owner}/${repo.name}/pull/401`,
+    title: "PR 1", state: "open", headSha: headOid, baseSha: baseOid,
+  } as never;
+  const pr2 = {
+    number: 402, org: repo.owner, repo: repo.name,
+    url: `https://github.com/${repo.owner}/${repo.name}/pull/402`,
+    title: "PR 2", state: "open", headSha: nextBase, baseSha: baseOid,
+  } as never;
+
+  const { rerender } = render(<ThreadFactoryActions thread={thread} pr={pr1} api={api} />);
+  await click(screen.getByRole("button", { name: "Prepare #401 for final merge" }));
+  expect(screen.getByRole("button", { name: "Started in thread" })).toBeDisabled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Inspect checks & risk" }));
+  rerender(<ThreadFactoryActions thread={thread} pr={pr2} api={api} />);
+  expect(screen.getByRole("button", { name: "Prepare #402 for final merge" })).toBeEnabled();
+
+  await act(async () => {
+    resolveInspect1({ repository: { owner: "other", name: "other", id: "x" }, pullRequests: [] });
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
 });

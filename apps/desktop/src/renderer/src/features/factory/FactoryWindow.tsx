@@ -10,6 +10,7 @@ import type {
 import {
   FACTORY_WALKTHROUGH_QUEUES,
   FACTORY_WALKTHROUGH_QUEUE_META,
+  normalizeFactoryPrUrl,
   partitionWalkthroughQueues,
 } from "@pwragent/shared/factory-walkthrough";
 import type {
@@ -21,7 +22,7 @@ import { SignalCount } from "../../components/SignalCount";
 import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
-import { FactoryDecisionInbox, filterProjectDecisionTodos } from "./FactoryDecisionInbox";
+import { FactoryDecisionInbox, filterProjectDecisionTodos, type SharedFactoryTodos } from "./FactoryDecisionInbox";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
@@ -425,11 +426,11 @@ function FactoryBoard(props: {
     };
     syncWorktreeFolder();
     const dispose = onSettingsRuntimeChanged?.(syncWorktreeFolder);
-    window.addEventListener("focus", syncWorktreeFolder);
+    if (!dispose) window.addEventListener("focus", syncWorktreeFolder);
     return () => {
       active = false;
       dispose?.();
-      window.removeEventListener("focus", syncWorktreeFolder);
+      if (!dispose) window.removeEventListener("focus", syncWorktreeFolder);
     };
   }, [onSettingsRuntimeChanged, readSettings]);
 
@@ -438,36 +439,78 @@ function FactoryBoard(props: {
     [handoffs, projectKey],
   );
   const preparedPrUrls = useMemo(
-    () => new Set(projectHandoffs.filter((item) => item.prUrl).map((item) => item.prUrl.toLowerCase())),
+    () => new Set(
+      projectHandoffs
+        .filter((item) => item.prUrl)
+        .map((item) => normalizeFactoryPrUrl(item.prUrl) ?? item.prUrl.toLowerCase()),
+    ),
     [projectHandoffs],
   );
 
   const projectHandoffsRef = useRef(projectHandoffs);
   projectHandoffsRef.current = projectHandoffs;
-  const [rawOpenTodos, setRawOpenTodos] = useState<Awaited<ReturnType<NonNullable<DesktopApi["listThreadTodos"]>>>["todos"]>();
+  type TodosListResult = Awaited<ReturnType<NonNullable<DesktopApi["listThreadTodos"]>>>;
+  const [rawOpenTodos, setRawOpenTodos] = useState<TodosListResult["todos"]>();
+  const [todoMergeMethods, setTodoMergeMethods] = useState<TodosListResult["mergeMethods"]>();
+  const [todosLoadError, setTodosLoadError] = useState("");
+  const todosRequestSeqRef = useRef(0);
+  const todosScheduledRef = useRef(false);
+  const refreshTodosNowRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!listThreadTodos || !projectKey) {
       setRawOpenTodos(undefined);
+      setTodoMergeMethods(undefined);
+      setTodosLoadError("");
+      refreshTodosNowRef.current = () => {};
       return;
     }
     let active = true;
     const requestedKey = projectKey;
-    const refreshCount = () => {
+    const runFetch = () => {
+      const seq = ++todosRequestSeqRef.current;
       void listThreadTodos({ status: "open" }).then((result) => {
-        if (!active || activeProjectKeyRef.current !== requestedKey) return;
+        if (!active || activeProjectKeyRef.current !== requestedKey || todosRequestSeqRef.current !== seq) return;
         setRawOpenTodos(result.todos);
-      }, () => {});
+        setTodoMergeMethods(result.mergeMethods);
+        setTodosLoadError(result.errors?.join(" · ") ?? "");
+      }, (cause: unknown) => {
+        if (!active || activeProjectKeyRef.current !== requestedKey || todosRequestSeqRef.current !== seq) return;
+        const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+        setTodosLoadError(message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim()
+          || "Could not load project to-dos.");
+      });
     };
-    refreshCount();
-    const dispose = onThreadTodosChanged?.(refreshCount);
-    window.addEventListener("focus", refreshCount);
+    const scheduleRefresh = () => {
+      if (todosScheduledRef.current) return;
+      todosScheduledRef.current = true;
+      queueMicrotask(() => {
+        todosScheduledRef.current = false;
+        if (active && activeProjectKeyRef.current === requestedKey) runFetch();
+      });
+    };
+    refreshTodosNowRef.current = runFetch;
+    runFetch();
+    const dispose = onThreadTodosChanged?.(scheduleRefresh);
+    window.addEventListener("focus", scheduleRefresh);
     return () => {
       active = false;
+      todosScheduledRef.current = false;
+      refreshTodosNowRef.current = () => {};
       dispose?.();
-      window.removeEventListener("focus", refreshCount);
+      window.removeEventListener("focus", scheduleRefresh);
     };
   }, [listThreadTodos, onThreadTodosChanged, projectKey]);
+
+  const sharedTodos = useMemo<SharedFactoryTodos>(
+    () => ({
+      todos: rawOpenTodos,
+      mergeMethods: todoMergeMethods,
+      loadError: todosLoadError,
+      refresh: () => refreshTodosNowRef.current(),
+    }),
+    [rawOpenTodos, todoMergeMethods, todosLoadError],
+  );
 
   useEffect(() => {
     if (!projectKey || !rawOpenTodos) {
@@ -870,6 +913,7 @@ function FactoryBoard(props: {
                     projectKey={project.key}
                     rows={rows}
                     worktreeFolderRevision={worktreeFolderRevision}
+                    sharedTodos={sharedTodos}
                     list={api.listThreadTodos}
                     runAction={api.runThreadTodoAction}
                     resolveTodo={api.resolveThreadTodo}

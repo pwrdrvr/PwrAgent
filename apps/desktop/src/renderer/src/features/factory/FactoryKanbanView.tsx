@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
 import { ChevronRightIcon } from "../../icons/ChevronRightIcon";
@@ -88,7 +89,7 @@ export function FactoryKanbanView(props: {
                       row={row}
                       column="Snoozed / Intake"
                       selected={props.selectedKey === row.key}
-                      prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(row.pr.url.toLowerCase()))}
+                      prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
                       onSelect={props.onSelect}
                     />
                   </li>
@@ -133,7 +134,7 @@ function FactoryKanbanColumnView(props: {
                 row={row}
                 column={column}
                 selected={props.selectedKey === row.key}
-                prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(row.pr.url.toLowerCase()))}
+                prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
                 onSelect={props.onSelect}
               />
             </li>
