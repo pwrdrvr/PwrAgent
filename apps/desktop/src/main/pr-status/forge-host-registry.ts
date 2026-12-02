@@ -10,7 +10,7 @@ import {
 import { FORGE_KINDS, FORGE_PRODUCTS, forgeKindForRemoteHost, type ForgeKind } from "@pwragent/shared/forge-product";
 import { isGithubEnterpriseLogin, MIN_GH_ENTERPRISE_DISCOVERY_MINOR } from "@pwragent/shared/github-enterprise-hosts";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
-import { runOwnedTextCommand } from "../owned-text-command";
+import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-command";
 import { CommandDiscoveryLifetime } from "../settings/command-discovery-lifetime";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { discoverGlabCommands } from "../settings/glab-discovery";
@@ -154,6 +154,7 @@ async function runGhStatusStdout(
   try {
     return (await runCli(command, args, env, signal)).stdout;
   } catch (error) {
+    if (error instanceof OwnedCommandCleanupError) throw error;
     signal?.throwIfAborted();
     // gh auth status --json hosts exits 1 whenever ANY single host fails auth
     // or network reachability (e.g. a VPN-only GHE host), while still writing
@@ -263,6 +264,7 @@ export async function discoverGlabHosts(options: {
     const { stdout, stderr } = await runCli(command, ["auth", "status", "--all"], clean, options.signal);
     return { state: "ready", hosts: parseGlabAllHostsStatus(`${stderr}\n${stdout}`) };
   } catch (error) {
+    if (error instanceof OwnedCommandCleanupError) throw error;
     options.signal?.throwIfAborted();
     // glab exits non-zero whenever ANY configured instance fails auth/network,
     // while still printing every host it successfully reached to stderr.
@@ -293,7 +295,7 @@ export type ForgeHostRegistryDeps = {
 export class ForgeHostRegistry {
   private readonly cache = new Map<ForgeKind, { at: number; snapshot: ForgeHostDiscoverySnapshot }>();
   private readonly inFlight = new Map<ForgeKind, Promise<ForgeHostDiscoverySnapshot>>();
-  private readonly discoveryLifetime = new CommandDiscoveryLifetime();
+  private readonly discoveryLifetime = new CommandDiscoveryLifetime(error => error instanceof OwnedCommandCleanupError);
   private readonly now: () => number;
   private readonly readSelection: (kind: ForgeKind) => ForgeHostSelectionConfig;
   private readonly readExtraKnownHosts: (kind: ForgeKind) => string[];
@@ -359,8 +361,8 @@ export class ForgeHostRegistry {
       if (this.hostSignature() !== previous) this.onHostsChanged?.();
       return snapshot;
     }, (error: unknown) => {
-      if (signal.aborted) return unavailable;
-      throw error;
+      if (!signal.aborted || error instanceof OwnedCommandCleanupError) throw error;
+      return unavailable;
     }).finally(() => {
       if (this.inFlight.get(kind) === pending) this.inFlight.delete(kind);
     }), unavailable);
@@ -457,8 +459,9 @@ export function closeForgeHostDiscovery(): Promise<void> {
   return getForgeHostRegistry().close();
 }
 
-export async function resetForgeHostDiscovery(): Promise<void> {
-  await closeForgeHostDiscovery();
+export function resetForgeHostDiscovery(): void {
+  // The old registry is already closed to new work and its drain belongs to
+  // the shutdown barrier. Graduation can install a fresh one after the budget.
   defaultRegistry = undefined;
 }
 

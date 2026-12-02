@@ -46,7 +46,12 @@ async function builtHost(
   // running the concurrency oracle without the POSIX executable fixture.
   const fixtureGlab = blockForgeProbe && process.platform !== "win32" ? path.join(root, "glab") : undefined;
   if (fixtureGlab) {
-    fs.writeFileSync(fixtureGlab, `#!${process.execPath}
+    const fixtureNode = path.join(root, "fixture node");
+    const script = path.join(root, "glab.cjs");
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    fs.symlinkSync(process.execPath, fixtureNode);
+    fs.writeFileSync(fixtureGlab, `#!/bin/sh\nexec ${quote(fixtureNode)} ${quote(script)} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(script, `
       if (process.argv[2] === "--version") console.log("glab version 1.99.0");
       else if (process.argv.slice(2).join(" ") === "auth status --all") {
         const fs = require("node:fs");
@@ -55,7 +60,7 @@ async function builtHost(
         fs.renameSync(marker + ".tmp", marker);
         setInterval(() => {}, 60_000);
       } else process.exitCode = 1;
-    `, { mode: 0o755 });
+    `);
     env.PWRAGENT_GLAB_COMMAND = fixtureGlab;
   }
   const profile = ensureNamedProfileExists("fixture", { env });

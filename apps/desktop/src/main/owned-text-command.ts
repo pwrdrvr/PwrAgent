@@ -3,6 +3,10 @@ import { existsSync } from "node:fs";
 import { terminateOwnedProcessTree } from "./process-tree";
 import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, type WindowsJobWrappedCommand } from "./windows-job-wrapper";
 
+const STOPPED_PROCESS_PIPE_DRAIN_MS = 250;
+
+export class OwnedCommandCleanupError extends Error {}
+
 /**
  * Run a text command as an owned process tree: a POSIX process group, or a Windows Job.
  * A timeout, an output overflow, or an abort stops the tree. Completion
@@ -36,6 +40,8 @@ export async function runOwnedTextCommand(params: {
     let termination: Promise<void> | undefined;
     let timer: NodeJS.Timeout | undefined;
     let forceStop: NodeJS.Timeout | undefined;
+    let pipeDrain: NodeJS.Timeout | undefined;
+    let closed = false;
     let readyPoll: ReturnType<typeof startWindowsJobReadyPoll> | undefined;
     const cancelDeadline = () => {
       clearTimeout(timer);
@@ -46,9 +52,25 @@ export async function runOwnedTextCommand(params: {
       cancelDeadline();
       failure = reason;
       if (!windowsJob) {
-        termination = terminateOwnedProcessTree(child, { gracefulTimeoutMs: 250, forceTimeoutMs: 1_000 });
-        // Awaited once the child closes; a failure before then is not unhandled.
-        termination.catch(() => undefined);
+        termination = terminateOwnedProcessTree(child, { gracefulTimeoutMs: 250, forceTimeoutMs: 1_000 })
+          .catch((error: unknown) => {
+            throw new OwnedCommandCleanupError(`The ${params.jobName} process group did not terminate cleanly.`, { cause: error });
+          });
+        const boundPipeDrain = (treeFailure?: OwnedCommandCleanupError) => {
+          if (closed) return;
+          // A helper outside the group can still hold an inherited descriptor.
+          // Retire our streams even if that helper never closes its end.
+          pipeDrain = setTimeout(() => {
+            finish();
+            child.stdin.destroy();
+            child.stdout.destroy();
+            child.stderr.destroy();
+            reject(treeFailure ?? new OwnedCommandCleanupError(
+              `The ${params.jobName} process group exited without draining its stdio.`, { cause: reason },
+            ));
+          }, STOPPED_PROCESS_PIPE_DRAIN_MS);
+        };
+        void termination.then(() => boundPipeDrain(), boundPipeDrain);
       } else if (child.pid && child.exitCode === null && child.signalCode === null) {
         // The Job wrapper can stop and drain its descendants without a process
         // snapshot. An unresponsive wrapper is still fenced by KILL_ON_JOB_CLOSE.
@@ -117,6 +139,7 @@ export async function runOwnedTextCommand(params: {
     const finish = () => {
       cancelDeadline();
       clearTimeout(forceStop);
+      clearTimeout(pipeDrain);
       signal?.removeEventListener("abort", onAbort);
     };
     child.once("error", (error) => {
@@ -126,6 +149,7 @@ export async function runOwnedTextCommand(params: {
       reject(error);
     });
     child.once("close", (code, exitSignal) => {
+      closed = true;
       // A wrapper killed between ResumeThread and writing the marker leaves
       // no reliable start time. Charge at close unless it confirmed cleanup
       // without readiness (e.g. it fenced the still-suspended target).
@@ -135,7 +159,7 @@ export async function runOwnedTextCommand(params: {
       void (async () => {
         await termination;
         if (failure && windowsJob && child.pid && !windowsJobCleanupVerified(windowsJob)) {
-          throw new Error(`The Windows ${params.jobName} Job exited without confirming cleanup.`, { cause: failure });
+          throw new OwnedCommandCleanupError(`The Windows ${params.jobName} Job exited without confirming cleanup.`, { cause: failure });
         }
         if (failure) throw Object.assign(failure, { stdout, stderr });
         if (code !== 0) {

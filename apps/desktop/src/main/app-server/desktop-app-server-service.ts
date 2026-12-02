@@ -1417,6 +1417,7 @@ class DesktopAppServerService {
     if (!this.primaryPrThreadsByKey.has(key)) this.prPollingScheduler?.forgetTarget(key);
   });
   private backgroundPrPollingEnabled = false;
+  private prPollingShuttingDown = false;
   private prAutoDispatchAllowed = false;
   private prAutoDispatchBudgetConfig: PrAutoDispatchBudgetConfig = {
     capacity: DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
@@ -6843,6 +6844,7 @@ class DesktopAppServerService {
    * both gates take effect independently of renderer navigation demand.
    */
   syncPrPollingSchedulerState(): void {
+    if (this.prPollingShuttingDown) return;
     const settingsSyncGeneration = ++this.prPollingSettingsSyncGeneration;
     void (async () => {
       let backgroundPollingEnabled = DEFAULT_BACKGROUND_PR_POLLING;
@@ -7077,6 +7079,15 @@ class DesktopAppServerService {
     }
   }
 
+  preparePrPollingShutdown(): void {
+    if (this.prPollingShuttingDown) return;
+    this.prPollingShuttingDown = true;
+    this.prPollingSettingsSyncGeneration += 1;
+    this.backgroundPrPollingEnabled = false;
+    this.prAutoDispatchAllowed = false;
+    this.stopPrPollingScheduler();
+  }
+
   private stopPrPollingScheduler(): void {
     const wasRunning = this.prPollingScheduler !== undefined;
     if (this.prPollingScheduler) {
@@ -7100,6 +7111,7 @@ class DesktopAppServerService {
    * thread→PR contexts to poll). Idempotent: called on every snapshot.
    */
   private ensurePrPollingSchedulerStarted(): void {
+    if (this.prPollingShuttingDown) return;
     this.ensurePrReviewOfferCoordinator();
     if (this.prPollingScheduler) {
       if (this.backgroundPrPollingEnabled && this.prStatusRegistryLoaded && this.threadPullRequestLookup.loaded) {
@@ -7166,8 +7178,8 @@ class DesktopAppServerService {
       getForgeHostRegistry().discoverAll().catch(() => undefined),
     ])
       .then(() => {
-        // A late toggle-off could have torn the scheduler down while the
-        // registries were still loading; don't resurrect it.
+        // Toggling off or beginning shutdown can retire the scheduler while
+        // the registries are loading and forge discovery is settling.
         if (this.prPollingScheduler !== scheduler) {
           return;
         }
@@ -10044,6 +10056,7 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.preparePrPollingShutdown();
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();
@@ -10073,18 +10086,8 @@ class DesktopAppServerService {
     } catch {
       // Profile state never opened; nothing was installed.
     }
-    this.prPollingScheduler?.stop();
-    this.prPollingScheduler = undefined;
-    this.prPollingSettingsSyncGeneration += 1;
-    this.backgroundPrPollingEnabled = false;
-    this.prAutoDispatchAllowed = false;
     this.prAutoDispatchBudgetPaused = false;
     this.prAutoDispatchBudgetPausedAt = undefined;
-    if (this.prDiscoveryTimer) {
-      clearInterval(this.prDiscoveryTimer);
-      this.prDiscoveryTimer = undefined;
-    }
-    this.prDiscoveryLastRefreshedAt.clear();
     this.prPollingSettingsUnsubscribe?.();
     this.prPollingSettingsUnsubscribe = undefined;
     this.prGraphqlClient = undefined;
