@@ -1,4 +1,4 @@
-import { buildModelMenu, modelMenuOtherLabel } from "@pwragent/shared/model-menu";
+import { buildModelMenu, findModelOption, modelMenuOtherLabel } from "@pwragent/shared/model-menu";
 import { codexProviderIdOfModel, formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
 import type { ModelMenuEntry } from "@pwragent/shared/model-menu";
 import {
@@ -9,7 +9,7 @@ import {
   type MessagingSurfaceAction,
 } from "@pwragent/messaging-interface";
 
-type MessagingModelOption = ModelMenuEntry & { label?: string; current?: boolean };
+type MessagingModelOption = ModelMenuEntry & { label?: string; current?: boolean; defaultContextVariant?: boolean };
 
 /** All messaging model pickers use the desktop rule and the same nested pages. */
 export function buildMessagingModelMenuActions<T extends MessagingModelOption>(params: {
@@ -51,10 +51,14 @@ export function buildMessagingModelMenuActions<T extends MessagingModelOption>(p
     pageIndex,
   });
   const models = section === "other" ? menu.other : group?.models ?? menu.primary;
+  // A saved bare Claude id marks its pair's Default-window row, found once.
+  const currentId = params.currentModelId
+    ? findModelOption(catalog, params.currentModelId)?.id ?? params.currentModelId
+    : undefined;
   const entries: MessagingSurfaceAction[] = models.map((model, index) => ({
     id: typeof params.selectActionId === "string" ? params.selectActionId : params.selectActionId(model),
     label: `${formatModelOptionLabel(model)}${
-      (params.currentModelId ? model.id === params.currentModelId : model.current) ? " (current)" : ""
+      (currentId ? model.id === currentId : model.current) ? " (current)" : ""
     }`,
     fallbackText: String(index + 1),
     style: "secondary",

@@ -13,6 +13,7 @@ import {
   type DesktopHelperModelChoice,
   type DesktopHelperModelSettings,
 } from "@pwragent/shared/helper-models";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 
 export type CaptureOrigin = keyof typeof CAPTURE_HELPER_IDS;
 export type CaptureHelperId = (typeof CAPTURE_HELPER_IDS)[CaptureOrigin];
@@ -123,7 +124,7 @@ function finishState(
 ): CaptureRowState {
   if (summary?.discoveryPending) return { ...base, status: { kind: "backend-loading" } };
   if (!summary?.available) return { ...base, status: { kind: "backend-unavailable" } };
-  const offered = (id?: string) => !!id && base.models.some((entry) => entry.id === id);
+  const offered = (id?: string) => findOfferedModelOption(base.models, id) !== undefined;
   if (base.models.length > 0 && !offered(base.exact ? base.model : base.displayModel)) {
     return { ...base, status: { kind: "model-not-offered" } };
   }

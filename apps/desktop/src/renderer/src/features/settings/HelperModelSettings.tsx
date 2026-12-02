@@ -9,6 +9,7 @@ import {
   type HelperModelResolution,
 } from "@pwragent/shared/helper-models";
 import { type BackendModelOption, type BackendSummary } from "@pwragent/shared/contracts/backend";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { ModelSettingsPicker } from "../composer/ModelSettingsPicker";
 import { splitEffortChoices } from "../composer/model-settings-picker-model";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
@@ -41,7 +42,7 @@ function backendState(
 
 function modelLabel(id: string | undefined, models: readonly BackendModelOption[]): string {
   if (!id) return "";
-  return models.find((model) => model.id === id)?.label ?? id;
+  return findModelOption(models, id)?.label ?? id;
 }
 
 /**
@@ -194,9 +195,9 @@ export function HelperModelSettings(props: {
   const automaticLabel = modelLabel(automatic?.model, models);
   // Only a catalog that was read can say a model is not offered.
   const modelOffered = savedModel && codex.kind === "ready"
-    ? models.some((model) => model.id === savedModel)
+    ? findOfferedModelOption(models, savedModel) !== undefined
     : true;
-  const runningModel = models.find((model) => model.id === resolution?.model);
+  const runningModel = findOfferedModelOption(models, resolution?.model);
   // Undefined means the catalog names no efforts, and the resolver then runs
   // the saved one as is, so only a listed set can rule an effort out.
   const advertisedEfforts = runningModel?.supportsReasoning === false
@@ -281,7 +282,7 @@ export function HelperModelSettings(props: {
                       label: "Automatic",
                       ...(automaticLabel ? { description: `Runs ${automaticLabel} today.` } : {}),
                     },
-                    ...(savedModel && !models.some((model) => model.id === savedModel)
+                    ...(savedModel && !findOfferedModelOption(models, savedModel)
                       ? [{
                           value: savedModel,
                           label: savedModel,

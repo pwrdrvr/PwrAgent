@@ -23,6 +23,7 @@ import {
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingActivityStorage } from "@pwragent/owner-core/messaging-activity-storage";
 import type {
   MessagingBindingRecord,
@@ -818,9 +819,7 @@ export class MessagingTodoWorkflow {
       const baseConfig = this.startConfigFor(binding, todo);
       const summary = await this.destinationSummaryFor(binding, baseConfig);
       const startConfig = this.startConfigFor(binding, todo, summary);
-      const modelOption = summary?.launchpadOptions?.models?.find(
-        (candidate) => candidate.id === model,
-      );
+      const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], model);
       const efforts = reasoningEffortsForModel(summary?.launchpadOptions, modelOption);
       const nextEffort = startConfig.reasoningEffort
         && (efforts.length === 0 || efforts.includes(startConfig.reasoningEffort))
@@ -2036,9 +2035,7 @@ export class MessagingTodoWorkflow {
   ): Promise<void> {
     const startConfig = this.startConfigFor(binding, todo);
     const summary = await this.destinationSummaryFor(binding, startConfig);
-    const modelOption = summary?.launchpadOptions?.models?.find(
-      (candidate) => candidate.id === startConfig.model,
-    );
+    const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], startConfig.model);
     const efforts = reasoningEffortsForModel(summary?.launchpadOptions, modelOption);
     const choices = efforts.length > 0 ? efforts : ["low", "medium", "high"];
     const currentEffort = displayedReasoningEffort(
@@ -2067,9 +2064,7 @@ export class MessagingTodoWorkflow {
     const baseConfig = this.startConfigFor(binding, todo);
     const summary = await this.destinationSummaryFor(binding, baseConfig);
     const startConfig = this.startConfigFor(binding, todo, summary);
-    const modelOption = summary?.launchpadOptions?.models?.find(
-      (candidate) => candidate.id === startConfig.model,
-    );
+    const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], startConfig.model);
     const speeds: CodexSpeed[] = codexSpeedOptions(
       modelOption,
       summary?.codexFastAllowed !== false,

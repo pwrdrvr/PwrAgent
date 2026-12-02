@@ -23,7 +23,7 @@ import {
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
-import { findModelOption } from "@pwragent/shared/model-menu";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-menu";
 import {
   UNAVAILABLE_MODEL_SWITCH_COST_NOTE,
   formatUnavailableModelRecoveryPrompt,
@@ -1450,7 +1450,7 @@ function resolveReviewerSelection(params: {
     ? params.override.model
     : fallbackSummary ? undefined : params.threadModel;
   const model =
-    models.find((candidate) => candidate.id === requestedModel)
+    findModelOption(models, requestedModel)
     ?? getDefaultModelOption(summary);
   const requestedReasoning = params.override
     ? params.override.reasoningEffort
@@ -11713,15 +11713,11 @@ function useComposerController(props: ComposerProps) {
         const configuredDefaults = filesystemFederationTarget?.scope === "remote"
           ? refreshedBackend.modelDefaults
           : props.providerModelDefaults?.[backend];
-        const configuredModelOption = refreshedModels.find(
-          (model) => model.id === configuredDefaults?.model,
-        );
+        const configuredModelOption = findModelOption(refreshedModels, configuredDefaults?.model);
         const nextModelOption =
           (shouldAdoptRefreshedDefault
             ? configuredModelOption
-            : refreshedModels.find(
-                (model) => model.id === latestLaunchpad.model,
-              )) ??
+            : findModelOption(refreshedModels, latestLaunchpad.model)) ??
           getDefaultModelOption(refreshedBackend);
         if (!nextModelOption) {
           return;
@@ -12179,7 +12175,7 @@ function useComposerController(props: ComposerProps) {
         : props.providerModelDefaults?.[activeProviderKey ?? backend.kind]
       : undefined;
     const profileModelOption =
-      modelOptions.find((option) => option.id === profileModelDefaults?.model)
+      findModelOption(modelOptions, profileModelDefaults?.model)
       ?? getDefaultModelOption(modelBackend);
     const profileReasoningOptions = getReasoningEffortsForModel(
       backend,
@@ -12354,9 +12350,7 @@ function useComposerController(props: ComposerProps) {
       }
       return (
         !recent.model
-        || (summary.launchpadOptions?.models ?? []).some(
-          (model) => model.id === recent.model,
-        )
+        || findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model) !== undefined
       );
     });
     // Identity is the list position, not the rendered label: the store dedupes
@@ -15522,7 +15516,7 @@ function useComposerController(props: ComposerProps) {
       summary: BackendSummary | undefined,
       id: string | undefined,
     ): ModelOption | undefined =>
-      summary?.launchpadOptions?.models?.find((candidate) => candidate.id === id);
+      findModelOption(summary?.launchpadOptions?.models ?? [], id);
     const { stops, hasModelDefault } = splitEffortChoices(reviewerReasoningOptions);
     // Each Codex model provider is its own rail entry, as on a new thread,
     // so the checked entry is the provider the pill names.
@@ -15704,8 +15698,8 @@ function useComposerController(props: ComposerProps) {
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
-      const ownerModel = ownerModels.find((candidate) => candidate.id === remembered?.model)
-        ?? ownerModels.find((candidate) => candidate.id === configuredDefaults?.model)
+      const ownerModel = findModelOption(ownerModels, remembered?.model)
+        ?? findModelOption(ownerModels, configuredDefaults?.model)
         ?? (nextBackend === "codex"
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
           : defaultOption);

@@ -1,6 +1,7 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
 import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 
 type RequestedModelSettings = {
   model?: string;
@@ -20,7 +21,7 @@ export function assertThreadModelSettingsAvailable(
     throw new Error("fastMode is not supported unless it is a boolean. Pass true or false, or omit fastMode.");
   }
   const models = options?.models ?? [];
-  const model = models.find((candidate) => candidate.id === (requested.model ?? resolvedModel));
+  const model = findOfferedModelOption(models, requested.model ?? resolvedModel);
   if (requested.model !== undefined && !model) {
     throw new Error(formatUnavailableModelMessage({
       backend,

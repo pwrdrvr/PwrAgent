@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/model-defaults";
 import type { ComposerThreadOwner } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   getNextReleasableQueuedTurn,
   type ComposerDraftStore,
@@ -379,9 +380,7 @@ export function useQueuedTurnRelease(params: {
       }
 
       const selectedModelOption =
-        backend.launchpadOptions?.models?.find(
-          (option) => option.id === releaseThread.model,
-        ) ??
+        findModelOption(backend.launchpadOptions?.models ?? [], releaseThread.model) ??
         getDefaultModelOption(backend);
       const supportsReasoning =
         selectedModelOption?.supportsReasoning ??

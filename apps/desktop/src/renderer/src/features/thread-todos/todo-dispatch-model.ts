@@ -3,12 +3,13 @@ import type { CodexSpeed } from "@pwragent/shared/codex-speed";
 import type { ThreadTodo, ThreadTodoModelSettings, ThreadTodoPlacement } from "@pwragent/shared/contracts/thread-todos";
 import { effectiveThreadTodoPlacement, resolveThreadTodoPlacement } from "@pwragent/shared/contracts/thread-todos";
 import { codexSpeedOptions } from "@pwragent/shared/codex-speed";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { FEDERATION_TARGET_AVAILABILITY_LABEL } from "../chrome/federation-thread-targets";
 
 export function formatTodoDispatchSettings(settings: ThreadTodoModelSettings, backends: BackendSummary[]): string {
   const summary = backends.find((entry) => entry.kind === settings.backend);
-  const model = summary?.launchpadOptions?.models?.find((entry) => entry.id === settings.model);
+  const model = findModelOption(summary?.launchpadOptions?.models ?? [], settings.model);
   return [formatOwnerProviderLabel(settings.backend, settings.model, backends), model?.label ?? settings.model ?? "Default model",
     settings.reasoningEffort].filter(Boolean).join(" · ");
 }
@@ -17,7 +18,7 @@ export function todoDispatchRecentResolves(settings: ThreadTodoModelSettings, ba
   const backend = backends.find((entry) => entry.kind === settings.backend && entry.available && entry.capabilities.createThread);
   if (!backend) return false;
   const models = backend.launchpadOptions?.models ?? [];
-  const model = settings.model ? models.find((entry) => entry.id === settings.model)
+  const model = settings.model ? findOfferedModelOption(models, settings.model)
     : models.find((entry) => entry.current) ?? models[0];
   if (settings.model && !model) return false;
   if (!settings.reasoningEffort) return true;
@@ -30,12 +31,14 @@ export function todoDispatchRecentResolves(settings: ThreadTodoModelSettings, ba
 /** Custom changes choose valid defaults for the new provider/model. */
 export function customTodoDispatchSettings(backend: BackendSummary, modelId?: string, effort?: string): ThreadTodoModelSettings {
   const models = backend.launchpadOptions?.models ?? [];
-  const model = models.find((entry) => entry.id === modelId) ?? models.find((entry) => entry.current) ?? models[0];
+  const named = findOfferedModelOption(models, modelId);
+  const model = named ?? models.find((entry) => entry.current) ?? models[0];
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend.launchpadOptions?.reasoningEfforts ?? [];
   const reasoningEffort = efforts.includes(effort ?? "") ? effort
     : model?.defaultReasoningEffort && efforts.includes(model.defaultReasoningEffort) ? model.defaultReasoningEffort
     : efforts.includes("high") ? "high" : efforts[0];
-  return { backend: backend.kind, model: model?.id, reasoningEffort };
+  // A bare Claude id keeps running the Default context window.
+  return { backend: backend.kind, model: named ? modelId : model?.id, reasoningEffort };
 }
 
 /** How a handoff's settings were fitted to a machine's catalog. */
@@ -58,7 +61,7 @@ export function fitTodoDispatchSettings(
   if (same) {
     const models = same.launchpadOptions?.models ?? [];
     if (models.length === 0 || todoDispatchRecentResolves(settings, [same])) return { settings, fit: "kept" };
-    if (settings.model && models.some((entry) => entry.id === settings.model)) {
+    if (settings.model && findOfferedModelOption(models, settings.model)) {
       return { settings: customTodoDispatchSettings(same, settings.model, settings.reasoningEffort), fit: "effort" };
     }
     return { settings: customTodoDispatchSettings(same, undefined, settings.reasoningEffort), fit: "model" };

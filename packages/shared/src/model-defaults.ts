@@ -1,5 +1,5 @@
 import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "./contracts/backend";
-import { modelMenuEntryProviderId } from "./model-menu";
+import { findModelOption, modelMenuEntryProviderId } from "./model-menu";
 
 /**
  * Which model and reasoning effort a thread starts on when nothing names one,
@@ -57,7 +57,7 @@ export function modelOptionFor(
 ): BackendModelOption | undefined {
   const models = options?.models ?? [];
   for (const candidate of candidates) {
-    const model = candidate === undefined ? undefined : models.find((entry) => entry.id === candidate);
+    const model = findModelOption(models, candidate);
     if (model) return model;
   }
   return defaultModelOption(backend, options);

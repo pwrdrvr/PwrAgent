@@ -32,6 +32,7 @@ import type {
 } from "@pwragent/messaging-interface";
 import { isAcpBackendId, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import {
   applyActionCapabilityLimits,
@@ -116,9 +117,7 @@ export function buildBindingStatusIntent(params: {
     preferences?.model ??
     defaults?.model ??
     unavailable();
-  const modelOption = params.backendSummary?.launchpadOptions?.models?.find(
-    (option) => option.id === model,
-  );
+  const modelOption = findModelOption(params.backendSummary?.launchpadOptions?.models ?? [], model);
   const reasoningEfforts = reasoningEffortsForModel(
     params.backendSummary?.launchpadOptions,
     modelOption,

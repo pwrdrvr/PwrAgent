@@ -39,6 +39,7 @@ import type {
 } from "@pwragent/shared/contracts/settings";
 import type { FederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingBindingRecord, MessagingBrowseSessionRecord, MessagingApprovalDecision, MessagingChannelKind, MessagingChannelRef, MessagingDefaultAgentScope, MessagingInboundCallbackEvent, MessagingJsonValue, MessagingManagedTopicRecord, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import { directoryForProjectSelection as legacyDirectoryForProjectSelection } from "./messaging-resume-browser.js";
@@ -514,7 +515,7 @@ export function normalizeNewThreadSessionForBackend(
   }
   const models = backend.launchpadOptions?.models ?? [];
   if (preferences.model !== undefined) {
-    const modelIsValid = models.some((model) => model.id === preferences.model);
+    const modelIsValid = findOfferedModelOption(models, preferences.model) !== undefined;
     if (models.length === 0) {
       delete preferences.model;
     } else if (!modelIsValid) {
