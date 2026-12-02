@@ -212,11 +212,6 @@ function ReviewVerdictBadge(props: {
   );
 }
 
-function runAgainRequest(context: AppServerReviewContext | undefined): { pullRequest?: string } {
-  const pullRequest = context?.pullRequest?.url;
-  return pullRequest ? { pullRequest } : {};
-}
-
 export function TranscriptReview(props: TranscriptReviewProps) {
   const { review, reviewer, output: suppliedOutput, couldNotRun } = props.entry;
   const lifecycleFailure = reviewEntryFailure(props.entry);
@@ -253,6 +248,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     : undefined;
   const trackable = !failure && (!content?.partialTitle || content.findings.length > 0) && !isPendingEntryId(props.entry.id) && resultEntry;
   const tracking = useTrackedReview(trackable ? reviewThread : undefined, { sourceKey: props.entry.id });
+  const trackedReview = tracking.review;
   // A review still running: the owner says whether it will auto-fix.
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
   const autoFix = useReviewAutoFix(runningTurnId ? reviewThread : undefined);
@@ -311,8 +307,8 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const body = failure
     ? invalid ? INVALID_REVIEW_JSON_MESSAGE
       : "Run the review again and let it finish to get a result."
-    // The status row below shows the reason once the review is tracked.
-    : couldNotRun ? (tracking.review?.couldNotRun ? "" : couldNotRun.explanation)
+    // The status row below shows the reason while the tracked review is open.
+    : couldNotRun ? (tracking.review?.couldNotRun && tracking.review.status === "open" ? "" : couldNotRun.explanation)
     : output?.overall_explanation ??
     (shouldHideReviewBody(summary, props.entry.review)
       ? ""
@@ -432,14 +428,12 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         </div>
       ) : null}
 
-      {trackable && tracking.review ? (
+      {trackable && trackedReview ? (
         <ReviewStatusRow
-          review={tracking.review}
+          review={trackedReview}
           busy={tracking.busy}
           update={tracking.update}
-          {...(runReviewAgain
-            ? { onRunAgain: () => runReviewAgain(runAgainRequest(tracking.review?.context ?? context)) }
-            : {})}
+          {...(runReviewAgain ? { onRunAgain: () => runReviewAgain(trackedReview) } : {})}
         />
       ) : null}
       {armed ? (

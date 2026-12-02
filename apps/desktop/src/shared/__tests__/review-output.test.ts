@@ -172,6 +172,21 @@ describe("parseReviewCouldNotRunText", () => {
     expect(parseReviewCouldNotRunText("No JSON here.")).toBeUndefined();
     expect(parseReviewCouldNotRunText(undefined)).toBeUndefined();
   });
+
+  // Rule: a report is read to its own closing brace, so text around it,
+  // braces included, neither hides it nor stands in for it.
+  it("reads a report followed by prose with braces, or after another object", () => {
+    const sandbox = { reason: "sandbox", explanation: "git diff was blocked." };
+    expect(parseReviewCouldNotRunText(
+      '{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked."}\nI tried `git diff ${BASE}`.',
+    )).toEqual(sandbox);
+    expect(parseReviewCouldNotRunText(
+      '{"reason":"first attempt"} then\n{"status":"could_not_run","reason":"sandbox","explanation":"git diff was blocked."}',
+    )).toEqual(sandbox);
+    expect(parseReviewCouldNotRunText(
+      '{"status":"could_not_run","reason":"sandbox","explanation":"a } in {braces} and \\"quotes\\"."} {',
+    )).toEqual({ reason: "sandbox", explanation: 'a } in {braces} and "quotes".' });
+  });
 });
 
 describe("could-not-run review items", () => {

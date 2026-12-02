@@ -87,6 +87,7 @@ import type { FederationRemoteTarget, FederationTarget } from "@pwragent/shared/
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { ThreadPricingSummary, ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadReviewTodo, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ToolOutputIncidentExplorerLens } from "@pwragent/shared/contracts/tool-output-incidents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
@@ -4919,16 +4920,15 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
-  // A review that could not run opens the same panel on the selected thread,
-  // with no card to resolve once the new review starts.
-  const runReviewAgain = useEventCallback((request: { pullRequest?: string }) => {
-    if (!selectedThread || selectedThread.lock) return;
-    setTodoReviewRequest({
-      id: ++todoReviewRequestId.current,
-      threadId: selectedThread.id,
-      backend: selectedThread.source,
-      ...(selectedThread.federation ? { federationTarget: selectedThread.federation.ref.target } : {}),
-      ...(request.pullRequest ? { pullRequest: request.pullRequest } : {}),
+  // A review that could not run, run again from the transcript, is replaced
+  // by the new review the way its To-do card's Run again replaces it.
+  const runReviewAgain = useEventCallback((review: ThreadReview) => {
+    const pullRequest = review.context?.pullRequest?.url;
+    const federationTarget = selectedThread?.federation?.ref.target;
+    startTodoReview({
+      ...threadReviewTodo(review),
+      ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+      action: { type: "start_review", ...(pullRequest ? { pullRequest } : {}) },
     });
   });
   useEffect(() => {

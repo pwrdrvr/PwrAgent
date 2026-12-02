@@ -710,9 +710,17 @@ describe("reviews that could not run", () => {
     expect(within(row).getByText(couldNotRun.explanation)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Mark handled" })).not.toBeInTheDocument();
     fireEvent.click(within(row).getByRole("button", { name: "Run again" }));
-    expect(runAgain).toHaveBeenCalledWith({});
+    // The tracked review goes along, so the new review replaces it.
+    expect(runAgain).toHaveBeenCalledWith(expect.objectContaining({ id: "review", couldNotRun }));
     fireEvent.click(within(row).getByRole("button", { name: "Dismiss" }));
     await waitFor(() => expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", status: "dismissed" }));
+  });
+
+  it("keeps the reason on the transcript card once the review is dismissed", async () => {
+    installApi(blocked, { ...blocked, status: "dismissed" });
+    render(<TranscriptReview entry={blockedEntry} parentThreadId="owner" />);
+    await waitFor(() => expect(document.querySelector(".review-status")).not.toBeNull());
+    expect(screen.getByText(couldNotRun.explanation)).toBeInTheDocument();
   });
 
   it("runs the review again from its To-do card instead of marking it handled", async () => {

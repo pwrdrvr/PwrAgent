@@ -64,7 +64,13 @@ import {
   prefersClaudeCodeReview,
   type NamedReviewPullRequest,
 } from "../../shared/review-command";
-import { formatReviewOutputText, parsePlainReview, parseReviewCouldNotRunText, parseReviewOutputText } from "../../shared/review-output";
+import {
+  formatReviewOutputText,
+  parsePlainReview,
+  parseReviewCouldNotRunText,
+  parseReviewOutputText,
+  readReviewContent,
+} from "../../shared/review-output";
 import type { CodexPwrdrvrTokenMiserActivation } from "../codex-app-server/desktop-client";
 import { getMainLogger } from "../log";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -156,9 +162,16 @@ function noVerdictReport(output: string | undefined): AppServerReviewCouldNotRun
   if (!text) return report("The reviewer finished without submitting a verdict.");
   // Broken review JSON says nothing a reader can use.
   if (/^(?:```(?:json)?\s*)?\{/.test(text)) return report("The reviewer's report was not valid review JSON.");
-  return report(text.length > NO_VERDICT_EXPLANATION_MAX_LENGTH
-    ? `${text.slice(0, NO_VERDICT_EXPLANATION_MAX_LENGTH).trimEnd()}…`
-    : text);
+  if (text.length <= NO_VERDICT_EXPLANATION_MAX_LENGTH) return report(text);
+  // Never keep half of a surrogate pair at the cut.
+  const clipped = text.slice(0, NO_VERDICT_EXPLANATION_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/u, "");
+  return report(`${clipped.trimEnd()}…`);
+}
+
+/** Findings, or a partial report, that a reader can still recover from the text. */
+function hasRecoverableReview(output: string | undefined): boolean {
+  const content = readReviewContent({ review: output ?? "" });
+  return content.findings.length > 0 || content.partialTitle !== undefined;
 }
 
 type ReviewSubAgentCardPatch = Partial<
@@ -2214,7 +2227,7 @@ export class ManagedReviewService {
       // A reply without a verdict or findings is not a review. Publishing it
       // as one let a blocked reviewer's prose be marked handled.
       const couldNotRun = reportedCouldNotRun
-        ?? (!parsed && parsePlainReview(output ?? "").findings.length === 0 ? noVerdictReport(output) : undefined);
+        ?? (!parsed && !hasRecoverableReview(output) ? noVerdictReport(output) : undefined);
       const review = couldNotRun
         ? `Review could not run: ${couldNotRun.explanation}`
         : parsed

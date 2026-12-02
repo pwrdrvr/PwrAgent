@@ -218,13 +218,49 @@ export function readReviewCouldNotRun(value: unknown): AppServerReviewCouldNotRu
   return { reason: record.reason === "no_verdict" ? "no_verdict" : readCouldNotRunReason(record.reason), explanation };
 }
 
-const COULD_NOT_RUN_OBJECT_START = /\{\s*"(?:status|reason|explanation)"\s*:/;
+const COULD_NOT_RUN_OBJECT_START = /\{\s*"(?:status|reason|explanation)"\s*:/g;
 
-/** Finds a could-not-run report in a reviewer's final text, fenced or not. */
+/**
+ * Finds a could-not-run report in a reviewer's final text, fenced or not.
+ * Each candidate is read to its own closing brace, so prose after the report
+ * (even prose with braces) does not hide it.
+ */
 export function parseReviewCouldNotRunText(text: string | undefined): AppServerReviewCouldNotRun | undefined {
-  const start = text ? COULD_NOT_RUN_OBJECT_START.exec(text) : undefined;
-  if (!text || !start) return undefined;
-  return normalizeReviewCouldNotRunRecord(readReviewArtifactObject(text.slice(start.index)));
+  if (!text) return undefined;
+  for (const start of text.matchAll(COULD_NOT_RUN_OBJECT_START)) {
+    const candidate = balancedJsonObject(text, start.index);
+    if (!candidate) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    const report = normalizeReviewCouldNotRunRecord(value);
+    if (report) return report;
+  }
+  return undefined;
+}
+
+/** The object that opens at `start`, read to its matching brace outside strings. */
+function balancedJsonObject(text: string, start: number): string | undefined {
+  let depth = 0;
+  let inString = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (char === "\\") index += 1;
+      else if (char === "\"") inString = false;
+    } else if (char === "\"") {
+      inString = true;
+    } else if (char === "{") {
+      depth += 1;
+    } else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, index + 1);
+    }
+  }
+  return undefined;
 }
 
 const COULD_NOT_RUN_REASON_LABELS: Record<AppServerReviewCouldNotRunReason, string> = {

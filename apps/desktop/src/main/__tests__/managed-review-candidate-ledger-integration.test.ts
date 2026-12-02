@@ -1208,6 +1208,58 @@ describe("ManagedReviewService candidate ledger lifecycle integration", () => {
     }
   });
 
+  // Rule: damaged JSON a reader can still recover findings from is published
+  // as the reviewer's text, not as a review that could not run.
+  it("publishes damaged review JSON with recoverable findings as the review", async () => {
+    const finding = (title: string) => JSON.stringify({
+      title, body: `${title} body.`, confidence_score: 1,
+      code_location: { absolute_file_path: "/repo/a.ts", line_range: { start: 70, end: 71 } },
+    });
+    const text = `{"findings":[${finding("Keep")},${finding("Damaged").replace('"start":70', '"start":7 + 63')}]}`;
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [{ id: "gpt-6.1-terra", label: "GPT-6.1-Terra", current: true, supportsReasoning: true }],
+    });
+    let nextThreadNumber = 0;
+    vi.spyOn(codexClient, "startThread").mockImplementation(async () => ({
+      threadId: `codex-fallback-thread-${++nextThreadNumber}`,
+    }));
+    const overlayStore = createOverlayStoreMock();
+    const upsertReview = vi.spyOn(overlayStore, "upsertManagedReviewEntry");
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      acpAgentStore: new AcpAgentStore(stateDb),
+      acpSessionStore: new AcpSessionStore(stateDb),
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+    try {
+      const parent = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      const review = await registry.startReview({
+        backend: "codex",
+        threadId: parent.threadId,
+        target: { type: "uncommittedChanges" },
+        runMode: "pwragent-sub-agent",
+      });
+      await codexClient.emit({
+        method: "turn/completed",
+        params: {
+          threadId: review.reviewThreadId,
+          turnId: review.turnId,
+          turn: { id: review.turnId, status: "completed", output: [{ type: "text", text }] },
+        },
+      });
+      const entry = upsertReview.mock.calls
+        .map(([call]) => call.entry)
+        .find((candidate) => candidate.id === `managed-review:${review.turnId}:result`);
+      expect(entry).toBeDefined();
+      expect(entry).not.toHaveProperty("couldNotRun");
+      expect(entry?.review).toBe(text);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each([
     {
       source: "prose",
