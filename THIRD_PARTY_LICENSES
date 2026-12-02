@@ -1077,17 +1077,15 @@ Apache-2.0
 
 BlueOak-1.0.0
 ~~~~~~~~~~~~~
-- @isaacs/nonrecursive-glob-match@1.0.1 | https://www.npmjs.com/package/@isaacs%2Fnonrecursive-glob-match
-- chownr@3.0.0 | https://github.com/isaacs/chownr
-- glob@14.0.2 | https://github.com/isaacs/node-glob
+- @isaacs/nonrecursive-glob-match@1.1.0 | https://www.npmjs.com/package/@isaacs%2Fnonrecursive-glob-match
+- glob@14.0.6 | https://github.com/isaacs/node-glob
 - lru-cache@11.5.3 | https://github.com/isaacs/node-lru-cache
-- minimatch@11.0.1 | https://github.com/isaacs/minimatch
+- minimatch@11.0.8 | https://github.com/isaacs/minimatch
 - minipass@7.1.3 | https://github.com/isaacs/minipass
 - minipass-flush@1.0.7 | https://github.com/isaacs/minipass-flush
 - path-scurry@3.0.0 | https://github.com/isaacs/path-scurry
 - sax@1.6.1 | https://github.com/isaacs/sax-js
-- tar@7.5.22 | https://github.com/isaacs/node-tar
-- yallist@5.0.0 | https://github.com/isaacs/yallist
+- tar@8.0.4 | https://github.com/isaacs/node-tar
 
 BSD-2-Clause
 ~~~~~~~~~~~~
@@ -1120,7 +1118,6 @@ BSD-3-Clause
 
 ISC
 ~~~
-- @isaacs/fs-minipass@4.0.1 | https://github.com/npm/fs-minipass
 - @npmcli/agent@5.0.2 | https://github.com/npm/agent
 - @npmcli/fs@6.0.0 | https://github.com/npm/fs
 - @npmcli/redact@5.0.0 | https://github.com/npm/redact
@@ -1395,7 +1392,7 @@ MIT
 - cors@2.8.6 | expressjs/cors
 - cose-base@1.0.3 | https://github.com/iVis-at-Bilkent/cose-base
 - cose-base@2.2.0 | https://github.com/iVis-at-Bilkent/cose-base
-- cross-spawn@7.0.6 | https://github.com/moxystudio/node-cross-spawn
+- cross-spawn@7.1.2 | https://github.com/moxystudio/node-cross-spawn
 - csstype@3.2.3 | https://github.com/frenic/csstype
 - cytoscape@3.34.3 | https://github.com/cytoscape/cytoscape.js
 - cytoscape-cose-bilkent@4.1.0 | https://github.com/cytoscape/cytoscape.js-cose-bilkent
@@ -1752,7 +1749,7 @@ MIT
 - w3c-keyname@2.2.8 | https://github.com/marijnh/w3c-keyname
 - web-namespaces@2.0.1 | wooorm/web-namespaces
 - whatwg-url@5.0.0 | jsdom/whatwg-url
-- ws@8.22.1 | https://github.com/websockets/ws
+- ws@8.23.0 | https://github.com/websockets/ws
 - zod@4.6.7 | https://github.com/colinhacks/zod
 - zwitch@2.0.4 | wooorm/zwitch
 
@@ -4064,53 +4061,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@isaacs/fs-minipass@4.0.1 (ISC)
--------------------------------
-
-Applies to:
-- @isaacs/fs-minipass@4.0.1 (ISC)
-- fs-minipass@3.0.3 (ISC)
-- isexe@2.0.0 (ISC)
-- minipass-pipeline@1.2.4 (ISC)
-- minipass-sized@2.0.0 (ISC)
-- once@1.4.0 (ISC)
-- semver@7.7.4 (ISC)
-- semver@7.8.5 (ISC)
-- which@2.0.2 (ISC)
-- wrappy@1.0.2 (ISC)
-- yallist@4.0.0 (ISC)
-
-Representative file: @isaacs/fs-minipass@4.0.1/LICENSE
-
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-@isaacs/nonrecursive-glob-match@1.0.1 (BlueOak-1.0.0)
+@isaacs/nonrecursive-glob-match@1.1.0 (BlueOak-1.0.0)
 -----------------------------------------------------
 
 Applies to:
-- @isaacs/nonrecursive-glob-match@1.0.1 (BlueOak-1.0.0)
+- @isaacs/nonrecursive-glob-match@1.1.0 (BlueOak-1.0.0)
 - lru-cache@11.5.3 (BlueOak-1.0.0)
 - minipass@7.1.3 (BlueOak-1.0.0)
 - minipass-flush@1.0.7 (BlueOak-1.0.0)
 - path-scurry@3.0.0 (BlueOak-1.0.0)
 - sax@1.6.1 (BlueOak-1.0.0)
-- tar@7.5.22 (BlueOak-1.0.0)
+- tar@8.0.4 (BlueOak-1.0.0)
 
-Representative file: @isaacs/nonrecursive-glob-match@1.0.1/LICENSE.md
+Representative file: @isaacs/nonrecursive-glob-match@1.1.0/LICENSE.md
 
 # Blue Oak Model License
 
@@ -6861,80 +6824,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-chownr@3.0.0 (BlueOak-1.0.0)
-----------------------------
-
-Applies to:
-- chownr@3.0.0 (BlueOak-1.0.0)
-- glob@14.0.2 (BlueOak-1.0.0)
-- yallist@5.0.0 (BlueOak-1.0.0)
-
-Representative file: chownr@3.0.0/LICENSE.md
-
-All packages under `src/` are licensed according to the terms in
-their respective `LICENSE` or `LICENSE.md` files.
-
-The remainder of this project is licensed under the Blue Oak
-Model License, as follows:
-
------
-
-# Blue Oak Model License
-
-Version 1.0.0
-
-## Purpose
-
-This license gives everyone as much permission to work with
-this software as possible, while protecting contributors
-from liability.
-
-## Acceptance
-
-In order to receive this license, you must agree to its
-rules.  The rules of this license are both obligations
-under that agreement and conditions to your license.
-You must not do anything with this software that triggers
-a rule that you cannot or will not follow.
-
-## Copyright
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe that contributor's
-copyright in it.
-
-## Notices
-
-You must ensure that everyone who gets a copy of
-any part of this software from you, with or without
-changes, also gets the text of this license or a link to
-<https://blueoakcouncil.org/license/1.0.0>.
-
-## Excuse
-
-If anyone notifies you in writing that you have not
-complied with [Notices](#notices), you can keep your
-license by taking all practical steps to comply within 30
-days after the notice.  If you do not do so, your license
-ends immediately.
-
-## Patent
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe any patent claims
-they can license or become able to license.
-
-## Reliability
-
-No contributor can revoke this license.
-
-## No Liability
-
-***As far as the law allows, this software comes as is,
-without any warranty or condition, and no contributor
-will be liable to anyone for any damages related to this
-software or this license, under any kind of legal claim.***
-
 combined-stream@1.0.8 (MIT)
 ---------------------------
 
@@ -7242,14 +7131,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-cross-spawn@7.0.6 (MIT)
+cross-spawn@7.1.2 (MIT)
 -----------------------
 
 Applies to:
-- cross-spawn@7.0.6 (MIT)
+- cross-spawn@7.1.2 (MIT)
 - proper-lockfile@4.1.2 (MIT)
 
-Representative file: cross-spawn@7.0.6/LICENSE
+Representative file: cross-spawn@7.1.2/LICENSE
 
 The MIT License (MIT)
 
@@ -9147,6 +9036,39 @@ WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEM
 OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
  ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+fs-minipass@3.0.3 (ISC)
+-----------------------
+
+Applies to:
+- fs-minipass@3.0.3 (ISC)
+- isexe@2.0.0 (ISC)
+- minipass-pipeline@1.2.4 (ISC)
+- minipass-sized@2.0.0 (ISC)
+- once@1.4.0 (ISC)
+- semver@7.7.4 (ISC)
+- semver@7.8.5 (ISC)
+- which@2.0.2 (ISC)
+- wrappy@1.0.2 (ISC)
+- yallist@4.0.0 (ISC)
+
+Representative file: fs-minipass@3.0.3/LICENSE
+
+The ISC License
+
+Copyright (c) Isaac Z. Schlueter and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
 function-bind@1.1.2 (MIT)
 -------------------------
 
@@ -9234,6 +9156,78 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+glob@14.0.6 (BlueOak-1.0.0)
+---------------------------
+
+Applies to:
+- glob@14.0.6 (BlueOak-1.0.0)
+
+Representative file: glob@14.0.6/LICENSE.md
+
+All packages under `src/` are licensed according to the terms in
+their respective `LICENSE` or `LICENSE.md` files.
+
+The remainder of this project is licensed under the Blue Oak
+Model License, as follows:
+
+-----
+
+# Blue Oak Model License
+
+Version 1.0.0
+
+## Purpose
+
+This license gives everyone as much permission to work with
+this software as possible, while protecting contributors
+from liability.
+
+## Acceptance
+
+In order to receive this license, you must agree to its
+rules.  The rules of this license are both obligations
+under that agreement and conditions to your license.
+You must not do anything with this software that triggers
+a rule that you cannot or will not follow.
+
+## Copyright
+
+Each contributor licenses you to do everything with this
+software that would otherwise infringe that contributor's
+copyright in it.
+
+## Notices
+
+You must ensure that everyone who gets a copy of
+any part of this software from you, with or without
+changes, also gets the text of this license or a link to
+<https://blueoakcouncil.org/license/1.0.0>.
+
+## Excuse
+
+If anyone notifies you in writing that you have not
+complied with [Notices](#notices), you can keep your
+license by taking all practical steps to comply within 30
+days after the notice.  If you do not do so, your license
+ends immediately.
+
+## Patent
+
+Each contributor licenses you to do everything with this
+software that would otherwise infringe any patent claims
+they can license or become able to license.
+
+## Reliability
+
+No contributor can revoke this license.
+
+## No Liability
+
+***As far as the law allows, this software comes as is,
+without any warranty or condition, and no contributor
+will be liable to anyone for any damages related to this
+software or this license, under any kind of legal claim.***
 
 gopd@1.2.0 (MIT)
 ----------------
@@ -11093,13 +11087,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-minimatch@11.0.1 (BlueOak-1.0.0)
+minimatch@11.0.8 (BlueOak-1.0.0)
 --------------------------------
 
 Applies to:
-- minimatch@11.0.1 (BlueOak-1.0.0)
+- minimatch@11.0.8 (BlueOak-1.0.0)
 
-Representative file: minimatch@11.0.1/LICENSE.md
+Representative file: minimatch@11.0.8/LICENSE.md
 
 # Blue Oak Model License
 
@@ -14175,13 +14169,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-ws@8.22.1 (MIT)
+ws@8.23.0 (MIT)
 ---------------
 
 Applies to:
-- ws@8.22.1 (MIT)
+- ws@8.23.0 (MIT)
 
-Representative file: ws@8.22.1/LICENSE
+Representative file: ws@8.23.0/LICENSE
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 Copyright (c) 2013 Arnout Kazemier and contributors

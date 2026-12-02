@@ -15,6 +15,10 @@ minimumReleaseAgeExclude:
   - 'glob@14.0.2'
   - 'minimatch@11.0.1'
   - 'path-scurry@3.0.0'
+  # Security updates for GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f,
+  # and GHSA-25mm-r35j-6hgm, published 2026-11-29 and 2026-11-30.
+  - 'cross-spawn@7.1.2'
+  - 'tar@8.0.4'
   # Explicit Codex protocol upgrade; the published type changes were inspected.
   - '@pwrdrvr/codex-app-server-protocol@0.164.0'
   # Operator approved the exact SDK and platform package exceptions on
@@ -182,17 +186,18 @@ overrides:
   "brace-expansion@1": "1.1.21"
   "brace-expansion@2": "2.1.7"
   "brace-expansion@5": "5.0.12"
+  "cross-spawn@7": "7.1.2"
   "dompurify": "3.4.17"
   "esbuild": "0.28.1"
   "fast-uri": "3.1.9"
   "form-data": "4.0.6"
   # Keep glob 7 for callback consumers; its parser compatibility is patched.
-  "glob@13": "14.0.2"
+  "glob@>=13 <15": "14.0.6"
   "hono": "4.13.18"
   "ip-address": "10.7.4"
   "js-yaml": "4.3.2"
   "katex@<0.18.2": "0.18.2"
-  "minimatch": "11.0.1"
+  "minimatch": "11.0.8"
   "postcss": "8.5.23"
   "prosemirror-model": "1.25.9"
   "prosemirror-view": "1.42.3"
@@ -200,14 +205,14 @@ overrides:
   "qs": "6.16.1"
   "rollup": "4.61.1"
   "source-map-js": "1.2.2"
-  "tar": "7.5.22"
+  "tar": "8.0.4"
   "tmp": "0.2.7"
   "undici@6": "6.29.1"
   "undici@7": "7.30.1"
   # Socket Mode also supports undici 8. Keep the v7 security floor without
   # collapsing its dual-major peer range to v7.
   "@slack/socket-mode@3.1.1>undici": "^7.30.1 || ^8.0.0"
-  "ws": "8.22.1"
+  "ws@8": "8.23.0"
 
 patchedDependencies:
   # Preserve legacy packaging APIs when adopting minimatch's named exports
@@ -221,3 +226,5 @@ patchedDependencies:
   "playwright@1.63.0": "patches/playwright@1.63.0.patch"
   "playwright-core@1.63.0": "patches/playwright-core@1.63.0.patch"
   dependency-cruiser@18.7.0: patches/dependency-cruiser@18.7.0.patch
+  # Finish hashing downloaded headers before tar 8 extracts them.
+  node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
