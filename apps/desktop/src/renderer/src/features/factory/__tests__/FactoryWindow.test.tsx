@@ -482,7 +482,7 @@ it("displays inventory, PR evidence and local branch times from their own observ
   await click(prRow(2));
   await click(prRow(1));
   for (const [label, offset] of [
-    [/Pull request inventory observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
+    [/Pull requests observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
   ] as const) {
     const time = screen.getByText(label).querySelector("time");
     expect(time).toHaveAttribute("datetime", new Date(observedAt + offset * 60_000).toISOString());
@@ -1401,7 +1401,7 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   });
   const view = render(<FactoryWindow />);
   await load();
-  await click(await screen.findByText("Prepare pull requests"));
+  await click(await screen.findByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   fireEvent.change(screen.getByLabelText("Feedback for #2"), { target: { value: "Cover cancellation" } });
   fireEvent.change(screen.getByLabelText("Feedback for #8"), { target: { value: "Verify migration rollback" } });
@@ -1417,7 +1417,7 @@ it("hands off ten selected PRs once each and retries only the failed delivery", 
   expect(read).toHaveBeenCalledTimes(1);
   view.unmount();
   render(<FactoryWindow />);
-  await click(await screen.findByRole("button", { name: /^Project to-dos\b/ }));
+  await click(await screen.findByRole("button", { name: /^To-dos\b/ }));
   const history = within(screen.getByRole("region", { name: "Recent handoffs" }));
   expect(history.getAllByRole("button")).toHaveLength(10);
   expect(await screen.findByText("Decide on cancellation")).toBeVisible();
@@ -1455,7 +1455,7 @@ it("keeps a partially delivered brief on the same planning thread and reads deci
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Start a project brief" }));
+  await click(screen.getByRole("button", { name: "Brief" }));
   fireEvent.change(screen.getByRole("textbox", { name: /What should Aster deliver/ }), { target: { value: "Support cancellation" } });
   await click(screen.getByRole("button", { name: "Draft specification" }));
   expect(await screen.findByText("Busy owner")).toBeVisible();
@@ -1466,7 +1466,7 @@ it("keeps a partially delivered brief on the same planning thread and reads deci
   expect(submit).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: "planned", input: [
     { type: "text", text: expect.stringContaining("Support cancellation") },
   ] }));
-  const todosBtn = await screen.findByRole("button", { name: /^Project to-dos\s+1$/ });
+  const todosBtn = await screen.findByRole("button", { name: /^To-dos\s+1$/ });
   await click(todosBtn);
   expect(await screen.findByText("Review cancellation spec")).toBeVisible();
   expect(screen.queryByText("Other project approval")).toBeNull();
@@ -1511,7 +1511,7 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Prepare" }));
   // PR #6 has two local threads and should offer a thread selector instead of being disabled.
   expect(screen.getByRole("combobox", { name: "Thread for #6" })).toBeVisible();
   await click(screen.getByRole("button", { name: "Select eligible" }));
@@ -1552,7 +1552,7 @@ it("separates Ready for final merge from Decisions & blockers and requires inlin
   });
   render(<FactoryWindow />);
   await load();
-  await click(await screen.findByRole("button", { name: /^Project to-dos\s+2$/ }));
+  await click(await screen.findByRole("button", { name: /^To-dos\s+2$/ }));
   const mergeRegion = within(screen.getByRole("region", { name: "Ready for final merge" }));
   const blockerRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
   expect(mergeRegion.getByText("Merge PR #7")).toBeVisible();
@@ -1579,7 +1579,7 @@ it("starts unlinked PRs in separate worktrees without replacing the project comp
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   await click(screen.getByRole("button", { name: "Prepare 3 for final merge" }));
   expect(config).toHaveBeenCalledOnce();
@@ -1716,7 +1716,7 @@ it("surfaces failed merge to-do responses as errors instead of Merged and preser
   });
   render(<FactoryWindow />);
   await load();
-  await click(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ }));
+  await click(await screen.findByRole("button", { name: /^To-dos\s+1$/ }));
   await click(screen.getByRole("button", { name: "Squash merge #7" }));
   await click(screen.getByRole("button", { name: "Confirm squash merge #7" }));
   expect(runAction).toHaveBeenCalledWith({ id: "m-fail", mergeMethod: "squash" });
@@ -1765,7 +1765,7 @@ it("strips unsent composer draft fields when factoryTaskStarter creates a worktr
   });
   render(<FactoryWindow />);
   await load();
-  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Prepare" }));
   await click(screen.getByRole("button", { name: "Select eligible" }));
   await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
   expect(start).toHaveBeenCalledOnce();
@@ -1828,7 +1828,7 @@ it("normalizes project keys for handoffs/badges and syncs configured worktree fo
     await load();
     // Kanban card picks up the normalized handoff ("Prepared" pill) AND badge includes the custom-worktree blocker.
     expect(await screen.findByText("Prepared")).toBeVisible();
-    await click(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ }));
+    await click(await screen.findByRole("button", { name: /^To-dos\s+1$/ }));
     expect(await screen.findByText("Custom worktree blocker")).toBeVisible();
     const handoffList = within(screen.getByRole("region", { name: "Recent handoffs" }));
     expect(handoffList.getAllByRole("listitem")).toHaveLength(1);
@@ -2175,7 +2175,7 @@ it("coalesces to-do broadcast bursts with one listener, ignores stale listThread
       pending.shift()!({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } });
     });
   }
-  await click(screen.getByRole("button", { name: /^Project to-dos/ }));
+  await click(screen.getByRole("button", { name: /^To-dos/ }));
   expect(todoListeners.size).toBe(1);
 
   const callsBeforeBurst = listThreadTodos.mock.calls.length;

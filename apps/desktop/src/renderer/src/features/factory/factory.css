@@ -10,30 +10,13 @@
   container-type: inline-size;
 }
 
-.factory-initial,
-.factory-heading {
+.factory-initial {
   padding: 18px 24px;
 }
 
+/* One toolbar row under the titlebar, which already names the window. */
 .factory-heading {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  align-items: flex-start;
-  justify-content: space-between;
-}
-
-.factory-heading-main {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.factory-heading-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
+  padding: 10px 24px 0;
 }
 
 .factory-view-switch {
@@ -82,14 +65,12 @@
   color: var(--accent-bright);
 }
 
-.factory-heading h1,
 .factory-initial h1 {
   margin: 0;
   font-size: 24px;
   font-weight: 650;
 }
 
-.factory-heading p,
 .factory-initial p {
   margin: 5px 0 0;
   color: var(--text-secondary);
@@ -103,17 +84,80 @@
 .factory-project-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 6px 12px;
   align-items: center;
-  margin-block-start: 10px;
+  min-height: 28px;
   min-width: 0;
 }
 
+.factory-project-bar__spacer {
+  flex: 1 1 0;
+}
+
 .factory-origin {
-  color: var(--text-secondary);
+  color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.factory-project-bar .factory-context {
+  white-space: nowrap;
+}
+
+/* Flat icon button, the same 28px box as the main window's toolbar. */
+.factory-icon-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.factory-icon-button:hover:not(:disabled) {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.factory-icon-button:focus-visible,
+.factory-toolbar-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.factory-icon-button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* A secondary action at the segmented control's height. */
+.factory-toolbar-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.factory-toolbar-button:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
 }
 
 .factory-context,
@@ -1495,16 +1539,13 @@
 }
 
 /* Semi-auto guided walkthrough bar & card panel */
+/* A row of chips, like the lane filters, rather than a boxed panel. */
 .factory-walkthrough-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 12px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--bg-panel);
 }
 
 .factory-walkthrough-bar-label {
@@ -1520,12 +1561,12 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: 26px;
   padding: 0 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  background: var(--bg-app);
-  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1534,11 +1575,13 @@
 
 .factory-walkthrough-launch:hover {
   background: var(--bg-panel-hover);
+  color: var(--text-primary);
 }
 
 .factory-walkthrough-launch[data-hot="true"] {
   border-color: var(--accent-border);
   background: var(--accent-soft);
+  color: var(--text-primary);
 }
 
 .factory-walkthrough {
@@ -1701,31 +1744,15 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding-block: 8px 12px;
+  padding-block: 2px 10px;
 }
 
-.factory-task-bar:empty {
-  display: none;
+.factory-view-switch__button .factory-filter-count {
+  margin-inline-start: 5px;
+  font-size: 11px;
 }
 
-.factory-task-bar button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.factory-task-bar [data-hot="true"] {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-}
-
-.factory-task-bar [data-hot="true"] .factory-filter-count,
-.factory-task-bar .button--primary[aria-expanded="true"] .factory-filter-count {
-  color: var(--accent-bright);
-}
-
-.factory-task-bar .button--primary[aria-expanded="true"]:hover:not([disabled]) {
-  background: var(--accent-soft);
+.factory-view-switch__button:is([aria-pressed="true"], [data-hot="true"]) .factory-filter-count {
   color: var(--accent-bright);
 }
 

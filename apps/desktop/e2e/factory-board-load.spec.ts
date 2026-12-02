@@ -316,7 +316,7 @@ for (const theme of themes) {
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-kanban-${theme}-after.png`) });
       }
 
-      const prepare = queue.getByRole("button", { name: "Prepare pull requests", exact: true });
+      const prepare = queue.getByRole("button", { name: "Prepare", exact: true });
       await prepare.click();
       await queue.getByRole("checkbox", { name: /#401 Fix queue retry/ }).check();
       await queue.getByRole("checkbox", { name: /#407 Add live Kanban/ }).check();
