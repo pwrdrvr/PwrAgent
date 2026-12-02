@@ -153,7 +153,8 @@ export type StackedAreaBand = {
   /** This series's own non-cumulative contribution at each trend bucket. */
   values: number[];
   /**
-   * Whether the band is thick enough at each bucket to draw its upper edge.
+   * Whether to draw the band's upper edge at each bucket: when it is at least
+   * `MIN_STROKED_BAND_SHARE` of the chart's peak, or the bucket's largest band.
    * A sliver's edge sits on the band below it, so stroking it would paint a
    * near-zero provider's color along that band's top (or along the total).
    */
@@ -601,9 +602,21 @@ export function buildUsageActivityOverview(params: {
   });
   const stackedPeak = running.reduce((peak, value) => Math.max(peak, value), 0);
   const minStrokedValue = stackedPeak * MIN_STROKED_BAND_SHARE;
-  const stackedBands: StackedAreaBand[] = unstrokedBands.map((band) => ({
+  // The bucket's largest band keeps its line even on a quiet bucket, so a
+  // low-usage stretch still has an outline instead of reading as zero.
+  const largestBandAt = trend.map((_, index) => {
+    let largest = -1;
+    unstrokedBands.forEach((band, bandIndex) => {
+      if (band.values[index] > 0 && (largest < 0 || band.values[index] > unstrokedBands[largest].values[index])) {
+        largest = bandIndex;
+      }
+    });
+    return largest;
+  });
+  const stackedBands: StackedAreaBand[] = unstrokedBands.map((band, bandIndex) => ({
     ...band,
-    stroked: band.values.map((value) => value > 0 && value >= minStrokedValue),
+    stroked: band.values.map((value, index) =>
+      value > 0 && (value >= minStrokedValue || largestBandAt[index] === bandIndex)),
   }));
 
   const totalInput = cachedInputTokens + uncachedInputTokens;

@@ -149,12 +149,16 @@ describe("usage activity overview properties and oracles", () => {
               if (b > 0) expect(stackedBands[b].lower[i]).toBe(stackedBands[b - 1].upper[i]);
               expect(stackedBands[b].upper[i]).toBe(stackedBands[b].lower[i] + stackedBands[b].values[i]);
               expect(stackedBands[b].values[i]).toBeGreaterThanOrEqual(0);
-              expect(stackedBands[b].stroked[i]).toBe(
-                stackedBands[b].values[i] > 0
-                && stackedBands[b].values[i] >= stackedPeak * MIN_STROKED_BAND_SHARE,
-              );
+              const value = stackedBands[b].values[i];
+              const isLargest = stackedBands.every((band) => band.values[i] <= value);
+              // A sliver never draws a line over the band below it, unless it is the bucket's largest band.
+              if (value < stackedPeak * MIN_STROKED_BAND_SHARE && !isLargest) expect(stackedBands[b].stroked[i]).toBe(false);
+              if (value === 0) expect(stackedBands[b].stroked[i]).toBe(false);
+              if (value >= stackedPeak * MIN_STROKED_BAND_SHARE && value > 0) expect(stackedBands[b].stroked[i]).toBe(true);
             }
             const expectedTotal = metric === "tokens" ? trend[i].totalTokens : trend[i].totalCostMicros;
+            // Every bucket with usage keeps an outline, however quiet it is next to the peak.
+            if (expectedTotal > 0) expect(stackedBands.some((band) => band.stroked[i])).toBe(true);
             expect(stackedBands.at(-1)!.upper[i]).toBe(expectedTotal);
           }
           expect(stackedPeak).toBe(Math.max(...stackedBands.at(-1)!.upper));
@@ -302,19 +306,23 @@ describe("usage activity overview properties and oracles", () => {
   it("draws no edge line for a sliver band stacked on top, so its color never traces the total", () => {
     // Counterexample from the 30-day chart: OpenAI Decisions used ~1e-6 of the
     // day's tokens, ranked last, stacked on top, and its yellow line drew the total.
+    // Day 1 is a quiet day: its largest band is far below 1% of the peak and keeps its line.
     const from = START;
-    const to = START + DAY_MS;
+    const to = START + 2 * DAY_MS;
     const turns = [
-      { provider: "openai", tokens: 1_800_000_000 },
-      { provider: "google", tokens: 1_600_000_000 },
-      { provider: "anthropic", tokens: 1_100_000_000 },
-      { provider: "openai-decisions", tokens: 938_400 },
+      { provider: "openai", tokens: 1_800_000_000, day: 0 },
+      { provider: "google", tokens: 1_600_000_000, day: 0 },
+      { provider: "anthropic", tokens: 1_100_000_000, day: 0 },
+      { provider: "openai-decisions", tokens: 938_400, day: 0 },
+      { provider: "openai", tokens: 2_000_000, day: 1 },
+      { provider: "openai-decisions", tokens: 1_000, day: 1 },
     ];
     const rows: OwnedUsageRow[] = turns.map((turn, index) => ({
       ...usageFixture({
         usageLineId: `sliver-${index}`, threadId: `sliver-t-${index}`, turnId: `sliver-turn-${index}`,
         provider: turn.provider, model: `${turn.provider}-model`, modelLabel: `${turn.provider}-model`,
-        createdAt: START + 60_000, startedAt: START + 60_000, completedAt: START + 120_000,
+        createdAt: START + turn.day * DAY_MS + 60_000, startedAt: START + turn.day * DAY_MS + 60_000,
+        completedAt: START + turn.day * DAY_MS + 120_000,
         uncachedInputTokens: turn.tokens, cacheWriteInputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
         totalTokens: turn.tokens, totalCostMicros: 0,
       }),
@@ -326,9 +334,16 @@ describe("usage activity overview properties and oracles", () => {
     expect(top.key).toBe("openai-decisions");
     expect(top.values.some((value) => value > 0)).toBe(true);
     expect(top.stroked.every((stroked) => !stroked)).toBe(true);
+    const openai = overview.stackedBands.find((band) => band.key === "openai")!;
+    const busy = openai.values.indexOf(1_800_000_000);
+    const quiet = openai.values.indexOf(2_000_000);
+    expect(busy).toBeGreaterThanOrEqual(0);
+    expect(quiet).toBeGreaterThanOrEqual(0);
     for (const band of overview.stackedBands.slice(0, -1)) {
-      expect(band.stroked.some(Boolean)).toBe(true);
+      expect(band.stroked[busy]).toBe(true);
     }
+    expect(openai.values[quiet]).toBeLessThan(overview.stackedPeak * MIN_STROKED_BAND_SHARE);
+    expect(openai.stroked[quiet]).toBe(true);
   });
 
   it("clamps oversized cacheWriteInputTokens defensively and returns zero savings for unpriced or uncached rows", () => {
