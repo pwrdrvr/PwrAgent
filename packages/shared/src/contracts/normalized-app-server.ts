@@ -2573,7 +2573,13 @@ export type AppServerNotification =
        * re-list watches; the event carries no watch rows.
        */
       method: "thread/prWatches/updated";
-      params: { backend: AppServerBackendKind; threadId: string; prKey?: string };
+      params: {
+        backend: AppServerBackendKind;
+        threadId: string;
+        prKey?: string;
+        /** Auto-fix changed without a change to the row's CI watch marks. */
+        ciWatchMarksChanged?: false;
+      };
     }
   | NavigationDirectoryGitStatusUpdatedNotification
   | NavigationThreadGitWorkingStateUpdatedNotification
@@ -3138,6 +3144,8 @@ export type AppServerNotification =
       method: "navigation/invalidated";
       params: {
         sourceMethod: string;
+        /** A PR watch notice that only changes Auto-fix detail. */
+        ciWatchMarksChanged?: false;
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
         threadId?: string;

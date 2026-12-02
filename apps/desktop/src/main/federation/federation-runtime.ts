@@ -1094,6 +1094,10 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         // need a row hint on resume, even when nobody is watching a live index.
         sourceMethod: event.notification.method === "thread/started" && params.navigationChanged === false
           ? NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD : event.notification.method,
+        // Older viewers still receive the notice. Current viewers can refresh
+        // selected detail without marking collections stale.
+        ...(event.notification.method === "thread/prWatches/updated" && event.notification.params.ciWatchMarksChanged === false
+          ? { ciWatchMarksChanged: false as const } : {}),
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),

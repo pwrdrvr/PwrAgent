@@ -197,6 +197,7 @@ function invalidateNavigationEvent(event: AgentEvent): void {
   store.observeAttentionEvent(event);
   store.observePrEligibilityEvent(event);
   if (event.notification.method === "federation/eventStream/changed" && event.notification.params.navigationContinuous) return;
+  // A PR watch notice can leave collections current and still fence exact detail.
   if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
   const params = event.notification.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string } } | undefined;
   const threadId = params?.threadId ?? params?.parentThreadId ?? params?.thread?.id;

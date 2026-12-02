@@ -136,7 +136,7 @@ export function useLocalStarMapThreads(params: {
     const unsubscribe = api?.onAgentEvent?.((event) => {
       if (event.federationTarget?.scope === "remote") return;
       const method = event.notification.method;
-      if (!navigationQueryEventRequiresRefresh(method)) return;
+      if (!navigationQueryEventRequiresRefresh(method, event.notification.params)) return;
       if (timer) return;
       timer = setTimeout(() => { timer = undefined; void refresh(); }, 250);
     });

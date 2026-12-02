@@ -2992,16 +2992,27 @@ describe("DesktopFederationRuntime", () => {
         sourceMethod: "thread/prWatches/updated", threadId: "A", automationId: undefined, runId: undefined,
       },
     });
+    // An Auto-fix-only publication still reaches sparse viewers, including
+    // old viewers that use the existing method to refresh selected detail.
+    owner.forwardLocalBackendEvent({ backend: "codex", notification: {
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: "A", ciWatchMarksChanged: false },
+    } } as AgentEvent);
+    expect(ownerFrames).toHaveLength(beforeLarge + 4);
+    expect(published.at(-1)?.notification).toMatchObject({
+      method: "navigation/invalidated", params: {
+        sourceMethod: "thread/prWatches/updated", threadId: "A", ciWatchMarksChanged: false,
+      },
+    });
     owner.forwardLocalBackendEvent({ backend: "codex", notification: {
       method: "turn/completed", params: { threadId: "B", turnId: "completed-turn", turn: { id: "completed-turn", status: "completed", output: [{ type: "text", text: hugeOutput }] } },
     } } as AgentEvent);
-    expect(ownerFrames).toHaveLength(beforeLarge + 5);
+    expect(ownerFrames).toHaveLength(beforeLarge + 6);
     expect(published.at(-1)?.notification).toMatchObject({
       method: "turn/completed", params: { threadId: "B", turnId: "completed-turn", turn: { id: "completed-turn", status: "completed", output: [{ type: "text", text: hugeOutput }] } },
     });
     viewer.setEventSubscriptions("chat", []);
     emit("item/agentMessage/delta", "B");
-    expect(ownerFrames).toHaveLength(beforeLarge + 5);
+    expect(ownerFrames).toHaveLength(beforeLarge + 6);
   });
 
   it("fails closed for missing or malformed per-class selectors", () => {

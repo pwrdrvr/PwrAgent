@@ -95,7 +95,7 @@ export function useStarMapProjectPages(params: {
     let pending: ReturnType<typeof setTimeout> | undefined;
     const dirty = new Map<string, { cause: NavigationDiagnosticCause; trigger?: string }>();
     const unsubscribe = api?.onAgentEvent?.((event) => {
-      if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
+      if (!navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params)) return;
       const owner = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : params.localInstanceId;
       const candidates = [...controller.getSnapshot().resources.values()].filter((resource) => {
         const target = resource.state.request.federationTarget;

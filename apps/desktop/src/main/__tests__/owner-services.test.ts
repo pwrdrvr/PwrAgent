@@ -9,7 +9,7 @@ import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { afterAll, expect, expectTypeOf, it, vi } from "vitest";
 import type { ResearchPorts } from "@pwragent/owner-core/research-service";
-import type { NavigationDirectorySummary, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailResponse, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import * as navigationQuerySource from "../app-server/navigation-query-source";
@@ -20,6 +20,7 @@ import { NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL } from "../../shared/i
 import { startOwnerServices, disposeOwnerServices, disposeOwnerServicesSync, prepareOwnerShutdown } from "../owner-services";
 import { getDesktopBackendRegistry, getExistingDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
+import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRouter } from "../federation/federation-router";
@@ -67,6 +68,47 @@ it("returns the root's instances through every owner getter", async () => {
     expect(port).not.toHaveProperty("setThreadExecutionMode");
   }
   expect(() => startOwnerServices(getOwnerHostServices(), { bootMode: "bootstrap", startedAt: 1 })).toThrow(/already/);
+});
+
+it.each(["auto-fix", "ci-watch"] as const)("shares pending collection work according to the %s publication's row impact", async (publication) => {
+  const service = getDesktopAppServerService() as unknown as {
+    publishPrAutoFixStatesChanged(changed: readonly string[]): Promise<void>;
+    publishPrWatchesUpdated(threads: Array<{ backend: "codex"; threadId: string }>): Promise<void>;
+  };
+  const ref = { backend: "codex", threadId: "pr-notice-fence" } as const;
+  const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } };
+  const page: NavigationQueryPage = {
+    protocol: 2, queryKey: "fixture", generation: "fixture", ownerEpoch: "fixture", countsRevision: "fixture",
+    coverage: { state: "complete" }, counts: { total: 0, active: 0, unread: 0, review: 0 }, entries: [], complete: true,
+  };
+  const detail: NavigationSelectedDetailResponse = { protocol: 2, ref, readiness: "ready", identity: "present", revision: "fixture" };
+  const hold = Promise.withResolvers<void>();
+  const loadPage = vi.fn(async () => { await hold.promise; return page; });
+  const loadDetail = vi.fn(async () => { await hold.promise; return detail; });
+  const pool = getDesktopNavigationQueryPool();
+  const readPage = (client: string) => pool.read({ request, consumerId: `watch-page:${client}`, load: loadPage });
+  const readDetail = (client: string) => pool.readExact({ kind: "detail", consumerId: `watch-detail:${client}`,
+    ref, identity: ref.threadId, operation: "configuration", load: loadDetail });
+  const early = [readPage("early"), readDetail("early")];
+  const reads = [...early];
+  try {
+    if (publication === "auto-fix") await service.publishPrAutoFixStatesChanged([buildThreadIdentityKey(ref.backend, ref.threadId)]);
+    else await service.publishPrWatchesUpdated([ref]);
+    reads.push(readPage("late"), readDetail("late"));
+    hold.resolve();
+    await Promise.all(reads);
+    // Exact selected-thread readers need a fresh projection for either notice.
+    // Only a CI-watch change can supersede an in-flight collection page.
+    expect(loadDetail).toHaveBeenCalledTimes(2);
+    expect(loadPage).toHaveBeenCalledTimes(publication === "auto-fix" ? 1 : 2);
+  } finally {
+    hold.resolve();
+    await Promise.allSettled(reads);
+    for (const client of ["early", "late"]) {
+      pool.release(`watch-page:${client}`);
+      pool.release(`watch-detail:${client}`);
+    }
+  }
 });
 
 it("evaluates a stack child once per poll even when the same poll observes its merged parent", async () => {

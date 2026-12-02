@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   NavigationDirectorySummary,
   NavigationQueryPage,
@@ -32,6 +33,41 @@ function directoryRequest(key: string): NavigationQueryRequest {
 }
 
 describe("navigation window and detail recompute bounds", () => {
+  it.each(["local", "peer"] as const)("refreshes %s selected detail for an Auto-fix-only watch notice", async (scope) => {
+    const owner = scope === "peer" ? { scope: "remote" as const, instanceId: "owner" } : undefined;
+    const ref = { backend: "codex" as const, threadId: "selected", ...(owner ? { ownerInstanceId: owner.instanceId } : {}) };
+    let receive: ((event: AgentEvent) => void) | undefined;
+    const base: Omit<NavigationSelectedDetailResponse, "revision"> = {
+      protocol: 2, ref, readiness: "ready", identity: "present",
+      thread: { source: ref.backend, id: ref.threadId, title: "Selected", titleSource: "explicit",
+        linkedDirectories: [], inbox: { inInbox: false } },
+    };
+    const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()
+      .mockResolvedValueOnce({ ...base, revision: "before" })
+      .mockResolvedValueOnce({ ...base, revision: "after" });
+    const api: DesktopApi = { getNavigationSelectedDetail: read,
+      onAgentEvent: (callback) => { receive = callback; return () => { receive = undefined; }; } };
+    vi.useFakeTimers();
+    const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref, federationTarget: owner }));
+    try {
+      await act(async () => {});
+      expect(result.current.state?.detail?.revision).toBe("before");
+      const params = { threadId: ref.threadId, ciWatchMarksChanged: false as const };
+      const notification: AgentEvent["notification"] = owner
+        ? { method: "navigation/invalidated", params: { ...params, sourceMethod: "thread/prWatches/updated" } }
+        : { method: "thread/prWatches/updated", params: { ...params, backend: ref.backend } };
+      await act(async () => {
+        receive?.({ backend: ref.backend, notification, federationTarget: owner });
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(result.current.state?.detail?.revision).toBe("after");
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it("batches subscriber notifications in setPreparedDemand and setVisible(true)", () => {
     fc.assert(
       fc.property(fc.integer({ min: 1, max: 12 }), (resourceCount) => {
