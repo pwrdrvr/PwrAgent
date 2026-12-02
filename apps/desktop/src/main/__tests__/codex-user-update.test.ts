@@ -422,6 +422,103 @@ describe("CodexUserUpdateService", () => {
     }
   });
 
+  // Every click requires its own positive check for the exact advertised release.
+  it.each(["pinned", "newer"] as const)("refuses a click when the fresh Homebrew answer is %s", async (answer) => {
+    const cached = fakeSpawn({
+      code: 1,
+      output: JSON.stringify({ casks: [{ name: "codex", current_version: "0.173.0" }] }),
+    });
+    const refreshed = fakeSpawn({
+      code: 1,
+      output: JSON.stringify({
+        casks: [{ name: "codex", current_version: "0.174.0", pinned: answer === "pinned" }],
+      }),
+    });
+    const resolving = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let lookups = 0;
+    let spawns = 0;
+    const spawn = vi.fn<SpawnCodexUpdate>((file, args, options) =>
+      (++spawns === 1 ? cached : refreshed).spawn(file, args, options));
+    const h = harness({ overrides: {
+      spawn,
+      isExecutable: async () => {
+        if (++lookups === 2 && answer === "pinned") {
+          resolving.resolve();
+          await resume.promise;
+        }
+        return true;
+      },
+    } });
+    try {
+      const { offerId } = await readUntilOffered(h.service);
+      const result = h.service.startUpdate(offerId).then(() => "started", () => "refused");
+      if (answer === "pinned") {
+        await resolving.promise;
+        expect((await h.service.readState()).offerId).toBe(offerId);
+        resume.resolve();
+      }
+      expect(await result).toBe("refused");
+      expect(spawn.mock.calls.map(([, args]) => args[0])).toEqual(["outdated", "outdated"]);
+      expect((await h.service.readState()).offer?.latestVersion).toBe(answer === "newer" ? "0.174.0" : undefined);
+    } finally {
+      resume.resolve();
+      h.service.dispose();
+    }
+  });
+
+  it("refuses a stale offer after a Codex symlink moves to another prefix using the same npm", async () => {
+    let prefix = "/opt/node-a";
+    const h = harness({ command: "/usr/local/bin/codex", overrides: {
+      resolvePath: async () => `${prefix}/lib/node_modules/@openai/codex/bin/codex.js`,
+      isExecutable: async (file) => file === "/usr/bin/npm",
+      resolveOnPath: async () => "/usr/bin/npm",
+    } });
+    try {
+      const first = await readUntilOffered(h.service);
+      prefix = "/opt/node-b";
+      const second = await h.service.readState();
+      await expect(h.service.startUpdate(first.offerId)).rejects.toThrow(/Codex changed/u);
+      expect(second.offerId).not.toBe(first.offerId);
+      expect(h.calls).toEqual([]);
+    } finally {
+      h.service.dispose();
+    }
+  });
+
+  it("retries deferred npm metadata after 15 minutes when leaving Homebrew", async () => {
+    vi.useFakeTimers();
+    const fetchLatestVersion = vi.fn(async () => undefined);
+    const h = harness({ overrides: {
+      now: Date.now,
+      fetchLatestVersion,
+      resolvePath: async (command) => command.startsWith("/opt/homebrew/")
+        ? "/opt/homebrew/Caskroom/codex/0.172.0/bin/codex"
+        : "/opt/node/lib/node_modules/@openai/codex/bin/codex.js",
+      spawn: (_file, _args, _options) => {
+        const child = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        Object.assign(child, { stdout, stderr: new PassThrough(), kill: () => true });
+        queueMicrotask(() => {
+          stdout.write(JSON.stringify({ casks: [] }));
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+    } });
+    try {
+      await h.service.readState();
+      h.target.current = { ...h.target.current!, command: "/opt/node/bin/codex" };
+      await h.service.readState();
+      expect(fetchLatestVersion).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(fetchLatestVersion).toHaveBeenCalledTimes(2);
+    } finally {
+      h.service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   // The installer must still belong to the Codex the operator accepted.
   it.each(["before click", "before click with another window read", "during check", "during check with another window read", "shutdown during check"] as const)(
     "refuses a Homebrew update when selection becomes stale %s",

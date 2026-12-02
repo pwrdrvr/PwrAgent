@@ -444,8 +444,12 @@ function sameUpdateTarget(a: CodexUpdateTarget | undefined, b: CodexUpdateTarget
 function sameUpdateTool(a: CodexUpdateInvocation | undefined, b: CodexUpdateInvocation): boolean {
   return a?.file === b.file
     && a.args.length === b.args.length
-    && a.args.every((arg, index) => arg === b.args[index]);
+    && a.args.every((arg, index) => arg === b.args[index])
+    && Object.keys(a.env).length === Object.keys(b.env).length
+    && Object.entries(a.env).every(([key, value]) => Object.hasOwn(b.env, key) && b.env[key] === value);
 }
+
+const CODEX_UPDATE_CHANGED = "Codex changed while the update was starting. Check the offer and try again.";
 
 export type CodexUserUpdateServiceOptions = {
   readTarget: () => Promise<CodexUpdateTarget | undefined>;
@@ -494,6 +498,8 @@ export class CodexUserUpdateService {
   private runCount = 0;
   private starting?: Promise<CodexUserUpdateState>;
   private recheckTimer?: ReturnType<typeof setTimeout>;
+  private recheckAt?: number;
+  private selectedInstallerIsHomebrew = false;
   private disposed = false;
   private readonly listeners = new Set<(state: CodexUserUpdateState) => void>();
 
@@ -592,11 +598,17 @@ export class CodexUserUpdateService {
   }
 
   private scheduleRecheck(): void {
-    if (this.disposed || this.recheckTimer) return;
+    if (this.disposed) return;
     // A deferred check (no cached answer yet) asks again sooner.
-    const delay = this.lastLatestAttemptAt === undefined && !this.homebrewCheck
+    const delay = this.lastLatestAttemptAt === undefined && !this.selectedInstallerIsHomebrew
       ? 15 * 60_000
       : CODEX_LATEST_RECHECK_INTERVAL_MS;
+    const recheckAt = this.now() + delay;
+    if (this.recheckTimer) {
+      if (recheckAt >= (this.recheckAt ?? recheckAt)) return;
+      clearTimeout(this.recheckTimer);
+    }
+    this.recheckAt = recheckAt;
     this.recheckTimer = setTimeout(() => {
       this.recheckTimer = undefined;
       if (this.disposed) return;
@@ -689,10 +701,12 @@ export class CodexUserUpdateService {
     const target = await this.options.readTarget().catch(() => undefined);
     let next: CodexUserUpdateOffer | undefined;
     let invocation: ResolvedCodexUpdateInvocation | undefined;
+    let checkingHomebrew = false;
     if (target) {
       const classification = await this.classifyTarget(target);
+      checkingHomebrew = classification.installer === "homebrew";
       let latest = this.latestVersion;
-      if (classification.installer === "homebrew") {
+      if (checkingHomebrew) {
         invocation = await this.resolveInvocation(target, classification).catch(() => undefined);
         latest = invocation
           ? await this.readHomebrewVersion(target, invocation, options.refreshHomebrew === true)
@@ -712,17 +726,25 @@ export class CodexUserUpdateService {
         next.canRunUpdate = invocation !== undefined && CODEX_RUNNABLE_UPDATE_INSTALLERS.has(next.installer);
       }
     }
-    if (ask < this.offerAnswered) return false;
-    this.offerAnswered = ask;
     const sameInstall = target && invocation
       && sameUpdateTarget(this.offerTarget, target)
       && sameUpdateTool(this.offerInvocation, invocation);
-    this.offerTarget = target;
-    this.offerInvocation = invocation;
     // Compare with the offer as it is now, not as it was before the awaits:
     // another window's read may have changed it meanwhile, and only a change
     // reported here reaches the windows that did not ask.
     const changed = JSON.stringify(next ?? null) !== JSON.stringify(this.offer ?? null);
+    if (ask < this.offerAnswered) {
+      // A later window read may have used the cache before this click's
+      // probe started. Its offer cannot substitute for the probe's answer.
+      if (options.refreshHomebrew && checkingHomebrew && (!next?.canRunUpdate || !sameInstall || changed)) {
+        throw new Error(CODEX_UPDATE_CHANGED);
+      }
+      return false;
+    }
+    this.offerAnswered = ask;
+    this.selectedInstallerIsHomebrew = checkingHomebrew;
+    this.offerTarget = target;
+    this.offerInvocation = invocation;
     const offerId = next?.canRunUpdate
       ? (!changed && sameInstall ? this.offerId : randomUUID())
       : undefined;
@@ -755,17 +777,17 @@ export class CodexUserUpdateService {
       return this.snapshot();
     }
     if (offerId !== undefined && offerId !== this.offerId) {
-      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
+      throw new Error(CODEX_UPDATE_CHANGED);
     }
     // Two windows can press Update together; the second joins the first
     // rather than starting another installer while this one resolves its tool.
-    this.starting ??= this.beginUpdate().finally(() => {
+    this.starting ??= this.beginUpdate(offerId).finally(() => {
       this.starting = undefined;
     });
     return await this.starting;
   }
 
-  private async beginUpdate(): Promise<CodexUserUpdateState> {
+  private async beginUpdate(offerId: string | undefined): Promise<CodexUserUpdateState> {
     const requestedTarget = this.offer?.canRunUpdate ? this.offerTarget : undefined;
     const requestedInvocation = requestedTarget ? this.offerInvocation : undefined;
     // Codex may have changed since the last read, say updated outside
@@ -786,8 +808,9 @@ export class CodexUserUpdateService {
         || !sameUpdateTool(requestedInvocation, invocation)
       ))
       || (offer.installer === "homebrew" && !await this.homebrewTargetIsCurrent(target, invocation))
+      || (offerId !== undefined && offerId !== this.offerId)
     ) {
-      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
+      throw new Error(CODEX_UPDATE_CHANGED);
     }
     const startedAt = this.now();
     this.runCount += 1;
