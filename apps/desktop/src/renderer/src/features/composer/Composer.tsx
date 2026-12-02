@@ -16194,6 +16194,8 @@ function useComposerController(props: ComposerProps) {
           </button>,
         ] : []),
         <ComposerMenuCascade
+          // The commands, used most, are its last rows: they open beside ⋮'s row.
+          align="end"
           closeMenu={close}
           // As the split's menu button: the environment being replaced owns
           // these commands, and a second switch must wait for this one.

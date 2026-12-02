@@ -1,7 +1,8 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { ChevronDownIcon, FileCodeIcon, PencilIcon, PlayIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { startMenuAtEnd } from "./composer-menu-start-at-end";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
 
 export type ComposerRunSplitCommand = {
@@ -39,8 +40,8 @@ export type ComposerRunSplitProps = {
 /**
  * The environment, its command and ▶ as one split button: the left half runs
  * the selected command and is labelled with it, the chevron opens one menu
- * of the commands (each with its own ▶), the environments, and Edit
- * environments. Without an environment only the menu half shows, as an icon.
+ * of Edit environments, the environments, and the commands (each with its
+ * own ▶). Without an environment only the menu half shows, as an icon.
  */
 export function ComposerRunSplit(props: ComposerRunSplitProps) {
   const [open, setOpen] = useState(false);
@@ -55,6 +56,14 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
     includeAriaDisabled: true,
   });
   const menuStyle = useComposerPopoverClamp(open, menuRef);
+  // The menu opens up, so its commands sit at its end, beside the trigger.
+  // Past its height cap it scrolls, and `useMenuNavigation` (whose effect
+  // runs before this one) focuses the first row, Edit environments, leaving
+  // the commands scrolled out of view. Start at the end instead, on the
+  // selected command.
+  useEffect(() => {
+    if (open && menuRef.current !== null) startMenuAtEnd(menuRef.current, true);
+  }, [open]);
   const environment = props.environments.find((candidate) => candidate.id === props.environmentId);
   const selectedCommand = props.commands.find((command) => command.id === props.selectedCommandId);
   const hasEnvironment = Boolean(environment);
@@ -136,17 +145,77 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
 }
 
 /**
- * The split's menu rows: the environment's commands (each with its own ▶),
- * the environments, and Edit environments. The split's dropdown and the
- * submenu the split folds into under ⋮ both render these, so the two cannot
- * drift apart. `close` runs before any row acts.
+ * The split's menu rows: Edit environments, the environments, then the
+ * environment's commands (each with its own ▶). The menu opens up from the
+ * composer, so its last rows sit beside the trigger, under the pointer: the
+ * commands, used most, go there, and Edit environments, used least, goes to
+ * the far end. The split's dropdown and the submenu the split folds into
+ * under ⋮ both render these, so the two cannot drift apart; both open at
+ * their end (`startMenuAtEnd`), and the submenu lines its last row up with
+ * the ⋮ row. `close` runs before any row acts.
  */
 export function ComposerRunMenuItems(props: ComposerRunSplitProps & { close: () => void }) {
   const close = props.close;
   return (
     <>
+      {props.editAction ? (
+        <>
+          <button
+            className="composer-dropdown__option"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              close();
+              props.editAction?.onSelect();
+            }}
+          >
+            <span aria-hidden="true" className="composer-dropdown__check">
+              <PencilIcon size={12} aria-hidden="true" />
+            </span>
+            {props.editAction.label}
+          </button>
+          <div className="composer-dropdown__separator" role="separator" />
+        </>
+      ) : null}
+      <div aria-label="Environment" role="group">
+        <div aria-hidden="true" className="composer-thread-options__section">Environment</div>
+        {[{ id: "", name: "No environment" } as ComposerRunSplitEnvironment, ...props.environments].map((option) => {
+          const selected = option.id === props.environmentId;
+          const unavailable = Boolean(option.unavailableReason);
+          return (
+            <button
+              aria-checked={selected}
+              aria-description={option.unavailableReason}
+              aria-disabled={unavailable || undefined}
+              className="composer-dropdown__option"
+              disabled={props.environmentDisabled}
+              key={option.id || "none"}
+              role="menuitemradio"
+              type="button"
+              onClick={() => {
+                if (unavailable) return;
+                close();
+                if (!selected) props.onSelectEnvironment(option.id);
+              }}
+            >
+              <span aria-hidden="true" className="composer-dropdown__check">
+                {selected ? "✓" : ""}
+              </span>
+              <span className="composer-dropdown__option-body">
+                <span className="composer-dropdown__option-label">{option.name}</span>
+                {option.unavailableReason ? (
+                  <span aria-hidden="true" className="composer-dropdown__option-description">
+                    {option.unavailableReason}
+                  </span>
+                ) : null}
+              </span>
+            </button>
+          );
+        })}
+      </div>
       {props.commands.length > 0 ? (
         <>
+          <div className="composer-dropdown__separator" role="separator" />
           <div aria-label="Command" role="group">
             <div aria-hidden="true" className="composer-thread-options__section">Command</div>
             {props.commands.map((command) => {
@@ -193,62 +262,6 @@ export function ComposerRunMenuItems(props: ComposerRunSplitProps & { close: () 
               );
             })}
           </div>
-          <div className="composer-dropdown__separator" role="separator" />
-        </>
-      ) : null}
-      <div aria-label="Environment" role="group">
-        <div aria-hidden="true" className="composer-thread-options__section">Environment</div>
-        {[{ id: "", name: "No environment" } as ComposerRunSplitEnvironment, ...props.environments].map((option) => {
-          const selected = option.id === props.environmentId;
-          const unavailable = Boolean(option.unavailableReason);
-          return (
-            <button
-              aria-checked={selected}
-              aria-description={option.unavailableReason}
-              aria-disabled={unavailable || undefined}
-              className="composer-dropdown__option"
-              disabled={props.environmentDisabled}
-              key={option.id || "none"}
-              role="menuitemradio"
-              type="button"
-              onClick={() => {
-                if (unavailable) return;
-                close();
-                if (!selected) props.onSelectEnvironment(option.id);
-              }}
-            >
-              <span aria-hidden="true" className="composer-dropdown__check">
-                {selected ? "✓" : ""}
-              </span>
-              <span className="composer-dropdown__option-body">
-                <span className="composer-dropdown__option-label">{option.name}</span>
-                {option.unavailableReason ? (
-                  <span aria-hidden="true" className="composer-dropdown__option-description">
-                    {option.unavailableReason}
-                  </span>
-                ) : null}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      {props.editAction ? (
-        <>
-          <div className="composer-dropdown__separator" role="separator" />
-          <button
-            className="composer-dropdown__option"
-            role="menuitem"
-            type="button"
-            onClick={() => {
-              close();
-              props.editAction?.onSelect();
-            }}
-          >
-            <span aria-hidden="true" className="composer-dropdown__check">
-              <PencilIcon size={12} aria-hidden="true" />
-            </span>
-            {props.editAction.label}
-          </button>
         </>
       ) : null}
     </>

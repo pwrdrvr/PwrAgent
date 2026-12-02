@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComposerRunSplit, type ComposerRunSplitProps } from "../ComposerRunSplit";
 import { ComposerWhere } from "../ComposerWhere";
+import { menuEndTarget } from "../composer-menu-start-at-end";
 
 afterEach(() => {
   cleanup();
@@ -87,15 +89,120 @@ describe("ComposerRunSplit", () => {
     expect(menuButton).toHaveAttribute("aria-busy", "true");
   });
 
-  it("offers Edit environments after the environments", () => {
+  it("puts the commands nearest the trigger and Edit environments farthest", () => {
     const onSelect = vi.fn();
     renderRunSplit({ editAction: { label: "Edit environments…", onSelect } });
     const menu = openMenu();
-    const environments = within(menu).getByRole("group", { name: "Environment" });
+    // The menu opens up, so its last rows sit beside the trigger: the
+    // commands, then the environments above them, then Edit environments.
     const edit = within(menu).getByRole("menuitem", { name: "Edit environments…" });
-    expect(environments.compareDocumentPosition(edit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const environments = within(menu).getByRole("group", { name: "Environment" });
+    const commands = within(menu).getByRole("group", { name: "Command" });
+    const rows = Array.from(menu.children);
+    expect(rows[0]).toBe(edit);
+    expect(rows.at(-1)).toBe(commands);
+    expect(edit.compareDocumentPosition(environments) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(environments.compareDocumentPosition(commands) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(edit);
     expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the menu on the environments when there are no commands", () => {
+    renderRunSplit({ commands: [], editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    const rows = Array.from(menu.children);
+    expect(rows.at(-1)).toBe(within(menu).getByRole("group", { name: "Environment" }));
+    // One separator, between Edit environments and the environments.
+    expect(within(menu).getAllByRole("separator")).toHaveLength(1);
+  });
+
+  it("opens on the selected command, not the far-end Edit environments row", () => {
+    const commands = Array.from({ length: 30 }, (_, index) => ({ id: `c${index}`, name: `Command ${index}` }));
+    renderRunSplit({ commands, selectedCommandId: "c12", editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    // A tall menu scrolls; focusing the command brings it into view.
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Command 12" }));
+  });
+
+  it("opens on the selected environment when the commands cannot be used", () => {
+    renderRunSplit({ runDisabled: true, editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Demo" }));
+  });
+
+  it("never opens on a command's ▶ when no usable row is checked", () => {
+    // The selected environment is gone from the workspace (checked but
+    // aria-disabled) and no command is selected: Enter on open must not run.
+    renderRunSplit({ environmentId: "gone", selectedCommandId: undefined });
+    const menu = openMenu();
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Test" }));
+  });
+
+  it("opens any menu on a usable row, choosing a checked one, then a choice, before an action", () => {
+    const row = fc.record({
+      role: fc.constantFrom("menuitem", "menuitemradio", "menuitemcheckbox"),
+      checked: fc.boolean(),
+      off: fc.constantFrom("no", "disabled", "aria-disabled"),
+    });
+    fc.assert(fc.property(fc.array(row, { maxLength: 8 }), (specs) => {
+      const menu = document.createElement("div");
+      for (const spec of specs) {
+        const button = document.createElement("button");
+        button.setAttribute("role", spec.role);
+        if (spec.role !== "menuitem") button.setAttribute("aria-checked", String(spec.checked));
+        if (spec.off === "disabled") button.disabled = true;
+        if (spec.off === "aria-disabled") button.setAttribute("aria-disabled", "true");
+        menu.append(button);
+      }
+      const usable = specs.flatMap((spec, index) => (spec.off === "no" ? [index] : []));
+      const checked = usable.filter((index) => specs[index].role !== "menuitem" && specs[index].checked);
+      const choices = usable.filter((index) => specs[index].role !== "menuitem");
+      const target = menuEndTarget(menu);
+      const expected = checked.at(-1) ?? choices.at(-1) ?? usable.at(-1);
+      expect(target).toBe(expected === undefined ? undefined : menu.children[expected]);
+    }), {
+      numRuns: 5,
+      examples: [
+        // A checked but unavailable environment, then a command and its ▶.
+        [[
+          { role: "menuitemradio", checked: true, off: "aria-disabled" },
+          { role: "menuitemradio", checked: false, off: "no" },
+          { role: "menuitem", checked: false, off: "no" },
+        ]],
+      ],
+    });
+  });
+
+  it("orders any menu as Edit environments, environments, then commands", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 4 }),
+      fc.integer({ min: 0, max: 4 }),
+      fc.boolean(),
+      (environmentCount, commandCount, withEdit) => {
+        const environments = Array.from({ length: environmentCount }, (_, index) => ({ id: `e${index}`, name: `Env ${index}` }));
+        const commands = Array.from({ length: commandCount }, (_, index) => ({ id: `c${index}`, name: `Cmd ${index}` }));
+        renderRunSplit({
+          environmentId: environments[0]?.id ?? "",
+          environments,
+          commands,
+          selectedCommandId: commands[0]?.id,
+          editAction: withEdit ? { label: "Edit environments…", onSelect: vi.fn() } : undefined,
+        });
+        try {
+          const menu = openMenu();
+          const rows = Array.from(menu.children, (row) => (
+            row.getAttribute("role") === "menuitem" ? row.textContent : row.getAttribute("aria-label") ?? row.getAttribute("role")
+          ));
+          expect(rows).toEqual([
+            ...(withEdit ? ["Edit environments…", "separator"] : []),
+            "Environment",
+            ...(commandCount > 0 ? ["separator", "Command"] : []),
+          ]);
+        } finally {
+          cleanup();
+        }
+      },
+    ), { numRuns: 5, examples: [[2, 2, true], [1, 0, true], [0, 3, false]] });
   });
 });
 

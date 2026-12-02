@@ -359,12 +359,14 @@ describe("composer controls layout", () => {
     const menu = screen.getByRole("menu", { name: "Thread options" });
     const row = within(menu).getByRole("menuitem", { name: /^Environment/ });
 
-    // ArrowRight opens the submenu with focus on its first row.
+    // ArrowRight opens the submenu with focus on its selected command: the
+    // commands are its last rows, lined up with the row, as in the split's
+    // own dropdown.
     act(() => row.focus());
     fireEvent.keyDown(row, { key: "ArrowRight" });
     const submenu = await screen.findByRole("menu", { name: "Environment and commands" });
     expect(row).toHaveAttribute("aria-expanded", "true");
-    await waitFor(() => expect(submenu).toContainElement(document.activeElement as HTMLElement));
+    await waitFor(() => expect(within(submenu).getByRole("menuitemradio", { name: /Work/ })).toHaveFocus());
     // The submenu is a portal: ⋮ scrolls and may be transformed, either of
     // which would clip a submenu inside it.
     expect(menu).not.toContainElement(submenu);
