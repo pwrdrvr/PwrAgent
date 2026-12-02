@@ -14,7 +14,7 @@ import type { ListScheduledThreadActionsResponse } from "@pwragent/shared/contra
 import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
-import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
+import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
 
@@ -136,6 +136,7 @@ export class NavigationQueryPool {
       // reach the peer as demand even if a passive RPC is already in flight.
       key: JSON.stringify(["query", params.scopeKey ?? "renderer", params.request.federationTarget ?? { scope: "local" },
         admission === "outbound-demand",
+        isExplicitSettledPrRequest(params.request),
         params.request.consumer === "mentions", params.request.query.kind === "group-members" && params.request.readReason === "pins",
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,

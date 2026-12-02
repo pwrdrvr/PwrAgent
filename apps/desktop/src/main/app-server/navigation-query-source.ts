@@ -21,6 +21,8 @@ import {
 import { getDesktopBackendRegistry, type DesktopBackendRegistry } from "./backend-registry";
 import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-request-runtime";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
+import { createThreadSettlementReader } from "./thread-settlement-placement";
+export { isExplicitSettledPrRequest } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { hydrateMissingLinkedDirectoriesFromSiblingRepos } from "@pwragent/owner-core/codex-app-server/thread-directory-fallback";
 import { createNavigationQuerySnapshot, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
@@ -233,11 +235,19 @@ export function navigationPullRequestProjection(options: {
     const owner = liveOwners.get(registry);
     const localInventory = owner?.scopes.get("all")?.reference.deref()
       ?? owner?.scopes.get(options.backend ?? "all")?.reference.deref();
+    const readPlacement = settled !== "cached-only" && !options.explicitSettledDemand && options.backend && options.backend !== "all"
+      ? createThreadSettlementReader() : undefined;
     return Promise.all(batches.map((prs, i) => {
       const ref = refs?.[i];
-      if (settled === "cached-only" || !options.explicitSettledDemand && ref && !ref.ownerInstanceId
-        && (settled?.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || localInventory?.isThreadSettled(ref))) {
-        return registry.canonicalizeNavigationPullRequests(prs, demand, false);
+      if (settled === "cached-only") return registry.canonicalizeNavigationPullRequests(prs, demand, false);
+      if (!options.explicitSettledDemand && ref && !ref.ownerInstanceId) {
+        if (settled?.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || localInventory?.isThreadSettled(ref)) {
+          return registry.canonicalizeNavigationPullRequests(prs, demand, false);
+        }
+        const placement = prs.length ? readPlacement?.(ref) : undefined;
+        if (placement === "settled" || placement === "unknown") {
+          return registry.canonicalizeNavigationPullRequests(prs, demand, false);
+        }
       }
       return options.backgroundValidation
         ? readSidebarPullRequests(registry, prs, demand, ref)
@@ -258,12 +268,6 @@ export function navigationPullRequestProjection(options: {
       return verify(overlay.readNavigationPullRequests(threads), threads, settled);
     },
   };
-}
-
-export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
-  const { query } = request;
-  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
-    || query.kind === "directory" && query.settled === "only");
 }
 
 const pendingSidebarNotifications = new WeakMap<DesktopBackendRegistry, Set<string> | null>();

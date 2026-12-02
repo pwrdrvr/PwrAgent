@@ -618,7 +618,8 @@ export class NavigationQueryStore {
         if (attached.length) {
           const batches = attached.map((thread) => thread.prs!);
           const scope = this.prEligibilityVersion === prEligibilityVersion ? settledPrKeys : "cached-only";
-          const verified = scope ? await pullRequests.verify(batches, attached.map((thread) => ({
+          const scoped = params.request.backend !== undefined && params.request.backend !== "all";
+          const verified = scope || scoped ? await pullRequests.verify(batches, attached.map((thread) => ({
             backend: thread.source, threadId: thread.id,
           })), scope) : await pullRequests.verify(batches);
           const byThread = new Map(attached.map((thread, i) => [thread, verified[i]!]));

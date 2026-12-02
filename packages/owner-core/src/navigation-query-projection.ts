@@ -1065,6 +1065,24 @@ export function navigationSettledThreadResolver(index: { threads: readonly Navig
   return (thread: NavigationThreadSummary) => !thread.federation && inSettled(thread);
 }
 
+/** In a partial listing a visible row can clear an old inherited placement
+ * only when the owner has observed its chain through the local tray root. */
+export function navigationLocalAncestryKnown(index: NavigationQueryIndex) {
+  const candidates = buildParentCandidates(index);
+  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
+  return (thread: NavigationThreadSummary): boolean => {
+    const seen = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    while (current && seen.size <= 32 && !seen.has(current)) {
+      seen.add(current);
+      const parent = parentIdentity(current, candidates);
+      if (!parent || parent.ownerInstanceId) return true;
+      current = local.get(identityKey(parent));
+    }
+    return false;
+  };
+}
+
 const settledThreadKeysByIndex = new WeakMap<NavigationQueryIndex, ReadonlySet<string>>();
 
 export function navigationSettledThreadKeys(index: NavigationQueryIndex): ReadonlySet<string> {
@@ -1075,6 +1093,19 @@ export function navigationSettledThreadKeys(index: NavigationQueryIndex): Readon
     settledThreadKeysByIndex.set(index, keys);
   }
   return keys;
+}
+
+export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
+  const { query } = request;
+  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
+    || query.kind === "directory" && query.settled === "only");
+}
+
+export function navigationDirectoriesWithActiveDemand(
+  directories: NavigationDirectorySummary[], settled: ReadonlySet<string>,
+): NavigationDirectorySummary[] {
+  return settled.size ? directories.filter((directory) =>
+    !directory.threadKeys.length || directory.threadKeys.some((key) => !settled.has(key))) : directories;
 }
 
 /** Collect detached settled and snoozed children and per-parent counts in one pass over a project. */

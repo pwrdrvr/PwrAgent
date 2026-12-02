@@ -1,10 +1,12 @@
-import { navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
+import { navigationDirectoriesWithActiveDemand, navigationSettledThreadResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { createHash, randomUUID } from "node:crypto";
 import { NavigationDetailService } from "../app-server/navigation-detail-service";
 import { awaitStartupProviderCoverage, loadLocalNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
+import { createThreadSettlementReader } from "../app-server/thread-settlement-placement";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type {
   AgentEvent,
   CancelThreadExecutionModeQueueRequest,
@@ -432,7 +434,15 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     // this bridge — the serving path for federation remote viewers and
     // messaging browse — has to do the same or viewers get stale chips
     // that never converge.
-    const inSettled = navigationSettledThreadResolver(snapshot);
+    const snapshotSettled = navigationSettledThreadResolver(snapshot);
+    const readPlacement = backend !== "all" || request.filter?.trim() ? createThreadSettlementReader() : undefined;
+    const settled = new Set(snapshot.threads.filter((thread) => {
+      if (thread.federation) return false;
+      if (snapshotSettled(thread)) return true;
+      const placement = thread.parentThreadId && readPlacement?.({ backend: thread.source, threadId: thread.id });
+      return placement === "settled" || placement === "unknown";
+    }).map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    const inSettled = (thread: NavigationThreadSummary) => settled.has(buildThreadIdentityKey(thread.source, thread.id));
     const probeWorkingStates = request.probeWorkingStates === true;
     const canonicalThreads = snapshot.threads.some(inSettled) && !probeWorkingStates
       ? await this.registry.canonicalizeNavigationThreadPullRequests(snapshot.threads, undefined, (thread) => !inSettled(thread))
@@ -472,7 +482,8 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       await getDesktopOverlayStore().readDirectoryGitStatusCache();
     const staleDirectoryKeys = selectStaleDirectoryGitStatusKeys({
       cache: directoryStatusCache,
-      directories: hydratedSnapshot.directories,
+      directories: probeWorkingStates ? hydratedSnapshot.directories
+        : navigationDirectoriesWithActiveDemand(hydratedSnapshot.directories, settled),
     });
     if (
       staleDirectoryKeys.length > 0

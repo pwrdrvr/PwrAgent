@@ -30,6 +30,20 @@ function threadLinkRequest(threadId: string): NavigationQueryRequest {
   return { ...request, consumer: "exact-link", query: { kind: "exact", identities: [{ backend: "codex", threadId }] } };
 }
 
+it.each(["demand", "refresh"] as const)("keeps settled disclosure separate when %s starts first", async (firstReason) => {
+  const pool = new NavigationQueryPool();
+  const query = { kind: "directory", directoryKey: "directory:repo", settled: "only" } as const;
+  const firstPage = Promise.withResolvers<NavigationQueryPage>();
+  const first = pool.read({ consumerId: "first", request: { ...request, query, readReason: firstReason },
+    load: () => firstPage.promise });
+  const secondLoad = vi.fn(async () => page);
+  const second = pool.read({ consumerId: "second", request: { ...request, query,
+    readReason: firstReason === "demand" ? "refresh" : "demand" }, load: secondLoad });
+  firstPage.resolve(page);
+  await Promise.all([first, second]);
+  expect(secondLoad).toHaveBeenCalledOnce();
+});
+
 async function checkThreadLinkContention(linkCount: number, ownerOffset: number, openQueuedLink = false) {
   const pool = new NavigationQueryPool();
   const releases: Array<() => void> = [];
@@ -62,6 +76,7 @@ async function checkThreadLinkContention(linkCount: number, ownerOffset: number,
         request: { ...threadLinkRequest(`thread-${ownerOffset + 4}`), readReason: "demand" }, load: loadCard });
       expect(loadCard).toHaveBeenCalledOnce();
       await expect(card).resolves.toEqual(page);
+      expect(passiveLoads.has(4)).toBe(false);
     }
   } finally {
     holdLinks = false;
@@ -72,7 +87,7 @@ async function checkThreadLinkContention(linkCount: number, ownerOffset: number,
     pool.release("stack");
     pool.release("opened-link");
   }
-  if (openQueuedLink) expect(passiveLoads.has(4)).toBe(false);
+  if (openQueuedLink) expect(passiveLoads.has(4)).toBe(true);
 }
 
 it("admits a sidebar page during a burst of passive thread-link reads", async () => {

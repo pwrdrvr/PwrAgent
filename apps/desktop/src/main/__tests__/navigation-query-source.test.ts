@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => {
     profileStore: undefined as SqliteOverlayStore | undefined,
     store: {
       readNavigationPullRequests: vi.fn((): PrSummary[][] => []),
+      readThreadSettlementPlacement: vi.fn<SqliteOverlayStore["readThreadSettlementPlacement"]>(),
       readNavigationQueryThreads: vi.fn(({ threads }: { threads: NavigationThreadSummary[] }) => ({
         threads: threads.map((thread) => ({ ...thread, inbox: thread.inbox ?? { inInbox: false } })),
       })),
@@ -1627,6 +1628,31 @@ it("serves stored PRs that need no checkout validation without scheduling enrich
   expect(rendered).toEqual(current);
   expect(canonicalize.mock.calls.map(([, , verify]) => verify)).toEqual([false, false]);
   expect(publish).not.toHaveBeenCalled();
+});
+
+it("honors a cold backend-filtered child's cross-provider settlement without listing providers", async () => {
+  const source = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 7,
+    state: "pending", url: "https://github.com/fixture/project/pull/7", linkedDirectoryPaths: ["/fixture/project"] };
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (rows) => rows);
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const placements = mocks.store.readThreadSettlementPlacement;
+  placements.mockImplementation(({ backend, threadId }) => backend === "codex" && threadId === "child"
+    ? { parentThreadBackend: "claude", parentThreadId: "parent" }
+    : backend === "claude" && threadId === "parent" ? { settledAt: 1 } : undefined);
+  try {
+    const refs = [{ backend: "codex", threadId: "child" }] as const;
+    const passive = navigationPullRequestProjection({ kind: "star-map", backend: "codex", registry: source.registry });
+    await expect(passive.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
+    expect(verify).toHaveBeenCalledWith([pr], expect.anything(), false);
+    expect(placements.mock.calls.map(([ref]) => ref.threadId)).toEqual(["child", "parent"]);
+    verify.mockClear();
+    const explicit = navigationPullRequestProjection({ kind: "exact", backend: "codex", registry: source.registry, explicitSettledDemand: true });
+    await expect(explicit.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
+    expect(verify).toHaveBeenCalledExactlyOnceWith([pr], expect.anything());
+  } finally {
+    placements.mockReset();
+  }
 });
 
 it("refreshes one canonical status across mounted sidebar lists", async () => {

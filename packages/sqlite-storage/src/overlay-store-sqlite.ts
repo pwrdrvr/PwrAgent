@@ -2229,6 +2229,28 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.withUnwrittenPrsFetchedAt(threadKey, this.getThread(threadKey));
   }
 
+  readThreadSettlementPlacement(params: { backend: ThreadOverlayState["backend"]; threadId: string }): Pick<
+    ThreadOverlayState, "settledAt" | "pinnedRank" | "parentThreadId" | "parentThreadBackend" | "parentThreadInstanceId"
+  > | undefined {
+    const key = encodeThreadIdentityKeyForStorage(buildThreadIdentityKey(params.backend, params.threadId));
+    const row = this.stateDb.raw.prepare(`
+      SELECT json_extract(payload, '$.settledAt') AS settledAt,
+             json_extract(payload, '$.pinnedRank') AS pinnedRank,
+             json_extract(payload, '$.parentThreadId') AS parentThreadId,
+             json_extract(payload, '$.parentThreadBackend') AS parentThreadBackend,
+             json_extract(payload, '$.parentThreadInstanceId') AS parentThreadInstanceId
+      FROM threads WHERE thread_id = ?
+    `).get(key) as {
+      settledAt: number | null; pinnedRank: string | null; parentThreadId: string | null;
+      parentThreadBackend: ThreadOverlayState["backend"] | null; parentThreadInstanceId: string | null;
+    } | undefined;
+    return row && {
+      settledAt: row.settledAt ?? undefined, pinnedRank: row.pinnedRank ?? undefined,
+      parentThreadId: row.parentThreadId ?? undefined, parentThreadBackend: row.parentThreadBackend ?? undefined,
+      parentThreadInstanceId: row.parentThreadInstanceId ?? undefined,
+    };
+  }
+
   private withUnwrittenPrsFetchedAt(
     threadKey: string,
     overlay: ThreadOverlayState | undefined,
@@ -10964,15 +10986,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /** Every undelivered watch, across threads. */
-  async listAllActiveThreadPrStatusWatches(): Promise<ThreadPullRequestWatchSummary[]> {
-    const rows = this.stateDb.raw
-      .prepare(
+  async listAllActiveThreadPrStatusWatches(prKey?: string): Promise<ThreadPullRequestWatchSummary[]> {
+    const rows = (prKey === undefined
+      ? this.stateDb.raw.prepare(
         `SELECT payload
          FROM pr_status_watches
          WHERE status IN ('watching', 'dispatching')
          ORDER BY created_at ASC`,
-      )
-      .all() as Array<{ payload: string }>;
+      ).all()
+      : this.stateDb.raw.prepare(
+        `SELECT payload
+         FROM pr_status_watches
+         WHERE pr_key = ? AND status IN ('watching', 'dispatching')
+         ORDER BY created_at ASC`,
+      ).all(prKey)) as Array<{ payload: string }>;
     return rows.flatMap((row) => {
       const watch = parsePrStatusWatchSummary(row.payload);
       return watch ? [watch] : [];
@@ -14814,6 +14841,7 @@ export type OverlayStoreLike = Pick<
   | "replaceWorkspaceLinkedDirectory"
   | "getThreadExecutionMode"
   | "getThreadOverlayState"
+  | "readThreadSettlementPlacement"
   | "getThreadOverlayStates"
   | "setAcpWorktreeDirectory"
   | "persistThreadUsageActivity"

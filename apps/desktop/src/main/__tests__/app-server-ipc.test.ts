@@ -2760,7 +2760,7 @@ describe("app server ipc", () => {
         url: `https://github.com/fixture/project/pull/${number}` })],
       ...options,
     });
-    const root = row("filed-root", 101, { settledAt: 1 });
+    const root = { ...row("filed-root", 101, { settledAt: 1 }), prAutoDispatchEnabled: true };
     const child = row("filed-child", 102, { parentThreadId: root.id, terminal: true });
     const active = row("active-thread", 103);
     const rows = [root, child, active];
@@ -2790,13 +2790,69 @@ describe("app server ipc", () => {
     expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
     expect(resolveGitHubRepoForDirectory.mock.calls.map(([cwd]) => cwd)).toEqual([active.id]);
 
-    listThreads.mockResolvedValue([{ ...root, settledAt: undefined, pinnedRank: "a1" }, child, active] as never);
+    const moved = { ...root, settledAt: undefined, pinnedRank: "a1",
+      gitOriginUrl: "https://github.com/fixture/project.git",
+      linkedDirectories: [{ ...root.linkedDirectories[0]!, path: "relinked-checkout" }] };
+    isIncompleteThreadList.mockReturnValue(true);
+    listThreads.mockResolvedValue([moved, active] as never);
     emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
     await startAppServerOwnerNavigation();
-    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
+    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
+    expect.soft(resolveGitHubRepoForDirectory).toHaveBeenCalledWith("relinked-checkout", expect.objectContaining({ fresh: true }));
     appServerService["backgroundPrPollingEnabled"] = true;
-    expect(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
+    expect.soft(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
+
+    listThreads.mockResolvedValue([moved, child, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect.soft(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
     expect(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).not.toContain(childKey);
+
+    publishLocalEvent.mockClear();
+    listThreads.mockResolvedValue([{ ...moved, settledAt: 2, pinnedRank: undefined }, child, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", notification: {
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: root.id },
+    } }));
+  });
+
+  it("uses a settled terminal watch's saved checkout for both stack admission and verified cleanup", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const threadId = "parked-merge-watch";
+    const checkout = "/watch/parked-checkout";
+    const pr = githubPr({ number: 111, org: "fixture", repo: "project", state: "merged",
+      explicitlyAttached: true, linkedDirectoryPaths: [checkout],
+      url: "https://github.com/fixture/project/pull/111", mergedAt: 1_000 });
+    const prKey = buildPullRequestStatusKey(pr);
+    const watch = { watchId: "parked", backend: "codex" as const, threadId, prKey,
+      prUrl: pr.url, prNumber: pr.number, headSha: "a".repeat(40), kind: "terminal" as const,
+      notifyOn: ["merged" as const], createdAt: 1, failureHandledByAutoFix: false };
+    getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId, prs: [pr], settledAt: 1 });
+    listAllActiveThreadPrStatusWatches.mockResolvedValueOnce([watch] as never);
+    const preflight = vi.spyOn(appServerService["stackReader"], "preflightCatalogs").mockResolvedValue([
+      { status: "unavailable", directory: checkout } as never,
+    ]);
+    const cleanupThread = vi.fn(async () => ({}));
+    const internals = appServerService as unknown as { getSandboxerPrCleanup: () => unknown };
+    const cleanup = vi.spyOn(internals, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+    onTestFinished(() => { preflight.mockRestore(); cleanup.mockRestore(); });
+    registerAppServerIpcHandlers();
+
+    const options = appServerService["getPrStatusWatchCoordinator"]()["options"];
+    await expect.soft(options.stackHold?.(pr)).resolves.toBe("Held while stack settlement is unavailable");
+    await expect.soft(options.stackHold?.(pr, watch)).resolves.toBe("Held while stack settlement is unavailable");
+    expect.soft(preflight.mock.calls.map(([directories]) => directories)).toEqual([[checkout], [checkout]]);
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId);
+    expect(cleanupThread).not.toHaveBeenCalled();
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect.soft(cleanupThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId, createdBefore: 1_000 });
+    getThreadOverlayState.mockResolvedValueOnce({ backend: "codex", threadId, prs: [pr] })
+      .mockResolvedValueOnce({ backend: "codex", threadId, prs: [] });
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect(cleanupThread).toHaveBeenCalledTimes(1);
+    expect(appServerService.isPullRequestLocallyMonitored(prKey)).toBe(false);
   });
 
   it.each([20, 40])("only validates demanded PR rows across owner inventory and page reads (%i checkouts)", async (size) => {

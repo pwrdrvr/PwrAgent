@@ -493,7 +493,8 @@ import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
 import { awaitStartupProviderCoverage, isSidebarDisplayQuery, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
-import { navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { createThreadSettlementReader } from "./thread-settlement-placement";
 import { updateLocalSubthreadOrder } from "../app-server/subthread-order-actions";
 import { getDesktopNavigationDetailService } from "../app-server/navigation-detail-service";
 import {
@@ -1460,9 +1461,10 @@ class DesktopAppServerService {
   private ownerNavigationMetadataAbort: AbortController | undefined;
   private ownerNavigationPrInventory: { abort: AbortController; supersede: () => void } | undefined;
   private settledNavigationThreadKeys = new Set<string>();
+  private readonly parkedPrWorkspaceKeys = new Map<string, string | undefined>();
   private ownerNavigationDemandReady = false;
   private autoFixEligibilityChanged = false;
-  private autoFixDisplayChanged = false;
+  private readonly autoFixPlacementNotifications = new Set<string>();
   private readonly primaryPrThreadsByKey = new PrThreadIndex();
   /** Owner thread→PR attachments plus the primary workspace's repository. */
   private readonly attachedPrsByThreadKey = new Map<string, ThreadPrAttachment>();
@@ -2621,8 +2623,12 @@ class DesktopAppServerService {
     await this.loadPrStatusRegistry();
     await this.threadPullRequestLookup.loadPrLookupRegistry();
     const inSettled = navigationSettledThreadResolver(snapshot);
-    const isActive = (thread: NavigationSnapshot["threads"][number]) =>
-      !inSettled(thread) && !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(thread.source, thread.id));
+    const readPlacement = backend !== "all" || request.filter?.trim() ? createThreadSettlementReader(this.getOverlayStore()) : undefined;
+    const isActive = (thread: NavigationSnapshot["threads"][number]) => {
+      const placement = readPlacement?.({ backend: thread.source, threadId: thread.id });
+      return placement !== "settled" && placement !== "unknown" && !inSettled(thread)
+        && !this.settledNavigationThreadKeys.has(buildThreadIdentityKey(thread.source, thread.id));
+    };
     this.seedPrStatusRegistryFromThreads(snapshot.threads.filter(isActive));
     const canonicalSnapshot = this.applyCanonicalPrStatuses(snapshot.threads);
     const activeThreads = canonicalSnapshot.threads.filter(isActive);
@@ -2655,7 +2661,7 @@ class DesktopAppServerService {
     this.previousDirectoriesByBackend.set(backend, directories);
     this.directoryGitStatus.startDirectoryGitStatusRefresh({
       automatic: true,
-      directories: this.automaticNavigationDirectories(ownerDirectories,
+      directories: navigationDirectoriesWithActiveDemand(ownerDirectories,
         new Set(canonicalSnapshot.threads.filter((thread) => !isActive(thread)).map((thread) => buildThreadIdentityKey(thread.source, thread.id)))),
       requestKey: getNavigationSnapshotRequestKey(request),
     });
@@ -3076,15 +3082,20 @@ class DesktopAppServerService {
       ? threads.map((thread) => thread.prs?.length ? readStoredPrimaryThreadRepository(thread) : undefined)
       : undefined;
     const primaryRepoKeys = await Promise.all(threads.map((thread, index) => {
+      if (!thread.prs?.length && (options.inventoryDemand || !options.resolveUnattached)) return undefined;
+      const key = buildThreadIdentityKey(thread.source, thread.id);
+      const previous = this.attachedPrsByThreadKey.get(key)?.workspace;
+      const checkout = primaryCheckoutKey(thread);
+      const wasParked = this.parkedPrWorkspaceKeys.has(key);
+      const workspaceChanged = wasParked ? this.parkedPrWorkspaceKeys.get(key) !== checkout
+        : previous !== undefined && primaryCheckoutKey(previous) !== checkout;
       if (!options.inventoryDemand) {
-        return thread.prs?.length || options.resolveUnattached
-          ? resolvePrimaryThreadRepoKey(thread, primaryRepoResolutionByPath)
-          : undefined;
+        return workspaceChanged && wasParked
+          ? resolvePrimaryThreadRepoKey(thread, freshPrimaryRepoResolutionByPath, { fresh: true })
+          : resolvePrimaryThreadRepoKey(thread, primaryRepoResolutionByPath);
       }
       const stored = storedRepositories?.[index];
       if (!stored || !thread.prs?.length) return undefined;
-      const previous = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(thread.source, thread.id));
-      const workspaceChanged = previous?.workspace && primaryCheckoutKey(previous.workspace) !== primaryCheckoutKey(thread);
       const live = thread.prs.filter((pr) => !isTerminalPullRequest(pr));
       // Terminal attachments still need primary identity to arbitrate status
       // from peers. A saved origin can also name an unexpanded SSH alias.
@@ -3116,6 +3127,7 @@ class DesktopAppServerService {
         ...(primaryRepoKey ? { primaryRepoKey } : {}),
         prs: thread.prs ?? [],
       });
+      if (!this.settledNavigationThreadKeys.has(threadKey)) this.parkedPrWorkspaceKeys.delete(threadKey);
       candidates.push({
         backend: thread.source,
         threadId: thread.id,
@@ -3824,7 +3836,9 @@ class DesktopAppServerService {
   handleAgentEventForPrAttachments(event: AgentEvent): void {
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     if (event.notification.method === "thread/archived") {
-      this.setThreadPrAttachment(buildThreadIdentityKey(event.backend, event.notification.params.threadId), undefined);
+      const key = buildThreadIdentityKey(event.backend, event.notification.params.threadId);
+      this.setThreadPrAttachment(key, undefined);
+      this.parkedPrWorkspaceKeys.delete(key);
     }
     if (["navigation/providerThreads/refreshed", "thread/started", "thread/archived", "thread/unarchived",
       "thread/settled/updated", "thread/pin/added", "thread/snooze/updated",
@@ -3900,38 +3914,51 @@ class DesktopAppServerService {
 
   private readActiveOwnerNavigationThreads(index: NavigationQueryIndex, complete: boolean): NavigationSnapshot["threads"] {
     const inSettled = navigationSettledThreadResolver(index);
+    const hasPartialPlacement = !complete && this.settledNavigationThreadKeys.size > 0;
+    const readPlacement = hasPartialPlacement ? createThreadSettlementReader(this.getOverlayStore()) : undefined;
+    const ancestryKnown = hasPartialPlacement ? navigationLocalAncestryKnown(index) : undefined;
     const settled = complete ? new Set<string>() : new Set(this.settledNavigationThreadKeys);
+    const present = new Set<string>();
     const active = index.threads.filter((thread) => {
       const key = buildThreadIdentityKey(thread.source, thread.id);
+      present.add(key);
       if (inSettled(thread)) {
         settled.add(key);
         return false;
       }
+      if (settled.has(key) && (ancestryKnown?.(thread)
+        || readPlacement?.({ backend: thread.source, threadId: thread.id }) === "active")) settled.delete(key);
       return !settled.has(key);
     });
     const previous = this.settledNavigationThreadKeys;
     this.settledNavigationThreadKeys = settled;
     const changed = previous.size !== settled.size || [...settled].some((key) => !previous.has(key));
-    if (changed && this.ownerNavigationDemandReady) this.autoFixDisplayChanged = true;
+    if (changed && this.ownerNavigationDemandReady) {
+      for (const thread of index.threads) {
+        if (!thread.prAutoDispatchEnabled) continue;
+        const key = buildThreadIdentityKey(thread.source, thread.id);
+        if (settled.has(key) !== previous.has(key)) this.autoFixPlacementNotifications.add(key);
+      }
+    }
     if (changed || !this.ownerNavigationDemandReady) {
       this.autoFixEligibilityChanged = true;
     }
     this.ownerNavigationDemandReady = true;
     for (const key of settled) {
       if (previous.has(key)) continue;
+      const workspace = this.attachedPrsByThreadKey.get(key)?.workspace;
+      if (!this.parkedPrWorkspaceKeys.has(key)) {
+        this.parkedPrWorkspaceKeys.set(key, workspace && primaryCheckoutKey(workspace));
+      }
       this.primaryPrThreadsByKey.set(key, []);
       this.worktreePathByThreadKey.delete(key);
       this.prRefreshContextByThreadKey.delete(key);
       this.prDiscoveryAccessByThreadKey.delete(key);
     }
+    if (complete) {
+      for (const key of this.parkedPrWorkspaceKeys.keys()) if (!present.has(key)) this.parkedPrWorkspaceKeys.delete(key);
+    }
     return active;
-  }
-
-  private automaticNavigationDirectories(
-    directories: NavigationSnapshot["directories"], settled: ReadonlySet<string>,
-  ): NavigationSnapshot["directories"] {
-    return settled.size ? directories.filter((directory) =>
-      !directory.threadKeys.length || directory.threadKeys.some((key) => !settled.has(key))) : directories;
   }
 
   private refreshOwnerNavigationMetadata(): Promise<void> {
@@ -3999,7 +4026,7 @@ class DesktopAppServerService {
         if (!isCurrent()) continue;
         for (const directory of index.directories) this.lastDirectoriesByKey.set(directory.key, directory);
         this.directoryGitStatus.startDirectoryGitStatusRefresh({ automatic: true,
-          directories: this.automaticNavigationDirectories(index.directories, this.settledNavigationThreadKeys), requestKey: "owner-navigation-metadata" });
+          directories: navigationDirectoriesWithActiveDemand(index.directories, this.settledNavigationThreadKeys), requestKey: "owner-navigation-metadata" });
         this.rememberThreadWorktreePaths(ownerThreads);
         this.rememberThreadPrRefreshContexts(ownerThreads);
         for (const thread of ownerThreads) {
@@ -4026,9 +4053,10 @@ class DesktopAppServerService {
         }
         const refreshAutoFixEligibility = this.autoFixEligibilityChanged;
         this.autoFixEligibilityChanged = false;
-        if (this.autoFixDisplayChanged) {
-          this.autoFixDisplayChanged = false;
-          await this.publishPrAutoFixStatesChanged();
+        if (this.autoFixPlacementNotifications.size) {
+          const changed = [...this.autoFixPlacementNotifications];
+          this.autoFixPlacementNotifications.clear();
+          await this.publishPrAutoFixStatesChanged(changed);
         }
         await this.getPrAutoDispatchCoordinator().resume(refreshAutoFixEligibility);
         if (isCurrent()) return;
@@ -5710,12 +5738,16 @@ class DesktopAppServerService {
   }
 
   /** Auto-fix's states changed: opted-in threads' windows re-list them. */
-  private async publishPrAutoFixStatesChanged(): Promise<void> {
+  private async publishPrAutoFixStatesChanged(changed: readonly string[] = []): Promise<void> {
     const candidates = await this.getOverlayStore().listPrAutoDispatchCandidates(undefined, this.canUseAutomaticPrAttachment);
     const threads = new Map(candidates.map((candidate) => [
       buildThreadIdentityKey(candidate.backend, candidate.threadId),
       { backend: candidate.backend, threadId: candidate.threadId },
     ]));
+    for (const key of changed) {
+      const ref = parseThreadIdentityKey(key);
+      if (ref) threads.set(key, ref);
+    }
     await this.publishPrWatchesUpdated([...threads.values()]);
   }
 
@@ -7858,17 +7890,28 @@ class DesktopAppServerService {
   private async cleanupThreadSandboxesIfDone(
     backend: AppServerBackendKind,
     threadId: string,
+    watchPrKey?: string,
   ): Promise<SandboxCleanupReport | undefined> {
     const service = this.getSandboxerPrCleanup();
     if (!service) return undefined;
     const threadKey = buildThreadIdentityKey(backend, threadId);
     const attachment = this.attachedPrsByThreadKey.get(threadKey);
-    if (!attachment || !this.canonicalizePrs(attachment.prs).some(isTerminalPullRequest)) return undefined;
+    const ref = { backend, threadId };
+    const readSaved = async () => {
+      const overlay = await this.getOverlayStore().getThreadOverlayState(ref);
+      return overlay?.archiveRetentionStartedAt === undefined && overlay?.archiveTombstonedAt === undefined ? overlay?.prs : undefined;
+    };
+    const saved = watchPrKey ? await readSaved() : attachment?.prs;
+    if (!saved || !this.canonicalizePrs(saved).some(isTerminalPullRequest)) return undefined;
     // Cached membership can nominate a thread for cleanup. Verify its
     // automatic attachments and abandon the decision if membership changed.
-    const prs = await this.canonicalizeStoredPullRequests(attachment.prs);
-    if (this.attachedPrsByThreadKey.get(threadKey) !== attachment
-      || prs.length === 0 || !prs.every(isTerminalPullRequest)) return undefined;
+    const prs = await this.canonicalizeStoredPullRequests(saved);
+    if (prs.length === 0 || !prs.every(isTerminalPullRequest)) return undefined;
+    if (watchPrKey) {
+      if (!prs.some((pr) => getPrStatusKey(pr) === this.prRepositoryAliases.canonicalizeKey(watchPrKey))
+        || !isDeepStrictEqual(await readSaved(), saved)) return undefined;
+    } else if (this.settledNavigationThreadKeys.has(threadKey)
+      || this.attachedPrsByThreadKey.get(threadKey) !== attachment) return undefined;
     // A sandbox created after the last PR closed is for later work on this
     // thread. Without a forge timestamp, everything recorded so far counts.
     const closedAt = prs.map((pr) => pr.mergedAt ?? pr.closedAt);
@@ -10265,6 +10308,8 @@ class DesktopAppServerService {
     this.sandboxerPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
     this.settledNavigationThreadKeys.clear();
+    this.parkedPrWorkspaceKeys.clear();
+    this.autoFixPlacementNotifications.clear();
     this.prDiscoveryAccessByThreadKey.clear();
     this.primaryPrThreadsByKey.clear();
     this.publishedPrimaryGitRepositoriesByThreadKey.clear();
@@ -10333,6 +10378,14 @@ class DesktopAppServerService {
         isThreadEligible: (thread) =>
           (!this.ownerNavigationActive || this.ownerNavigationDemandReady)
           && this.canUseAutomaticPrAttachment(thread),
+        isThreadEligibleNow: (thread) => {
+          const placement = createThreadSettlementReader(this.getOverlayStore())(thread);
+          return placement !== "settled" && placement !== "unknown";
+        },
+        isCurrentWinner: async (thread, pr) => {
+          const winner = await this.getPrAutoDispatchWinner(pr, getPrStatusKey(pr));
+          return winner?.backend === thread.backend && winner.threadId === thread.threadId;
+        },
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
         onActivity: (event) => this.prActivity.record(event),
         stackHold: (pr) => this.prStackHold(pr, this.createPrStackScopeReader("auto-fix")),
@@ -10563,6 +10616,26 @@ class DesktopAppServerService {
     }).slice(0, 4);
   }
 
+  private async readWatchStackDirectories(watch: ThreadPullRequestWatchSummary, pr: PrSummary): Promise<string[]> {
+    const overlay = await this.getOverlayStore().getThreadOverlayState(watch);
+    const key = getPrStatusKey(pr);
+    const saved = overlay?.prs?.find((candidate) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(candidate)) === key);
+    if (saved?.linkedDirectoryPaths?.length) return saved.linkedDirectoryPaths.slice(0, 4);
+    return [...new Set([...this.prReviewOfferDirectories(watch, pr),
+      ...resolveThreadPullRequestDirectoryPaths({ linkedDirectories: overlay?.extraLinkedDirectories ?? [] })])].slice(0, 4);
+  }
+
+  private async readPrWatchStackHold(pr: PrSummary, watch?: ThreadPullRequestWatchSummary): Promise<string | undefined> {
+    const primary = this.prStackDirectories(pr);
+    const key = getPrStatusKey(pr);
+    const watches = watch ? [watch] : primary.length ? []
+      : await this.getOverlayStore().listAllActiveThreadPrStatusWatches(key);
+    const scopes = await Promise.all(watches.filter((item) =>
+      this.prRepositoryAliases.canonicalizeKey(item.prKey) === key).map((item) => this.readWatchStackDirectories(item, pr)));
+    const read = this.createPrStackScopeReader("pr-watch");
+    return await this.prStackHold(pr, (directories) => read([...new Set([...directories, ...scopes.flat()])]));
+  }
+
   private getPrStatusWatchCoordinator(): PrStatusWatchCoordinator {
     if (!this.prStatusWatchCoordinator) {
       let archivedSubscriptionsRetired = false;
@@ -10572,11 +10645,13 @@ class DesktopAppServerService {
         isBackgroundPollingEnabled: () => this.backgroundPrPollingEnabled,
         currentPr: (key) => this.prStatusRegistry.get(key)?.pr,
         canStartChecksWake: (thread) => getDesktopBackendRegistry().canStartThreadTurnImmediately(thread),
-        stackHold: async (pr) => {
-          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("pr-watch"));
+        stackHold: async (pr, watch) => {
+          const hold = await this.readPrWatchStackHold(pr, watch);
           if (hold) this.prActivity.record({
             category: "repair", source: "PR watch", tone: "warning", message: hold,
-            prKeys: [getPrStatusKey(pr)], threadKeys: [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],
+            prKeys: [getPrStatusKey(pr)], threadKeys: watch
+              ? [buildThreadIdentityKey(watch.backend, watch.threadId)]
+              : [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],
           });
           return hold;
         },
@@ -10587,7 +10662,7 @@ class DesktopAppServerService {
           await this.getPrFetcher().fetchPullRequestTerminalDetails(pr),
         prepareTerminalWake: async ({ watch }) => {
           const report = await withTimeout(
-            this.cleanupThreadSandboxesIfDone(watch.backend, watch.threadId),
+            this.cleanupThreadSandboxesIfDone(watch.backend, watch.threadId, watch.prKey),
             SANDBOX_CLEANUP_WAKE_WAIT_MS,
           );
           if (report === "timeout") {

@@ -131,6 +131,8 @@ export class PrAutoDispatchCoordinator {
       ) => () => void;
       isBackgroundPollingEnabled?: () => boolean;
       isThreadEligible?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isThreadEligibleNow?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isCurrentWinner?: (thread: { backend: AppServerBackendKind; threadId: string }, pr: PrSummary) => boolean | Promise<boolean>;
       isPrAttached?: (params: {
         backend: AppServerBackendKind;
         threadId: string;
@@ -546,7 +548,7 @@ export class PrAutoDispatchCoordinator {
     try {
     if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
     const stillEligible = () => this.options.isThreadEligible?.(identity) !== false;
-    if (!stillEligible()) return;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const record = await this.options.store.getThreadPrAutoDispatchPending(identity);
     if (!record || record.pending.fingerprint !== fingerprint || !stillEligible()) return;
     if (this.projectDisallows(identity, record.pending.eventKinds)) {
@@ -577,6 +579,8 @@ export class PrAutoDispatchCoordinator {
     })) ?? true;
     if (!stillEligible()) return;
     const currentPr = this.options.getCurrentPr?.(record.pending.prKey);
+    if (currentPr && this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, currentPr)) return;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const handsOff = currentPr && this.options.handsOff?.(identity, currentPr);
     if (handsOff) {
       await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${handsOff}`);
@@ -723,8 +727,9 @@ export class PrAutoDispatchCoordinator {
 
     let admissionHold: string | undefined;
     let admissionHandsOff: string | undefined;
+    let admissionWinnerChanged = false;
     const currentAdmissionPr = () => {
-      if (!stillEligible()) return;
+      if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
       const latestEvent = latest && buildPrAutoDispatchEvent(latest, this.kindFilter(identity));
       if (!latest || latestEvent?.fingerprint !== fingerprint) return;
@@ -751,6 +756,10 @@ export class PrAutoDispatchCoordinator {
       const { baseRefName, baseSha } = latest;
       admissionHold = await this.options.stackHold?.(latest);
       if (admissionHold) return false;
+      if (this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, latest)) {
+        admissionWinnerChanged = true;
+        return false;
+      }
       const current = currentAdmissionPr();
       // The incident fingerprint survives a retarget. Settlement evidence
       // still belongs to the base branch and tip that the stack read saw.
@@ -816,8 +825,9 @@ export class PrAutoDispatchCoordinator {
         return;
       }
       if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
-        if (admissionHold) this.clearTimer(this.threadKey(identity));
-        activity(admissionHold ?? "Thread busy: repair refunded, retrying in 30 seconds", "warning", { delta: 1 });
+        if (admissionHold || admissionWinnerChanged) this.clearTimer(this.threadKey(identity));
+        activity(admissionHold ?? (admissionWinnerChanged ? "Auto-fix owner changed: repair refunded"
+          : "Thread busy: repair refunded, retrying in 30 seconds"), "warning", { delta: 1 });
       }
       return;
     }
