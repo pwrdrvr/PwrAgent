@@ -50697,6 +50697,28 @@ button.details-row {
   min-height: 0;
 }
 
+/* When the review panel replaces the text input, let its box yield height
+   before pushing Start review and the footer bar past `.thread-view`'s clip.
+   `.composer__review-body` absorbs the scroll while Reviewer, actions, and
+   the footer toolbar stay pinned and unclipped. */
+.thread-view__composer-slot > .composer > .composer__box:has(.composer__review-config) {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.thread-view__composer-slot
+  > .composer
+  > .composer__box:has(.composer__review-config)
+  > .composer__pending-controls
+  > .composer__input-wrap {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
 /* The slot generates no box, so the composer stays a flex item of
    `.thread-view__primary`. It exists for its React key: see
    `features/thread-detail/composer-slot.ts`. */
@@ -51018,6 +51040,8 @@ button.details-row {
 
 .composer__input-wrap {
   position: relative;
+  min-width: 0;
+  container: composer-input / inline-size;
 }
 
 .composer-tiptap-input {
@@ -53869,6 +53893,7 @@ button.composer__subthread-source-parent:hover {
    row, so the composer reads as one block. The box carries the rim, the
    fill and the focus ring the input used to carry alone. */
 .composer__box {
+  min-width: 0;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-input);
@@ -59053,13 +59078,46 @@ button.stepped-bar__tick:focus-visible {
    inner corners, to set the panel off from the control row below. */
 .composer__review-config {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 10px;
+  /* A `<fieldset>` defaults to `min-inline-size: min-content`, so a long
+     project path, to-do title, or nowrap PR row widens the entire panel past
+     `.composer__box` and under a pinned right rail. */
+  min-width: 0;
+  min-inline-size: 0;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
   margin: 0;
   padding: 10px;
   border: 0;
   border-radius: 7px 7px 0 0;
   background: var(--bg-panel);
+}
+
+/* Scroll inside `.composer__review-body` on every target when vertical space is
+   tight. Branch and commit menus portal to `document.body`, and Reviewer and
+   Actions sit outside this container, so neither popovers nor actions clip or
+   overlap. */
+.composer__review-body {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+  min-height: 0;
+  margin: -3px;
+  padding: 3px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.composer__review-config > legend,
+.composer__review-reviewer,
+.composer__review-actions,
+.composer__review-config > .composer__review-note {
+  flex-shrink: 0;
 }
 
 /* With no border to sit on, the legend is the panel's first row: a floated
@@ -59105,6 +59163,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-origin-title {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12.5px;
@@ -59220,8 +59279,22 @@ button.stepped-bar__tick:focus-visible {
   line-height: 1.35;
 }
 
+/* Narrow review panels replace the tall description cards with compact target
+   chips and show the active target's description once below the strip. */
+.composer__review-option-summary {
+  display: none;
+  min-width: 0;
+  margin: -4px 0 0;
+  padding: 0 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .composer__review-field {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 6px;
   color: var(--text-secondary);
@@ -59233,11 +59306,13 @@ button.stepped-bar__tick:focus-visible {
    inherits neither the weight nor the label's size. */
 .composer__review-field small,
 .composer__review-note {
+  min-width: 0;
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 400;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* What a local review would cover that the picked target will not, or where a
@@ -59261,6 +59336,9 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: 34px;
   padding: 8px 10px;
   border: 1px solid var(--border-subtle);
@@ -59270,12 +59348,19 @@ button.stepped-bar__tick:focus-visible {
   font: inherit;
 }
 
+select.composer__review-input {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* The Attached PR target's list. It sits in the panel rather than opening as
    a popup: a thread holds a handful of PRs, and each row needs room for its
-   state, branch and age. Past about six rows it scrolls. */
+   state, branch and age. Past about six rows it scrolls; the viewport share
+   keeps the card's actions inside a 640px minimum-height window. */
 .review-pr-picker {
   display: flex;
-  max-height: 260px;
+  min-width: 0;
+  max-height: min(260px, 24dvh);
   flex-direction: column;
   padding: 4px;
   overflow-y: auto;
@@ -59324,6 +59409,10 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .review-pr-picker__row .pr-chip {
+  min-width: 0;
+  /* Definite `cqi` cap inside an `auto` grid track so a long repo prefix or
+     merge-queue badge ellipsizes instead of crushing the PR title column. */
+  max-width: min(240px, 40cqi);
   margin: 0;
 }
 
@@ -59384,6 +59473,14 @@ button.stepped-bar__tick:focus-visible {
   border-radius: 8px;
   background: var(--bg-panel-elevated);
   box-shadow: var(--shadow-popover);
+}
+
+.review-branch-picker__menu--portal,
+.review-commit-picker__menu--portal {
+  position: fixed;
+  top: auto;
+  right: auto;
+  z-index: 150;
 }
 
 .review-commit-picker__option {
@@ -59479,6 +59576,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-mode-option {
   display: grid;
+  min-width: 0;
   grid-template-columns: 16px minmax(0, 1fr);
   column-gap: 8px;
   align-items: start;
@@ -59531,6 +59629,9 @@ button.stepped-bar__tick:focus-visible {
 /* Claude Code's /code-review effort: one segmented row in the reviewer row. */
 .composer__review-effort {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -59543,6 +59644,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-effort-levels {
   display: inline-flex;
+  max-width: 100%;
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
@@ -59581,17 +59683,20 @@ button.stepped-bar__tick:focus-visible {
 
 /* The exact command a Claude Code review sends. */
 .composer__review-command {
+  min-width: 0;
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 400;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .composer__review-command code {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .composer__review-reviewer-rule {
@@ -59603,10 +59708,12 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__review-location-chip {
+  min-width: 0;
   max-width: 100%;
 }
 
 .composer__review-location-chip .composer-dropdown {
+  min-width: 0;
   max-width: 100%;
 }
 
@@ -59619,15 +59726,33 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-reviewer-chips {
   display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
+.composer__review-reviewer-chips > .model-settings {
+  max-width: min(300px, 100%);
+}
+
 .composer__review-actions {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.composer__review-action-buttons {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
 }
 
 /* What follows the review, at the start of the actions row so the panel
@@ -59697,6 +59822,141 @@ button.stepped-bar__tick:focus-visible {
 .composer__review-after[aria-checked="true"] .composer__review-after-box {
   border-color: var(--accent-fill);
   background: var(--accent-fill);
+}
+
+/* Compact vertical layout when the composer column itself is narrow (for
+   example on a wide window with both the sidebar and a pinned right rail).
+   Driven by the composer box's own inline size instead of the viewport width. */
+@container composer-input (max-width: 580px) {
+  .composer__review-config {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .composer__review-origin {
+    padding: 0 2px 6px;
+  }
+
+  .composer__review-options,
+  .composer__review-options--with-pull-request {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .composer__review-options--with-pull-request
+    > .composer__review-option:nth-child(-n + 3),
+  .composer__review-options--with-pull-request
+    > .composer__review-option:nth-child(n + 4) {
+    grid-column: auto;
+  }
+
+  .composer__review-option {
+    position: relative;
+    flex: 0 1 auto;
+    min-height: 28px;
+    padding: 4px 10px;
+    gap: 0;
+  }
+
+  .composer__review-option span {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* Keep the description in each button's accessible name while moving its
+     visible copy to `.composer__review-option-summary` below the strip. */
+  .composer__review-option small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .composer__review-option-summary {
+    display: block;
+  }
+
+  .composer__review-field {
+    gap: 4px;
+  }
+
+  .composer__review-input {
+    min-height: 30px;
+    padding: 6px 8px;
+  }
+
+  .composer__review-reviewer {
+    padding-top: 8px;
+  }
+
+  /* Stack the PR title/status under the chip+age row so a long repository
+     prefix or merge-queue badge never crushes the title column. */
+  .review-pr-picker {
+    max-height: min(192px, 24dvh);
+  }
+
+  .review-pr-picker__row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 2px;
+    padding: 5px 6px;
+  }
+
+  .review-pr-picker__input {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .review-pr-picker__row .pr-chip {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  .review-pr-picker__age {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .review-pr-picker__text {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+}
+
+@container composer-input (max-width: 480px) {
+  .composer__review-mode-options {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .composer__review-mode-option {
+    padding: 6px 8px;
+  }
+
+  .composer__review-reviewer-rule {
+    display: none;
+  }
+}
+
+@container composer-input (max-width: 380px) {
+  .composer__review-origin {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .composer__review-effort-levels button {
+    padding: 0 7px;
+    font-size: 11px;
+  }
 }
 
 /* Same chip language as the footer's Stop/Send/Queue pills
@@ -60747,25 +61007,6 @@ button.stepped-bar__tick:focus-visible {
 
   .thread-header__title {
     font-size: 32px;
-  }
-
-  .composer__review-options {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  /* Two columns leave the fifth target alone on its row, so give it the row. */
-  .composer__review-options--with-pull-request {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .composer__review-options--with-pull-request
-    > .composer__review-option:nth-child(-n + 4) {
-    grid-column: auto;
-  }
-
-  .composer__review-options--with-pull-request
-    > .composer__review-option:nth-child(n + 5) {
-    grid-column: 1 / -1;
   }
 
   .workspace-handoff-dialog__branch-path,

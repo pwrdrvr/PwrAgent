@@ -355,7 +355,12 @@ import {
 } from "./CodexSkillProfileControl";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { AgentPresetDialog } from "./AgentPresetDialog";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  useViewportTooltip,
+} from "../../lib/useViewportTooltip";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useCloseOnOutsidePointer } from "../thread-todos/TodoFactMenu";
 import {
   findSkillTrigger,
   hydrateSkillLabelsWithMarkdown,
@@ -2804,10 +2809,74 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
+/**
+ * Places a portalled review branch/commit menu directly above its input in
+ * viewport coordinates so `.composer__review-body`'s `overflow-y: auto` never
+ * clips the menu while the panel shrinks in tight panes.
+ */
+function useReviewPickerPortalPlacement(params: {
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  maxWidth: number;
+  maxHeight: number;
+}): { left: number; bottom: number; width: number; maxHeight: number } | undefined {
+  const { open, anchorRef, maxWidth, maxHeight } = params;
+  const [placement, setPlacement] = useState<{
+    left: number;
+    bottom: number;
+    width: number;
+    maxHeight: number;
+  }>();
+  const place = useCallback(() => {
+    const rect = anchorRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const width = Math.max(120, Math.min(maxWidth, viewportW - 32));
+    const left = Math.max(16, Math.min(rect.left, viewportW - width - 16));
+    const roomAbove = Math.floor(rect.top - portalViewportTop() - 16);
+    const bottom = Math.max(16, Math.round(viewportH - rect.top + 8));
+    const cappedHeight = Math.max(140, Math.min(maxHeight, roomAbove));
+    setPlacement((current) =>
+      current
+      && current.left === left
+      && current.bottom === bottom
+      && current.width === width
+      && current.maxHeight === cappedHeight
+        ? current
+        : { left, bottom, width, maxHeight: cappedHeight },
+    );
+  }, [anchorRef, maxHeight, maxWidth]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPlacement(undefined);
+      return;
+    }
+    place();
+    const observer = typeof ResizeObserver === "undefined"
+      ? undefined
+      : new ResizeObserver(place);
+    if (anchorRef.current) observer?.observe(anchorRef.current);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [anchorRef, open, place]);
+
+  return placement;
+}
+
 export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -2816,7 +2885,30 @@ export function ReviewBranchPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 420,
+  });
   const nowMs = Date.now();
   const query = filterText.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -2904,36 +2996,14 @@ export function ReviewBranchPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
-  return (
-    <div className="review-branch-picker" ref={ref}>
-      <input
-        aria-activedescendant={activeOptionId}
-        aria-autocomplete="list"
-        aria-controls={shouldShowMenu ? listboxId : undefined}
-        aria-expanded={shouldShowMenu}
-        aria-haspopup="listbox"
-        aria-label={props.ariaLabel}
-        className="composer__review-input"
-        id={inputId}
-        role="combobox"
-        value={props.value}
-        onChange={(event) => {
-          props.onChange(event.target.value);
-          setFilterText(event.target.value);
-          setOpen(true);
-        }}
-        onClick={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onFocus={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onKeyDown={handleKeyDown}
-      />
-      {shouldShowMenu ? (
-        <div className="branch-picker__menu review-branch-picker__menu">
+  const menuNode = shouldShowMenu ? (
+    <div
+      className={`branch-picker__menu review-branch-picker__menu${
+        portal ? " review-branch-picker__menu--portal" : ""
+      }`}
+      ref={menuRef}
+      style={portal ? portalPlacement : undefined}
+    >
           <div className="branch-picker__search">
             <span aria-hidden="true" className="branch-picker__search-icon">
               <SearchIcon size={13} />
@@ -3030,7 +3100,39 @@ export function ReviewBranchPicker(props: {
             )}
           </div>
         </div>
-      ) : null}
+  ) : null;
+
+  return (
+    <div className="review-branch-picker" ref={ref}>
+      <input
+        aria-activedescendant={activeOptionId}
+        aria-autocomplete="list"
+        aria-controls={shouldShowMenu ? listboxId : undefined}
+        aria-expanded={shouldShowMenu}
+        aria-haspopup="listbox"
+        aria-label={props.ariaLabel}
+        className="composer__review-input"
+        id={inputId}
+        role="combobox"
+        value={props.value}
+        onChange={(event) => {
+          props.onChange(event.target.value);
+          setFilterText(event.target.value);
+          setOpen(true);
+        }}
+        onClick={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onFocus={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onKeyDown={handleKeyDown}
+      />
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -3039,6 +3141,9 @@ function ReviewCommitPicker(props: {
   inputRef?: Ref<HTMLInputElement>;
   onChange: (value: string) => void;
   options: NavigationGitCommitSummary[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -3046,7 +3151,30 @@ function ReviewCommitPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 360,
+  });
   const nowMs = Date.now();
   const query = props.value.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -3140,6 +3268,63 @@ function ReviewCommitPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
+  const menuNode = shouldShowMenu ? (
+    <div
+      aria-label="Recent commits"
+      className={`review-commit-picker__menu${
+        portal ? " review-commit-picker__menu--portal" : ""
+      }`}
+      id={listboxId}
+      ref={menuRef}
+      role="listbox"
+      style={portal ? portalPlacement : undefined}
+    >
+      {visibleOptions.map((option, index) => {
+        const relativeTime = formatBranchRelativeTime(
+          option.committedAt,
+          nowMs,
+        );
+        return (
+          <button
+            aria-label={`${option.shortSha} ${option.subject}`}
+            aria-selected={option.sha === props.value.trim()}
+            className={[
+              "review-commit-picker__option",
+              index === activeIndex ? "is-active" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            id={`${listboxId}-option-${index}`}
+            key={option.sha}
+            ref={(element) => {
+              optionRefs.current[index] = element;
+            }}
+            role="option"
+            tabIndex={-1}
+            type="button"
+            onClick={() => commit(option)}
+            onMouseEnter={() => setActiveIndex(index)}
+          >
+            <span className="review-commit-picker__sha">
+              {option.shortSha}
+            </span>
+            <span className="review-commit-picker__subject">
+              {option.subject || "Untitled commit"}
+            </span>
+            {relativeTime ? (
+              <span
+                aria-hidden="true"
+                className="review-commit-picker__time"
+              >
+                {relativeTime}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <div className="review-commit-picker" ref={ref}>
       <label htmlFor={inputId}>Commit SHA</label>
@@ -3168,58 +3353,9 @@ function ReviewCommitPicker(props: {
         }}
         onKeyDown={handleKeyDown}
       />
-      {shouldShowMenu ? (
-        <div
-          aria-label="Recent commits"
-          className="review-commit-picker__menu"
-          id={listboxId}
-          role="listbox"
-        >
-          {visibleOptions.map((option, index) => {
-            const relativeTime = formatBranchRelativeTime(
-              option.committedAt,
-              nowMs,
-            );
-            return (
-              <button
-                aria-label={`${option.shortSha} ${option.subject}`}
-                aria-selected={option.sha === props.value.trim()}
-                className={[
-                  "review-commit-picker__option",
-                  index === activeIndex ? "is-active" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                id={`${listboxId}-option-${index}`}
-                key={option.sha}
-                ref={(element) => {
-                  optionRefs.current[index] = element;
-                }}
-                role="option"
-                tabIndex={-1}
-                type="button"
-                onClick={() => commit(option)}
-                onMouseEnter={() => setActiveIndex(index)}
-              >
-                <span className="review-commit-picker__sha">
-                  {option.shortSha}
-                </span>
-                <span className="review-commit-picker__subject">
-                  {option.subject || "Untitled commit"}
-                </span>
-                {relativeTime ? (
-                  <span
-                    aria-hidden="true"
-                    className="review-commit-picker__time"
-                  >
-                    {relativeTime}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -14711,6 +14847,8 @@ function useComposerController(props: ComposerProps) {
   }
 
   function renderComposerReviewConfig(): ReactNode {
+    const selectedReviewTargetOption =
+      reviewTargetOptions[selectedReviewOptionIndex] ?? reviewTargetOptions[0];
     return (
       <fieldset
         ref={reviewConfigRef}
@@ -14719,7 +14857,8 @@ function useComposerController(props: ComposerProps) {
         onKeyDown={handleReviewConfigKeyDown}
       >
         <legend>Review target</legend>
-        {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
+        <div className="composer__review-body">
+          {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
           <p className="composer__review-origin">
             <span className="composer__review-origin-label">From to-do</span>
             <span className="composer__review-origin-title">{reviewConfig.reviewTodoTitle}</span>
@@ -14808,6 +14947,11 @@ function useComposerController(props: ComposerProps) {
             </button>
           ))}
         </div>
+        {selectedReviewTargetOption ? (
+          <p aria-hidden="true" className="composer__review-option-summary">
+            {selectedReviewTargetOption.description}
+          </p>
+        ) : null}
 
         {reviewPullRequestState.unavailableReason ? (
           <p className="composer__review-note">
@@ -14890,6 +15034,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewBranchPicker
               ariaLabel="Base branch"
               options={reviewBranchPickerOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.branch}
               onChange={(branch) => {
                 setReviewConfig((current) => ({
@@ -14913,6 +15059,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewCommitPicker
               inputRef={reviewCommitInputRef}
               options={reviewCommitOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.commit}
               onChange={(commit) => {
                 setReviewConfig((current) => ({
@@ -14952,6 +15100,7 @@ function useComposerController(props: ComposerProps) {
             />
           </label>
         ) : null}
+        </div>
 
         {props.thread ? (
           <div className="composer__review-field composer__review-reviewer">
@@ -14999,29 +15148,31 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
-          <button
-            type="button"
-            className="composer__secondary-action"
-            onClick={exitReviewComposer}
-          >
-            Cancel
-          </button>
-          <button
-            ref={reviewStartButtonRef}
-            type="button"
-            className="composer__primary-action"
-            disabled={reviewStartDisabled}
-            onClick={() => {
-              void submitConfiguredReviewComposer();
-            }}
-          >
-            {futureScheduledDraftSendAt
-              ? `Send in ${formatScheduledSendCountdown(
-                  futureScheduledDraftSendAt,
-                  scheduleNow,
-                )}`
-              : reviewStartLabel}
-          </button>
+          <div className="composer__review-action-buttons">
+            <button
+              type="button"
+              className="composer__secondary-action"
+              onClick={exitReviewComposer}
+            >
+              Cancel
+            </button>
+            <button
+              ref={reviewStartButtonRef}
+              type="button"
+              className="composer__primary-action"
+              disabled={reviewStartDisabled}
+              onClick={() => {
+                void submitConfiguredReviewComposer();
+              }}
+            >
+              {futureScheduledDraftSendAt
+                ? `Send in ${formatScheduledSendCountdown(
+                    futureScheduledDraftSendAt,
+                    scheduleNow,
+                  )}`
+                : reviewStartLabel}
+            </button>
+          </div>
         </div>
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
