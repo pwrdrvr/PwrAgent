@@ -82,6 +82,17 @@ async function runScenario(page: Page, scenario: ReviewCardScenario) {
     );
     if ((await targetBtn.count()) > 0) {
       await targetBtn.click({ force: true });
+      // Selecting `commit` schedules a rAF focus on Commit SHA, which auto-opens
+      // the floating commit menu; let that frame settle and dismiss any floating
+      // popover before measuring the resting card layout and hit-tests.
+      await page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+      if (
+        (await page.locator(".review-commit-picker__menu, .review-branch-picker__menu").count()) > 0
+      ) {
+        await page.keyboard.press("Escape");
+      }
     }
   }
   if (

@@ -482,6 +482,9 @@ window.measureReviewCardLayout = () => {
     }
   }
 
+  const FLOATING_POPOVER_SELECTOR =
+    ".review-branch-picker__menu, .review-commit-picker__menu, .model-settings__panel, .composer-dropdown__menu";
+
   // 3. Every visible interactive control inside the review panel fits horizontally,
   //    is unclipped by ancestors, and is not covered by the context rail.
   const panelBounds = clippingEdges(panel);
@@ -490,6 +493,7 @@ window.measureReviewCardLayout = () => {
   );
   for (const control of controls) {
     if (!isVisible(control)) continue;
+    if (control.closest(FLOATING_POPOVER_SELECTOR)) continue;
     const rect = control.getBoundingClientRect();
     if (!rect.width || !rect.height) {
       findings.push(`Zero-size control: ${describeEl(control)}`);
@@ -680,6 +684,7 @@ window.measureReviewCardLayout = () => {
   // 8. Check every visible descendant of panel for painted horizontal escape past box.
   for (const child of panel.querySelectorAll("*")) {
     if (!isVisible(child)) continue;
+    if (child.closest(FLOATING_POPOVER_SELECTOR)) continue;
     const rect = child.getBoundingClientRect();
     if (!rect.width || !rect.height) continue;
     if (horizontalOverflow(rect, boxRect) <= TOLERANCE) continue;
