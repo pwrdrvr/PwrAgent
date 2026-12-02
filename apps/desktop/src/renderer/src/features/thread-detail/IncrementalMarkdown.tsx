@@ -11,7 +11,7 @@ import type { Options } from "react-markdown";
 import { visit } from "unist-util-visit";
 
 type IncrementalMarkdownProps = Pick<Options,
-  "children" | "components" | "remarkPlugins" | "rehypePlugins"
+  "children" | "components" | "remarkPlugins" | "rehypePlugins" | "remarkRehypeOptions"
 > & {
   mathFlow: boolean;
   urlTransform: NonNullable<Options["urlTransform"]>;
@@ -53,8 +53,8 @@ export function IncrementalMarkdown(props: IncrementalMarkdownProps) {
   const result = advanceIncrementalParse(previous.current, props.children ?? "", {
     remarkPlugins: props.remarkPlugins,
     rehypePlugins: props.rehypePlugins,
-    remarkRehypeOptions: undefined,
-    depsKey: [props.remarkPlugins, props.rehypePlugins],
+    remarkRehypeOptions: props.remarkRehypeOptions,
+    depsKey: [props.remarkPlugins, props.rehypePlugins, props.remarkRehypeOptions],
     defListEnabled: false,
     gfmTaskListItems: true,
     mathFlow: props.mathFlow,

@@ -1602,17 +1602,199 @@ describe("ThreadMarkdown", () => {
     expect(screen.getAllByText("--")).toHaveLength(2);
   });
 
-  it("renders html-looking transcript text literally", () => {
+  it("renders GitHub-safe embedded HTML and strips dangerous tags and attributes", () => {
     const { container } = render(
       <ThreadMarkdown
-        text={"Use <em>safe</em> markup and <table><tr><td>x</td></tr></table> literally."}
+        text={[
+          "Use <em>safe</em> <kbd>Cmd</kbd> H<sub>2</sub>O and x<sup>2</sup>.",
+          "",
+          "<details>",
+          "<summary>Language breakdown</summary>",
+          "",
+          "| Language | Files | SLOC |",
+          "| --- | ---: | ---: |",
+          "| TypeScript | 1,283 | 266,641 |",
+          "",
+          "</details>",
+          "",
+          '<script>window.__xss = true;</script><iframe src="https://evil.example"></iframe><style>body{display:none}</style><img src="https://example.com/a.png" onerror="alert(1)" /><a href="javascript:alert(1)" onclick="alert(2)">Bad link</a>',
+        ].join("\n")}
+      />
+    );
+
+    expect(container.querySelector("em")?.textContent).toBe("safe");
+    expect(container.querySelector("kbd")?.textContent).toBe("Cmd");
+    expect(container.querySelector("sub")?.textContent).toBe("2");
+    expect(container.querySelector("sup")?.textContent).toBe("2");
+
+    const details = container.querySelector("details.thread-markdown__details");
+    expect(details).not.toBeNull();
+    expect(details?.hasAttribute("open")).toBe(false);
+    expect(details?.querySelector("summary.thread-markdown__summary")?.textContent).toBe(
+      "Language breakdown"
+    );
+    const table = details?.querySelector("table.thread-markdown__table");
+    expect(table).not.toBeNull();
+    expect(table?.textContent).toContain("TypeScript");
+    expect(table?.textContent).toContain("266,641");
+    expect(details?.querySelectorAll("th")[1]?.style.textAlign).toBe("right");
+
+    // Dangerous elements, event handlers, and javascript: URLs are stripped.
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector("style")).toBeNull();
+    expect(container.innerHTML).not.toContain("onerror");
+    expect(container.innerHTML).not.toContain("onclick");
+    expect(container.innerHTML).not.toContain("javascript:");
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(container.textContent).toContain("Bad link");
+  });
+
+  it("renders open details sections, nested details, and safe HTML tables with spans", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "<details open>",
+          "<summary>Expanded section</summary>",
+          "",
+          "<table><thead><tr><th colspan=\"2\" align=\"center\">Metrics</th></tr></thead><tbody><tr><td>A</td><td align=\"right\">42</td></tr></tbody></table>",
+          "",
+          "<details>",
+          "<summary>Nested section</summary>",
+          "",
+          "Inner paragraph.",
+          "",
+          "</details>",
+          "</details>",
+        ].join("\n")}
+      />
+    );
+
+    const allDetails = container.querySelectorAll("details.thread-markdown__details");
+    expect(allDetails).toHaveLength(2);
+    expect(allDetails[0]?.hasAttribute("open")).toBe(true);
+    expect(allDetails[1]?.hasAttribute("open")).toBe(false);
+    expect(allDetails[0]?.querySelector("th")?.getAttribute("colspan")).toBe("2");
+    expect(allDetails[0]?.querySelector("th")?.style.textAlign).toBe("center");
+    expect(allDetails[0]?.querySelectorAll("td")[1]?.style.textAlign).toBe("right");
+    expect(allDetails[1]?.textContent).toContain("Inner paragraph.");
+  });
+
+  it("preserves unknown angle-bracket tags as literal text even inside details blocks", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "Use <MyComponent> in prose.",
+          "",
+          "<details>",
+          "<summary>Components</summary>",
+          "",
+          "Wraps <CustomTag> literally.",
+          "",
+          "</details>",
+        ].join("\n")}
+      />
+    );
+
+    expect(container.textContent).toContain("Use <MyComponent> in prose.");
+    const details = container.querySelector("details.thread-markdown__details");
+    expect(details).not.toBeNull();
+    expect(details?.textContent).toContain("Wraps <CustomTag> literally.");
+  });
+
+  it("keeps GFM footnote ids single-prefixed when embedded HTML is present", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "Note with footnote[^1].",
+          "",
+          "<details><summary>Extra</summary>",
+          "",
+          "Body text.",
+          "",
+          "</details>",
+          "",
+          "[^1]: Footnote body.",
+        ].join("\n")}
+      />
+    );
+
+    const footnoteItem = container.querySelector("li#user-content-fn-1");
+    expect(footnoteItem).not.toBeNull();
+    expect(container.querySelector('[id^="user-content-user-content-"]')).toBeNull();
+    const footnoteRef = container.querySelector("a[data-footnote-ref]");
+    expect(footnoteRef?.getAttribute("id")).toBe("user-content-fnref-1");
+    expect(footnoteRef?.getAttribute("href")).toBe("#user-content-fn-1");
+  });
+
+  it("preserves Windows drive-letter links and materialized images alongside embedded HTML", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "<details open><summary>Windows paths</summary>",
+          "",
+          "Open [file](C:/Projects/repo/app.ts) and see ![Preview](D:/a/PwrAgent/mockup.png).",
+          "",
+          "</details>",
+        ].join("\n")}
+        imageParts={[
+          {
+            type: "image",
+            url: "pwragent-image://file/cached",
+            sourceUrl: "file:///D:/a/PwrAgent/mockup.png",
+          },
+        ]}
+      />
+    );
+
+    const link = container.querySelector<HTMLAnchorElement>("details a");
+    expect(link).not.toBeNull();
+    expect(link?.getAttribute("href")).toBe("file://C:/Projects/repo/app.ts");
+    expect(container.querySelector(".thread-markdown__image-literal")).toBeNull();
+  });
+
+  it("keeps allowHtml={false} when expanding a table into TableDocumentModal", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        allowHtml={false}
+        text={[
+          "| Column | Value |",
+          "| --- | --- |",
+          "| Safe | <em>literal</em> <!-- hidden-note --> |",
+        ].join("\n")}
       />
     );
 
     expect(container.querySelector("em")).toBeNull();
-    expect(container.querySelector("table")).toBeNull();
-    expect(container.textContent).toContain("<em>safe</em>");
-    expect(container.textContent).toContain("<table><tr><td>x</td></tr></table>");
+    expect(container.textContent).toContain("<em>literal</em>");
+    expect(container.textContent).toContain("<!-- hidden-note -->");
+
+    const expandButton = screen.getByRole("button", { name: "Open table viewer" });
+    fireEvent.click(expandButton);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelector("em")).toBeNull();
+    expect(dialog.textContent).toContain("<em>literal</em>");
+    expect(dialog.textContent).toContain("<!-- hidden-note -->");
+  });
+
+  it("resolves RTL direction on list items containing a details block", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "- <details>",
+          "  <summary>تفاصيل بالعربية</summary>",
+          "",
+          "  محتوى عربي داخل القائمة.",
+          "  </details>",
+        ].join("\n")}
+      />
+    );
+
+    const listItem = container.querySelector("li");
+    const details = container.querySelector("details.thread-markdown__details");
+    expect(details?.getAttribute("dir")).toBe("rtl");
+    expect(listItem?.getAttribute("dir")).toBe("rtl");
   });
 
   it("keeps markdown-looking syntax literal inside fenced code blocks", () => {

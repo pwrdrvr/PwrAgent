@@ -14,6 +14,11 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { remarkPullRequestReferences } from "../remark-pull-request-references";
 import { remarkTableProfile } from "../remark-table-profile";
+import {
+  markdownHtmlRehypePlugins,
+  markdownRemarkRehypeOptions,
+  remarkDetailsBlocks,
+} from "../markdown-html-sanitize";
 import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import remarkMath from "remark-math";
@@ -315,4 +320,125 @@ it.each([
   }
   expect(incrementalFrames).toBe(chunks - 1);
   expect(characters).toBeLessThanOrEqual(content.length * 2);
+});
+
+it("streams collapsible details sections with nested markdown tables and strips unsafe HTML", () => {
+  const chunks = [
+    "Intro paragraph.\n\n<details>\n<summary>Language breakdown</summary>\n\n",
+    "| Language | SLOC |\n| --- | ---: |\n| TypeScript | 266,641 |\n",
+    "| TSX | 117,840 |\n\n</details>\n\n<script>alert(1)</script>Done.",
+  ];
+  let content = chunks[0]!;
+  const view = render(<ThreadMarkdown text={content} />);
+  for (let i = 1; i < chunks.length; i += 1) {
+    content += chunks[i]!;
+    view.rerender(<ThreadMarkdown text={content} />);
+  }
+
+  const details = view.container.querySelector("details.thread-markdown__details");
+  expect(details).not.toBeNull();
+  expect(details?.querySelector("summary.thread-markdown__summary")?.textContent).toBe(
+    "Language breakdown"
+  );
+  const table = details?.querySelector("table.thread-markdown__table");
+  expect(table).not.toBeNull();
+  expect(table?.textContent).toContain("TypeScript");
+  expect(table?.textContent).toContain("117,840");
+  expect(view.container.querySelector("script")).toBeNull();
+  expect(view.container.textContent).toContain("Done.");
+});
+
+it("maintains incremental and full-render parity across many balanced HTML blocks and oversized single blocks", () => {
+  // 260 balanced blocks x 2 raw tags each = 520 cumulative raw nodes (> 500),
+  // plus one oversized single block (> 500 raw nodes in one paragraph).
+  const balancedBlock = "<em>ok</em>\n\n";
+  const oversizedSingleBlock = `${"<em>raw</em>".repeat(300)}\n\n`;
+  const chunks = [
+    balancedBlock.repeat(130),
+    balancedBlock.repeat(130),
+    oversizedSingleBlock,
+  ];
+
+  // Stream through IncrementalMarkdown.
+  let streamed = chunks[0]!;
+  const incrementalView = render(<ThreadMarkdown text={streamed} />);
+  for (let i = 1; i < chunks.length; i += 1) {
+    streamed += chunks[i]!;
+    incrementalView.rerender(<ThreadMarkdown text={streamed} />);
+  }
+
+  // Render the complete document through full ReactMarkdown.
+  baseline.enabled = true;
+  let fullView: ReturnType<typeof render>;
+  try {
+    fullView = render(<ThreadMarkdown text={streamed} />);
+  } finally {
+    baseline.enabled = false;
+  }
+
+  expect(incrementalView.container.querySelectorAll("em")).toHaveLength(260);
+  expect(fullView.container.querySelectorAll("em")).toHaveLength(260);
+  expect(incrementalView.container.textContent).toContain("<em>raw</em>");
+  expect(fullView.container.textContent).toContain("<em>raw</em>");
+  expect(incrementalView.container.innerHTML).toBe(fullView.container.innerHTML);
+});
+
+it("keeps incremental parsing linear and skips re-rendering frozen details blocks during streaming", () => {
+  let characters = 0;
+  const observe = () => (_tree: unknown, file: { value: unknown }) => {
+    characters += String(file.value).length;
+  };
+  const plugins: AdvanceOptions["remarkPlugins"] = [
+    remarkBreaks,
+    [remarkGfm, { singleTilde: false }],
+    remarkPullRequestReferences,
+    remarkTableProfile,
+    remarkDetailsBlocks,
+    observe,
+  ];
+  const options: AdvanceOptions = {
+    remarkPlugins: plugins,
+    rehypePlugins: markdownHtmlRehypePlugins,
+    remarkRehypeOptions: markdownRemarkRehypeOptions,
+    depsKey: [plugins, markdownHtmlRehypePlugins, markdownRemarkRehypeOptions],
+    defListEnabled: false,
+    gfmTaskListItems: true,
+    mathFlow: false,
+  };
+  const chunks = 32;
+  let state: IncrementalParseState | null = null;
+  let content = "";
+  let incrementalFrames = 0;
+  for (let i = 0; i < chunks; i += 1) {
+    content += `<details>\n<summary>Section ${i}</summary>\n\n| K | V |\n| --- | ---: |\n| item-${i} | ${i} |\n\n</details>\n\n`;
+    const result = advanceIncrementalParse(state, content, options);
+    state = result.nextState;
+    if (result.usedIncremental) {
+      incrementalFrames += 1;
+    }
+  }
+  // Pre-fix, multi-block <details> collapsed 3 MDAST nodes into 1 HAST node,
+  // breaking alignPrefixCut (0/31 incremental frames and O(n^2) reparses).
+  expect(incrementalFrames).toBe(chunks - 1);
+  expect(characters).toBeLessThanOrEqual(content.length * 2);
+
+  const spy = vi.spyOn(markdownDirection, "resolveMarkdownContainerDirection");
+  try {
+    const prefix = Array.from(
+      { length: 16 },
+      (_, i) => `<details>\n<summary>Section ${i}</summary>\n\nBody ${i}.\n\n</details>\n\n`,
+    ).join("");
+    const view = render(<ThreadMarkdown text={prefix} />);
+    const afterPrefix = spy.mock.calls.length;
+    expect(afterPrefix).toBeGreaterThan(0);
+
+    let streamed = prefix;
+    for (let chunk = 0; chunk < 16; chunk += 1) {
+      streamed += `Ordinary streaming paragraph ${chunk}.\n\n`;
+      view.rerender(<ThreadMarkdown text={streamed} />);
+    }
+    expect(spy.mock.calls.length - afterPrefix).toBe(0);
+  } finally {
+    spy.mockRestore();
+  }
 });

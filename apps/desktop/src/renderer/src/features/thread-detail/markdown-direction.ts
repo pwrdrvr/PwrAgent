@@ -60,6 +60,7 @@ const SKIPPED_DIRECTION_TAGS = new Set([
 // loose `<li>`, and `<table>`) must resolve their own direction explicitly.
 const BLOCK_DIRECTION_CHILD_TAGS = new Set([
   "blockquote",
+  "details",
   "h1",
   "h2",
   "h3",
@@ -70,6 +71,7 @@ const BLOCK_DIRECTION_CHILD_TAGS = new Set([
   "ol",
   "p",
   "pre",
+  "summary",
   "table",
   "td",
   "th",
