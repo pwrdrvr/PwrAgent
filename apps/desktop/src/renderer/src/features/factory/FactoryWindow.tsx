@@ -25,7 +25,6 @@ import { BrandLockup } from "../chrome/BrandLockup";
 import { FactoryDecisionInbox, filterProjectDecisionTodos, type SharedFactoryTodos } from "./FactoryDecisionInbox";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
-import { FactoryObservationTime } from "./FactoryObservationTime";
 import { factoryTaskStarter } from "./factory-start-task";
 import { onFactoryHandoffsChanged, projectRecentHandoffs, readFactoryHandoffs } from "./factory-handoffs";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
@@ -567,6 +566,12 @@ function FactoryBoard(props: {
   const open = Boolean(selected) && !props.showPolicy;
   const policyMode = matchedAutopilotSnapshot?.policy.autopilot.mode;
   const setupSemiAuto = policyMode === "off" || policyMode === "observe" ? () => props.onTogglePolicy(true) : undefined;
+  const taskTabs: { id: NonNullable<typeof task>; label: string; tooltip: string }[] = [];
+  if (props.submit && board?.scope.projectKey === projectKey && board?.inventory?.pullRequests.length) {
+    taskTabs.push({ id: "prepare", label: "Prepare", tooltip: "Prepare pull requests for final merge" });
+  }
+  if (api?.listThreadTodos) taskTabs.push({ id: "decisions", label: "To-dos", tooltip: "Project to-dos" });
+  if (canStart && props.submit) taskTabs.push({ id: "brief", label: "Brief", tooltip: "Start a project brief" });
   useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef });
   useLayoutEffect(() => {
     if (open) {
@@ -630,47 +635,23 @@ function FactoryBoard(props: {
 
   return (
     <div className="factory-screen" data-drawer={open}>
+      {/* One toolbar row: the titlebar already names Factory, so the page
+          title is for assistive technology only. */}
       <header className="factory-heading">
-        <div className="factory-heading-main">
-          <div className="factory-heading-row">
-            <h1>{!props.showPolicy && task ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task] : "Factory board"}</h1>
-            {task && !props.showPolicy ? (
-              <button type="button" className="button button--secondary" onClick={() => setTask(undefined)}>Back to board</button>
-            ) : !props.showPolicy ? (
-              <div className="factory-view-switch" role="group" aria-label="Board view">
-                <button
-                  type="button"
-                  className="factory-view-switch__button"
-                  aria-pressed={viewMode === "kanban"}
-                  onClick={() => updateViewMode("kanban")}
-                >
-                  Kanban
-                </button>
-                <button
-                  type="button"
-                  className="factory-view-switch__button"
-                  aria-pressed={viewMode === "list"}
-                  onClick={() => updateViewMode("list")}
-                >
-                  List
-                </button>
-              </div>
-            ) : null}
-          </div>
-          <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
-            confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
-            online={online}
-            adding={props.adding}
-            onSelect={selectProject}
-            onRefresh={() => {
-              syncedInventoryAt.current = undefined;
-              setAutopilotRefreshNonce((n) => n + 1);
-              if (scope) void readScope(scope, undefined, true);
-            }} />
-        </div>
-        {board?.inventory ? (
-          <FactoryObservationTime label="Pull request inventory observed" value={board.inventory.authority.observedAt} />
-        ) : null}
+        <h1 className="factory-sr">
+          {!props.showPolicy && task ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task] : "Factory board"}
+        </h1>
+        <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
+          confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
+          online={online}
+          adding={props.adding}
+          observedAt={board?.inventory?.authority.observedAt}
+          onSelect={selectProject}
+          onRefresh={() => {
+            syncedInventoryAt.current = undefined;
+            setAutopilotRefreshNonce((n) => n + 1);
+            if (scope) void readScope(scope, undefined, true);
+          }} />
       </header>
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
@@ -868,45 +849,64 @@ function FactoryBoard(props: {
             ref={queueRef}
             onKeyDown={(event) => moveRowFocus(event, viewMode)}
           >
+            <div className="factory-task-bar">
+              {/* An open task keeps Board even after its own tab goes away
+                  (a refresh can empty Prepare), or nothing leads back. */}
+              {project && api && (taskTabs.length || task) ? (
+                <div className="factory-view-switch" role="group" aria-label="Project view">
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={!task}
+                    onClick={() => showTask(undefined)}
+                  >
+                    Board
+                  </button>
+                  {taskTabs.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      className="factory-view-switch__button tooltip-target"
+                      data-tooltip={tab.tooltip}
+                      data-hot={tab.id === "decisions" && openDecisionCount > 0 && task !== "decisions" ? "true" : undefined}
+                      aria-pressed={task === tab.id}
+                      onClick={() => showTask(tab.id)}
+                    >
+                      {tab.label}
+                      {tab.id === "decisions" && openDecisionCount > 0 ? (
+                        <>{" "}<span className="factory-filter-count">{openDecisionCount}</span></>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+              {setupSemiAuto ? (
+                <button type="button" className="factory-toolbar-button" onClick={setupSemiAuto}>Set up semi-auto</button>
+              ) : null}
+              <span className="factory-project-bar__spacer" />
+              {task ? null : (
+                <div className="factory-view-switch" role="group" aria-label="Board view">
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={viewMode === "kanban"}
+                    onClick={() => updateViewMode("kanban")}
+                  >
+                    Kanban
+                  </button>
+                  <button
+                    type="button"
+                    className="factory-view-switch__button"
+                    aria-pressed={viewMode === "list"}
+                    onClick={() => updateViewMode("list")}
+                  >
+                    List
+                  </button>
+                </div>
+              )}
+            </div>
             {project && api ? (
               <>
-                <div className="factory-task-bar" role="group" aria-label="Project actions">
-                  {props.submit && board?.scope.projectKey === projectKey && board?.inventory?.pullRequests.length ? (
-                    <button
-                      type="button"
-                      className={task === "prepare" || !task ? "button button--primary" : "button button--secondary"}
-                      aria-expanded={task === "prepare"}
-                      onClick={() => toggleTask("prepare")}
-                    >
-                      Prepare pull requests
-                    </button>
-                  ) : null}
-                  {api.listThreadTodos ? (
-                    <button
-                      type="button"
-                      className={task === "decisions" ? "button button--primary" : "button button--secondary"}
-                      data-hot={openDecisionCount > 0 && task !== "decisions" ? "true" : undefined}
-                      aria-expanded={task === "decisions"}
-                      onClick={() => toggleTask("decisions")}
-                    >
-                      Project to-dos
-                      {openDecisionCount > 0 ? <>{" "}<span className="factory-filter-count">{openDecisionCount}</span></> : null}
-                    </button>
-                  ) : null}
-                  {canStart && props.submit ? (
-                    <button
-                      type="button"
-                      className={task === "brief" ? "button button--primary" : "button button--secondary"}
-                      aria-expanded={task === "brief"}
-                      onClick={() => toggleTask("brief")}
-                    >
-                      Start a project brief
-                    </button>
-                  ) : null}
-                  {setupSemiAuto ? (
-                    <button type="button" className="button button--secondary" onClick={setupSemiAuto}>Set up semi-auto</button>
-                  ) : null}
-                </div>
                 {props.submit && board?.scope.projectKey === projectKey && board?.inventory ? (
                   <div hidden={task !== "prepare"}>
                     <FactoryPreparation
@@ -1087,9 +1087,9 @@ function FactoryBoard(props: {
     </div>
   );
 
-  function toggleTask(next: NonNullable<typeof task>) {
+  function showTask(next: typeof task) {
     setSelection(undefined);
-    setTask(task === next ? undefined : next);
+    setTask(next);
   }
 
   function selectProject(next: FactoryProjectOption) {

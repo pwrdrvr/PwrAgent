@@ -59,7 +59,7 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     await assessment.click();
     await expect(app.window.getByRole("button", { name: /Assessment · (?:Started|Queued) in thread/ })).toBeVisible();
     const factory = await openFactoryBoard(app, "sidebar");
-    await factory.getByRole("button", { name: "Start a project brief" }).click();
+    await factory.getByRole("button", { name: "Brief", exact: true }).click();
     await factory.getByLabel("What should Aster deliver?").fill("Plan cancellation of a running import.");
     await factory.getByRole("button", { name: "Draft specification" }).click();
     await expect(factory.getByText("Brief delivered to the planning thread.")).toBeVisible();
@@ -77,11 +77,11 @@ test("starts a planning thread and an isolated PR worktree through the owner and
       }));
     }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository }));
     await factory.getByRole("button", { name: "Refresh pull requests" }).click();
-    await factory.getByRole("button", { name: "Prepare pull requests" }).click();
+    await factory.getByRole("button", { name: "Prepare", exact: true }).click();
     await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();
     await factory.getByRole("button", { name: "Prepare 1 for final merge" }).click();
     await expect(factory.getByText("Started in new worktree")).toBeVisible();
-    await factory.getByRole("button", { name: "Project to-dos", exact: true }).click();
+    await factory.getByRole("button", { name: /^To-dos\b/ }).click();
     await expect(factory.getByRole("button", { name: "Open thread for #42 · Fix import cancellation" })).toBeVisible();
   } finally {
     await app.close();

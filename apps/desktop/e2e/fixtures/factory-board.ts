@@ -71,7 +71,8 @@ export async function openFactoryBoard(app: { window: Page; electronApp: Electro
     entry === "sidebar" ? sidebarButton.click({ timeout: 5_000 }) : clickApplicationMenuItem(app.electronApp, "View", "Factory"),
   ]);
   await expect(factory).toHaveURL(/#factory$/);
-  await expect(factory.getByRole("heading", { name: "Factory board" })).toBeVisible();
+  // The titlebar names Factory; the board heading is visually hidden for screen readers.
+  await expect(factory.getByRole("heading", { name: "Factory board" })).toBeAttached();
   const picker = factory.getByRole("dialog", { name: "Project picker", exact: true });
   await picker.getByRole("option", { name: /^Aster\b/ }).click();
   await expect(factory.getByRole("button", { name: "Project: Aster", exact: true })).toBeVisible();
