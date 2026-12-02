@@ -68619,12 +68619,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-size: 11.5px;
 }
 
-/* Reasoning / thinking disclosure (Codex, Claude, ACP) */
+/* Reasoning / thinking disclosure (Codex, Claude, ACP). The toggle shares
+   the activity row's box (.transcript-activity__toggle): 2px 4px padding
+   cancelled by a -4px inline margin, so the chevron column sits on the
+   transcript's left edge with the tool rows around it, and a 24px hit
+   target. The aside adds no vertical margin of its own; the transcript's
+   row gap spaces it like every other row. */
 .transcript-reasoning {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 4px 0;
+  gap: 4px;
+  min-width: 0;
 }
 
 .transcript-reasoning[data-status="in_progress"] .transcript-reasoning__label {
@@ -68640,12 +68645,13 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-reasoning__toggle {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  padding: 2px 8px;
-  margin-inline: -9px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  gap: 8px;
+  max-width: calc(100% + 8px);
+  min-height: 24px;
+  padding: 2px 4px;
+  margin-inline: -4px;
+  border: 0;
+  border-radius: 4px;
   background: transparent;
   color: var(--text-muted);
   font: inherit;
@@ -68656,20 +68662,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
   transition:
     background 120ms ease,
-    border-color 120ms ease,
     color 120ms ease;
 }
 
 .transcript-reasoning__toggle:hover {
-  border-color: var(--border-subtle);
   background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
 .transcript-reasoning__toggle:focus-visible {
   outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-  border-radius: 6px;
+  outline-offset: -2px;
 }
 
 .transcript-reasoning__toggle[aria-expanded="true"] .transcript-activity__chevron {
@@ -68679,7 +68682,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-reasoning__static {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  min-height: 24px;
   color: var(--text-muted);
   font-size: calc(var(--transcript-text-size) - 1px);
   font-variant-numeric: tabular-nums;
@@ -68691,6 +68695,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 .transcript-reasoning__preview {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -68699,36 +68704,65 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-weight: 400;
 }
 
+/* The live box and the expanded body share one inset panel. The live box
+   holds four lines of the newest thinking and follows the bottom while it
+   streams; the expanded body holds the whole thought. */
+.transcript-reasoning__live,
 .transcript-reasoning__body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 280px;
+  --transcript-reasoning-line-height: 1.55;
+  min-width: 0;
   overflow-y: auto;
-  margin-left: 6px;
-  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  margin-left: 4px;
+  padding: 6px 12px;
   border-left: 2px solid var(--border-strong);
   border-radius: 0 6px 6px 0;
   background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
   color: var(--text-secondary);
   font-size: calc(var(--transcript-text-size) - 1px);
-  line-height: 1.55;
+  line-height: var(--transcript-reasoning-line-height);
 }
 
-.transcript-reasoning__section {
+.transcript-reasoning__live {
+  max-height: calc(
+    (var(--transcript-text-size) - 1px) * var(--transcript-reasoning-line-height) * 4
+    + 12px
+  );
+  color: var(--text-muted);
+}
+
+.transcript-reasoning__live:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.transcript-reasoning__body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  max-height: 280px;
+}
+
+.transcript-reasoning .thread-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.transcript-reasoning .thread-markdown > :where(:not(:first-child)) {
+  margin-top: 6px;
+}
+
+.transcript-reasoning .thread-markdown > .transcript-message__heading {
+  font-size: 1em;
+}
+
+.transcript-reasoning .thread-markdown > .transcript-message__heading:where(:not(:first-child)) {
+  margin-top: 10px;
 }
 
 .transcript-reasoning__section--raw {
   color: var(--text-muted);
-}
-
-.transcript-reasoning__paragraph {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .transcript-reasoning__status {

@@ -1050,9 +1050,15 @@ export function TranscriptList(props: TranscriptListProps) {
           />
         ) : item.entry.type === "reasoning" ? (
           <TranscriptReasoning
+            applications={props.applications}
             desktopApi={props.desktopApi}
             entry={item.entry}
+            expanded={controlledExpandedActivityIds?.has(item.entry.id)}
+            fileViewerContext={props.fileViewerContext}
             instanceId={props.threadLinkSource?.instanceId}
+            onExpandedChange={setActivityExpanded}
+            skills={skills}
+            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
           />
         ) : item.entry.type === "review" ? (
           <TranscriptReview

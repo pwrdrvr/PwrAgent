@@ -2190,7 +2190,9 @@ describe("Claude SDK backend", () => {
       settingSources: ["user", "project", "local"],
       permissionMode: "default",
       includePartialMessages: true,
+      extraArgs: { "thinking-display": "summarized" },
     });
+    expect(f.queries[0]).not.toHaveProperty("thinking");
     const {
       PWRAGENT_BACKEND: queryBackend,
       PWRAGENT_THREAD_ID: queryThreadId,

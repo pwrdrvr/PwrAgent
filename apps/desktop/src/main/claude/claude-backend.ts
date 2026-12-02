@@ -1773,6 +1773,11 @@ export class ClaudeBackend {
         allowDangerouslySkipPermissions: true,
         model: config.wireModel,
         ...(config.effort ? { effort: config.effort } : {}),
+        // Newer models default thinking display to "omitted": blocks arrive
+        // with no text and the transcript shows an empty "Thinking…". Ask
+        // for summaries, which bill the same. Only the display is set, so
+        // Claude Code still chooses whether and how much to think.
+        extraArgs: { "thinking-display": "summarized" },
         abortController: controller,
         stderr: (data) => { current.stderr = (current.stderr + data).slice(-MAX_TURN_STDERR_LENGTH); },
         ...(initializeMcp ? { mcpServers: config.mcpServers, mcpServersDelivery: "initialize" } : {}),

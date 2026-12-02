@@ -23,6 +23,12 @@ the CLI owns sign-in, and opts in to CLI behavior that PwrAgent renders:
 Each is set only when the operator's environment has not set it, so an
 operator's `0` wins.
 
+Turns also pass `--thinking-display summarized` (`extraArgs`). Claude Opus
+4.7 and later default thinking display to `omitted`, so thinking blocks
+arrive with no text and the transcript could only show an empty
+"Thinking…". Summaries bill the same as omitted thinking. The flag sets only
+the display; Claude Code still decides whether and how much to think.
+
 ## LLM gateway sign-in
 
 Claude Code 2.1.330 and later sign in to an LLM gateway themselves (Claude
