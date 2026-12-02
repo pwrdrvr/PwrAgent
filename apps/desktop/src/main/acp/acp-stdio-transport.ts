@@ -1,6 +1,6 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { execFile, spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -80,6 +80,39 @@ export type AcpStdioJsonRpcTransportOptions = {
   /** Test seam for the packaged or development bundled-tools directory. */
   bundledToolsDirectory?: string;
 };
+
+/**
+ * Root of a relocatable Git distribution (a Dugite bundle or a downloaded
+ * PwrDrvr Git release) whose `bin` or `libexec/git-core` this PATH entry is.
+ * Such a distribution keeps its system config at `etc/gitconfig` beside them;
+ * an installed Git reads `/etc/gitconfig` or one under `share`.
+ */
+function relocatableGitRoot(entry: string): string | undefined {
+  const resolved = path.resolve(entry);
+  const root = path.basename(resolved) === "bin"
+    ? path.dirname(resolved)
+    : path.basename(resolved) === "git-core" && path.basename(path.dirname(resolved)) === "libexec"
+      ? path.dirname(path.dirname(resolved))
+      : undefined;
+  return root && existsSync(path.join(root, "libexec", "git-core")) && existsSync(path.join(root, "etc", "gitconfig"))
+    ? root
+    : undefined;
+}
+
+/**
+ * The operator's Git for agy's sandbox. `customGitEnvironment` drops this
+ * build's Git; an inherited PATH can also carry another build's, such as the
+ * installed app's when a dev build starts from its terminal, or a release
+ * under another PwrAgent root.
+ */
+function antigravityGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = customGitEnvironment(source, "git");
+  env.PATH = (env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => !relocatableGitRoot(entry))
+    .join(path.delimiter);
+  return env;
+}
 
 function appendExecutableSearchPaths(env: NodeJS.ProcessEnv, home: string | undefined): NodeJS.ProcessEnv {
   if (process.platform === "win32") {
@@ -498,7 +531,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     // there, so every sandboxed git command would fail and ask to leave the
     // sandbox. agy uses the operator's Git; their own system config survives.
     // Windows has no such sandbox, and the bundled Git may be its only Git.
-    let antigravityEnv = effectivePlatform === "win32" ? env : customGitEnvironment(env, "git");
+    let antigravityEnv = effectivePlatform === "win32" ? env : antigravityGitEnvironment(env);
     if (
       effectivePlatform !== "win32"
       && !this.options.isolatedLaunchDirectory

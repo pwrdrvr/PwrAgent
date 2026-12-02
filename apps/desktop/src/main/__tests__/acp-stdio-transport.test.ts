@@ -159,7 +159,11 @@ describe("AcpStdioJsonRpcTransport", () => {
   describe.skipIf(process.platform === "win32")("bundled Git environment", () => {
     const pwragentGitKeys = ["GIT_CONFIG_SYSTEM", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "LOCAL_GIT_DIRECTORY"];
 
-    async function spawnedEnv(backendId: AcpBackendId, baseEnv: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+    async function spawnedEnv(
+      backendId: AcpBackendId,
+      baseEnv: NodeJS.ProcessEnv,
+      platform?: NodeJS.Platform,
+    ): Promise<NodeJS.ProcessEnv> {
       const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-git-env-"));
       const executable = path.join(owner, "agy");
       writeFileSync(executable, "", { mode: 0o700 });
@@ -171,6 +175,7 @@ describe("AcpStdioJsonRpcTransport", () => {
         }),
         baseEnv,
         spawn,
+        ...(platform ? { platform } : {}),
       });
       try {
         await transport.connect();
@@ -215,6 +220,37 @@ describe("AcpStdioJsonRpcTransport", () => {
       } finally {
         rmSync(directory, { recursive: true, force: true });
       }
+    });
+
+    // A dev build started from the installed app's terminal inherits that
+    // app's Git ahead of its own on PATH. This build cannot name it as its
+    // bundle, but agy's sandbox cannot use it either.
+    it("drops another PwrAgent build's Git from Antigravity's PATH", async () => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-installed-app-"));
+      const installed = path.join(directory, "PwrAgent.app", "Contents", "Resources", "git");
+      for (const child of ["bin", path.join("libexec", "git-core"), "etc"]) {
+        mkdirSync(path.join(installed, child), { recursive: true });
+      }
+      writeFileSync(path.join(installed, "bin", "git"), "", { mode: 0o755 });
+      writeFileSync(path.join(installed, "etc", "gitconfig"), "");
+      const installedEntries = [path.join(installed, "bin"), path.join(installed, "libexec", "git-core")];
+      try {
+        const baseEnv = bundledGitEnvironment(bundledGitEnvironment(inherited, { root: installed }));
+        expect(baseEnv.PATH?.split(path.delimiter)).toEqual(expect.arrayContaining(installedEntries));
+        const env = await spawnedEnv("acp:antigravity", baseEnv);
+        const entries = env.PATH?.split(path.delimiter) ?? [];
+        expect(entries.filter((entry) => installedEntries.includes(entry))).toEqual([]);
+        expect(pwragentGitPaths(env)).toEqual([]);
+        expect(entries).toEqual(expect.arrayContaining(["/usr/bin", "/bin"]));
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    // Windows has no sandbox, and the bundled Git may be its only Git.
+    it("leaves the bundled Git in place for Antigravity on Windows", async () => {
+      const env = await spawnedEnv("acp:antigravity", bundledGitEnvironment(inherited), "win32");
+      expect(env.GIT_EXEC_PATH && isPwrAgentGitPath(env.GIT_EXEC_PATH)).toBe(true);
     });
 
     it("leaves the bundled Git in place for other ACP agents", async () => {

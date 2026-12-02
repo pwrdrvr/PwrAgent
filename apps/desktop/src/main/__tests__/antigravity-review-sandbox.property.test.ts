@@ -105,6 +105,19 @@ describe("Antigravity sandboxed Git config failure", () => {
     )).toBeUndefined();
   });
 
+  // A dev profile with its own PWRAGENT_HOME can inherit the installed app's
+  // generated config, which lives under the other root.
+  it("ignores a system config generated under another PwrAgent root", () => {
+    fc.assert(fc.property(fc.stringMatching(/^[0-9a-f]{16}$/u), (hash) => {
+      expect(readSandboxedGitConfigFailure(
+        `fatal: unable to access '/Users/me/.pwragent/git/gitconfig-${hash}': Operation not permitted\n`,
+      )).toBeUndefined();
+    }));
+    expect(readSandboxedGitConfigFailure(
+      "fatal: unable to access '/Users/me/.gitconfig-work': Operation not permitted\n",
+    )).toBe("/Users/me/.gitconfig-work");
+  });
+
   it("still reports a file beside the PwrAgent root", () => {
     const sibling = `${resolvePwragentRoot()}-work.gitconfig`;
     expect(readSandboxedGitConfigFailure(
