@@ -9,7 +9,7 @@ import type {
   DesktopApplicationsSnapshot,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
-import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
+import { fileUrlForPath, formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
 import { useCallback, useMemo, type MouseEvent } from "react";
 import { normalizeReviewDisplayText } from "../../../../shared/review-command";
 import {
@@ -17,10 +17,11 @@ import {
   reviewFindingPullRequests,
 } from "../../../../shared/pull-request-review";
 import {
+  INVALID_REVIEW_JSON_MESSAGE,
   isReviewResultEntry,
   parsePlainReview,
+  readReviewContent,
   reviewEntryFailure,
-  reviewEntryFindings,
   reviewFindingTag,
 } from "../../../../shared/review-output";
 import { formatBackendLabel } from "../../lib/backend-label";
@@ -29,6 +30,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { isPendingEntryId } from "../../lib/pending-entry-id";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
+import { matchReviewFindingItems } from "./review-finding-items";
 import { ReviewProvenance } from "./ReviewProvenance";
 import {
   formatFindingProvenance,
@@ -210,7 +212,21 @@ function ReviewVerdictBadge(props: {
 }
 
 export function TranscriptReview(props: TranscriptReviewProps) {
-  const failure = reviewEntryFailure(props.entry);
+  const { review, reviewer, output: suppliedOutput } = props.entry;
+  const lifecycleFailure = reviewEntryFailure(props.entry);
+  const resultEntry = isReviewResultEntry(props.entry);
+  const content = useMemo(
+    () => {
+      if (lifecycleFailure) return undefined;
+      if (resultEntry || suppliedOutput) return readReviewContent({ review, reviewer, output: suppliedOutput });
+      // Historical display-text entries may carry plain review comments. The
+      // same field also labels starts whose instructions can include example JSON.
+      return { ...parsePlainReview(review), output: undefined, invalid: false, partialTitle: undefined };
+    },
+    [resultEntry, lifecycleFailure, review, reviewer, suppliedOutput],
+  );
+  const invalid = content?.invalid;
+  const failure = lifecycleFailure ?? (invalid ? "failed" : undefined);
   // Pending text's links are relative to its author. Review operations
   // belong to the parent thread's owner.
   const linkSource = props.threadLinkSource;
@@ -223,7 +239,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
         ...(reviewTarget?.scope === "remote" ? { federationTarget: reviewTarget } : {}),
       }
     : undefined;
-  const trackable = !failure && !isPendingEntryId(props.entry.id) && isReviewResultEntry(props.entry);
+  const trackable = !failure && (!content?.partialTitle || content.findings.length > 0) && !isPendingEntryId(props.entry.id) && resultEntry;
   const tracking = useTrackedReview(trackable ? reviewThread : undefined, { sourceKey: props.entry.id });
   // A review still running: the owner says whether it will auto-fix.
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
@@ -262,42 +278,34 @@ export function TranscriptReview(props: TranscriptReviewProps) {
     },
     [editorApplication, props.desktopApi]
   );
-  const output = failure ? undefined : props.entry.output;
-  const plainReview = useMemo(
-    () => (output ? undefined : parsePlainReview(props.entry.review)),
-    [output, props.entry.review],
-  );
-  // One array feeds the rows and both copy buttons, so the tag is dropped once
-  // for all three. Review tracking records the same list, in the same order.
-  const findings = useMemo(
-    () => failure ? [] : reviewEntryFindings({
-      output,
-      review: props.entry.review,
-      reviewer: props.entry.reviewer,
-    }),
-    [failure, output, props.entry.review, props.entry.reviewer],
+  const output = content?.output;
+  const findings = useMemo(() => content?.findings ?? [], [content]);
+  const trackedItems = tracking.review?.items;
+  const findingItems = useMemo(
+    () => trackedItems ? matchReviewFindingItems(findings, trackedItems) : [],
+    [findings, trackedItems],
   );
   const findingCount = output?.findings.length;
   const displayText = props.entry.displayText;
   const summary = failure
     ? failure === "stopped" ? "Review stopped" : failure === "failed" ? "Review failed" : "Review did not complete"
-    : (displayText && pullRequestReviewPromptUrl(displayText)
+    : content?.partialTitle ?? (displayText && pullRequestReviewPromptUrl(displayText)
       ? normalizeReviewDisplayText(displayText)
       : displayText) ??
     (findingCount === undefined
       ? "Code review"
       : `${findingCount} review ${findingCount === 1 ? "finding" : "findings"}`);
   const body = failure
-    ? "Run the review again and let it finish to get a result."
+    ? invalid ? INVALID_REVIEW_JSON_MESSAGE
+      : "Run the review again and let it finish to get a result."
     : output?.overall_explanation ??
     (shouldHideReviewBody(summary, props.entry.review)
       ? ""
-      : plainReview?.explanation ?? props.entry.review);
+      : content?.explanation ?? props.entry.review);
   const verdict = formatVerdict(
     output?.overall_correctness,
     output?.overall_confidence_score,
   );
-  const reviewer = props.entry.reviewer;
   const context = props.entry.context;
   const createdAt = props.entry.createdAt;
   const clipboardModel = useMemo<ReviewClipboardModel>(
@@ -426,10 +434,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
       {findings.length > 0 ? (
         <ol className="transcript-review__findings">
           {findings.map((finding, index) => {
-            // Tracked findings are recorded from this same list, in order.
-            // Only their state is read from the record; what a finding says
-            // is always rendered from the transcript entry.
-            const item = tracking.review?.items[index];
+            const item = findingItems[index];
             const range = finding.code_location.line_range;
             const absoluteFilePath = normalizePath(finding.code_location.absolute_file_path);
             const displayPath = formatPath(absoluteFilePath, props.directoryPaths);
@@ -474,7 +479,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   <div className="transcript-review__location">
                     <a
                       className="transcript-review__location-path"
-                      href={fileHref(absoluteFilePath, range.start)}
+                      href={`${fileUrlForPath(absoluteFilePath)}:${range.start}`}
                       onClick={(event) => {
                         openLocalFile(event, absoluteFilePath, range.start);
                       }}
@@ -526,12 +531,4 @@ export function TranscriptReview(props: TranscriptReviewProps) {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-function fileHref(path: string, line: number): string {
-  const encodedPath = path
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `file://${encodedPath}:${line}`;
 }

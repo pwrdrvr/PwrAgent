@@ -171,6 +171,8 @@ import type {
   CancelQueuedTurnResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   MoveQueuedTurnRequest,
   MoveQueuedTurnResponse,
   SetQueuedTurnPausedRequest,
@@ -1018,6 +1020,10 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   releaseQueuedTurn(
     request: ReleaseQueuedTurnRequest,
   ): Promise<ReleaseQueuedTurnResponse>;
+  /** Optional so older owners answer method_not_found cleanly. */
+  controlThreadTurnRecovery?(
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
    * method_not_found and can say which instance to update.
@@ -1907,6 +1913,15 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as ReleaseQueuedTurnRequest,
       ),
   );
+  if (params.backend.controlThreadTurnRecovery) {
+    params.router.registerHandler(
+      FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery,
+      async (envelope) =>
+        await params.backend.controlThreadTurnRecovery!(
+          envelope.params as ControlThreadTurnRecoveryRequest,
+        ),
+    );
+  }
   if (params.backend.setQueuedTurnPaused) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.setQueuedTurnPaused,
@@ -3451,6 +3466,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   ): Promise<ReleaseQueuedTurnResponse> {
     return await this.rpc.request<ReleaseQueuedTurnResponse>({
       method: FEDERATION_BACKEND_METHODS.releaseQueuedTurn,
+      params: request,
+    });
+  }
+
+  async controlThreadTurnRecovery(
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse> {
+    return await this.rpc.request<ControlThreadTurnRecoveryResponse>({
+      method: FEDERATION_BACKEND_METHODS.controlThreadTurnRecovery,
       params: request,
     });
   }

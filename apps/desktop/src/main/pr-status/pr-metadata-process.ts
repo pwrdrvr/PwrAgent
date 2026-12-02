@@ -13,12 +13,16 @@ const MAX_ACTIVE_FILE_PROBES = /^[0-9]{1,4}$/.test(poolSize)
   ? Math.max(0, Math.min(4, Number(poolSize)) - 1) : 0;
 let activeFileProbes = 0;
 let timedOutFileProbes = 0;
-export const PR_METADATA_PRIORITY = { background: 0, page: 1, selected: 2 };
+export const PR_METADATA_PRIORITY = { paused: Number.NEGATIVE_INFINITY, background: 0, page: 1, selected: 2 };
 
 export type PrMetadataDemand = {
   allowForgeLookup?: false;
   signal?: AbortSignal;
   priority?: () => number;
+  /** Cancel readers whose owner version changed silently before another Git start. */
+  checkGitDemand?: () => void;
+  /** Paired notifications while this read waits for sidebar launch capacity. */
+  checkoutWaitChanged?: (waiting: boolean) => void;
 };
 
 type ProcessJob = {
@@ -151,16 +155,29 @@ export function runPrMetadataGit(
   cwd: string, args: string[], options: Parameters<typeof runGitCommand>[2],
   demand?: PrMetadataDemand, onAdmitted?: () => void,
 ): ReturnType<typeof runGitCommand> {
-  return runPrMetadataProcess(() => {
+  const launchOptions = {
+    ...options,
+    beforeSpawn: (executable: string, env: NodeJS.ProcessEnv) => {
+      demand?.signal?.throwIfAborted();
+      return options?.beforeSpawn?.(executable, env);
+    },
+    checkoutWaitChanged: demand?.checkoutWaitChanged ?? options?.checkoutWaitChanged,
+    checkDemand: () => {
+      demand?.checkGitDemand?.();
+      demand?.signal?.throwIfAborted();
+      options?.checkDemand?.();
+    },
+  };
+  const schedule = (launch: () => ReturnType<typeof runGitCommand>) => runPrMetadataProcess(() => {
     onAdmitted?.();
-    return runGitCommand(cwd, args, demand?.signal ? {
-      ...options,
-      beforeSpawn: (executable, env) => {
-        demand.signal?.throwIfAborted();
-        options?.beforeSpawn?.(executable, env);
-      },
-    } : options);
+    return launch();
   }, demand);
+  // runGitCommand reserves sidebar checkout capacity before taking a pool
+  // slot. All commands check their readers after resolving the executable.
+  if (options?.stackCheckoutSource === "sidebar") {
+    return runGitCommand(cwd, args, { ...launchOptions, signal: options.signal ?? demand?.signal }, schedule);
+  }
+  return schedule(() => runGitCommand(cwd, args, launchOptions));
 }
 
 /** A queued or running observation stays owned until its last reader leaves. */
@@ -168,13 +185,23 @@ export class SharedPrMetadataRead<T> {
   private readonly controller = new AbortController();
   private readonly readers = new Set<PrMetadataDemand>();
   private readonly result: Promise<T>;
+  private checkoutWaits = 0;
   readonly signal = this.controller.signal;
 
   constructor(run: (demand: PrMetadataDemand) => Promise<T>) {
     this.result = Promise.resolve().then(() => run({
       signal: this.signal,
+      checkGitDemand: () => {
+        for (const reader of this.readers) reader.checkGitDemand?.();
+      },
+      checkoutWaitChanged: waiting => {
+        this.checkoutWaits += waiting ? 1 : -1;
+        if (this.checkoutWaits === (waiting ? 1 : 0)) {
+          for (const reader of this.readers) reader.checkoutWaitChanged?.(waiting);
+        }
+      },
       priority: () => {
-        let priority = PR_METADATA_PRIORITY.background;
+        let priority = this.readers.size ? PR_METADATA_PRIORITY.paused : PR_METADATA_PRIORITY.background;
         for (const reader of this.readers) priority = Math.max(priority, reader.priority?.() ?? PR_METADATA_PRIORITY.background);
         return priority;
       },
@@ -186,9 +213,12 @@ export class SharedPrMetadataRead<T> {
     signal?.throwIfAborted();
     const reader = { ...demand };
     this.readers.add(reader);
-    if (reader.priority?.() === PR_METADATA_PRIORITY.selected) wakeProcessJobs();
+    // A new reader can revive a shared job paused by its previous demand.
+    wakeProcessJobs();
     let onAbort: (() => void) | undefined;
     try {
+      if (this.checkoutWaits) reader.checkoutWaitChanged?.(true);
+      signal?.throwIfAborted();
       if (!signal) return await this.result;
       return await new Promise<T>((resolve, reject) => {
         onAbort = () => {
@@ -205,6 +235,8 @@ export class SharedPrMetadataRead<T> {
   }
 
   private remove(reader: PrMetadataDemand): void {
-    if (this.readers.delete(reader) && this.readers.size === 0) this.controller.abort();
+    if (!this.readers.delete(reader)) return;
+    if (this.checkoutWaits) reader.checkoutWaitChanged?.(false);
+    if (this.readers.size === 0) this.controller.abort();
   }
 }

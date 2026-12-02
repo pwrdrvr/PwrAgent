@@ -58,6 +58,7 @@ import {
   type RestoreThreadRequest,
   type RestoreThreadResponse,
   type RestoreThreadWorktreeResult,
+  type ThreadBusyRefusal,
   type ThreadHibernatedWorkspace,
   type WorktreeRecoveryFailureReason,
   type WorktreeSnapshotSummary,
@@ -245,8 +246,23 @@ export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): boolean;
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined;
 
 }
+
+/**
+ * An operator's, Agent's or peer's archive found the thread working or with
+ * a queued send at its mutation, so nothing changed.
+ */
+export class ThreadArchiveRefusedError extends Error {
+  constructor(readonly refusal: ThreadBusyRefusal) {
+    super(`Thread archive refused: ${refusal}`);
+    this.name = "ThreadArchiveRefusedError";
+  }
+}
+
+/** `refuseBusy`: an operator, Agent or peer asked; internal archives never set it. */
+type CoordinatorArchiveRequest = ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true };
 
 /**
  * The archive, hibernation and restore domain of the backend registry: the
@@ -1724,7 +1740,7 @@ export class ThreadArchiveCoordinator {
   }
 
   async archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
   ): Promise<ArchiveThreadResponse> {
     const key = buildThreadIdentityKey(request.backend ?? "codex", request.threadId);
     const { result } = await this.archiveRestoreAdmissions.run(key, async () => {
@@ -1740,7 +1756,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async archiveThreadWithAdmission(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
     accepted: () => void,
   ): Promise<ArchiveThreadResponse> {
     const requestedAt = Date.now();
@@ -1778,6 +1794,10 @@ export class ThreadArchiveCoordinator {
       return result;
     }
     catch (error) {
+      if (error instanceof ThreadArchiveRefusedError) {
+        backendRegistryLog.info("thread archive refused", { ...logFields, refusal: error.refusal });
+        throw error;
+      }
       backendRegistryLog.warn("thread archive failed", { ...logFields, durationMs: Date.now() - requestedAt, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
@@ -1785,7 +1805,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async archiveThreadWithoutLifecycleLock(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
     beforeMutation?: () => Promise<() => void>,
     finishMutation?: (archived?: true) => void,
   ): Promise<ArchiveThreadResponse> {
@@ -1800,6 +1820,10 @@ export class ThreadArchiveCoordinator {
         throw new Error("Thread grouping changed before archive. Refresh the group and try again.");
       }
     }
+    // Checked again at the mutation: a turn or send admitted since the
+    // caller's check holds the archive back too.
+    const refusal = request.refuseBusy ? this.host().threadArchiveBusy({ backend, threadId: request.threadId }) : undefined;
+    if (refusal) throw new ThreadArchiveRefusedError(refusal);
     if (backend === "claude") {
       const admit = await beforeMutation?.();
       admit?.();
@@ -2480,6 +2504,21 @@ export class ThreadArchiveCoordinator {
     session = this.context.providers.acp.getSession(params.backend, params.threadId);
     if (!session) throw new Error(`ACP thread not found: ${params.threadId}`);
     const archivedAt = Date.now();
+    if (params.backend === "acp:antigravity") {
+      const saved = await this.context.providers.acp.saveAntigravityArchiveReplay(session, archivedAt);
+      const latest = this.context.providers.acp.getSession(params.backend, params.threadId);
+      try {
+        assertAdmission?.();
+        if (!latest || (saved && (latest.status !== session.status || latest.updatedAt !== session.updatedAt
+          || latest.agentSessionId !== session.agentSessionId || latest.archivedAt !== session.archivedAt))) {
+          throw new Error("The Antigravity thread changed while preparing its archive. Retry archiving the thread.");
+        }
+      } catch (error) {
+        if (saved) await this.context.providers.acp.discardAntigravityArchiveReplay(session, archivedAt);
+        throw error;
+      }
+      session = latest;
+    }
     this.context.providers.acp.upsertSession({
       ...session,
       archivedAt,
@@ -2535,7 +2574,8 @@ export class ThreadArchiveCoordinator {
       // Keep the archive marker until both checkout validation and protocol load
       // succeed, and preserve runtime metadata reported during that load.
       const overlay = await this.context.stores.threads.getThreadOverlayState(params);
-      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")) {
+      if (overlay?.worktreeSnapshots?.some((snapshot) => snapshot.state === "restored")
+        || (params.backend === "acp:antigravity" && await this.context.providers.acp.hasAntigravityArchiveReplay(session))) {
         try { await this.context.providers.acp.restoreWorktreeSession(params.backend, params.threadId); }
         catch (error) { throw new Error(`ACP session restoration failed; the thread remains archived: ${error instanceof Error ? error.message : String(error)}`); }
       }
@@ -2546,6 +2586,9 @@ export class ThreadArchiveCoordinator {
         ...restoredSession,
         updatedAt: Math.max(restoredSession.updatedAt, restoredAt),
       });
+      if (params.backend === "acp:antigravity") {
+        await this.context.providers.acp.discardAntigravityArchiveReplay(session, session.archivedAt!);
+      }
       await this.context.stores.archive.setThreadArchiveTombstone({ ...params, restoredAt });
       this.host().invalidateThreadListCache(params.backend, true, params.threadId);
       this.clearArchivedMessagingCleanupCache({
@@ -2879,11 +2922,122 @@ export class ThreadArchiveCoordinator {
     return buildThreadIdentityKey(params.backend, params.threadId);
   }
 
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.cleanupMessagingForSettledThreads([params], params.federationTarget);
+  }
+
+  /**
+   * Batch messaging cleanup for one or many settled threads. Uses batch store
+   * and runtime entry points when available so `Settle Unpinned…` scans active
+   * bindings, pending intents, and offline Telegram stores once instead of once
+   * per settled thread.
+   */
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: import("@pwragent/shared/contracts/federation").FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    if (threads.length === 0) return { pendingIntentCount: 0, revokedCount: 0 };
+    if (threads.length === 1 && !federationTarget) {
+      return await this.runMessagingCleanupForArchivedThread({
+        ...threads[0]!,
+        origin: "thread-settle",
+      });
+    }
+    try {
+      const store = this.resolveMessagingArchiveCleanupStore();
+      let pendingIntentCount = 0;
+      if (store && !federationTarget) {
+        if (typeof store.deletePendingIntentsForThreads === "function") {
+          pendingIntentCount = (await store.deletePendingIntentsForThreads(threads)).length;
+        } else {
+          for (const thread of threads) {
+            pendingIntentCount += (await store.deletePendingIntentsForThread(thread)).length;
+          }
+        }
+      }
+      if (this.messagingArchiveCleaner) {
+        const revokeResult = typeof this.messagingArchiveCleaner.requestBindingRevokeAllForThreads === "function"
+          ? await this.messagingArchiveCleaner.requestBindingRevokeAllForThreads({
+              threads,
+              origin: "thread-settle",
+              federationTarget,
+            })
+          : await (async () => {
+              let revokedCount = 0;
+              let notifiedCount = 0;
+              for (const thread of threads) {
+                const res = await this.messagingArchiveCleaner!.requestBindingRevokeAllForThread({
+                  backend: thread.backend,
+                  threadId: thread.threadId,
+                  origin: "thread-settle",
+                  federationTarget,
+                });
+                revokedCount += res.revokedCount;
+                notifiedCount += res.notifiedCount;
+              }
+              return { revokedCount, notifiedCount };
+            })();
+        if (revokeResult.revokedCount > 0 || pendingIntentCount > 0) {
+          backendRegistryLog.info("settled thread messaging cleanup completed", {
+            count: threads.length,
+            notifiedCount: revokeResult.notifiedCount,
+            origin: "thread-settle",
+            pendingIntentCount,
+            revokedCount: revokeResult.revokedCount,
+          });
+        }
+        return {
+          notifiedCount: revokeResult.notifiedCount,
+          pendingIntentCount,
+          revokedCount: revokeResult.revokedCount,
+        };
+      }
+      if (!store) return { pendingIntentCount: 0, revokedCount: 0 };
+      const targetKeys = new Set(threads.map((thread) => buildThreadIdentityKey(thread.backend, thread.threadId)));
+      const matchedBindings = typeof store.findActiveBindings === "function"
+        ? (await store.findActiveBindings()).filter((binding) => {
+            const targetMatches = federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote";
+            return targetMatches && targetKeys.has(buildThreadIdentityKey(binding.backend, binding.threadId));
+          })
+        : (await Promise.all(threads.map((thread) => store.findActiveBindingsForThread(thread)))).flat().filter((binding) =>
+            federationTarget?.scope === "remote"
+              ? binding.federatedThread?.target.scope === "remote"
+                && binding.federatedThread.target.instanceId === federationTarget.instanceId
+              : binding.federatedThread?.target.scope !== "remote");
+      for (const binding of matchedBindings) {
+        await store.revokeBinding({ bindingId: binding.id });
+        await this.recordMessagingBindingUnbound({
+          backend: binding.backend,
+          binding,
+          threadId: binding.threadId,
+        });
+      }
+      return { pendingIntentCount, revokedCount: matchedBindings.length };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      backendRegistryLog.warn("settled thread messaging cleanup failed", {
+        count: threads.length,
+        error: message,
+        origin: "thread-settle",
+      });
+      return { error: message, pendingIntentCount: 0, revokedCount: 0 };
+    }
+  }
+
   private async runMessagingCleanupForArchivedThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "state-refresh" | "thread-archive";
+    origin: "state-refresh" | "thread-archive" | "thread-settle";
   }): Promise<MessagingArchiveCleanupResult> {
+    const revokeOrigin = params.origin === "thread-settle" ? "thread-settle" : "thread-archive";
+    const logPrefix = params.origin === "thread-settle" ? "settled" : "archived";
     try {
       const store = this.resolveMessagingArchiveCleanupStore();
       const pendingIntentIds = store
@@ -2898,11 +3052,11 @@ export class ThreadArchiveCoordinator {
           await this.messagingArchiveCleaner.requestBindingRevokeAllForThread({
             backend: params.backend,
             threadId: params.threadId,
-            origin: "thread-archive",
+            origin: revokeOrigin,
           });
 
         if (revokeResult.revokedCount > 0 || pendingIntentIds.length > 0) {
-          backendRegistryLog.info("archived thread messaging cleanup completed", {
+          backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
             backend: params.backend,
             notifiedCount: revokeResult.notifiedCount,
             origin: params.origin,
@@ -2923,10 +3077,10 @@ export class ThreadArchiveCoordinator {
         return { pendingIntentCount: 0, revokedCount: 0 };
       }
 
-      const bindings = await store.findActiveBindingsForThread({
+      const bindings = (await store.findActiveBindingsForThread({
         backend: params.backend,
         threadId: params.threadId,
-      });
+      })).filter((binding) => binding.federatedThread?.target.scope !== "remote");
 
       for (const binding of bindings) {
         await store.revokeBinding({ bindingId: binding.id });
@@ -2938,7 +3092,7 @@ export class ThreadArchiveCoordinator {
       }
 
       if (bindings.length > 0 || pendingIntentIds.length > 0) {
-        backendRegistryLog.info("archived thread messaging cleanup completed", {
+        backendRegistryLog.info(`${logPrefix} thread messaging cleanup completed`, {
           backend: params.backend,
           origin: params.origin,
           pendingIntentCount: pendingIntentIds.length,
@@ -2953,7 +3107,7 @@ export class ThreadArchiveCoordinator {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      backendRegistryLog.warn("archived thread messaging cleanup failed", {
+      backendRegistryLog.warn(`${logPrefix} thread messaging cleanup failed`, {
         backend: params.backend,
         error: message,
         origin: params.origin,
@@ -4806,6 +4960,13 @@ export class ThreadArchiveCoordinator {
     const mutations = this.archiveWorkspaceMutations();
     await Promise.all([...new Set([...this.archiveWorktreeRemovalAdmissions].map((admission) => admission.scope))]
       .map(async (scope) => { await scope.prepare(this.archiveWorkspaceMutationsFor(scope, mutations)); }));
+  }
+
+  /** Publishing the active rows fences cleanup evidence and active provider reads.
+   * Archive mutations already fence the archived walk at their own boundary. */
+  fenceStartupInventoryPublication(): void {
+    this.archiveCleanupReads.invalidate();
+    this.context.providers.codex.invalidateThreadListings?.(undefined, "active");
   }
 
   invalidateArchiveCleanupReads(

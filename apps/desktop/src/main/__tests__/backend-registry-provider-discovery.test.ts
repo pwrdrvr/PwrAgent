@@ -14,6 +14,7 @@ import {
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import * as backendRegistry from "../app-server/backend-registry";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
+import { CLAUDE_SETUP_INSTRUCTIONS, CLAUDE_SIGN_IN_REQUIRED, inspectClaudeInstallation } from "../claude/claude-executable";
 import fc from "fast-check";
 import {
   mkdir,
@@ -600,8 +601,20 @@ describe("DesktopBackendRegistry", () => {
         launchpadOptions: {
           models: [
             {
+              id: "gpt-6.2-astra",
+              label: "GPT-6.2-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
               id: "gpt-6-astra",
               label: "GPT-6-Astra",
+              supportsReasoning: true,
+              supportsFast: true,
+            },
+            {
+              id: "gpt-6.2-sol",
+              label: "GPT-6.2-Sol",
               supportsReasoning: true,
               supportsFast: true,
             },
@@ -2105,6 +2118,130 @@ describe("DesktopBackendRegistry", () => {
     });
 
     await registry.close();
+  });
+
+  it.each(["bundled and signed in", "bundled and signed out", "absent", "inspection failed"] as const)(
+    "publishes only verified Claude availability at startup when %s",
+    async (scenario) => {
+      const versionStarted = createDeferred<void>();
+      const answerVersion = createDeferred<string>();
+      const answerModels = createDeferred<[]>();
+      const catalogStarted = createDeferred<void>();
+      const statusPublished = createDeferred<BackendSummary | undefined>();
+      const readAuthStatus = vi.fn(async () => JSON.stringify({ loggedIn: scenario === "bundled and signed in" }));
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({}),
+        overlayStore: createOverlayStoreMock(),
+        acpAgentStore: createAcpAgentStoreMock([]),
+        claudeBackendOptions: {
+          inspectInstallation: (options) => inspectClaudeInstallation({
+            ...options,
+            resolveExecutable: async () => undefined,
+            resolveBundledExecutable: async () => {
+              if (scenario === "inspection failed") throw new Error("Fixture installation check failed");
+              return scenario === "absent" ? undefined : "/fixture/bundled/claude";
+            },
+            readVersion: () => {
+              versionStarted.resolve();
+              return answerVersion.promise;
+            },
+            readGatewayUrl: async () => undefined,
+            readAuthStatus,
+          }),
+          discoverModels: async () => {
+            catalogStarted.resolve();
+            return await answerModels.promise;
+          },
+        },
+      });
+      const readClaude = async () => (await registry.listBackends({ includeUnavailable: true })).backends
+        .find((backend) => backend.kind === "claude");
+      registry.onEvent(async (event) => {
+        if (event.notification.method === "backend/providerStatus/updated"
+          && event.notification.params.backend === "claude") {
+          statusPublished.resolve(await readClaude());
+        }
+      });
+      registry.markStartupProviderRefreshPending();
+      const beforeProbe = await readClaude();
+      const refresh = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      try {
+        expect(beforeProbe).toMatchObject({ available: false, discoveryPending: true });
+        expect(beforeProbe?.unavailableReason).toBeUndefined();
+        expect(beforeProbe?.claude).toBeUndefined();
+        if (scenario === "bundled and signed in" || scenario === "bundled and signed out") {
+          await versionStarted.promise;
+          expect(await readClaude()).toMatchObject({ available: false, discoveryPending: true });
+        }
+        answerVersion.resolve("2.1.330 (Claude Code)");
+        if (scenario === "bundled and signed in") {
+          await catalogStarted.promise;
+          // The owner publishes readiness even while the gateway's model list is still pending.
+          expect(await Promise.race([statusPublished.promise, readClaude().then(() => undefined)])).toMatchObject({
+            available: true, claude: { source: "bundled", authStatus: "signed-in" },
+          });
+          expect(readAuthStatus).toHaveBeenCalledWith("/fixture/bundled/claude", expect.anything());
+        } else {
+          await refresh;
+          const summary = await readClaude();
+          expect(summary?.discoveryPending).toBeUndefined();
+          expect(summary?.available).toBe(false);
+          if (scenario === "inspection failed") {
+            expect(summary?.unavailableReason).toBeUndefined();
+            expect(summary?.claude).toBeUndefined();
+          } else {
+            expect(summary?.unavailableReason).toBe(
+              scenario === "absent" ? CLAUDE_SETUP_INSTRUCTIONS : CLAUDE_SIGN_IN_REQUIRED,
+            );
+          }
+          expect(readAuthStatus).toHaveBeenCalledTimes(scenario === "bundled and signed out" ? 1 : 0);
+        }
+      } finally {
+        answerVersion.resolve("2.1.330 (Claude Code)");
+        answerModels.resolve([]);
+        await refresh;
+        await registry.close();
+      }
+    },
+  );
+
+  it("publishes the startup inventory and initial Claude choices while gateway validation is pending", async () => {
+    const checking = createDeferred<void>();
+    const verified = createDeferred<void>();
+    const initial = [{ id: "opus", label: "Opus 4.7" }];
+    const latest = [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { ...initial[0], other: true }];
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([]),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "gateway" }),
+        discoverModels: async ({ onInitialGatewayModels }) => {
+          onInitialGatewayModels?.(initial);
+          checking.resolve();
+          await verified.promise;
+          return latest;
+        },
+      },
+    });
+    const inventory = vi.fn();
+    const models = async () => (await registry.listBackends({ includeUnavailable: true })).backends
+      .find(({ kind }) => kind === "claude")?.launchpadOptions?.models;
+    registry.onEvent((event) => {
+      if (event.notification.method === "navigation/providerThreads/refreshed") inventory();
+    });
+    const startup = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    try {
+      await checking.promise;
+      await vi.waitFor(() => expect(inventory).toHaveBeenCalledOnce());
+      expect(await models()).toEqual(initial);
+      verified.resolve();
+      await vi.waitFor(async () => expect(await models()).toEqual(latest));
+      expect(inventory).toHaveBeenCalledOnce();
+    } finally {
+      verified.resolve();
+      await startup;
+      await registry.close();
+    }
   });
 
   it("marks the durable Codex summary pending while startup discovery runs", async () => {

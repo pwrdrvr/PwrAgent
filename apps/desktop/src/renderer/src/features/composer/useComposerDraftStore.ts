@@ -18,6 +18,7 @@ import type {
   NavigationLaunchpadFileAttachment,
   NavigationLaunchpadImageAttachment,
 } from "@pwragent/shared/contracts/navigation";
+import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import type {
   AppServerCollaborationModeRequest,
   ModelSettingsRecent,
@@ -55,6 +56,8 @@ export type ComposerQueuedTurnSnapshot = {
   backendQueuePending?: boolean;
   /** Main-process FIFO entry once the renderer has handed off dispatch ownership. */
   queueEntryId?: string;
+  /** Explicit model override on the owner's queued turn. */
+  model?: string;
   /** Owner-clock creation time used to reject older navigation snapshots. */
   queueEntryCreatedAt?: number;
   /**
@@ -77,6 +80,8 @@ export type ComposerQueuedTurnSnapshot = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  /** Live per-provider concurrency slot wait state when held at capacity. */
+  concurrencyWait?: ProviderConcurrencyWaitState;
   /**
    * The operator paused it. Release passes over it, here and in the owner's
    * FIFO, until it is resumed.

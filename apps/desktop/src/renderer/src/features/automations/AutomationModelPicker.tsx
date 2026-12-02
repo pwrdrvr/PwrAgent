@@ -1,5 +1,6 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { ModelSettingsPicker } from "../composer/ModelSettingsPicker";
 import { splitEffortChoices } from "../composer/model-settings-picker-model";
 
@@ -30,7 +31,8 @@ export function AutomationModelPicker(props: {
   const effectiveKind = props.backend || agentBackend;
   const effective = backendCatalog?.find((backend) => backend.kind === effectiveKind);
   const catalogModels = effective?.launchpadOptions?.models ?? [];
-  const selected = catalogModels.find((entry) => entry.id === model);
+  // A saved bare Claude id is its pair's Default-window row, not a stray id.
+  const selected = findOfferedModelOption(catalogModels, model);
   const reasoningChoices = selected?.reasoningEfforts ?? effective?.launchpadOptions?.reasoningEfforts ?? [];
 
   return (
@@ -59,7 +61,7 @@ export function AutomationModelPicker(props: {
             const nextKind = next || agentBackend;
             const nextModels =
               backendCatalog?.find((backend) => backend.kind === nextKind)?.launchpadOptions?.models ?? [];
-            if (model && !nextModels.some((entry) => entry.id === model)) {
+            if (model && !findOfferedModelOption(nextModels, model)) {
               props.onModel("");
               props.onReasoning("");
             }
@@ -82,7 +84,7 @@ export function AutomationModelPicker(props: {
             label: props.agentModel ? `Inherit Agent model (${props.agentModel})` : "Inherit Agent model",
             value: "",
           },
-          ...(model && !catalogModels.some((entry) => entry.id === model)
+          ...(model && !selected
             ? [{ label: `${model} (not in this provider's catalog)`, value: model }]
             : []),
         ],

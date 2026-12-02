@@ -5810,6 +5810,20 @@ textarea,
   line-height: 1;
 }
 
+.runtime-identity__factory {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.runtime-identity__factory-icon {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
 .runtime-identity__button:hover,
 .runtime-identity__button:focus-visible {
   border-color: var(--accent-border);
@@ -10964,6 +10978,138 @@ button.stack-display__thread,
   opacity: 0.72;
 }
 
+.thread-factory-actions {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.thread-factory-actions__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.thread-factory-actions__eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.thread-factory-actions__note-toggle {
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.thread-factory-actions__note-toggle:hover {
+  text-decoration: underline;
+}
+
+.thread-factory-actions__pr-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.thread-factory-actions__pr-pill {
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.thread-factory-actions__pr-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.thread-factory-actions__pr-pill[aria-pressed="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.thread-factory-actions__pr-pill[data-prepared="true"]:not([aria-pressed="true"]) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.thread-factory-actions__pr-title {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-factory-actions__note {
+  width: 100%;
+  min-height: 28px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.thread-factory-actions__primary {
+  display: grid;
+}
+
+.thread-factory-actions__secondary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+
+.thread-factory-actions__btn {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  text-align: center;
+  justify-content: center;
+}
+
+.thread-factory-actions__status {
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.thread-factory-actions__reasons {
+  margin: 4px 0 0;
+  padding-inline-start: 16px;
+}
+
+.thread-factory-actions__error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .sidebar-thread-card__footer {
   margin: 10px -4px 0;
   padding-top: 8px;
@@ -15376,6 +15522,61 @@ button.stack-display__thread,
   min-height: calc(var(--app-notice-fact-rows) * 16px);
   grid-auto-rows: 16px;
   align-content: start;
+}
+
+/* A fixed-shape notice with `texts` wraps its text instead, in one grid cell
+   it shares with a hidden copy of each text it can show, so the cell is as
+   tall as the longest. The shown text has `contain: size`: it adds nothing
+   to the cell's height and stretches to fill it. A longer one is cut at a
+   whole line, since every copy shares its 17px line height, and the cut
+   text's tooltip carries the rest. */
+.app-notice-toast__text-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 8px;
+}
+
+.app-notice-toast__text-slot > * {
+  grid-area: 1 / 1;
+}
+
+.app-notice-toast__text-sizer {
+  visibility: hidden;
+  font-size: 12.5px;
+  line-height: 17px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+
+.app-notice-toast__text-sizer::before {
+  content: attr(data-text);
+}
+
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__text-slot > .app-notice-toast__message {
+  contain: size;
+  text-overflow: clip;
+  white-space: pre-wrap;
+}
+
+/* A notice button with `labels` is as wide as its widest label: each sits
+   hidden in the shown label's grid cell. */
+.app-notice-toast__label-slot {
+  display: inline-grid;
+  justify-items: center;
+}
+
+.app-notice-toast__label-slot > * {
+  grid-area: 1 / 1;
+}
+
+.app-notice-toast__label-sizer {
+  visibility: hidden;
+  user-select: none;
+}
+
+.app-notice-toast__label-sizer::before {
+  content: attr(data-text);
 }
 
 .app-notice-toast__thread-link {
@@ -19864,6 +20065,24 @@ button.stack-display__thread,
   max-width: 320px;
 }
 
+.settings-concurrency-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-concurrency-cap__input {
+  width: 112px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-concurrency-cap__clear {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 .settings-input--multiline {
   height: auto;
   min-height: 64px;
@@ -23324,8 +23543,402 @@ button.stack-display__thread,
   font-size: 11px;
 }
 
-.settings-mcp-bar__action {
+.settings-mcp-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
+}
+
+.settings-mcp-bar__action {
+  margin-left: 0;
+}
+
+/* Quick paste zone inside the custom MCP server form */
+.settings-mcp-paste {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-paste__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-mcp-paste__label {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-mcp-paste__formats {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.settings-mcp-paste__clear {
+  margin-left: auto;
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.settings-mcp-paste__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.settings-mcp-paste__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 54px;
+  max-height: 160px;
+  padding: 8px 10px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-paste__parse {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.settings-mcp-paste__status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-paste__status-text {
+  color: var(--success-text);
+  font-weight: 500;
+}
+
+.settings-mcp-paste__error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-paste__warnings {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--status-warning-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-mcp-paste__multi {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-paste__multi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-mcp-paste__multi-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+}
+
+.settings-mcp-paste__checkbox {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.settings-mcp-paste__multi-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-mcp-paste__multi-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.settings-mcp-paste__multi-detail {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-paste__multi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-mcp-paste__multi-count {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.settings-mcp-paste__batch-result {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-mcp-paste__batch-ok {
+  margin: 0;
+  color: var(--success-text);
+  font-size: 11.5px;
+}
+
+/* Read-only Agent CLI import view inside the Plugin Store dialog */
+.settings-mcp-import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-mcp-import .button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.settings-mcp-import__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-mcp-import__bulk {
+  margin-left: auto;
+}
+
+.settings-mcp-import__dirs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-mcp-import__dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.settings-mcp-import__dir-remove {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.settings-mcp-import__dir-remove:hover {
+  color: var(--text-primary);
+}
+
+.settings-mcp-import__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-mcp-import__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-mcp-import__group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-mcp-import__group-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-mcp-import__group-path {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-import__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-mcp-import__row {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.settings-mcp-import__row-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-mcp-import__row-info {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.settings-mcp-import__row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.settings-mcp-import__detail {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-mcp-import__note {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.settings-mcp-import__note strong {
+  color: var(--text-primary);
+}
+
+.settings-mcp-import__fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.settings-mcp-import__field-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.settings-mcp-import__field-chip--secret {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.settings-mcp-import__field-chip--warn {
+  color: var(--status-warning-text);
+}
+
+.settings-mcp-import__row-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-mcp-import__empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 8px;
+}
+
+.settings-mcp-import__empty-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.settings-mcp-import__warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-import__warnings-title {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 /*
@@ -30369,30 +30982,33 @@ button.stack-display__thread,
   min-height: 0;
 }
 
-/* A locked thread. Everything in the primary column dims together (the
-   transcript, banners, and the composer, which the lock also disables) and
-   the lock card sits centered over it. Opacity only: a filter would make each
-   dimmed pane a containing block for its fixed-position descendants. */
-.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot),
+/* A locked thread. The transcript, banners, terminal panels, and the composer
+   (which the lock also disables) dim together behind the lock card. The
+   column's own overlays (`.thread-todo-stack`, `.thread-find`) stay undimmed
+   above it so the operator can still search the transcript and read or
+   dispatch to-dos (such as a handoff to a new thread). Opacity only: a filter
+   would make each dimmed pane a containing block for its fixed-position
+   descendants. */
+.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot):not(.thread-todo-stack):not(.thread-find),
 .thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
   opacity: 0.45;
 }
 
 /* The column's own overlays (`.thread-todo-stack`, `.thread-find`) outrank
-   `.context-rail` beside it. Isolating a locked column keeps
-   them, and the lock layer, inside it, so the lock layer can top them
-   without also covering the rail's flyout. */
+   `.context-rail` beside it. Isolating a locked column keeps them, and the
+   lock layer, inside it, so none of them cover the rail's flyout. */
 .thread-view__primary--locked {
   isolation: isolate;
 }
 
 /* Pointer-transparent, so the transcript under the dim still scrolls and
-   selects; only the card takes the pointer. Above every overlay in the
-   column: an open to-do card once painted over the card at 45% opacity. */
+   selects; only the card takes the pointer. Above the transcript and composer
+   (`.transcript-list__scroll-bottom` is 3), below the column's own undimmed
+   overlays (`.thread-todo-stack` is 29, `.thread-find` is 30). */
 .thread-lock-layer {
   position: absolute;
   inset: 0;
-  z-index: 31;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -33089,11 +33705,118 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   line-height: 1.2;
 }
 
-.launchpad-pending p:last-child {
+.launchpad-pending p:last-child,
+.launchpad-pending p.launchpad-pending__timing {
   margin: 10px 0 0;
   color: var(--text-secondary);
   font-size: 14px;
   line-height: 1.45;
+}
+
+/* The full startup timing: the submitted and owner-start times, then the
+   ticking elapsed clock on a line of its own, so its changing width never
+   moves where the times wrap. A time segment wraps whole while it fits, and a
+   time never splits from its AM/PM. */
+.startup-timing {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+
+.startup-timing__times {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  column-gap: 0.3em;
+  max-width: 100%;
+}
+
+.startup-timing__segment {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.startup-timing time,
+.startup-timing__elapsed {
+  white-space: nowrap;
+}
+
+/* A thread start's steps: marker, label, then its time in a fixed column so
+   durations line up. Centered under the pending heading, read left to right. */
+.thread-startup-steps {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  row-gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 14px auto 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+}
+
+.thread-startup-steps__step {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.thread-startup-steps__marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 7px;
+  box-sizing: border-box;
+}
+
+.thread-startup-steps__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.thread-startup-steps__time {
+  /* Wide enough for every formatted duration ("59m 59s"), so a ticking step
+     never widens the centered list and slides it sideways. */
+  min-width: 7ch;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.thread-startup-steps__step--running .thread-startup-steps__marker {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 2.5px var(--accent-soft);
+}
+
+.thread-startup-steps__step--running .thread-startup-steps__label {
+  color: var(--text-primary);
+}
+
+.thread-startup-steps__step--done .thread-startup-steps__marker {
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.thread-startup-steps__step--failed .thread-startup-steps__marker,
+.thread-startup-steps__step--failed .thread-startup-steps__label {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.thread-startup-steps__step--cancelled .thread-startup-steps__marker {
+  border-style: dashed;
 }
 
 .launchpad-pending__meta {
@@ -34572,6 +35295,64 @@ ul.transcript-message__list > li::marker {
 .transcript-message__pre:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+.thread-markdown__details {
+  margin: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text-primary) 2%, transparent);
+}
+
+.thread-markdown__summary {
+  display: list-item;
+  cursor: pointer;
+  padding-block: 7px;
+  padding-inline: 12px;
+  color: var(--text-primary);
+  font-weight: 500;
+  list-style-position: inside;
+  border-radius: 6px;
+  user-select: none;
+}
+
+.thread-markdown__summary:hover {
+  background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+}
+
+.thread-markdown__summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.thread-markdown__details[open] > .thread-markdown__summary {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.thread-markdown__details > :not(.thread-markdown__summary) {
+  margin-block: 10px;
+  margin-inline: 12px;
+}
+
+.thread-markdown__details > .thread-markdown__details {
+  margin-block: 10px;
+  margin-inline: 12px;
+}
+
+.thread-markdown kbd {
+  display: inline-block;
+  padding: 0.08em 0.42em;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  line-height: 1.3;
+  vertical-align: baseline;
 }
 
 .transcript-message__code {
@@ -44149,12 +44930,18 @@ div.composer-error-row__toggle {
    word too long for the box (a hash, a token) instead of letting it run out
    of the border; paths break at their slashes first (`.path-wrapping-text`).
    `break-word`, not `anywhere`: it leaves min-content alone, so flex and grid
-   rows inside a card tooltip do not squeeze a label to one letter a line. */
+   rows inside a card tooltip do not squeeze a label to one letter a line.
+   `--viewport-tooltip-bounds-width` is the room a caller's horizontal bounds
+   leave (useViewportTooltip sets it inline); it only ever narrows the cap. */
 .viewport-tooltip {
   position: fixed;
   z-index: 90;
   width: max-content;
-  max-width: min(420px, calc(100vw - 32px));
+  max-width: min(
+    420px,
+    calc(100vw - 32px),
+    var(--viewport-tooltip-bounds-width, 100vw)
+  );
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -49910,6 +50697,28 @@ button.details-row {
   min-height: 0;
 }
 
+/* When the review panel replaces the text input, let its box yield height
+   before pushing Start review and the footer bar past `.thread-view`'s clip.
+   `.composer__review-body` absorbs the scroll while Reviewer, actions, and
+   the footer toolbar stay pinned and unclipped. */
+.thread-view__composer-slot > .composer > .composer__box:has(.composer__review-config) {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.thread-view__composer-slot
+  > .composer
+  > .composer__box:has(.composer__review-config)
+  > .composer__pending-controls
+  > .composer__input-wrap {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
 /* The slot generates no box, so the composer stays a flex item of
    `.thread-view__primary`. It exists for its React key: see
    `features/thread-detail/composer-slot.ts`. */
@@ -50231,6 +51040,8 @@ button.details-row {
 
 .composer__input-wrap {
   position: relative;
+  min-width: 0;
+  container: composer-input / inline-size;
 }
 
 .composer-tiptap-input {
@@ -50791,6 +51602,16 @@ button.details-row {
 /* The send waits while a hibernated checkout comes back. */
 .composer__queued--waiting-checkout .composer__queued-label {
   color: var(--status-warning-text);
+}
+
+/* The send waits for a per-provider concurrency slot to open. */
+.composer__queued--waiting-slot {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.composer__queued--waiting-slot .composer__queued-label {
+  color: var(--accent-bright);
 }
 
 .composer__queued-pause-glyph {
@@ -53072,6 +53893,7 @@ button.composer__subthread-source-parent:hover {
    row, so the composer reads as one block. The box carries the rim, the
    fill and the focus ring the input used to carry alone. */
 .composer__box {
+  min-width: 0;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-input);
@@ -54260,12 +55082,15 @@ button.composer__subthread-source-parent:hover {
   display: inline-flex;
 }
 
+/* Scrolls inside the dropdown's max-height like every composer menu. It used
+   to set `overflow: visible`, so once the controls folded into ⋮ made it
+   taller than that cap, the rows past it spilled out of the box's bottom,
+   over the composer and off the window. */
 .composer-thread-options__menu {
   right: 0;
   left: auto;
   min-width: min(204px, calc(100vw - 32px));
   padding: 4px;
-  overflow: visible;
 }
 
 .composer-thread-options__menu--job-monitors {
@@ -54283,6 +55108,17 @@ button.composer__subthread-source-parent:hover {
   border-radius: 4px;
   font-size: 13px;
   line-height: 16px;
+}
+
+/* Rows stack with no gap, so the shared 2px-outside ring would paint over the
+   rows above and below the focused one. Draw it inside the row instead. The
+   shared rule rings plain `:focus` too (a clicked row, or the row the menu
+   focuses on open), so both states need the inset. */
+.composer-thread-options__menu .composer-dropdown__option:focus,
+.composer-thread-options__menu .composer-dropdown__option:focus-visible,
+.composer-dropdown--dense .composer-dropdown__option:focus,
+.composer-dropdown--dense .composer-dropdown__option:focus-visible {
+  outline-offset: -2px;
 }
 
 .composer-thread-options__menu .composer-dropdown__separator,
@@ -56707,12 +57543,81 @@ button.composer__subthread-source-parent:hover {
 }
 
 .model-settings__option:focus-visible,
+.model-settings__context-chip--1m:focus-visible,
 .model-settings__disclosure:focus-visible,
 .model-settings__reset:focus-visible,
 .model-settings__effort-default:focus-visible,
 .model-settings__speed-option:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.model-settings__option-pair {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-radius: 6px;
+}
+
+.model-settings__option-pair.is-selected {
+  background: var(--bg-row-active);
+}
+
+.model-settings__option--paired-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 2px;
+}
+
+.model-settings__option-pair.is-selected .model-settings__option--paired-main[aria-selected="true"] {
+  background: transparent;
+}
+
+.model-settings__context-chip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.model-settings__option--paired-main .model-settings__context-chip {
+  margin-left: auto;
+}
+
+.model-settings__context-chip--1m {
+  cursor: pointer;
+}
+
+.model-settings__context-chip--1m:hover:not([aria-disabled="true"]),
+.model-settings__context-chip--1m:focus-visible:not([aria-disabled="true"]),
+.model-settings__option--paired-main:hover:not([aria-disabled="true"]) .model-settings__context-chip {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.model-settings__context-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-weight: 600;
+}
+
+.model-settings__context-chip--1m[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
 }
 
 .model-settings__option[aria-disabled="true"] {
@@ -57218,13 +58123,17 @@ button.stepped-bar__tick:focus-visible {
   white-space: normal;
 }
 
+.access-picker__panel--launchpad,
+.access-picker__panel--below {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 /* Portalled under a card; placed from the trigger. */
 .access-picker__panel--below {
   position: fixed;
   z-index: 150;
   bottom: auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .access-picker__head {
@@ -57588,6 +58497,63 @@ button.stepped-bar__tick:focus-visible {
 .composer__autocomplete--hash-references {
   right: auto;
   width: min(100%, 440px);
+  overflow: hidden;
+}
+
+.composer__hash-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.composer__hash-picker-label {
+  font-weight: 500;
+}
+
+.composer__hash-picker-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.composer__hash-picker-toggle-option {
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.composer__hash-picker-toggle-option:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.composer__hash-picker-toggle-option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.composer__hash-picker-toggle-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .composer__autocomplete--emoji {
@@ -58112,13 +59078,46 @@ button.stepped-bar__tick:focus-visible {
    inner corners, to set the panel off from the control row below. */
 .composer__review-config {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 10px;
+  /* A `<fieldset>` defaults to `min-inline-size: min-content`, so a long
+     project path, to-do title, or nowrap PR row widens the entire panel past
+     `.composer__box` and under a pinned right rail. */
+  min-width: 0;
+  min-inline-size: 0;
+  min-height: 0;
+  width: 100%;
+  box-sizing: border-box;
   margin: 0;
   padding: 10px;
   border: 0;
   border-radius: 7px 7px 0 0;
   background: var(--bg-panel);
+}
+
+/* Scroll inside `.composer__review-body` on every target when vertical space is
+   tight. Branch and commit menus portal to `document.body`, and Reviewer and
+   Actions sit outside this container, so neither popovers nor actions clip or
+   overlap. */
+.composer__review-body {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+  min-height: 0;
+  margin: -3px;
+  padding: 3px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.composer__review-config > legend,
+.composer__review-reviewer,
+.composer__review-actions,
+.composer__review-config > .composer__review-note {
+  flex-shrink: 0;
 }
 
 /* With no border to sit on, the legend is the panel's first row: a floated
@@ -58164,6 +59163,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-origin-title {
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   color: var(--text-primary);
   font-size: 12.5px;
@@ -58279,8 +59279,22 @@ button.stepped-bar__tick:focus-visible {
   line-height: 1.35;
 }
 
+/* Narrow review panels replace the tall description cards with compact target
+   chips and show the active target's description once below the strip. */
+.composer__review-option-summary {
+  display: none;
+  min-width: 0;
+  margin: -4px 0 0;
+  padding: 0 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .composer__review-field {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 6px;
   color: var(--text-secondary);
@@ -58292,11 +59306,13 @@ button.stepped-bar__tick:focus-visible {
    inherits neither the weight nor the label's size. */
 .composer__review-field small,
 .composer__review-note {
+  min-width: 0;
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 400;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* What a local review would cover that the picked target will not, or where a
@@ -58320,6 +59336,9 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: 34px;
   padding: 8px 10px;
   border: 1px solid var(--border-subtle);
@@ -58329,12 +59348,19 @@ button.stepped-bar__tick:focus-visible {
   font: inherit;
 }
 
+select.composer__review-input {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* The Attached PR target's list. It sits in the panel rather than opening as
    a popup: a thread holds a handful of PRs, and each row needs room for its
-   state, branch and age. Past about six rows it scrolls. */
+   state, branch and age. Past about six rows it scrolls; the viewport share
+   keeps the card's actions inside a 640px minimum-height window. */
 .review-pr-picker {
   display: flex;
-  max-height: 260px;
+  min-width: 0;
+  max-height: min(260px, 24dvh);
   flex-direction: column;
   padding: 4px;
   overflow-y: auto;
@@ -58383,6 +59409,10 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .review-pr-picker__row .pr-chip {
+  min-width: 0;
+  /* Definite `cqi` cap inside an `auto` grid track so a long repo prefix or
+     merge-queue badge ellipsizes instead of crushing the PR title column. */
+  max-width: min(240px, 40cqi);
   margin: 0;
 }
 
@@ -58443,6 +59473,14 @@ button.stepped-bar__tick:focus-visible {
   border-radius: 8px;
   background: var(--bg-panel-elevated);
   box-shadow: var(--shadow-popover);
+}
+
+.review-branch-picker__menu--portal,
+.review-commit-picker__menu--portal {
+  position: fixed;
+  top: auto;
+  right: auto;
+  z-index: 150;
 }
 
 .review-commit-picker__option {
@@ -58538,6 +59576,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-mode-option {
   display: grid;
+  min-width: 0;
   grid-template-columns: 16px minmax(0, 1fr);
   column-gap: 8px;
   align-items: start;
@@ -58590,6 +59629,9 @@ button.stepped-bar__tick:focus-visible {
 /* Claude Code's /code-review effort: one segmented row in the reviewer row. */
 .composer__review-effort {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -58602,6 +59644,7 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-effort-levels {
   display: inline-flex;
+  max-width: 100%;
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
@@ -58640,17 +59683,20 @@ button.stepped-bar__tick:focus-visible {
 
 /* The exact command a Claude Code review sends. */
 .composer__review-command {
+  min-width: 0;
   margin: 0;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 400;
   line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .composer__review-command code {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .composer__review-reviewer-rule {
@@ -58662,10 +59708,12 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .composer__review-location-chip {
+  min-width: 0;
   max-width: 100%;
 }
 
 .composer__review-location-chip .composer-dropdown {
+  min-width: 0;
   max-width: 100%;
 }
 
@@ -58678,15 +59726,33 @@ button.stepped-bar__tick:focus-visible {
 
 .composer__review-reviewer-chips {
   display: flex;
+  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
+.composer__review-reviewer-chips > .model-settings {
+  max-width: min(300px, 100%);
+}
+
 .composer__review-actions {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.composer__review-action-buttons {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
 }
 
 /* What follows the review, at the start of the actions row so the panel
@@ -58756,6 +59822,141 @@ button.stepped-bar__tick:focus-visible {
 .composer__review-after[aria-checked="true"] .composer__review-after-box {
   border-color: var(--accent-fill);
   background: var(--accent-fill);
+}
+
+/* Compact vertical layout when the composer column itself is narrow (for
+   example on a wide window with both the sidebar and a pinned right rail).
+   Driven by the composer box's own inline size instead of the viewport width. */
+@container composer-input (max-width: 580px) {
+  .composer__review-config {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .composer__review-origin {
+    padding: 0 2px 6px;
+  }
+
+  .composer__review-options,
+  .composer__review-options--with-pull-request {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .composer__review-options--with-pull-request
+    > .composer__review-option:nth-child(-n + 3),
+  .composer__review-options--with-pull-request
+    > .composer__review-option:nth-child(n + 4) {
+    grid-column: auto;
+  }
+
+  .composer__review-option {
+    position: relative;
+    flex: 0 1 auto;
+    min-height: 28px;
+    padding: 4px 10px;
+    gap: 0;
+  }
+
+  .composer__review-option span {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* Keep the description in each button's accessible name while moving its
+     visible copy to `.composer__review-option-summary` below the strip. */
+  .composer__review-option small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .composer__review-option-summary {
+    display: block;
+  }
+
+  .composer__review-field {
+    gap: 4px;
+  }
+
+  .composer__review-input {
+    min-height: 30px;
+    padding: 6px 8px;
+  }
+
+  .composer__review-reviewer {
+    padding-top: 8px;
+  }
+
+  /* Stack the PR title/status under the chip+age row so a long repository
+     prefix or merge-queue badge never crushes the title column. */
+  .review-pr-picker {
+    max-height: min(192px, 24dvh);
+  }
+
+  .review-pr-picker__row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 2px;
+    padding: 5px 6px;
+  }
+
+  .review-pr-picker__input {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .review-pr-picker__row .pr-chip {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  .review-pr-picker__age {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .review-pr-picker__text {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+}
+
+@container composer-input (max-width: 480px) {
+  .composer__review-mode-options {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .composer__review-mode-option {
+    padding: 6px 8px;
+  }
+
+  .composer__review-reviewer-rule {
+    display: none;
+  }
+}
+
+@container composer-input (max-width: 380px) {
+  .composer__review-origin {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .composer__review-effort-levels button {
+    padding: 0 7px;
+    font-size: 11px;
+  }
 }
 
 /* Same chip language as the footer's Stop/Send/Queue pills
@@ -59172,6 +60373,41 @@ button.stepped-bar__tick:focus-visible {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
+}
+
+/* A ⋮ row that opens a submenu (ComposerMenuCascade): its check column,
+   its label taking the free space, then a chevron at the trailing edge
+   where the switches sit. */
+.composer-menu-cascade__row {
+  align-items: center;
+}
+
+.composer-menu-cascade__label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The row whose submenu is open stays lit while the pointer is in the
+   submenu, so it is plain which row the submenu belongs to. */
+.composer-menu-cascade__row[aria-expanded="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.composer-menu-cascade__chevron {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+/* The submenu is a portal on document.body, placed in the viewport by
+   placeMenuFlyout, so neither the menu's scrolling nor its clamp transform
+   clips it. One layer above the menu it opens from. */
+.composer-dropdown__menu.composer-menu-cascade__flyout {
+  position: fixed;
+  z-index: 31;
+  right: auto;
+  bottom: auto;
+  max-height: min(420px, calc(100dvh - 16px));
 }
 
 /* A ⋮ command row: the command to choose, and a ▶ that runs it now. */
@@ -59771,25 +61007,6 @@ button.stepped-bar__tick:focus-visible {
 
   .thread-header__title {
     font-size: 32px;
-  }
-
-  .composer__review-options {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  /* Two columns leave the fifth target alone on its row, so give it the row. */
-  .composer__review-options--with-pull-request {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .composer__review-options--with-pull-request
-    > .composer__review-option:nth-child(-n + 4) {
-    grid-column: auto;
-  }
-
-  .composer__review-options--with-pull-request
-    > .composer__review-option:nth-child(n + 5) {
-    grid-column: 1 / -1;
   }
 
   .workspace-handoff-dialog__branch-path,
@@ -65711,6 +66928,173 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .continue-after-status strong { color: var(--accent); }
 .continue-after-status .button { flex-shrink: 0; }
 
+/* Inline transcript recovery banner (rate-limit auto-continue & transient auto-retry). */
+.turn-recovery-banner {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  width: min(100%, var(--chat-column-max));
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.turn-recovery-banner--exhausted {
+  border-color: var(--border-strong);
+}
+
+.turn-recovery-banner__body {
+  display: flex;
+  flex: 1 1 220px;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.turn-recovery-banner__dot {
+  flex: 0 0 auto;
+  margin-top: 5px;
+}
+
+.turn-recovery-banner__dot--warning {
+  background: var(--status-warning);
+}
+
+.turn-recovery-banner__dot--error {
+  background: var(--status-error);
+}
+
+.turn-recovery-banner__dot--active {
+  background: var(--accent);
+}
+
+.turn-recovery-banner__copy {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.turn-recovery-banner__headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.turn-recovery-banner--exhausted .turn-recovery-banner__headline {
+  color: var(--danger-text);
+}
+
+.turn-recovery-banner__countdown {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--status-warning-text);
+}
+
+.turn-recovery-banner__meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.turn-recovery-banner__error {
+  margin: 2px 0 0;
+  color: var(--danger-text);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.turn-recovery-banner__actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.turn-recovery-banner__button {
+  min-height: 26px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.turn-recovery-banner__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.turn-recovery-banner__toggle:hover:not(:disabled):not([aria-checked="true"]) {
+  background: var(--surface-overlay-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.turn-recovery-banner__toggle:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.turn-recovery-banner__toggle-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 24px;
+  height: 14px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--border-strong);
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] .turn-recovery-banner__toggle-track {
+  background: var(--accent-fill);
+}
+
+.turn-recovery-banner__toggle-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-primary);
+  transform: translateX(0);
+  transition: transform 120ms ease;
+}
+
+.turn-recovery-banner__toggle[aria-checked="true"] .turn-recovery-banner__toggle-thumb {
+  background: var(--button-text);
+  transform: translateX(10px);
+}
+
 /* A reminder's steps on its Continue After card. */
 .thread-dependencies__steps {
   margin: 0;
@@ -67476,12 +68860,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-size: 11.5px;
 }
 
-/* Reasoning / thinking disclosure (Codex, Claude, ACP) */
+/* Reasoning / thinking disclosure (Codex, Claude, ACP). The toggle shares
+   the activity row's box (.transcript-activity__toggle): 2px 4px padding
+   cancelled by a -4px inline margin, so the chevron column sits on the
+   transcript's left edge with the tool rows around it, and a 24px hit
+   target. The aside adds no vertical margin of its own; the transcript's
+   row gap spaces it like every other row. */
 .transcript-reasoning {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 4px 0;
+  gap: 4px;
+  min-width: 0;
 }
 
 .transcript-reasoning[data-status="in_progress"] .transcript-reasoning__label {
@@ -67497,12 +68886,13 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-reasoning__toggle {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  padding: 2px 8px;
-  margin-inline: -9px;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  gap: 8px;
+  max-width: calc(100% + 8px);
+  min-height: 24px;
+  padding: 2px 4px;
+  margin-inline: -4px;
+  border: 0;
+  border-radius: 4px;
   background: transparent;
   color: var(--text-muted);
   font: inherit;
@@ -67513,20 +68903,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   cursor: pointer;
   transition:
     background 120ms ease,
-    border-color 120ms ease,
     color 120ms ease;
 }
 
 .transcript-reasoning__toggle:hover {
-  border-color: var(--border-subtle);
   background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
 .transcript-reasoning__toggle:focus-visible {
   outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-  border-radius: 6px;
+  outline-offset: -2px;
 }
 
 .transcript-reasoning__toggle[aria-expanded="true"] .transcript-activity__chevron {
@@ -67536,7 +68923,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .transcript-reasoning__static {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  min-height: 24px;
   color: var(--text-muted);
   font-size: calc(var(--transcript-text-size) - 1px);
   font-variant-numeric: tabular-nums;
@@ -67548,6 +68936,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 .transcript-reasoning__preview {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -67556,36 +68945,65 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-weight: 400;
 }
 
+/* The live box and the expanded body share one inset panel. The live box
+   holds four lines of the newest thinking and follows the bottom while it
+   streams; the expanded body holds the whole thought. */
+.transcript-reasoning__live,
 .transcript-reasoning__body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 280px;
+  --transcript-reasoning-line-height: 1.55;
+  min-width: 0;
   overflow-y: auto;
-  margin-left: 6px;
-  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  margin-left: 4px;
+  padding: 6px 12px;
   border-left: 2px solid var(--border-strong);
   border-radius: 0 6px 6px 0;
   background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
   color: var(--text-secondary);
   font-size: calc(var(--transcript-text-size) - 1px);
-  line-height: 1.55;
+  line-height: var(--transcript-reasoning-line-height);
 }
 
-.transcript-reasoning__section {
+.transcript-reasoning__live {
+  max-height: calc(
+    (var(--transcript-text-size) - 1px) * var(--transcript-reasoning-line-height) * 4
+    + 12px
+  );
+  color: var(--text-muted);
+}
+
+.transcript-reasoning__live:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.transcript-reasoning__body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  max-height: 280px;
+}
+
+.transcript-reasoning .thread-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.transcript-reasoning .thread-markdown > :where(:not(:first-child)) {
+  margin-top: 6px;
+}
+
+.transcript-reasoning .thread-markdown > .transcript-message__heading {
+  font-size: 1em;
+}
+
+.transcript-reasoning .thread-markdown > .transcript-message__heading:where(:not(:first-child)) {
+  margin-top: 10px;
 }
 
 .transcript-reasoning__section--raw {
   color: var(--text-muted);
-}
-
-.transcript-reasoning__paragraph {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .transcript-reasoning__status {

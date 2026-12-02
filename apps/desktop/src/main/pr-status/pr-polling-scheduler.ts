@@ -43,6 +43,8 @@ export type PrPollTarget = {
   threadKeys: string[];
   /** Transcript interest shares existing tiers without creating a thread attachment. */
   subscriptionTier?: "focused" | "cold";
+  /** A persisted watch authorizes the observation without a visible attachment. */
+  durableWatch?: true;
   /** Reuse a status fetched by another consumer, including across remounts. */
   fetchedAt?: number;
 };
@@ -92,7 +94,7 @@ const TIER_RANK: Record<PollablePrTier, number> = {
 
 export type PrPollingSchedulerDeps = {
   /** Every tracked PR, with the threads that reference it. */
-  listTargets: () => PrPollTarget[];
+  listTargets: () => PrPollTarget[] | Promise<PrPollTarget[]>;
   /** Threads the operator is looking at right now (selected + on-screen). */
   getFocusedThreadKeys: () => ReadonlySet<string>;
   isWindowVisible: () => boolean;
@@ -103,7 +105,8 @@ export type PrPollingSchedulerDeps = {
   /** One token-bounded probe allowed through the client's outage cooldown. */
   fetchPullRequestsAfterReconnect?: PrPollingSchedulerDeps["fetchPullRequests"];
   /** Persist + publish. Returns the prKeys whose status actually changed. */
-  applyResults: (prs: PrSummary[], fetchedAt: number, fetchedAtByKey?: ReadonlyMap<string, number>) => Promise<string[]>;
+  applyResults: (prs: PrSummary[], fetchedAt: number, fetchedAtByKey?: ReadonlyMap<string, number>,
+    watchKeys?: ReadonlySet<string>) => Promise<string[]>;
   /** Targets admitted for an attempt or already fresh/terminal; deferred work stays pending. */
   onTargetsHandled?: (prKeys: string[]) => void;
   /** Allocate a globally ordered token immediately before starting a request. */
@@ -160,7 +163,7 @@ export function assignTier(params: {
   const lastActivityAt = Math.max(params.lastChangedAt, params.lastInteractionAt);
   const quietForMs = params.now - lastActivityAt;
   if (quietForMs > ICEBOX_AFTER_MS) {
-    return params.target.subscriptionTier ?? "icebox";
+    return params.target.subscriptionTier ?? (params.target.durableWatch ? "cold" : "icebox");
   }
   return quietForMs <= QUIET_DEMOTION_MS ? "warm" : "cold";
 }
@@ -311,7 +314,8 @@ export class PrPollingScheduler {
 
   private async runTick(requestedTargets?: PrPollTarget[]): Promise<void> {
     const now = this.now();
-    const targets = requestedTargets ?? this.deps.listTargets();
+    const listed = requestedTargets ?? this.deps.listTargets();
+    const targets = Array.isArray(listed) ? listed : await listed;
     // Incremental chip requests must neither scan the full registry nor prune
     // the polling clocks of unrelated PRs.
     if (!requestedTargets) this.prunePollState(targets);
@@ -339,7 +343,7 @@ export class PrPollingScheduler {
         await run(batch);
         continue;
       }
-      if (!this.deps.tryTakeToken(batch)) break;
+      if (!this.deps.tryTakeToken(batch)) continue;
       this.deps.onTargetsHandled?.(batch.map((target) => target.prKey));
       githubReads.push(run(batch));
     }
@@ -349,7 +353,8 @@ export class PrPollingScheduler {
   private async runReconnectProbe(): Promise<void> {
     this.reconnectProbeWaitingForBudget = false;
     const now = this.now();
-    const targets = this.deps.listTargets();
+    const listed = this.deps.listTargets();
+    const targets = Array.isArray(listed) ? listed : await listed;
     this.prunePollState(targets);
     const batch = buildPrPollBatches(this.excludeCooldowns(this.selectDueTargets(targets, now, true), now))[0] ?? [];
     if (batch.length === 0) {
@@ -504,7 +509,10 @@ export class PrPollingScheduler {
     // Order competing observations by when their request started, not when the
     // network happened to finish. Otherwise an older slow response can clobber
     // a newer hover/selection result simply by completing last.
-    const changedKeys = fetchedAtByKey.size
+    const watchKeys = new Set(batch.filter((target) => target.durableWatch).map((target) => target.prKey));
+    const changedKeys = watchKeys.size
+      ? await this.deps.applyResults(prs, observedAt, fetchedAtByKey.size ? fetchedAtByKey : undefined, watchKeys)
+      : fetchedAtByKey.size
       ? await this.deps.applyResults(prs, observedAt, fetchedAtByKey)
       : await this.deps.applyResults(prs, observedAt);
     for (const prKey of changedKeys) {

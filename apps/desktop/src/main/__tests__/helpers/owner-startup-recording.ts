@@ -24,6 +24,7 @@ export function recordOwnerCalls(getter: unknown, prefix: string, names: RegExp)
             : source.includes("liveFeed.handleBackendEvent") ? "threadTodos.subscribe"
             : source.includes("this.handleEvent(event)") ? "operatorRequests.subscribe"
             : source.includes("changesOperatorQueueMounts") ? "operatorRequestMounts.subscribe"
+            : source.includes("this.observeTurnRecoveryEvent(event)") ? "turnRecovery.subscribe"
             : source.includes("this.observe(event)") ? "autoCompaction.subscribe"
             : source.includes("host.renderer.agentEvent") ? "renderer.subscribe"
             : label;

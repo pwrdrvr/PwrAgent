@@ -43,11 +43,13 @@ import {
   MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
   readAcpContentText,
   readAcpMessageParts,
+  readRecordedAcpPrompt,
   readAcpToolCallId,
   readAcpTopicTitle,
   readAcpUpdateTimestamp,
   loadAcpReplayKit,
   type AcpReplayKit,
+  type AcpReplayTurnOutcome,
   type AcpSessionReasoningDelta,
   type AcpSessionReplayNormalizerOptions,
   type AcpSessionUpdate,
@@ -65,6 +67,7 @@ import {
   acpSessionRuntimeStateFromResponse,
   acpSessionRuntimeStateFromUpdate,
   normalizeAcpRuntimeCapabilities,
+  replyReportsAcpModelMenu,
 } from "./acp-runtime-capabilities.js";
 import {
   ACP_PROTOCOL_VERSION_V1,
@@ -122,8 +125,13 @@ import {
   type AcpSessionStorage,
 } from "@pwragent/owner-core/acp-storage";
 import { acpSessionHasConversationHistory } from "@pwragent/owner-core/acp-thread-projection";
+import { compareAntigravityVersions } from "../../shared/antigravity-setup.js";
+import { isAntigravityVersion } from "./antigravity-runtime-retention.js";
 import {
+  isAcpClientTerminalSnapshot,
   isPwrAgentSyntheticAcpUpdate,
+  retainAntigravityHistoryUpdate,
+  usesAntigravityProviderHistory,
   type AcpRolloutRecord,
   type AcpRolloutStoreAppendParams,
 } from "./acp-rollout-store.js";
@@ -497,7 +505,10 @@ type AcpSuppressedControlPrompt = {
 type AcpHydratedSessionHistory = {
   isComplete: boolean;
   hasReplay?: boolean;
+  hasProviderOnlyTurns?: boolean;
   antigravityReplayPrompts?: AcpReplayPromptIdentity[];
+  antigravityLocalReplay?: AppServerThreadReplay;
+  antigravityTurnOutcomes?: Map<string, AcpReplayTurnOutcome>;
   terminalSnapshots?: Map<string, Record<string, unknown>>;
 };
 
@@ -544,10 +555,11 @@ export type AcpAgentClientOptions = {
   store: AcpSessionStoreLike;
   transport: AcpJsonRpcTransport;
   now?: () => number;
+  onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
   onTurnStarted?: (event: { sessionId: string; turnId: string }) => void;
-  assertQuotaAvailable?: () => void;
-  observePromptQuota?: () => AcpPromptQuotaObserver;
+  assertQuotaAvailable?: (sessionId: string) => void;
+  observePromptQuota?: (sessionId: string) => AcpPromptQuotaObserver;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
@@ -559,6 +571,7 @@ export type AcpAgentClientOptions = {
     usage?: AcpUsageEnvelope;
   }) => Promise<void> | void;
   onRuntimeCapabilities?: (event: {
+    reportedModelMenu?: boolean;
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities: BackendAcpRuntimeCapabilities;
@@ -684,6 +697,7 @@ export class AcpAgentClient {
    * session/load would bring back neither. They are never idle-closed.
    */
   private readonly sessionsWithoutFaithfulReload = new Set<string>();
+  private antigravityReplayStorageSupported = false;
   /** Throwaway command probes whose explicit close needs another attempt. */
   private readonly pendingCommandDiscoveryCloses = new Set<string>();
   private readonly pendingManagedReviewSessions = new Set<string>();
@@ -879,7 +893,7 @@ export class AcpAgentClient {
       source: "initialize",
       result,
     });
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       runtimeCapabilities,
     });
   }
@@ -937,7 +951,9 @@ export class AcpAgentClient {
   }
 
   supportsSessionLoad(): boolean {
-    return acpRuntimeSupportsSessionLoad(this.runtimeCapabilities);
+    // Antigravity 1.5.19+ owns its history. Try the wire method even if
+    // its capability advertisement disagrees with the known replay contract.
+    return this.antigravityReplayStorageSupported || acpRuntimeSupportsSessionLoad(this.runtimeCapabilities);
   }
 
   supportsSessionResume(): boolean {
@@ -965,8 +981,9 @@ export class AcpAgentClient {
       && acpRuntimeSupportsProviders(this.runtimeCapabilities);
   }
 
-  supportsArchivedSessionRestore(): boolean {
-    return this.archiveRestoreSupported;
+  supportsArchivedSessionRestore(options?: { attemptingRestore: true }): boolean {
+    return this.archiveRestoreSupported
+      || (options?.attemptingRestore === true && this.antigravityReplayStorageSupported);
   }
 
   /** Authenticate with the agent using an advertised auth method id. */
@@ -2039,7 +2056,7 @@ export class AcpAgentClient {
     let observeQuota: AcpPromptQuotaObserver | undefined;
     try {
       this.assertPromptAccess(params.sessionId);
-      observeQuota = this.options.observePromptQuota?.();
+      observeQuota = this.options.observePromptQuota?.(params.sessionId);
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       nextPrompt = this.options.transport.request(
         "session/prompt",
@@ -2276,7 +2293,7 @@ export class AcpAgentClient {
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: appSessionId,
       runtimeCapabilities,
       runtimeState,
@@ -2290,7 +2307,7 @@ export class AcpAgentClient {
     promptContent?: AcpPromptContentBlock[];
     parts?: AppServerThreadMessagePart[];
   }): Promise<{ sessionId: string; turnId: string }> {
-    this.options.assertQuotaAvailable?.();
+    this.options.assertQuotaAvailable?.(params.sessionId);
     const turnId = `pending:${params.sessionId}:${this.now()}`;
     const receivedAt = this.now();
     this.startTrackedTurn(params.sessionId, turnId);
@@ -2320,7 +2337,7 @@ export class AcpAgentClient {
         prompt: params.promptContent ?? textPrompt(params.prompt),
         sessionId: params.sessionId,
         turnId,
-        onDispatch: () => { observeQuota = this.options.observePromptQuota?.(); },
+        onDispatch: () => { observeQuota = this.options.observePromptQuota?.(params.sessionId); },
       });
       result = await promptRequest;
       const responseError = this.missingPromptResponseError(params.sessionId, result);
@@ -2340,6 +2357,7 @@ export class AcpAgentClient {
     this.appendHistoryUpdate(params.sessionId, finishedAt, {
       kind: "turn_finished",
       turnId,
+      ...(finished.assistantText ? { pwragentHadAssistantOutput: true } : {}),
     });
     const record = asRecord(result);
     return {
@@ -2647,12 +2665,12 @@ export class AcpAgentClient {
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
       metadata;
     const fallbackReplay = fallbackNormalizer?.replay();
-    // Neither local history nor memory holds the transcript of a session
-    // that has one, so only a provider replay can supply it.
+    // A rollout with an older local prefix can still depend on the provider
+    // for its newer turns. Do not let resume make that prefix look complete.
     const transcriptReplayRequired =
       acpSessionHasConversationHistory(hydratedMetadata)
-      && !fallbackReplay?.entries.length
-      && !fallbackReplay?.messages.length;
+      && (localHistory.hasProviderOnlyTurns
+        || (!fallbackReplay?.entries.length && !fallbackReplay?.messages.length));
     const protocolSessionId = this.protocolSessionIdFor(metadata.sessionId);
     this.sessionLoadReplays.delete(protocolSessionId);
     const replayPrompts = localHistory.antigravityReplayPrompts;
@@ -2671,7 +2689,11 @@ export class AcpAgentClient {
       ? this.normalizerFor(metadata.sessionId)
       : undefined;
     if (replayPrompts && providerNormalizer) {
-      providerNormalizer.beginProviderPromptReplay(replayPrompts);
+      providerNormalizer.beginProviderPromptReplay(
+        replayPrompts,
+        localHistory.hasProviderOnlyTurns,
+        localHistory.antigravityTurnOutcomes,
+      );
     }
     let loadSucceeded = false;
     let loadResult!: T;
@@ -2703,6 +2725,11 @@ export class AcpAgentClient {
       || (!localHistory.isComplete && sessionLoadReplay !== undefined);
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
+    } else if (providerReplayedUsableHistory && localHistory.antigravityLocalReplay && localHistory.antigravityTurnOutcomes) {
+      this.normalizerFor(metadata.sessionId).mergeLocalAntigravityHistory(
+        localHistory.antigravityLocalReplay,
+        localHistory.antigravityTurnOutcomes,
+      );
     }
     if (providerReplayedUsableHistory && localHistory.terminalSnapshots) {
       const normalizer = this.normalizerFor(metadata.sessionId);
@@ -2768,7 +2795,7 @@ export class AcpAgentClient {
       readAgentMemory: params.readAgentMemory,
       isCompactCommand,
       onDispatch: () => {
-        observeQuota = this.options.observePromptQuota?.();
+        observeQuota = this.options.observePromptQuota?.(params.sessionId);
         const receivedAt = this.now();
         this.normalizerFor(params.sessionId).recordUserPrompt({
           sessionId: params.sessionId,
@@ -3025,7 +3052,7 @@ export class AcpAgentClient {
     const reload = this.reloadBeforeRequest(params.sessionId);
     if (reload) await reload;
     this.assertPromptAccess(params.sessionId);
-    const observeQuota = this.options.observePromptQuota?.();
+    const observeQuota = this.options.observePromptQuota?.(params.sessionId);
     const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     const selectedModel = readAcpSelectedModel(
       this.options.store.getSession(this.options.backendId, params.sessionId)
@@ -3185,7 +3212,7 @@ export class AcpAgentClient {
       requestedRuntimeState,
     );
     this.updateSessionRuntimeState(params.sessionId, runtimeState);
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       sessionId: params.sessionId,
       runtimeCapabilities,
       runtimeState,
@@ -3409,7 +3436,18 @@ export class AcpAgentClient {
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> {
-    const result = await this.options.transport.request(method, params);
+    let result: unknown;
+    try {
+      result = await this.options.transport.request(method, params);
+    } catch (error) {
+      if (this.options.backendId === "acp:antigravity"
+        && (method === "session/set_model" || (method === "session/set_config_option"
+          && params.configId === this.runtimeConfigOption("model")?.id))
+        && /\b(?:unknown|unrecognized|unsupported|invalid) model(?:[_ -]?id)?\b|\bmodel(?:[_ -]?id)?\b[^\n]{0,120}\b(?:unknown|unavailable|not found|not available|not supported)\b/i.test(String(error))) {
+        this.options.onUnknownModel?.();
+      }
+      throw error;
+    }
     this.rememberSessionConfigOptions(protocolSessionId, result);
     return result;
   }
@@ -4770,14 +4808,18 @@ export class AcpAgentClient {
     );
     let hasTranscriptHistory = false;
     let hasMetadataOnlyPromptRecords = false;
+    let hasProviderOnlyTurns = false;
+    let hasNonOverlayUpdates = false;
+    const antigravity = this.options.backendId === "acp:antigravity";
     const replayPrompts: AcpReplayPromptIdentity[] = [];
+    const localUpdates: AcpRolloutRecord[] = [];
     let terminalSnapshots: Map<string, Record<string, unknown>> | undefined;
     const { current: records } = await this.workspaceHistoryAsync(metadata);
     for (const record of records) {
       if (isPwrAgentSyntheticAcpUpdate(record.update)) {
         continue;
       }
-      if (record.clientTerminalSnapshot === true) {
+      if (isAcpClientTerminalSnapshot(record)) {
         const toolCallId = readAcpToolCallId(record.update);
         if (!toolCallId) continue;
         (terminalSnapshots ??= new Map()).set(toolCallId, record.update);
@@ -4786,6 +4828,17 @@ export class AcpAgentClient {
         if (!normalizer.hasToolActivity(toolCallId)) continue;
       }
       const kind = readUpdateKind(record.update);
+      if (antigravity && usesAntigravityProviderHistory(record.update)) {
+        hasProviderOnlyTurns = true;
+      }
+      if (antigravity) {
+        if (kind === "pwragent_user_prompt" || kind === "pwragent_steered_user_prompt"
+          || kind === "pwragent_turn_failed" || kind === "turn_finished") {
+          localUpdates.push(record);
+        } else {
+          hasNonOverlayUpdates = true;
+        }
+      }
       if (kind === "pwragent_antigravity_prompt_identity" || kind === "pwragent_prompt_attachments") {
         hasMetadataOnlyPromptRecords = true;
       }
@@ -4805,14 +4858,36 @@ export class AcpAgentClient {
     const hasReplay = replay.messages.length > 0 || replay.entries.length > 0;
     const needsPromptReplayOverlay =
       (metadata.antigravityWorkspaceRebound && replayPrompts.length > 0)
+      || hasProviderOnlyTurns
       || replayPrompts.some((prompt) => Boolean(prompt.steerMessageId || prompt.attachmentParts?.length));
+    // Sparse rollouts already contain just the overlay. Mixed legacy rollouts
+    // still need a separate projection to avoid merging old provider rows.
+    const local = hasProviderOnlyTurns && hasNonOverlayUpdates
+      ? new AcpSessionReplayNormalizer(this.normalizerOptionsFor(metadata))
+      : undefined;
+    const outcomes = hasProviderOnlyTurns ? new Map<string, AcpReplayTurnOutcome>() : undefined;
+    if (outcomes) {
+      for (const record of localUpdates) {
+        local?.apply({ sessionId: metadata.sessionId, receivedAt: record.receivedAt, update: record.update });
+        const { update, receivedAt } = record;
+        const kind = readUpdateKind(update);
+        if (typeof update.turnId === "string" && (kind === "turn_finished" || kind === "pwragent_turn_failed")) {
+          const status = kind === "pwragent_turn_failed" ? "failed"
+            : update.stopReason === "cancelled" ? "interrupted" : "completed";
+          outcomes.set(update.turnId, { status, completedAt: readAcpUpdateTimestamp(update) ?? receivedAt });
+        }
+      }
+    }
     return {
       isComplete:
-        !hasMetadataOnlyPromptRecords
+        !hasMetadataOnlyPromptRecords && !hasProviderOnlyTurns
         && (hasTranscriptHistory || hasReplay)
         && replay.threadStatus === "idle",
       hasReplay,
+      hasProviderOnlyTurns,
       antigravityReplayPrompts: needsPromptReplayOverlay ? replayPrompts : undefined,
+      antigravityLocalReplay: hasProviderOnlyTurns ? local?.replay() ?? replay : undefined,
+      antigravityTurnOutcomes: outcomes,
       terminalSnapshots,
     };
   }
@@ -4907,6 +4982,11 @@ export class AcpAgentClient {
     }
     if (runtimeCapabilities) {
       const previous = this.runtimeCapabilities;
+      const version = runtimeCapabilities.agentInfo?.version?.split(/[+-]/, 1)[0];
+      if (this.options.backendId === "acp:antigravity") {
+        this.antigravityReplayStorageSupported = Boolean(version && isAntigravityVersion(version)
+          && compareAntigravityVersions(version, "1.5.19") >= 0);
+      }
       // Keep the menu for model and option writes, but never carry a private
       // session's selected mode into another session's sparse reply.
       this.runtimeCapabilities = params.privateMode ? {
@@ -4928,7 +5008,7 @@ export class AcpAgentClient {
       && this.options.store.getSession(this.options.backendId, sessionId)?.hidden === true;
   }
 
-  private notifyRuntimeCapabilities(event: {
+  private notifyRuntimeCapabilities(result: unknown, event: {
     fromSessionLoad?: boolean;
     sessionId?: string;
     runtimeCapabilities?: BackendAcpRuntimeCapabilities;
@@ -4942,6 +5022,7 @@ export class AcpAgentClient {
     }
     void Promise.resolve(
       this.options.onRuntimeCapabilities?.({
+        ...(this.options.backendId === "acp:antigravity" ? { reportedModelMenu: replyReportsAcpModelMenu(result, event.runtimeCapabilities) } : {}),
         ...(event.fromSessionLoad ? { fromSessionLoad: true } : {}),
         sessionId: event.sessionId,
         runtimeCapabilities: event.runtimeCapabilities,
@@ -5178,7 +5259,7 @@ export class AcpAgentClient {
         }),
       ).catch(() => undefined);
     }
-    this.notifyRuntimeCapabilities({
+    this.notifyRuntimeCapabilities(result, {
       fromSessionLoad: true,
       sessionId: metadata.sessionId,
       runtimeCapabilities,
@@ -5786,11 +5867,20 @@ export class AcpAgentClient {
       ? protocolSessionIdForMetadata(metadata)
       : this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
     const verifiedReplay = this.sessionLoadReplays.get(protocolSessionId);
-    // Keep a durable fallback until this exact session has successfully
-    // replayed timestamped provider history. An advertised capability alone
-    // cannot prove that session/load returned usable transcript history, and
-    // providers such as Kimi still need the local timestamps they omit.
-    if (verifiedReplay?.lastTimestampedTranscriptAt !== undefined) {
+    if (
+      this.options.backendId === "acp:antigravity"
+      && metadata && !metadata.hidden
+      && this.antigravityReplayStorageSupported
+      && !this.sessionsWithoutFaithfulReload.has(sessionId)
+    ) {
+      // ACP history belongs to Antigravity from 1.5.19 onward. A missing
+      // capability advertisement must not restore full local recording.
+      const retained = retainAntigravityHistoryUpdate(update);
+      if (!retained) return;
+      update = retained;
+    } else if (verifiedReplay?.lastTimestampedTranscriptAt !== undefined) {
+      // Other ACP builds stop duplicating native history after this exact
+      // session has replayed timestamped history successfully.
       const identity = readReplayPromptIdentity({ type: "update", receivedAt, update });
       if (!identity) return;
       const lightweightAttachments = persistableAttachmentParts(identity.attachmentParts);
@@ -5949,7 +6039,7 @@ export class AcpAgentClient {
   }
 
   private assertPromptAccess(sessionId: string): void {
-    this.options.assertQuotaAvailable?.();
+    this.options.assertQuotaAvailable?.(sessionId);
     const fullAccess = this.options.antigravityFullAccess;
     if (fullAccess !== undefined) {
       this.options.assertSessionOwner?.(sessionId);
@@ -6529,12 +6619,16 @@ function readReplayPromptIdentity(record: AcpRolloutRecord): AcpReplayPromptIden
   }
   if ((kind === "pwragent_user_prompt" || kind === "pwragent_steered_user_prompt")
     && typeof update.prompt === "string") {
-    const attachmentParts = readNonTextAttachmentParts(update, "parts");
+    const recordedParts = kind === "pwragent_user_prompt"
+      ? readRecordedAcpPrompt(update).parts
+      : readAcpMessageParts(update, "parts");
+    const attachmentParts = recordedParts?.filter((part) => part.type !== "text");
     return {
       turnId,
       receivedAt,
       ...(steerMessageId ? { steerMessageId } : {}),
       textDigest: acpReplayPromptTextDigest(update.prompt),
+      ...(recordedParts?.length ? { recordedParts } : {}),
       ...(attachmentParts?.length ? { attachmentParts } : {}),
     };
   }

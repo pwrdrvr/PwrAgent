@@ -292,4 +292,84 @@ describe("ModelSettingsPicker Recent tab", () => {
     expect(within(panel).getByRole("button", { name: "Recent" })).toHaveAttribute("aria-pressed", "false");
     expect(within(panel).getByRole("listbox", { name: "Model" })).toBeTruthy();
   });
+
+  it("pairs 200k and 1M Claude variants on one row with inline 200k/1M options", () => {
+    const onModel = vi.fn();
+    const models = [
+      { id: "claude-opus-5-5", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000 },
+      { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+      { id: "claude-sonnet-4-6", label: "Sonnet 4.6", contextWindow: 200_000, other: true },
+      { id: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", contextWindow: 1_000_000, other: true },
+    ];
+    const { rerender } = render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus-5-5", label: "Opus 5.5", kind: "claude", models, onChange: onModel }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    const opus200k = within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" });
+    const opus1m = within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" });
+    expect(opus200k).toHaveAttribute("aria-selected", "true");
+    expect(opus1m).toHaveAttribute("aria-selected", "false");
+    expect(within(panel).getByRole("option", { name: "Haiku 5.5" })).toBeTruthy();
+
+    fireEvent.click(opus1m);
+    expect(onModel).toHaveBeenCalledWith("claude-opus-5-5[1m]");
+
+    // Reopening with an Other Models 1M choice starts Other Models expanded.
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    rerender(
+      <ModelSettingsPicker
+        model={{ value: "claude-sonnet-4-6[1m]", label: "Sonnet 4.6 1M", kind: "claude", models, onChange: onModel }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const reopened = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(reopened).getByRole("button", { name: "Other Models" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(reopened).getByRole("option", { name: "Sonnet 4.6 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("checks the Default context window's variant for a thread saved with a bare Claude id", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{ value: "claude-opus-5-5", label: "Opus 5.5", kind: "claude", models, onChange: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 (200k context)" })).toHaveAttribute("aria-selected", "false");
+  });
+
+  // The automation editor lists a saved id its catalog lacks as a leading row
+  // and names it in the pill; the list must check that row, not a guess.
+  it("checks a leading row that names the saved id over the pair it would resolve to", () => {
+    const models = [
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000 },
+      { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, defaultContextVariant: true },
+    ];
+    render(
+      <ModelSettingsPicker
+        model={{
+          value: "claude-opus-5-5",
+          label: "claude-opus-5-5 (not in this provider's catalog)",
+          kind: "claude",
+          models,
+          leadingOptions: [{ label: "claude-opus-5-5 (not in this provider's catalog)", value: "claude-opus-5-5" }],
+          onChange: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const panel = screen.getByRole("dialog", { name: "Model settings" });
+    expect(within(panel).getByRole("option", { name: "claude-opus-5-5 (not in this provider's catalog)" }))
+      .toHaveAttribute("aria-selected", "true");
+    expect(within(panel).getByRole("option", { name: "Opus 5.5 1M (1M context)" })).toHaveAttribute("aria-selected", "false");
+  });
 });

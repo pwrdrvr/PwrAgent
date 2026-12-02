@@ -455,6 +455,19 @@ export type ReleaseQueuedTurnResponse = {
   errorMessage?: string;
 };
 
+export type ControlThreadTurnRecoveryRequest = {
+  federationTarget?: FederationTarget;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  action: import("../turn-recovery").ThreadTurnRecoveryAction;
+};
+
+export type ControlThreadTurnRecoveryResponse = {
+  status: import("../turn-recovery").AppServerThreadTurnRecoveryStatus | null;
+  dispatched?: boolean;
+  turnId?: string;
+};
+
 /**
  * Product execution modes; independent of native protocol delivery.
  * `claude-code-review` sends Claude Code's `/code-review` as a turn of the
@@ -643,6 +656,8 @@ export type CodexMcpResourceTemplateSummary = {
 };
 
 export type CodexMcpServerSummary = {
+  /** Missing on older Codex versions. Null identifies a thread-wide registration. */
+  environmentId?: string | null;
   name: string;
   authStatus: CodexMcpAuthStatus;
   startupStatus?: "starting" | "ready" | "failed" | "cancelled";
@@ -671,12 +686,15 @@ export type ReloadCodexMcpServersResponse = {
   queued: true;
 };
 
+export type SignInThreadMcpServerRequest = { threadId: ThreadIdentifier; name: string; environmentId: string | null };
+
 export type StartCodexMcpServerLoginRequest = {
   codexHome: string;
   name: string;
 };
 
 export type StartCodexMcpServerLoginResponse = {
+  loginId?: string;
   codexHome: string;
   name: string;
   authorizationUrl: string;
@@ -1367,11 +1385,38 @@ export type LaunchpadCreationStatus = {
   finishedAt?: number;
   phase: "preparing" | "setup" | "creating" | "dispatching" | "cancelling" | "cancelled" | "completed" | "failed";
   cancellable: boolean;
+  /** The steps begun so far, in order. Owners that predate this field omit it. */
+  stages?: ThreadStartupStage[];
+  /**
+   * The owner's clock when this status was read. A viewer measures its clock
+   * against it to count a running step's time on the owner's clock.
+   */
+  observedAt?: number;
   setupProgress?: CodexEnvironmentSetupProgressEvent;
   threadId?: string;
   result?: MaterializeDirectoryLaunchpadResponse;
   error?: string;
 };
+
+/**
+ * One step of a thread start: creating its worktree, running its
+ * environment's setup, then starting the provider's thread. Times are the
+ * owner's clock. A start records only the steps it takes, so an existing
+ * checkout has no worktree step and an environment without setup has no
+ * setup step.
+ */
+export type ThreadStartupStage = {
+  id: ThreadStartupStageId;
+  startedAt: number;
+  endedAt?: number;
+  /**
+   * Set when the step ended without finishing. A skipped step is not shown:
+   * a worktree request that fell back to the checkout.
+   */
+  outcome?: "failed" | "cancelled" | "skipped";
+};
+
+export type ThreadStartupStageId = "worktree" | "setup" | "provider";
 
 export type LaunchpadCreationRequest = {
   operationId: string;

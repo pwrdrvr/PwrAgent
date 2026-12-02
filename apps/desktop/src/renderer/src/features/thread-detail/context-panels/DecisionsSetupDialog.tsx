@@ -13,7 +13,7 @@ import { CloseIcon } from "../../../icons";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { useModalDialog } from "../../../lib/useModalDialog";
 import { openAIDecisionsKeyState } from "../../settings/OpenAIDecisionsSettings";
-import { SecretField } from "../../settings/SecretField";
+import { ApiKeyPicker } from "../../settings/ApiKeyPicker";
 import { SettingsTestBlock } from "../../settings/SettingsTestBlock";
 import type { DecisionSetupSettings } from "./decision-setup";
 import { decisionSecrets } from "../../settings/DecisionModelSettings";
@@ -130,27 +130,62 @@ export function DecisionsSetupDialog(props: {
             ) : null}
             {expanded && entry.provider === "openai" ? (
               <div className="decisions-setup__fields settings-fields">
-                <SecretField
+                <ApiKeyPicker
                   label="OpenAI API key"
                   sub={<>An API key from a project that can call the Decisions API. Signing in to Codex does not provide one. <ExternalLink href={OPENAI_API_KEYS_URL}>Create a key</ExternalLink></>}
-                  secret="openaiDecisionsApiKey"
-                  state={openAIDecisionsKeyState(snapshot)}
+                  feature="openai_decisions"
+                  snapshot={snapshot}
+                  desktopApi={props.desktopApi}
+                  selectedKeyId={snapshot.models.openaiDecisions?.apiKeyId}
+                  envOverrideName="PWRAGENT_OPENAI_DECISIONS_API_KEY"
+                  envOverrideActive={openAIDecisionsKeyState(snapshot).source === "env"}
+                  legacyConfigured={Boolean(snapshot.apiKeys?.legacySlots.openaiDecisions)}
                   disabled={saving}
-                  onClearSecret={props.settings.clearSecret}
-                  onReplaceSecret={props.settings.replaceSecret}
+                  onApplySnapshot={props.settings.applySnapshot}
+                  onClearLegacy={() => props.settings.clearSecret("openaiDecisionsApiKey")}
+                  onSelectKeyId={async (apiKeyId) => {
+                    const current = snapshot.models.openaiDecisions;
+                    await props.settings.writeConfig({
+                      models: {
+                        openaiDecisions: {
+                          ...(current?.enabled === false ? { enabled: false } : {}),
+                          ...(current?.organizationId ? { organizationId: current.organizationId } : {}),
+                          ...(current?.projectId ? { projectId: current.projectId } : {}),
+                          ...(apiKeyId ? { apiKeyId } : {}),
+                        },
+                      },
+                    });
+                  }}
                 />
               </div>
             ) : null}
             {expanded && entry.provider === "jev" ? (
               <div className="decisions-setup__fields settings-fields">
-                <SecretField
+                <ApiKeyPicker
                   label="TypeSafe API key"
                   sub={<>From the TypeSafe console. <ExternalLink href={DECISION_PROVIDER_LINKS.jevConsole}>Get a key</ExternalLink></>}
-                  secret="typesafeJevApiKey"
-                  state={secrets.jevApiKey}
+                  feature="decision_jev"
+                  snapshot={snapshot}
+                  desktopApi={props.desktopApi}
+                  selectedKeyId={snapshot.models.decisionModels?.jev?.apiKeyId}
+                  legacyConfigured={Boolean(snapshot.apiKeys?.legacySlots.decisionJev)}
                   disabled={saving}
-                  onClearSecret={props.settings.clearSecret}
-                  onReplaceSecret={props.settings.replaceSecret}
+                  onApplySnapshot={props.settings.applySnapshot}
+                  onClearLegacy={() => props.settings.clearSecret("typesafeJevApiKey")}
+                  onSelectKeyId={async (apiKeyId) => {
+                    const current = snapshot.models.decisionModels ?? {};
+                    await props.settings.writeConfig({
+                      models: {
+                        decisionModels: {
+                          ...current,
+                          jev: {
+                            ...(current.jev ?? {}),
+                            ...(apiKeyId ? { apiKeyId } : { apiKeyId: undefined }),
+                          },
+                        },
+                      },
+                    });
+                  }}
                 />
                 {secrets.jevApiKey.configured ? (
                   <SettingsTestBlock

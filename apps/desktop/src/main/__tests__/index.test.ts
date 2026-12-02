@@ -40,6 +40,7 @@ const startAppServerOwnerNavigationMock = vi.fn(async () => undefined);
 const pruneOperatorRequestsMock = vi.fn();
 const disposeAppServerIpcHandlersMock = vi.fn();
 const closeDesktopSettingsCommandDiscoveryMock = vi.fn<() => Promise<void>>();
+const preparePrPollingShutdownMock = vi.fn();
 const registerAgentIpcHandlersMock = vi.fn();
 const disposeAgentIpcHandlersMock = vi.fn();
 const registerScheduledActionIpcHandlersMock = vi.fn();
@@ -809,6 +810,9 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setPullRequestReferenceResolver: vi.fn(),
     setThreadPrimaryGitRepositoryReader: vi.fn(),
     setThreadAutoCompactionReader: vi.fn(),
+    setThreadTurnRecoveryReader: vi.fn(),
+    setThreadTurnRecoveryController: vi.fn(),
+    setThreadTurnRecoveryOperatorActivityHook: vi.fn(),
     setThreadProjectRepositoryResolver: vi.fn(),
     setLocalPullRequestAuthorityResolver: vi.fn(),
     setThreadMaintenanceToolHandler: vi.fn(),
@@ -1011,7 +1015,14 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
     });
-    const handlers = [...coreHandlers, "registry.setThreadAutoCompactionReader", "registry.setPwrAgentThreadTodoHandler"];
+    const handlers = [
+      ...coreHandlers,
+      "registry.setThreadAutoCompactionReader",
+      "registry.setThreadTurnRecoveryReader",
+      "registry.setThreadTurnRecoveryController",
+      "registry.setThreadTurnRecoveryOperatorActivityHook",
+      "registry.setPwrAgentThreadTodoHandler",
+    ];
     expect(events.filter(isHandler)).toEqual(handlers);
     // Core subscribers retain their recorded order.
     const coreSubscriber = /^(maintenance|working|renderer)\.subscribe$/;
@@ -1042,9 +1053,10 @@ describe("bootstrapApp", async () => {
       ...handlers, "research.subscribe", "factoryAutopilot.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
       "operatorRequestMounts.subscribe",
     ], ["navigation.start", "scheduled.start", "automations.start", "gateway.start", "federation.start", "messaging.start"]);
-    // Auto-compaction dispatches through the registry, so it observes only once every handler is bound.
+    // Auto-compaction and turn-recovery dispatch through the registry, so they observe only once every handler is bound.
     expect(events.filter((name) => name === "autoCompaction.subscribe")).toHaveLength(1);
-    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe"]);
+    expect(events.filter((name) => name === "turnRecovery.subscribe")).toHaveLength(1);
+    assertOwnerHooksBeforeWork(events, handlers, ["autoCompaction.subscribe", "turnRecovery.subscribe"]);
     // The unmodified boot recording exposes the ordering defect this extraction fixes.
     expect(() => assertOwnerHooksBeforeWork(legacy, legacyHandlers, ["federation.restart"]))
       .toThrow(/setMessagingArchiveCleaner/);
@@ -2998,7 +3010,7 @@ describe("bootstrapApp", async () => {
     expect(closeMcpConnectionGatewayServiceMock).toHaveBeenCalledTimes(1);
   });
 
-  it("closes discovery admission immediately and awaits its drain before quit", async () => {
+  it("fences PR polling before closing discovery admission and awaits the drain before quit", async () => {
     let finishDiscovery!: () => void;
     closeDesktopSettingsCommandDiscoveryMock.mockReturnValue(new Promise<void>((resolve) => {
       finishDiscovery = resolve;
@@ -3012,6 +3024,10 @@ describe("bootstrapApp", async () => {
     // The first call closes admission synchronously; the resource phase
     // subsequently awaits the same drain after the other owners settle.
     expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock.mock.invocationCallOrder[0]).toBeLessThan(
+      closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0],
+    );
     await vi.waitFor(() => expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledTimes(2));
     expect(closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0]).toBeLessThan(
       stopWindowDiagnosticsMock.mock.invocationCallOrder[0],
@@ -3801,6 +3817,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
+    preparePrPollingShutdown: preparePrPollingShutdownMock,
     close: vi.fn(async () => {}),
   };
   return {

@@ -12,8 +12,9 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import type { ListScheduledThreadActionsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
-import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
+import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
 
@@ -58,11 +59,13 @@ type Read = {
 
 type Query = {
   kind: "query" | keyof ExactResources;
+  queryKind?: NavigationQueryRequest["query"]["kind"] | keyof ExactResources;
   threadLinkAdmission?: ThreadLinkAdmission;
   ownerKey: string;
   threadKey?: string;
   active: boolean;
   invalidationSequence: number;
+  summaryRevision?: number;
   consumers: Set<string>;
   pages: Map<string, { page: Result; bytes: number }>;
   /** The read each operation's new readers join. */
@@ -117,6 +120,7 @@ export class NavigationQueryPool {
     /** Authenticated owner-side request scope; never taken from query payloads. */
     scopeKey?: string;
     request: NavigationQueryRequest;
+    summaryRevision?: number;
     load: Load<NavigationQueryPage>;
   }): Promise<NavigationQueryPage> {
     const fromPeer = params.scopeKey?.startsWith("federation:") === true;
@@ -134,6 +138,7 @@ export class NavigationQueryPool {
       // reach the peer as demand even if a passive RPC is already in flight.
       key: JSON.stringify(["query", params.scopeKey ?? "renderer", params.request.federationTarget ?? { scope: "local" },
         admission === "outbound-demand",
+        isExplicitSettledPrRequest(params.request),
         params.request.consumer === "mentions", params.request.query.kind === "group-members" && params.request.readReason === "pins",
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
@@ -174,8 +179,9 @@ export class NavigationQueryPool {
 
   private async readOperation<T extends Result>(params: {
     kind: Query["kind"];
-    queryKind?: string;
+    queryKind?: Query["queryKind"];
     consumer?: string;
+    summaryRevision?: number;
     threadLinkAdmission?: ThreadLinkAdmission;
     detailResource?: "stackLayers";
     ownerKey: string;
@@ -278,7 +284,8 @@ export class NavigationQueryPool {
           }
         }
         if (!atLimit) {
-          query = { kind: params.kind, threadLinkAdmission: linkAdmission, ownerKey: params.ownerKey, threadKey: params.threadKey,
+          query = { kind: params.kind, queryKind: params.queryKind, threadLinkAdmission: linkAdmission,
+            ownerKey: params.ownerKey, threadKey: params.threadKey,
             active: false, invalidationSequence: 0, consumers: new Set(), pages: new Map(), reads: new Map(), overtaken: new Set() };
           this.queries.set(key, query);
           // A passive caller already waiting for the same local query can
@@ -299,6 +306,10 @@ export class NavigationQueryPool {
     } finally {
       admissions.delete(admission);
       if (admissions.size === 0) this.admissions.delete(params.consumerId);
+    }
+    if (params.summaryRevision !== undefined && params.summaryRevision > (query.summaryRevision ?? 0)) {
+      query.summaryRevision = params.summaryRevision;
+      query.invalidationSequence++;
     }
     query.consumers.add(params.consumerId);
     const consumerLeft = (): boolean => !query.consumers.has(params.consumerId);
@@ -352,8 +363,12 @@ export class NavigationQueryPool {
     listingDiagnostics.record("navigation", "invalidate", { ...listingDiagnostics.launchFields(event, target?.scope === "remote" ? target.instanceId : undefined),
       reason, trigger, source: target?.scope === "remote" ? "remote" : "local" });
     const owner = ownerKey(target);
+    const notification = event?.notification;
+    const enrichment = notification?.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+      || (notification?.method === "navigation/invalidated" && notification.params.sourceMethod === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD);
     for (const query of this.queries.values()) {
       if (query.kind !== "query" || query.ownerKey !== owner) continue;
+      if (enrichment && query.queryKind === "directory-index") continue;
       // A read already loading finishes for its own readers but stops
       // admitting new ones; a post-event refresh gets a read built after it.
       query.invalidationSequence += 1;

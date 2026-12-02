@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   codexSpeedOptions,
@@ -19,9 +20,10 @@ import {
   type ThreadTodoStartedThread,
   type ThreadTodoWorkMode,
 } from "@pwragent/shared/contracts/thread-todos";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingActivityStorage } from "@pwragent/owner-core/messaging-activity-storage";
 import type {
   MessagingBindingRecord,
@@ -31,6 +33,7 @@ import type {
   MessagingInboundEvent,
   MessagingPendingIntentRecord,
   MessagingSurfaceIntent,
+  MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
 import { PerKeyAsyncLock } from "../../util/per-key-async-lock.js";
 import type { MessagingBackendBridge } from "./messaging-adapter.js";
@@ -64,14 +67,21 @@ import {
   buildTodoReasoningPickerIntent,
   buildTodoRetiredIntent,
   buildTodoSpeedPickerIntent,
+  buildTodoStartingIntent,
+  buildTodoStartingText,
   buildTodoWorkModePickerIntent,
   createEmptyTodoNavigatorState,
+  filterActionableTodos,
   reconcileTodoNavigatorSelection,
   resolveEffectiveTodoStartConfig,
   resolveTodoCallbackTarget,
   selectTodoInNavigator,
+  startingLaunchesList,
   stepTodoNavigator,
   updateTodoNavigatorDraft,
+  type MessagingResolvedTodoStartConfig,
+  type MessagingTodoCompletedLaunchSummary,
+  type MessagingTodoLaunchRecord,
   type MessagingTodoMachineTarget,
   type MessagingTodoNavigatorState,
 } from "./messaging-todo-navigator.js";
@@ -199,8 +209,18 @@ export class MessagingTodoWorkflow {
   private readonly inFlightAutoSync = new Set<string>();
   private readonly queuedAutoSync = new Set<string>();
   private readonly inFlightDispatches = new Set<string>();
+  private readonly launchesByBindingId = new Map<string, Map<string, MessagingTodoLaunchRecord>>();
+  private readonly recentCompletedByBindingId = new Map<string, MessagingTodoCompletedLaunchSummary[]>();
+  private readonly inFlightLaunchPromises = new Set<Promise<void>>();
+  private readonly pendingUnpinsByBindingId = new Map<string, Map<string, MessagingSurfaceRef>>();
 
   constructor(private readonly context: MessagingTodoWorkflowContext) {}
+
+  async waitForInFlightDispatches(): Promise<void> {
+    while (this.inFlightLaunchPromises.size > 0) {
+      await Promise.allSettled([...this.inFlightLaunchPromises]);
+    }
+  }
 
   async readOpenTodoCount(binding: MessagingBindingRecord): Promise<number> {
     if (!this.context.backend.listThreadTodos) return 0;
@@ -210,8 +230,12 @@ export class MessagingTodoWorkflow {
     }
     try {
       const response = await this.listOpenTodosForBinding(binding);
-      this.openCountByBindingId.set(binding.id, response.todos.length);
-      return response.todos.length;
+      const actionable = filterActionableTodos(
+        response.todos,
+        this.launchesByBindingId.get(binding.id),
+      );
+      this.openCountByBindingId.set(binding.id, actionable.length);
+      return actionable.length;
     } catch {
       return 0;
     }
@@ -327,12 +351,38 @@ export class MessagingTodoWorkflow {
     await this.renderLock.run(binding.id, async () => {
       const currentBinding = (await this.context.store.getBinding(binding.id)) ?? binding;
       if (currentBinding.revokedAt) return;
+      await this.flushPendingUnpinsUnlocked(currentBinding, event);
       const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
-      if (todos.length === 0) {
+      this.pruneCompletedLaunchStates(currentBinding.id, todos);
+      const launches = this.launchesByBindingId.get(currentBinding.id);
+      const actionable = filterActionableTodos(todos, launches);
+      const starting = startingLaunchesList(launches);
+      this.openCountByBindingId.set(currentBinding.id, actionable.length);
+      if (actionable.length === 0) {
         if (currentBinding.todoSurface || currentBinding.pinnedTodoSurface) {
-          await this.retireBindingTodoUnlocked(currentBinding, event);
+          const startingText = this.buildActiveStartingRetirementText(starting);
+          await this.retireBindingTodoUnlocked(
+            currentBinding,
+            event,
+            startingText,
+            startingText ? { startingMode: true, fallbackOnEditFailure: false } : undefined,
+          );
         }
-        this.stateByBindingId.delete(currentBinding.id);
+        this.resetNavigatorSelectionPreservingDrafts(currentBinding.id, launches);
+        if (starting.length > 0) {
+          await this.context.host().deliver(
+            buildConfirmationIntent({
+              id: this.context.host().newIntentId("todos-starting"),
+              capabilityProfile: this.context.capabilityProfile,
+              createdAt: this.context.now(),
+              title: starting.length === 1 ? "Starting thread" : `Starting threads (${starting.length})`,
+              body: starting.map((entry) => `Starting thread: ${entry.title}`).join("\n"),
+            }),
+            currentBinding,
+            event,
+          );
+          return;
+        }
         await this.context.host().deliver(
           buildConfirmationIntent({
             id: this.context.host().newIntentId("todos-empty"),
@@ -354,7 +404,8 @@ export class MessagingTodoWorkflow {
       const nextState = {
         ...reconcileTodoNavigatorSelection(
           this.getNavigatorState(retired.id),
-          todos,
+          actionable,
+          this.startingTodoIds(retired.id),
         ),
         activeSubmode: undefined,
         activePendingIntentId: undefined,
@@ -364,7 +415,7 @@ export class MessagingTodoWorkflow {
       await this.renderNavigatorUnlocked({
         binding: retired,
         event,
-        todos,
+        todos: actionable,
         mergeMethods,
         state: nextState,
         automatic: false,
@@ -381,10 +432,14 @@ export class MessagingTodoWorkflow {
       await this.clearActivePendingIntent(latest.id);
       this.stateByBindingId.delete(latest.id);
       this.openCountByBindingId.delete(latest.id);
-      if (!latest.todoSurface && !latest.pinnedTodoSurface) {
-        return latest;
-      }
-      return await this.retireBindingTodoUnlocked(latest, event);
+      this.recentCompletedByBindingId.delete(latest.id);
+      this.launchesByBindingId.delete(latest.id);
+      const retired = latest.todoSurface || latest.pinnedTodoSurface
+        ? await this.retireBindingTodoUnlocked(latest, event)
+        : latest;
+      await this.flushPendingUnpinsUnlocked(retired, event);
+      this.pendingUnpinsByBindingId.delete(latest.id);
+      return retired;
     });
   }
 
@@ -464,6 +519,10 @@ export class MessagingTodoWorkflow {
       await this.handleFullAccessCallback(binding, event, actionId);
       return;
     }
+    if (actionId === "todo:reconcile:start_thread") {
+      await this.handleReconcileStartCallback(binding, event);
+      return;
+    }
     if (actionId.startsWith("todo:dispatch:")) {
       await this.handleDispatchCallback(binding, event, actionId);
       return;
@@ -478,23 +537,56 @@ export class MessagingTodoWorkflow {
       const currentBinding = await this.context.store.getBinding(binding.id);
       if (!currentBinding || currentBinding.revokedAt) {
         await this.clearActivePendingIntent(binding.id);
-        this.stateByBindingId.delete(binding.id);
-        this.openCountByBindingId.delete(binding.id);
+        this.clearRevokedBindingState(binding.id);
         return;
       }
-      const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
-      this.openCountByBindingId.set(currentBinding.id, todos.length);
-      if (todos.length === 0) {
+      await this.flushPendingUnpinsUnlocked(currentBinding, options.event);
+      let todos: ThreadTodo[];
+      let mergeMethods: ThreadTodoMergeMethodPreferences | undefined;
+      try {
+        const listed = await this.listOpenTodosForBinding(currentBinding);
+        todos = listed.todos;
+        mergeMethods = listed.mergeMethods;
+        this.pruneCompletedLaunchStates(currentBinding.id, todos);
+      } catch (error) {
+        // When the card owner is temporarily unreachable after an uncertain
+        // start, still render any held `unknown`-outcome cards so the operator
+        // gets a `Check status` reconcile control instead of losing the card.
+        const unknownSnapshots = this.unknownLaunchSnapshots(currentBinding.id);
+        if (unknownSnapshots.length === 0) {
+          throw error;
+        }
+        todos = unknownSnapshots;
+        mergeMethods = undefined;
+      }
+      const launches = this.launchesByBindingId.get(currentBinding.id);
+      const actionable = filterActionableTodos(todos, launches);
+      const starting = startingLaunchesList(launches);
+      this.openCountByBindingId.set(currentBinding.id, actionable.length);
+      if (actionable.length === 0) {
         await this.clearActivePendingIntent(currentBinding.id);
-        this.stateByBindingId.delete(currentBinding.id);
+        this.resetNavigatorSelectionPreservingDrafts(currentBinding.id, launches);
+        if (starting.length === 0) {
+          this.recentCompletedByBindingId.delete(currentBinding.id);
+        }
         if (currentBinding.todoSurface || currentBinding.pinnedTodoSurface) {
-          await this.retireBindingTodoUnlocked(currentBinding, options.event);
+          const startingText = this.buildActiveStartingRetirementText(starting);
+          await this.retireBindingTodoUnlocked(
+            currentBinding,
+            options.event,
+            startingText,
+            startingText ? { startingMode: true, fallbackOnEditFailure: false } : undefined,
+          );
         }
         return;
       }
 
       const previousState = this.getNavigatorState(currentBinding.id);
-      const nextState = reconcileTodoNavigatorSelection(previousState, todos);
+      const nextState = reconcileTodoNavigatorSelection(
+        previousState,
+        actionable,
+        this.startingTodoIds(currentBinding.id),
+      );
       if (previousState.activePendingIntentId && !nextState.activePendingIntentId) {
         await this.clearActivePendingIntent(currentBinding.id);
       }
@@ -522,7 +614,7 @@ export class MessagingTodoWorkflow {
       await this.renderNavigatorUnlocked({
         binding: currentBinding,
         event: options.event,
-        todos,
+        todos: actionable,
         mergeMethods,
         state: nextState,
         automatic: options.automatic,
@@ -538,24 +630,42 @@ export class MessagingTodoWorkflow {
     await this.renderLock.run(binding.id, async () => {
       const currentBinding = (await this.context.store.getBinding(binding.id)) ?? binding;
       if (currentBinding.revokedAt) return;
+      await this.flushPendingUnpinsUnlocked(currentBinding, event);
       const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
-      this.openCountByBindingId.set(currentBinding.id, todos.length);
-      if (todos.length === 0) {
-        this.stateByBindingId.delete(currentBinding.id);
+      this.pruneCompletedLaunchStates(currentBinding.id, todos);
+      const launches = this.launchesByBindingId.get(currentBinding.id);
+      const actionable = filterActionableTodos(todos, launches);
+      const starting = startingLaunchesList(launches);
+      this.openCountByBindingId.set(currentBinding.id, actionable.length);
+      if (actionable.length === 0) {
+        this.resetNavigatorSelectionPreservingDrafts(currentBinding.id, launches);
         if (currentBinding.todoSurface || currentBinding.pinnedTodoSurface) {
-          await this.retireBindingTodoUnlocked(currentBinding, event);
+          const startingText = this.buildActiveStartingRetirementText(starting);
+          await this.retireBindingTodoUnlocked(
+            currentBinding,
+            event,
+            startingText,
+            startingText ? { startingMode: true, fallbackOnEditFailure: false } : undefined,
+          );
         }
-        await this.deliverStaleTodoNotice(currentBinding, event);
+        if (starting.length === 0) {
+          await this.deliverStaleTodoNotice(currentBinding, event);
+        }
         return;
       }
       await this.clearActivePendingIntent(currentBinding.id);
       const currentState = this.getNavigatorState(currentBinding.id);
       const callbackTodoId = readStringValue(event.value, "todoId");
+      const startingIds = this.startingTodoIds(currentBinding.id);
       let anchoredState = callbackTodoId
-        ? selectTodoInNavigator(currentState, todos, callbackTodoId)
-        : reconcileTodoNavigatorSelection(currentState, todos);
+        ? selectTodoInNavigator(currentState, actionable, callbackTodoId, startingIds)
+        : reconcileTodoNavigatorSelection(
+            currentState,
+            actionable,
+            startingIds,
+          );
       if (mode === "prev" || mode === "next") {
-        anchoredState = stepTodoNavigator(anchoredState, todos, mode);
+        anchoredState = stepTodoNavigator(anchoredState, actionable, mode, startingIds);
       } else {
         anchoredState = { ...anchoredState, activeSubmode: undefined };
       }
@@ -568,7 +678,7 @@ export class MessagingTodoWorkflow {
       await this.renderNavigatorUnlocked({
         binding: currentBinding,
         event,
-        todos,
+        todos: actionable,
         mergeMethods,
         state: anchoredState,
         automatic: false,
@@ -590,6 +700,9 @@ export class MessagingTodoWorkflow {
       return;
     }
     const callbackTodoId = readStringValue(event.value, "todoId");
+    if (callbackTodoId && this.getLaunchRecord(binding.id, callbackTodoId)?.status === "starting") {
+      return;
+    }
     const { todos } = await this.listOpenTodosForBinding(binding);
     const resolvedTarget = resolveTodoCallbackTarget(todos, callbackTodoId);
     if (resolvedTarget.stale) {
@@ -619,6 +732,7 @@ export class MessagingTodoWorkflow {
         status,
         ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
       });
+      this.deleteLaunchRecord(binding.id, todo.id);
       this.recordTodoAudit({
         binding,
         event,
@@ -644,6 +758,16 @@ export class MessagingTodoWorkflow {
     actionId: string,
   ): Promise<void> {
     const callbackTodoId = readStringValue(event.value, "todoId");
+    const activeLaunch = callbackTodoId
+      ? this.getLaunchRecord(binding.id, callbackTodoId)
+      : undefined;
+    if (activeLaunch?.status === "starting") {
+      return;
+    }
+    if (activeLaunch?.status === "unknown") {
+      await this.syncBindingNavigator(binding, { automatic: false, event });
+      return;
+    }
     const { todos } = await this.listOpenTodosForBinding(binding);
     const target = resolveTodoCallbackTarget(todos, callbackTodoId);
     if (target.stale || target.todo.action?.type !== "start_thread") {
@@ -695,9 +819,7 @@ export class MessagingTodoWorkflow {
       const baseConfig = this.startConfigFor(binding, todo);
       const summary = await this.destinationSummaryFor(binding, baseConfig);
       const startConfig = this.startConfigFor(binding, todo, summary);
-      const modelOption = summary?.launchpadOptions?.models?.find(
-        (candidate) => candidate.id === model,
-      );
+      const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], model);
       const efforts = reasoningEffortsForModel(summary?.launchpadOptions, modelOption);
       const nextEffort = startConfig.reasoningEffort
         && (efforts.length === 0 || efforts.includes(startConfig.reasoningEffort))
@@ -898,9 +1020,26 @@ export class MessagingTodoWorkflow {
     actionId: string,
   ): Promise<void> {
     const callbackTodoId = readStringValue(event.value, "todoId");
+    const activeLaunch = callbackTodoId
+      ? this.getLaunchRecord(binding.id, callbackTodoId)
+      : undefined;
+    if (activeLaunch?.status === "starting") {
+      return;
+    }
+    if (activeLaunch?.status === "unknown" && callbackTodoId) {
+      await this.handleReconcileStartCallback(binding, event, callbackTodoId);
+      return;
+    }
     const { todos } = await this.listOpenTodosForBinding(binding);
     const target = resolveTodoCallbackTarget(todos, callbackTodoId);
     if (target.stale || target.todo.action?.type !== "start_thread") {
+      if (target.stale && callbackTodoId) {
+        const existing = await this.findTodoAcrossStatuses(binding, callbackTodoId);
+        if (existing?.status === "done" && existing.startedThread) {
+          await this.exposeAlreadyStartedTodo(binding, event, existing);
+          return;
+        }
+      }
       await this.deliverStaleTodoNotice(binding, event);
       await this.syncBindingNavigator(binding, { automatic: false, event });
       return;
@@ -991,6 +1130,16 @@ export class MessagingTodoWorkflow {
     actionId: string,
   ): Promise<void> {
     const callbackTodoId = readStringValue(event.value, "todoId");
+    if (actionId === "todo:dispatch:start_thread" && callbackTodoId) {
+      const existingLaunch = this.getLaunchRecord(binding.id, callbackTodoId);
+      if (existingLaunch?.status === "starting") {
+        return;
+      }
+      if (existingLaunch?.status === "unknown") {
+        await this.handleReconcileStartCallback(binding, event, callbackTodoId);
+        return;
+      }
+    }
     const dispatchKey = callbackTodoId ? `${binding.id}:${callbackTodoId}` : undefined;
     if (dispatchKey && this.inFlightDispatches.has(dispatchKey)) {
       return;
@@ -998,10 +1147,17 @@ export class MessagingTodoWorkflow {
     if (dispatchKey) {
       this.inFlightDispatches.add(dispatchKey);
     }
+    let handedOffToBackground = false;
     try {
-      await this.handleDispatchCallbackGuarded(binding, event, actionId, callbackTodoId);
+      handedOffToBackground = await this.handleDispatchCallbackGuarded(
+        binding,
+        event,
+        actionId,
+        callbackTodoId,
+        dispatchKey,
+      );
     } finally {
-      if (dispatchKey) {
+      if (dispatchKey && !handedOffToBackground) {
         this.inFlightDispatches.delete(dispatchKey);
       }
     }
@@ -1012,26 +1168,34 @@ export class MessagingTodoWorkflow {
     event: MessagingInboundCallbackEvent,
     actionId: string,
     callbackTodoId: string | undefined,
-  ): Promise<void> {
+    dispatchKey: string | undefined,
+  ): Promise<boolean> {
     const { todos } = await this.listOpenTodosForBinding(binding);
     const target = resolveTodoCallbackTarget(todos, callbackTodoId);
     if (target.stale) {
+      if (actionId === "todo:dispatch:start_thread" && callbackTodoId) {
+        const existing = await this.findTodoAcrossStatuses(binding, callbackTodoId);
+        if (existing?.status === "done" && existing.startedThread) {
+          await this.exposeAlreadyStartedTodo(binding, event, existing);
+          return false;
+        }
+      }
       await this.deliverStaleTodoNotice(binding, event);
       await this.syncBindingNavigator(binding, { automatic: false, event });
-      return;
+      return false;
     }
     const { todo } = target;
     const action = todo.action;
     if (!action) {
       await this.deliverStaleTodoNotice(binding, event);
       await this.syncBindingNavigator(binding, { automatic: false, event });
-      return;
+      return false;
     }
     const expectedType = actionId.slice("todo:dispatch:".length);
     if (action.type !== expectedType) {
       await this.deliverStaleTodoNotice(binding, event);
       await this.syncBindingNavigator(binding, { automatic: false, event });
-      return;
+      return false;
     }
     const blocking = threadTodoBlockingItems(todo);
     if (blocking.length > 0) {
@@ -1042,7 +1206,7 @@ export class MessagingTodoWorkflow {
           blocking.length === 1 ? "item remains" : "items remain"
         } unchecked.`,
       );
-      return;
+      return false;
     }
 
     if (action.type === "start_review") {
@@ -1058,7 +1222,7 @@ export class MessagingTodoWorkflow {
         event,
         action.pullRequest ? { pullRequest: action.pullRequest } : undefined,
       );
-      return;
+      return false;
     }
 
     if (!this.context.backend.runThreadTodoAction) {
@@ -1067,7 +1231,7 @@ export class MessagingTodoWorkflow {
         event,
         "Running thread to-do actions is not available on this runtime.",
       );
-      return;
+      return false;
     }
 
     const federationTarget = federationTargetForBinding(binding);
@@ -1082,10 +1246,10 @@ export class MessagingTodoWorkflow {
           "todo:dispatch:send_message:remote-instance",
         ))
       ) {
-        return;
+        return false;
       }
       await this.executeSimpleDispatch(binding, event, todo, actionId, remoteTarget);
-      return;
+      return false;
     }
 
     if (
@@ -1093,21 +1257,21 @@ export class MessagingTodoWorkflow {
       || action.type === "add_forge_hands_off_rule"
     ) {
       await this.executeSimpleDispatch(binding, event, todo, actionId, remoteTarget);
-      return;
+      return false;
     }
 
     if (action.type !== "start_thread") {
-      return;
+      return false;
     }
 
-    // start_thread dispatch
+    // start_thread dispatch admission (fast checks before claiming launch)
     const baseConfig = this.startConfigFor(binding, todo);
     const destinationSummary = await this.destinationSummaryFor(binding, baseConfig);
     const startConfig = this.startConfigFor(binding, todo, destinationSummary);
     if (startConfig.accessRefusedMessage) {
       await this.deliverTodoActionError(binding, event, startConfig.accessRefusedMessage);
       await this.syncBindingNavigator(binding, { automatic: false, event });
-      return;
+      return false;
     }
     if (
       !startConfig.targetIsLocal
@@ -1118,7 +1282,7 @@ export class MessagingTodoWorkflow {
         "todo:dispatch:start_thread:remote-instance",
       ))
     ) {
-      return;
+      return false;
     }
 
     if (startConfig.executionMode === "full-access") {
@@ -1129,7 +1293,7 @@ export class MessagingTodoWorkflow {
           "todo:dispatch:start_thread:full-access",
         ))
       ) {
-        return;
+        return false;
       }
       const controls = await this.context.host().resolveFullAccessControls();
       if (!controls.allowEscalation) {
@@ -1142,7 +1306,7 @@ export class MessagingTodoWorkflow {
           event,
           "Starting a Full Access thread from messaging is disabled in Settings.",
         );
-        return;
+        return false;
       }
       const draft = this.getNavigatorState(binding.id).draftsByTodoId[todo.id];
       const confirmedBySameActor = Boolean(
@@ -1166,7 +1330,7 @@ export class MessagingTodoWorkflow {
               createdAt: this.context.now(),
             }),
         );
-        return;
+        return false;
       }
       if (draft?.fullAccessConfirmedAt) {
         // Consume one-shot confirmation before starting the dispatch attempt so
@@ -1181,115 +1345,552 @@ export class MessagingTodoWorkflow {
       }
     }
 
+    const draftExecutionMode = this.getNavigatorState(binding.id).draftsByTodoId[todo.id]?.executionMode;
+    const operationId = `thread-todo:${todo.id}:${randomUUID()}`;
+    this.setLaunchRecord(binding.id, {
+      todoId: todo.id,
+      title: todo.title,
+      status: "starting",
+      operationId,
+      startedAt: this.context.now(),
+      actorId: event.actor.platformUserId,
+    });
+    this.openCountByBindingId.delete(binding.id);
+
+    // Immediately acknowledge in the visible navigator BEFORE slow worktree /
+    // environment / provider startup: strip consumed card's launch buttons,
+    // advance to the next pending card if any remain, or unpin & retire the
+    // owned navigator if pending actionable count reached zero.
+    let feedbackActive: boolean;
     try {
-      const draftExecutionMode = this.getNavigatorState(binding.id).draftsByTodoId[todo.id]?.executionMode;
-      let accessUpdated = false;
-      if (
-        draftExecutionMode !== undefined
-        && (action.executionMode !== startConfig.executionMode || action.nativeAccessMode !== undefined)
-        && this.context.backend.setThreadTodoAccess
-      ) {
-        await this.context.backend.setThreadTodoAccess({
-          id: todo.id,
-          executionMode: startConfig.executionMode,
-          ...(remoteTarget ? { federationTarget: remoteTarget } : {}),
-        });
-        accessUpdated = true;
-      }
-      const seenExecutionMode = accessUpdated
-        ? startConfig.executionMode
-        : threadTodoSeenExecutionMode(action);
-      const seenNativeAccessMode = accessUpdated
-        ? "none"
-        : threadTodoSeenNativeAccessMode(action);
-      const mutation = await this.context.backend.runThreadTodoAction({
-        id: todo.id,
-        ...(remoteTarget ? { federationTarget: remoteTarget } : {}),
-        modelSettings: {
-          backend: startConfig.backend,
-          ...(startConfig.model ? { model: startConfig.model } : {}),
-          ...(startConfig.reasoningEffort
-            ? { reasoningEffort: startConfig.reasoningEffort }
-            : {}),
-        },
-        workMode: startConfig.workMode,
-        ...(!startConfig.placementLocked ? { placement: startConfig.placement } : {}),
-        ...(startConfig.speed ? { speed: startConfig.speed } : {}),
-        ...(startConfig.otherMachine && startConfig.startOnInstanceId
-          ? { startOnInstanceId: startConfig.startOnInstanceId }
-          : {}),
-        seenExecutionMode,
-        seenNativeAccessMode,
+      feedbackActive = await this.presentImmediateStartFeedback({
+        binding,
+        event,
+        startedTodo: todo,
       });
+    } catch (error) {
+      this.deleteLaunchRecord(binding.id, todo.id);
+      this.openCountByBindingId.delete(binding.id);
+      throw error;
+    }
+    if (!feedbackActive) {
+      this.deleteLaunchRecord(binding.id, todo.id);
+      this.openCountByBindingId.delete(binding.id);
+      return false;
+    }
+
+    // Release callback ingress immediately so the user can inspect or start
+    // the next pending card without waiting on worktree/environment creation.
+    const launchPromise = this.runStartThreadLaunchInBackground({
+      action,
+      actionId,
+      binding,
+      dispatchKey,
+      draftExecutionMode,
+      event,
+      operationId,
+      remoteTarget,
+      startConfig,
+      todo,
+    })
+      .catch((error) => {
+        this.context.logger.debug?.("messaging todo background start_thread failed", {
+          bindingId: binding.id,
+          error: error instanceof Error ? error.message : String(error),
+          threadId: binding.threadId,
+          todoId: todo.id,
+        });
+      })
+      .finally(() => {
+        this.inFlightLaunchPromises.delete(launchPromise);
+      });
+    this.inFlightLaunchPromises.add(launchPromise);
+    return true;
+  }
+
+  private async presentImmediateStartFeedback(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundCallbackEvent;
+    startedTodo: ThreadTodo;
+  }): Promise<boolean> {
+    const { binding, event, startedTodo } = params;
+    return await this.renderLock.run(binding.id, async () => {
+      const latestBinding = await this.context.store.getBinding(binding.id);
+      if (latestBinding?.revokedAt) {
+        await this.clearActivePendingIntent(binding.id);
+        this.clearRevokedBindingState(binding.id);
+        return false;
+      }
+      const currentBinding = latestBinding ?? binding;
+      if (currentBinding.revokedAt) {
+        await this.clearActivePendingIntent(currentBinding.id);
+        this.clearRevokedBindingState(currentBinding.id);
+        return false;
+      }
+      await this.flushPendingUnpinsUnlocked(currentBinding, event);
+      const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
+      this.pruneCompletedLaunchStates(currentBinding.id, todos);
+      const launches = this.launchesByBindingId.get(currentBinding.id);
+      const actionable = filterActionableTodos(todos, launches);
+      const starting = startingLaunchesList(launches);
+      this.openCountByBindingId.set(currentBinding.id, actionable.length);
+
+      if (actionable.length === 0) {
+        const startingText = buildTodoStartingText({
+          startedTitle: startedTodo.title,
+          otherStartingTitles: starting
+            .filter((entry) => entry.todoId !== startedTodo.id)
+            .map((entry) => entry.title),
+        });
+        this.resetNavigatorSelectionPreservingDrafts(currentBinding.id, launches);
+        const retired = await this.retireBindingTodoUnlocked(currentBinding, event, startingText, {
+          startingMode: true,
+        });
+        if (retired.revokedAt || (await this.isBindingRevoked(currentBinding.id))) {
+          this.clearRevokedBindingState(currentBinding.id);
+          return false;
+        }
+        return true;
+      }
+
+      await this.clearActivePendingIntent(currentBinding.id);
+      const nextState: MessagingTodoNavigatorState = {
+        ...reconcileTodoNavigatorSelection(
+          this.getNavigatorState(currentBinding.id),
+          actionable,
+          this.startingTodoIds(currentBinding.id),
+        ),
+        activeSubmode: undefined,
+        activePendingIntentId: undefined,
+        lastRenderedFingerprint: undefined,
+      };
+      this.stateByBindingId.set(currentBinding.id, nextState);
+      const rendered = await this.renderNavigatorUnlocked({
+        binding: currentBinding,
+        event,
+        todos: actionable,
+        mergeMethods,
+        state: nextState,
+        automatic: false,
+        justStartedTodoId: startedTodo.id,
+        justStartedTitle: startedTodo.title,
+      });
+      if (rendered.revokedAt || (await this.isBindingRevoked(currentBinding.id))) {
+        this.clearRevokedBindingState(currentBinding.id);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private async runStartThreadLaunchInBackground(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundCallbackEvent;
+    todo: ThreadTodo;
+    action: Extract<NonNullable<ThreadTodo["action"]>, { type: "start_thread" }>;
+    actionId: string;
+    startConfig: MessagingResolvedTodoStartConfig;
+    draftExecutionMode: ThreadExecutionMode | undefined;
+    remoteTarget: Extract<FederationTarget, { scope: "remote" }> | undefined;
+    operationId: string;
+    dispatchKey: string | undefined;
+  }): Promise<void> {
+    const {
+      binding,
+      event,
+      todo,
+      action,
+      actionId,
+      startConfig,
+      draftExecutionMode,
+      remoteTarget,
+      operationId,
+      dispatchKey,
+    } = params;
+    try {
+      let runActionInvoked = false;
+      let mutation: Awaited<ReturnType<NonNullable<MessagingBackendBridge["runThreadTodoAction"]>>>;
+      try {
+        let accessUpdated = false;
+        if (
+          draftExecutionMode !== undefined
+          && (action.executionMode !== startConfig.executionMode || action.nativeAccessMode !== undefined)
+          && this.context.backend.setThreadTodoAccess
+        ) {
+          await this.context.backend.setThreadTodoAccess({
+            id: todo.id,
+            executionMode: startConfig.executionMode,
+            ...(remoteTarget ? { federationTarget: remoteTarget } : {}),
+          });
+          accessUpdated = true;
+        }
+        const seenExecutionMode = accessUpdated
+          ? startConfig.executionMode
+          : threadTodoSeenExecutionMode(action);
+        const seenNativeAccessMode = accessUpdated
+          ? "none"
+          : threadTodoSeenNativeAccessMode(action);
+        runActionInvoked = true;
+        mutation = await this.context.backend.runThreadTodoAction!({
+          id: todo.id,
+          ...(remoteTarget ? { federationTarget: remoteTarget } : {}),
+          modelSettings: {
+            backend: startConfig.backend,
+            ...(startConfig.model ? { model: startConfig.model } : {}),
+            ...(startConfig.reasoningEffort
+              ? { reasoningEffort: startConfig.reasoningEffort }
+              : {}),
+          },
+          workMode: startConfig.workMode,
+          ...(!startConfig.placementLocked ? { placement: startConfig.placement } : {}),
+          ...(startConfig.speed ? { speed: startConfig.speed } : {}),
+          ...(startConfig.otherMachine && startConfig.startOnInstanceId
+            ? { startOnInstanceId: startConfig.startOnInstanceId }
+            : {}),
+          seenExecutionMode,
+          seenNativeAccessMode,
+        });
+      } catch (error) {
+        if (await this.isBindingRevoked(binding.id)) {
+          this.clearRevokedBindingState(binding.id);
+          return;
+        }
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        if (!runActionInvoked || isKnownPreLaunchFailureMessage(errorMessage)) {
+          this.setLaunchRecord(binding.id, {
+            todoId: todo.id,
+            title: todo.title,
+            status: "failed",
+            operationId,
+            startedAt: this.context.now(),
+            actorId: event.actor.platformUserId,
+            error: errorMessage,
+          });
+          this.openCountByBindingId.delete(binding.id);
+          await this.safeDeliverTodoActionError(binding, event, errorMessage);
+          await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+          return;
+        }
+
+        // Transport/RPC/runtime error after runThreadTodoAction was invoked:
+        // outcome is unknown, so reconcile against owner state before allowing retry.
+        await this.reconcileUnknownStartOutcome({
+          actionId,
+          actionTitle: action.title,
+          binding,
+          errorMessage,
+          event,
+          operationId,
+          todo,
+        });
+        return;
+      }
+
+      if (await this.isBindingRevoked(binding.id)) {
+        this.clearRevokedBindingState(binding.id);
+        return;
+      }
 
       if (mutation.todo.error) {
-        await this.deliverTodoActionError(binding, event, mutation.todo.error);
+        this.setLaunchRecord(binding.id, {
+          todoId: todo.id,
+          title: todo.title,
+          status: "failed",
+          operationId,
+          startedAt: this.context.now(),
+          actorId: event.actor.platformUserId,
+          error: mutation.todo.error,
+        });
+        this.openCountByBindingId.delete(binding.id);
+        await this.safeDeliverTodoActionError(binding, event, mutation.todo.error);
+        await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+        return;
+      }
+
+      await this.completeStartedThreadLaunch({
+        actionId,
+        actionTitle: action.title,
+        binding,
+        completedTodo: mutation.todo,
+        event,
+        originalTodo: todo,
+      });
+    } finally {
+      if (dispatchKey) {
+        this.inFlightDispatches.delete(dispatchKey);
+      }
+    }
+  }
+
+  private async completeStartedThreadLaunch(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundEvent;
+    originalTodo: ThreadTodo;
+    completedTodo: ThreadTodo;
+    actionId: string;
+    actionTitle?: string;
+    confirmationTitlePrefix?: string;
+  }): Promise<void> {
+    const {
+      binding,
+      event,
+      originalTodo,
+      completedTodo,
+      actionId,
+      actionTitle,
+      confirmationTitlePrefix,
+    } = params;
+    const startedThread = completedTodo.startedThread;
+    this.deleteLaunchRecord(binding.id, originalTodo.id);
+    this.openCountByBindingId.delete(binding.id);
+    this.recordRecentCompleted(binding.id, {
+      todoId: originalTodo.id,
+      title: originalTodo.title,
+      ...(startedThread
+        ? { startedThreadLabel: `${startedThread.backend}:${startedThread.threadId}` }
+        : {}),
+      completedAt: this.context.now(),
+    });
+
+    let attachment: MessagingTodoChildAttachmentResult = { attached: false };
+    if (startedThread) {
+      const machines = await this.listMachineTargets(binding);
+      const localInstanceId = machines.find((machine) => machine.isLocal)?.instanceId;
+      attachment = await this.tryAutoAttachStartedThread(
+        binding,
+        event,
+        startedThread,
+        actionTitle ?? originalTodo.title,
+        localInstanceId,
+      );
+    }
+
+    this.recordTodoAudit({
+      binding,
+      event,
+      todo: originalTodo,
+      action: actionId,
+      summary: attachment.attached
+        ? `Dispatched to-do "${originalTodo.title}" and attached child ${attachment.conversationKind} "${attachment.conversationTitle ?? attachment.conversationId}"`
+        : `Dispatched to-do "${originalTodo.title}" (${completedTodo.result ?? "Started thread"})`,
+    });
+
+    const confirmationLines = [
+      completedTodo.result ?? "Started thread.",
+      ...(startedThread
+        ? [
+            `Thread: ${startedThread.backend}:${startedThread.threadId}${
+              startedThread.instanceLabel ? ` (${startedThread.instanceLabel})` : ""
+            }`,
+          ]
+        : []),
+      ...(attachment.attached
+        ? [
+            `Attached ${attachment.conversationKind}: ${
+              attachment.conversationTitle ?? attachment.conversationId
+            }`,
+          ]
+        : []),
+    ];
+
+    await this.context.host().deliver(
+      buildConfirmationIntent({
+        id: this.context.host().newIntentId("todo-dispatched"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        title: `${confirmationTitlePrefix ?? "Dispatched"}: ${originalTodo.title}`,
+        body: confirmationLines.join("\n"),
+      }),
+      binding,
+      event,
+    );
+    await this.safeSyncBindingNavigator(binding, { automatic: true, event });
+  }
+
+  private async reconcileUnknownStartOutcome(params: {
+    binding: MessagingBindingRecord;
+    event: MessagingInboundEvent;
+    todo: ThreadTodo;
+    actionId: string;
+    actionTitle?: string;
+    operationId: string;
+    errorMessage: string;
+  }): Promise<void> {
+    const { binding, event, todo, actionId, actionTitle, operationId, errorMessage } = params;
+    const isAlreadyRunningConflict = isAlreadyRunningMessage(errorMessage);
+    if (!isAlreadyRunningConflict) {
+      const reconciled = await this.tryFindTodoAcrossStatuses(binding, todo.id);
+      if (await this.isBindingRevoked(binding.id)) {
+        this.clearRevokedBindingState(binding.id);
+        return;
+      }
+      if (reconciled.ok && reconciled.todo) {
+        if (reconciled.todo.status === "done") {
+          if (reconciled.todo.startedThread) {
+            await this.completeStartedThreadLaunch({
+              actionId,
+              actionTitle,
+              binding,
+              completedTodo: reconciled.todo,
+              event,
+              originalTodo: todo,
+            });
+          } else {
+            this.deleteLaunchRecord(binding.id, todo.id);
+            this.openCountByBindingId.delete(binding.id);
+            await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+          }
+          return;
+        }
+        if (reconciled.todo.status === "dismissed") {
+          this.deleteLaunchRecord(binding.id, todo.id);
+          this.openCountByBindingId.delete(binding.id);
+          await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+          return;
+        }
+        if (reconciled.todo.status === "open" && reconciled.todo.error) {
+          this.setLaunchRecord(binding.id, {
+            todoId: todo.id,
+            title: todo.title,
+            status: "failed",
+            operationId,
+            startedAt: this.context.now(),
+            actorId: event.actor.platformUserId,
+            error: reconciled.todo.error,
+          });
+          this.openCountByBindingId.delete(binding.id);
+          await this.safeDeliverTodoActionError(binding, event, reconciled.todo.error);
+          await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+          return;
+        }
+      }
+    }
+
+    if (await this.isBindingRevoked(binding.id)) {
+      this.clearRevokedBindingState(binding.id);
+      return;
+    }
+
+    // Outcome could not be confirmed: hold card in `unknown` state requiring
+    // explicit reconciliation before any retry can launch another thread.
+    this.setLaunchRecord(binding.id, {
+      todoId: todo.id,
+      title: todo.title,
+      status: "unknown",
+      operationId,
+      startedAt: this.context.now(),
+      actorId: event.actor.platformUserId,
+      error: errorMessage,
+      todoSnapshot: todo,
+    });
+    this.openCountByBindingId.delete(binding.id);
+    await this.safeDeliverTodoActionError(
+      binding,
+      event,
+      `Could not confirm whether "${todo.title}" started (${errorMessage}). Use Check status before retrying.`,
+    );
+    await this.safeSyncBindingNavigator(binding, { automatic: false, event });
+  }
+
+  private async handleReconcileStartCallback(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+    explicitTodoId?: string,
+  ): Promise<void> {
+    const callbackTodoId = explicitTodoId ?? readStringValue(event.value, "todoId");
+    if (!callbackTodoId) {
+      await this.syncBindingNavigator(binding, { automatic: false, event });
+      return;
+    }
+    const dispatchKey = `${binding.id}:reconcile:${callbackTodoId}`;
+    if (this.inFlightDispatches.has(dispatchKey)) {
+      return;
+    }
+    this.inFlightDispatches.add(dispatchKey);
+    try {
+      const existingLaunch = this.getLaunchRecord(binding.id, callbackTodoId);
+      const reconciled = await this.tryFindTodoAcrossStatuses(binding, callbackTodoId);
+      if (!reconciled.ok) {
+        await this.deliverTodoActionError(
+          binding,
+          event,
+          `Could not reach the card owner to confirm status (${reconciled.error}). Try Check status again.`,
+        );
+        return;
+      }
+      const found = reconciled.todo;
+      if (!found) {
+        this.deleteLaunchRecord(binding.id, callbackTodoId);
+        this.openCountByBindingId.delete(binding.id);
+        await this.deliverStaleTodoNotice(binding, event);
+        await this.syncBindingNavigator(binding, { automatic: false, event });
+        return;
+      }
+      if (found.status === "done") {
+        if (found.startedThread) {
+          await this.exposeAlreadyStartedTodo(binding, event, found);
+        } else {
+          this.deleteLaunchRecord(binding.id, callbackTodoId);
+          this.openCountByBindingId.delete(binding.id);
+          await this.syncBindingNavigator(binding, { automatic: false, event });
+        }
+        return;
+      }
+      if (found.status === "dismissed") {
+        this.deleteLaunchRecord(binding.id, callbackTodoId);
+        this.openCountByBindingId.delete(binding.id);
+        await this.deliverStaleTodoNotice(binding, event);
         await this.syncBindingNavigator(binding, { automatic: false, event });
         return;
       }
 
-      const startedThread = mutation.todo.startedThread;
-      let attachment: MessagingTodoChildAttachmentResult = { attached: false };
-      if (startedThread) {
-        const machines = await this.listMachineTargets(binding);
-        const localInstanceId = machines.find((machine) => machine.isLocal)?.instanceId;
-        attachment = await this.tryAutoAttachStartedThread(
-          binding,
-          event,
-          startedThread,
-          action.title ?? todo.title,
-          localInstanceId,
-        );
-      }
-
-      this.recordTodoAudit({
-        binding,
-        event,
-        todo,
-        action: actionId,
-        summary: attachment.attached
-          ? `Dispatched to-do "${todo.title}" and attached child ${attachment.conversationKind} "${attachment.conversationTitle ?? attachment.conversationId}"`
-          : `Dispatched to-do "${todo.title}" (${mutation.todo.result ?? "Started thread"})`,
+      // Owner confirmed card is still open with no completed start.
+      this.setLaunchRecord(binding.id, {
+        todoId: found.id,
+        title: found.title,
+        status: "failed",
+        operationId: existingLaunch?.operationId ?? `thread-todo:${found.id}:${randomUUID()}`,
+        startedAt: existingLaunch?.startedAt ?? this.context.now(),
+        actorId: event.actor.platformUserId,
+        ...(found.error ? { error: found.error } : { reconciledOpen: true }),
       });
-
-      const confirmationLines = [
-        mutation.todo.result ?? "Started thread.",
-        ...(startedThread
-          ? [
-              `Thread: ${startedThread.backend}:${startedThread.threadId}${
-                startedThread.instanceLabel ? ` (${startedThread.instanceLabel})` : ""
-              }`,
-            ]
-          : []),
-        ...(attachment.attached
-          ? [
-              `Attached ${attachment.conversationKind}: ${
-                attachment.conversationTitle ?? attachment.conversationId
-              }`,
-            ]
-          : []),
-      ];
-
-      await this.context.host().deliver(
-        buildConfirmationIntent({
-          id: this.context.host().newIntentId("todo-dispatched"),
-          capabilityProfile: this.context.capabilityProfile,
-          createdAt: this.context.now(),
-          title: `Dispatched: ${todo.title}`,
-          body: confirmationLines.join("\n"),
-        }),
-        binding,
-        event,
-      );
+      this.openCountByBindingId.delete(binding.id);
       await this.syncBindingNavigator(binding, { automatic: false, event });
-    } catch (error) {
-      await this.deliverTodoActionError(
-        binding,
-        event,
-        error instanceof Error ? error.message : String(error),
-      );
-      await this.syncBindingNavigator(binding, { automatic: false, event });
+    } finally {
+      this.inFlightDispatches.delete(dispatchKey);
     }
+  }
+
+  private async exposeAlreadyStartedTodo(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    todo: ThreadTodo,
+  ): Promise<void> {
+    const startedThread = todo.startedThread;
+    this.deleteLaunchRecord(binding.id, todo.id);
+    this.openCountByBindingId.delete(binding.id);
+    const lines = [
+      todo.result ?? "This to-do already started a thread.",
+      ...(startedThread
+        ? [
+            `Thread: ${startedThread.backend}:${startedThread.threadId}${
+              startedThread.instanceLabel ? ` (${startedThread.instanceLabel})` : ""
+            }`,
+          ]
+        : []),
+    ];
+    await this.context.host().deliver(
+      buildConfirmationIntent({
+        id: this.context.host().newIntentId("todo-already-started"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        title: `Already started: ${todo.title}`,
+        body: lines.join("\n"),
+      }),
+      binding,
+      event,
+    );
+    await this.syncBindingNavigator(binding, { automatic: false, event });
   }
 
   private async executeSimpleDispatch(
@@ -1434,9 +2035,7 @@ export class MessagingTodoWorkflow {
   ): Promise<void> {
     const startConfig = this.startConfigFor(binding, todo);
     const summary = await this.destinationSummaryFor(binding, startConfig);
-    const modelOption = summary?.launchpadOptions?.models?.find(
-      (candidate) => candidate.id === startConfig.model,
-    );
+    const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], startConfig.model);
     const efforts = reasoningEffortsForModel(summary?.launchpadOptions, modelOption);
     const choices = efforts.length > 0 ? efforts : ["low", "medium", "high"];
     const currentEffort = displayedReasoningEffort(
@@ -1465,9 +2064,7 @@ export class MessagingTodoWorkflow {
     const baseConfig = this.startConfigFor(binding, todo);
     const summary = await this.destinationSummaryFor(binding, baseConfig);
     const startConfig = this.startConfigFor(binding, todo, summary);
-    const modelOption = summary?.launchpadOptions?.models?.find(
-      (candidate) => candidate.id === startConfig.model,
-    );
+    const modelOption = findModelOption(summary?.launchpadOptions?.models ?? [], startConfig.model);
     const speeds: CodexSpeed[] = codexSpeedOptions(
       modelOption,
       summary?.codexFastAllowed !== false,
@@ -1596,20 +2193,37 @@ export class MessagingTodoWorkflow {
     await this.renderLock.run(binding.id, async () => {
       const currentBinding = (await this.context.store.getBinding(binding.id)) ?? binding;
       if (currentBinding.revokedAt) return;
+      await this.flushPendingUnpinsUnlocked(currentBinding, event);
       await this.clearActivePendingIntent(currentBinding.id);
       const { todos, mergeMethods } = await this.listOpenTodosForBinding(currentBinding);
-      this.openCountByBindingId.set(currentBinding.id, todos.length);
-      if (todos.length === 0) {
-        this.stateByBindingId.delete(currentBinding.id);
+      this.pruneCompletedLaunchStates(currentBinding.id, todos);
+      const launches = this.launchesByBindingId.get(currentBinding.id);
+      const actionable = filterActionableTodos(todos, launches);
+      const starting = startingLaunchesList(launches);
+      this.openCountByBindingId.set(currentBinding.id, actionable.length);
+      if (actionable.length === 0) {
+        this.resetNavigatorSelectionPreservingDrafts(currentBinding.id, launches);
         if (currentBinding.todoSurface || currentBinding.pinnedTodoSurface) {
-          await this.retireBindingTodoUnlocked(currentBinding, event);
+          const startingText = this.buildActiveStartingRetirementText(starting);
+          await this.retireBindingTodoUnlocked(
+            currentBinding,
+            event,
+            startingText,
+            startingText ? { startingMode: true, fallbackOnEditFailure: false } : undefined,
+          );
         }
-        await this.deliverStaleTodoNotice(currentBinding, event);
+        if (starting.length === 0) {
+          await this.deliverStaleTodoNotice(currentBinding, event);
+        }
         return;
       }
-      if (!todos.some((todo) => todo.id === todoId)) {
+      if (!actionable.some((todo) => todo.id === todoId)) {
         const reconciled = {
-          ...reconcileTodoNavigatorSelection(this.getNavigatorState(currentBinding.id), todos),
+          ...reconcileTodoNavigatorSelection(
+            this.getNavigatorState(currentBinding.id),
+            actionable,
+            this.startingTodoIds(currentBinding.id),
+          ),
           activeSubmode: undefined,
           activePendingIntentId: undefined,
           lastRenderedFingerprint: undefined,
@@ -1619,7 +2233,7 @@ export class MessagingTodoWorkflow {
         await this.renderNavigatorUnlocked({
           binding: currentBinding,
           event,
-          todos,
+          todos: actionable,
           mergeMethods,
           state: reconciled,
           automatic: false,
@@ -1627,7 +2241,11 @@ export class MessagingTodoWorkflow {
         return;
       }
       const updated = updateTodoNavigatorDraft(
-        reconcileTodoNavigatorSelection(this.getNavigatorState(currentBinding.id), todos),
+        reconcileTodoNavigatorSelection(
+          this.getNavigatorState(currentBinding.id),
+          actionable,
+          this.startingTodoIds(currentBinding.id),
+        ),
         todoId,
         patch,
       );
@@ -1642,7 +2260,7 @@ export class MessagingTodoWorkflow {
       await this.renderNavigatorUnlocked({
         binding: currentBinding,
         event,
-        todos,
+        todos: actionable,
         mergeMethods,
         state: nextState,
         automatic: false,
@@ -1724,12 +2342,27 @@ export class MessagingTodoWorkflow {
     mergeMethods?: ThreadTodoMergeMethodPreferences;
     state: MessagingTodoNavigatorState;
     automatic: boolean;
+    justStartedTodoId?: string;
+    justStartedTitle?: string;
   }): Promise<MessagingBindingRecord> {
-    const { binding, event, todos, mergeMethods, state, automatic } = params;
+    const {
+      binding,
+      event,
+      todos,
+      mergeMethods,
+      state,
+      automatic,
+      justStartedTodoId,
+      justStartedTitle,
+    } = params;
     const todo = todos[state.selectedIndex] ?? todos[0];
     if (!todo) return binding;
 
     const draft = state.draftsByTodoId[todo.id];
+    const launches = this.launchesByBindingId.get(binding.id);
+    const launchState = launches?.get(todo.id);
+    const startingLaunches = startingLaunchesList(launches);
+    const recentCompleted = this.recentCompletedByBindingId.get(binding.id);
     const startConfig = todo.action?.type === "start_thread"
       ? this.startConfigFor(binding, todo)
       : undefined;
@@ -1757,6 +2390,11 @@ export class MessagingTodoWorkflow {
       index: state.selectedIndex,
       total: todos.length,
       draft,
+      launchState,
+      startingLaunches,
+      justStartedTodoId,
+      justStartedTitle,
+      recentCompleted,
       destinationBackendSummary,
       availableBackends,
       machineTargets,
@@ -1803,42 +2441,101 @@ export class MessagingTodoWorkflow {
       lastRenderedFingerprint: canEditInPlace ? updatedFingerprint : undefined,
     });
 
+    const replacedPinnedSurface =
+      currentBinding.pinnedTodoSurface
+      && result.surface.id !== currentBinding.pinnedTodoSurface.id
+        ? currentBinding.pinnedTodoSurface
+        : undefined;
+    if (replacedPinnedSurface) {
+      this.enqueuePendingUnpin(currentBinding.id, replacedPinnedSurface);
+    }
+
     const nextPinned = result.outcome === "pinned"
       ? result.surface
-      : currentBinding.pinnedTodoSurface;
+      : replacedPinnedSurface
+        ? undefined
+        : currentBinding.pinnedTodoSurface;
     const surfaceUnchanged =
       isDeepStrictEqual(currentBinding.todoSurface, result.surface)
       && isDeepStrictEqual(currentBinding.pinnedTodoSurface, nextPinned);
-    if (surfaceUnchanged) {
-      return currentBinding;
-    }
-
-    return await this.context.store.upsertBinding(
-      {
-        ...currentBinding,
-        pinnedTodoSurface: nextPinned,
-        todoSurface: result.surface,
-        updatedAt: this.context.now(),
-      },
-      {
-        expectedActiveBinding: currentBinding,
-        mergeActiveBinding: mergeUpdatedBindingTodoSurface,
-      },
-    );
+    const updatedBinding = surfaceUnchanged
+      ? currentBinding
+      : await this.context.store.upsertBinding(
+          {
+            ...currentBinding,
+            pinnedTodoSurface: nextPinned,
+            todoSurface: result.surface,
+            updatedAt: this.context.now(),
+          },
+          {
+            expectedActiveBinding: currentBinding,
+            mergeActiveBinding: mergeUpdatedBindingTodoSurface,
+          },
+        );
+    await this.flushPendingUnpinsUnlocked(updatedBinding, event);
+    return updatedBinding;
   }
 
   private async retireBindingTodoUnlocked(
     binding: MessagingBindingRecord,
     event?: MessagingInboundEvent,
     retiredText?: string,
+    options?: { startingMode?: boolean; fallbackOnEditFailure?: boolean },
   ): Promise<MessagingBindingRecord> {
     await this.clearActivePendingIntent(binding.id);
-    const todoSurface = binding.todoSurface ?? binding.pinnedTodoSurface;
-    if (!todoSurface) {
-      return binding;
-    }
+    const ownedTodoSurface = binding.todoSurface;
+    const ownedPinnedSurface = binding.pinnedTodoSurface;
+    const primarySurface = ownedTodoSurface ?? ownedPinnedSurface;
+    const canEditInPlace = this.context.capabilityProfile.text.supportsMessageEdit !== false;
 
-    if (this.context.capabilityProfile.text.supportsMessageEdit !== false) {
+    if (options?.startingMode) {
+      const startingText = retiredText ?? "Starting thread…";
+      let editedInPlace = false;
+      if (canEditInPlace && primarySurface) {
+        try {
+          const editResult = await this.context.host().deliver(
+            buildTodoStartingIntent({
+              id: this.context.host().newIntentId("todo-starting"),
+              binding,
+              createdAt: this.context.now(),
+              text: startingText,
+              mode: "update",
+              targetSurface: primarySurface,
+            }),
+            binding,
+            event,
+          );
+          editedInPlace = editResult.outcome !== "failed" && editResult.outcome !== "discarded";
+        } catch (error) {
+          this.context.logger.debug?.("messaging todo starting update failed", {
+            bindingId: binding.id,
+            error: error instanceof Error ? error.message : String(error),
+            threadId: binding.threadId,
+          });
+        }
+      }
+      if (!editedInPlace && options.fallbackOnEditFailure !== false) {
+        try {
+          await this.context.host().deliver(
+            buildTodoStartingIntent({
+              id: this.context.host().newIntentId("todo-starting"),
+              binding,
+              createdAt: this.context.now(),
+              text: startingText,
+              mode: "present",
+            }),
+            binding,
+            event,
+          );
+        } catch (error) {
+          this.context.logger.debug?.("messaging todo starting fallback delivery failed", {
+            bindingId: binding.id,
+            error: error instanceof Error ? error.message : String(error),
+            threadId: binding.threadId,
+          });
+        }
+      }
+    } else if (primarySurface && canEditInPlace) {
       try {
         await this.context.host().deliver(
           buildTodoRetiredIntent({
@@ -1846,6 +2543,7 @@ export class MessagingTodoWorkflow {
             binding,
             createdAt: this.context.now(),
             text: retiredText,
+            targetSurface: primarySurface,
           }),
           binding,
           event,
@@ -1859,31 +2557,35 @@ export class MessagingTodoWorkflow {
       }
     }
 
-    if (binding.pinnedTodoSurface) {
+    if (
+      canEditInPlace
+      && ownedPinnedSurface
+      && ownedTodoSurface
+      && ownedPinnedSurface.id !== ownedTodoSurface.id
+    ) {
       try {
         await this.context.host().deliver(
-          {
-            id: this.context.host().newIntentId("todo-unpin"),
-            kind: "dismiss",
-            bindingId: binding.id,
+          buildTodoRetiredIntent({
+            id: this.context.host().newIntentId("todo-retire"),
+            binding,
             createdAt: this.context.now(),
-            delivery: {
-              mode: "dismiss",
-              unpin: true,
-            },
-            reason: "todos_resolved",
-            targetSurface: binding.pinnedTodoSurface,
-          },
+            text: retiredText,
+            targetSurface: ownedPinnedSurface,
+          }),
           binding,
           event,
         );
-      } catch (error) {
-        this.context.logger.debug?.("messaging todo retirement unpin failed", {
-          bindingId: binding.id,
-          error: error instanceof Error ? error.message : String(error),
-          threadId: binding.threadId,
-        });
+      } catch {
+        // Best-effort markup strip on drifted pinned navigator surface.
       }
+    }
+
+    if (!primarySurface) {
+      return binding;
+    }
+
+    if (ownedPinnedSurface) {
+      await this.tryUnpinOwnedTodoSurface(binding, ownedPinnedSurface, event);
     }
 
     return await this.context.store.upsertBinding(
@@ -1898,6 +2600,295 @@ export class MessagingTodoWorkflow {
         mergeActiveBinding: mergeRetiredBindingTodo,
       },
     );
+  }
+
+  private async tryUnpinOwnedTodoSurface(
+    binding: MessagingBindingRecord,
+    surface: MessagingSurfaceRef,
+    event?: MessagingInboundEvent,
+  ): Promise<boolean> {
+    // Safety invariant: never unpin the binding's manager status surface.
+    if (binding.pinnedStatusSurface && binding.pinnedStatusSurface.id === surface.id) {
+      this.dequeuePendingUnpin(binding.id, surface.id);
+      return true;
+    }
+    try {
+      const result = await this.context.host().deliver(
+        {
+          id: this.context.host().newIntentId("todo-unpin"),
+          kind: "dismiss",
+          bindingId: binding.id,
+          createdAt: this.context.now(),
+          delivery: {
+            mode: "dismiss",
+            unpin: true,
+          },
+          reason: "todos_resolved",
+          targetSurface: surface,
+        },
+        binding,
+        event,
+      );
+      if (
+        result.outcome === "unpinned"
+        || result.outcome === "dismissed"
+        || result.outcome === "unsupported"
+        || isPermanentUnpinNotNeeded(result.errorMessage)
+      ) {
+        this.dequeuePendingUnpin(binding.id, surface.id);
+        return true;
+      }
+      this.enqueuePendingUnpin(binding.id, surface);
+      return false;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.context.logger.debug?.("messaging todo retirement unpin failed", {
+        bindingId: binding.id,
+        error: message,
+        threadId: binding.threadId,
+      });
+      if (isPermanentUnpinNotNeeded(message)) {
+        this.dequeuePendingUnpin(binding.id, surface.id);
+        return true;
+      }
+      this.enqueuePendingUnpin(binding.id, surface);
+      return false;
+    }
+  }
+
+  private enqueuePendingUnpin(bindingId: string, surface: MessagingSurfaceRef): void {
+    let pending = this.pendingUnpinsByBindingId.get(bindingId);
+    if (!pending) {
+      pending = new Map();
+      this.pendingUnpinsByBindingId.set(bindingId, pending);
+    }
+    pending.set(surface.id, surface);
+    // Keep retry buffer strictly bounded in memory.
+    while (pending.size > 4) {
+      const oldestKey = pending.keys().next().value;
+      if (oldestKey === undefined) break;
+      pending.delete(oldestKey);
+    }
+  }
+
+  private dequeuePendingUnpin(bindingId: string, surfaceId: string): void {
+    const pending = this.pendingUnpinsByBindingId.get(bindingId);
+    if (!pending) return;
+    pending.delete(surfaceId);
+    if (pending.size === 0) {
+      this.pendingUnpinsByBindingId.delete(bindingId);
+    }
+  }
+
+  private async flushPendingUnpinsUnlocked(
+    binding: MessagingBindingRecord,
+    event?: MessagingInboundEvent,
+  ): Promise<void> {
+    const pending = this.pendingUnpinsByBindingId.get(binding.id);
+    if (!pending || pending.size === 0) return;
+    const surfaces = [...pending.values()];
+    for (const surface of surfaces) {
+      // Never unpin the currently active navigator or manager status message!
+      if (
+        binding.pinnedTodoSurface?.id === surface.id
+        || binding.pinnedStatusSurface?.id === surface.id
+      ) {
+        this.dequeuePendingUnpin(binding.id, surface.id);
+        continue;
+      }
+      await this.tryUnpinOwnedTodoSurface(binding, surface, event);
+    }
+  }
+
+  private async findTodoAcrossStatuses(
+    binding: MessagingBindingRecord,
+    todoId: string,
+  ): Promise<ThreadTodo | undefined> {
+    const result = await this.tryFindTodoAcrossStatuses(binding, todoId);
+    return result.ok ? result.todo : undefined;
+  }
+
+  private async tryFindTodoAcrossStatuses(
+    binding: MessagingBindingRecord,
+    todoId: string,
+  ): Promise<{ ok: true; todo?: ThreadTodo } | { ok: false; error: string }> {
+    if (!this.context.backend.listThreadTodos) {
+      return { ok: true, todo: undefined };
+    }
+    try {
+      const federationTarget = federationTargetForBinding(binding);
+      const response = await this.context.backend.listThreadTodos({
+        backend: binding.backend,
+        threadId: binding.threadId,
+        status: "all",
+        ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
+      });
+      return {
+        ok: true,
+        todo: response.todos.find((todo) => todo.id === todoId),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private getLaunchRecord(
+    bindingId: string,
+    todoId: string,
+  ): MessagingTodoLaunchRecord | undefined {
+    return this.launchesByBindingId.get(bindingId)?.get(todoId);
+  }
+
+  private setLaunchRecord(
+    bindingId: string,
+    record: MessagingTodoLaunchRecord,
+  ): void {
+    let launches = this.launchesByBindingId.get(bindingId);
+    if (!launches) {
+      launches = new Map();
+      this.launchesByBindingId.set(bindingId, launches);
+    }
+    launches.set(record.todoId, record);
+  }
+
+  private deleteLaunchRecord(bindingId: string, todoId: string): void {
+    const launches = this.launchesByBindingId.get(bindingId);
+    if (!launches) return;
+    launches.delete(todoId);
+    if (launches.size === 0) {
+      this.launchesByBindingId.delete(bindingId);
+    }
+  }
+
+  private startingTodoIds(bindingId: string): ReadonlySet<string> | undefined {
+    const launches = this.launchesByBindingId.get(bindingId);
+    if (!launches || launches.size === 0) return undefined;
+    const ids = new Set<string>();
+    for (const [todoId, record] of launches) {
+      if (record.status === "starting") {
+        ids.add(todoId);
+      }
+    }
+    return ids.size > 0 ? ids : undefined;
+  }
+
+  private unknownLaunchSnapshots(bindingId: string): ThreadTodo[] {
+    const launches = this.launchesByBindingId.get(bindingId);
+    if (!launches || launches.size === 0) return [];
+    const snapshots: ThreadTodo[] = [];
+    for (const record of launches.values()) {
+      if (record.status === "unknown" && record.todoSnapshot) {
+        snapshots.push(record.todoSnapshot);
+      }
+    }
+    return snapshots;
+  }
+
+  private pruneCompletedLaunchStates(
+    bindingId: string,
+    openTodos: readonly ThreadTodo[],
+  ): void {
+    const launches = this.launchesByBindingId.get(bindingId);
+    if (!launches || launches.size === 0) return;
+    const openIds = new Set(openTodos.map((todo) => todo.id));
+    for (const [todoId, record] of launches) {
+      if (record.status !== "starting" && !openIds.has(todoId)) {
+        launches.delete(todoId);
+      }
+    }
+    if (launches.size === 0) {
+      this.launchesByBindingId.delete(bindingId);
+    }
+  }
+
+  private resetNavigatorSelectionPreservingDrafts(
+    bindingId: string,
+    launches?: ReadonlyMap<string, MessagingTodoLaunchRecord>,
+  ): void {
+    const startingIds = launches
+      ? new Set(
+          [...launches.values()]
+            .filter((record) => record.status === "starting")
+            .map((record) => record.todoId),
+        )
+      : undefined;
+    if (!startingIds || startingIds.size === 0) {
+      this.stateByBindingId.delete(bindingId);
+      return;
+    }
+    const existing = this.stateByBindingId.get(bindingId);
+    if (!existing) return;
+    this.stateByBindingId.set(
+      bindingId,
+      reconcileTodoNavigatorSelection(existing, [], startingIds),
+    );
+  }
+
+  private recordRecentCompleted(
+    bindingId: string,
+    summary: MessagingTodoCompletedLaunchSummary,
+  ): void {
+    const existing = this.recentCompletedByBindingId.get(bindingId) ?? [];
+    const next = [...existing.filter((entry) => entry.todoId !== summary.todoId), summary].slice(-2);
+    this.recentCompletedByBindingId.set(bindingId, next);
+  }
+
+  private clearRevokedBindingState(bindingId: string): void {
+    this.stateByBindingId.delete(bindingId);
+    this.openCountByBindingId.delete(bindingId);
+    this.recentCompletedByBindingId.delete(bindingId);
+    this.launchesByBindingId.delete(bindingId);
+    this.pendingUnpinsByBindingId.delete(bindingId);
+  }
+
+  private async isBindingRevoked(bindingId: string): Promise<boolean> {
+    const latest = await this.context.store.getBinding(bindingId);
+    return Boolean(latest?.revokedAt);
+  }
+
+  private buildActiveStartingRetirementText(
+    starting: readonly MessagingTodoLaunchRecord[],
+  ): string | undefined {
+    const primary = starting[0];
+    if (!primary) return undefined;
+    return buildTodoStartingText({
+      startedTitle: primary.title,
+      otherStartingTitles: starting.slice(1).map((entry) => entry.title),
+    });
+  }
+
+  private async safeDeliverTodoActionError(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    message: string,
+  ): Promise<void> {
+    try {
+      await this.deliverTodoActionError(binding, event, message);
+    } catch (error) {
+      this.context.logger.debug?.("messaging todo error delivery failed", {
+        bindingId: binding.id,
+        error: error instanceof Error ? error.message : String(error),
+        threadId: binding.threadId,
+      });
+    }
+  }
+
+  private async safeSyncBindingNavigator(
+    binding: MessagingBindingRecord,
+    options: { automatic: boolean; event?: MessagingInboundEvent },
+  ): Promise<void> {
+    try {
+      await this.syncBindingNavigator(binding, options);
+    } catch (error) {
+      this.context.logger.debug?.("messaging todo navigator sync failed", {
+        bindingId: binding.id,
+        error: error instanceof Error ? error.message : String(error),
+        threadId: binding.threadId,
+      });
+    }
   }
 
   private async listOpenTodosForBinding(binding: MessagingBindingRecord): Promise<{
@@ -2089,4 +3080,32 @@ export class MessagingTodoWorkflow {
       // Activity log is best-effort observability.
     }
   }
+}
+
+function isKnownPreLaunchFailureMessage(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("access changed after you saw it")
+    || lower.includes("unchecked")
+    || lower.includes("cannot be a sub-thread")
+    || lower.includes("no registered backend")
+    || lower.includes("model catalog is unavailable")
+    || lower.includes("not available on this")
+  );
+}
+
+function isAlreadyRunningMessage(message: string): boolean {
+  return message.toLowerCase().includes("already running");
+}
+
+function isPermanentUnpinNotNeeded(errorMessage: string | undefined): boolean {
+  if (!errorMessage) return false;
+  const lower = errorMessage.toLowerCase();
+  return (
+    lower.includes("message to unpin not found")
+    || lower.includes("message is not pinned")
+    || lower.includes("chat_not_modified")
+    || lower.includes("message_id_invalid")
+    || lower.includes("unknown message")
+  );
 }

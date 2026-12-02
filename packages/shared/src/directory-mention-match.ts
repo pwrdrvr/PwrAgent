@@ -1,4 +1,5 @@
 import type { NavigationDirectorySummary } from "./contracts/navigation";
+import { formatDirectoryDisplayLabel } from "./directory-navigation";
 import { abbreviateHomePath, isWindowsFilesystemPath } from "./path-display";
 
 type DirectoryMentionCandidate = Pick<NavigationDirectorySummary, "kind" | "label" | "path" | "latestUpdatedAt">;
@@ -20,7 +21,7 @@ export function rankDirectoryMentionMatches<T extends DirectoryMentionCandidate>
   const matches = directories.flatMap((directory) => {
     if (!isReferenceableDirectory(directory)) return [];
     if (!needle) return [{ directory, rank: 0 }];
-    const label = directory.label.toLowerCase();
+    const label = (formatDirectoryDisplayLabel(directory) ?? directory.label).toLowerCase();
     if (label === needle) return [{ directory, rank: 2 }];
     if (label.startsWith(needle)) return [{ directory, rank: 1 }];
     const path = directory.path.toLowerCase();

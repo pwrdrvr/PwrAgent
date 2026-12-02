@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { readFileSync, writeFileSync } from "node:fs";
+import fs, { readFileSync, statSync, writeFileSync } from "node:fs";
 import { StateDb } from "../state/state-db";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
-import { storageHistoryPolicy, setStorageHistoryPreference, claimStorageMaintenance, compactStorage, createTokenMiserGateSlice, eligibleStorageThreads, fenceStorageRetention, observeStorageArchive, readStorageMaintenance, STORAGE_GRACE_MS, STORAGE_INTERVAL_MS, STORAGE_MIN_BYTES, storageDetailSlices, storageMaintenanceDue, writeStorageMaintenance } from "../state/storage-maintenance";
+import { storageHistoryPolicy, setStorageHistoryPreference, claimStorageMaintenance, compactStorage, createTokenMiserGateSlice, eligibleStorageThreads, fenceStorageRetention, observeStorageArchive, planStorageCompaction, readStorageMaintenance, STORAGE_GRACE_MS, STORAGE_INTERVAL_MS, STORAGE_MIN_BYTES, storageDetailSlices, storageMaintenanceDue, writeStorageMaintenance } from "../state/storage-maintenance";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
@@ -17,6 +17,21 @@ it("admits only established, onboarded, large profiles once a day", () => {
   expect(storageMaintenanceDue({ ...input, attemptedAt: input.now - STORAGE_INTERVAL_MS + 1 })).toBe(false);
   expect(storageMaintenanceDue({ ...input, attemptedAt: input.now - STORAGE_INTERVAL_MS })).toBe(true);
   expect(storageMaintenanceDue({ ...input, attemptedAt: input.now + 1 })).toBe(false);
+});
+
+it("claims the rollout migration independently and stops admitting it after completion", () => {
+  const state = StateDb.open(":memory:");
+  try {
+    const now = STORAGE_INTERVAL_MS * 2;
+    const requested = { database: true, antigravityRollouts: true };
+    writeStorageMaintenance(state.raw, { attemptedAt: now, historyEnabled: false });
+    expect(claimStorageMaintenance(state.raw, now, requested)).toEqual({ database: false, antigravityRollouts: true });
+    expect(claimStorageMaintenance(state.raw, now, requested)).toBeUndefined();
+    writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), ownerPid: undefined, antigravityRolloutsCompacted: true });
+    expect(claimStorageMaintenance(state.raw, now + STORAGE_INTERVAL_MS, requested)).toEqual({ database: true, antigravityRollouts: false });
+  } finally {
+    state.close();
+  }
 });
 
 it("requires positive archived evidence and seven days, resetting on restore", () => {
@@ -188,7 +203,7 @@ it("budgets archive lifecycle, daily bookkeeping and row-sliced deletion separat
     });
     expectSqliteWriteBudget({ scenario: "storage-maintenance-archive-lifecycle", note: "Archive receipt, duplicate observation and restore; duplicate writes no pages", writes: lifecycle });
     const { writes: bookkeeping } = await measureSqliteWrites(() => {
-      expect(claimStorageMaintenance(state.raw, 100)).toBe(true);
+      expect(claimStorageMaintenance(state.raw, 100)).toBeDefined();
       writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), completedAt: 101 });
     });
     expectSqliteWriteBudget({ scenario: "storage-maintenance-daily-bookkeeping", note: "Daily admission and completion; no timer heartbeat", writes: bookkeeping });
@@ -207,14 +222,13 @@ it("budgets archive lifecycle, daily bookkeeping and row-sliced deletion separat
     expectSqliteWriteBudget({ scenario: "storage-maintenance-detail-slice", note: "128 synthetic 1 KiB objects plus retention fence, one bounded transaction; WAL measured after explicit truncation", writes: { ...deletion, walBytes: wal.length } });
     expect(deletion.commits).toBe(1);
     state.raw.pragma("wal_checkpoint(TRUNCATE)");
-    let vacuumWal = Buffer.alloc(0);
-    const execute = state.raw.exec.bind(state.raw);
-    const spy = vi.spyOn(state.raw, "exec").mockImplementation((sql) => {
-      const result = execute(sql);
-      if (sql === "VACUUM") vacuumWal = readFileSync(fixture.dbPath + "-wal");
-      return result;
+    let reclaimWal = Buffer.alloc(0);
+    const pragma = state.raw.pragma.bind(state.raw);
+    const spy = vi.spyOn(state.raw, "pragma").mockImplementation((sql, options) => {
+      if (sql === "wal_checkpoint(TRUNCATE)") reclaimWal = readFileSync(fixture.dbPath + "-wal");
+      return pragma(sql, options);
     });
-    try { compactStorage(state.raw); } finally { spy.mockRestore(); }
+    try { await compactStorage(state.raw); } finally { spy.mockRestore(); }
     const measure = (bytes: Buffer) => {
       const pageSize = bytes.readUInt32BE(8);
       const pages = new Set<number>();
@@ -225,45 +239,7 @@ it("budgets archive lifecycle, daily bookkeeping and row-sliced deletion separat
       }
       return { frames, uniquePages: pages.size, commits, bytes: bytes.length };
     };
-    const measured = { deletion: measure(wal), vacuum: measure(vacuumWal) };
-    // v82's FTS mapping table/unique index and usage index add three VACUUM pages.
-    // openai_decision_versions, its primary-key index and its active-name index add three more.
-    // The compaction recovery guard table and its primary-key index add two more.
-    // Research adds eleven table/index pages and one additional schema page:
-    // twelve more VACUUM frames, with the same two commits and deletion budget.
-    // The focused item projection and its five indexes add six more pages.
-    // The research delivery projection and its two indexes, the three item indexes for versions,
-    // worker slots and worker threads, and the delivery-failure index add seven more.
-    // The Harness state and source-record indexes add two more VACUUM pages.
-    // Main's thread_agent_follow_up_guards table and primary-key index add two more.
-    // Each change separately budgeted 360 frames; their combined schema requires 362.
-    // The automatic wake guard, admission and review tables and admission-window index add four pages.
-    // The WITHOUT ROWID sub-agent dismissal table adds one VACUUM page.
-    // The six operator-request scope indexes add six VACUUM frames.
-    // The three pricing summary read indexes add three VACUUM frames.
-    // The v83 gate pricing indexes add two VACUUM pages, with the same commit count.
-    // v84's partial completion index adds one VACUUM page without adding a commit.
-    // The v85 pricing summary triggers add two VACUUM frames on the combined fixture.
-    // The v86 scheduled projection table, indexes and trigger SQL add nine frames.
-    // The automation backend-turn index adds one VACUUM page to this fixture.
-    // The partial PR watch retry and history indexes add one root page each.
-    // The To-dos membership index and legacy search schema add eight vacuum frames.
-    // The two sparse v87 subthread indexes add one root page each.
-    // v88's pruned automation costs table and two indexes add three VACUUM pages.
-    // The two app update notice tables add one root page each.
-    // The three transcript accounting indexes add one vacuum page each.
-    // The pending ACP compaction and v3 sub-agent lens indexes add one VACUUM page each.
-    // The ACP idle compaction baseline index adds one more VACUUM page.
-    // The thread and parent spend indexes add two VACUUM pages.
-    // The retained owner job lookup index adds one root page to VACUUM.
-    // The sidebar context-window index adds one root page to VACUUM.
-    // The open replay gate index adds one root page to VACUUM.
-    // The Factory admission table, primary key and active admission index add three root pages.
-    // The approval lookup, branch review table, primary key and two active review indexes add five.
-    // The publication and landing schema adds seven measured VACUUM frames.
-    // The standing grant/job tables and indexes add eight measured VACUUM frames.
-    // The active merge-hold lookup adds one root page.
-    // The Factory Autopilot runs and observe-ledger tables, primary keys and five indexes add nine measured VACUUM frames.
+    const measured = { deletion: measure(wal), reclamation: measure(reclaimWal) };
     const budgetPath = new URL("./fixtures/storage-maintenance-page-budgets.json", import.meta.url);
     if (process.env.UPDATE_SQLITE_WRITE_BUDGETS) writeFileSync(budgetPath, JSON.stringify(measured, null, 2) + "\n");
     expect(measured).toEqual(JSON.parse(readFileSync(budgetPath, "utf8")));
@@ -297,10 +273,10 @@ it("caps logical bytes within a slice, not only record count", () => {
 it("does not steal a living maintenance owner even after the daily interval", () => {
   const state = StateDb.open(":memory:");
   try {
-    expect(claimStorageMaintenance(state.raw, 0)).toBe(true);
-    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBe(false);
+    expect(claimStorageMaintenance(state.raw, 0)).toBeDefined();
+    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBeUndefined();
     writeStorageMaintenance(state.raw, { attemptedAt: 0, ownerPid: -1 });
-    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBe(true);
+    expect(claimStorageMaintenance(state.raw, 2 * STORAGE_INTERVAL_MS)).toBeDefined();
   } finally { state.close(); }
 });
 
@@ -357,7 +333,7 @@ it("budgets the independent initial expiry sweep", async () => {
 it("daily claim and completion preserve an unset history override", () => {
   const state = StateDb.open(":memory:");
   try {
-    expect(claimStorageMaintenance(state.raw, 100)).toBe(true);
+    expect(claimStorageMaintenance(state.raw, 100)).toBeDefined();
     writeStorageMaintenance(state.raw, { ...readStorageMaintenance(state.raw), completedAt: 101, ownerPid: undefined });
     const record = readStorageMaintenance(state.raw);
     expect(record.historyEnabled).toBeUndefined();
@@ -380,4 +356,138 @@ it("budgets explicit preference changes without writing repeated values", async 
     expect(storageHistoryPolicy(readStorageMaintenance(state.raw), true).historyEnabled).toBe(false);
     expectSqliteWriteBudget({ scenario: "storage-maintenance-explicit-preference", note: "Explicit on/off choices persist; duplicate choice does not write", writes });
   } finally { state.close(); removeTempStateDbDir(fixture.tempDir); }
+});
+
+it("does not rewrite a compact incremental profile", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const fixture = createTempStateDb("storage-no-reclaim-");
+  const state = StateDb.open(fixture.dbPath);
+  try {
+    state.raw.pragma("wal_autocheckpoint=0");
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    expect(state.raw.pragma("freelist_count", { simple: true })).toBe(0);
+    const execute = vi.spyOn(state.raw, "exec");
+    const pragma = vi.spyOn(state.raw, "pragma");
+    const { writes } = await measureSqliteWrites(() => compactStorage(state.raw));
+    expect(execute.mock.calls).toEqual([]);
+    expect(pragma.mock.calls.filter(([sql]) => sql.startsWith("wal_checkpoint"))).toEqual([]);
+    expect(readFileSync(fixture.dbPath + "-wal").length).toBe(0);
+    expectSqliteWriteBudget({ scenario: "storage-maintenance-no-reclaimable-pages", note: "Daily reclamation phase on an already compact database. No SQLite writes or checkpoint.", writes });
+  } finally {
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it("bounds incremental reclamation and keeps remaining free pages for later passes", async () => {
+  const fixture = createTempStateDb("storage-bounded-reclaim-");
+  const state = StateDb.open(fixture.dbPath);
+  const db = state.raw;
+  try {
+    db.pragma("wal_autocheckpoint=0");
+    db.exec("CREATE TABLE reclaim_fixture(id INTEGER PRIMARY KEY, payload BLOB)");
+    const insert = db.prepare("INSERT INTO reclaim_fixture VALUES (?, zeroblob(?))");
+    insert.run(1, 35 * 1024 * 1024);
+    insert.run(2, 16);
+    db.exec("DELETE FROM reclaim_fixture WHERE id = 1");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const pageCount = () => db.pragma("page_count", { simple: true }) as number;
+    const pageSize = db.pragma("page_size", { simple: true }) as number;
+    const pending = () => db.pragma("freelist_count", { simple: true }) as number;
+    const before = pageCount();
+    const freePages = pending();
+    const budgetPages = (32 * 1024 * 1024) / pageSize;
+
+    const execution = vi.spyOn(db, "pragma");
+    expect(await compactStorage(db)).toBe(pageCount() * pageSize);
+    expect(pending()).toBe(freePages - budgetPages);
+    expect(before - pageCount()).toBeGreaterThanOrEqual(budgetPages);
+    expect(execution.mock.calls.filter(([sql]) => sql.startsWith("incremental_vacuum(")))
+      .toEqual(Array.from({ length: 32 }, () => ["incremental_vacuum(" + 1024 * 1024 / pageSize + ")"]));
+    expect(readFileSync(fixture.dbPath + "-wal").length).toBe(0);
+    expect(db.prepare("SELECT id FROM reclaim_fixture").all()).toEqual([{ id: 2 }]);
+    await compactStorage(db);
+    expect(pending()).toBe(0);
+    expect(db.prepare("SELECT id FROM reclaim_fixture").all()).toEqual([{ id: 2 }]);
+  } finally {
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it.each([0, 1])("defers incremental reclamation when space runs low after %i slices", async (completedSlices) => {
+  const fixture = createTempStateDb("storage-reclaim-headroom-");
+  const state = StateDb.open(fixture.dbPath);
+  const db = state.raw;
+  const disk = fs.statfsSync(fixture.dbPath);
+  const space = vi.spyOn(fs, "statfsSync").mockImplementation(() => ({
+    ...disk, bavail: 1,
+  }));
+  try {
+    for (let slice = 0; slice < completedSlices; slice++) {
+      space.mockReturnValueOnce({ ...disk, bavail: disk.blocks });
+    }
+    db.pragma("wal_autocheckpoint=0");
+    db.exec("CREATE TABLE reclaim_fixture(payload BLOB); INSERT INTO reclaim_fixture VALUES (zeroblob(3145728)); DELETE FROM reclaim_fixture");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const freePages = () => db.pragma("freelist_count", { simple: true }) as number;
+    const before = freePages();
+    const execution = vi.spyOn(db, "pragma");
+
+    await expect(compactStorage(db)).rejects.toThrow(/free disk space/);
+    expect(execution.mock.calls.filter(([sql]) => sql.startsWith("incremental_vacuum("))).toHaveLength(completedSlices);
+    const pageSize = db.pragma("page_size", { simple: true }) as number;
+    expect(freePages()).toBe(before - completedSlices * (1024 * 1024 / pageSize));
+    expect(statSync(fixture.dbPath + "-wal").size).toBe(0);
+  } finally {
+    space.mockRestore();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it("retries the truncating checkpoint after the freelist was drained behind a reader", async () => {
+  const fixture = createTempStateDb("storage-checkpoint-retry-");
+  const state = StateDb.open(fixture.dbPath);
+  const db = state.raw;
+  const reader = StateDb.open(fixture.dbPath);
+  try {
+    db.pragma("wal_autocheckpoint=0");
+    db.pragma("busy_timeout=0");
+    db.exec("CREATE TABLE reclaim_fixture(payload BLOB); INSERT INTO reclaim_fixture VALUES (zeroblob(262144)); DELETE FROM reclaim_fixture");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    const onDisk = statSync(fixture.dbPath).size;
+    reader.raw.exec("BEGIN");
+    expect(reader.raw.prepare("SELECT COUNT(*) AS count FROM reclaim_fixture").get()).toEqual({ count: 0 });
+
+    await expect(compactStorage(db)).rejects.toThrow(/another database reader/);
+    expect(db.pragma("freelist_count", { simple: true })).toBe(0);
+    expect(statSync(fixture.dbPath).size).toBe(onDisk);
+    await expect(compactStorage(db)).rejects.toThrow(/another database reader/);
+
+    reader.raw.exec("ROLLBACK");
+    const reclaimedSize = await compactStorage(db);
+    expect(statSync(fixture.dbPath).size).toBe(reclaimedSize);
+    expect(reclaimedSize).toBeLessThan(onDisk);
+    expect(statSync(fixture.dbPath + "-wal").size).toBe(0);
+  } finally {
+    reader.close();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+  }
+});
+
+it.each([
+  { freePages: 16_383, pageCount: 100_000, expected: "skip" },
+  { freePages: 16_384, pageCount: 163_841, expected: "skip" },
+  { freePages: 16_384, pageCount: 163_840, expected: "legacy-rebuild" },
+])("gates a legacy rebuild with $freePages free of $pageCount pages", ({ freePages, pageCount, expected }) => {
+  const state = StateDb.open(":memory:");
+  try {
+    const results: Record<string, number> = {
+      freelist_count: freePages, auto_vacuum: 0, page_size: 4096, page_count: pageCount,
+    };
+    vi.spyOn(state.raw, "pragma").mockImplementation((sql) => results[sql]);
+    expect(planStorageCompaction(state.raw)).toBe(expected);
+  } finally { state.close(); }
 });

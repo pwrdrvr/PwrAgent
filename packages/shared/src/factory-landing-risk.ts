@@ -99,8 +99,17 @@ export function landingRisk(
     const kind = sensitiveKind(file.path);
     return kind ? [{ path: file.path, kind }] : [];
   });
-  const lines = change.additions + change.deletions;
-  const size = `${change.changedFiles} ${change.changedFiles === 1 ? "file" : "files"}, ${lines} ${lines === 1 ? "line" : "lines"}`;
+  const changedFiles = typeof change.changedFiles === "number" && Number.isFinite(change.changedFiles)
+    ? change.changedFiles
+    : change.files.length;
+  const additions = typeof change.additions === "number" && Number.isFinite(change.additions)
+    ? change.additions
+    : change.files.reduce((sum, file) => sum + (typeof file.additions === "number" && Number.isFinite(file.additions) ? file.additions : 0), 0);
+  const deletions = typeof change.deletions === "number" && Number.isFinite(change.deletions)
+    ? change.deletions
+    : change.files.reduce((sum, file) => sum + (typeof file.deletions === "number" && Number.isFinite(file.deletions) ? file.deletions : 0), 0);
+  const lines = additions + deletions;
+  const size = `${changedFiles} ${changedFiles === 1 ? "file" : "files"}, ${lines} ${lines === 1 ? "line" : "lines"}`;
 
   let impact: RiskPoints = 1;
   let impactReason = `${size}.`;
@@ -110,9 +119,9 @@ export function landingRisk(
   } else if (change.truncated) {
     impact = 3;
     impactReason = `${size}. GitHub listed more files than Factory read.`;
-  } else if (lines >= 400 || change.changedFiles >= 20) {
+  } else if (lines >= 400 || changedFiles >= 20) {
     impact = 3;
-  } else if (lines >= 80 || change.changedFiles >= 6) {
+  } else if (lines >= 80 || changedFiles >= 6) {
     impact = 2;
   }
 

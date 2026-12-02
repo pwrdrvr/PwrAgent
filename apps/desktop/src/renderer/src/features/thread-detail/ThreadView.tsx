@@ -1,5 +1,10 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import { ContinueAfterStatus } from "../thread-dependencies/ContinueAfterStatus";
+import { TurnRecoveryBanner } from "./TurnRecoveryBanner";
+import type {
+  AppServerThreadTurnRecoveryStatus,
+  ThreadTurnRecoveryAction,
+} from "@pwragent/shared/turn-recovery";
 import type { ModelRoutingNotification } from "./model-routing-activity";
 import {
   applyProtocolActivityNotice,
@@ -14,6 +19,7 @@ import {
 import { parseRemoteOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { threadTodoThreadKey } from "@pwragent/shared/contracts/thread-todos";
 import { StartupTiming } from "../composer/StartupTiming";
+import { ThreadStartupSteps } from "./ThreadStartupSteps";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
@@ -130,7 +136,7 @@ import {
   threadComposerScope,
   type ComposerSlotLineage,
 } from "./composer-slot";
-import { readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
+import { buildThreadOwnerKey, readRendererFederationLabel, readRendererFederationTarget } from "../../lib/federation-window";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
 import type {
@@ -359,7 +365,10 @@ function PendingThreadStartContent(props: {
         </article>
         <div className="transcript-panel transcript-panel--pending" role="status">
           <div className="launchpad-pending">
-            <p><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            <p className="launchpad-pending__timing"><StartupTiming submittedAt={creation.submittedAt} startedAt={creation.submittedAt} compact /></p>
+            {creation.stages?.length ? (
+              <ThreadStartupSteps stages={creation.stages} backend={creation.launchpad.backend} />
+            ) : null}
           </div>
         </div>
         {progress ? (
@@ -811,6 +820,8 @@ export type ThreadViewProps = {
   loadingMore: boolean;
   messageCount: number;
   autoCompaction?: ComposerProps["autoCompaction"];
+  turnRecovery?: AppServerThreadTurnRecoveryStatus;
+  onControlTurnRecovery?: (action: ThreadTurnRecoveryAction) => Promise<void>;
   contextWindow?: ThreadContextWindowState;
   pricing?: {
     compactions?: ThreadCompactionRecord[];
@@ -925,6 +936,7 @@ export type ThreadViewProps = {
    * that needs authorization, or that an operator turned off for every
    * thread, cannot be repaired from the panel itself.
    */
+  onOpenMcpImport?: () => void;
   /** Opens Settings → Plugins, at one connection's row when it is named. */
   onOpenPluginSettings?: (connectionId?: string) => void;
   /** The profile's Settings, for the Decisions tab's provider setup. */
@@ -1680,12 +1692,21 @@ export function ThreadView(props: ThreadViewProps) {
       }
     }
   };
+  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
+  const mcpOwnerInstanceId = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget.instanceId : undefined;
+  const mcpFederationTarget = useMemo<FederationRemoteTarget | undefined>(
+    () => mcpOwnerInstanceId === undefined ? undefined : { scope: "remote", instanceId: mcpOwnerInstanceId },
+    [mcpOwnerInstanceId],
+  );
+  const mcpThreadOwnerKey = selectedThread
+    ? buildThreadOwnerKey(selectedThread, mcpOwnerInstanceId)
+    : undefined;
   const [mcpInventoryRequest, setMcpInventoryRequest] =
-    useState<McpInventoryPanelRequest>();
+    useState<McpInventoryPanelRequest & { threadOwnerKey: string }>();
   const mcpInventoryRequestSequence = useRef(0);
   useEffect(() => {
     setMcpInventoryRequest(undefined);
-  }, [selectedThreadKey]);
+  }, [mcpThreadOwnerKey]);
   // MCP access is a per-thread execution setting, so it opens from the
   // composer's thread options the same way sandbox and approval do, and it
   // closes when the operator moves to another thread.
@@ -1756,7 +1777,8 @@ export function ThreadView(props: ThreadViewProps) {
       connectionsDockButtonRef.current?.focus();
     }
   }, [launchpadConnectionsDock]);
-  const [threadMcpAccessOpen, setThreadMcpAccessOpen] = useState(false);
+  const [threadMcpAccessKey, setThreadMcpAccessKey] = useState<string>();
+  const threadMcpAccessOpen = mcpThreadOwnerKey !== undefined && threadMcpAccessKey === mcpThreadOwnerKey;
   const [waitingHeadingThreadId, setWaitingHeadingThreadId] = useState<string>();
   // The Details tab's folder menu opens the composer's handoff dialog.
   const [workspaceHandoffRequest, setWorkspaceHandoffRequest] = useState<WorkspaceHandoffRequest>();
@@ -1774,8 +1796,6 @@ export function ThreadView(props: ThreadViewProps) {
   // have changed; re-reading then keeps the composer badge honest without
   // subscribing to every write.
   const threadMcpAccessSupported = supportsThreadMcpAccess(selectedThread?.federation);
-  const mcpOwnerTarget = selectedThread?.federation?.ref.target ?? props.activeFederationTarget;
-  const mcpFederationTarget = mcpOwnerTarget?.scope === "remote" ? mcpOwnerTarget : undefined;
   const threadMcpConnectionCount = useThreadMcpConnectionCount({
     backend: selectedThread?.source ?? "codex",
     desktopApi: props.desktopApi,
@@ -1786,15 +1806,15 @@ export function ThreadView(props: ThreadViewProps) {
   });
   useEffect(() => {
     setLaunchpadMcpAccessOpen(false);
-    setThreadMcpAccessOpen(false);
-  }, [selectedThreadKey]);
+    setThreadMcpAccessKey(undefined);
+  }, [mcpThreadOwnerKey]);
   const onOpenPluginSettings = props.onOpenPluginSettings;
   const openMcpConnectionSettings = useMemo(
     () =>
       onOpenPluginSettings
         ? (connectionId?: string) => {
             setLaunchpadMcpAccessOpen(false);
-            setThreadMcpAccessOpen(false);
+            setThreadMcpAccessKey(undefined);
             // A click handler's event is not a connection.
             onOpenPluginSettings(typeof connectionId === "string" ? connectionId : undefined);
           }
@@ -1803,13 +1823,17 @@ export function ThreadView(props: ThreadViewProps) {
   );
   const showMcpInventory = useCallback(
     (detail: McpInventoryPanelRequest["detail"]): void => {
+      if (!mcpThreadOwnerKey) {
+        return;
+      }
       mcpInventoryRequestSequence.current += 1;
       setMcpInventoryRequest({
         detail,
         requestId: mcpInventoryRequestSequence.current,
+        threadOwnerKey: mcpThreadOwnerKey,
       });
     },
-    [],
+    [mcpThreadOwnerKey],
   );
   const onSetThreadLock = props.onSetThreadLock;
   const lockThreadFromComposer = useMemo(
@@ -2217,6 +2241,10 @@ export function ThreadView(props: ThreadViewProps) {
     handleReplySubmissionSettled,
     handleAsyncQuestionsDismissedChange,
   } = useThreadQuestionReplies(props, setPendingRequestError);
+  const retryMcpSignIn = useEventCallback((threadOwnerKey: string) =>
+    threadOwnerKey === mcpThreadOwnerKey
+      ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
+      : Promise.resolve(false));
   const handleBeforeStartTurn = useEventCallback(async (signal?: AbortSignal) => {
     const drifted = await checkSelectedThreadBranchDrift("turn", signal);
     // An aborted check reports no drift. It must still prevent sending.
@@ -3084,7 +3112,7 @@ export function ThreadView(props: ThreadViewProps) {
   });
 
   const showLaunchpadMcpAccess = useCallback(() => setLaunchpadMcpAccessOpen(true), []);
-  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessOpen(true), []);
+  const showThreadMcpAccess = useCallback(() => setThreadMcpAccessKey(mcpThreadOwnerKey), [mcpThreadOwnerKey]);
 
   const launchpadBackend = composerLaunchpad
     ? props.backends.find(
@@ -3269,6 +3297,14 @@ export function ThreadView(props: ThreadViewProps) {
                 <p className="eyebrow">Preparing transcript</p>
                 <h3>Starting {composerLaunchpad.directoryLabel}</h3>
                 {props.pendingLaunchpadCreation ? <p><StartupTiming submittedAt={props.pendingLaunchpadCreation.submittedAt} startedAt={props.pendingLaunchpadCreation.startup?.startedAt} /></p> : null}
+                {props.pendingLaunchpadCreation?.startup?.stages?.length ? (
+                  <ThreadStartupSteps
+                    stages={props.pendingLaunchpadCreation.startup.stages}
+                    backend={composerLaunchpad.backend}
+                    ownerClockOffsetMs={props.pendingLaunchpadCreation.ownerClockOffsetMs}
+                    cancelling={props.pendingLaunchpadCreation.cancelling || props.pendingLaunchpadCreation.startup.phase === "cancelling"}
+                  />
+                ) : null}
                 {props.pendingLaunchpadCreation?.cancelError ? <p role="alert">{props.pendingLaunchpadCreation.cancelError}</p> : null}
                 {props.pendingLaunchpadCreation?.connectionLost ? <p role="status">Connection to owner interrupted. Startup status will resume when it reconnects. Cancellation must be confirmed by the owner.</p> : null}
                 <p>
@@ -3528,9 +3564,9 @@ export function ThreadView(props: ThreadViewProps) {
               todos={threadTodos.todos}
               view={threadTodos.view}
               threadRunning={Boolean(props.activeTurnId)}
-              onStartReview={startTodoReview}
-              reviewSetup={todoReviewSetup}
-              onDoHere={doTodoHere}
+              onStartReview={threadLock ? undefined : startTodoReview}
+              reviewSetup={threadLock ? undefined : todoReviewSetup}
+              onDoHere={threadLock ? undefined : doTodoHere}
               findOpen={props.findOpen}
               revealRequest={props.threadTodoRevealRequest}
               onFocusTranscript={() => {
@@ -3717,11 +3753,15 @@ export function ThreadView(props: ThreadViewProps) {
           ) : null}
 
           {mcpInventoryRequest
+            && mcpInventoryRequest.threadOwnerKey === mcpThreadOwnerKey
             && (selectedThread?.source === "codex"
               || selectedThread?.source === "claude") ? (
             <McpInventoryPanel
               desktopApi={props.desktopApi}
               onDismiss={() => setMcpInventoryRequest(undefined)}
+              key={mcpThreadOwnerKey}
+              onOpenImport={props.onOpenMcpImport}
+              onRetry={() => retryMcpSignIn(mcpInventoryRequest.threadOwnerKey)}
               request={mcpInventoryRequest}
               thread={selectedThread}
             />
@@ -3732,11 +3772,12 @@ export function ThreadView(props: ThreadViewProps) {
             && selectedThread
             && threadMcpAccessSupported ? (
             <ThreadMcpAccessPanel
+              key={`access:${mcpThreadOwnerKey}`}
               backend={selectedThread.source}
               desktopApi={props.desktopApi}
               threadId={selectedThread.id}
               federationTarget={mcpFederationTarget}
-              onDismiss={() => setThreadMcpAccessOpen(false)}
+              onDismiss={() => setThreadMcpAccessKey(undefined)}
               onOpenSettings={mcpFederationTarget ? undefined : openMcpConnectionSettings}
             />
           ) : null}
@@ -3826,11 +3867,11 @@ export function ThreadView(props: ThreadViewProps) {
             threadKey: threadTodos.threadKey,
             projectKey: threadTodos.projectKey,
             projectOwner: threadTodos.projectOwner,
-            onStartReview: startTodoReview,
-            reviewSetup: todoReviewSetup,
-            onDoHere: doTodoHere,
+            onStartReview: threadLock ? undefined : startTodoReview,
+            reviewSetup: threadLock ? undefined : todoReviewSetup,
+            onDoHere: threadLock ? undefined : doTodoHere,
             // The card's own answer path: start, steer or queue.
-            onAnswerQuestion: handleAnswerAsyncQuestions,
+            onAnswerQuestion: props.composerDisabled || threadLock ? undefined : handleAnswerAsyncQuestions,
             sentQuestionAnswers: threadSentAsyncQuestionAnswers,
             revealRequest: props.threadTodoRevealRequest,
           } : undefined,
@@ -3904,6 +3945,13 @@ export function ThreadView(props: ThreadViewProps) {
               /> : null}
               {selectedThread ? <ContinueAfterStatus thread={selectedThread} api={props.desktopApi} /> : null}
               {primaryContent}
+              {selectedThread && props.turnRecovery ? (
+                <TurnRecoveryBanner
+                  canControl={Boolean(props.onControlTurnRecovery)}
+                  status={props.turnRecovery}
+                  onAction={props.onControlTurnRecovery}
+                />
+              ) : null}
               {composerSlotElement}
               {threadLock ? (
                 <ThreadLockCard
@@ -4858,6 +4906,7 @@ function useThreadQuestionReplies(
     todo: ThreadTodo,
     options?: ThreadTodoResolveOptions,
   ) => {
+    if (selectedThread?.lock) return;
     const id = ++todoReviewRequestId.current;
     for (const [previousId, pending] of pendingReviewTodos.current) {
       if (threadTodoThreadKey(pending.todo) === threadTodoThreadKey(todo)) pendingReviewTodos.current.delete(previousId);
@@ -4875,6 +4924,14 @@ function useThreadQuestionReplies(
         : {}),
     });
   });
+  useEffect(() => {
+    if (!selectedThread?.lock) return;
+    setTodoReviewRequest((current) => (
+      current && current.threadId === selectedThread.id && current.backend === selectedThread.source
+        ? undefined
+        : current
+    ));
+  }, [selectedThread]);
   // The card whose review the composer's panel is setting up. The card
   // waits on the panel, and offers the panel's Start review in place of its
   // own while that button is enabled and on screen.
@@ -4926,7 +4983,7 @@ function useThreadQuestionReplies(
     const { prompt, reviewFix, ...resolveOptions } = options ?? {};
     const handoff = todo.action?.type === "start_thread" || todo.action?.type === "send_message" ? todo.action.prompt : undefined;
     const text = prompt ?? handoff;
-    if (!text || !selectedThread || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
+    if (!text || !selectedThread || selectedThread.lock || threadTodoThreadKey(todo) !== threadSummaryIdentityKey(selectedThread)) return false;
     try {
       const accepted = await handleAnswerAsyncQuestions(text, "queue", reviewFix);
       if (accepted && prompt === undefined) {

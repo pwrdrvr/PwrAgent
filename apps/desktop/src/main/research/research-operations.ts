@@ -31,6 +31,7 @@ import {
   getResearchHarnessService,
   getResearchService,
   listResearchMathosSwarms,
+  researchHarnessModelKeyStored,
   researchHarnessPlatformKeyStored,
   researchHarnessStatus,
 } from "./research-runtime";
@@ -177,7 +178,12 @@ export const localResearchOperations = {
 
   async harnessStatus(request: ResearchThread): Promise<ResearchHarnessStatus> {
     validateResearchThread(request);
-    return researchHarnessStatus(await harnessWorkspace(request), process.env, await researchHarnessPlatformKeyStored());
+    const [workspace, platformKeyStored, modelKeyStored] = await Promise.all([
+      harnessWorkspace(request),
+      researchHarnessPlatformKeyStored(),
+      researchHarnessModelKeyStored(),
+    ]);
+    return researchHarnessStatus(workspace, process.env, platformKeyStored, modelKeyStored);
   },
 
   async harnessCheck(request: ResearchThread): Promise<ResearchHarnessCheck> {

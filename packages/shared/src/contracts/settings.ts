@@ -11,6 +11,7 @@ import type {
 } from "../helper-models";
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
+import type { DesktopTurnRecoverySettings } from "../turn-recovery";
 import type {
   AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
@@ -18,6 +19,7 @@ import type {
 import type {
   DesktopProviderAutomationPolicyEntry,
   DesktopProviderAutomationStatus,
+  ProviderAutomationGlobalDefaultMode,
 } from "../provider-automation-policy";
 import type { ResearchHarnessConfig, ResearchHarnessSource, ResearchMathosConfig } from "../research-harness";
 import type {
@@ -26,10 +28,25 @@ import type {
 } from "../codex-model-providers";
 import type { ThreadTodoMergeMethod } from "./thread-todos";
 import type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+} from "../forge-hosts";
+import type {
   ForgeAgentToolAccess,
   ForgeAgentToolGroup,
   ForgeAgentToolRule,
 } from "./forge-agent-tools";
+import {
+  isApiKeySecretName,
+  type ApiKeyExpiresAtSource,
+  type ApiKeyFeatureId,
+  type ApiKeyProvider,
+  type ApiKeyRecord,
+  type ApiKeySecretName,
+  type DesktopApiKeySnapshotEntry,
+  type DesktopApiKeysSnapshot,
+} from "../api-keys";
 import {
   TOOL_OUTPUT_WARNING_INVOCATIONS,
   TOOL_OUTPUT_WARNING_PERCENT,
@@ -855,7 +872,9 @@ export type DesktopSettingsSecretName =
   /** Codex model provider API keys, one JSON object keyed by provider id. */
   | "codexModelProviderKeys"
   /** MathOS Platform API key. Only the owner's MathOS Platform client reads it, to sign in to the platform. */
-  | "mathosPlatformApiKey";
+  | "mathosPlatformApiKey"
+  /** Per-key encrypted vault slot (`apiKey:<id>`). Secret values live only in `state.db`. */
+  | ApiKeySecretName;
 
 /**
  * Predicate: does writing or clearing this secret affect the
@@ -875,6 +894,7 @@ export function isMessagingRuntimeSecret(
   name: DesktopSettingsSecretName,
 ): boolean {
   if (name.startsWith("telegramBotToken:")) return true;
+  if (isApiKeySecretName(name)) return false;
   switch (name) {
     case "telegramBotToken":
     case "discordBotToken":
@@ -918,6 +938,8 @@ export type DesktopOpenAIDecisionsSettings = {
   enabled?: boolean;
   organizationId?: string;
   projectId?: string;
+  /** Named API key id from `[[api_keys.keys]]`. */
+  apiKeyId?: string;
 };
 
 export type DesktopOpenAIDecisionsSettingsSnapshot = DesktopOpenAIDecisionsSettings & {
@@ -1058,6 +1080,11 @@ export type DesktopGeneralSettingsSnapshot = {
    * local PDF reference to the model.
    */
   pdfAnalysisEnabled: DesktopSettingsValue<boolean>;
+  /** Automatic recovery for rate-limited and transient-error agent turns. */
+  turnRecovery?: {
+    rateLimitAutoContinue: DesktopSettingsValue<boolean>;
+    transientErrorAutoRetry: DesktopSettingsValue<boolean>;
+  };
   developerMode: DesktopSettingsValue<boolean>;
   hotCpuProfilingEnabled: DesktopSettingsValue<boolean>;
   hotCpuProfilingStartDelayMs: DesktopSettingsValue<DesktopHotCpuProfileStartDelayMs>;
@@ -1344,6 +1371,12 @@ export type DesktopApplicationDiscoveryCandidate = {
   canOpenWorkspace: boolean;
 };
 
+export type {
+  DiscoveredForgeHost,
+  ForgeHostDiscoverySnapshot,
+  ForgeHostSelectionMode,
+};
+
 export type DesktopApplicationsSnapshot = {
   editors: DesktopApplicationDiscoveryCandidate[];
   terminals: DesktopApplicationDiscoveryCandidate[];
@@ -1355,6 +1388,8 @@ export type DesktopApplicationsSnapshot = {
      *  resting "off" rather than a failure for a forge it cannot use. */
     enabled: DesktopSettingsValue<boolean>;
     path: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGhDiscoverySnapshot;
   };
   glab?: {
@@ -1364,6 +1399,8 @@ export type DesktopApplicationsSnapshot = {
     /** Host the Settings connection check probes. Merge request reads
      *  themselves always follow the host in the thread's own remote. */
     host: DesktopSettingsValue<string>;
+    hostSelection?: DesktopSettingsValue<ForgeHostSelectionMode>;
+    allowedHosts?: DesktopSettingsValue<string[]>;
     discovery: DesktopGlabDiscoverySnapshot;
   };
   git: {
@@ -1539,6 +1576,8 @@ export type DesktopSettingsSnapshot = {
   fetchedAt: number;
   configPath: string;
   configError?: string;
+  /** Centralized provider-level named API key vault metadata. Never carries raw secrets. */
+  apiKeys?: DesktopApiKeysSnapshot;
   runtime: {
     tokenMiser?: {
       boundedCommandsSupported?: boolean;
@@ -1814,6 +1853,11 @@ export type DesktopSettingsSnapshot = {
      */
     autoCompaction?: DesktopAutoCompactionRule[];
     /**
+     * Global default agent dispatch policy saved in
+     * `[models] provider_automation_default`. Absent on older builds.
+     */
+    providerAutomationDefault?: DesktopSettingsValue<ProviderAutomationGlobalDefaultMode>;
+    /**
      * Per-provider automated invocation restriction policies saved in
      * `[[models.provider_automation_policies]]`, keyed by backend id.
      */
@@ -1845,6 +1889,8 @@ export type DesktopSettingsSnapshot = {
     claudeContextWindow?: DesktopSettingsValue<ClaudeContextWindowSetting>;
     /** Credential presence only. The API key stays in the owner process. */
     audioTranscriptionApiKey?: DesktopSettingsSecretState;
+    /** Named API key id bound to audio transcription (`[models] audio_transcription_api_key_id`). */
+    audioTranscriptionApiKeyId?: string;
     codex: {
       path: DesktopSettingsValue<string>;
       profile: DesktopSettingsValue<string>;
@@ -1873,13 +1919,13 @@ export type DesktopSettingsSnapshot = {
       cliPath: DesktopSettingsValue<string>;
       enabled: boolean;
       /**
-       * Whether the operator disabled Antigravity's automated-invocation
-       * restriction under an API-rate billing attestation (`[acp_agents.antigravity]`).
+       * Legacy billing-policy preference retained for config compatibility.
+       * It no longer restricts supported Antigravity harness invocations.
        */
       automationRestrictionDisabled?: boolean;
       /**
-       * Structured API-rate billing attestation persisted under
-       * `[acp_agents.antigravity.api_billing_attestation]`.
+       * Legacy API-rate billing attestation, retained for config compatibility.
+       * It is no longer required for supported Antigravity invocations.
        */
       apiBillingAttestation?: AntigravityApiBillingAttestation;
       /**
@@ -2024,6 +2070,7 @@ export type DesktopSettingsConfigPatch = {
     htmlPreviewRunScripts?: boolean;
     mcpGatewayEnabled?: boolean;
     pdfAnalysisEnabled?: boolean;
+    turnRecovery?: Partial<DesktopTurnRecoverySettings>;
     developerMode?: boolean;
     hotCpuProfilingEnabled?: boolean;
     hotCpuProfilingStartDelayMs?: DesktopHotCpuProfileStartDelayMs;
@@ -2067,7 +2114,11 @@ export type DesktopSettingsConfigPatch = {
     /** `null` removes the bridge: every `[research.harness]` key is deleted. */
     harness?: ResearchHarnessConfig | null;
     /** `[research.mathos]`; `null` deletes a key. The default origin is not written. */
-    mathos?: { team?: string | null; origin?: string | null };
+    mathos?: { team?: string | null; origin?: string | null; apiKeyId?: string | null };
+  };
+  /** Non-secret named API key vault metadata (`[[api_keys.keys]]`). Never holds secret values. */
+  apiKeys?: {
+    keys?: ApiKeyRecord[];
   };
   experimental?: {
     fullAccessRiskWarningDismissed?: boolean;
@@ -2089,6 +2140,8 @@ export type DesktopSettingsConfigPatch = {
     codexDefaultModeRequestUserInput?: boolean;
     codexSkillQuestionsWarningDismissed?: boolean;
     codexConfigWarningsDismissed?: string[];
+    /** Add one dismissal to the saved list at the write boundary. */
+    addCodexConfigWarningDismissal?: string;
     /** Legacy round-trip field; per-review runMode now selects the engine. */
     managedReview?: boolean;
   };
@@ -2247,6 +2300,8 @@ export type DesktopSettingsConfigPatch = {
     taskMonitorModels?: Record<string, DesktopTaskMonitorModelChoice>;
     /** Replaces every saved auto-compaction rule. An empty list keeps only the defaults. */
     autoCompaction?: DesktopAutoCompactionRule[];
+    /** Global default agent dispatch policy (`[models] provider_automation_default`). */
+    providerAutomationDefault?: ProviderAutomationGlobalDefaultMode;
     /** Replaces the saved per-provider automation policy table (`[[models.provider_automation_policies]]`). */
     providerAutomationPolicies?: Record<string, DesktopProviderAutomationPolicyEntry>;
     /** Replaces the whole decision model section. */
@@ -2254,6 +2309,8 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    /** Named API key id bound to audio transcription (`null` clears). */
+    audioTranscriptionApiKeyId?: string | null;
     claudeContextWindow?: ClaudeContextWindowSetting;
     codex?: {
       path?: string;
@@ -2330,11 +2387,15 @@ export type DesktopSettingsConfigPatch = {
     gh?: {
       enabled?: boolean;
       path?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     glab?: {
       enabled?: boolean;
       path?: string;
       host?: string;
+      hostSelection?: ForgeHostSelectionMode;
+      allowedHosts?: string[];
     };
     git?: {
       path?: string;
@@ -2472,8 +2533,90 @@ export type TestCodexModelProviderRequest = {
   provider: CodexModelProviderSettings;
   /** A key typed but not saved yet. Without it, the stored key is used. */
   apiKey?: string;
+  /** A named vault key id chosen in the draft before saving. */
+  apiKeyId?: string;
   /** False when the draft removes the saved key; test the resulting anonymous connection. */
   useStoredApiKey?: boolean;
+};
+
+export type CreateApiKeyRequest = {
+  provider: ApiKeyProvider;
+  name: string;
+  value: string;
+  note?: string;
+  organizationId?: string;
+  projectId?: string;
+  baseUrl?: string;
+  expiresAt?: string;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+  allowedFeatures: ApiKeyFeatureId[];
+  /**
+   * Optional targets to bind on creation. `force` replaces an existing binding
+   * (used when creating a key directly from a feature's `<ApiKeyPicker />`).
+   * Without `force`, only currently unbound features are auto-bound.
+   */
+  bindFeatures?: Array<{
+    feature: ApiKeyFeatureId;
+    targetId?: string;
+    force?: boolean;
+  }>;
+};
+
+export type UpdateApiKeyRequest = {
+  id: string;
+  name?: string;
+  note?: string | null;
+  organizationId?: string | null;
+  projectId?: string | null;
+  baseUrl?: string | null;
+  expiresAt?: string | null;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+  allowedFeatures?: ApiKeyFeatureId[];
+};
+
+export type RotateApiKeyRequest = {
+  id: string;
+  value: string;
+  expiresAt?: string | null;
+  expiresAtSource?: ApiKeyExpiresAtSource;
+};
+
+export type DeleteApiKeyRequest = {
+  id: string;
+};
+
+export type PromoteLegacyApiKeyRequest = {
+  feature: ApiKeyFeatureId;
+  /** Required when `feature === "codex_model_provider"`. */
+  targetId?: string;
+  name?: string;
+  note?: string;
+  expiresAt?: string;
+  allowedFeatures?: ApiKeyFeatureId[];
+};
+
+export type TestApiKeyRequest = {
+  /** Existing saved key id OR raw `value` pasted into the Add dialog. */
+  id?: string;
+  provider: ApiKeyProvider;
+  value?: string;
+  organizationId?: string;
+  projectId?: string;
+  baseUrl?: string;
+};
+
+export type TestApiKeyResponse = {
+  ok: boolean;
+  summary: string;
+  detail?: string;
+  detectedExpiresAt?: string;
+  detectedExpiresAtSource?: ApiKeyExpiresAtSource;
+  accountLabel?: string;
+};
+
+export type ApiKeyMutationResponse = {
+  key?: DesktopApiKeySnapshotEntry;
+  snapshot: DesktopSettingsSnapshot;
 };
 
 export type CreateDesktopCodexAuthProfileRequest = {
@@ -2654,7 +2797,8 @@ export type DesktopConfigDomainKey =
   | "worktrees"
   | "ui"
   | "integratedTerminal"
-  | "imageUploads";
+  | "imageUploads"
+  | "apiKeys";
 
 export type DesktopSettingsConfigUpdate = {
   version: number;

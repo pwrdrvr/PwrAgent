@@ -9,7 +9,7 @@ import { extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-tit
 import { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { LaunchpadCreationOperations, type LaunchpadCreationOperation } from "./launchpad-creation-operations";
-import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
+import type { LaunchpadCreationRequest, LaunchpadCreationResponse, ThreadStartupStageId } from "@pwragent/shared/contracts/agent";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getOwnerHostServices } from "../owner-host";
 import { beginUpdateBlockingWork } from "../app-update-admission";
@@ -112,6 +112,7 @@ import {
 } from "./thread-info-store";
 import { hasWorktreeRegistration, inspectRegisterableWorktree, sameRegisteredWorktree } from "./worktree-maintenance-registration";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
+import type { ThreadStartupStageChange } from "@pwragent/shared/thread-startup-stages";
 import { getMainLogger } from "../log";
 import {
   type ProviderDiscoveryPermit,
@@ -1761,6 +1762,11 @@ export class ThreadDirectoryService {
     uncommitted?: { rollback?: () => Promise<void> };
   }): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
+    const stage = (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => {
+      operation?.stage(id, change);
+      pending?.stage(id, change);
+    };
+    if (launchpad.workMode === "worktree") stage("worktree");
     const preparedWorkspace =
       await listingDiagnostics.trace("workflow", { query: "workspace-preparation" }, () => this.host().gitDirectoryService.prepareLaunchpadWorkspace(
         request.worktreeBase
@@ -1770,6 +1776,7 @@ export class ThreadDirectoryService {
     // Retain ownership before the next await/check: cancellation may have
     // overtaken preparation. Existing/local workspaces supply no rollback.
     if (operation) operation.workspaceRollback = preparedWorkspace.rollback;
+    stage("worktree", preparedWorkspace.workMode === "worktree" ? "end" : "skip");
     if (request.requiredWorkMode && preparedWorkspace.workMode !== request.requiredWorkMode) {
       // Refuse before a thread exists. A worktree request that falls back
       // would otherwise share the project checkout.
@@ -1868,6 +1875,7 @@ export class ThreadDirectoryService {
         env: this.host().codexEnvironmentCommandEnv,
         onSetupProgress: (event) => {
           pending?.setupProgress(event);
+          operation?.setupProgress(event);
           const progress = {
             directoryKey: request.codexEnvironmentSetupProgressKey ?? launchpad.directoryKey,
             ...event,
@@ -1903,6 +1911,7 @@ export class ThreadDirectoryService {
       if (!(error instanceof CodexEnvironmentStartupError)) {
         throw error;
       }
+      stage("setup", "fail");
       codexEnvironmentRuntime = error.runtime;
       codexEnvironmentStartupFailure = {
         message: error.message,
@@ -1912,6 +1921,7 @@ export class ThreadDirectoryService {
     }
     operation?.check();
     operation?.update({ phase: "creating" });
+    stage("provider");
     const launchpadAgent = request.agent ?? launchpad.agent;
     const launchpadPromptInput =
       request.input
@@ -1962,6 +1972,7 @@ export class ThreadDirectoryService {
         request.parentThreadInstanceId ?? launchpad.parentThreadInstanceId,
     }, pending ? {
       setupProgress: pending.setupProgress,
+      stage: pending.stage,
       land: (threadId) => pending.land(threadId, codexEnvironmentStartupFailure),
     } : undefined);
     if (uncommitted) uncommitted.rollback = undefined;

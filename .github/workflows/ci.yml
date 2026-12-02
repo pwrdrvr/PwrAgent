@@ -76,7 +76,7 @@ jobs:
       # Docs-only PRs skip Lint, so the instruction-size guard runs here,
       # where every PR and push passes through.
       - name: Checkout agent instructions
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 5
         with:
           # Non-cone patterns match at any depth, so this checks out every
@@ -92,7 +92,7 @@ jobs:
 
       - name: Classify changed files
         id: classify
-        uses: actions/github-script@v9
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const fullCi = (reason, planTests = false) => {
@@ -307,7 +307,7 @@ jobs:
     if: needs.changes.outputs.code_impacting == 'true' && needs.changes.outputs.deps_changed == 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
         with:
           sparse-checkout: |
@@ -345,7 +345,7 @@ jobs:
           && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')))
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -371,14 +371,14 @@ jobs:
       - name: Restore cached model request benchmark runtimes
         id: model-runtimes-cache
         if: steps.model-runtime-path.outcome == 'success'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ steps.model-runtime-path.outputs.directory }}
           key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16-1.5.20
 
       - name: Restore dependency-cruiser content cache
         if: steps.lint-toolchain.outcome == 'success'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .local/ci/depcruise-cache
           key: depcruise-v2-linux-x64-${{ hashFiles('.dependency-cruiser.cjs', 'tsconfig.base.json', 'pnpm-lock.yaml', 'patches/dependency-cruiser@18.7.0.patch') }}-${{ github.sha }}
@@ -469,7 +469,7 @@ jobs:
       && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -493,7 +493,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
@@ -531,7 +531,7 @@ jobs:
         lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_linux_lanes || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -695,7 +695,7 @@ jobs:
     if: needs.changes.outputs.code_impacting == 'true' && needs.changes.outputs.deps_changed == 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
         with:
           sparse-checkout: |
@@ -728,7 +728,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -760,7 +760,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -855,7 +855,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -934,7 +934,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -1008,7 +1008,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -1114,7 +1114,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -1240,7 +1240,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -1438,7 +1438,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
         with:
           sparse-checkout: |
@@ -1626,7 +1626,7 @@ jobs:
           mdutil -a -s
 
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         timeout-minutes: 10
 
       - name: Install Node.js and dependencies
@@ -1780,7 +1780,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
@@ -1925,7 +1925,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.code_impacting == 'true' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
       - name: Download compact slice reports
         uses: actions/download-artifact@v8
         with:
@@ -2040,14 +2040,14 @@ jobs:
       e2e_a11y: ${{ steps.lanes.outputs.e2e_a11y }}
     steps:
       - name: Checkout the tested merge revision
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Read PR changed files
         if: github.event_name == 'pull_request'
-        uses: actions/github-script@v9
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const fs = require("node:fs");

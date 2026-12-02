@@ -59,7 +59,7 @@ export function composerRowButton(page: Page, name: RegExp | string): Locator {
 
 /** Opens ⋮ and returns its menu. */
 export async function openComposerThreadOptions(page: Page): Promise<Locator> {
-  const menu = page.getByRole("menu", { name: "Thread options" });
+  const menu = page.getByRole("menu", { name: "Thread options", exact: true });
   if (!(await menu.isVisible())) {
     await composerRow(page).getByRole("button", { name: /^Thread options/ }).click();
   }
@@ -68,7 +68,7 @@ export async function openComposerThreadOptions(page: Page): Promise<Locator> {
 }
 
 export async function closeComposerThreadOptions(page: Page): Promise<void> {
-  const menu = page.getByRole("menu", { name: "Thread options" });
+  const menu = page.getByRole("menu", { name: "Thread options", exact: true });
   if (await menu.isVisible()) await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
 }
@@ -88,8 +88,15 @@ function runSplitMenuButton(page: Page): Locator {
 }
 
 async function openRunSplitMenu(page: Page): Promise<Locator> {
-  const menu = page.getByRole("menu", { name: "Environment and commands" });
-  if (!(await menu.isVisible())) await runSplitMenuButton(page).click();
+  const button = runSplitMenuButton(page);
+  // The folded submenu is portaled outside the Thread options menu.
+  const menu = page.getByRole("menu", { name: "Environment and commands", exact: true });
+  if (await isComposerTierFolded(page, "run", button)) {
+    const threadOptions = await openComposerThreadOptions(page);
+    await threadOptions.getByRole("menuitem", { name: /^Environment · / }).click();
+  } else if (!(await menu.isVisible())) {
+    await button.click();
+  }
   await expect(menu).toBeVisible();
   return menu;
 }
@@ -97,8 +104,8 @@ async function openRunSplitMenu(page: Page): Promise<Locator> {
 /**
  * Chooses `option` for the environment or its command (`control` is the
  * Environment or Environment command name). A thread's are in the Run
- * split's menu, or ⋮ when it has folded; a new thread's environment is in
- * its Where panel.
+ * split's dropdown or its submenu under ⋮. A new thread's environment is
+ * in its Where panel.
  */
 export async function chooseComposerOption(page: Page, control: RegExp, option: string): Promise<void> {
   if (await isLaunchpadRow(page)) {
@@ -108,14 +115,8 @@ export async function chooseComposerOption(page: Page, control: RegExp, option: 
     await page.getByRole("option", { name: option, exact: true }).click();
     return;
   }
-  if (await isComposerTierFolded(page, "run", runSplitMenuButton(page))) {
-    const menu = await openComposerThreadOptions(page);
-    await menu.getByRole("menuitemradio", { name: option, exact: true }).click();
-    await expect(menu).toBeHidden();
-    return;
-  }
   const menu = await openRunSplitMenu(page);
-  await menu.getByRole("group", { name: runSplitGroup(control) })
+  await menu.getByRole("group", { name: runSplitGroup(control), exact: true })
     .getByRole("menuitemradio", { name: option, exact: true }).click();
   await expect(menu).toBeHidden();
 }
@@ -128,19 +129,13 @@ export async function expectComposerOption(page: Page, control: RegExp, option: 
       .getByRole("button", { name: control })).toContainText(option);
     return;
   }
-  if (await isComposerTierFolded(page, "run", runSplitMenuButton(page))) {
-    const menu = await openComposerThreadOptions(page);
-    await expect(menu.getByRole("menuitemradio", { name: option, exact: true }))
-      .toHaveAttribute("aria-checked", "true");
-    await closeComposerThreadOptions(page);
-    return;
-  }
   const menu = await openRunSplitMenu(page);
-  await expect(menu.getByRole("group", { name: runSplitGroup(control) })
+  await expect(menu.getByRole("group", { name: runSplitGroup(control), exact: true })
     .getByRole("menuitemradio", { name: option, exact: true }))
     .toHaveAttribute("aria-checked", "true");
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
+  await closeComposerThreadOptions(page);
 }
 
 /**
@@ -156,10 +151,7 @@ export async function expectNoComposerEnvironment(page: Page): Promise<void> {
 export async function runComposerCommand(page: Page): Promise<void> {
   if (await isComposerTierFolded(page, "run", runSplitMenuButton(page))) {
     const menu = await openComposerThreadOptions(page);
-    await menu
-      .locator(".composer-thread-options__command", { has: page.locator("[aria-checked='true']") })
-      .getByRole("menuitem", { name: /^Run / })
-      .click();
+    await menu.getByRole("menuitem", { name: /^Run / }).click();
     await expect(menu).toBeHidden();
     return;
   }

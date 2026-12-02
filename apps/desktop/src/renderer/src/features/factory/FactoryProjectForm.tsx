@@ -2,7 +2,9 @@ import { useState, type FormEvent } from "react";
 import type { FactoryBranchSelection, FactoryProjectOption, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { Select } from "../../components/Select";
+import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
+import { FactoryObservationTime } from "./FactoryObservationTime";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 
@@ -24,6 +26,8 @@ export function FactoryProjectBar(props: {
   onSelect: (project: FactoryProjectOption) => void;
   onRefresh: () => void;
   adding?: AddProjectState;
+  /** When the pull request inventory on the board was read from GitHub. */
+  observedAt?: number;
 }) {
   const directories = props.projects.map((project) => ({
     key: project.key, kind: "directory" as const, label: project.label, path: project.path,
@@ -33,6 +37,7 @@ export function FactoryProjectBar(props: {
   const origin = props.selected?.origin;
   return (
     <div className="factory-project-bar">
+      {/* The picker's own "Add directory…" row registers a new project. */}
       <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
         disabled={props.busy}
         onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
@@ -40,6 +45,7 @@ export function FactoryProjectBar(props: {
           const project = props.projects.find((candidate) => candidate.key === directory.key);
           if (project) props.onSelect(project);
         }} />
+      {props.adding?.error ? <span className="factory-warning" role="alert">{props.adding.error}</span> : null}
       {origin ? (
         <span className="factory-origin">
           {props.confirmed ? `${props.confirmed.owner}/${props.confirmed.name}` : `${origin.owner}/${origin.repository}`}
@@ -47,10 +53,15 @@ export function FactoryProjectBar(props: {
       ) : props.selected ? (
         <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
       ) : null}
+      <span className="factory-project-bar__spacer" />
+      {props.observedAt !== undefined ? (
+        <FactoryObservationTime label="Pull requests observed" value={props.observedAt} />
+      ) : null}
       {origin ? (
-        <button className="button button--secondary" type="button" onClick={props.onRefresh}
+        <button className="factory-icon-button tooltip-target" type="button" onClick={props.onRefresh}
+          aria-label="Refresh pull requests" data-tooltip="Refresh pull requests"
           disabled={props.busy || !props.online}>
-          Refresh pull requests
+          <RefreshIcon size={14} />
         </button>
       ) : null}
     </div>

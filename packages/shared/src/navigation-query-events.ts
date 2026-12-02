@@ -1,3 +1,5 @@
+import { isAppServerBackendKind, type NavigationIdentity } from "./contracts/navigation";
+
 /**
  * An owner's directory identity set (key, kind, label, path, origin and
  * availability) changed, or a viewer just subscribed to the `directory_set`
@@ -8,6 +10,22 @@
 export const NAVIGATION_DIRECTORY_SET_CHANGED_METHOD = "navigation/directorySet/changed";
 export const NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD = "navigation/sidebarEnrichment/updated";
 
+export const NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS = 32;
+
+/** An omitted or invalid scope requires a refresh of every row-bearing page. */
+export function readNavigationSidebarEnrichmentRows(value: unknown): readonly NavigationIdentity[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS) return undefined;
+  const rows: NavigationIdentity[] = [];
+  for (const row of value) {
+    if (!row || typeof row.backend !== "string" || row.backend.length > 128 || !isAppServerBackendKind(row.backend)
+      || typeof row.threadId !== "string" || !row.threadId || row.threadId.length > 128 || row.ownerInstanceId !== undefined) return undefined;
+    rows.push({ backend: row.backend, threadId: row.threadId });
+  }
+  return rows;
+}
+
+// A known thread's point summary may have changed without a membership change.
+export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummary/updated";
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
 
@@ -66,7 +84,7 @@ const ROW_CHANGE_METHODS = new Set([
 export function navigationQueryEventRequiresRefresh(method: string, params?: unknown): boolean {
   if (method === "federation/eventStream/changed" && params && typeof params === "object"
     && "navigationContinuous" in params && params.navigationContinuous === true) return false;
-  if (method === "thread/subAgents/updated" && params && typeof params === "object"
+  if ((method === "thread/subAgents/updated" || method === "thread/started") && params && typeof params === "object"
     && "navigationChanged" in params && params.navigationChanged === false) return false;
   if (method === "thread/operatorRequests/changed") {
     return Boolean(params && typeof params === "object" && (params as { reason?: unknown }).reason === "questions");
@@ -95,6 +113,7 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // archive, reparenting, provider refreshes and unknown future events retain
 // discovery coverage even when the new child's identity is not subscribed yet.
 const THREAD_ROW_ONLY_METHODS = new Set([
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
   "thread/status/changed", "thread/name/updated", "navigation/thread/seen",

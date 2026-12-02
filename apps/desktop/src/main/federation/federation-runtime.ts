@@ -118,7 +118,7 @@ import {
   FEDERATION_HEALTH_CHANGED_METHOD,
   FEDERATION_SHUTDOWN_CHANGED_METHOD,
 } from "@pwragent/shared/contracts/federation";
-import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
 import { THREAD_TODO_FEED_ACKNOWLEDGED_METHOD } from "@pwragent/shared/thread-todo-feed";
 import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { projectThreadDisplayEvent } from "../app-server/thread-display-events";
@@ -376,6 +376,8 @@ import {
   type MoveQueuedTurnRequest,
   type SetQueuedTurnPausedRequest,
   type ReleaseQueuedTurnRequest,
+  type ControlThreadTurnRecoveryRequest,
+  type ControlThreadTurnRecoveryResponse,
   type CancelThreadExecutionModeQueueRequest,
   type CheckThreadBranchDriftRequest,
   type CompactThreadRequest,
@@ -437,7 +439,8 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "@pwragent/shared/contracts/thread-settle";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS, threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
+import { archiveLocalThreadUnlessBusy } from "../app-server/thread-archive-refusal";
 import {
   afterLocalThreadParentChanged,
   setLocalThreadSettled,
@@ -512,7 +515,9 @@ import {
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
   isSidebarDisplayQuery,
+  nonLiveNavigationSummaryRevision,
   navigationPullRequestProjection,
+  isExplicitSettledPrRequest,
   navigationQueryShowsStacks,
 } from "../app-server/navigation-query-source";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
@@ -1085,19 +1090,26 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
     notification: {
       method: "navigation/invalidated",
       params: {
-        sourceMethod: event.notification.method,
+        // Sparse pin consumers can exist without an owner sidebar. They still
+        // need a row hint on resume, even when nobody is watching a live index.
+        sourceMethod: event.notification.method === "thread/started" && params.navigationChanged === false
+          ? NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD : event.notification.method,
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
         // One Settle or Snooze commit can change many threads; each moves a page anchor.
         ...((event.notification.method === "thread/settled/updated"
           || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
-          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
+          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter((id): id is string => Boolean(id)) } : {}),
+        ...(event.notification.method === "thread/settled/updated" && params.settledAt !== undefined
+          ? { settled: true } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
           ? { directoryKey: identity(params.directoryKey) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           ? { directoryGitRevisions: readDirectoryGitRevisions(params.directoryGitRevisions) } : {}),
+        ...(event.notification.method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
+          ? { sidebarEnrichmentRows: readNavigationSidebarEnrichmentRows(params.sidebarEnrichmentRows) } : {}),
         automationId: identity(params.automationId),
         runId: identity(params.runId),
       },
@@ -1310,8 +1322,23 @@ export function eventMatchesThreadSelection(
     return true;
   }
   const params = event.notification.params as Record<string, unknown> | undefined;
-  if (eventClass === "navigation" && event.notification.method === "navigation/invalidated"
-    && navigationInvalidationMayChangeMembership(params?.sourceMethod)) return true;
+  if (eventClass === "navigation" && event.notification.method === "navigation/invalidated") {
+    const sourceMethod = params?.sourceMethod;
+    if (sourceMethod === "thread/settled/updated") {
+      // Settle/Unsettle never creates or reparents threads, so sparse thread
+      // subscribers only need invalidations naming one of their subscribed IDs.
+      const batchIds = Array.isArray(params?.threadIds)
+        ? params.threadIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      const targetIds = batchIds.length > 0
+        ? batchIds
+        : (typeof params?.threadId === "string" && params.threadId ? [params.threadId] : []);
+      if (targetIds.length === 0) return true;
+      const selectedKeys = threadSelectionKeySet(selection.threads);
+      return targetIds.some((id) => selectedKeys.has(buildThreadIdentityKey(event.backend, id)));
+    }
+    if (navigationInvalidationMayChangeMembership(sourceMethod)) return true;
+  }
   const nestedThread = params?.thread as Record<string, unknown> | undefined;
   const scheduledAction =
     event.notification.method === "thread/scheduledAction/updated"
@@ -2154,6 +2181,31 @@ export class DesktopFederationRuntime {
         navigationQueryProtocol: peer.navigationQueryProtocol,
       };
     });
+  }
+
+  /** Non-revoked enrolled and relayed peers with current connection status. */
+  listVisiblePeers(): Array<{
+    instanceId: string;
+    label: string;
+    status: FederationPeerSummary["status"];
+    capabilities: FederationCapability[];
+  }> {
+    try {
+      const peers = this.visiblePeers().filter((peer) => peer.status !== "revoked");
+      const defaults = new Set(peers.filter((peer) => peer.profileName === "default").map((peer) => peer.label));
+      return peers.map((peer) => {
+        const shortLabel = this.shortNames.shortLabelFor(peer.id, peer.label);
+        const formatted = formatFederationPeerTargetLabels({ ...peer, shortLabel }, (label) => defaults.has(label));
+        return {
+          instanceId: peer.id,
+          label: formatted.shortLabel ?? formatted.label,
+          status: peer.status,
+          capabilities: [...peer.capabilities],
+        };
+      });
+    } catch {
+      return [];
+    }
   }
 
   assertRemoteNavigationQueryProtocol(
@@ -4398,17 +4450,28 @@ export class DesktopFederationRuntime {
             });
           });
       },
-      onArchivedMountRemoved: ({ backend, threadId, target }) => {
-        if (!isRemoteFederationTarget(target)) return;
-        void getDesktopBackendRegistry().publishLocalEvent({
-          backend,
-          notification: {
-            method: "navigation/remoteThreadPins/changed",
-            params: { instanceId: target.instanceId, threadId, pinned: false },
-          },
-        }).catch((error: unknown) => {
-          log.warn("archived mount removal publish failed", { error: String(error) });
-        });
+      onArchivedMountsRemoved: (refs) => {
+        const byInstance = new Map<string, Array<(typeof refs)[number]>>();
+        for (const ref of refs) {
+          if (!isRemoteFederationTarget(ref.target)) continue;
+          const group = byInstance.get(ref.target.instanceId);
+          if (group) group.push(ref);
+          else byInstance.set(ref.target.instanceId, [ref]);
+        }
+        for (const [instanceId, group] of byInstance) {
+          const single = group.length === 1 ? group[0] : undefined;
+          void getDesktopBackendRegistry().publishLocalEvent({
+            backend: single?.backend ?? "codex",
+            notification: {
+              method: "navigation/remoteThreadPins/changed",
+              params: single
+                ? { instanceId, threadId: single.threadId, pinned: false }
+                : { instanceId, pinned: false, membershipChanged: true },
+            },
+          }).catch((error: unknown) => {
+            log.warn("archived mount removal publish failed", { error: String(error) });
+          });
+        }
       },
     });
     return this.remoteThreadSummaryCache;
@@ -7769,6 +7832,13 @@ export class DesktopFederationRuntime {
     if (!this.router
       || event.notification.method === "thread/start/pending"
       || event.notification.method.startsWith("thread/goal/")) return;
+    if (event.backend === "acp:antigravity" && event.notification.method === "backend/providerStatus/updated") {
+      // Sparse gateways classify by wire method before relaying a sequenced frame.
+      // Even gateways that predate ACP catalog events forward this navigation marker.
+      event = { ...event, notification: {
+        method: "navigation/invalidated", params: { sourceMethod: event.notification.method },
+      } };
+    }
     const invalidation = navigationInvalidationForLocalEvent(event);
     if (invalidation) this.forwardLocalBackendEvent(invalidation);
     const ownerInstanceId = this.ensureLocalInstanceId();
@@ -7958,13 +8028,23 @@ export class DesktopFederationRuntime {
       this.notifyRemoteBackendEventListeners(event);
       return true;
     }
+    if (event.backend === "acp:antigravity" && event.notification.method === "navigation/invalidated"
+      && event.notification.params.sourceMethod === "backend/providerStatus/updated") {
+      // Only the viewer interprets this marker. Refresh its backend catalog without
+      // evicting the owner's thread lists.
+      this.publishReceivedBackendEvent({ ...event, notification: {
+        method: "backend/acpRuntimeCapabilities/updated", params: { backend: event.backend },
+      } });
+      return true;
+    }
     listingDiagnostics.recordLaunchDelivery("receive", event, sourceInstanceId, sourcePeerId, envelope.id);
     // Subscribed pin snapshots stay fresh through owner events, not a TTL.
     // Every navigation invalidation can change membership, counts or row metadata;
     // transcript deltas still never trigger a collection fetch.
     if (event.notification.method === "navigation/invalidated"
       || (NAVIGATION_EVENT_METHODS.has(event.notification.method)
-        && !(event.notification.method === "thread/subAgents/updated" && event.notification.params.navigationChanged === false))) {
+        && !((event.notification.method === "thread/subAgents/updated" || event.notification.method === "thread/started")
+          && event.notification.params.navigationChanged === false))) {
       this.remoteThreadSummaryCache?.invalidate(sourceInstanceId, event);
     }
     this.publishReceivedBackendEvent(event);
@@ -8083,7 +8163,8 @@ async function mountRemoteParentForLocalChild(
         }
         return await getDesktopNavigationQueryStore().readPage({
           request: query, scopeKey: "renderer-local",
-          pullRequests: navigationPullRequestProjection({ kind: query.query.kind, signal }),
+          pullRequests: navigationPullRequestProjection({ kind: query.query.kind, signal, backend: query.backend,
+            explicitSettledDemand: isExplicitSettledPrRequest(query) }),
           loadIndex: async () => {
             const index = await loadLocalNavigationQueryIndex({ backend: query.backend, callerReason: "created-child-parent" });
             signal.throwIfAborted();
@@ -8109,7 +8190,7 @@ async function mountRemoteParentForLocalChild(
   const summary = parentPage.entries.find(({ row }) => row.ref.backend === parentBackend
     && row.ref.threadId === parentThreadId && row.ref.ownerInstanceId === parentInstanceId
     && row.source === parentBackend && row.id === parentThreadId)?.row;
-  if (!summary || summary.archivedAt !== undefined) return;
+  if (!summary || summary.archivedAt !== undefined || summary.settledAt !== undefined) return;
   const ref = buildFederatedThreadRef({
     backend: parentBackend,
     instanceId: parentInstanceId,
@@ -8249,18 +8330,19 @@ function localBackendOperations(
     async getNavigationQueryPage(request, rpcOptions) {
       const sidebar = isSidebarDisplayQuery(request);
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
-        getDesktopNavigationQueryPool().read({ consumerId, scopeKey,
+        getDesktopNavigationQueryPool().read({ consumerId, scopeKey, summaryRevision: nonLiveNavigationSummaryRevision(request),
           request: { ...request, deadlineAt: rpcOptions?.deadlineAt === undefined ? request.deadlineAt
             : Math.min(request.deadlineAt ?? rpcOptions.deadlineAt, rpcOptions.deadlineAt) },
           load: ({ signal, deadlineAt }) => getDesktopNavigationQueryStore().readPage({
             incremental: sidebar,
-            pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend }),
+            pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend,
+        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
             loadIndex: async () => {
               await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               return load({ backend: request.backend,
                 useSavedStartupInventory: request.query.kind === "group-members",
-                callerReason: "federation-navigation-query", includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
+                callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,
           }),
@@ -8274,7 +8356,7 @@ function localBackendOperations(
       return markLocalNavigationDirectorySeen(request);
     },
     async removeNavigationDirectory(request) {
-      return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
+      return removeLocalNavigationDirectory(request, (member) => this.archiveThread({ ...member, acceptsRefusal: true }));
     },
     async getNavigationLaunchpadConfig(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
@@ -8845,10 +8927,14 @@ function localBackendOperations(
       };
     },
     async archiveThread(request) {
-      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
-        backend: request.backend ?? "codex", parentThreadId: request.threadId, expectedParent: request.expectedParent,
+      const response = await archiveLocalThreadUnlessBusy(request, async () => {
+        await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+          backend: request.backend ?? "codex", parentThreadId: request.threadId, expectedParent: request.expectedParent,
+        });
       });
-      return await getDesktopBackendRegistry().archiveThread(request);
+      // An older viewer never reads `refusal`; failing tells it nothing changed.
+      if (response.refusal && !request.acceptsRefusal) throw new Error(threadArchiveRefusalText(response.refusal));
+      return response;
     },
     async restoreThread(request) {
       return await getDesktopBackendRegistry().restoreThread(request);
@@ -8931,6 +9017,15 @@ function localBackendOperations(
       return await getDesktopBackendRegistry().releaseQueuedTurnWithDisposition(
         request.queueEntryId,
       );
+    },
+    async controlThreadTurnRecovery(
+      request: ControlThreadTurnRecoveryRequest,
+    ): Promise<ControlThreadTurnRecoveryResponse> {
+      return await getDesktopBackendRegistry().controlThreadTurnRecovery({
+        backend: request.backend,
+        threadId: request.threadId,
+        action: request.action,
+      });
     },
     async moveQueuedTurn(
       request: MoveQueuedTurnRequest,

@@ -18,10 +18,18 @@ the CLI owns sign-in, and opts in to CLI behavior that PwrAgent renders:
 | `CLAUDE_CODE_ARTIFACT=1` | Turns on artifacts (see below). |
 | `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` | A publish does not open the browser. |
 | `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` | A gateway's `GET /v1/models` reaches the model picker (see below). |
-| `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | Only when Settings → Claude → Context window is Standard. |
+| `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | On turns that select a standard (200k) model or inherit `Standard` as the Default context window. Never set during model discovery. |
 
 Each is set only when the operator's environment has not set it, so an
 operator's `0` wins.
+
+Turns also pass `--thinking-display summarized` (`extraArgs`). Claude Opus
+4.7 and later default thinking display to `omitted`, so thinking blocks
+arrive with no text and the transcript could only show an empty
+"Thinking…". Summaries bill the same as omitted thinking. The flag sets only
+the display; Claude Code still decides whether and how much to think. Only
+Claude Code 2.1.321 and later get the flag (`supportsClaudeThinkingDisplay`):
+an older CLI rejects it as an unknown option and would fail every turn.
 
 ## LLM gateway sign-in
 
@@ -75,20 +83,75 @@ never calls the gateway itself.
   `debugFile` (a private temporary folder, removed afterwards), waits for
   the `[Bootstrap]` line that settles the fetch (`Cache updated`,
   `Cache unchanged`, `… failed`, `Skipped …`), and calls `reinitialize()`
-  when the stored list changed. A CLI that logs no bootstrap line within
+  when the stored list changed, or when an interactive gateway confirmed
+  its cache was unchanged. A CLI that logs no bootstrap line within
   2.5 s is not waited on.
-- The main log records the request Claude Code makes, its `[Bootstrap]` and
-  `[gatewayDiscovery]` lines, and the model ids it served. Display names stay
-  out: a gateway can name models anything.
-- Claude Code lists the 1M variant of Opus 4.6 and Sonnet 4.6 as a second
-  row (`X[1m]`). The picker shows one row named after `X` that runs `X[1m]`,
-  Claude Code's own default. Other current models run their 1M window
-  natively. The Context window setting's Standard choice sets
-  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, which drops the `[1m]` rows and runs
-  every model at its standard window.
-- A model discovery serves the sign-in and window it started under. A
-  sign-in or Context window change starts a new one and never reuses or
-  publishes an older answer
+- The interactive gateway bootstrap omits recognized non-Fable IDs. For an
+  automatic lineup, PwrAgent checks the missing public Opus, Sonnet and Haiku
+  releases named by the bundled Messages SDK. In the discovery session,
+  `setModel(id)` asks Claude Code to select an exact wire ID. Claude Code
+  2.1.330 validates the switch with a gateway Messages request capped at one
+  output token. After an accepted switch, `reinitialize().models` supplies
+  the selected row and its effort levels. Older releases use the same check.
+  If a release alias fails, discovery tries the dated ID from the Messages
+  SDK when available. The picker retains the exact ID that worked. Validation
+  gets up to 45 seconds within the overall discovery deadline and returns
+  the SDK catalog plus all releases confirmed by then.
+  The gateway may bill these checks. Startup, sign-in and an explicit model
+  refresh run discovery. Changing Default context window re-projects the
+  already-verified catalog locally without re-probing. Startup publishes the
+  thread inventory independently of gateway validation. The initial SDK lineup
+  is available while checks run, then the picker receives the verified choices.
+  Ordinary turns reuse a catalog verified for the current sign-in and can retry
+  a failed settings refresh.
+- The automatic gateway picker leads with the newest reported Opus, Fable,
+  Sonnet and Haiku versions. Older versions and other routes stay selectable
+  under Other Models. Curated lineups keep Claude Code's labels, placement
+  and order. To detect a higher-priority managed lineup, the promptless
+  discovery session temporarily relabels one existing row. The app preserves
+  the original labels and only checks missing releases for an automatic lineup.
+- The main log records Claude Code's `[Bootstrap]` and `[gatewayDiscovery]`
+  lines. For an interactive gateway sign-in, `gatewayCustomOptionCount` is
+  Claude Code's count after filtering. The SDK does not expose the size of
+  the raw gateway response. The validation log lists the initial SDK count,
+  missing candidates, attempted checks and confirmed IDs. The catalog log
+  shows the resulting catalog and picker row
+  counts, resolved model ids, and how many duplicate default or context rows
+  PwrAgent folded. `gatewayPresentation` records whether the picker grouped
+  the catalog or kept SDK order. `otherModelCount` includes rows still
+  available under Other Models.
+- If a gateway has no primary Opus 5.5 or later, find **Claude gateway
+  primary Opus diagnostic** at Info in Help → Logs. It records the active
+  SDK provider, the reason for the lineup, the configured gateway URL, the
+  model-list route reported by the CLI, and the expected model-switch route.
+  The bootstrap log omits the origin contacted by the saved sign-in.
+  The following lines give IDs, display names and alias resolutions from
+  `supportedModels` and the fresh initialization, final picker placement,
+  and each attempted switch's result or CLI error. A switch can be rejected
+  locally before the CLI makes an HTTP request.
+- Model discovery always runs without `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` so
+  every 1M-capable model is discovered regardless of Settings → Claude →
+  Default context window. For every 1M-capable model (both opt-in `[1m]`
+  models like Opus 4.6 / Sonnet 4.6 and native-1M models like Opus 4.7+,
+  Fable 5+, and Sonnet 5+), PwrAgent exposes paired standard (`X[200k]`,
+  200k) and 1M (`X[1m]`, `… 1M`) catalog entries; gateway catalogs kept in
+  SDK order get the same ids for every SDK `X` / `X[1m]` pair. In the desktop
+  picker, each pair renders on one line with inline `200k` and `1M` choices;
+  messaging and agent tools see both entries as distinct models. On a turn,
+  `X[1m]` runs with 1M enabled (sending `X` on the wire for native-1M models
+  unless the SDK advertised `X[1m]`), `X[200k]` sends `X` with
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (200k), and a bare `X`, `default`, or an
+  unspecified model inherits the Default context window setting. `[200k]` is
+  PwrAgent's suffix and never reaches Claude Code. A bare `X` is how every
+  thread saved before the paired entries existed names its model, so those
+  threads keep the window they ran; the picker shows a bare `X` on the pair
+  entry marked `defaultContextVariant`. Switching a live thread between 200k
+  and 1M relaunches the session with `--resume` so the new environment takes
+  effect.
+- A model discovery serves the sign-in it started under. A sign-in change
+  starts a new discovery epoch and never reuses or publishes an older answer.
+  Changing Default context window re-projects the already-verified catalog
+  locally via `applyClaudeDefaultContextWindow` without re-probing
   ([model test](../src/main/__tests__/claude-model-catalog-ordering.property.test.ts)).
 
 ## Session reads

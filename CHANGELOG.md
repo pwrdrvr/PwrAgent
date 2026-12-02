@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.6.0-prerelease.6 - 2026-12-01
+
+- Factory - Prepare the morning pull request queue, walk through project to-dos, and make decisions from one workflow.
+- Turn Recovery - Retry transient turn errors automatically. Opt in to resume after provider rate limits clear, and see or cancel pending retries in the thread.
+- API Keys - Save named keys by provider and select them in feature settings, including Decisions and Research.
+- MCP Servers - Paste a server configuration or import one from a supported agent CLI without changing its configuration. Complete OAuth sign-in during a turn and resume the waiting tool call.
+- GitHub and GitLab - Discover additional authenticated hosts, route requests to the matching host, and track rate limits per host.
+- Supervised Threads and Reviews - Resume parent threads when children report back or their pull requests reach a final outcome. Recover valid findings from malformed review reports in Desktop and Outpost.
+- Provider Models - Explain unavailable ACP models in Desktop and messaging. Refresh Antigravity model capabilities and retry queued work when its quota pool recovers. Suppress stale Grok update notices.
+- Desktop - Keep busy threads from being archived and put Run menu commands closer to their trigger. Reduce sidebar and workspace lookup work, and cut unnecessary writes to the local database.
+- Runtime - Fix managed Codex setup on Windows and update dependencies with security fixes.
+
+## v1.6.0-prerelease.5 - 2026-12-01
+
+- Provider Automation - Set per-provider limits on concurrent turns so queued and automated work waits for capacity. Supported Antigravity automation no longer requires a billing attestation. Explicit restrictions still apply, and agent dispatch preferences are available in global Settings.
+- Claude Models - Choose between 200k and 1M context windows for supported Claude models directly in the model picker.
+- Composer References - Choose whether numeric `#` searches show pull requests or threads first. Keep that preference across searches and improve ranking and selection in the composer and sidebar search.
+- Threads and To-dos - Reveal new sub-threads by expanding their parent trays, collect thread actions in one Undo card, and keep to-do cards readable above locked threads. Refresh the messaging To-do Navigator as soon as a thread starts.
+- Sidebar Responsiveness - Scope checkout and metadata refreshes to affected rows and cancel obsolete Git reads. Use consistent Scratch naming for workspaces without a directory.
+
+## v1.6.0-prerelease.4 - 2026-12-01
+
+- Claude Gateway - Discover runnable models reported by the gateway, group them in the picker, and preserve curated lineups. Avoid false Claude installation warnings at startup.
+- Thread Startup - Show each setup step and its elapsed time. Keep workspace and access controls clear of each other, put Run in the composer menu, and pin new threads automatically when Unpinned is empty.
+- Antigravity and Grok - Reuse Antigravity processes by workspace and retain replay-backed history. Update an operator-installed Grok CLI from its update notice.
+- Git and macOS Release Checks - Reduce redundant checkout work during sidebar refreshes and parallelize worktree checkout with bundled Git. Fix the macOS shell capture and signing-toolchain checks.
+
 ## v1.6.0-prerelease.3 - 2026-11-30
 
 - Setup and First Threads - Streamline the launchpad after onboarding and keep the bootstrap profile in the same app process. Preserve pending drafts on first send, bring Claude gateway sign-in into Setup, and show models offered by the gateway.

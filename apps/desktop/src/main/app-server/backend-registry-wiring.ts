@@ -1,4 +1,11 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import {
+  ProviderConcurrencyScheduler,
+  type ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
+import { parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { parseActiveTurnKey } from "./thread-turn-keys";
+import { setProviderConcurrencyStatusResolver } from "../settings/provider-automation-policy-service";
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
@@ -1562,7 +1569,34 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ? { settleMs: options.queuedMessageTitleSettleMs }
       : {}),
   });
-  const threadTurnQueue = new ThreadTurnQueue({
+  const providerConcurrencyAdmissionListeners = new Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >();
+  let threadTurnQueue!: ThreadTurnQueue;
+  const providerConcurrencyScheduler = new ProviderConcurrencyScheduler({
+    initialPolicies: configStore?.read("models").providerAutomationPolicies,
+    onAdmitted: (entries) => {
+      for (const entry of entries) {
+        if (!entry.id.startsWith("pr-auto-dispatch:")) {
+          const parsed = parseThreadIdentityKey(entry.threadKey);
+          if (parsed) {
+            threadTurnQueue.drainAdmittedSlot(parsed);
+          } else {
+            providerConcurrencyScheduler.releaseSlot(
+              entry.provider,
+              entry.threadKey,
+              "cancelled",
+            );
+          }
+        }
+      }
+      for (const listener of providerConcurrencyAdmissionListeners) {
+        listener(entries);
+      }
+    },
+  });
+  threadTurnQueue = new ThreadTurnQueue({
+    providerConcurrency: providerConcurrencyScheduler,
     isAdmissionHeld: () => ports.restartGate.phase === "quieting",
     startTurn: async (entry) => await ports.startTurnNow(entry),
     prepareDispatch: (entry) => subAgentMonitorService.prepareTaskMonitorWakeDispatch(entry),
@@ -1621,7 +1655,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       || ports.threadCheckoutReserved({ backend, threadId })
       // A send waits behind a checkout restore like a queued message.
       || ports.checkoutRestores.has(buildThreadIdentityKey(backend, threadId)),
-    isQuotaHeld: (backend) => isAcpBackendId(backend) && acpBackend.quotaHeldUntil(backend) !== undefined,
+    isQuotaHeld: (backend, entry) => isAcpBackendId(backend)
+      && acpBackend.quotaHeldUntil(backend, entry.threadId, entry.model) !== undefined,
     isDispatchHeld: (entry) => restartGateHolds(ports.restartGate, {
       ...(entry.restartContinuation && entry.id ? { restartEntryId: entry.id } : {}),
     }, Date.now()),
@@ -1634,10 +1669,46 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ports.restoreRestartContinuations();
   });
   initialize.push(() => {
+    setProviderConcurrencyStatusResolver((provider) =>
+      providerConcurrencyScheduler.statusForProvider(provider),
+    );
+    ports.unsubscribers.push(() => {
+      setProviderConcurrencyStatusResolver(undefined);
+    });
+    ports.unsubscribers.push(
+      context.turnState.onTurnRegistered((turn) => {
+        providerConcurrencyScheduler.markInFlight(
+          turn.backend,
+          buildThreadIdentityKey(turn.backend, turn.threadId),
+        );
+      }),
+    );
+    ports.unsubscribers.push(
+      context.turnState.onTurnUnregistered((key) => {
+        const parsed = parseActiveTurnKey(key);
+        if (!parsed) return;
+        if (
+          !context.turnState.hasRegisteredTurnForThread({
+            backend: parsed.backend,
+            threadId: parsed.threadId,
+          })
+        ) {
+          providerConcurrencyScheduler.releaseSlot(
+            parsed.backend,
+            buildThreadIdentityKey(parsed.backend, parsed.threadId),
+            "completed",
+          );
+        }
+      }),
+    );
     if (!configStore) return;
     let previous = configStore.read("models").usageAccountGroups ?? {};
     ports.unsubscribers.push(configStore.subscribe(["models"], () => {
-      const current = configStore.read("models").usageAccountGroups ?? {};
+      const modelsConfig = configStore.read("models");
+      providerConcurrencyScheduler.syncCaps(
+        modelsConfig.providerAutomationPolicies,
+      );
+      const current = modelsConfig.usageAccountGroups ?? {};
       for (const backend of new Set([...Object.keys(previous), ...Object.keys(current)])) {
         if (!isAcpBackendId(backend) || previous[backend] === current[backend]) continue;
         acpBackend.refreshQuotaAccount(backend, usageAccountKey(undefined, previous[backend]));
@@ -2073,6 +2144,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     modelCatalog,
     queuedMessageTitler,
     threadTurnQueue,
+    providerConcurrencyScheduler,
+    providerConcurrencyAdmissionListeners,
     isCodexBootstrapDeferredFn,
     isBootstrapModeFn,
     planLimits,

@@ -811,7 +811,7 @@ function renderDetail(
                 <span className="waiting-for-panel__cond-dot" aria-hidden="true" />
                 {`${name} ${threadDependencyConditionPhrase(condition)}`}
                 {condition.ciRun?.environments?.length ? ` · ${condition.ciRun.environments.join(", ")} only` : ""}
-                {met ? ` · ${condition.ciRun || condition.when === "merge_build" ? `${evidence!.reason} · ` : ""}${formatWatchTime(evidence!.observedAt, now)}` : failed ? ` · ${evidence!.reason}` : ""}
+                {met ? ` · ${condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal" ? `${evidence!.reason} · ` : ""}${formatWatchTime(evidence!.observedAt, now)}` : failed ? ` · ${evidence!.reason}` : ""}
                 {run ? ` · ${summarizeThreadDependencyCiRun(run)} · checked ${formatWatchTime(run.checkedAt, now)}` : ""}
                 {build ? ` · ${summarizeThreadDependencyMergeBuild(build)} · checked ${formatWatchTime(build.checkedAt, now)}` : ""}
               </span>

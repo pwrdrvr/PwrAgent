@@ -17,6 +17,7 @@ import {
   sidebarPrCardBridge,
 } from "../../lib/hover-card-bridge";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FederationThreadTarget } from "../chrome/federation-thread-targets";
@@ -238,7 +239,9 @@ export function ProjectHeaderCard(props: {
           </span>
         ) : null}
       </div>
-      <div className="pr-status-card__title">{directory.label}</div>
+      <div className="pr-status-card__title">
+        {formatDirectoryDisplayLabel(directory) ?? directory.label}
+      </div>
       {parts && displayPath ? (
         <div className="project-card__path">
           <span className="project-card__path-head" aria-hidden="true">{parts.head}</span>
@@ -263,7 +266,10 @@ export function ProjectHeaderCard(props: {
               className="pr-status-card__action project-card__action"
               onClick={() => {
                 onDone();
-                options.onReveal?.(path, directory.label);
+                options.onReveal?.(
+                  path,
+                  formatDirectoryDisplayLabel(directory) ?? directory.label,
+                );
               }}
             >
               <FolderIcon size={13} />

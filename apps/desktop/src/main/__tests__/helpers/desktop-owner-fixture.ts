@@ -41,6 +41,8 @@ export type DesktopOwnerFixtureOptions = {
   providerThreadSnapshots?: boolean;
   /** Defaults to whether `profileRoot` is set. */
   retainedOwnerThreads?: boolean;
+  /** Defaults to `null` (no messaging store). */
+  messagingStore?: RegistryOptions["messagingStore"];
 };
 
 export type DesktopOwnerFixture = {
@@ -103,7 +105,7 @@ export async function startDesktopOwnerFixture(options: DesktopOwnerFixtureOptio
     const providerThreadSnapshots = options.providerThreadSnapshots ?? Boolean(profileRoot);
     const retainedOwnerThreads = options.retainedOwnerThreads ?? Boolean(profileRoot);
     const retainedRoot = profileRoot ? path.join(profileRoot, "profiles/t/state/headless") : path.join(tempDir, "headless");
-    const registry = createDesktopBackendRegistry({ codexClient, configStore, overlayStore, messagingStore: null,
+    const registry = createDesktopBackendRegistry({ codexClient, configStore, overlayStore, messagingStore: options.messagingStore ?? null,
       ...(providerThreadSnapshots ? { providerThreadSnapshotStore: new ProviderThreadSnapshotStore(db) } : {}),
       ...(retainedOwnerThreads ? { retainedOwnerThreadStorage: new RetainedOwnerThreadStore(db, retainedRoot) } : {}),
       ...(prepareAcp ? { acpAgentStore: new AcpAgentStore(db), acpSessionStore: new AcpSessionStore(db) } : {}),

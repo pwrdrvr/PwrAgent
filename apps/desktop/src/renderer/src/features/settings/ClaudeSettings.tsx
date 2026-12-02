@@ -1,6 +1,7 @@
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { ClaudeContextWindowSetting } from "@pwragent/shared/contracts/settings";
+import { isOneMillionModelId, modelContextBaseId } from "@pwragent/shared/model-menu";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 
 const CLAUDE_TOKEN_GUIDE_URL = "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token";
@@ -46,21 +47,21 @@ export function ClaudeSettings(props: {
           <SettingsField
             label="Models"
             sub={method === "gateway"
-              ? "What your gateway offers, as Claude Code reports it. Check again in Setup to read the list now."
+              ? "What your gateway offers. Claude Code checks missing models with requests capped at one output token. Choose Check again in Setup to refresh."
               : "What Claude Code offers this sign-in. Check again in Setup to read the list now."}
             control={<span>{claudeModelSummary(models)}</span>}
           />
         ) : null}
         {props.onContextWindowChange ? (
           <SettingsField
-            label="Context window"
-            sub="1M uses each model’s 1M-token window when it has one, as Claude Code does by default. Standard runs every model at its standard window, so long threads compact sooner. New turns use the change."
+            label="Default context window"
+            sub="Used when a thread uses Claude’s default model. Supported models offer both 200k and 1M in the model picker."
             control={
               <SegmentedControl<ClaudeContextWindowSetting>
-                label="Claude context window"
+                label="Claude default context window"
                 options={[
                   { label: "1M when available", value: "1m" },
-                  { label: "Standard", value: "standard" },
+                  { label: "Standard (200k)", value: "standard" },
                 ]}
                 value={props.contextWindow ?? "1m"}
                 onChange={props.onContextWindowChange}
@@ -100,8 +101,12 @@ export function ClaudeSettings(props: {
 
 /** "Opus 5.5, Sonnet 5.5, Haiku 5.5 and 9 older models" — the picker's own split. */
 export function claudeModelSummary(models: readonly { id: string; label?: string; other?: boolean }[]): string {
-  const main = models.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
-  const older = models.filter((model) => model.other).length;
-  const names = main.length > 0 ? main.join(", ") : `${models.length} models`;
+  const baseIds = new Set(models.filter((model) => !isOneMillionModelId(model.id))
+    .map((model) => modelContextBaseId(model.id).toLowerCase()));
+  const deduped = models.filter((model) => !isOneMillionModelId(model.id)
+    || !baseIds.has(modelContextBaseId(model.id).toLowerCase()));
+  const main = deduped.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
+  const older = deduped.filter((model) => model.other).length;
+  const names = main.length > 0 ? main.join(", ") : `${deduped.length} models`;
   return older > 0 ? `${names} and ${older} older ${older === 1 ? "model" : "models"}` : names;
 }

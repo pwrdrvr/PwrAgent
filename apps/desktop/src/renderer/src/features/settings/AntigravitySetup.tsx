@@ -1,19 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import {
-  ANTIGRAVITY_ATTESTATION_CHECKLIST,
-  confirmAntigravityApiBillingAttestation,
-  createAntigravityApiBillingAttestation,
-  isValidAntigravityApiBillingAttestation,
-  type AntigravityApiBillingAttestation,
-  type AntigravityAttestationChecklistItem,
-  type AntigravityBillingDetectionStatus,
-} from "@pwragent/shared/antigravity-billing";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
-import {
-  normalizeProviderAutomationPolicies,
-  type DesktopProviderAutomationStatus,
-  type ProviderAutomationPolicyTable,
-} from "@pwragent/shared/provider-automation-policy";
 import type {
   AntigravityReleaseStatus,
   AntigravityRuntimeStatus,
@@ -25,18 +11,9 @@ import { acpRelativeTime } from "./acp-agent-copy";
 import { antigravityRuntimeView, type AntigravityRuntimeView } from "./antigravity-runtime-view";
 import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "./ManagedRuntimeProgress";
 import { SettingsField } from "./SettingsLayout";
-import "./antigravity-compliance.css";
 
 export const ANTIGRAVITY_RUNTIME_FIELD_ID = "settings-antigravity-runtime";
 export const ANTIGRAVITY_ACCOUNT_FIELD_ID = "settings-antigravity-account";
-export const ANTIGRAVITY_BILLING_FIELD_ID = "settings-antigravity-billing";
-
-export type AntigravityComplianceUpdate = {
-  automationRestrictionDisabled: boolean;
-  apiBillingAttestation: AntigravityApiBillingAttestation | null;
-  policies?: ProviderAutomationPolicyTable;
-};
-
 type SignInStep = "opening" | "code" | "verifying";
 
 export function AntigravitySetup(props: {
@@ -44,32 +21,11 @@ export function AntigravitySetup(props: {
   entry: AcpAgentSettingsEntry;
   children: ReactNode;
   onChanged: () => void;
-  automationRestrictionDisabled?: boolean;
-  apiBillingAttestation?: AntigravityApiBillingAttestation;
-  billingStatus?: AntigravityBillingDetectionStatus;
-  providerAutomationPolicies?: ProviderAutomationPolicyTable;
-  providerAutomationStatus?: DesktopProviderAutomationStatus;
-  saving?: boolean;
-  attestationGateOpen?: boolean;
-  onAttestationGateOpenChange?: (open: boolean) => void;
-  onSaveAntigravityCompliance?: (update: AntigravityComplianceUpdate) => Promise<boolean>;
 }) {
   const { desktopApi, entry } = props;
   const request = desktopApi?.antigravitySetup;
   const [runtime, setRuntime] = useState<AntigravityRuntimeStatus>();
   const [release, setRelease] = useState<AntigravityReleaseStatus>();
-  const [billingFromSetup, setBillingFromSetup] = useState<AntigravityBillingDetectionStatus>();
-  // When the authoritative Settings snapshot delivers a fresh billing status
-  // (including an invalidation back to `unknown` with `detectedAt: undefined`),
-  // drop any local setup cache so stale pre-invalidation readings never stick.
-  useEffect(() => {
-    if (props.billingStatus !== undefined) {
-      setBillingFromSetup(undefined);
-    }
-  }, [props.billingStatus]);
-  const [refreshingBilling, setRefreshingBilling] = useState(false);
-  const [billingError, setBillingError] = useState<string>();
-  const [localGateOpen, setLocalGateOpen] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string>();
   const [installing, setInstalling] = useState(false);
@@ -82,12 +38,6 @@ export function AntigravitySetup(props: {
   const [seconds, setSeconds] = useState(0);
   const attempt = useRef<string | undefined>(undefined);
   const progress = useManagedRuntimeProgress(desktopApi, "antigravity", { installing });
-  const gateOpen = props.attestationGateOpen ?? localGateOpen;
-  const setGateOpen = (next: boolean) => {
-    setLocalGateOpen(next);
-    props.onAttestationGateOpenChange?.(next);
-  };
-
   async function send(action: AntigravitySetupRequest): Promise<AntigravitySetupResult> {
     return await request?.(action).catch(() => ({
       ok: false, message: "Antigravity setup is unavailable. Try again.",
@@ -118,7 +68,6 @@ export function AntigravitySetup(props: {
       if (!current) return;
       if (result.ok) {
         setRuntime(result.runtime);
-        if (result.billing) setBillingFromSetup(result.billing);
         if (result.runtime && result.runtime.status !== "unsupported") {
           void checkForUpdatesRef.current(false);
         }
@@ -192,21 +141,6 @@ export function AntigravitySetup(props: {
       return;
     }
     setVerifiedCommand(completed.verifiedCommand);
-    if (completed.billing) setBillingFromSetup(completed.billing);
-    setGateOpen(false);
-    props.onChanged();
-  }
-
-  async function refreshBillingMode(): Promise<void> {
-    setRefreshingBilling(true);
-    setBillingError(undefined);
-    const result = await send({ action: "refresh-billing-mode" });
-    setRefreshingBilling(false);
-    if (!result.ok) {
-      setBillingError(result.message);
-      return;
-    }
-    if (result.billing) setBillingFromSetup(result.billing);
     props.onChanged();
   }
 
@@ -326,340 +260,18 @@ export function AntigravitySetup(props: {
           </div>
         }
       />
-      {props.onSaveAntigravityCompliance || billingFromSetup || props.billingStatus ? (
-        <AntigravityBillingComplianceField
-          entryInstalled={entry.installed}
-          billingStatus={billingFromSetup ?? props.billingStatus}
-          automationRestrictionDisabled={props.automationRestrictionDisabled}
-          apiBillingAttestation={
-            props.apiBillingAttestation
-            ?? props.providerAutomationPolicies?.["acp:antigravity"]?.attestation
-            ?? props.providerAutomationStatus?.attestation
-          }
-          providerAutomationPolicies={props.providerAutomationPolicies ?? {}}
-          providerAutomationStatus={props.providerAutomationStatus}
-          saving={props.saving}
-          refreshingBilling={refreshingBilling}
-          billingError={billingError}
-          gateOpen={gateOpen}
-          onGateOpenChange={setGateOpen}
-          onRefreshBillingMode={() => void refreshBillingMode()}
-          onSaveCompliance={props.onSaveAntigravityCompliance}
-        />
-      ) : null}
+      <SettingsField
+        label="Terms & privacy"
+        sub="Google permits the unmodified Antigravity harness through supported ACP, headless CLI, and cross-harness interfaces."
+        control={
+          <div className="settings-paths">
+            <p>Google's Antigravity Terms and Privacy Policy apply. Interactions may be reviewed and used to improve Google's products, depending on your data settings. Avoid confidential data unless your applicable terms permit it.</p>
+            <p>Enterprise and Workspace access may be governed by administrator-accepted terms. Third-party models have additional terms. Account access, usage limits, and charges still apply.</p>
+            <p>PwrAgent uses the official runtime. Reusing its credentials outside that runtime, bypassing it, using it as a raw model proxy, or pooling individual entitlements is prohibited.</p>
+          </div>
+        }
+      />
     </>
-  );
-}
-
-function formatAttestationDateTime(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  return new Date(ms).toLocaleString();
-}
-
-function billingModeHeadline(
-  status: AntigravityBillingDetectionStatus | undefined,
-): { label: string; tone: "ok" | "warning" } {
-  switch (status?.billingMode) {
-    case "api_billing":
-      return { label: "API-rate billing confirmed", tone: "ok" };
-    case "consumer_oauth":
-      return { label: "Consumer Google OAuth plan", tone: "warning" };
-    default:
-      return { label: "Billing mode unknown · restricted by default", tone: "warning" };
-  }
-}
-
-export function AntigravityBillingComplianceField(props: {
-  entryInstalled: boolean;
-  billingStatus?: AntigravityBillingDetectionStatus;
-  automationRestrictionDisabled?: boolean;
-  apiBillingAttestation?: AntigravityApiBillingAttestation;
-  providerAutomationPolicies: ProviderAutomationPolicyTable;
-  providerAutomationStatus?: DesktopProviderAutomationStatus;
-  saving?: boolean;
-  refreshingBilling?: boolean;
-  billingError?: string;
-  gateOpen: boolean;
-  onGateOpenChange: (open: boolean) => void;
-  onRefreshBillingMode?: () => void;
-  onSaveCompliance?: (update: AntigravityComplianceUpdate) => Promise<boolean>;
-}) {
-  const [checkedIds, setCheckedIds] = useState<
-    Record<AntigravityAttestationChecklistItem["id"], boolean>
-  >({
-    api_rates: false,
-    consumer_terms: false,
-    re_enable_on_switch: false,
-  });
-  const [complianceSaving, setComplianceSaving] = useState(false);
-  const [complianceError, setComplianceError] = useState<string>();
-
-  const attestation = props.apiBillingAttestation;
-  const hasValidAttestation = isValidAntigravityApiBillingAttestation(attestation);
-  const configuredAllow =
-    props.automationRestrictionDisabled === true
-    || props.providerAutomationPolicies["acp:antigravity"]?.mode === "allow";
-  const restrictionDisabled = configuredAllow && hasValidAttestation;
-  const allChecked = ANTIGRAVITY_ATTESTATION_CHECKLIST.every(
-    (item) => checkedIds[item.id] === true,
-  );
-  const headline = billingModeHeadline(props.billingStatus);
-  const checkedSuffix =
-    props.billingStatus?.detectedAt !== undefined
-      ? ` · checked ${acpRelativeTime(props.billingStatus.detectedAt)}`
-      : "";
-  const canRefresh =
-    Boolean(props.onRefreshBillingMode)
-    && props.entryInstalled
-    && props.billingStatus?.canRefresh !== false;
-
-  const resetChecklist = () => {
-    setCheckedIds({
-      api_rates: false,
-      consumer_terms: false,
-      re_enable_on_switch: false,
-    });
-  };
-
-  const handleDisableRestriction = async () => {
-    if (!props.onSaveCompliance || !allChecked) return;
-    setComplianceSaving(true);
-    setComplianceError(undefined);
-    try {
-      const nextAttestation = createAntigravityApiBillingAttestation();
-      const nextPolicies = normalizeProviderAutomationPolicies({
-        ...props.providerAutomationPolicies,
-        "acp:antigravity": {
-          provider: "acp:antigravity",
-          mode: "allow",
-          attestation: nextAttestation,
-        },
-      });
-      const saved = await props.onSaveCompliance({
-        automationRestrictionDisabled: true,
-        apiBillingAttestation: nextAttestation,
-        policies: nextPolicies,
-      });
-      if (!saved) {
-        setComplianceError("PwrAgent could not save your API-rate billing confirmation.");
-        return;
-      }
-      resetChecklist();
-      props.onGateOpenChange(false);
-    } catch (error) {
-      setComplianceError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setComplianceSaving(false);
-    }
-  };
-
-  const handleConfirmAccurate = async () => {
-    if (!props.onSaveCompliance || !attestation) return;
-    setComplianceSaving(true);
-    setComplianceError(undefined);
-    try {
-      const updated = confirmAntigravityApiBillingAttestation(attestation);
-      const nextPolicies = normalizeProviderAutomationPolicies({
-        ...props.providerAutomationPolicies,
-        "acp:antigravity": {
-          provider: "acp:antigravity",
-          mode: "allow",
-          attestation: updated,
-        },
-      });
-      const saved = await props.onSaveCompliance({
-        automationRestrictionDisabled: true,
-        apiBillingAttestation: updated,
-        policies: nextPolicies,
-      });
-      if (!saved) {
-        setComplianceError("PwrAgent could not update your confirmation timestamp.");
-      }
-    } catch (error) {
-      setComplianceError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setComplianceSaving(false);
-    }
-  };
-
-  const handleReEnableRestriction = async () => {
-    if (!props.onSaveCompliance) return;
-    setComplianceSaving(true);
-    setComplianceError(undefined);
-    try {
-      const nextPolicies: ProviderAutomationPolicyTable = {
-        ...props.providerAutomationPolicies,
-      };
-      delete nextPolicies["acp:antigravity"];
-      const saved = await props.onSaveCompliance({
-        automationRestrictionDisabled: false,
-        apiBillingAttestation: null,
-        policies: normalizeProviderAutomationPolicies(nextPolicies),
-      });
-      if (!saved) {
-        setComplianceError("PwrAgent could not re-enable the automated invocation restriction.");
-        return;
-      }
-      resetChecklist();
-      props.onGateOpenChange(false);
-    } catch (error) {
-      setComplianceError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setComplianceSaving(false);
-    }
-  };
-
-  const busy = Boolean(props.saving || complianceSaving);
-
-  return (
-    <SettingsField
-      label="Billing & automation"
-      fieldId={ANTIGRAVITY_BILLING_FIELD_ID}
-      sub="Consumer Google plans restrict automated handoffs and sub-agents under Google's Antigravity Terms. PwrAgent keeps automated invocations restricted by default unless API-rate billing is confirmed."
-      error={complianceError ?? props.billingError}
-      control={
-        <div className="antigravity-compliance">
-          <p className="antigravity-compliance__status-line" role="status">
-            <span
-              className={`status-dot${headline.tone === "ok" ? " status-dot--ok" : " status-dot--warning"}`}
-              aria-hidden="true"
-            />
-            <span>{headline.label}{checkedSuffix}</span>
-          </p>
-          {props.billingStatus?.detail ? (
-            <p className="antigravity-compliance__detail">
-              {props.billingStatus.detail}
-            </p>
-          ) : null}
-
-          {canRefresh ? (
-            <div className="settings-inline-actions">
-              <button
-                type="button"
-                className="button button--secondary"
-                disabled={busy || props.refreshingBilling}
-                onClick={props.onRefreshBillingMode}
-              >
-                {props.refreshingBilling ? "Checking billing mode…" : "Refresh billing mode"}
-              </button>
-            </div>
-          ) : null}
-
-          {restrictionDisabled && attestation ? (
-            <div className="antigravity-compliance__warning" role="note">
-              <p className="antigravity-compliance__warning-title settings-warning">
-                Automated handoffs and sub-agents are enabled under your API-rate billing confirmation. Re-enable this restriction if you switch back to a consumer plan.
-              </p>
-              <div className="antigravity-compliance__timestamps">
-                <span>
-                  <strong>Agreed:</strong> {formatAttestationDateTime(attestation.acknowledgedAt)}
-                </span>
-                <span>
-                  <strong>Last confirmed:</strong> {formatAttestationDateTime(attestation.confirmedAt)}
-                </span>
-              </div>
-              {props.onSaveCompliance ? (
-                <div className="settings-inline-actions">
-                  <button
-                    type="button"
-                    className="button button--secondary"
-                    disabled={busy}
-                    onClick={() => void handleConfirmAccurate()}
-                  >
-                    {complianceSaving ? "Saving…" : "Confirm still accurate"}
-                  </button>
-                  <button
-                    type="button"
-                    className="button button--ghost"
-                    disabled={busy}
-                    onClick={() => void handleReEnableRestriction()}
-                  >
-                    Re-enable restriction
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : props.onSaveCompliance ? (
-            props.gateOpen ? (
-              <div className="antigravity-compliance__gate">
-                <p className="antigravity-compliance__gate-heading">
-                  Confirm pay-as-you-go API billing to disable this restriction
-                </p>
-                <div className="antigravity-compliance__checklist">
-                  {ANTIGRAVITY_ATTESTATION_CHECKLIST.map((item) => {
-                    const checked = checkedIds[item.id];
-                    return (
-                      <label
-                        key={item.id}
-                        className={`antigravity-compliance__check-row${checked ? " is-checked" : ""}`}
-                      >
-                        <input
-                          type="checkbox"
-                          className="antigravity-compliance__check-input"
-                          checked={checked}
-                          disabled={busy}
-                          onChange={(event) => {
-                            const nextChecked = event.currentTarget.checked;
-                            setCheckedIds((current) => ({
-                              ...current,
-                              [item.id]: nextChecked,
-                            }));
-                          }}
-                        />
-                        <span
-                          className={`antigravity-compliance__check-box${checked ? " is-on" : ""}`}
-                          aria-hidden="true"
-                        />
-                        <span className="antigravity-compliance__check-label">
-                          {item.label}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-                <div className="settings-inline-actions">
-                  <button
-                    type="button"
-                    className="button button--primary"
-                    disabled={!allChecked || busy}
-                    onClick={() => void handleDisableRestriction()}
-                  >
-                    {complianceSaving ? "Saving…" : "Disable restriction"}
-                  </button>
-                  <button
-                    type="button"
-                    className="button button--ghost"
-                    disabled={busy}
-                    onClick={() => {
-                      resetChecklist();
-                      setComplianceError(undefined);
-                      props.onGateOpenChange(false);
-                    }}
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="settings-inline-actions">
-                <button
-                  type="button"
-                  className="button button--ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    setComplianceError(undefined);
-                    props.onGateOpenChange(true);
-                  }}
-                >
-                  Disable restriction…
-                </button>
-              </div>
-            )
-          ) : null}
-        </div>
-      }
-    />
   );
 }
 

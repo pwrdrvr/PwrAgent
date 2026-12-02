@@ -1,8 +1,9 @@
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
-import { ipcMain, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import {
+  FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_LANDING_CHANNEL,
@@ -10,11 +11,14 @@ import {
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
 } from "../../../shared/ipc";
+import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
+import { showFactoryWindow } from "../factory-window";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
 import { requestShowThread } from "../window-show-thread";
 
 const channels = [
+  FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
   FACTORY_LANDING_CHANNEL,
@@ -43,6 +47,13 @@ export function registerFactoryIpcHandlers(
   autopilot?: false | ((request: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
+  ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
+    if (!isTopFrame(event) || !isLocalMainWindowWebContents(event.sender)) {
+      throw new Error("Open Factory from the local sidebar.");
+    }
+    const sourceWindow = BrowserWindow.fromWebContents(event.sender);
+    showFactoryWindow({ sourceWindow });
+  });
   ipcMain.handle(FACTORY_ADMISSION_CHANNEL, (event, request: unknown) => {
     if (!isTopFrame(event) || !isLocalMainWindowWebContents(event.sender)) {
       throw new Error("Factory admission is available to this profile's local operator.");
@@ -80,10 +91,22 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);
     const ref = typeof reference === "string" && reference.length <= 1024 ? parseThreadUrl(reference) : undefined;
-    if (!ref?.backend || ref.instanceId || ref.profile) throw new Error("This evidence has no local thread link.");
+    if (!ref?.backend || ref.profile) throw new Error("This evidence has no valid PwrAgent thread link.");
+    let localInstanceId: string | undefined;
+    if (ref.instanceId) {
+      try {
+        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      } catch {
+        localInstanceId = undefined;
+      }
+    }
+    const remoteInstanceId = ref.instanceId && ref.instanceId !== localInstanceId ? ref.instanceId : undefined;
     const target = primaryMainWindowWebContents();
     const routed = target && requestShowThread({
-      backend: ref.backend, threadId: ref.threadId, messageId: ref.messageId,
+      backend: ref.backend,
+      threadId: ref.threadId,
+      ...(ref.messageId ? { messageId: ref.messageId } : {}),
+      ...(remoteInstanceId ? { federationTarget: { scope: "remote", instanceId: remoteInstanceId } } : {}),
     }, { preferWebContents: target, requirePreferred: true });
     if (!routed) throw new Error("Open the main PwrAgent window to view this thread.");
   });

@@ -1,8 +1,9 @@
 # Startup storage maintenance
 
 Implementation following the operator's review of
-[the real-copy investigation](archived-thread-retention.md). This change has
-not been run against the live default profile or released.
+[the real-copy investigation](archived-thread-retention.md). The
+[SQLite write-volume report](../../apps/desktop/docs/sqlite-write-volume.md#large-profile-startup-reclamation)
+records the follow-up measurement on an isolated profile.
 
 ## Product behavior
 
@@ -70,6 +71,16 @@ listing. The UI therefore explicitly describes the first-confirmation rule.
 
 ## Work and disk bounds
 
+Existing Antigravity rollouts have a one-time, automatic pass through this
+worker, independent of the database size, daily database check, and history
+removal preference. It streams a replacement beside each rollout, preserving
+the transcript and keeping the same visible diff windows as an ordinary read.
+It replaces a file only when it shrank and kept the same identity and version
+since the read began. The final swap serializes with app runtime registration
+and defers behind another live instance. A later startup can resume after
+cancellation or limited disk space. Unreadable or malformed records keep their
+original files, and archive snapshots are kept in place.
+
 `storage-maintenance-worker.ts` runs in an Electron utility process. Each delete
 transaction touches one thread and one artifact family, with at most 128 indexed
 candidate rows and 256 KiB of logical content plus a fixed row allowance. This
@@ -96,20 +107,25 @@ sessions shorter than an hour. Closing the database cancels the pending sweep.
 Incremental vacuum is capped at 256 pages; no full rewrite or auto-vacuum
 conversion runs in this sweep. Its existing expiry transaction is unchanged.
 
-Full VACUUM is a separate visible phase, once per admitted day. Admission requires
-free disk of at least three times the pre-cleanup logical database size. SQLite
-performs the rewrite and index rebuild; there is no application file swap or
-fresh-database cutover. Cancellation terminates the worker even during VACUUM.
-A failed truncating checkpoint prevents reporting successful reclamation.
+Reclamation runs after the retention and ordinary expiry sweeps. An
+incremental-auto-vacuum database with free pages reclaims up to 32 MiB of
+freelist pages per admitted run. Each transaction requests up to 1 MiB of
+freelist pages, with a five-millisecond yield between transactions. SQLite can
+also remove pointer-map pages as the file shrinks. Before each slice, the worker
+checks for at least 8 MiB of free disk space to accommodate WAL frames for
+relocated pages and their bookkeeping. If it runs low, it checkpoints any
+committed reclamation and defers the remaining slices. A pinned checkpoint
+prevents reporting successful reclamation.
 
-The real-copy investigation measured about 214 MiB of WAL for full VACUUM after
-the tool-detail cleanup. Running that rewrite once daily at that retained size
-therefore costs roughly **224 MB/day** of WAL, plus cleanup and checkpoint writes;
-it does not become free on later days with little to reclaim. This is the
-operator-requested daily-compaction policy, not a claim that VACUUM is always
-necessary. The earlier 79 MiB free-page and 94 MiB post-VACUUM savings are from
-the investigation's batch implementation, not a benchmark of this more
-conservative row-sliced worker.
+An older database without auto-vacuum is eligible for one full rebuild when
+its freelist spans at least 64 MiB and at least 10% of the database. The rebuild
+enables incremental auto-vacuum for later runs and retains the existing free
+disk check of three times the larger of the logical and on-disk sizes before
+cleanup. Below the threshold, SQLite can reuse the free pages for later writes. An empty freelist skips
+reclamation once the database file reflects the logical size. If the file is
+still larger, the worker retries the truncating checkpoint. SQLite performs
+all page movement and index rebuilding. Cancellation terminates the worker and keeps
+committed changes.
 
 ## Validation and repeatable checks
 
@@ -126,10 +142,11 @@ Checked-in regression coverage:
 The feature has commit budgets in `sqlite-write-budgets.json` and direct WAL
 frame budgets in `storage-maintenance-page-budgets.json`. On the synthetic
 128 × 1 KiB object fixture, deletion plus its retention fence writes 29 frames
-on 29 pages, one commit, 119,512 bytes. The subsequent compaction phase writes
-255 frames on 254 pages, two WAL commit markers, 1,050,632 bytes (including its
-auto-vacuum pragma). Direct frame measurement occurs before checkpointing;
-the generic instrumentation alone cannot measure VACUUM or WAL truncation.
+on 29 pages, one commit, 119,512 frame bytes. Incremental reclamation on that
+fixture writes one 4,120-byte frame in one transaction. The old full rebuild
+wrote 255 frames on the same fixture. Direct frame measurement occurs before
+checkpointing because the generic instrumentation samples only prepared DML
+and transaction-wrapper WAL growth.
 An explicit on/off preference pair writes 12,360 bytes in two commits, with
 no writes for repeated identical choices (about **0.0124 MB** per pair).
 Daily admission/completion writes 12,360 bytes in two commits, about
@@ -137,8 +154,8 @@ Daily admission/completion writes 12,360 bytes in two commits, about
 browse session in one commit / 12,360 bytes; ten equivalent startups per day
 project **0.124 MB/day**, with actual cost depending on expired data and page
 layout. One archive/repeat-observation/restore cycle writes 16,480
-bytes; 100 such cycles/day projects **1.65 MB/day**. Deletion and VACUUM volume
-depend on actual content and page layout and must be accounted for separately.
+bytes. At 100 cycles per day that is **1.65 MB/day**. Deletion, reclamation and
+checkpoint I/O depend on page layout and are measured separately.
 
 ```sh
 pnpm test apps/desktop/src/main/__tests__/storage-maintenance.test.ts apps/desktop/src/main/__tests__/storage-maintenance-window.test.ts apps/desktop/src/main/__tests__/state-db.test.ts apps/desktop/src/main/__tests__/state-db-creation.test.ts

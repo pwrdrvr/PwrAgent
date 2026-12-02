@@ -1,12 +1,51 @@
-import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
+import { randomBytes } from "node:crypto";
+import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
+import {
+  API_KEY_FEATURE_META,
+  API_KEY_MAX_COUNT,
+  apiKeySecretName,
+  compatibleFeaturesForProvider,
+  computeApiKeySha256Prefix,
+  deriveApiKeyFingerprint,
+  detectApiKeyProvider,
+  detectJwtExpiresAt,
+  evaluateApiKeyEligibility,
+  filterAllowedFeaturesForProvider,
+  isApiKeyProvider,
+  isApiKeySecretName,
+  normalizeApiKeyExpiresAt,
+  suggestApiKeyName,
+  validateApiKeyBaseUrl,
+  validateApiKeyName,
+  validateApiKeyNote,
+  validateApiKeyRawValue,
+  validateOpenAiDashboardId,
+  type ApiKeyFeatureId,
+  type ApiKeyLastAuthError,
+  type ApiKeyProvider,
+  type ApiKeyRecord,
+  type DesktopApiKeySnapshotEntry,
+  type DesktopApiKeysSnapshot,
+  type LegacyApiKeySlotStatus,
+} from "@pwragent/shared/api-keys";
+import {
+  buildBindFeaturesPatch,
+  buildClearInvalidBindingsPatch,
+  collectApiKeyBindings,
+  indexApiKeyBindings,
+} from "./api-key-vault-helpers";
+import { verifyApiKey } from "./api-key-verifier";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   EMPTY_PROVIDER_AUTOMATION_POLICIES,
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationStatus,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
 import { getProviderAutomationConditionalRule } from "./provider-automation-policy-rules";
+import { resolveDesktopProviderConcurrencyStatus } from "./provider-automation-policy-service";
 import { assertHotCpuCaptureRules, primaryHotCpuRule } from "@pwragent/shared/hot-cpu-rules";
 import { telegramBotAccountId } from "@pwragent/shared/messaging-id-validation";
 import { createTelegramConnectionId, telegramConnectionSecretName } from "./telegram-connections-config";
@@ -35,7 +74,17 @@ import { normalizeThreadArchivePolicy } from "@pwragent/shared/thread-archive-po
 import { bundledGitExecutable, bundledGitLfsExecutable } from "../bundled-git";
 import { gitRuntimeEnvironment } from "../git-runtime";
 import { createTokenMiserStorage } from "../storage/desktop-runtime-storage";
-import { resolveResearchHarnessSource } from "@pwragent/shared/research-harness";
+import {
+  MATHOS_PLATFORM_DEFAULT_ORIGIN,
+  resolveResearchHarnessSource,
+  type ResearchHarnessConfig,
+} from "@pwragent/shared/research-harness";
+import { DECISION_LOCAL_DEFAULT_ENDPOINT } from "@pwragent/shared/decision-models";
+import {
+  DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+  DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+  type DesktopTurnRecoverySettings,
+} from "@pwragent/shared/turn-recovery";
 import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   DESKTOP_UI_LAYOUT_DEFAULTS,
@@ -47,7 +96,15 @@ import {
 import { FORGE_PRODUCTS, type ForgeKind } from "@pwragent/shared/forge-product";
 import { codexAuthState } from "../codex-auth-state";
 import type {
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
   DesktopAppearanceDensity,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   DesktopDarkTheme,
   DesktopLightTheme,
   DesktopAppearanceTheme,
@@ -103,7 +160,6 @@ import type {
   DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
 import type {
-  AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
 } from "@pwragent/shared/antigravity-billing";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
@@ -195,6 +251,7 @@ import { DesktopConfigStore } from "./config-store/desktop-config-store";
 import type { ConfigUpdateResult } from "./config-store/desktop-config-store";
 import {
   CONFIG_DOMAIN_KEYS,
+  resolveProviderAutomationGlobalDefault,
   resolveSpendAlertPolicy,
   resolveToolOutputAlertPolicy,
   type ConfigDomainMap,
@@ -947,28 +1004,28 @@ export class DesktopSettingsService {
       undefined,
       secretStorage.available,
     );
-    const decisionLocalApiKey = await this.readSecretState(
+    const legacyDecisionLocalApiKey = await this.readSecretState(
       "decisionLocalApiKey",
       undefined,
       secretStorage.available,
     );
-    const typesafeJevApiKey = await this.readSecretState(
+    const legacyTypesafeJevApiKey = await this.readSecretState(
       "typesafeJevApiKey",
       undefined,
       secretStorage.available,
     );
-    const openaiDecisionsApiKey = await this.readSecretState(
+    const legacyOpenaiDecisionsApiKey = await this.readSecretState(
       "openaiDecisionsApiKey",
       OPENAI_DECISIONS_API_KEY_ENV,
       secretStorage.available,
     );
-    const audioTranscriptionApiKey = await this.readSecretState(
+    const legacyAudioTranscriptionApiKey = await this.readSecretState(
       "openaiTranscriptionApiKey",
       undefined,
       secretStorage.available,
     );
     // No environment fallback: the bridge receives this key only from the store.
-    const mathosPlatformApiKey = await this.readSecretState(
+    const legacyMathosPlatformApiKey = await this.readSecretState(
       "mathosPlatformApiKey",
       undefined,
       secretStorage.available,
@@ -976,6 +1033,67 @@ export class DesktopSettingsService {
     const codexModelProviderKeyIds = secretStorage.available && config.models?.codex?.providers?.length
       ? await this.readCodexModelProviderKeyIds()
       : new Set<string>();
+    const apiKeysSnapshot = await this.buildApiKeysSnapshot(config, secretStorage.available, {
+      audioTranscription: legacyAudioTranscriptionApiKey.configured && legacyAudioTranscriptionApiKey.source === "keychain",
+      openaiDecisions: legacyOpenaiDecisionsApiKey.source === "keychain"
+        || (legacyOpenaiDecisionsApiKey.source === "env" && await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false)),
+      decisionJev: legacyTypesafeJevApiKey.configured && legacyTypesafeJevApiKey.source === "keychain",
+      decisionLocal: legacyDecisionLocalApiKey.configured && legacyDecisionLocalApiKey.source === "keychain",
+      researchMathos: legacyMathosPlatformApiKey.configured && legacyMathosPlatformApiKey.source === "keychain",
+      codexModelProviderIds: [...codexModelProviderKeyIds],
+    });
+    const apiKeysById = new Map(apiKeysSnapshot.keys.map((k) => [k.id, k]));
+    const hasBoundKey = (
+      feature: ApiKeyFeatureId,
+      keyId: string | undefined,
+      endpointUrl?: string,
+    ): boolean => {
+      if (!keyId) return false;
+      const entry = apiKeysById.get(keyId);
+      return Boolean(entry?.secretStored && evaluateApiKeyEligibility(entry, feature, endpointUrl).eligible);
+    };
+    const effectiveSecretState = (
+      legacy: DesktopSettingsSecretState,
+      boundConfigured: boolean,
+    ): DesktopSettingsSecretState => {
+      if (legacy.source === "env") return legacy;
+      if (boundConfigured) {
+        return {
+          configured: true,
+          source: "keychain",
+          writable: secretStorage.available,
+        };
+      }
+      return legacy;
+    };
+    const decisionLocalApiKey = effectiveSecretState(
+      legacyDecisionLocalApiKey,
+      hasBoundKey(
+        "decision_local",
+        config.models?.decisionModels?.local?.apiKeyId,
+        config.models?.decisionModels?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT,
+      ),
+    );
+    const typesafeJevApiKey = effectiveSecretState(
+      legacyTypesafeJevApiKey,
+      hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
+    );
+    const openaiDecisionsApiKey = effectiveSecretState(
+      legacyOpenaiDecisionsApiKey,
+      hasBoundKey("openai_decisions", config.models?.openaiDecisions?.apiKeyId),
+    );
+    const audioTranscriptionApiKey = effectiveSecretState(
+      legacyAudioTranscriptionApiKey,
+      hasBoundKey("audio_transcription", config.models?.audioTranscriptionApiKeyId),
+    );
+    const mathosPlatformApiKey = effectiveSecretState(
+      legacyMathosPlatformApiKey,
+      hasBoundKey(
+        "research_mathos",
+        config.research?.mathos?.apiKeyId,
+        config.research?.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN,
+      ),
+    );
     const managedCodexRuntime = this.managedCodexRuntime;
     const managedCodexError = this.managedCodexError;
     const codexDiscovery = this.readActiveCodexDiscovery(config);
@@ -1041,6 +1159,7 @@ export class DesktopSettingsService {
       fetchedAt: this.now(),
       configPath: this.configPath,
       configError: error,
+      apiKeys: apiKeysSnapshot,
       runtime: {
         tokenMiser: {
           boundedCommandsSupported: process.platform !== "win32",
@@ -1150,6 +1269,16 @@ export class DesktopSettingsService {
           config.general?.pdfAnalysisEnabled,
           true,
         ),
+        turnRecovery: {
+          rateLimitAutoContinue: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.rateLimitAutoContinue,
+            DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+          ),
+          transientErrorAutoRetry: this.resolveConfigBoolean(
+            config.general?.turnRecovery?.transientErrorAutoRetry,
+            DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+          ),
+        },
         developerMode: this.resolveConfigBoolean(
           config.general?.developerMode,
           this.defaultDeveloperMode(),
@@ -1786,11 +1915,21 @@ export class DesktopSettingsService {
         helperModels: config.models?.helperModels ?? { helpers: {} },
         taskMonitorModels: config.models?.taskMonitorModels ?? {},
         autoCompaction: config.models?.autoCompaction ?? [],
+        providerAutomationDefault: {
+          value: normalizeProviderAutomationGlobalDefault(
+            config.models?.providerAutomationDefault,
+          ),
+          source:
+            config.models?.providerAutomationDefault === undefined
+              ? "default"
+              : "config",
+        },
         providerAutomationPolicies: normalizeProviderAutomationPolicies(
           config.models?.providerAutomationPolicies,
         ),
         providerAutomationStatus: this.buildProviderAutomationStatuses(
           config.models?.providerAutomationPolicies,
+          config.models?.providerAutomationDefault,
         ),
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
@@ -1803,6 +1942,9 @@ export class DesktopSettingsService {
           true,
         ),
         audioTranscriptionApiKey,
+        ...(config.models?.audioTranscriptionApiKeyId
+          ? { audioTranscriptionApiKeyId: config.models.audioTranscriptionApiKeyId }
+          : {}),
         claudeContextWindow: {
           value: config.models?.claude?.contextWindow ?? "1m",
           source: config.models?.claude?.contextWindow === undefined ? "default" : "config",
@@ -1821,7 +1963,8 @@ export class DesktopSettingsService {
           skillProfiles: config.models?.codex?.skillProfiles ?? [],
           providers: (config.models?.codex?.providers ?? []).map((provider) => ({
             ...provider,
-            hasApiKey: codexModelProviderKeyIds.has(provider.id),
+            hasApiKey: codexModelProviderKeyIds.has(provider.id)
+              || hasBoundKey("codex_model_provider", provider.apiKeyId, provider.baseUrl),
           })),
           allowFast: this.resolveConfigBoolean(
             config.models?.codex?.allowFast,
@@ -1910,11 +2053,27 @@ export class DesktopSettingsService {
           enabled: this.resolveForgeEnabled("gitlab", glabDiscovery),
           path: this.resolveString(config.applications?.glab?.path, GLAB_COMMAND_ENV),
           host: this.resolveString(config.applications?.glab?.host, GLAB_HOST_ENV),
+          hostSelection: {
+            value: config.applications?.glab?.hostSelection ?? "all",
+            source: config.applications?.glab?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.glab?.allowedHosts ?? [],
+            source: config.applications?.glab?.allowedHosts ? "config" : "default",
+          },
           discovery: glabDiscovery,
         },
         gh: {
           enabled: this.resolveForgeEnabled("github", ghDiscovery),
           path: this.resolveString(config.applications?.gh?.path, GH_COMMAND_ENV),
+          hostSelection: {
+            value: config.applications?.gh?.hostSelection ?? "all",
+            source: config.applications?.gh?.hostSelection ? "config" : "default",
+          },
+          allowedHosts: {
+            value: config.applications?.gh?.allowedHosts ?? [],
+            source: config.applications?.gh?.allowedHosts ? "config" : "default",
+          },
           discovery: ghDiscovery,
         },
         git: {
@@ -2397,6 +2556,20 @@ export class DesktopSettingsService {
     ).value;
   }
 
+  resolveTurnRecoverySettings(): DesktopTurnRecoverySettings {
+    const turnRecovery = this.readGeneralConfig().turnRecovery;
+    return {
+      rateLimitAutoContinue: this.resolveConfigBoolean(
+        turnRecovery?.rateLimitAutoContinue,
+        DEFAULT_RATE_LIMIT_AUTO_CONTINUE,
+      ).value,
+      transientErrorAutoRetry: this.resolveConfigBoolean(
+        turnRecovery?.transientErrorAutoRetry,
+        DEFAULT_TRANSIENT_ERROR_AUTO_RETRY,
+      ).value,
+    };
+  }
+
   /** The operator's bounds on agents' `notify_operator` notices. */
   resolveAgentNotificationLimits(): AgentNotificationLimits {
     const resolved = this.resolveAgentNotificationSettings(
@@ -2876,6 +3049,9 @@ export class DesktopSettingsService {
       this.abortManagedCodexUpdate();
     }
     const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
+    if (patch.models?.codex?.providers !== undefined) {
+      this.emitCodexModelProviderKeysChanged();
+    }
     if (
       patch.models?.codex?.path !== undefined
       || managedCodexPatched
@@ -2964,6 +3140,7 @@ export class DesktopSettingsService {
     value: string,
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection setup to save this credential.");
+    if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to manage named API keys.");
     if (isMessagingRuntimeSecret(secret)) {
       this.configStore.requireSavedMessagingSafetyAcknowledgment();
     }
@@ -2987,6 +3164,7 @@ export class DesktopSettingsService {
     secret: DesktopSettingsSecretName,
   ): Promise<DesktopSettingsSecretState> {
     if (secret.startsWith("telegramBotToken:")) throw new Error("Use Telegram connection settings to remove this credential.");
+    if (isApiKeySecretName(secret)) throw new Error("Use API Keys settings to remove named API keys.");
     if (secret === "telegramBotToken" && this.readConfiguredTelegramConnections() !== undefined) {
       throw new Error("Disable the Telegram connection to stop using it.");
     }
@@ -3149,12 +3327,60 @@ export class DesktopSettingsService {
    */
   /** Presence of the MathOS Platform key, without decrypting it. */
   async hasMathosPlatformApiKey(): Promise<boolean> {
+    const research = this.configStore.read("research");
+    const origin = research.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN;
+    if (await this.hasBoundApiKey("research_mathos", research.mathos?.apiKeyId, origin)) {
+      return true;
+    }
     return await this.options.secretStore.hasSecret("mathosPlatformApiKey");
   }
 
   resolveMathosPlatformApiKeySync(): string | undefined {
+    const research = this.configStore.read("research");
+    const origin = research.mathos?.origin ?? MATHOS_PLATFORM_DEFAULT_ORIGIN;
+    const bound = this.resolveBoundApiKeySync("research_mathos", research.mathos?.apiKeyId, origin);
+    if (bound) return bound;
     // A store that cannot be read throws, so the bridge never starts silently signed out.
     return this.options.secretStore.getSecretSync?.("mathosPlatformApiKey") || undefined;
+  }
+
+  /**
+   * Ordered resolution for the Research custom bridge model:
+   * (1) configured `api_key_env` process env var -> (2) bound `research.harness.api_key_id`
+   * validated against `research_harness_model` & endpoint origin.
+   */
+  resolveResearchHarnessModelApiKeySync(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): string | undefined {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return undefined;
+    const fromEnv = config.apiKeyEnv ? readEnvString(env, config.apiKeyEnv) : undefined;
+    if (fromEnv) return fromEnv;
+    return this.resolveBoundApiKeySync("research_harness_model", config.apiKeyId, config.endpoint);
+  }
+
+  hasResearchHarnessModelApiKeySync(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): boolean {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return false;
+    if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
+    const record = this.findEligibleBoundKeyRecord("research_harness_model", config.apiKeyId, config.endpoint);
+    if (!record) return false;
+    return Boolean(this.options.secretStore.hasSecretSync?.(apiKeySecretName(record.id)));
+  }
+
+  /** Whether a Research bridge model key is configured (env or stored vault slot). Never decrypts. */
+  async hasResearchHarnessModelApiKey(
+    harness?: ResearchHarnessConfig,
+    env: NodeJS.ProcessEnv = this.env,
+  ): Promise<boolean> {
+    const config = harness ?? this.configStore.read("research").harness;
+    if (!config) return false;
+    if (config.apiKeyEnv && Boolean(readEnvString(env, config.apiKeyEnv))) return true;
+    return await this.hasBoundApiKey("research_harness_model", config.apiKeyId, config.endpoint);
   }
 
   async resolvePwrGitMcpCredential(): Promise<string | undefined> {
@@ -4093,6 +4319,11 @@ export class DesktopSettingsService {
     return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
   }
 
+  /** Saved `[models] provider_automation_default`, normalized to a valid mode. */
+  resolveProviderAutomationGlobalDefault(): ProviderAutomationGlobalDefaultMode {
+    return resolveProviderAutomationGlobalDefault(this.readModelsConfig());
+  }
+
   /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
   resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
     return (
@@ -4101,60 +4332,13 @@ export class DesktopSettingsService {
     );
   }
 
-  resolveAntigravityApiBillingAttestation(): AntigravityApiBillingAttestation | undefined {
-    return (
-      this.configStore.read("providers").antigravity.configured.apiBillingAttestation
-      ?? this.resolveProviderAutomationPolicies()["acp:antigravity"]?.attestation
-    );
-  }
-
-  /**
-   * Automatically re-enable Antigravity's automated-invocation restriction and
-   * clear any prior API-rate attestation after a fresh Google OAuth sign-in.
-   */
-  async reLockAntigravityAutomationRestriction(): Promise<boolean> {
-    // Reload from disk through configStore first so a recent cross-window write
-    // cannot slip past a file watcher that is still catching up.
-    this.configStore.reloadFromDisk("watch");
-    const current = this.readConfig().config;
-    const policies = normalizeProviderAutomationPolicies(
-      current.models?.providerAutomationPolicies,
-    );
-    const antigravityPolicy = policies["acp:antigravity"];
-    const wasDisabled =
-      current.acpAgents?.antigravity?.automationRestrictionDisabled === true
-      || antigravityPolicy?.mode === "allow"
-      || Boolean(current.acpAgents?.antigravity?.apiBillingAttestation)
-      || Boolean(antigravityPolicy?.attestation);
-    if (!wasDisabled) {
-      return false;
-    }
-    const nextPolicies: ProviderAutomationPolicyTable = { ...policies };
-    if (antigravityPolicy?.mode === "require_human_dispatch") {
-      nextPolicies["acp:antigravity"] = {
-        provider: "acp:antigravity",
-        mode: "require_human_dispatch",
-      };
-    } else {
-      delete nextPolicies["acp:antigravity"];
-    }
-    await this.writeConfigPatchTargeted({
-      acpAgents: {
-        antigravity: {
-          automationRestrictionDisabled: false,
-          apiBillingAttestation: null,
-        },
-      },
-      models: {
-        providerAutomationPolicies: nextPolicies,
-      },
-    });
-    return true;
-  }
-
   private buildProviderAutomationStatuses(
     policies: ProviderAutomationPolicyTable | undefined,
+    globalDefault?: ProviderAutomationGlobalDefaultMode,
   ): Record<string, DesktopProviderAutomationStatus> {
+    const normalizedDefault = normalizeProviderAutomationGlobalDefault(
+      globalDefault,
+    );
     const normalized = normalizeProviderAutomationPolicies(policies);
     const knownProviders: AppServerBackendKind[] = [
       "codex",
@@ -4171,22 +4355,16 @@ export class DesktopSettingsService {
     }
     const statuses: Record<string, DesktopProviderAutomationStatus> = {};
     for (const provider of providers) {
-      const evaluation = evaluateProviderAutomationPolicy({
+      statuses[provider] = buildProviderAutomationStatus({
         provider,
-        callerOrigin: "automation",
+        globalDefault: normalizedDefault,
         policies: normalized,
         conditionalRule: getProviderAutomationConditionalRule(provider),
+        concurrencyStatus: resolveDesktopProviderConcurrencyStatus(
+          provider,
+          normalized,
+        ),
       });
-      statuses[provider] = {
-        provider,
-        configuredMode: evaluation.configuredMode,
-        effectiveDecision: evaluation.decision,
-        source:
-          evaluation.source === "operator_caller" ? "default" : evaluation.source,
-        ...(evaluation.reason ? { reason: evaluation.reason } : {}),
-        ...(evaluation.ruleId ? { ruleId: evaluation.ruleId } : {}),
-        ...(evaluation.attestation ? { attestation: evaluation.attestation } : {}),
-      };
     }
     return statuses;
   }
@@ -4200,41 +4378,105 @@ export class DesktopSettingsService {
   }
 
   /** Whether OpenAI Decisions is on, and its dashboard ids. Not secrets. */
-  resolveOpenAIDecisionsSettings(): { enabled?: boolean; organizationId?: string; projectId?: string } {
-    return this.readModelsConfig().openaiDecisions ?? {};
+  resolveOpenAIDecisionsSettings(): { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string } {
+    const raw = this.readModelsConfig().openaiDecisions ?? {};
+    const bound = this.findEligibleBoundKeyRecord("openai_decisions", raw.apiKeyId);
+    return {
+      ...raw,
+      ...(raw.organizationId ? {} : bound?.organizationId ? { organizationId: bound.organizationId } : {}),
+      ...(raw.projectId ? {} : bound?.projectId ? { projectId: bound.projectId } : {}),
+    };
   }
 
   /**
-   * The OpenAI Decisions key: the env override first, as for messaging
-   * tokens, then the saved secret. Only the decisions service calls this,
-   * once per request.
+   * Ordered OpenAI Decisions key resolution with source attribution:
+   * (1) env override -> (2) bound `openai_decisions.api_key_id` validated against
+   * `[[api_keys.keys]]` & `allowed_features` -> (3) legacy `openaiDecisionsApiKey`.
    */
+  async resolveOpenAIDecisionsApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "env" | "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const fromEnv = readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV);
+    if (fromEnv) return { value: fromEnv, source: "env" };
+    const keyId = this.readModelsConfig().openaiDecisions?.apiKeyId;
+    const bound = await this.resolveBoundApiKey("openai_decisions", keyId);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
   async resolveOpenAIDecisionsApiKey(): Promise<string | undefined> {
-    return readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV)
-      ?? await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+    return (await this.resolveOpenAIDecisionsApiKeyWithSource()).value;
+  }
+
+  /**
+   * Ordered Audio Transcription key resolution with source attribution:
+   * (1) bound `models.audio_transcription_api_key_id` -> (2) legacy `openaiTranscriptionApiKey`.
+   */
+  async resolveOpenAITranscriptionApiKeyWithSource(): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const keyId = this.readModelsConfig().audioTranscriptionApiKeyId;
+    const bound = await this.resolveBoundApiKey("audio_transcription", keyId);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
   }
 
   async resolveOpenAITranscriptionApiKey(): Promise<string | undefined> {
-    return await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+    return (await this.resolveOpenAITranscriptionApiKeyWithSource()).value;
   }
 
-  /** Whether an OpenAI Decisions key is set, from env or the store. Never decrypts. */
+  /** Whether an OpenAI Decisions key is set, from env, named vault, or legacy slot. Never decrypts. */
   async hasOpenAIDecisionsApiKey(): Promise<boolean> {
-    return Boolean(readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV))
-      || await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false);
+    if (readEnvString(this.env, OPENAI_DECISIONS_API_KEY_ENV)) return true;
+    const keyId = this.readModelsConfig().openaiDecisions?.apiKeyId;
+    if (await this.hasBoundApiKey("openai_decisions", keyId)) return true;
+    return await this.options.secretStore.hasSecret("openaiDecisionsApiKey").catch(() => false);
   }
 
-  /** Whether a local or Jev decision key is saved. Never decrypts. */
+  /** Whether a local or Jev decision key is saved (named vault or legacy slot). Never decrypts. */
   async hasDecisionApiKey(provider: DecisionProviderId): Promise<boolean> {
+    const decision = this.readModelsConfig().decisionModels;
+    const feature: ApiKeyFeatureId = provider === "local" ? "decision_local" : "decision_jev";
+    const keyId = provider === "local" ? decision?.local?.apiKeyId : decision?.jev?.apiKeyId;
+    const endpoint = provider === "local"
+      ? decision?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT
+      : undefined;
+    if (await this.hasBoundApiKey(feature, keyId, endpoint)) return true;
     return await this.options.secretStore
       .hasSecret(provider === "local" ? "decisionLocalApiKey" : "typesafeJevApiKey")
       .catch(() => false);
   }
 
-  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
-    return await this.options.secretStore.getSecret(
+  async resolveDecisionApiKeyWithSource(provider: DecisionProviderId): Promise<{
+    value?: string;
+    source: "vault" | "legacy" | "none";
+    apiKeyId?: string;
+  }> {
+    const decision = this.readModelsConfig().decisionModels;
+    const feature: ApiKeyFeatureId = provider === "local" ? "decision_local" : "decision_jev";
+    const keyId = provider === "local" ? decision?.local?.apiKeyId : decision?.jev?.apiKeyId;
+    const endpoint = provider === "local"
+      ? decision?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT
+      : undefined;
+    const bound = await this.resolveBoundApiKey(feature, keyId, endpoint);
+    if (bound && keyId) return { value: bound, source: "vault", apiKeyId: keyId };
+    const legacy = await this.options.secretStore.getSecret(
       provider === "local" ? "decisionLocalApiKey" : "typesafeJevApiKey",
     );
+    if (legacy) return { value: legacy, source: "legacy" };
+    return { source: "none" };
+  }
+
+  async resolveDecisionApiKey(provider: DecisionProviderId): Promise<string | undefined> {
+    return (await this.resolveDecisionApiKeyWithSource(provider)).value;
   }
 
   resolveCodexConfigOverrides(): string[] {
@@ -4249,8 +4491,8 @@ export class DesktopSettingsService {
     return [...(this.readModelsConfig().codex?.providers ?? [])];
   }
 
-  /** Stored provider API keys, keyed by provider id. Main process only. */
-  async resolveCodexModelProviderKeys(): Promise<Record<string, string>> {
+  /** Legacy Codex provider keys stored in the single JSON map slot. */
+  private async readLegacyCodexModelProviderKeys(): Promise<Record<string, string>> {
     try {
       const keys = parseCodexModelProviderKeys(
         await this.options.secretStore.getSecret("codexModelProviderKeys"),
@@ -4263,7 +4505,40 @@ export class DesktopSettingsService {
   }
 
   /**
-   * Which providers have a stored key. Snapshots are read often, so the key
+   * Stored provider API keys, keyed by provider id. Main process only.
+   * Ordered fallback per provider: bound `api_key_id` -> legacy `codexModelProviderKeys[id]`.
+   */
+  async resolveCodexModelProviderKeys(): Promise<Record<string, string>> {
+    const legacy = await this.readLegacyCodexModelProviderKeys();
+    const resolved: Record<string, string> = { ...legacy };
+    const providers = this.resolveCodexModelProviders();
+    if (!providers.some((provider) => provider.apiKeyId)) {
+      return resolved;
+    }
+    const recordsById = new Map(this.readApiKeyRecords().map((record) => [record.id, record]));
+    const decryptedById = new Map<string, string | undefined>();
+    for (const provider of providers) {
+      if (!provider.apiKeyId) continue;
+      const record = recordsById.get(provider.apiKeyId);
+      if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+        continue;
+      }
+      let secret: string | undefined;
+      if (decryptedById.has(record.id)) {
+        secret = decryptedById.get(record.id);
+      } else {
+        secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+        decryptedById.set(record.id, secret);
+      }
+      if (secret) {
+        resolved[provider.id] = secret;
+      }
+    }
+    return resolved;
+  }
+
+  /**
+   * Which providers have a stored legacy key. Snapshots are read often, so the key
    * map is decrypted at most once per process; every write goes through
    * `setCodexModelProviderApiKey`, which keeps the ids current.
    */
@@ -4274,7 +4549,7 @@ export class DesktopSettingsService {
     if (!await this.options.secretStore.hasSecret("codexModelProviderKeys").catch(() => false)) {
       return new Set();
     }
-    await this.resolveCodexModelProviderKeys();
+    await this.readLegacyCodexModelProviderKeys();
     return this.codexModelProviderKeyIds ?? new Set();
   }
 
@@ -4309,7 +4584,7 @@ export class DesktopSettingsService {
   private codexModelProviderKeyWrites: Promise<void> = Promise.resolve();
 
   private async writeCodexModelProviderApiKey(providerId: string, key: string | undefined): Promise<void> {
-    const keys = await this.resolveCodexModelProviderKeys();
+    const keys = await this.readLegacyCodexModelProviderKeys();
     if (key) {
       keys[providerId] = key;
     } else {
@@ -4672,6 +4947,27 @@ export class DesktopSettingsService {
     );
   }
 
+  resolveGlabHostPreference(): string | undefined {
+    const configured = this.configStore.read("applications").glab?.host;
+    return (
+      readEnvString(this.env, GLAB_HOST_ENV)
+      || configured?.trim()
+      || undefined
+    );
+  }
+
+  resolveForgeHostSelection(provider: ForgeKind): {
+    mode: "all" | "selected";
+    allowedHosts: string[];
+  } {
+    const applications = this.configStore.read("applications");
+    const entry = applications[FORGE_PRODUCTS[provider].cli];
+    return {
+      mode: entry?.hostSelection ?? "all",
+      allowedHosts: entry?.allowedHosts ?? [],
+    };
+  }
+
   resolveGitCommandPreference(): string | undefined {
     return readEnvString(this.env, GIT_COMMAND_ENV)
       ?? (this.configStore.read("applications").git?.path?.trim() || undefined);
@@ -4873,6 +5169,7 @@ export class DesktopSettingsService {
     const fileStatus = this.configStore.fileStatus();
     return {
       config: structuredClone({
+        apiKeys: this.configStore.read("apiKeys"),
         general: this.configStore.read("general").settings,
         onboarding: onboarding.completedSource === "migrated"
           ? {}
@@ -5787,6 +6084,665 @@ export class DesktopSettingsService {
     }
   }
 
+  private readonly apiKeyAuthErrors = new Map<
+    string,
+    { valueSha256Prefix: string; error: ApiKeyLastAuthError }
+  >();
+  /** Serializes vault read-modify-write mutations so concurrent calls never clobber `[[api_keys.keys]]`. */
+  private apiKeyMutationTail: Promise<unknown> = Promise.resolve();
+
+  private runApiKeyMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.apiKeyMutationTail.then(fn, fn);
+    this.apiKeyMutationTail = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  /** Read the current named API key metadata records from config. */
+  readApiKeyRecords(): ApiKeyRecord[] {
+    return [...(this.configStore.read("apiKeys").keys ?? [])];
+  }
+
+  /** Record an in-memory auth failure for a named key; cleared automatically when rotated. */
+  recordApiKeyAuthError(
+    keyId: string,
+    error: Omit<ApiKeyLastAuthError, "at"> & { at?: string },
+  ): void {
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return;
+    this.apiKeyAuthErrors.set(keyId, {
+      valueSha256Prefix: record.valueSha256Prefix,
+      error: {
+        ...error,
+        at: error.at ?? new Date(this.now()).toISOString(),
+      },
+    });
+  }
+
+  clearApiKeyAuthError(keyId: string): void {
+    this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  /** Resolve a specific named key by id, validating eligibility for `feature` (and optional endpoint origin). */
+  async resolveNamedApiKeyById(
+    keyId: string,
+    feature?: ApiKeyFeatureId,
+    endpointUrl?: string,
+  ): Promise<string | undefined> {
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return undefined;
+    if (feature && !evaluateApiKeyEligibility(record, feature, endpointUrl).eligible) {
+      return undefined;
+    }
+    return await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+  }
+
+  private findEligibleBoundKeyRecord(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): ApiKeyRecord | undefined {
+    if (!keyId) return undefined;
+    const record = this.readApiKeyRecords().find((entry) => entry.id === keyId);
+    if (!record) return undefined;
+    return evaluateApiKeyEligibility(record, feature, endpointUrl).eligible
+      ? record
+      : undefined;
+  }
+
+  private async hasBoundApiKey(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): Promise<boolean> {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return false;
+    return await this.options.secretStore
+      .hasSecret(apiKeySecretName(record.id))
+      .catch(() => false);
+  }
+
+  private async resolveBoundApiKey(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): Promise<string | undefined> {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return undefined;
+    return await this.options.secretStore.getSecret(apiKeySecretName(record.id));
+  }
+
+  private resolveBoundApiKeySync(
+    feature: ApiKeyFeatureId,
+    keyId: string | undefined,
+    endpointUrl?: string,
+  ): string | undefined {
+    const record = this.findEligibleBoundKeyRecord(feature, keyId, endpointUrl);
+    if (!record) return undefined;
+    return this.options.secretStore.getSecretSync?.(apiKeySecretName(record.id)) || undefined;
+  }
+
+  private async buildApiKeysSnapshot(
+    config: DesktopSettingsConfig,
+    secretStoreAvailable: boolean,
+    legacySlots: LegacyApiKeySlotStatus,
+  ): Promise<DesktopApiKeysSnapshot> {
+    const records = config.apiKeys?.keys ?? [];
+    if (records.length === 0) {
+      return { keys: [], legacySlots };
+    }
+    const bindingsByKeyId = indexApiKeyBindings(config);
+    const hasSecretSync = this.options.secretStore.hasSecretSync?.bind(this.options.secretStore);
+    const keys = await Promise.all(records.map(async (record): Promise<DesktopApiKeySnapshotEntry> => {
+      const slot = apiKeySecretName(record.id);
+      let secretStored = false;
+      let secretError: string | undefined;
+      if (secretStoreAvailable) {
+        try {
+          secretStored = hasSecretSync
+            ? hasSecretSync(slot)
+            : await this.options.secretStore.hasSecret(slot);
+          secretError = this.options.secretStore.getSecretAccessError?.(slot);
+        } catch (error) {
+          secretError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      const authErrorEntry = this.apiKeyAuthErrors.get(record.id);
+      const lastAuthError =
+        authErrorEntry && authErrorEntry.valueSha256Prefix === record.valueSha256Prefix
+          ? authErrorEntry.error
+          : undefined;
+      if (authErrorEntry && !lastAuthError) {
+        this.apiKeyAuthErrors.delete(record.id);
+      }
+      return {
+        ...record,
+        secretStored,
+        ...(secretError ? { secretError } : {}),
+        ...(lastAuthError ? { lastAuthError } : {}),
+        boundFeatures: bindingsByKeyId.get(record.id) ?? [],
+      };
+    }));
+    return { keys, legacySlots };
+  }
+
+  private async readLegacySlotsForAutoBind(): Promise<LegacyApiKeySlotStatus> {
+    const has = (secret: DesktopSettingsSecretName) =>
+      this.options.secretStore.hasSecret(secret).catch(() => false);
+    const [audio, openaiDec, jev, local, mathos, codexIds] = await Promise.all([
+      has("openaiTranscriptionApiKey"),
+      has("openaiDecisionsApiKey"),
+      has("typesafeJevApiKey"),
+      has("decisionLocalApiKey"),
+      has("mathosPlatformApiKey"),
+      this.readCodexModelProviderKeyIds(),
+    ]);
+    return {
+      audioTranscription: audio,
+      openaiDecisions: openaiDec,
+      decisionJev: jev,
+      decisionLocal: local,
+      researchMathos: mathos,
+      codexModelProviderIds: [...codexIds],
+    };
+  }
+
+  /** Create a new named API key: encrypts secret in `state.db`, writes non-secret metadata + optional bindings to `config.toml`. */
+  async createApiKey(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.createApiKeyLocked(request));
+  }
+
+  private async createApiKeyLocked(request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    if (!isApiKeyProvider(request.provider)) {
+      throw new Error("Choose a valid API key provider.");
+    }
+    const existing = this.readApiKeyRecords();
+    if (existing.length >= API_KEY_MAX_COUNT) {
+      throw new Error(`You can store at most ${API_KEY_MAX_COUNT} API keys in one profile.`);
+    }
+    const valueProblem = validateApiKeyRawValue(request.value);
+    if (valueProblem) throw new Error(valueProblem);
+    const trimmedValue = request.value.trim();
+
+    const nameProblem = validateApiKeyName(request.name, request.provider, existing);
+    if (nameProblem) throw new Error(nameProblem);
+    const noteProblem = validateApiKeyNote(request.note);
+    if (noteProblem) throw new Error(noteProblem);
+
+    const orgProblem = request.provider === "openai"
+      ? validateOpenAiDashboardId(request.organizationId)
+      : undefined;
+    if (orgProblem) throw new Error(`Organization ID: ${orgProblem}`);
+    const projProblem = request.provider === "openai"
+      ? validateOpenAiDashboardId(request.projectId)
+      : undefined;
+    if (projProblem) throw new Error(`Project ID: ${projProblem}`);
+
+    const baseUrlResult = request.provider === "custom"
+      ? validateApiKeyBaseUrl(request.baseUrl)
+      : { ok: true as const, value: undefined };
+    if (!baseUrlResult.ok) throw new Error(baseUrlResult.error);
+
+    let expiresAt = request.expiresAt ? normalizeApiKeyExpiresAt(request.expiresAt) : undefined;
+    if (request.expiresAt && !expiresAt) {
+      throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+    }
+    let expiresAtSource = expiresAt ? (request.expiresAtSource ?? "user") : undefined;
+    if (!expiresAt) {
+      const jwtExpiry = detectJwtExpiresAt(trimmedValue);
+      if (jwtExpiry) {
+        expiresAt = jwtExpiry;
+        expiresAtSource = "detected";
+      }
+    }
+
+    const allowedFeatures = filterAllowedFeaturesForProvider(
+      request.provider,
+      request.allowedFeatures,
+    );
+    const id = `ak_${randomBytes(12).toString("base64url")}`;
+    const nowIso = new Date(this.now()).toISOString();
+    const record: ApiKeyRecord = {
+      id,
+      provider: request.provider,
+      name: request.name.trim(),
+      ...(request.note?.trim() ? { note: request.note.trim() } : {}),
+      fingerprint: deriveApiKeyFingerprint(trimmedValue),
+      valueSha256Prefix: computeApiKeySha256Prefix(trimmedValue),
+      ...(request.provider === "openai" && request.organizationId?.trim()
+        ? { organizationId: request.organizationId.trim() }
+        : {}),
+      ...(request.provider === "openai" && request.projectId?.trim()
+        ? { projectId: request.projectId.trim() }
+        : {}),
+      ...(baseUrlResult.value ? { baseUrl: baseUrlResult.value } : {}),
+      ...(expiresAt ? { expiresAt, expiresAtSource } : {}),
+      allowedFeatures,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    // Store encrypted secret first so an unavailable keychain fails cleanly before touching TOML.
+    const slot = apiKeySecretName(id);
+    await this.options.secretStore.setSecret(slot, trimmedValue);
+    try {
+      const currentConfig = this.readCurrentConfigObject();
+      const legacySlots = await this.readLegacySlotsForAutoBind();
+      const { patch: bindPatch } = request.bindFeatures?.length
+        ? buildBindFeaturesPatch(currentConfig, record, request.bindFeatures, legacySlots)
+        : { patch: {} };
+      await this.writeConfigPatchTargeted({
+        ...bindPatch,
+        apiKeys: { keys: [...existing, record] },
+      });
+    } catch (error) {
+      await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
+      throw error;
+    }
+
+    const snapshot = await this.readSettingsProjection();
+    const key = snapshot.apiKeys?.keys.find((entry) => entry.id === id);
+    return { key, snapshot };
+  }
+
+  /** Update non-secret metadata for an existing named key and clear any bindings invalidated by the change. */
+  async updateApiKey(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.updateApiKeyLocked(request));
+  }
+
+  private async updateApiKeyLocked(request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const index = existing.findIndex((entry) => entry.id === request.id);
+    if (index === -1) throw new Error("API key not found.");
+    const current = existing[index]!;
+
+    const nextName = request.name !== undefined ? request.name.trim() : current.name;
+    const nameProblem = validateApiKeyName(nextName, current.provider, existing, current.id);
+    if (nameProblem) throw new Error(nameProblem);
+
+    const nextNote = request.note === null
+      ? undefined
+      : request.note !== undefined
+        ? request.note.trim() || undefined
+        : current.note;
+    const noteProblem = validateApiKeyNote(nextNote);
+    if (noteProblem) throw new Error(noteProblem);
+
+    const nextOrg = current.provider === "openai"
+      ? request.organizationId === null
+        ? undefined
+        : request.organizationId !== undefined
+          ? request.organizationId.trim() || undefined
+          : current.organizationId
+      : undefined;
+    const orgProblem = validateOpenAiDashboardId(nextOrg);
+    if (orgProblem) throw new Error(`Organization ID: ${orgProblem}`);
+
+    const nextProj = current.provider === "openai"
+      ? request.projectId === null
+        ? undefined
+        : request.projectId !== undefined
+          ? request.projectId.trim() || undefined
+          : current.projectId
+      : undefined;
+    const projProblem = validateOpenAiDashboardId(nextProj);
+    if (projProblem) throw new Error(`Project ID: ${projProblem}`);
+
+    let nextBaseUrl = current.baseUrl;
+    if (current.provider === "custom" && request.baseUrl !== undefined) {
+      if (request.baseUrl === null || !request.baseUrl.trim()) {
+        nextBaseUrl = undefined;
+      } else {
+        const validated = validateApiKeyBaseUrl(request.baseUrl);
+        if (!validated.ok) throw new Error(validated.error);
+        nextBaseUrl = validated.value;
+      }
+    }
+
+    let nextExpiresAt = current.expiresAt;
+    let nextExpiresAtSource = current.expiresAtSource;
+    if (request.expiresAt === null) {
+      nextExpiresAt = undefined;
+      nextExpiresAtSource = undefined;
+    } else if (request.expiresAt !== undefined) {
+      if (!request.expiresAt.trim()) {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      } else {
+        const normalized = normalizeApiKeyExpiresAt(request.expiresAt);
+        if (!normalized) throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+        nextExpiresAt = normalized;
+        nextExpiresAtSource = request.expiresAtSource ?? "user";
+      }
+    }
+
+    const nextAllowed = request.allowedFeatures !== undefined
+      ? filterAllowedFeaturesForProvider(current.provider, request.allowedFeatures)
+      : current.allowedFeatures;
+
+    const updated: ApiKeyRecord = {
+      ...current,
+      name: nextName,
+      ...(nextNote ? { note: nextNote } : { note: undefined }),
+      ...(nextOrg ? { organizationId: nextOrg } : { organizationId: undefined }),
+      ...(nextProj ? { projectId: nextProj } : { projectId: undefined }),
+      ...(nextBaseUrl ? { baseUrl: nextBaseUrl } : { baseUrl: undefined }),
+      ...(nextExpiresAt
+        ? { expiresAt: nextExpiresAt, expiresAtSource: nextExpiresAtSource ?? "user" }
+        : { expiresAt: undefined, expiresAtSource: undefined }),
+      allowedFeatures: nextAllowed,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    // Strip explicit undefined fields cleanly
+    const cleanUpdated: ApiKeyRecord = {
+      id: updated.id,
+      provider: updated.provider,
+      name: updated.name,
+      ...(updated.note ? { note: updated.note } : {}),
+      fingerprint: updated.fingerprint,
+      valueSha256Prefix: updated.valueSha256Prefix,
+      ...(updated.organizationId ? { organizationId: updated.organizationId } : {}),
+      ...(updated.projectId ? { projectId: updated.projectId } : {}),
+      ...(updated.baseUrl ? { baseUrl: updated.baseUrl } : {}),
+      ...(updated.expiresAt ? { expiresAt: updated.expiresAt, expiresAtSource: updated.expiresAtSource } : {}),
+      allowedFeatures: updated.allowedFeatures,
+      createdAt: updated.createdAt,
+      updatedAt: updated.updatedAt,
+    };
+
+    const nextKeys = existing.map((entry, idx) => (idx === index ? cleanUpdated : entry));
+    const currentConfig = this.readCurrentConfigObject();
+    const { patch: unbindPatch } = buildClearInvalidBindingsPatch(
+      currentConfig,
+      current.id,
+      cleanUpdated,
+    );
+    await this.writeConfigPatchTargeted({
+      ...unbindPatch,
+      apiKeys: { keys: nextKeys },
+    });
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
+      snapshot,
+    };
+  }
+
+  /** Rotate a named key's secret in place without breaking feature bindings, clearing stale auth errors. */
+  async rotateApiKey(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.rotateApiKeyLocked(request));
+  }
+
+  private async rotateApiKeyLocked(request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const index = existing.findIndex((entry) => entry.id === request.id);
+    if (index === -1) throw new Error("API key not found.");
+    const current = existing[index]!;
+
+    const valueProblem = validateApiKeyRawValue(request.value);
+    if (valueProblem) throw new Error(valueProblem);
+    const trimmedValue = request.value.trim();
+
+    const newShaPrefix = computeApiKeySha256Prefix(trimmedValue);
+    let nextExpiresAt = current.expiresAt;
+    let nextExpiresAtSource = current.expiresAtSource;
+    if (request.expiresAt === null) {
+      nextExpiresAt = undefined;
+      nextExpiresAtSource = undefined;
+    } else if (request.expiresAt !== undefined) {
+      if (!request.expiresAt.trim()) {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      } else {
+        const normalized = normalizeApiKeyExpiresAt(request.expiresAt);
+        if (!normalized) throw new Error("Enter a valid expiration date (YYYY-MM-DD or RFC3339).");
+        nextExpiresAt = normalized;
+        nextExpiresAtSource = request.expiresAtSource ?? "user";
+      }
+    } else {
+      const jwtExpiry = detectJwtExpiresAt(trimmedValue);
+      if (jwtExpiry) {
+        nextExpiresAt = jwtExpiry;
+        nextExpiresAtSource = "detected";
+      } else if (current.expiresAtSource === "detected") {
+        nextExpiresAt = undefined;
+        nextExpiresAtSource = undefined;
+      }
+    }
+
+    const slot = apiKeySecretName(current.id);
+    const previousSecret = await this.options.secretStore.getSecret(slot).catch(() => undefined);
+    await this.options.secretStore.setSecret(slot, trimmedValue);
+    const rotated: ApiKeyRecord = {
+      id: current.id,
+      provider: current.provider,
+      name: current.name,
+      ...(current.note ? { note: current.note } : {}),
+      fingerprint: deriveApiKeyFingerprint(trimmedValue),
+      valueSha256Prefix: newShaPrefix,
+      ...(current.organizationId ? { organizationId: current.organizationId } : {}),
+      ...(current.projectId ? { projectId: current.projectId } : {}),
+      ...(current.baseUrl ? { baseUrl: current.baseUrl } : {}),
+      ...(nextExpiresAt ? { expiresAt: nextExpiresAt, expiresAtSource: nextExpiresAtSource ?? "user" } : {}),
+      allowedFeatures: current.allowedFeatures,
+      createdAt: current.createdAt,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    const nextKeys = existing.map((entry, idx) => (idx === index ? rotated : entry));
+    try {
+      await this.writeConfigPatchTargeted({ apiKeys: { keys: nextKeys } });
+    } catch (error) {
+      if (previousSecret !== undefined) {
+        await this.options.secretStore.setSecret(slot, previousSecret).catch(() => undefined);
+      } else {
+        await this.options.secretStore.deleteSecret(slot).catch(() => undefined);
+      }
+      throw error;
+    }
+    // Rotation clears any previously recorded auth error for this key.
+    this.apiKeyAuthErrors.delete(current.id);
+    const bindings = collectApiKeyBindings(this.readCurrentConfigObject(), current.id);
+    if (bindings.some((binding) => binding.feature === "codex_model_provider")) {
+      this.emitCodexModelProviderKeysChanged();
+    }
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: snapshot.apiKeys?.keys.find((entry) => entry.id === current.id),
+      snapshot,
+    };
+  }
+
+  /** Atomically remove a named key from `config.toml`, clear all referencing bindings, and delete its `state.db` slot. */
+  async deleteApiKey(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.deleteApiKeyLocked(request));
+  }
+
+  private async deleteApiKeyLocked(request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    const existing = this.readApiKeyRecords();
+    const target = existing.find((entry) => entry.id === request.id);
+    if (!target) {
+      return { snapshot: await this.readSettingsProjection() };
+    }
+    const remaining = existing.filter((entry) => entry.id !== request.id);
+    const currentConfig = this.readCurrentConfigObject();
+    const { patch: clearBindingsPatch } = buildClearInvalidBindingsPatch(
+      currentConfig,
+      request.id,
+    );
+    await this.writeConfigPatchTargeted({
+      ...clearBindingsPatch,
+      apiKeys: { keys: remaining },
+    });
+    await this.options.secretStore.deleteSecret(apiKeySecretName(request.id));
+    this.apiKeyAuthErrors.delete(request.id);
+    return { snapshot: await this.readSettingsProjection() };
+  }
+
+  /** Promote an unmigrated legacy single-purpose secret into a named key and bind the feature atomically. */
+  async promoteLegacyApiKey(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    return await this.runApiKeyMutation(async () => await this.promoteLegacyApiKeyLocked(request));
+  }
+
+  private async promoteLegacyApiKeyLocked(request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> {
+    let rawValue: string | undefined;
+    let legacySecretToDelete: DesktopSettingsSecretName | undefined;
+    let codexTargetId: string | undefined;
+    let customBaseUrl: string | undefined;
+
+    switch (request.feature) {
+      case "audio_transcription":
+        rawValue = await this.options.secretStore.getSecret("openaiTranscriptionApiKey");
+        legacySecretToDelete = "openaiTranscriptionApiKey";
+        break;
+      case "openai_decisions":
+        rawValue = await this.options.secretStore.getSecret("openaiDecisionsApiKey");
+        legacySecretToDelete = "openaiDecisionsApiKey";
+        break;
+      case "decision_jev":
+        rawValue = await this.options.secretStore.getSecret("typesafeJevApiKey");
+        legacySecretToDelete = "typesafeJevApiKey";
+        break;
+      case "decision_local":
+        rawValue = await this.options.secretStore.getSecret("decisionLocalApiKey");
+        legacySecretToDelete = "decisionLocalApiKey";
+        customBaseUrl = this.readModelsConfig().decisionModels?.local?.endpoint ?? DECISION_LOCAL_DEFAULT_ENDPOINT;
+        break;
+      case "research_mathos":
+        rawValue = await this.options.secretStore.getSecret("mathosPlatformApiKey");
+        legacySecretToDelete = "mathosPlatformApiKey";
+        break;
+      case "codex_model_provider": {
+        if (!request.targetId) throw new Error("Choose a Codex model provider to promote its legacy key.");
+        const legacyMap = await this.readLegacyCodexModelProviderKeys();
+        rawValue = legacyMap[request.targetId];
+        codexTargetId = request.targetId;
+        const providerConfig = this.resolveCodexModelProviders().find((p) => p.id === request.targetId);
+        customBaseUrl = providerConfig?.baseUrl;
+        break;
+      }
+      case "research_harness_model":
+        throw new Error("Research bridge model uses an environment variable, not a legacy stored secret.");
+    }
+
+    if (!rawValue?.trim()) {
+      throw new Error(`No legacy key is stored for ${API_KEY_FEATURE_META[request.feature].label}.`);
+    }
+
+    const detected = detectApiKeyProvider(rawValue);
+    const defaultProvider: ApiKeyProvider =
+      detected && compatibleFeaturesForProvider(detected).includes(request.feature)
+        ? detected
+        : API_KEY_FEATURE_META[request.feature].defaultProvider;
+    const existing = this.readApiKeyRecords();
+    const suggestedName = request.name?.trim() || suggestApiKeyName(defaultProvider, existing);
+    const allowedFeatures = request.allowedFeatures?.length
+      ? filterAllowedFeaturesForProvider(defaultProvider, [...request.allowedFeatures, request.feature])
+      : [...compatibleFeaturesForProvider(defaultProvider)];
+
+    const created = await this.createApiKeyLocked({
+      provider: defaultProvider,
+      name: suggestedName,
+      value: rawValue,
+      ...(request.note ? { note: request.note } : {}),
+      ...(request.expiresAt ? { expiresAt: request.expiresAt } : {}),
+      ...(defaultProvider === "custom" && customBaseUrl ? { baseUrl: customBaseUrl } : {}),
+      allowedFeatures,
+      bindFeatures: [{
+        feature: request.feature,
+        ...(codexTargetId ? { targetId: codexTargetId } : {}),
+        force: true,
+      }],
+    });
+
+    // Clear the old legacy slot after the named key and binding are safely committed.
+    if (legacySecretToDelete) {
+      await this.options.secretStore.deleteSecret(legacySecretToDelete).catch(() => undefined);
+    } else if (codexTargetId) {
+      await this.setCodexModelProviderApiKey(codexTargetId, undefined).catch(() => undefined);
+    }
+    const snapshot = await this.readSettingsProjection();
+    return {
+      key: created.key ? snapshot.apiKeys?.keys.find((entry) => entry.id === created.key?.id) : undefined,
+      snapshot,
+    };
+  }
+
+  /** Opt-in zero-cost key verification (plus OpenRouter `expires_at` auto-detection). */
+  async testApiKey(
+    request: TestApiKeyRequest,
+    fetchImpl?: typeof globalThis.fetch,
+  ): Promise<TestApiKeyResponse> {
+    const explicitValue = request.value?.trim();
+    let rawValue = explicitValue;
+    let provider = request.provider;
+    let organizationId = request.organizationId;
+    let projectId = request.projectId;
+    let baseUrl = request.baseUrl;
+    let savedRecord: ApiKeyRecord | undefined;
+
+    if (request.id) {
+      savedRecord = this.readApiKeyRecords().find((entry) => entry.id === request.id);
+      if (!savedRecord) {
+        return { ok: false, summary: "API key not found." };
+      }
+      provider = savedRecord.provider;
+      if (!explicitValue) {
+        // When decrypting a stored secret, ignore caller-supplied URL/account overrides so the secret
+        // can never be sent to an arbitrary host or project/org header.
+        organizationId = savedRecord.organizationId;
+        projectId = savedRecord.projectId;
+        baseUrl = savedRecord.baseUrl;
+        rawValue = (await this.options.secretStore.getSecret(apiKeySecretName(savedRecord.id)))?.trim();
+      } else {
+        organizationId ??= savedRecord.organizationId;
+        projectId ??= savedRecord.projectId;
+        baseUrl ??= savedRecord.baseUrl;
+      }
+    }
+    if (!rawValue) {
+      return { ok: false, summary: "Enter an API key to test." };
+    }
+    const result = await verifyApiKey({
+      provider,
+      apiKey: rawValue,
+      organizationId,
+      projectId,
+      baseUrl,
+      mathosOrigin: this.configStore.read("research").mathos?.origin,
+      fetch: fetchImpl,
+    });
+    if (savedRecord) {
+      if (result.ok) {
+        this.clearApiKeyAuthError(savedRecord.id);
+        if (
+          result.detectedExpiresAt
+          && (!savedRecord.expiresAt || savedRecord.expiresAtSource === "detected")
+          && savedRecord.expiresAt !== result.detectedExpiresAt
+        ) {
+          await this.updateApiKey({
+            id: savedRecord.id,
+            expiresAt: result.detectedExpiresAt,
+            expiresAtSource: result.detectedExpiresAtSource ?? "detected",
+          }).catch(() => undefined);
+        }
+      } else if (result.statusCode === 401 || result.statusCode === 403) {
+        this.recordApiKeyAuthError(savedRecord.id, {
+          message: result.summary,
+          statusCode: result.statusCode,
+        });
+      }
+    }
+    const { statusCode: _statusCode, ...response } = result;
+    return response;
+  }
+
+  private readCurrentConfigObject(): DesktopSettingsConfig {
+    return {
+      apiKeys: this.configStore.read("apiKeys"),
+      models: this.configStore.read("models"),
+      research: this.configStore.read("research"),
+    };
+  }
+
   private async readAndPublishSecretState(
     secret: DesktopSettingsSecretName,
   ): Promise<DesktopSettingsSecretState> {
@@ -5811,6 +6767,7 @@ export class DesktopSettingsService {
 function secretEnvironmentKey(
   secret: DesktopSettingsSecretName,
 ): string | undefined {
+  if (isApiKeySecretName(secret)) return undefined;
   switch (secret) {
     case "telegramBotToken":
       return TELEGRAM_BOT_TOKEN_ENV;

@@ -119,12 +119,15 @@ function HorizontallyBoundedTooltipFixture() {
   );
 }
 
-function BesideTooltipFixture(props: { content?: string; useTargetAnchor?: boolean }) {
+function BesideTooltipFixture(props: { content?: string; useTargetAnchor?: boolean; bridge?: boolean }) {
   const tooltip = useViewportTooltip({
     className: "pr-status-card",
     placement: "beside",
     getAnchorRect: props.useTargetAnchor ? undefined : (target) =>
       target.parentElement!.getBoundingClientRect(),
+    interactive: props.bridge
+      ? { bridge: true, onPointerEnter: () => {}, onPointerLeave: () => {} }
+      : undefined,
   });
   const update = tooltip.update;
   useEffect(() => {
@@ -339,6 +342,50 @@ describe("useViewportTooltip", () => {
     act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS * 2));
     expect(screen.getByRole("tooltip")).toBe(card);
   });
+
+  it.each(["pointer", "focus"] as const)(
+    "reads a trigger held by %s once per scroll and follows it while visible",
+    (heldBy) => {
+      mockAnchorRectangleFromLayout();
+      render(<PinnedCardFixture />);
+      const anchor = screen.getByRole("button", { name: "Stack" });
+      const lane = screen.getByTestId("lane");
+      lane.style.overflowY = "hidden";
+      let anchorTop = 80;
+      let laneBottom = 200;
+      const readAnchor = vi.fn(() =>
+        rectangle({ left: 20, top: anchorTop, width: 160, height: 26 }),
+      );
+      anchor.getBoundingClientRect = readAnchor;
+      lane.getBoundingClientRect = () => rectangle({ width: 300, height: laneBottom });
+      fireEvent.click(anchor);
+      if (heldBy === "focus") {
+        act(() => anchor.focus());
+      } else {
+        fireEvent.mouseMove(anchor, { clientX: 50, clientY: 95 });
+      }
+      const card = screen.getByRole("tooltip");
+      const initialTop = Number.parseFloat(card.style.top);
+
+      readAnchor.mockClear();
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(card.style.top).toBe(`${initialTop}px`);
+
+      readAnchor.mockClear();
+      anchorTop += 4;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("tooltip")).toBe(card);
+      expect(card.style.top).toBe(`${initialTop + 4}px`);
+
+      readAnchor.mockClear();
+      laneBottom = anchorTop;
+      fireEvent.scroll(lane);
+      expect(readAnchor).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    },
+  );
 
   it("keeps a tooltip open when an unrelated pane scrolls", () => {
     render(<TooltipFixture />);
@@ -938,11 +985,18 @@ describe("beside viewport tooltips", () => {
   } = {}) {
     vi.stubGlobal("innerWidth", options.viewportWidth ?? 1200);
     vi.stubGlobal("innerHeight", options.viewportHeight ?? 900);
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.dataset.testid === "list-anchor") return rectangle(options.anchor ?? list);
       if (this.classList.contains("app-shell")) return rectangle({ top: options.shellTop ?? 0 });
       if (this.tagName === "BUTTON") return rectangle({ top: options.rowTop ?? 160, left: 32, width: 300, height: 32 });
-      if (this.getAttribute("role") === "tooltip") return rectangle({ width: 272, height: options.cardHeight ?? 300 });
+      if (this.getAttribute("role") === "tooltip") {
+        return rectangle({
+          left: Number.parseFloat(this.style.left) || 0,
+          top: Number.parseFloat(this.style.top) || 0,
+          width: 272,
+          height: options.cardHeight ?? 300,
+        });
+      }
       return rectangle({});
     });
   }
@@ -1025,6 +1079,36 @@ describe("beside viewport tooltips", () => {
     rerender(<BesideTooltipFixture content="Larger card" />);
     expect(screen.getByRole("tooltip")).toHaveTextContent("Larger card");
     expect(screen.getByRole("tooltip")).toHaveStyle({ top: "488px" });
+  });
+
+  it("shares the card and list measurements between placement and the hover bridge", () => {
+    const geometry = { anchor: { ...list, top: 680, bottom: 820 }, rowTop: 750, cardHeight: 120 };
+    const read = mockPlacement(geometry);
+    const { rerender } = render(<BesideTooltipFixture bridge />);
+    fireEvent.focus(screen.getByRole("button"));
+    const card = screen.getByRole("tooltip");
+    const bridge = card.querySelector(".tooltip-hover-bridge");
+    const listAnchor = screen.getByTestId("list-anchor");
+    expect(bridge).toHaveStyle({ display: "block", left: "-10px", top: "-70px", width: "10px", height: "190px" });
+
+    // The content changes without moving the card. Placement and the bridge
+    // use the same layout, so each box needs a single read.
+    read.mockClear();
+    rerender(<BesideTooltipFixture bridge content="Updated row details" />);
+    expect(card).toHaveTextContent("Updated row details");
+    expect(read.mock.contexts.filter((element) => element === card)).toHaveLength(1);
+    expect(read.mock.contexts.filter((element) => element === listAnchor)).toHaveLength(1);
+    expect(bridge).toHaveStyle({ left: "-10px", top: "-70px", width: "10px", height: "190px" });
+
+    // A height change moves the card up to clear the viewport edge. The bridge
+    // must reflect the new rendered position before the operator can cross it.
+    read.mockClear();
+    geometry.cardHeight = 220;
+    rerender(<BesideTooltipFixture bridge content="Expanded row details" />);
+    expect(card).toHaveStyle({ left: "366px", top: "668px" });
+    expect(read.mock.contexts.filter((element) => element === card)).toHaveLength(2);
+    expect(read.mock.contexts.filter((element) => element === listAnchor)).toHaveLength(2);
+    expect(bridge).toHaveStyle({ display: "block", left: "-10px", top: "0px", width: "10px", height: "220px" });
   });
 });
 

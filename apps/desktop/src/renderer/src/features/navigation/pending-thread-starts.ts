@@ -8,6 +8,8 @@ import type {
   AppServerPendingThreadStartReport,
   AppServerPendingThreadStart,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
+import { newerThreadStartupStages } from "@pwragent/shared/thread-startup-stages";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
@@ -28,6 +30,8 @@ export type PendingThreadStart = {
   createdThreadId?: string;
   /** The owner finished the start. A landed start stays until its row is read. */
   ended?: boolean;
+  /** The owner's furthest steps; each report carries all of them. */
+  stages?: ThreadStartupStage[];
   setupProgress?: LaunchpadEnvironmentSetupProgress;
 };
 
@@ -65,8 +69,10 @@ export function applyPendingThreadStartReport(
   const setupProgress = report.setupProgress
     ? applyLaunchpadEnvironmentSetupProgress(current?.setupProgress, report.setupProgress)
     : current?.setupProgress;
+  const stages = newerThreadStartupStages(current?.stages, report.stages);
   const next: PendingThreadStart = {
     start: current?.start ?? start,
+    ...(stages ? { stages } : {}),
     ...(setupProgress ? { setupProgress } : {}),
     ...(landedThreadId ? { createdThreadId: landedThreadId } : {}),
     ...(phase === "ended" ? { ended: true } : {}),
@@ -96,8 +102,49 @@ export function completedStartInAttention(thread: NavigationThreadSummary, scope
   return scope ? navigationThreadInAttentionScope(thread, scope) : running || thread.inbox.inInbox;
 }
 
+function parentKeyOfLoadedThread(
+  thread: NavigationThreadSummary,
+  localInstanceId: string | undefined,
+): string | undefined {
+  if (!thread.parentThreadId) return undefined;
+  const backend = thread.parentThreadBackend ?? thread.source;
+  const instanceId = thread.parentThreadInstanceId
+    ?? (thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined);
+  return threadKeyOnThisMachine(backend, thread.parentThreadId, instanceId, localInstanceId);
+}
+
+function collapsedAncestorsWithoutChildrenQuery(
+  threadKey: string,
+  params: {
+    loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
+    localInstanceId: string | undefined;
+    parentKeysByThreadKey: ReadonlyMap<string, string> | undefined;
+    openChildrenParentKeys: ReadonlySet<string>;
+  },
+): string[] | undefined {
+  if (!params.loadedRows?.size) return undefined;
+  const row = params.loadedRows.get(threadKey);
+  let parentKey = params.parentKeysByThreadKey?.get(threadKey)
+    ?? (row ? parentKeyOfLoadedThread(row, params.localInstanceId) : undefined);
+  const seen = new Set<string>([threadKey]);
+  let collapsed: string[] | undefined;
+  while (parentKey && !seen.has(parentKey)) {
+    seen.add(parentKey);
+    const parentRow = params.loadedRows.get(parentKey);
+    if (!parentRow) break;
+    if (parentRow.subthreadsCollapsed === true && !params.openChildrenParentKeys.has(parentKey)) {
+      collapsed ??= [];
+      collapsed.push(parentKey);
+    }
+    parentKey = parentKeyOfLoadedThread(parentRow, params.localInstanceId);
+  }
+  return collapsed;
+}
+
 /** A reply, exact lookup or empty refresh cannot replace a starting row.
- * Only an admitted collection page carrying the row (or an archive) can. */
+ * Only an admitted collection page carrying the row, an archive, or a collapsed
+ * ancestor rendered on an admitted collection page of this view (with no open
+ * children query) can. */
 export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   browseMode: NavigationBrowseMode;
   attentionScope?: NavigationAttentionScope;
@@ -105,20 +152,44 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   acceptedPages: ReadonlyMap<string, unknown>;
   loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
   archivedThreadKeys: ReadonlySet<string>;
+  parentKeysByThreadKey?: ReadonlyMap<string, string>;
+  directoryKeysByThreadKey?: ReadonlyMap<string, string>;
+  localInstanceId?: string;
 }): Set<string> {
   const settled = new Set<string>();
   const candidates = new Set<string>();
+  const collapsedAncestorsByKey = new Map<string, string[]>();
+  let openChildrenParentKeys: Set<string> | undefined;
+  const getOpenChildrenParentKeys = (): ReadonlySet<string> => {
+    if (openChildrenParentKeys) return openChildrenParentKeys;
+    openChildrenParentKeys = new Set<string>();
+    for (const { state } of params.resources.values()) {
+      const query = state.request.query;
+      if (query.kind !== "children") continue;
+      if (Boolean(query.directoryKey) !== (params.browseMode === "directories")) continue;
+      openChildrenParentKeys.add(navigationThreadSelectionKey(query.parent));
+    }
+    return openChildrenParentKeys;
+  };
   for (const key of keys) {
     if (params.archivedThreadKeys.has(key)) {
       settled.add(key);
       continue;
     }
+    if (params.browseMode === "drafts") continue;
     const row = params.loadedRows?.get(key);
     if (row && (params.browseMode !== "attention" || completedStartInAttention(row, params.attentionScope))) {
       candidates.add(key);
     }
+    const collapsedAncestors = collapsedAncestorsWithoutChildrenQuery(key, {
+      loadedRows: params.loadedRows,
+      localInstanceId: params.localInstanceId,
+      parentKeysByThreadKey: params.parentKeysByThreadKey,
+      openChildrenParentKeys: getOpenChildrenParentKeys(),
+    });
+    if (collapsedAncestors) collapsedAncestorsByKey.set(key, collapsedAncestors);
   }
-  if (!candidates.size || params.browseMode === "drafts") return settled;
+  if ((!candidates.size && !collapsedAncestorsByKey.size) || params.browseMode === "drafts") return settled;
   for (const [id, { state, restoredFromCache }] of params.resources) {
     const query = state.request.query;
     if (query.kind === "lens") {
@@ -136,14 +207,33 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
       pageKeys = new Set(page.entries.map(({ row }) => navigationThreadSelectionKey(row.ref)));
       threadKeysByPageEntries.set(page.entries, pageKeys);
     }
-    const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
-    for (const key of smaller) {
-      if (larger.has(key)) {
-        settled.add(key);
-        candidates.delete(key);
+    if (candidates.size) {
+      const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
+      for (const key of smaller) {
+        if (larger.has(key)) {
+          settled.add(key);
+          candidates.delete(key);
+          collapsedAncestorsByKey.delete(key);
+        }
       }
     }
-    if (!candidates.size) break;
+    if (collapsedAncestorsByKey.size) {
+      const pageDirectoryKey = query.kind === "directory" || query.kind === "children"
+        ? query.directoryKey
+        : undefined;
+      for (const [key, ancestors] of collapsedAncestorsByKey) {
+        if (params.browseMode === "directories") {
+          const childDirectoryKey = params.directoryKeysByThreadKey?.get(key);
+          if (!childDirectoryKey || childDirectoryKey !== pageDirectoryKey) continue;
+        }
+        if (ancestors.some((ancestorKey) => pageKeys.has(ancestorKey))) {
+          settled.add(key);
+          candidates.delete(key);
+          collapsedAncestorsByKey.delete(key);
+        }
+      }
+    }
+    if (!candidates.size && !collapsedAncestorsByKey.size) break;
   }
   return settled;
 }
@@ -173,7 +263,7 @@ export function pendingThreadStartRows(
   starts: readonly PendingThreadStart[],
   localInstanceId: string | undefined,
 ): PendingLaunchpadCreation[] {
-  return starts.map(({ start, createdThreadId, ended, setupProgress }) => {
+  return starts.map(({ start, createdThreadId, ended, stages, setupProgress }) => {
     const directoryPath = start.cwd?.trim() || undefined;
     const directoryKey = start.directoryKey ?? (directoryPath ? `directory:${directoryPath}` : "");
     const directoryLabel = start.directoryLabel || pathLabel(directoryPath) || "No project";
@@ -186,6 +276,7 @@ export function pendingThreadStartRows(
       directoryLabel,
       setupProgressKey: start.startId,
       ...(ended ? { awaitingCollection: true } : {}),
+      ...(stages ? { stages } : {}),
       ...(setupProgress ? { setupProgress } : {}),
       launchpad: {
         backend: start.backend,

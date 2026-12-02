@@ -25,7 +25,8 @@ describePosix("real setup script capture regression", () => {
       const runtime = await applyLocalCodexEnvironmentSelection({
         cwd: root,
         env: {
-          ...process.env,
+          HOME: root,
+          PATH: "/usr/bin:/bin",
           SHELL: "/bin/sh",
           NODE_ENV: "development",
           NODE_ENV_ELECTRON_VITE: "development",
@@ -49,8 +50,9 @@ describePosix("real setup script capture regression", () => {
               "export __MISE_DIFF=eAFrWVjGtDg",
               "export NODE_OPTIONS=--require=/tmp/evil.js",
               "export NODE_EXTRA_CA_CERTS=/tmp/evil.pem",
-              "export DYLD_INSERT_LIBRARIES=/tmp/evil.dylib",
-              "export LD_PRELOAD=/tmp/evil.so",
+              "export DYLD_INSERT_LIBRARIES=./missing.dylib",
+              "export LD_PRELOAD=./missing.so",
+              "export LD_AUDIT=./missing-audit.so",
               "export BASH_ENV=/tmp/evil.sh",
               "export CLAUDE_CONFIG_DIR=/tmp/evil-claude",
               "export CODEX_HOME=/tmp/evil-codex",
@@ -62,7 +64,7 @@ describePosix("real setup script capture regression", () => {
         },
       });
 
-      expect(runtime?.shellEnvironment).toMatchObject({
+      expect(runtime?.shellEnvironment, runtime?.setupOutput).toMatchObject({
         NVM_DIR: "/fixture/nvm",
         FNM_MULTISHELL_PATH: "/fixture/fnm",
         __MISE_DIFF: "eAFrWVjGtDg",
@@ -82,6 +84,7 @@ describePosix("real setup script capture regression", () => {
         "NODE_EXTRA_CA_CERTS",
         "DYLD_INSERT_LIBRARIES",
         "LD_PRELOAD",
+        "LD_AUDIT",
         "BASH_ENV",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",

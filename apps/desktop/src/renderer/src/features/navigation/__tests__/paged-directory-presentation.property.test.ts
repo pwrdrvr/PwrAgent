@@ -3,6 +3,7 @@ import fc from "fast-check";
 import type {
   NavigationDirectoryRow,
   NavigationQueryEntry,
+  NavigationQueryPage,
   NavigationQueryRequest,
   NavigationRow,
 } from "@pwragent/shared/contracts/navigation";
@@ -95,6 +96,26 @@ function offPageSelection(childCount: number, selectedIndex: number, remote: boo
   };
   return { children, childResource, allEntries, render };
 }
+
+it("keeps a selected grandchild under its pinned root while the nested child page is loading", () => {
+  const data = fixture([0, 0, 0], [-1, 0, 1]);
+  const [root, parent, selected] = data.rows;
+  const directory = data.directories[0]!;
+  root!.pinnedRank = "1024";
+  const resource = data.resources.get(`children:${navigationIdentityKey(parent!.ref)}`)!;
+  const chain = [root!, parent!, selected!];
+  const selectionAncestry: NavigationQueryPage = { ...resource.state.page!, selectionDirectory: directory,
+    entries: chain.map((row, i) => ({ row, placement: i ? { kind: "child", parent: chain[i - 1]!.ref } : { kind: "root" },
+      orderKey: String(i) })) };
+  const displayed = () => {
+    const model = buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry });
+    const trays = createSubthreadTrays(model.childThreadsByParentKey, model.directoryPinnedThreads, model.ownerChildOrder);
+    return trays.subtree(`codex:${root!.id}`).map((row) => row.id);
+  };
+  expect(displayed()).toEqual([parent!.id, selected!.id]);
+  resource.state = { ...resource.state, page: undefined };
+  expect(displayed()).toEqual([parent!.id, selected!.id]);
+});
 
 // Oracle: the owner's complete sibling order. Selecting a child missing from
 // an otherwise current page inserts it in that order, and a refreshed page

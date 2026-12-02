@@ -1,4 +1,8 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
+import {
+  formatProviderConcurrencyWaitLabel,
+  type ProviderConcurrencyWaitState,
+} from "@pwragent/shared/provider-automation-policy";
 import { useComposerWorkspaceHandoffState } from "./useComposerWorkspaceHandoffState";
 import {
   ComposerTerminalToggle,
@@ -19,13 +23,19 @@ import {
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
-import { findModelOption } from "@pwragent/shared/model-menu";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-menu";
+import {
+  UNAVAILABLE_MODEL_SWITCH_COST_NOTE,
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
 import {
   navigationLaunchpadProviderKey,
   resolveDefaultLaunchpadExecutionMode,
 } from "@pwragent/shared/contracts/navigation";
 import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
@@ -164,6 +174,7 @@ import type {
   ReviewRunMode,
   SteerTurnDelivery,
 } from "@pwragent/shared/contracts/agent";
+import { antigravityModelPool, quotaDeadlineForPool, readAcpSelectedModel } from "@pwragent/shared/acp-quota";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   NavigationGitCommitSummary,
@@ -182,7 +193,16 @@ import type {
 import { deriveThreadAutoFix } from "./thread-auto-fix";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
-import { ComposerRunSplit } from "./ComposerRunSplit";
+import {
+  ComposerMenuCascade,
+  ComposerMenuOwnerContext,
+  isInsideComposerSubmenu,
+} from "./ComposerMenuCascade";
+import {
+  ComposerRunMenuItems,
+  ComposerRunSplit,
+  type ComposerRunSplitProps,
+} from "./ComposerRunSplit";
 import { ComposerWhere, ComposerWhereSection } from "./ComposerWhere";
 import { LaunchpadWorkspaceBar } from "./LaunchpadWorkspaceBar";
 import type { ScheduledThreadAction, ScheduledThreadReviewPayload } from "@pwragent/shared/contracts/scheduled-thread-actions";
@@ -298,12 +318,12 @@ import {
   normalizeDirectoryReferencePath,
 } from "../../lib/directory-references";
 import {
-  buildHashReferenceOptions,
   describeHashReferenceThread,
   findHashReferenceTrigger,
   formatHashReferenceThreadLabel,
   formatHashReferenceThreadTooltip,
   hashReferenceAnchorKey,
+  isHashReferencePeerSearchOption,
   HASH_ANCHOR_COLD_QUERY_LENGTH,
 } from "../../lib/hash-references";
 import { normalizeImageFile } from "../../lib/image-normalization";
@@ -335,7 +355,12 @@ import {
 } from "./CodexSkillProfileControl";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { AgentPresetDialog } from "./AgentPresetDialog";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  useViewportTooltip,
+} from "../../lib/useViewportTooltip";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useCloseOnOutsidePointer } from "../thread-todos/TodoFactMenu";
 import {
   findSkillTrigger,
   hydrateSkillLabelsWithMarkdown,
@@ -382,7 +407,8 @@ import {
 import { HighlightedAutocompleteLabel } from "./HighlightedAutocompleteLabel";
 import { EmojiAutocompleteList } from "./EmojiAutocompleteList";
 import { useComposerEmojiAutocomplete } from "./useComposerEmojiAutocomplete";
-import { useComposerAutocomplete } from "./useComposerAutocomplete";
+import { useComposerAutocomplete, useComposerHashReferences } from "./useComposerAutocomplete";
+import { HashReferencePickerHeader } from "./HashReferencePickerHeader";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
@@ -408,6 +434,7 @@ import {
   findSlashCommandTrigger,
   isComposerCompactDraft,
   isComposerCompactSuggestion,
+  normalizeSlashCommandName,
 } from "./composer-slash-commands";
 import {
   forkCommandCompletion,
@@ -1024,6 +1051,7 @@ type QueuedTurnDraft = {
   steerDelivery?: "sending" | "accepted";
   backendQueuePending?: boolean;
   queueEntryId?: string;
+  model?: string;
   /** See `ComposerQueuedTurnSnapshot.pendingMove`. */
   pendingMove?: { beforeQueueEntryId?: string; requestId?: number };
   scheduledActionId?: string;
@@ -1033,6 +1061,7 @@ type QueuedTurnDraft = {
   errorMessage?: string;
   manualReleaseRequired?: boolean;
   holdReason?: string;
+  concurrencyWait?: ProviderConcurrencyWaitState;
   paused?: boolean;
   pauseRevision?: number;
   title?: string;
@@ -1044,6 +1073,7 @@ type QueuedTurnDraft = {
   fileAttachments: ComposerFileAttachment[];
   scheduledSendAt?: number;
   reviewCommand?: {
+    reviewer?: ModelSettingsRecent;
     cwd?: string;
     displayText: string;
     runMode?: ReviewRunMode;
@@ -1262,18 +1292,16 @@ function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
   backends: BackendSummary[] = [],
 ): SlashCommandSuggestion {
-  const commandName = command.name.startsWith("/")
-    ? command.name.slice(1)
-    : command.name;
+  const commandName = normalizeSlashCommandName(command.name);
   const sourceLabel = command.backend === "codex" && commandName === "goal"
     ? "Codex"
     : command.backend ? formatBackendLabel(command.backend, backends) : "Provider";
   return {
-    id: `provider:${command.backend ?? "unknown"}:${commandName}`,
+    id: `provider:${command.backend ?? "unknown"}:${command.name}`,
     label: `/${commandName}`,
     insertText: `/${commandName}`,
     description: command.description ?? "Provider command",
-    aliases: command.aliases,
+    aliases: command.aliases?.map(normalizeSlashCommandName),
     skill: command.skill,
     ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
     source: "provider",
@@ -1283,15 +1311,13 @@ function providerCommandToSlashSuggestion(
 
 function slashCommandMatchesText(
   command: SlashCommandSuggestion,
-  text: string,
+  normalizedText: string,
+  match: "exact" | "prefix",
 ): boolean {
-  const normalizedText = text.toLowerCase();
-  return (
-    command.label.toLowerCase() === normalizedText ||
-    (command.aliases ?? []).some(
-      (alias) => `/${alias}`.toLowerCase() === normalizedText,
-    )
-  );
+  const matches = (name: string): boolean => match === "exact"
+    ? name.toLowerCase() === normalizedText
+    : name.toLowerCase().startsWith(normalizedText);
+  return matches(command.label) || (command.aliases ?? []).some((alias) => matches(`/${alias}`));
 }
 
 const REVIEW_TARGET_OPTIONS: Array<{
@@ -1426,7 +1452,7 @@ function resolveReviewerSelection(params: {
     ? params.override.model
     : fallbackSummary ? undefined : params.threadModel;
   const model =
-    models.find((candidate) => candidate.id === requestedModel)
+    findModelOption(models, requestedModel)
     ?? getDefaultModelOption(summary);
   const requestedReasoning = params.override
     ? params.override.reasoningEffort
@@ -2262,6 +2288,8 @@ const CODEX_MCP_CONFIG_TOOLTIP =
 const CLAUDE_MCP_CONFIG_TOOLTIP =
   "List the MCP servers Claude Code loads from its own settings, "
   + ".mcp.json and plugins.";
+const MONITOR_JOB_SUGGESTIONS_TOOLTIP =
+  "Suggest a monitor job once per turn when repeated polling is detected.";
 
 function ComposerThreadOptionsMenu(props: {
   agentThread: boolean;
@@ -2319,11 +2347,16 @@ function ComposerThreadOptionsMenu(props: {
     if (!open) return;
     const dismissOutside = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) setOpen(false);
+      if (
+        !menuRef.current?.contains(target)
+        && !triggerRef.current?.contains(target)
+        // A submenu is a portal outside the menu's element.
+        && !isInsideComposerSubmenu(event.target, menuId)
+      ) setOpen(false);
     };
     document.addEventListener("pointerdown", dismissOutside);
     return () => document.removeEventListener("pointerdown", dismissOutside);
-  }, [open, triggerRef]);
+  }, [menuId, open, triggerRef]);
   const getTooltipHorizontalBounds = useCallback((target: HTMLElement) => {
     const composerSetup = target.closest<HTMLElement>(".composer__setup");
     if (!composerSetup) {
@@ -2342,6 +2375,12 @@ function ComposerThreadOptionsMenu(props: {
     className: "viewport-tooltip",
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row's tooltip sits beside the whole menu, level with the row. Above or
+  // below the row it covered the neighbouring rows the pointer was heading for.
+  const getMenuTooltipAnchorRect = useCallback((target: HTMLElement) => {
+    const menu = target.closest<HTMLElement>(".composer-thread-options__menu") ?? target;
+    return menu.getBoundingClientRect();
+  }, []);
   const {
     tooltipId: menuTooltipId,
     show: showMenuTooltip,
@@ -2351,14 +2390,41 @@ function ComposerThreadOptionsMenu(props: {
     tooltipNode: menuTooltipNode,
   } = useViewportTooltip({
     className: "viewport-tooltip",
+    placement: "beside",
+    getAnchorRect: getMenuTooltipAnchorRect,
     getHorizontalBounds: getTooltipHorizontalBounds,
   });
+  // A row that keyboard focus reaches below or above the menu's scrolled
+  // view is scrolled into it after the focus event, and a tooltip shown from
+  // that event read the scroll as its anchor leaving and hid. Showing on the
+  // next frame lets that scroll land first: scroll events are dispatched
+  // before animation frame callbacks, and the row is measured where it ended.
+  const focusTooltipFrame = useRef<number | null>(null);
+  const cancelFocusTooltip = useCallback(() => {
+    if (focusTooltipFrame.current !== null) {
+      window.cancelAnimationFrame(focusTooltipFrame.current);
+      focusTooltipFrame.current = null;
+    }
+  }, []);
+  useEffect(() => cancelFocusTooltip, [cancelFocusTooltip]);
+  const showMenuTooltipOnFocus = useCallback((target: HTMLElement, content: ReactNode) => {
+    cancelFocusTooltip();
+    focusTooltipFrame.current = window.requestAnimationFrame(() => {
+      focusTooltipFrame.current = null;
+      if (target.isConnected && target.contains(document.activeElement)) {
+        showMenuTooltip(target, content);
+      }
+    });
+  }, [cancelFocusTooltip, showMenuTooltip]);
   const agentThreadChangeDisabled =
     props.disabled || props.settingsSaving ||
     !props.onAgentThreadChange;
   const agentThreadTooltip = props.existingCodexThread
     ? `${AGENT_THREAD_CAPABILITIES} ${CODEX_AGENT_THREAD_CHANGE_NOTE}`
     : AGENT_THREAD_CAPABILITIES;
+  const mcpInventoryTooltip = props.mcpInventoryAgent === "claude"
+    ? CLAUDE_MCP_CONFIG_TOOLTIP
+    : CODEX_MCP_CONFIG_TOOLTIP;
   const tokenMiserTooltip =
     "Summarize large tool results with a helper model before they "
     + "enter this thread's context. Saves context and replay cost; "
@@ -2475,7 +2541,7 @@ function ComposerThreadOptionsMenu(props: {
                 pointerOpenedMenu.current = false;
                 return;
               }
-              showMenuTooltip(event.currentTarget, agentThreadTooltip);
+              showMenuTooltipOnFocus(event.currentTarget, agentThreadTooltip);
             }}
             onMouseEnter={(event) => {
               showMenuTooltipAfterDelay(event.currentTarget, agentThreadTooltip);
@@ -2522,7 +2588,7 @@ function ComposerThreadOptionsMenu(props: {
                 role="menuitemcheckbox"
                 type="button"
                 onClick={() => { hideMenuTooltip(); void changeJobMonitorCreation(); }}
-                onFocus={(event) => showMenuTooltip(event.currentTarget, jobMonitorTooltip)}
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, jobMonitorTooltip)}
                 onBlur={hideMenuTooltip}
                 onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, jobMonitorTooltip)}
                 onMouseLeave={hideMenuTooltip}
@@ -2561,11 +2627,17 @@ function ComposerThreadOptionsMenu(props: {
                 aria-label="Monitor job suggestions"
                 aria-checked={!monitorCreationOff && (props.monitorJobSuggestions ?? true)}
                 aria-disabled={monitorSuggestionsDisabled || undefined}
-                aria-describedby={monitorCreationOff ? `${menuId}-monitor-suggestions-description` : undefined}
+                aria-describedby={[
+                  ...(monitorCreationOff ? [`${menuId}-monitor-suggestions-description`] : []),
+                  ...(menuTooltipVisible ? [menuTooltipId] : []),
+                ].join(" ") || undefined}
                 className="composer-dropdown__option composer-thread-options__option"
                 role="menuitemcheckbox"
                 type="button"
-                title="Suggest a monitor job once per turn when repeated polling is detected."
+                onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onBlur={hideMenuTooltip}
+                onMouseEnter={(event) => showMenuTooltipAfterDelay(event.currentTarget, MONITOR_JOB_SUGGESTIONS_TOOLTIP)}
+                onMouseLeave={hideMenuTooltip}
                 onClick={() => {
                   if (!monitorSuggestionsDisabled) props.onMonitorJobSuggestionsChange?.(!(props.monitorJobSuggestions ?? true));
                 }}
@@ -2599,7 +2671,7 @@ function ComposerThreadOptionsMenu(props: {
                 className="composer-thread-options__item"
                 onBlur={hideMenuTooltip}
                 onFocus={(event) => {
-                  showMenuTooltip(event.currentTarget, tokenMiserTooltip);
+                  showMenuTooltipOnFocus(event.currentTarget, tokenMiserTooltip);
                 }}
                 onMouseEnter={(event) => {
                   showMenuTooltipAfterDelay(
@@ -2672,6 +2744,8 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpAccess?.();
               }}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, MCP_ACCESS_TOOLTIP)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
                 showMenuTooltipAfterDelay(event.currentTarget, MCP_ACCESS_TOOLTIP);
               }}
@@ -2700,13 +2774,10 @@ function ComposerThreadOptionsMenu(props: {
                 setOpen(false);
                 props.onShowMcpInventory?.();
               }}
+              onFocus={(event) => showMenuTooltipOnFocus(event.currentTarget, mcpInventoryTooltip)}
+              onBlur={hideMenuTooltip}
               onMouseEnter={(event) => {
-                showMenuTooltipAfterDelay(
-                  event.currentTarget,
-                  props.mcpInventoryAgent === "claude"
-                    ? CLAUDE_MCP_CONFIG_TOOLTIP
-                    : CODEX_MCP_CONFIG_TOOLTIP,
-                );
+                showMenuTooltipAfterDelay(event.currentTarget, mcpInventoryTooltip);
               }}
               onMouseLeave={hideMenuTooltip}
             >
@@ -2722,7 +2793,9 @@ function ComposerThreadOptionsMenu(props: {
           {foldedItems ? (
             <>
               <div className="composer-dropdown__separator" role="separator" />
-              {foldedItems}
+              <ComposerMenuOwnerContext.Provider value={menuId}>
+                {foldedItems}
+              </ComposerMenuOwnerContext.Provider>
             </>
           ) : null}
         </div>
@@ -2733,10 +2806,74 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
+/**
+ * Places a portalled review branch/commit menu directly above its input in
+ * viewport coordinates so `.composer__review-body`'s `overflow-y: auto` never
+ * clips the menu while the panel shrinks in tight panes.
+ */
+function useReviewPickerPortalPlacement(params: {
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  maxWidth: number;
+  maxHeight: number;
+}): { left: number; bottom: number; width: number; maxHeight: number } | undefined {
+  const { open, anchorRef, maxWidth, maxHeight } = params;
+  const [placement, setPlacement] = useState<{
+    left: number;
+    bottom: number;
+    width: number;
+    maxHeight: number;
+  }>();
+  const place = useCallback(() => {
+    const rect = anchorRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const width = Math.max(120, Math.min(maxWidth, viewportW - 32));
+    const left = Math.max(16, Math.min(rect.left, viewportW - width - 16));
+    const roomAbove = Math.floor(rect.top - portalViewportTop() - 16);
+    const bottom = Math.max(16, Math.round(viewportH - rect.top + 8));
+    const cappedHeight = Math.max(140, Math.min(maxHeight, roomAbove));
+    setPlacement((current) =>
+      current
+      && current.left === left
+      && current.bottom === bottom
+      && current.width === width
+      && current.maxHeight === cappedHeight
+        ? current
+        : { left, bottom, width, maxHeight: cappedHeight },
+    );
+  }, [anchorRef, maxHeight, maxWidth]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPlacement(undefined);
+      return;
+    }
+    place();
+    const observer = typeof ResizeObserver === "undefined"
+      ? undefined
+      : new ResizeObserver(place);
+    if (anchorRef.current) observer?.observe(anchorRef.current);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [anchorRef, open, place]);
+
+  return placement;
+}
+
 export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -2745,7 +2882,30 @@ export function ReviewBranchPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 420,
+  });
   const nowMs = Date.now();
   const query = filterText.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -2833,36 +2993,14 @@ export function ReviewBranchPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
-  return (
-    <div className="review-branch-picker" ref={ref}>
-      <input
-        aria-activedescendant={activeOptionId}
-        aria-autocomplete="list"
-        aria-controls={shouldShowMenu ? listboxId : undefined}
-        aria-expanded={shouldShowMenu}
-        aria-haspopup="listbox"
-        aria-label={props.ariaLabel}
-        className="composer__review-input"
-        id={inputId}
-        role="combobox"
-        value={props.value}
-        onChange={(event) => {
-          props.onChange(event.target.value);
-          setFilterText(event.target.value);
-          setOpen(true);
-        }}
-        onClick={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onFocus={() => {
-          setFilterText("");
-          setOpen(props.options.length > 0);
-        }}
-        onKeyDown={handleKeyDown}
-      />
-      {shouldShowMenu ? (
-        <div className="branch-picker__menu review-branch-picker__menu">
+  const menuNode = shouldShowMenu ? (
+    <div
+      className={`branch-picker__menu review-branch-picker__menu${
+        portal ? " review-branch-picker__menu--portal" : ""
+      }`}
+      ref={menuRef}
+      style={portal ? portalPlacement : undefined}
+    >
           <div className="branch-picker__search">
             <span aria-hidden="true" className="branch-picker__search-icon">
               <SearchIcon size={13} />
@@ -2959,7 +3097,39 @@ export function ReviewBranchPicker(props: {
             )}
           </div>
         </div>
-      ) : null}
+  ) : null;
+
+  return (
+    <div className="review-branch-picker" ref={ref}>
+      <input
+        aria-activedescendant={activeOptionId}
+        aria-autocomplete="list"
+        aria-controls={shouldShowMenu ? listboxId : undefined}
+        aria-expanded={shouldShowMenu}
+        aria-haspopup="listbox"
+        aria-label={props.ariaLabel}
+        className="composer__review-input"
+        id={inputId}
+        role="combobox"
+        value={props.value}
+        onChange={(event) => {
+          props.onChange(event.target.value);
+          setFilterText(event.target.value);
+          setOpen(true);
+        }}
+        onClick={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onFocus={() => {
+          setFilterText("");
+          setOpen(props.options.length > 0);
+        }}
+        onKeyDown={handleKeyDown}
+      />
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -2968,6 +3138,9 @@ function ReviewCommitPicker(props: {
   inputRef?: Ref<HTMLInputElement>;
   onChange: (value: string) => void;
   options: NavigationGitCommitSummary[];
+  portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -2975,7 +3148,30 @@ function ReviewCommitPicker(props: {
   const inputId = useId();
   const listboxId = useId();
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const portal = props.portal === true;
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open && !portal, close);
+  const getPortaledSurface = useCallback(() => menuRef.current, []);
+  useDismissableLayer({
+    open: open && portal,
+    onDismiss: close,
+    surfaceRef: ref,
+    triggerRef: ref,
+    getPortaledSurface,
+  });
+  useCloseOnOutsidePointer({
+    open: open && portal,
+    triggerRef: ref,
+    menuRef,
+    onClose: close,
+  });
+  const portalPlacement = useReviewPickerPortalPlacement({
+    open: open && portal,
+    anchorRef: ref,
+    maxWidth: 640,
+    maxHeight: 360,
+  });
   const nowMs = Date.now();
   const query = props.value.trim().toLowerCase();
   const visibleOptions = useMemo(() => {
@@ -3069,6 +3265,63 @@ function ReviewCommitPicker(props: {
     ? `${listboxId}-option-${activeIndex}`
     : undefined;
 
+  const menuNode = shouldShowMenu ? (
+    <div
+      aria-label="Recent commits"
+      className={`review-commit-picker__menu${
+        portal ? " review-commit-picker__menu--portal" : ""
+      }`}
+      id={listboxId}
+      ref={menuRef}
+      role="listbox"
+      style={portal ? portalPlacement : undefined}
+    >
+      {visibleOptions.map((option, index) => {
+        const relativeTime = formatBranchRelativeTime(
+          option.committedAt,
+          nowMs,
+        );
+        return (
+          <button
+            aria-label={`${option.shortSha} ${option.subject}`}
+            aria-selected={option.sha === props.value.trim()}
+            className={[
+              "review-commit-picker__option",
+              index === activeIndex ? "is-active" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+            id={`${listboxId}-option-${index}`}
+            key={option.sha}
+            ref={(element) => {
+              optionRefs.current[index] = element;
+            }}
+            role="option"
+            tabIndex={-1}
+            type="button"
+            onClick={() => commit(option)}
+            onMouseEnter={() => setActiveIndex(index)}
+          >
+            <span className="review-commit-picker__sha">
+              {option.shortSha}
+            </span>
+            <span className="review-commit-picker__subject">
+              {option.subject || "Untitled commit"}
+            </span>
+            {relativeTime ? (
+              <span
+                aria-hidden="true"
+                className="review-commit-picker__time"
+              >
+                {relativeTime}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <div className="review-commit-picker" ref={ref}>
       <label htmlFor={inputId}>Commit SHA</label>
@@ -3097,58 +3350,9 @@ function ReviewCommitPicker(props: {
         }}
         onKeyDown={handleKeyDown}
       />
-      {shouldShowMenu ? (
-        <div
-          aria-label="Recent commits"
-          className="review-commit-picker__menu"
-          id={listboxId}
-          role="listbox"
-        >
-          {visibleOptions.map((option, index) => {
-            const relativeTime = formatBranchRelativeTime(
-              option.committedAt,
-              nowMs,
-            );
-            return (
-              <button
-                aria-label={`${option.shortSha} ${option.subject}`}
-                aria-selected={option.sha === props.value.trim()}
-                className={[
-                  "review-commit-picker__option",
-                  index === activeIndex ? "is-active" : "",
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
-                id={`${listboxId}-option-${index}`}
-                key={option.sha}
-                ref={(element) => {
-                  optionRefs.current[index] = element;
-                }}
-                role="option"
-                tabIndex={-1}
-                type="button"
-                onClick={() => commit(option)}
-                onMouseEnter={() => setActiveIndex(index)}
-              >
-                <span className="review-commit-picker__sha">
-                  {option.shortSha}
-                </span>
-                <span className="review-commit-picker__subject">
-                  {option.subject || "Untitled commit"}
-                </span>
-                {relativeTime ? (
-                  <span
-                    aria-hidden="true"
-                    className="review-commit-picker__time"
-                  >
-                    {relativeTime}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -3422,8 +3626,8 @@ function useComposerController(props: ComposerProps) {
     setComposerSelectionRequest,
     activeSkillIndex,
     setActiveSkillIndex,
-    activeSlashIndex,
-    setActiveSlashIndex,
+    selectedSlashId,
+    setSelectedSlashId,
     activeDirectoryRefIndex,
     setActiveDirectoryRefIndex,
     dismissedAutocompleteKey,
@@ -3897,7 +4101,7 @@ function useComposerController(props: ComposerProps) {
       index: number;
     }>();
     const [activeSkillIndex, setActiveSkillIndex] = useState(0);
-    const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+    const [selectedSlashId, setSelectedSlashId] = useState<string>();
     const [activeDirectoryRefIndex, setActiveDirectoryRefIndex] = useState(0);
     const [dismissedAutocompleteKey, setDismissedAutocompleteKey] = useState<string>();
 
@@ -4178,8 +4382,8 @@ function useComposerController(props: ComposerProps) {
       setComposerSelectionRequest,
       activeSkillIndex,
       setActiveSkillIndex,
-      activeSlashIndex,
-      setActiveSlashIndex,
+      selectedSlashId,
+      setSelectedSlashId,
       activeDirectoryRefIndex,
       setActiveDirectoryRefIndex,
       dismissedAutocompleteKey,
@@ -4201,13 +4405,12 @@ function useComposerController(props: ComposerProps) {
     };
   }
 
-  const backend = useMemo(
-    () =>
-      props.backends?.find((candidate) =>
-        candidate.kind === (props.launchpad?.backend ?? props.thread?.source)
-      ),
-    [props.backends, props.launchpad?.backend, props.thread?.source]
+  const backendsByKind = useMemo(
+    () => new Map(props.backends?.map(summary => [summary.kind, summary])),
+    [props.backends],
   );
+  const backendKind = props.launchpad?.backend ?? props.thread?.source;
+  const backend = backendKind && backendsByKind.get(backendKind);
   const supportsReview =
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
@@ -6054,7 +6257,7 @@ function useComposerController(props: ComposerProps) {
     desktopApi: props.desktopApi,
     federationTarget: filesystemFederationTarget,
   });
-  const mentionNavigationQuery = directoryRefTrigger?.query ?? rawHashReferenceQuery;
+  const mentionNavigationQuery = directoryRefTrigger?.query ?? hashReferenceTrigger?.query;
   const ensureMentionNavigation = mentionNavigation.ensureLoaded;
   const releaseMentionNavigation = mentionNavigation.release;
   useEffect(() => {
@@ -6135,17 +6338,26 @@ function useComposerController(props: ComposerProps) {
       return [];
     }
 
-    const typed = `/${slashTrigger.query}`.toLowerCase();
     const query = slashTrigger.query.toLowerCase();
-    return slashCommandSuggestions.filter((command) => {
-      const aliases = command.aliases ?? [];
-      return (
-        command.label.toLowerCase().startsWith(typed) ||
-        aliases.some((alias) => `/${alias}`.toLowerCase().startsWith(typed)) ||
-        command.description.toLowerCase().includes(query)
-      );
-    });
+    const typed = `/${query}`;
+    const exact: SlashCommandSuggestion[] = [];
+    const prefixes: SlashCommandSuggestion[] = [];
+    const descriptions: SlashCommandSuggestion[] = [];
+    for (const command of slashCommandSuggestions) {
+      if (slashCommandMatchesText(command, typed, "exact")) {
+        exact.push(command);
+      } else if (slashCommandMatchesText(command, typed, "prefix")) {
+        prefixes.push(command);
+      } else if (command.description.toLowerCase().includes(query)) {
+        descriptions.push(command);
+      }
+    }
+    return [...exact, ...prefixes, ...descriptions];
   }, [slashCommandSuggestions, slashTrigger?.query]);
+  const selectedSlashIndex = selectedSlashId === undefined
+    ? -1
+    : filteredSlashCommands.findIndex((command) => command.id === selectedSlashId);
+  const activeSlashIndex = Math.max(0, selectedSlashIndex);
   const filteredDirectoryRefs = useMemo(() => {
     if (!directoryRefTrigger) {
       return [];
@@ -6158,32 +6370,20 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
-  const hashReferenceQuery = hashReferenceTrigger?.query;
-  const hashReferenceViewerId = readRendererFederationTarget()?.instanceId;
-  const filteredHashReferenceOptions = useMemo(() => {
-    if (hashReferenceQuery === undefined) {
-      return [];
-    }
-    return buildHashReferenceOptions({
-      currentThread: props.thread,
-      loadedThreads: props.threads,
-      viewerInstanceId: hashReferenceViewerId,
-      localThreads: mentionNavigation.threads,
-      localOwnerMatched: mentionNavigation.settledQuery === hashReferenceQuery.trim().toLowerCase(),
-      query: hashReferenceQuery,
-      remoteThreads: federatedHashSearchResults,
-      remoteOwnerMatched: federatedHashSearchSettledQuery === hashReferenceQuery.trim(),
-    });
-  }, [
-    federatedHashSearchResults,
-    federatedHashSearchSettledQuery,
-    hashReferenceQuery,
-    hashReferenceViewerId,
-    props.thread,
-    props.threads,
-    mentionNavigation.threads,
-    mentionNavigation.settledQuery,
-  ]);
+  const {
+    hasSeenPullRequests: hasSeenHashPullRequests,
+    numericOrder: hashNumericOrder,
+    options: filteredHashReferenceOptions,
+    setNumericOrder: setHashNumericOrder,
+  } = useComposerHashReferences({
+    currentThread: props.thread,
+    loadedThreads: props.threads,
+    localThreads: mentionNavigation.threads,
+    localSettledQuery: mentionNavigation.settledQuery,
+    query: hashReferenceTrigger?.query,
+    remoteThreads: federatedHashSearchResults,
+    remoteSettledQuery: federatedHashSearchSettledQuery,
+  });
   const {
     activeAutocompleteIndex,
     activeAutocompleteOptionId,
@@ -6212,6 +6412,7 @@ function useComposerController(props: ComposerProps) {
     federatedHashSearchLoading,
     filteredSkillCount: filteredSkills.length,
     hashReferenceListboxId,
+    hashReferenceNumericOrder: hashNumericOrder,
     hashReferenceOptions: filteredHashReferenceOptions,
     hashReferenceTrigger,
     hasEnsureSkillsLoaded: Boolean(props.onEnsureSkillsLoaded),
@@ -6892,7 +7093,7 @@ function useComposerController(props: ComposerProps) {
   }, [trigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
 
   useEffect(() => {
-    setActiveSlashIndex(0);
+    setSelectedSlashId(undefined);
   }, [slashTrigger?.query, props.launchpad?.directoryKey, props.thread?.id]);
 
   useEffect(() => {
@@ -7167,11 +7368,13 @@ function useComposerController(props: ComposerProps) {
         event.notification.params !== null
           ? (event.notification.params as {
               displayText?: unknown;
+              model?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
               origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
+              concurrencyWait?: unknown;
               paused?: unknown;
               pauseRevision?: unknown;
               position?: unknown;
@@ -7213,6 +7416,16 @@ function useComposerController(props: ComposerProps) {
           && typeof turnQueueRecord.errorMessage === "string"
             ? turnQueueRecord.errorMessage
             : undefined;
+        const model = typeof turnQueueRecord.model === "string" ? turnQueueRecord.model : undefined;
+        const rawConcurrencyWait = turnQueueRecord.concurrencyWait;
+        const concurrencyWait: ProviderConcurrencyWaitState | undefined =
+          rawConcurrencyWait
+          && typeof rawConcurrencyWait === "object"
+          && typeof (rawConcurrencyWait as { provider?: unknown }).provider === "string"
+          && typeof (rawConcurrencyWait as { inFlightCount?: unknown }).inFlightCount === "number"
+          && typeof (rawConcurrencyWait as { effectiveCap?: unknown }).effectiveCap === "number"
+            ? (rawConcurrencyWait as ProviderConcurrencyWaitState)
+            : undefined;
         const title =
           typeof turnQueueRecord.title === "string" && turnQueueRecord.title
             ? turnQueueRecord.title
@@ -7242,8 +7455,10 @@ function useComposerController(props: ComposerProps) {
                     : turnQueueRecord.inputUpdated === true
                       ? { title: undefined }
                       : {}),
+                  model,
                   manualReleaseRequired,
                   holdReason,
+                  concurrencyWait,
                 }, ownerPause)
               : queued
           );
@@ -7254,8 +7469,10 @@ function useComposerController(props: ComposerProps) {
               ...(typeof turnQueueRecord.queueEntryCreatedAt === "number"
                 ? { queueEntryCreatedAt: turnQueueRecord.queueEntryCreatedAt }
                 : {}),
+              model,
               manualReleaseRequired,
               holdReason,
+              ...(concurrencyWait ? { concurrencyWait } : {}),
               ...(title ? { title } : {}),
               text:
                 typeof turnQueueRecord.displayText === "string"
@@ -8133,7 +8350,7 @@ function useComposerController(props: ComposerProps) {
     updateVisibleDraft("/review");
     setDismissedAutocompleteKey(autocompleteKey);
     setActiveSkillIndex(0);
-    setActiveSlashIndex(0);
+    setSelectedSlashId(undefined);
     setSendError(undefined);
   };
 
@@ -8758,6 +8975,7 @@ function useComposerController(props: ComposerProps) {
             (current) => ({
               ...current,
               backendQueuePending: false,
+              model: selectedModelOption?.id,
               input: payload.input,
               queueEntryId,
               ...(typeof response.queueEntryCreatedAt === "number"
@@ -8774,6 +8992,7 @@ function useComposerController(props: ComposerProps) {
               fileAttachments,
             }),
             input: payload.input,
+            model: selectedModelOption?.id,
             queueEntryId,
           });
         }
@@ -9112,6 +9331,7 @@ function useComposerController(props: ComposerProps) {
             upsertScheduledProjectionInScope(composerScopeKey, {
               id: `scheduled-projection:${response.action.id}`,
               scheduledActionId: response.action.id,
+              model: response.action.turn?.model,
               input: payload.input,
               ...(plan.collaborationMode
                 ? { collaborationMode: plan.collaborationMode }
@@ -9305,6 +9525,7 @@ function useComposerController(props: ComposerProps) {
         upsertScheduledProjectionInScope(submittedScopeKey, {
           id: `scheduled-projection:${response.action.id}`,
           scheduledActionId: response.action.id,
+          model: response.action.review?.model,
           ...(submittedReviewConfig?.reviewTodo
             ? { reviewTodoId: submittedReviewConfig.reviewTodo.id }
             : {}),
@@ -9320,7 +9541,14 @@ function useComposerController(props: ComposerProps) {
           ...(response.action.status === "queued" && response.action.queueEntryId
             ? { queueEntryId: response.action.queueEntryId }
             : {}),
-          reviewCommand,
+          reviewCommand: {
+            ...reviewCommand,
+            ...(response.action.review?.reviewBackend ? { reviewer: {
+              backend: response.action.review.reviewBackend,
+              model: response.action.review.model,
+              reasoningEffort: response.action.review.reasoningEffort,
+            } } : {}),
+          },
         });
       }
     };
@@ -9679,6 +9907,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -9711,6 +9940,7 @@ function useComposerController(props: ComposerProps) {
             ? `scheduled-projection:${response.scheduledAction.id}`
             : `backend-queued:${response.queueEntryId ?? pending.id}`,
           scheduledActionId: response.scheduledAction?.id,
+          model: response.scheduledAction?.turn?.model,
           queueEntryId: response.queueEntryId,
           manualReleaseRequired: true,
           holdReason:
@@ -9787,6 +10017,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(expectedScopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: payload.input,
             text: pending.text,
             imageAttachments: pending.imageAttachments,
@@ -9992,6 +10223,7 @@ function useComposerController(props: ComposerProps) {
           upsertScheduledProjectionInScope(scopeKey, {
             id: `scheduled-projection:${action.id}`,
             scheduledActionId: action.id,
+            model: action.turn?.model,
             input: queued.input,
             ...(queued.collaborationMode
               ? { collaborationMode: queued.collaborationMode }
@@ -10715,7 +10947,7 @@ function useComposerController(props: ComposerProps) {
     flushSync(() => {
       setSkillTokens(nextSkillTokens);
       setDraft(nextDraft);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setDismissedAutocompleteKey(
         lingeringTrigger
           ? `slash:${lingeringTrigger.start}:${lingeringTrigger.end}:/${lingeringTrigger.query}`
@@ -11623,15 +11855,11 @@ function useComposerController(props: ComposerProps) {
         const configuredDefaults = filesystemFederationTarget?.scope === "remote"
           ? refreshedBackend.modelDefaults
           : props.providerModelDefaults?.[backend];
-        const configuredModelOption = refreshedModels.find(
-          (model) => model.id === configuredDefaults?.model,
-        );
+        const configuredModelOption = findModelOption(refreshedModels, configuredDefaults?.model);
         const nextModelOption =
           (shouldAdoptRefreshedDefault
             ? configuredModelOption
-            : refreshedModels.find(
-                (model) => model.id === latestLaunchpad.model,
-              )) ??
+            : findModelOption(refreshedModels, latestLaunchpad.model)) ??
           getDefaultModelOption(refreshedBackend);
         if (!nextModelOption) {
           return;
@@ -12089,7 +12317,7 @@ function useComposerController(props: ComposerProps) {
         : props.providerModelDefaults?.[activeProviderKey ?? backend.kind]
       : undefined;
     const profileModelOption =
-      modelOptions.find((option) => option.id === profileModelDefaults?.model)
+      findModelOption(modelOptions, profileModelDefaults?.model)
       ?? getDefaultModelOption(modelBackend);
     const profileReasoningOptions = getReasoningEffortsForModel(
       backend,
@@ -12264,9 +12492,7 @@ function useComposerController(props: ComposerProps) {
       }
       return (
         !recent.model
-        || (summary.launchpadOptions?.models ?? []).some(
-          (model) => model.id === recent.model,
-        )
+        || findOfferedModelOption(summary.launchpadOptions?.models ?? [], recent.model) !== undefined
       );
     });
     // Identity is the list position, not the rendered label: the store dedupes
@@ -12881,7 +13107,23 @@ function useComposerController(props: ComposerProps) {
       (toNewWorktree &&
         localHandoffStrategy === "fresh-from-base" && !freshBaseRef.trim());
 
-    const commitActiveAutocomplete = (): void => {
+    const immediateSlashAction = (command: SlashCommandSuggestion): (() => void) | undefined => {
+      if (runOpensReviewPanel(command)) {
+        return enterReviewComposer;
+      }
+      if (isComposerCompactSuggestion(command, compactCommand)) {
+        return submitCompactThread;
+      }
+      if (command.id === "codex-mcp") {
+        return () => showMcpInventory("toolsAndAuthOnly");
+      }
+      if (command.id === "codex-mcp-verbose") {
+        return () => showMcpInventory("full");
+      }
+      return undefined;
+    };
+
+    const commitActiveAutocomplete = (key: string): void => {
       if (autocompleteKind === "skills") {
         const active = filteredSkills[activeSkillIndex] ?? filteredSkills[0];
         if (active) applySkill(active);
@@ -12926,62 +13168,20 @@ function useComposerController(props: ComposerProps) {
         return;
       }
 
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      const exactSlashCommand = currentSlashText
-        ? filteredSlashCommands.find((command) =>
-            slashCommandMatchesText(command, currentSlashText)
-          )
-        : undefined;
-      applySlashCommand(
-        exactSlashCommand ??
-          filteredSlashCommands[activeSlashIndex] ??
-          filteredSlashCommands[0]!
-      );
-    };
-
-    const runSlashCommand = (command: SlashCommandSuggestion): boolean => {
-      if (runOpensReviewPanel(command)) {
-        enterReviewComposer();
-        return true;
+      const command = filteredSlashCommands[activeSlashIndex];
+      if (!command) return;
+      const action = key === "Enter" ? immediateSlashAction(command) : undefined;
+      if (action) {
+        // A description hit is visible for discovery. Running it requires a
+        // name or alias prefix, or an explicit choice in this listbox.
+        const typedNamePrefix = slashTrigger?.query
+          && slashCommandMatchesText(command, `/${slashTrigger.query.toLowerCase()}`, "prefix");
+        if (selectedSlashIndex >= 0 || typedNamePrefix) {
+          void action();
+        }
+        return;
       }
-
-      if (isComposerCompactSuggestion(command, compactCommand)) {
-        void submitCompactThread();
-        return true;
-      }
-
-      if (command.id === "codex-mcp") {
-        showMcpInventory("toolsAndAuthOnly");
-        return true;
-      }
-
-      if (command.id === "codex-mcp-verbose") {
-        showMcpInventory("full");
-        return true;
-      }
-
-      return false;
-    };
-
-    const getActiveSlashCommand = (): SlashCommandSuggestion | undefined => {
-      if (autocompleteKind !== "slash") {
-        return undefined;
-      }
-
-      const currentSlashText = slashTrigger
-        ? `/${slashTrigger.query}`.toLowerCase()
-        : undefined;
-      return (
-        (currentSlashText
-          ? filteredSlashCommands.find((candidate) =>
-              slashCommandMatchesText(candidate, currentSlashText)
-            )
-          : undefined) ??
-        filteredSlashCommands[activeSlashIndex] ??
-        filteredSlashCommands[0]
-      );
+      applySlashCommand(command);
     };
 
     const restoreDeletedSkillToken = (
@@ -13017,7 +13217,7 @@ function useComposerController(props: ComposerProps) {
       }
       setDismissedAutocompleteKey(autocompleteKey);
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
       clearHashReferenceSelection();
       emojiAutocomplete.setActiveIndex(0);
@@ -13063,7 +13263,7 @@ function useComposerController(props: ComposerProps) {
         } else if (autocompleteKind === "hash-references") {
           selectHashReferenceOption(updater(activeHashReferenceIndex));
         } else {
-          setActiveSlashIndex(updater);
+          setSelectedSlashId(filteredSlashCommands[updater(activeSlashIndex)]?.id);
         }
       };
 
@@ -13123,17 +13323,7 @@ function useComposerController(props: ComposerProps) {
           return;
         }
         event.preventDefault();
-        const slashCommand =
-          event.key === "Enter" && autocompleteKind === "slash"
-            ? getActiveSlashCommand()
-            : undefined;
-        if (
-          slashCommand &&
-          runSlashCommand(slashCommand)
-        ) {
-          return;
-        }
-        commitActiveAutocomplete();
+        commitActiveAutocomplete(event.key);
       }
     };
 
@@ -13254,7 +13444,7 @@ function useComposerController(props: ComposerProps) {
     };
     const handleComposerClick = (): void => {
       setActiveSkillIndex(0);
-      setActiveSlashIndex(0);
+      setSelectedSlashId(undefined);
       setActiveDirectoryRefIndex(0);
       emojiAutocomplete.setActiveIndex(0);
     };
@@ -13412,8 +13602,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "launchpad",
-        label: "Couldn't start thread",
-        message: props.launchpadError,
+        label: parseUnavailableModelError(props.launchpadError) ? "Model unavailable" : "Couldn't start thread",
+        message: formatComposerUnavailableModelError(
+          props.launchpadError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          false,
+        ),
         onDismiss: props.onClearLaunchpadError,
       },
       {
@@ -13428,8 +13622,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "action",
-        label: "Action failed",
-        message: sendError,
+        label: parseUnavailableModelError(sendError) ? "Model unavailable" : "Action failed",
+        message: formatComposerUnavailableModelError(
+          sendError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
         occurrence: sendErrorState?.occurrence,
         onDismiss: clearSendError,
       },
@@ -13502,8 +13700,12 @@ function useComposerController(props: ComposerProps) {
       },
       {
         id: "model-settings",
-        label: "Couldn't change model settings",
-        message: props.threadModelSettingsError,
+        label: parseUnavailableModelError(props.threadModelSettingsError) ? "Model unavailable" : "Couldn't change model settings",
+        message: formatComposerUnavailableModelError(
+          props.threadModelSettingsError,
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined,
+          Boolean(props.thread && !props.launchpad),
+        ),
         onDismiss: props.onClearThreadModelSettingsError,
       },
       {
@@ -13644,11 +13846,8 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
-    const quotaHoldLabel = backend?.quotaHeldUntil === undefined
-      ? undefined
-      : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
-          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
-        })}`;
+    const sessionModel = readAcpSelectedModel(props.thread?.acpRuntime);
+    const quotaLabels = new Map<number, string>();
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -13662,6 +13861,20 @@ function useComposerController(props: ComposerProps) {
         )}
         launchpad={Boolean(props.launchpad)}
         unavailableReason={props.unavailableReason}
+      />
+      <ComposerUnavailableModelRow
+        model={
+          props.thread
+          && !props.launchpad
+          && currentSettings?.model
+          && modelOptions.length > 0
+          && !findModelOption(modelOptions, currentSettings.model)
+            ? currentSettings.model
+            : undefined
+        }
+        providerLabel={
+          backend ? formatBackendLabel(backend.kind, props.backends) : undefined
+        }
       />
       {/* Topmost in the band after that: ambient agent work the operator did not just
           launch. Env action rows sit below it, nearer the input, because they
@@ -13898,12 +14111,26 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
-        const heldForQuota = Boolean(quotaHoldLabel && backendOwned && !queued.paused
-          && (!queued.scheduledActionId || queued.manualReleaseRequired));
+        const reviewer = queued.reviewCommand?.reviewer;
+        const quotaBackend = reviewer && reviewer.backend !== backend?.kind
+          ? backendsByKind.get(reviewer.backend)
+          : backend;
+        const quotaModel = queued.model ?? reviewer?.model ?? (quotaBackend === backend ? sessionModel : undefined);
+        const deadline = quotaBackend && quotaDeadlineForPool(quotaBackend, antigravityModelPool(quotaModel));
+        const heldForQuota = deadline !== undefined && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired);
+        if (heldForQuota && !quotaLabels.has(deadline)) {
+          quotaLabels.set(deadline, `Held · try again at ${new Date(deadline).toLocaleString([], {
+            month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+          })}`);
+        }
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
         );
+        const concurrencyWaitLabel = queued.concurrencyWait
+          ? formatProviderConcurrencyWaitLabel(queued.concurrencyWait)
+          : undefined;
         const queuedLabel = queued.steerDelivery === "sending"
           ? "Steering…"
           : queued.steerDelivery === "accepted"
@@ -13913,11 +14140,13 @@ function useComposerController(props: ComposerProps) {
           : queued.steerWhenReady
           ? "Steer when ready"
           : heldForQuota
-          ? quotaHoldLabel
+          ? quotaLabels.get(deadline)
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason
           ? "Held"
+          : concurrencyWaitLabel
+          ? concurrencyWaitLabel
           : queued.errorMessage
           ? "Failed to send"
           : scheduledSendAt
@@ -13941,9 +14170,10 @@ function useComposerController(props: ComposerProps) {
               scheduledSendAt ? "composer__queued--scheduled" : "",
               failed ? "composer__queued--failed" : "",
               queued.paused ? "composer__queued--paused" : "",
+              concurrencyWaitLabel ? "composer__queued--waiting-slot" : "",
               queuedLabel === "Waiting for checkout" ? "composer__queued--waiting-checkout" : "",
               // Rows waiting on an answer keep their actions on screen.
-              failed || scheduledSendAt || queued.paused
+              failed || scheduledSendAt || queued.paused || concurrencyWaitLabel
                 ? "composer__queued--pinned-actions"
                 : "",
               queuedBandHasMovableRow ? "composer__queued--reorderable" : "",
@@ -14051,6 +14281,17 @@ function useComposerController(props: ComposerProps) {
                   }}
                 >
                   Retry
+                </button>
+              ) : queued.concurrencyWait?.canStartNow && queued.queueEntryId ? (
+                <button
+                  className="composer__secondary-action"
+                  disabled={props.disabled || sending || Boolean(activeTurnId)}
+                  type="button"
+                  onClick={() => {
+                    void releaseHeldQueuedTurn(queued, queuedScopeKey);
+                  }}
+                >
+                  Start now
                 </button>
               ) : queued.scheduledActionId && scheduledSendAt ? (
                 <button
@@ -14576,6 +14817,8 @@ function useComposerController(props: ComposerProps) {
   }
 
   function renderComposerReviewConfig(): ReactNode {
+    const selectedReviewTargetOption =
+      reviewTargetOptions[selectedReviewOptionIndex] ?? reviewTargetOptions[0];
     return (
       <fieldset
         ref={reviewConfigRef}
@@ -14584,7 +14827,8 @@ function useComposerController(props: ComposerProps) {
         onKeyDown={handleReviewConfigKeyDown}
       >
         <legend>Review target</legend>
-        {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
+        <div className="composer__review-body">
+          {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
           <p className="composer__review-origin">
             <span className="composer__review-origin-label">From to-do</span>
             <span className="composer__review-origin-title">{reviewConfig.reviewTodoTitle}</span>
@@ -14673,6 +14917,11 @@ function useComposerController(props: ComposerProps) {
             </button>
           ))}
         </div>
+        {selectedReviewTargetOption ? (
+          <p aria-hidden="true" className="composer__review-option-summary">
+            {selectedReviewTargetOption.description}
+          </p>
+        ) : null}
 
         {reviewPullRequestState.unavailableReason ? (
           <p className="composer__review-note">
@@ -14755,6 +15004,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewBranchPicker
               ariaLabel="Base branch"
               options={reviewBranchPickerOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.branch}
               onChange={(branch) => {
                 setReviewConfig((current) => ({
@@ -14778,6 +15029,8 @@ function useComposerController(props: ComposerProps) {
             <ReviewCommitPicker
               inputRef={reviewCommitInputRef}
               options={reviewCommitOptions}
+              portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.commit}
               onChange={(commit) => {
                 setReviewConfig((current) => ({
@@ -14817,6 +15070,7 @@ function useComposerController(props: ComposerProps) {
             />
           </label>
         ) : null}
+        </div>
 
         {props.thread ? (
           <div className="composer__review-field composer__review-reviewer">
@@ -14864,29 +15118,31 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
-          <button
-            type="button"
-            className="composer__secondary-action"
-            onClick={exitReviewComposer}
-          >
-            Cancel
-          </button>
-          <button
-            ref={reviewStartButtonRef}
-            type="button"
-            className="composer__primary-action"
-            disabled={reviewStartDisabled}
-            onClick={() => {
-              void submitConfiguredReviewComposer();
-            }}
-          >
-            {futureScheduledDraftSendAt
-              ? `Send in ${formatScheduledSendCountdown(
-                  futureScheduledDraftSendAt,
-                  scheduleNow,
-                )}`
-              : reviewStartLabel}
-          </button>
+          <div className="composer__review-action-buttons">
+            <button
+              type="button"
+              className="composer__secondary-action"
+              onClick={exitReviewComposer}
+            >
+              Cancel
+            </button>
+            <button
+              ref={reviewStartButtonRef}
+              type="button"
+              className="composer__primary-action"
+              disabled={reviewStartDisabled}
+              onClick={() => {
+                void submitConfiguredReviewComposer();
+              }}
+            >
+              {futureScheduledDraftSendAt
+                ? `Send in ${formatScheduledSendCountdown(
+                    futureScheduledDraftSendAt,
+                    scheduleNow,
+                  )}`
+                : reviewStartLabel}
+            </button>
+          </div>
         </div>
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
@@ -15030,7 +15286,7 @@ function useComposerController(props: ComposerProps) {
                 applySlashCommand(command);
               }}
               onFocus={() => {
-                setActiveSlashIndex(index);
+                setSelectedSlashId(command.id);
               }}
               onKeyDown={handleAutocompleteKeyDown}
             >
@@ -15110,7 +15366,7 @@ function useComposerController(props: ComposerProps) {
                   <HighlightedAutocompleteLabel
                     label={directory.kind === "instance"
                       ? directory.shortLabel ?? directory.label
-                      : directory.label}
+                      : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
                 </span>
@@ -15194,16 +15450,26 @@ function useComposerController(props: ComposerProps) {
         <div
           className={`composer__autocomplete composer__autocomplete--hash-references composer__autocomplete--${autocompleteLayout.placement}`}
           ref={autocompleteListRef}
-          role="listbox"
-          aria-label="Threads and pull requests"
-          id={hashReferenceListboxId}
           style={{ maxHeight: autocompleteLayout.maxHeight }}
         >
+          {hasSeenHashPullRequests ? (
+            <HashReferencePickerHeader
+              numericOrder={hashNumericOrder}
+              onChangeNumericOrder={setHashNumericOrder}
+              onDismiss={() => dismissAutocomplete(true)}
+            />
+          ) : null}
+          <div
+            className="composer__skill-picker-options"
+            role="listbox"
+            aria-label="Threads and pull requests"
+            id={hashReferenceListboxId}
+          >
           {filteredHashReferenceOptions.map((option, index) => {
             const key = hashReferenceOptionKeys[index];
             const showRemoteDivider =
-              option.remote
-              && !filteredHashReferenceOptions[index - 1]?.remote;
+              isHashReferencePeerSearchOption(option)
+              && !isHashReferencePeerSearchOption(filteredHashReferenceOptions[index - 1]);
             if (option.kind === "thread") {
               const thread = option.thread;
               const threadLabel = formatHashReferenceThreadLabel(thread);
@@ -15353,6 +15619,7 @@ function useComposerController(props: ComposerProps) {
               Searching other instances…
             </div>
           ) : null}
+          </div>
         </div>
       ) : null
     );
@@ -15370,7 +15637,7 @@ function useComposerController(props: ComposerProps) {
       summary: BackendSummary | undefined,
       id: string | undefined,
     ): ModelOption | undefined =>
-      summary?.launchpadOptions?.models?.find((candidate) => candidate.id === id);
+      findModelOption(summary?.launchpadOptions?.models ?? [], id);
     const { stops, hasModelDefault } = splitEffortChoices(reviewerReasoningOptions);
     // Each Codex model provider is its own rail entry, as on a new thread,
     // so the checked entry is the provider the pill names.
@@ -15552,8 +15819,8 @@ function useComposerController(props: ComposerProps) {
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
-      const ownerModel = ownerModels.find((candidate) => candidate.id === remembered?.model)
-        ?? ownerModels.find((candidate) => candidate.id === configuredDefaults?.model)
+      const ownerModel = findModelOption(ownerModels, remembered?.model)
+        ?? findModelOption(ownerModels, configuredDefaults?.model)
         ?? (nextBackend === "codex"
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
           : defaultOption);
@@ -15657,7 +15924,14 @@ function useComposerController(props: ComposerProps) {
       }
       handleThreadModelSettingsPatch(patch);
     };
-    const modelLabel = selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
+    const selectedModelUnavailable = Boolean(
+      selectedModelOption
+      && modelOptions.length > 0
+      && !findModelOption(modelOptions, selectedModelOption.id),
+    );
+    const modelLabel = selectedModelUnavailable
+      ? `${selectedModelOption?.label ?? selectedModelOption?.id} (unavailable)`
+      : selectedModelOption?.label ?? selectedModelOption?.id ?? "Default model";
     // A new thread can start on any provider, so it is offered the whole
     // settings recent threads started with, one click each.
     const recentRows = providerChoices && props.launchpad
@@ -15711,9 +15985,15 @@ function useComposerController(props: ComposerProps) {
         kind: backend.kind,
         models: modelOptions,
         thread: props.launchpad ? launchpadModelScope : props.thread,
-        leadingOptions: selectedModelOption && !modelOptions.some((option) => option.id === selectedModelOption.id)
-          ? [{ value: selectedModelOption.id, label: selectedModelOption.id, disabled: true,
-              description: "This model is absent from this provider's catalog. Choose an available model." }]
+        leadingOptions: selectedModelUnavailable && selectedModelOption
+          ? [{
+              value: selectedModelOption.id,
+              label: selectedModelOption.id,
+              disabled: true,
+              description: props.launchpad
+                ? "This model is absent from this provider's catalog. Choose an available model."
+                : `Not available in this provider's catalog. ${UNAVAILABLE_MODEL_SWITCH_COST_NOTE}`,
+            }]
           : [],
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: !hasModels,
@@ -15864,7 +16144,7 @@ function useComposerController(props: ComposerProps) {
     // action never reads as one of the choices above it.
     const actions: ReactNode[] = [];
     const groups: ReactNode[][] = [];
-    let commandGroup: ReactNode[] | undefined;
+    let runRows: ReactNode[] | undefined;
     const label = (text: string) => (
       <div className="composer-thread-options__section" key={`label:${text}`} role="presentation">
         {text}
@@ -15988,89 +16268,66 @@ function useComposerController(props: ComposerProps) {
     if (supportsPlanMode && !planModeEnabled && composerTierFolded("details")) {
       actions.push(action("plan", "Plan mode", () => setPlanModeEnabled(true), sending, false));
     }
-    // The Run split folds whole: its environments and commands come to ⋮.
-    if (composerTierFolded("run")) {
-      if (!props.launchpad && threadCodexEnvironmentPickerOptions.length > 0) {
-        const environmentGroup = choices(
-          "environment",
-          "Environment",
-          [
-            { label: "No environment", value: "" },
-            ...threadCodexEnvironmentPickerOptions.map((environment) => ({
-              label: environment.name,
-              value: environment.id,
-              disabled: threadEnvironment.missingIds.has(environment.id),
-            })),
-          ],
-          threadEnvironmentValue,
-          (value) => { void selectThreadEnvironment(value); },
-          !props.desktopApi?.setCodexThreadEnvironment,
-        );
-        if (environmentMenuAction) {
-          environmentGroup.push(configurationAction("environment-edit", environmentMenuAction.label,
-            environmentMenuAction.onSelect));
-        }
-        groups.push(environmentGroup);
-      }
-      if (props.thread && controlRuntime && threadCodexEnvironmentActions.length > 0) {
-        // Choosing a command sets what the Run split's ▶ runs; each command's own
-        // ▶ runs it now and leaves that choice alone.
-        const thread = props.thread;
-        const runUnavailable = configurationReadOnly || threadEnvironmentBusy || !props.desktopApi?.runCodexEnvironmentAction;
-        commandGroup = [
-          label("Command"),
-          ...threadCodexEnvironmentActions.map((environmentAction) => {
-            const selected = environmentAction.id === selectedThreadCodexAction?.id;
-            const starting = sameThreadEnvActionStartingKey(threadEnvActionStarting, {
-              actionId: environmentAction.id,
-              backend: thread.source,
-              threadId: thread.id,
-            });
-            return (
-              <div className="composer-thread-options__command" key={`command:${environmentAction.id}`} role="none">
-                <button
-                  aria-checked={selected}
-                  className="composer-dropdown__option"
-                  disabled={runUnavailable}
-                  role="menuitemradio"
-                  type="button"
-                  onClick={() => {
-                    close();
-                    if (!selected) {
-                      void setThreadCodexEnvironment(thread.codexEnvironmentRuntime?.environmentId, environmentAction.id);
-                    }
-                  }}
-                >
-                  <span aria-hidden="true" className="composer-dropdown__check">
-                    {selected ? "✓" : ""}
-                  </span>
-                  {environmentAction.name}
-                </button>
-                <button
-                  aria-label={`Run ${environmentAction.name}`}
-                  className="composer-thread-options__command-run"
-                  disabled={runUnavailable || starting}
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    close();
-                    void runThreadCodexEnvironmentAction(environmentAction);
-                  }}
-                >
-                  {starting ? (
-                    <PendingSpinner
-                      pairing="standalone"
-                      standaloneReason="A command's Run button swaps its play glyph for a bare ring; its only text is the aria-label."
-                    />
-                  ) : (
-                    <PlayIcon size={13} aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-            );
-          }),
-        ];
-      }
+    // The Run split folds whole and keeps its shape: its ▶ becomes a row that
+    // runs the selected command, and its dropdown a submenu. Listing every
+    // environment and command inline made ⋮ taller than the window.
+    const runSplit = composerTierFolded("run") ? composerRunSplitProps() : undefined;
+    if (runSplit) {
+      // A thread whose configuration is still loading shows a preview: it
+      // can be read, not changed.
+      const folded: ComposerRunSplitProps = configurationReadOnly
+        ? { ...runSplit, environmentDisabled: true, runDisabled: true, editAction: undefined }
+        : runSplit;
+      const selectedCommand = folded.commands.find((command) => command.id === folded.selectedCommandId);
+      const environmentName = folded.environments.find((environment) => environment.id === folded.environmentId)?.name
+        ?? "No environment";
+      runRows = [
+        ...(selectedCommand ? [
+          <button
+            aria-busy={selectedCommand.starting || undefined}
+            className="composer-dropdown__option"
+            disabled={folded.runDisabled || folded.busy || selectedCommand.starting}
+            key="run"
+            role="menuitem"
+            type="button"
+            onClick={() => {
+              close();
+              folded.onRun();
+            }}
+          >
+            <span aria-hidden="true" className="composer-dropdown__check">
+              {selectedCommand.starting ? (
+                <PendingSpinner
+                  pairing="standalone"
+                  standaloneReason="The folded Run row swaps its play glyph for a bare ring; its label still names the command."
+                />
+              ) : (
+                <PlayIcon size={11} aria-hidden="true" />
+              )}
+            </span>
+            {`Run ${selectedCommand.name}`}
+          </button>,
+        ] : []),
+        <ComposerMenuCascade
+          // The commands, used most, are its last rows: they open beside ⋮'s row.
+          align="end"
+          closeMenu={close}
+          // As the split's menu button: the environment being replaced owns
+          // these commands, and a second switch must wait for this one.
+          disabled={folded.busy}
+          key="environment"
+          leading={<span aria-hidden="true" className="composer-dropdown__check" />}
+          label={(
+            <>
+              Environment{" "}
+              <span className="composer-thread-options__note">· {environmentName}</span>
+            </>
+          )}
+          menuLabel="Environment and commands"
+        >
+          {(closeAll) => <ComposerRunMenuItems {...folded} close={closeAll} />}
+        </ComposerMenuCascade>,
+      ];
     }
     if (composerTierFolded("dictation") && dictationApi && dictation.phase === "idle" && !preparingSend) {
       actions.push(action("dictation", dictationLabel, toggleDictation, launchpadSubmitting || forking));
@@ -16081,11 +16338,11 @@ function useComposerController(props: ComposerProps) {
         void refreshRecentFileReferences();
       }, launchpadSubmitting));
     }
-    // Nearest ⋮ last: the choices, then the actions, then the commands to run.
+    // Nearest ⋮ last: the choices, then the actions, then the Run split.
     const blocks = [
       ...groups,
       ...(actions.length > 0 ? [actions] : []),
-      ...(commandGroup ? [commandGroup] : []),
+      ...(runRows ? [runRows] : []),
     ];
     return blocks.length > 0
       ? blocks.flatMap((block, index) => index === 0 ? block : [
@@ -16093,6 +16350,57 @@ function useComposerController(props: ComposerProps) {
           ...block,
         ])
       : undefined;
+  }
+
+  /**
+   * The Run split's props, or undefined when the thread has no environment to
+   * show. The split renders them in the row; folded under ⋮, the same props
+   * become a run row and a submenu.
+   */
+  function composerRunSplitProps(): ComposerRunSplitProps | undefined {
+    if (props.launchpad || (threadCodexEnvironmentPickerOptions.length === 0 && !controlRuntime)) {
+      return undefined;
+    }
+    return {
+      busy: threadEnvironmentBusy,
+      commands: controlRuntime && props.thread
+        ? threadCodexEnvironmentActions.map((environmentAction) => ({
+            id: environmentAction.id,
+            name: environmentAction.name,
+            starting: sameThreadEnvActionStartingKey(threadEnvActionStarting, {
+              actionId: environmentAction.id,
+              backend: props.thread!.source,
+              threadId: props.thread!.id,
+            }),
+          }))
+        : [],
+      editAction: environmentMenuAction,
+      environmentDisabled: !props.desktopApi?.setCodexThreadEnvironment,
+      environmentId: threadEnvironmentValue,
+      environments: threadCodexEnvironmentPickerOptions.map((environment) => ({
+        id: environment.id,
+        name: environment.name,
+        // Main re-reads the workspace to select one, so an
+        // environment it cannot find is listed but not chosen.
+        unavailableReason: threadEnvironment.missingIds.has(environment.id)
+          ? "Not found in this workspace"
+          : undefined,
+      })),
+      runDisabled: !props.desktopApi?.runCodexEnvironmentAction,
+      selectedCommandId: selectedThreadCodexAction?.id,
+      onRun: (command) => {
+        void runThreadCodexEnvironmentAction(command
+          ? threadCodexEnvironmentActions.find((candidate) => candidate.id === command.id)
+          : undefined);
+      },
+      onSelectCommand: (commandId) => {
+        void setThreadCodexEnvironment(
+          props.thread?.codexEnvironmentRuntime?.environmentId,
+          commandId,
+        );
+      },
+      onSelectEnvironment: (value) => { void selectThreadEnvironment(value); },
+    };
   }
 
   function composerHasReferencePicker(): boolean {
@@ -16727,9 +17035,10 @@ function useComposerController(props: ComposerProps) {
 
   function renderComposerFooter(): ReactNode {
     const hasSetup = Boolean(props.launchpad || props.thread);
+    const runSplit = composerRunSplitProps();
     // A new thread's environment is in its Where panel, not this group.
     const hasApplicationActions = Boolean(
-      (!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime))
+      runSplit
       || (workspaceOpenPath && (editorApplication || terminalApplication))
       || props.integratedTerminal,
     );
@@ -16777,50 +17086,7 @@ function useComposerController(props: ComposerProps) {
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
             >
-            {!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime)
-              ? renderFoldSlot("run", (
-                <ComposerRunSplit
-                  busy={threadEnvironmentBusy}
-                  commands={controlRuntime && props.thread
-                    ? threadCodexEnvironmentActions.map((environmentAction) => ({
-                        id: environmentAction.id,
-                        name: environmentAction.name,
-                        starting: sameThreadEnvActionStartingKey(threadEnvActionStarting, {
-                          actionId: environmentAction.id,
-                          backend: props.thread!.source,
-                          threadId: props.thread!.id,
-                        }),
-                      }))
-                    : []}
-                  editAction={environmentMenuAction}
-                  environmentDisabled={!props.desktopApi?.setCodexThreadEnvironment}
-                  environmentId={threadEnvironmentValue}
-                  environments={threadCodexEnvironmentPickerOptions.map((environment) => ({
-                    id: environment.id,
-                    name: environment.name,
-                    // Main re-reads the workspace to select one, so an
-                    // environment it cannot find is listed but not chosen.
-                    unavailableReason: threadEnvironment.missingIds.has(environment.id)
-                      ? "Not found in this workspace"
-                      : undefined,
-                  }))}
-                  runDisabled={!props.desktopApi?.runCodexEnvironmentAction}
-                  selectedCommandId={selectedThreadCodexAction?.id}
-                  onRun={(command) => {
-                    void runThreadCodexEnvironmentAction(command
-                      ? threadCodexEnvironmentActions.find((candidate) => candidate.id === command.id)
-                      : undefined);
-                  }}
-                  onSelectCommand={(commandId) => {
-                    void setThreadCodexEnvironment(
-                      props.thread?.codexEnvironmentRuntime?.environmentId,
-                      commandId,
-                    );
-                  }}
-                  onSelectEnvironment={(value) => { void selectThreadEnvironment(value); }}
-                />
-              ))
-              : null}
+            {runSplit ? renderFoldSlot("run", <ComposerRunSplit {...runSplit} />) : null}
             </fieldset>
           </div>
         ) : null}
@@ -17793,6 +18059,48 @@ function ComposerUnavailableRow({
             {draftingNote}
           </span>
         ) : null}
+      </div>
+    </div>
+  );
+}
+
+function formatComposerUnavailableModelError(
+  message: string | undefined,
+  providerLabel: string | undefined,
+  hasContext: boolean,
+): string | undefined {
+  const parsed = parseUnavailableModelError(message);
+  if (!parsed) return message;
+  return formatUnavailableModelRecoveryPrompt({
+    model: parsed.model,
+    providerLabel: providerLabel ?? parsed.backend ?? "this provider",
+    hasContext,
+  });
+}
+
+function ComposerUnavailableModelRow({
+  model,
+  providerLabel,
+}: {
+  model: string | undefined;
+  providerLabel: string | undefined;
+}): ReactNode {
+  if (!model) return null;
+  const provider = providerLabel ?? "this provider";
+  return (
+    <div
+      className="composer__queued composer__queued--unavailable composer__queued--failed"
+      role="group"
+      aria-label="Model unavailable"
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">Model unavailable</span>
+        <span className="composer__queued-text composer__queued-text--wrap">
+          {`Model "${model}" is not available for ${provider}. Choose a new model below to continue.`}
+        </span>
+        <span className="composer__queued-note">
+          {UNAVAILABLE_MODEL_SWITCH_COST_NOTE}
+        </span>
       </div>
     </div>
   );

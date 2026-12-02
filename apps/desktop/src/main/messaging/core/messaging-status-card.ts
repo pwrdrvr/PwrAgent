@@ -7,6 +7,7 @@ import {
 } from "@pwragent/shared/provider-access-mode";
 import { buildProjectPageIntent, projectPickerPageActions, FOOTER_ROW } from "./messaging-resume-browser";
 import { buildMessagingModelMenuActions } from "./messaging-model-menu";
+import { formatUnavailableModelRecoveryPrompt } from "@pwragent/shared/unavailable-model";
 import type { MessagingBrowsePage } from "./messaging-browse-query-pool";
 import type {
   AppServerBackendKind,
@@ -26,10 +27,12 @@ import type {
   MessagingStreamingResponseMode,
   MessagingSingleSelectIntent,
   MessagingSurfaceAction,
+  MessagingSurfaceRef,
   MessagingStatusIntent,
 } from "@pwragent/messaging-interface";
 import { isAcpBackendId, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import {
   applyActionCapabilityLimits,
@@ -114,9 +117,7 @@ export function buildBindingStatusIntent(params: {
     preferences?.model ??
     defaults?.model ??
     unavailable();
-  const modelOption = params.backendSummary?.launchpadOptions?.models?.find(
-    (option) => option.id === model,
-  );
+  const modelOption = findModelOption(params.backendSummary?.launchpadOptions?.models ?? [], model);
   const reasoningEfforts = reasoningEffortsForModel(
     params.backendSummary?.launchpadOptions,
     modelOption,
@@ -1528,6 +1529,53 @@ export function buildStatusModelPickerIntent(params: {
         id: "status:refresh",
         label: "Back",
         fallbackText: "back",
+        style: "secondary",
+        priority: 1,
+      },
+    }),
+  };
+}
+
+export function buildUnavailableModelRecoveryPickerIntent(params: {
+  binding: MessagingBindingRecord;
+  capabilityProfile?: MessagingCapabilityProfile;
+  createdAt: number;
+  id: string;
+  models: BackendModelOption[];
+  menuValue?: MessagingJsonValue;
+  providerLabel: string;
+  targetSurface?: MessagingSurfaceRef;
+  unavailableModel: string;
+}): MessagingSingleSelectIntent {
+  return {
+    id: params.id,
+    kind: "single_select",
+    bindingId: params.binding.id,
+    createdAt: params.createdAt,
+    delivery: params.targetSurface
+      ? { mode: "update", fallback: "present_new" }
+      : { mode: "present" },
+    targetSurface: params.targetSurface,
+    fallbackText: "Reply with a model number to switch models, or Cancel.",
+    prompt: formatUnavailableModelRecoveryPrompt({
+      model: params.unavailableModel,
+      providerLabel: params.providerLabel,
+      hasContext: true,
+    }),
+    choices: buildMessagingModelMenuActions({
+      kind: params.binding.backend,
+      models: params.models,
+      thread: { model: params.unavailableModel },
+      currentModelId: params.unavailableModel,
+      menuValue: params.menuValue,
+      menuExtraValue: { unavailableModel: params.unavailableModel },
+      menuActionId: "status:model:recovery",
+      selectActionId: "status:model:recovery-set",
+      capabilityProfile: params.capabilityProfile,
+      backAction: {
+        id: "status:model:recovery-cancel",
+        label: "Cancel",
+        fallbackText: "cancel",
         style: "secondary",
         priority: 1,
       },

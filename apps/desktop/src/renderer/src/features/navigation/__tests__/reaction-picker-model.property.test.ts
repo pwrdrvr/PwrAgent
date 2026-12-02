@@ -12,10 +12,15 @@ import {
   isSyntheticStationaryPointerLeave,
   moveReactionGridIndex,
   normalizeEmojiKey,
+  placeReactionPicker,
   recordRecentReactionList,
   searchReactionEmojis,
   transitionReactionPickerLeaveState,
+  type ReactionPickerAnchorRect,
   type ReactionPickerLeaveEvent,
+  type ReactionPickerPlacementState,
+  type ReactionPickerSize,
+  type ReactionPickerViewport,
 } from "../reaction-picker-model";
 import {
   applyPendingThreadReactions,
@@ -64,6 +69,144 @@ describe("reaction picker positioning properties", () => {
 
     expect(placement.side).toBe("above");
     expect(placement.top + 356).toBeLessThanOrEqual(740 - 6);
+  });
+});
+
+// Model of an open picker over a sidebar that keeps changing. The row under
+// the add-reaction button moves (a chip line on a row above, an Attention
+// re-rank, scroll anchoring) while placement passes keep arriving (scrolls
+// elsewhere, keystrokes, category switches, the catalog load, the picker's
+// own resize). The promise: the picker stays against the anchor rect it
+// opened at; only a window resize re-pins it to where the button is now.
+type PlacementOp =
+  | { kind: "moveAnchor"; top: number; left: number }
+  | { kind: "content"; height: number }
+  | { kind: "viewport"; width: number; height: number };
+
+type PlacementScenario = {
+  anchor: { top: number; left: number };
+  pickerHeight: number;
+  viewport: ReactionPickerViewport;
+  ops: PlacementOp[];
+};
+
+const placementOp: fc.Arbitrary<PlacementOp> = fc.oneof(
+  fc.record({
+    kind: fc.constant("moveAnchor" as const),
+    top: fc.integer({ min: 0, max: 1200 }),
+    left: fc.integer({ min: 0, max: 1600 }),
+  }),
+  fc.record({
+    kind: fc.constant("content" as const),
+    height: fc.integer({ min: 120, max: 380 }),
+  }),
+  fc.record({
+    kind: fc.constant("viewport" as const),
+    width: fc.integer({ min: 600, max: 1800 }),
+    height: fc.integer({ min: 480, max: 1300 }),
+  }),
+);
+
+const placementScenario: fc.Arbitrary<PlacementScenario> = fc.record({
+  anchor: fc.record({
+    top: fc.integer({ min: 0, max: 1200 }),
+    left: fc.integer({ min: 0, max: 1600 }),
+  }),
+  pickerHeight: fc.integer({ min: 120, max: 380 }),
+  viewport: fc.record({
+    width: fc.integer({ min: 600, max: 1800 }),
+    height: fc.integer({ min: 480, max: 1300 }),
+  }),
+  ops: fc.array(placementOp, { minLength: 1, maxLength: 16, size: "max" }),
+});
+
+function anchorRect(at: { top: number; left: number }): ReactionPickerAnchorRect {
+  return { top: at.top, bottom: at.top + 20, left: at.left, right: at.left + 24 };
+}
+
+function replayPlacement(scenario: PlacementScenario): void {
+  let liveAnchor = anchorRect(scenario.anchor);
+  let picker: ReactionPickerSize = { width: 316, height: scenario.pickerHeight };
+  let viewport = scenario.viewport;
+  // Oracle: the anchor rect as it was when the picker opened or last saw a
+  // window resize.
+  let pinned = liveAnchor;
+  let state: ReactionPickerPlacementState | undefined = placeReactionPicker(
+    undefined,
+    { trigger: "content", anchor: liveAnchor, picker, viewport },
+  );
+
+  for (const [step, op] of scenario.ops.entries()) {
+    const before = state.placement;
+    let sizeOrViewportChanged = false;
+    let trigger: "content" | "viewport" = "content";
+    if (op.kind === "moveAnchor") {
+      liveAnchor = anchorRect(op);
+    } else if (op.kind === "content") {
+      sizeOrViewportChanged = op.height !== picker.height;
+      picker = { ...picker, height: op.height };
+    } else {
+      trigger = "viewport";
+      sizeOrViewportChanged = true;
+      viewport = { width: op.width, height: op.height };
+      pinned = liveAnchor;
+    }
+    // Every step is followed by a placement pass carrying the live anchor:
+    // a scroll elsewhere, a keystroke, or the picker's ResizeObserver.
+    state = placeReactionPicker(state, {
+      trigger,
+      anchor: liveAnchor,
+      picker,
+      viewport,
+    });
+
+    expect({ step, op, placement: state.placement }).toEqual({
+      step,
+      op,
+      placement: computeReactionPickerPosition(pinned, picker, viewport),
+    });
+    if (!sizeOrViewportChanged) {
+      // Nothing the picker owns changed, so it must not move.
+      expect({ step, op, placement: state.placement }).toEqual({
+        step,
+        op,
+        placement: before,
+      });
+    }
+  }
+}
+
+describe("reaction picker holds its position while open", () => {
+  // Shrunk counterexample against the pre-fix placement, which re-read the
+  // live anchor on every pass: the row moved, then any pass snapped the
+  // picker to the button's new position.
+  it("ignores an anchor that moves after opening", () => {
+    replayPlacement({
+      anchor: { top: 300, left: 200 },
+      pickerHeight: 230,
+      viewport: { width: 1280, height: 800 },
+      ops: [{ kind: "moveAnchor", top: 380, left: 216 }],
+    });
+  });
+
+  // A resize of the picker's own content (search narrowing, catalog load)
+  // after the row moved must use the pinned anchor, not the new one.
+  it("keeps the pinned anchor when its own content resizes after the row moved", () => {
+    replayPlacement({
+      anchor: { top: 300, left: 200 },
+      pickerHeight: 230,
+      viewport: { width: 1280, height: 800 },
+      ops: [
+        { kind: "moveAnchor", top: 380, left: 216 },
+        { kind: "content", height: 180 },
+      ],
+    });
+  });
+
+  it("moves only for its own size or a window resize, against the pinned anchor", () => {
+    fc.assert(fc.property(placementScenario, replayPlacement), {
+      numRuns: Number(process.env.MBT_RUNS ?? 100),
+    });
   });
 });
 

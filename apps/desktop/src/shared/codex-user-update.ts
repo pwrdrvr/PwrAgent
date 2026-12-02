@@ -85,6 +85,8 @@ export type CodexUserUpdateRun = {
 
 export type CodexUserUpdateState = {
   offer?: CodexUserUpdateOffer;
+  /** Identifies the runnable offer the window is accepting. */
+  offerId?: string;
   run?: CodexUserUpdateRun;
 };
 

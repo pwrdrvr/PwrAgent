@@ -149,11 +149,14 @@ export class McpOAuthSessionCoordinator {
 
   async authorize(params: {
     redirectUrl: URL;
+    assertAllowed?: () => void;
+    signal?: AbortSignal;
     state?: string;
     onRedirect: (url: URL) => Promise<void>;
     waitForCode: () => Promise<string>;
   }): Promise<void> {
     await this.ensureLoaded();
+    params.assertAllowed?.();
     // What to put back if this attempt is called off rather than finished.
     this.stateBeforeAuthorization = this.runtimeState;
     this.detailBeforeAuthorization = this.runtimeDetail;
@@ -163,6 +166,7 @@ export class McpOAuthSessionCoordinator {
     const isCurrent = () =>
       attempt === this.authorizationAttempt && epoch === this.revocationEpoch;
     const assertCurrent = () => {
+      params.assertAllowed?.();
       if (!isCurrent()) {
         throw new Error("This MCP authorization was superseded or disconnected.");
       }
@@ -182,11 +186,16 @@ export class McpOAuthSessionCoordinator {
       discoveryState: previous?.discoveryState,
       redirectUrl: params.redirectUrl.href,
     };
+    const fetchFn: FetchLike = params.signal
+      ? (url, init) => this.fetchFn(url, {
+        ...init, signal: init?.signal ? AbortSignal.any([params.signal!, init.signal]) : params.signal,
+      })
+      : this.fetchFn;
     if (!working.discoveryState) {
       try {
         const { discoverOAuthServerInfo } = await mcpClientAuth.load();
         const discovered = await discoverOAuthServerInfo(this.serverUrl, {
-          fetchFn: this.fetchFn,
+          fetchFn,
         });
         working.discoveryState = discovered;
       } catch (error) {
@@ -217,7 +226,7 @@ export class McpOAuthSessionCoordinator {
       const initial = await this.authFn(provider, {
         serverUrl: this.serverUrl,
         scope: authorizationScope,
-        fetchFn: this.fetchFn,
+        fetchFn,
       });
       if (initial !== "REDIRECT") {
         throw new Error("The MCP authorization server did not request consent.");
@@ -228,7 +237,7 @@ export class McpOAuthSessionCoordinator {
         serverUrl: this.serverUrl,
         authorizationCode,
         scope: authorizationScope,
-        fetchFn: this.fetchFn,
+        fetchFn,
       });
       if (completed !== "AUTHORIZED") {
         throw new Error("The MCP authorization did not complete.");

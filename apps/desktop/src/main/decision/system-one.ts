@@ -5,7 +5,7 @@ import { DECISION_SYSTEM_ONE_PATH } from "@pwragent/shared/decision-models";
  * local one such as PwrSuiteLab's Clef runtime. Its base URL, the model id it
  * expects, and an optional bearer key.
  */
-export type SystemOneTarget = { endpoint: string; model: string; apiKey?: string };
+export type SystemOneTarget = { endpoint: string; model: string; apiKey?: string; apiKeyId?: string };
 
 export type SystemOneRequest = {
   state: unknown;

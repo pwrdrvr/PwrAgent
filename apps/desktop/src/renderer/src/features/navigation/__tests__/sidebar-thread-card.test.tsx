@@ -1451,3 +1451,227 @@ describe("sidebar hover cards, modeled", () => {
     });
   });
 });
+
+it("reads Factory evidence only on demand and sends preparation to the thread on the card", async () => {
+  const read = vi.fn().mockResolvedValueOnce({ repository: { owner: "acme", name: "orbit", id: "R1" } })
+    .mockResolvedValueOnce({
+      pullRequests: [],
+      selected: { kind: "observed", evidence: {
+        revisionState: "current", revision: { headOid: "abc1234" }, ci: "pending", receipts: [], pullRequest: {},
+      } },
+    });
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "queued" });
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+  renderSidebar({ threads: [thread("factory-thread", { homeProject: { directoryKey: "dir1" }, prs: [pr(7)] })] });
+  const shown = hoverOpen("factory-thread");
+  expect(read).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ projectKey: "dir1", selection: expect.objectContaining({ repositoryId: "R1", number: 7 }) }));
+  expect(shown).toHaveTextContent("Head abc1234 · Checks pending");
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Verify edge case" } });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  expect(submit).toHaveBeenCalledWith({ backend: "codex", threadId: "factory-thread", input: [
+    { type: "text", text: expect.stringContaining("Verify edge case") },
+  ] });
+  expect(shown).toHaveTextContent("Queued in thread");
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Request review & risk assessment" })); });
+  expect(submit).toHaveBeenLastCalledWith({ backend: "codex", threadId: "factory-thread", input: [
+    { type: "text", text: expect.stringContaining("Keep this pass read-only") },
+  ] });
+  expect(shown).toHaveTextContent("Assessment · Queued in thread");
+});
+
+it("prepares the sidebar selection with its own feedback and excludes legacy fork attachments", async () => {
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "queued" });
+  Object.assign(window, { pwragent: { submitThreadReply: submit } });
+  renderSidebar({
+    selectedItemKey: "codex:a",
+    threads: [thread("a", { prs: [pr(7)] }), thread("b", { prs: [pr(8), { ...pr(9), org: "external-fork" }] }),
+      thread("c", { prs: [pr(10)] })],
+  });
+  const open = (id: string) => row(id).querySelector<HTMLElement>(".thread-row__open")!;
+  fireEvent.click(open("b"), { metaKey: true, ctrlKey: true });
+  fireEvent.contextMenu(open("a"));
+  fireEvent.click(screen.getByRole("menuitem", { name: /Prepare for final merge/ }));
+  const dialog = within(screen.getByRole("dialog", { name: "Prepare for final merge" }));
+  expect(dialog.getAllByRole("checkbox")).toHaveLength(2);
+  fireEvent.change(dialog.getByLabelText("Feedback for #8"), { target: { value: "Cover the migration" } });
+  await act(async () => { fireEvent.click(dialog.getByRole("button", { name: "Prepare 2 for final merge" })); });
+  expect(submit.mock.calls.map(([request]) => request.threadId).sort()).toEqual(["a", "b"]);
+  for (const [request] of submit.mock.calls) {
+    expect(request.input[0].text.includes("Cover the migration")).toBe(request.threadId === "b");
+  }
+  expect(dialog.getAllByText("Queued in thread")).toHaveLength(2);
+});
+
+it("switches between multiple open PRs on one thread inside the hover card Factory section", async () => {
+  const read = vi.fn()
+    .mockResolvedValueOnce({ repository: { owner: "acme", name: "orbit", id: "R1" } })
+    .mockResolvedValueOnce({
+      pullRequests: [],
+      selected: { kind: "observed", evidence: {
+        revisionState: "current", revision: { headOid: "bbb2222" }, ci: "passing", receipts: [], pullRequest: {},
+      } },
+    });
+  const submit = vi.fn().mockResolvedValue({ queueStatus: "started" });
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+  renderSidebar({
+    threads: [thread("multi-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [
+        { ...pr(7), title: "First feature PR" },
+        { ...pr(8), title: "Second follow-up PR" },
+        { ...pr(9), org: "external-fork", title: "Fork PR" },
+        { ...pr(10), state: "merged", lifecycleState: "merged", title: "Merged PR" },
+      ],
+    })],
+  });
+  const shown = hoverOpen("multi-pr-thread");
+  const switcher = within(shown).getByRole("group", { name: "Pull requests on this thread" });
+  expect(within(switcher).getAllByRole("button").map((button) => button.textContent)).toEqual(["#7", "#8"]);
+  expect(within(switcher).getByRole("button", { name: "#7" })).toHaveAttribute("aria-pressed", "true");
+  expect(shown).toHaveTextContent("First feature PR");
+
+  // Prepare #7 with its own feedback.
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Focus on retry backoff" } });
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #7 for final merge" })); });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenLastCalledWith({
+    backend: "codex",
+    threadId: "multi-pr-thread",
+    input: [{ type: "text", text: expect.stringContaining("/pull/7") }],
+  });
+  expect(submit.mock.calls[0]?.[0]?.input?.[0]?.text).toContain("Focus on retry backoff");
+  expect(within(shown).getByRole("button", { name: "Started in thread" })).toBeDisabled();
+
+  // Switch to #8 inside the same hover card: fresh state, no leaked feedback, independent inspect + prepare.
+  fireEvent.click(within(switcher).getByRole("button", { name: "#8" }));
+  expect(within(switcher).getByRole("button", { name: "#8" })).toHaveAttribute("aria-pressed", "true");
+  expect(within(switcher).getByRole("button", { name: "#7" })).toHaveAttribute("data-prepared", "true");
+  expect(shown).toHaveTextContent("Second follow-up PR");
+  expect(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })).toBeEnabled();
+
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" })); });
+  expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
+    projectKey: "dir1",
+    selection: expect.objectContaining({ repositoryId: "R1", number: 8 }),
+  }));
+  expect(shown).toHaveTextContent("Head bbb2222");
+
+  await act(async () => { fireEvent.click(within(shown).getByRole("button", { name: "Prepare #8 for final merge" })); });
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).toContain("/pull/8");
+  expect(submit.mock.calls[1]?.[0]?.input?.[0]?.text).not.toContain("Focus on retry backoff");
+
+  // Switching back to #7 still remembers #7 was already started in this card session.
+  fireEvent.click(within(switcher).getByRole("button", { name: "#7" }));
+  expect(within(shown).getByRole("button", { name: "Started in thread" })).toBeDisabled();
+});
+
+it("preserves typed feedback across revision updates, isolates concurrent per-PR inspects, guards double-submit, and disambiguates duplicate cross-repo PR numbers", async () => {
+  type ReadDeferred = { resolve: (value: unknown) => void };
+  const inspectCalls: ReadDeferred[] = [];
+  const read = vi.fn(() => new Promise((resolve) => { inspectCalls.push({ resolve }); }));
+  let resolveSubmit!: (value: { queueStatus: "started" | "queued" }) => void;
+  const submit = vi.fn(() => new Promise<{ queueStatus: "started" | "queued" }>((resolve) => {
+    resolveSubmit = resolve;
+  }));
+  Object.assign(window, { pwragent: { readFactoryProject: read, submitThreadReply: submit } });
+
+  const prOrbit7: PrSummary = {
+    ...pr(7),
+    repo: "orbit",
+    url: "https://github.com/acme/orbit/pull/7",
+    title: "Orbit change",
+    headSha: "1111111",
+    baseSha: "aaaaaaa",
+  };
+  const prDocs7: PrSummary = {
+    ...pr(7),
+    repo: "docs",
+    url: "https://github.com/acme/docs/pull/7",
+    title: "Docs change",
+    headSha: "2222222",
+    baseSha: "bbbbbbb",
+  };
+
+  const view = renderSidebar({
+    threads: [thread("concurrent-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [prOrbit7, prDocs7],
+    })],
+  });
+  const shown = hoverOpen("concurrent-pr-thread");
+  const switcher = within(shown).getByRole("group", { name: "Pull requests on this thread" });
+  expect(within(switcher).getAllByRole("button").map((button) => button.textContent)).toEqual(["docs#7", "orbit#7"]);
+  fireEvent.click(within(switcher).getByRole("button", { name: "orbit#7" }));
+
+  // Open feedback note and type feedback, then update PR headSha/baseSha in the background.
+  fireEvent.click(within(shown).getByRole("button", { name: "+ Feedback" }));
+  fireEvent.change(within(shown).getByLabelText("Feedback for #7"), { target: { value: "Keep migration idempotent" } });
+  const updatedOrbit7: PrSummary = { ...prOrbit7, headSha: "3333333", baseSha: "ccccccc" };
+  view.rerender(sidebarElement({
+    threads: [thread("concurrent-pr-thread", {
+      homeProject: { directoryKey: "dir1" },
+      prs: [updatedOrbit7, prDocs7],
+    })],
+  }));
+  expect(within(shown).getByLabelText("Feedback for #7")).toHaveValue("Keep migration idempotent");
+
+  // Rapid double-click on Prepare sends only one submitThreadReply and does not mark pill prepared until accepted.
+  const prepareBtn = within(shown).getByRole("button", { name: "Prepare #7 for final merge" });
+  fireEvent.click(prepareBtn);
+  fireEvent.click(prepareBtn);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(within(switcher).getByRole("button", { name: "orbit#7" })).not.toHaveAttribute("data-prepared", "true");
+  await act(async () => { resolveSubmit({ queueStatus: "started" }); });
+  expect(within(switcher).getByRole("button", { name: "orbit#7" })).toHaveAttribute("data-prepared", "true");
+
+  // Start concurrent inspects on orbit#7 and docs#7, switch back to orbit#7 before either settles,
+  // and resolve docs#7 before orbit#7.
+  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(switcher).getByRole("button", { name: "docs#7" }));
+  fireEvent.click(within(shown).getByRole("button", { name: "Inspect checks & risk" }));
+  fireEvent.click(within(switcher).getByRole("button", { name: "orbit#7" }));
+  expect(within(shown).getByRole("button", { name: "Reading…" })).toBeDisabled();
+  expect(read).toHaveBeenCalledTimes(2);
+
+  // Resolve docs#7 inventory + detail first while orbit#7 is active.
+  await act(async () => {
+    inspectCalls[1]!.resolve({ repository: { owner: "acme", name: "docs", id: "R-docs" }, pullRequests: [] });
+  });
+  await act(async () => {
+    inspectCalls[2]!.resolve({
+      pullRequests: [],
+      selected: {
+        kind: "observed",
+        evidence: { revisionState: "current", revision: { headOid: "2222222", baseOid: "bbbbbbb" }, ci: "passing", receipts: [], pullRequest: {} },
+      },
+    });
+  });
+  // Active orbit#7 is still reading and has not received docs#7's result.
+  expect(shown).not.toHaveTextContent("Head 2222222");
+  expect(within(shown).getByRole("button", { name: "Reading…" })).toBeDisabled();
+
+  // Resolve orbit#7 inventory + detail.
+  await act(async () => {
+    inspectCalls[0]!.resolve({ repository: { owner: "acme", name: "orbit", id: "R-orbit" }, pullRequests: [] });
+  });
+  await act(async () => {
+    inspectCalls[3]!.resolve({
+      pullRequests: [],
+      selected: {
+        kind: "observed",
+        evidence: { revisionState: "current", revision: { headOid: "3333333", baseOid: "ccccccc" }, ci: "pending", receipts: [], pullRequest: {} },
+      },
+    });
+  });
+  expect(shown).toHaveTextContent("Head 3333333 · Checks pending");
+
+  // Switching to docs#7 shows docs#7's independently completed inspection result.
+  fireEvent.click(within(switcher).getByRole("button", { name: "docs#7" }));
+  expect(shown).toHaveTextContent("Head 2222222 · Checks passing");
+});

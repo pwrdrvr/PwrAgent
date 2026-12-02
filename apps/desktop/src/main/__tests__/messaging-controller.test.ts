@@ -9378,10 +9378,10 @@ describe("MessagingController", () => {
     ).toEqual([
       expect.objectContaining({
         id: "browse:select-project",
-        label: "1. Workspaces Scratchpad (3)",
+        label: "1. Scratch (3)",
         value: {
           directoryKey: "workspace:/Users/test/.pwragent/profiles/default/projects",
-          label: "Workspaces Scratchpad",
+          label: "Scratch",
           path: "/Users/test/.pwragent/profiles/default/projects",
         },
       }),
@@ -9428,7 +9428,7 @@ describe("MessagingController", () => {
       buildCallbackEvent({
         actionId: "browse:select-project",
         value: {
-          label: "Workspaces Scratchpad",
+          label: "Scratch",
           path: "/Users/test/.pwragent/profiles/dev/projects",
         },
       }),
@@ -9444,7 +9444,7 @@ describe("MessagingController", () => {
         launchpad: expect.objectContaining({
           directoryKey: "workspace:/Users/test/.pwragent/profiles/dev/projects",
           directoryKind: "workspace",
-          directoryLabel: "Workspaces",
+          directoryLabel: "Scratch",
           directoryPath: "/Users/test/.pwragent/profiles/dev/projects",
         }),
       }),
@@ -11243,7 +11243,7 @@ describe("MessagingController", () => {
     });
   });
 
-  it("delivers one review completion when Codex also emits the final agent message", async () => {
+  it.each(["plain summary", "malformed JSON"])("delivers the %s review outcome once when Codex also emits a final message", async (format) => {
     const harness = await createHarness();
     await bindThread(harness);
     harness.delivered.length = 0;
@@ -11276,7 +11276,7 @@ describe("MessagingController", () => {
             item: {
               id: "exited-review-1",
               type: "exitedReviewMode",
-              review: reviewSummary,
+              review: format === "plain summary" ? reviewSummary : '{"findings":[{"start":482 + 12000}]}',
             },
           },
         },
@@ -11324,7 +11324,7 @@ describe("MessagingController", () => {
       parts: [
         expect.objectContaining({
           type: "text",
-          text: expect.stringContaining(review),
+          text: expect.stringContaining(format === "plain summary" ? review : "Review failed"),
         }),
       ],
     });

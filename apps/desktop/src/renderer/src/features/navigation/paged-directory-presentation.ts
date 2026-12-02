@@ -49,7 +49,7 @@ function inSnoozedLive(
 }
 
 /** A row's children still in its tray: the owner counts those settled or snoozed apart from it separately. */
-function trayChildCount(
+export function trayChildCount(
   row: Pick<NavigationQueryPage["entries"][number]["row"], "ordinaryChildCount" | "settledChildCount" | "snoozedChildCount">,
 ): number {
   return Math.max(0, row.ordinaryChildCount - (row.settledChildCount ?? 0) - (row.snoozedChildCount ?? 0));
@@ -295,7 +295,9 @@ export function buildPagedDirectoryPresentation(params: {
       if (!visibleParents.has(parentKey)) continue;
       const child = params.threadsByKey.get(key);
       const children = childThreadsByParentKey.get(parentKey) ?? [];
-      if (child && !children.some((row) => threadSummaryIdentityKey(row) === key)) {
+      if (!child) continue;
+      visibleParents.add(key);
+      if (!children.some((row) => threadSummaryIdentityKey(row) === key)) {
         childThreadsByParentKey.set(parentKey, [...children, child]);
       }
     }

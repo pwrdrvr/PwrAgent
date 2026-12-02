@@ -2,10 +2,12 @@ import { execFile as execFileCallback, spawn } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
 import { noteBundledGitCommand } from "../bundled-git-lfs-advisory";
+import { sidebarCheckoutLaunchBudget, type CheckoutPathClass, type SidebarCheckoutObservation, type StackCheckoutOperation } from "../git-info/sidebar-checkout-launch-budget";
 import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runtime";
-import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
+import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { terminateOwnedProcessTree } from "../process-tree";
+import { runOwnedTextCommand } from "../owned-text-command";
 import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 
 const execFile = promisify(execFileCallback);
@@ -22,32 +24,53 @@ export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env)
   return await resolveRuntimeGitExecutable(env);
 }
 
+type GitOutput = { stdout: string; stderr: string };
+type ScheduleGit = (launch: () => Promise<GitOutput>) => Promise<GitOutput>;
+type GitCommandOptions = {
+  env?: NodeJS.ProcessEnv;
+  ownProcessTree?: boolean;
+  timeout?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+  input?: string;
+  /** Bind relative Git paths to the working directory chosen when the child starts. */
+  useProcessCwd?: boolean;
+  beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
+  purpose?: GitSubprocessPurpose;
+  stackCheckoutSource?: StackCheckoutSource;
+  stackCheckoutOperation?: StackCheckoutOperation;
+  checkoutPathClass?: CheckoutPathClass;
+  sidebarObservation?: SidebarCheckoutObservation;
+  checkDemand?: () => void;
+  checkoutWaitChanged?: (waiting: boolean) => void;
+};
+
 export async function runGitCommand(
-  cwd: string,
-  args: string[],
-  options: {
-    env?: NodeJS.ProcessEnv;
-    ownProcessTree?: boolean;
-    timeout?: number;
-    maxBuffer?: number;
-    signal?: AbortSignal;
-    input?: string;
-    /** Bind relative Git paths to the working directory chosen when the child starts. */
-    useProcessCwd?: boolean;
-    beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
-    purpose?: GitSubprocessPurpose;
-    stackCheckoutSource?: StackCheckoutSource;
-  } = {},
-): Promise<{
-  stdout: string;
-  stderr: string;
-}> {
-  const env = gitCommandEnvironment(options.env ?? process.env);
+  cwd: string, args: string[], options: GitCommandOptions = {}, schedule?: ScheduleGit,
+): Promise<GitOutput> {
+  const launch = (started?: () => void) => {
+    const run = () => launchGitCommand(cwd, args, options, started);
+    return schedule ? schedule(run) : run();
+  };
+  if (options.purpose === "stack-checkout" && options.stackCheckoutSource === "sidebar") {
+    return await sidebarCheckoutLaunchBudget.run(
+      options.stackCheckoutOperation ?? "discovery", options.signal, launch, options.sidebarObservation, options.checkoutWaitChanged,
+      { cwd, pathClass: options.checkoutPathClass ?? "unclassified" },
+    );
+  }
+  return await launch();
+}
+
+async function launchGitCommand(cwd: string, args: string[], options: GitCommandOptions, started?: () => void): Promise<GitOutput> {
+  const env = gitCommandEnvironment(options.env ?? process.env, undefined, {
+    worktreeAdd: args[0] === "worktree" && args[1] === "add",
+  });
   options.signal?.throwIfAborted();
   const git = await resolveGitExecutable(options.env ?? process.env);
   // Admission must survive the executable resolver's asynchronous boundary.
   const admission = options.beforeSpawn?.(git, env);
   if (admission) await admission;
+  options.checkDemand?.();
   options.signal?.throwIfAborted();
   const gitArgs = options.useProcessCwd ? args : ["-C", cwd, ...args];
   const childCwd = options.useProcessCwd ? cwd : os.tmpdir();
@@ -73,7 +96,9 @@ export async function runGitCommand(
   let failed = true;
   try {
     if (options.ownProcessTree) {
-      const result = await runOwnedGitProcess({
+      const result = await runOwnedTextCommand({
+        jobName: "Git",
+        started,
         launch,
         cwd: childCwd,
         windowsJob: windowsJobLaunch,
@@ -94,6 +119,7 @@ export async function runGitCommand(
       maxBuffer: options.maxBuffer ?? 1024 * 1024 * 10,
       signal: options.signal,
     });
+    started?.();
     // Git may exit before reading all revision exclusions. EPIPE is expected
     // then; other stdin failures must not become unhandled process errors.
     execution.child?.stdin?.on("error", () => undefined);
@@ -110,136 +136,6 @@ export async function runGitCommand(
     // After the command: a checkout installs the Git LFS hooks it warns about.
     noteBundledGitCommand(cwd, args, options.env ?? process.env);
   }
-}
-
-/**
- * Run Git as an owned process tree: a POSIX process group, or a Windows Job.
- * execFile cannot start a process group, and its abort settles as soon as it
- * sends the kill, while Git, or a Git for Windows descendant, can still hold
- * `cwd` open. Here a timeout, an output overflow, or an abort stops the whole
- * tree, and the run settles once no process in it is left. Failures keep
- * execFile's error shape.
- */
-async function runOwnedGitProcess(params: {
-  launch: { command: string; args: string[]; env: NodeJS.ProcessEnv };
-  cwd: string;
-  windowsJob?: ReturnType<typeof wrapCommandInWindowsJob>;
-  input?: string;
-  maxBuffer: number;
-  signal?: AbortSignal;
-  timeout: number;
-}): Promise<{ stdout: string; stderr: string }> {
-  const { launch, signal, windowsJob } = params;
-  const cmd = [launch.command, ...launch.args].join(" ");
-  const child = spawn(launch.command, launch.args, {
-    env: launch.env,
-    cwd: params.cwd,
-    windowsHide: true,
-    detached: process.platform !== "win32",
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  return await new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
-    let failure: Error | undefined;
-    let termination: Promise<void> | undefined;
-    let timer: NodeJS.Timeout | undefined;
-    let forceStop: NodeJS.Timeout | undefined;
-    let readyPoll: ReturnType<typeof startWindowsJobReadyPoll> | undefined;
-    const cancelDeadline = () => {
-      clearTimeout(timer);
-      readyPoll?.cancel();
-    };
-    const stop = (reason: Error) => {
-      if (failure) return;
-      cancelDeadline();
-      failure = reason;
-      if (!windowsJob) {
-        termination = terminateOwnedProcessTree(child, { gracefulTimeoutMs: 250, forceTimeoutMs: 1_000 });
-        // Awaited once Git closes; a failure before then is not unhandled.
-        termination.catch(() => undefined);
-      } else if (child.pid && child.exitCode === null && child.signalCode === null) {
-        // The Job wrapper can stop and drain its descendants without a process
-        // snapshot. An unresponsive wrapper is still fenced by KILL_ON_JOB_CLOSE.
-        try {
-          if (!windowsJob.requestStop) throw new Error("Windows Git Job has no stop channel.");
-          windowsJob.requestStop();
-          forceStop = setTimeout(() => child.kill("SIGKILL"), 3_000);
-        } catch {
-          child.kill("SIGKILL");
-        }
-      }
-    };
-    const onAbort = () => stop(Object.assign(
-      new Error("The operation was aborted", { cause: signal?.reason }),
-      { name: "AbortError", code: "ABORT_ERR" },
-    ));
-    const timedOut = (message: string) => stop(Object.assign(new Error(message), {
-      killed: true, code: null, signal: "SIGTERM", cmd,
-    }));
-    const startCommandTimeout = () => {
-      timer = setTimeout(() => timedOut(`Command failed: ${cmd}`), params.timeout);
-    };
-    // Job startup has its own progress-aware deadline. Start the command's
-    // timeout only once the Job has launched its target.
-    if (windowsJob) {
-      readyPoll = startWindowsJobReadyPoll({
-        launch: windowsJob,
-        onReady: startCommandTimeout,
-        onTimeout: (timeout) => timedOut(formatWindowsJobStartupTimeout(timeout)),
-      });
-    } else {
-      startCommandTimeout();
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const collect = (stream: "stdout" | "stderr", chunk: string) => {
-      const text = (stream === "stdout" ? stdout : stderr) + chunk;
-      const kept = text.length > params.maxBuffer ? text.slice(0, params.maxBuffer) : text;
-      if (stream === "stdout") stdout = kept;
-      else stderr = kept;
-      if (kept !== text) {
-        stop(Object.assign(
-          new RangeError(`${stream} maxBuffer length exceeded`),
-          { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", cmd },
-        ));
-      }
-    };
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => collect("stdout", chunk));
-    child.stderr.on("data", (chunk: string) => collect("stderr", chunk));
-    // Git may exit before reading all revision exclusions. EPIPE is expected
-    // then; other stdin failures must not become unhandled process errors.
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(params.input);
-    const finish = () => {
-      cancelDeadline();
-      clearTimeout(forceStop);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    child.once("error", (error) => {
-      if (child.pid !== undefined) return void stop(error);
-      // Git never started, so there is no tree to wait for.
-      finish();
-      reject(error);
-    });
-    child.once("close", (code, exitSignal) => {
-      finish();
-      void (async () => {
-        await termination;
-        if (failure && windowsJob && child.pid && !windowsJobCleanupVerified(windowsJob)) {
-          throw new Error("The Windows Git Job exited without confirming cleanup.", { cause: failure });
-        }
-        if (failure) throw Object.assign(failure, { stdout, stderr });
-        if (code !== 0) {
-          throw Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), {
-            code, killed: false, signal: exitSignal, cmd, stdout, stderr,
-          });
-        }
-        return { stdout, stderr };
-      })().then(resolve, reject);
-    });
-  });
 }
 
 /**

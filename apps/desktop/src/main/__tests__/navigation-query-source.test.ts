@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => {
     profileStore: undefined as SqliteOverlayStore | undefined,
     store: {
       readNavigationPullRequests: vi.fn((): PrSummary[][] => []),
+      readThreadSettlementPlacement: vi.fn<SqliteOverlayStore["readThreadSettlementPlacement"]>(),
       readNavigationQueryThreads: vi.fn(({ threads }: { threads: NavigationThreadSummary[] }) => ({
         threads: threads.map((thread) => ({ ...thread, inbox: thread.inbox ?? { inInbox: false } })),
       })),
@@ -107,6 +108,24 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
     },
   };
 }
+
+it("fences retained owner indexes on resume before a peer rereads its pin", async () => {
+  const source = createSource();
+  const row: NavigationThreadSummary = { id: "child", source: "codex", title: "Before", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: false } };
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads }) => ({ threads, directories: [] }));
+  source.listThreads.mockResolvedValue([row]);
+  expect((await source.read()).threads[0]?.title).toBe(row.title);
+  const updated = { ...row, title: "Provider rename" };
+  source.listThreads.mockResolvedValue([updated]);
+  const resume: AgentEvent = { backend: "codex", notification: {
+    method: "thread/started", params: { threadId: row.id, navigationChanged: false },
+  } };
+  source.navigationDirectoryScope.invalidate(resume);
+  for (const listener of source.listeners) listener(resume);
+  expect(joined).toHaveBeenCalledTimes(1);
+  expect((await source.read()).threads[0]?.title).toBe(updated.title);
+});
 
 it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)(
   "scopes Codex lifecycle reads for an %s", async (scenario) => {
@@ -1629,6 +1648,31 @@ it("serves stored PRs that need no checkout validation without scheduling enrich
   expect(publish).not.toHaveBeenCalled();
 });
 
+it("honors a cold backend-filtered child's cross-provider settlement without listing providers", async () => {
+  const source = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 7,
+    state: "pending", url: "https://github.com/fixture/project/pull/7", linkedDirectoryPaths: ["/fixture/project"] };
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (rows) => rows);
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const placements = mocks.store.readThreadSettlementPlacement;
+  placements.mockImplementation(({ backend, threadId }) => backend === "codex" && threadId === "child"
+    ? { parentThreadBackend: "claude", parentThreadId: "parent" }
+    : backend === "claude" && threadId === "parent" ? { settledAt: 1 } : undefined);
+  try {
+    const refs = [{ backend: "codex", threadId: "child" }] as const;
+    const passive = navigationPullRequestProjection({ kind: "star-map", backend: "codex", registry: source.registry });
+    await expect(passive.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
+    expect(verify).toHaveBeenCalledWith([pr], expect.anything(), false);
+    expect(placements.mock.calls.map(([ref]) => ref.threadId)).toEqual(["child", "parent"]);
+    verify.mockClear();
+    const explicit = navigationPullRequestProjection({ kind: "exact", backend: "codex", registry: source.registry, explicitSettledDemand: true });
+    await expect(explicit.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
+    expect(verify).toHaveBeenCalledExactlyOnceWith([pr], expect.anything());
+  } finally {
+    placements.mockReset();
+  }
+});
+
 it("refreshes one canonical status across mounted sidebar lists", async () => {
   const source = createSource();
   const count = 32;
@@ -1719,6 +1763,35 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   await settle();
   expect((await page.verify([[moved]]))[0]).toEqual([]);
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
+});
+
+it.each([0, 1])("notifies both rows when row %i revalidates a shared checkout verdict", async (initiator) => {
+  const { registry } = createSource();
+  const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 1,
+    url: "https://github.com/fixture/project/pull/1", state: "passing", linkedDirectoryPaths: ["/fixture"] };
+  const refs = ["first", "second"].map((threadId) => ({ backend: "codex" as const, threadId }));
+  let publication = Promise.withResolvers<AgentEvent>();
+  registry.publishLocalEvent = async (event) => { publication.resolve(event); };
+  let checkoutMatches = true;
+  registry.canonicalizeNavigationPullRequests = async (rows, _demand, checkout) => checkout === false || checkoutMatches ? rows : [];
+  using attachments = vi.spyOn(mocks.store, "readNavigationPullRequests").mockReturnValue([[pr]]);
+  const now = Date.now();
+  using clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const page = navigationPullRequestProjection({ kind: "directory", registry, backgroundValidation: true });
+  expect(await page.read([refs[0]!])).toEqual([[]]);
+  await publication.promise;
+  expect(await page.read([refs[0]!])).toEqual([[pr]]);
+  expect(await page.read([refs[1]!])).toEqual([[pr]]);
+  expect(attachments).toHaveBeenCalledTimes(3);
+
+  clock.mockReturnValue(now + 60_001);
+  checkoutMatches = false;
+  publication = Promise.withResolvers<AgentEvent>();
+  expect(await page.read([refs[initiator]!])).toEqual([[pr]]);
+  // Both pages display this checkout verdict. Only the initiator reread it.
+  expect((await publication.promise).notification).toEqual({ method: "navigation/sidebarEnrichment/updated",
+    params: { sidebarEnrichmentRows: refs } });
+  expect(await page.read([refs[1 - initiator]!])).toEqual([[]]);
 });
 
 it("keeps a verified PR visible when a post-turn lookup rewrites its saved status", async () => {

@@ -8,6 +8,7 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { normalizeImageFile } from "../../../lib/image-normalization";
+import { resetHashReferencePreferencesForTests } from "../../../lib/hash-reference-preferences";
 import { buildInstanceReferenceUrl } from "../../../lib/instance-references";
 import {
   chooseEffort,
@@ -130,6 +131,7 @@ function pasteMarkdown(input: HTMLElement, text: string): void {
 
 describe("CompactComposer", () => {
   beforeEach(() => {
+    resetHashReferencePreferencesForTests();
     vi.mocked(normalizeImageFile).mockImplementation(async (file) =>
       normalizedImage(file),
     );
@@ -1528,6 +1530,7 @@ describe("CompactComposer Linear pastes", () => {
   };
 
   beforeEach(() => {
+    resetHashReferencePreferencesForTests();
     vi.mocked(normalizeImageFile).mockImplementation(async (file) =>
       normalizedImage(file),
     );
@@ -1624,5 +1627,84 @@ describe("CompactComposer Linear pastes", () => {
     fireEvent.change(input, { target: { value: "hi" } });
     await waitFor(() => expect(send.disabled).toBe(false));
     expect(onAttachmentError).not.toHaveBeenCalledWith(expect.any(String));
+  });
+
+  it("preserves highlighted # option across async reorder and toggles sticky PRs/MRs vs Threads order", () => {
+    const pr12345 = {
+      provider: "github.com" as const,
+      org: "pwrdrvr",
+      repo: "PwrAgent",
+      number: 12345,
+      state: "pending" as const,
+      title: "Fix search ranking",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/12345",
+    };
+    const loaded1 = {
+      id: "loaded-1",
+      source: "codex" as const,
+      title: "Older match",
+      titleSource: "explicit" as const,
+      updatedAt: 100,
+      linkedDirectories: [],
+      prs: [pr12345],
+    };
+    const loaded2 = {
+      id: "loaded-2",
+      source: "codex" as const,
+      title: "Second match",
+      titleSource: "explicit" as const,
+      updatedAt: 50,
+      linkedDirectories: [],
+      prs: [pr12345],
+    };
+    const newerOwner = {
+      id: "owner-top",
+      source: "codex" as const,
+      title: "Newest match",
+      titleSource: "explicit" as const,
+      updatedAt: 900,
+      linkedDirectories: [],
+      prs: [pr12345],
+    };
+
+    const { rerender } = renderComposer({
+      mentionSources: {
+        threads: [loaded1, loaded2],
+        navigationLoading: true,
+      },
+    });
+
+    const input = screen.getByRole("textbox", { name: "Message Thread t1" });
+    fireEvent.change(input, { target: { value: "Check #12345" } });
+    const listbox = screen.getByRole("listbox", { name: "Threads and pull requests" });
+
+    // Default numeric order is PRs/MRs first.
+    expect(within(listbox).getAllByRole("option")[0]?.textContent).toContain("#12345");
+    expect(screen.getByRole("button", { name: "PRs/MRs" }).getAttribute("aria-pressed")).toBe("true");
+
+    // Arrow down twice onto Second match (index 2: PR, Older, Second).
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(within(listbox).getByRole("option", { selected: true }).textContent).toContain("Second match");
+
+    // Async owner search prepends Newest match: highlight stays pinned on Second match.
+    rerender(
+      <CompactComposer
+        onSend={vi.fn()}
+        threadTitle="Thread t1"
+        mentionSources={{
+          threads: [newerOwner, loaded1, loaded2],
+          navigationLoading: false,
+          navigationSettledQuery: "12345",
+        }}
+      />,
+    );
+    expect(within(listbox).getByRole("option", { selected: true }).textContent).toContain("Second match");
+
+    // Flipping the sticky toggle to Threads moves threads first and resets highlight to row 0.
+    fireEvent.click(screen.getByRole("button", { name: "Threads" }));
+    expect(screen.getByRole("button", { name: "Threads" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(listbox).getAllByRole("option")[0]?.textContent).toContain("Newest match");
+    expect(within(listbox).getByRole("option", { selected: true }).textContent).toContain("Newest match");
   });
 });

@@ -355,6 +355,18 @@ describe("WaitingForPanel", () => {
     expect(openContinueAfter).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the stored terminal PR outcome while the parent waits for admission", () => {
+    const condition = { backend: "codex", threadId: "child", title: "Investigation", when: "pr_terminal" } as const;
+    const wait: ThreadPendingWake = {
+      kind: "dependency", key: "dependency:end", durable: true, stop: "cancel", createdAt: NOW,
+      dependency: { id: "end", mode: "all", onFailure: "notify", status: "ready", conditions: [condition],
+        evidence: [{ condition, state: "satisfied", reason: "PR merged", observedAt: NOW }] },
+    };
+    render(<WaitingForPanel thread={thread} controller={controller(ready([wait]))} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Continue after Investigation/ }));
+    expect(screen.getByText(/ · PR merged · /)).toBeInTheDocument();
+  });
+
   it("groups a CI run wait apart from thread waits and shows its latest check", () => {
     const condition = { backend: "codex" as const, threadId: "", when: "ci_run" as const, title: "Release run 8841207733",
       ciRun: { url: "https://github.com/example/app/actions/runs/8841207733", on: ["approval_gate" as const, "job_failed" as const] } };

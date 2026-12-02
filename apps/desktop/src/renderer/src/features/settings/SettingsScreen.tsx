@@ -45,6 +45,7 @@ import {
 } from "./MessagingSettings";
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
 import { ModelsSettings } from "./ModelsSettings";
+import { API_KEYS_FOCUS, apiKeysNavSummary } from "./ApiKeysSettings";
 import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
@@ -633,6 +634,7 @@ export function SettingsScreen(props: {
             ...(entry.nav.chip ? { chip: entry.nav.chip } : {}),
           }))
         : [];
+      const apiKeysNav = snapshot ? apiKeysNavSummary(snapshot) : undefined;
       return [
         {
           key: "codex",
@@ -663,6 +665,13 @@ export function SettingsScreen(props: {
           };
         }),
         ...services,
+        {
+          key: API_KEYS_FOCUS,
+          label: "API Keys",
+          sub: API_KEYS_FOCUS,
+          group: providerKindLabel("credentials"),
+          ...(apiKeysNav ? { dot: apiKeysNav.dot, ...(apiKeysNav.chip ? { chip: apiKeysNav.chip } : {}) } : {}),
+        },
       ];
     }
     if (target === "git") {
@@ -1147,6 +1156,11 @@ function SettingsSectionBody(props: {
             general: { pdfAnalysisEnabled },
           });
         }}
+        onTurnRecoveryChange={async (turnRecovery) => {
+          await props.settings.writeConfig({
+            general: { turnRecovery },
+          });
+        }}
         onPastedImageMaxPatchesChange={async (pastedImageMaxPatches) => {
           await props.settings.writeConfig({
             imageUploads: {
@@ -1293,6 +1307,7 @@ function SettingsSectionBody(props: {
         desktopApi={props.desktopApi}
         saving={props.settings.saving}
         snapshot={props.snapshot}
+        onApplySnapshot={props.settings.applySnapshot}
         backends={props.cachedBackends}
         onSaveHelperModels={async (helperModels) => {
           return await props.settings.writeConfig({
@@ -1577,6 +1592,12 @@ function SettingsSectionBody(props: {
         onSaveGlabEnabled={async (enabled) => {
           await props.settings.writeConfig({ applications: { glab: { enabled } } });
         }}
+        onSaveGhHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { gh: { hostSelection, allowedHosts } } });
+        }}
+        onSaveGlabHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { glab: { hostSelection, allowedHosts } } });
+        }}
         onSaveGlabHost={async (host) => {
           await props.settings.writeConfig({ applications: { glab: { host } } });
         }}
@@ -1704,6 +1725,12 @@ function SettingsSectionBody(props: {
         onSaveGlabEnabled={async (enabled) => {
           await props.settings.writeConfig({ applications: { glab: { enabled } } });
         }}
+        onSaveGhHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { gh: { hostSelection, allowedHosts } } });
+        }}
+        onSaveGlabHostSelection={async ({ hostSelection, allowedHosts }) => {
+          await props.settings.writeConfig({ applications: { glab: { hostSelection, allowedHosts } } });
+        }}
         onSaveGlabHost={async (host) => {
           await props.settings.writeConfig({ applications: { glab: { host } } });
         }}
@@ -1785,6 +1812,7 @@ function SettingsSectionBody(props: {
       onFocusChange={(focus) => props.onOpenRoute("models", focus)}
       saving={props.settings.saving}
       snapshot={props.snapshot}
+      onApplySnapshot={props.settings.applySnapshot}
       onClearSecret={props.settings.clearSecret}
       onReplaceSecret={props.settings.replaceSecret}
       onRefresh={props.settings.refresh}
@@ -1825,22 +1853,14 @@ function SettingsSectionBody(props: {
       onSaveAutoCompaction={async (autoCompaction) => {
         return await props.settings.writeConfig({ models: { autoCompaction } });
       }}
+      onSaveProviderAutomationDefault={async (providerAutomationDefault) => {
+        return await props.settings.writeConfig({
+          models: { providerAutomationDefault },
+        });
+      }}
       onSaveProviderAutomationPolicies={async (providerAutomationPolicies) => {
         return await props.settings.writeConfig({
           models: { providerAutomationPolicies },
-        });
-      }}
-      onSaveAntigravityCompliance={async (update) => {
-        return await props.settings.writeConfig({
-          acpAgents: {
-            antigravity: {
-              automationRestrictionDisabled: update.automationRestrictionDisabled,
-              apiBillingAttestation: update.apiBillingAttestation,
-            },
-          },
-          ...(update.policies
-            ? { models: { providerAutomationPolicies: update.policies } }
-            : {}),
         });
       }}
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
@@ -1865,6 +1885,11 @@ function SettingsSectionBody(props: {
       onAudioTranscriptionEnabledChange={async (audioTranscriptionEnabled) => {
         return await props.settings.writeConfig({
           models: { audioTranscriptionEnabled },
+        });
+      }}
+      onAudioTranscriptionApiKeyIdChange={async (audioTranscriptionApiKeyId) => {
+        return await props.settings.writeConfig({
+          models: { audioTranscriptionApiKeyId },
         });
       }}
       onClaudeContextWindowChange={async (claudeContextWindow) => {

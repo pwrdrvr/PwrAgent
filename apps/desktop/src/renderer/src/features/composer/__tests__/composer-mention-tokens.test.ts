@@ -92,6 +92,19 @@ describe("applySkillOriginVisibility", () => {
 });
 
 describe("resolveComposerDirectoryTokens", () => {
+  it("canonicalizes legacy Workspaces directory tokens to Scratch", () => {
+    const token = createComposerDirectoryToken(
+      {
+        kind: "workspace",
+        label: "Workspaces",
+        path: "/Users/me/.pwragent/projects",
+      },
+      0,
+    );
+    expect(token.name).toBe("Scratch");
+    expect(token.path).toBe("/Users/me/.pwragent/projects");
+  });
+
   it("keeps the first token and first loaded row for each non-excluded path", () => {
     const first = { key: "first", kind: "workspace" as const, label: "repo", path: "C:/work/repo" };
     const duplicate = { ...first, key: "second", path: "C:\\work\\repo" };

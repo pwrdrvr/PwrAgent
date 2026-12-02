@@ -40,6 +40,61 @@ describe("launchpad creation operations", () => {
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }, "viewer").cancellationAccepted).toBe(false);
   });
 
+  it("ends a cancelled worktree's running setup step as cancelled, not failed", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const stopped = Promise.withResolvers<void>();
+    const run = operations.run(request, undefined, async (operation) => {
+      operation.stage("worktree");
+      operation.stage("worktree", "end");
+      operation.setupProgress({ phase: "started", at: Date.now() });
+      await stopped.promise;
+      // Cancelling stops the setup command, which reports failure first.
+      operation.setupProgress({ phase: "failed", at: Date.now() });
+      operation.check();
+      return result;
+    });
+    const read = () => operations.manage({ operationId: request.operationId, action: "read" }).operation;
+    expect(read()?.stages?.map(({ id, endedAt }) => [id, endedAt !== undefined])).toEqual([["worktree", true], ["setup", false]]);
+    expect(operations.manage({ operationId: request.operationId, action: "cancel" }).cancellationAccepted).toBe(true);
+    stopped.resolve();
+    await expect(run).rejects.toBeInstanceOf(LaunchpadCreationCancelledError);
+    const stages = read()?.stages;
+    expect(stages?.map(({ id, outcome }) => [id, outcome])).toEqual([["worktree", undefined], ["setup", "cancelled"]]);
+    expect(stages?.every((stage) => stage.endedAt !== undefined)).toBe(true);
+  });
+
+  it("ends a worktree step as cancelled when Git finishes after the cancel, and stamps each read with the owner clock", async () => {
+    const operations = new LaunchpadCreationOperations();
+    const checkedOut = Promise.withResolvers<void>();
+    const run = operations.run(request, undefined, async (operation) => {
+      operation.stage("worktree");
+      await checkedOut.promise;
+      operation.stage("worktree", "end");
+      operation.check();
+      return result;
+    });
+    const before = Date.now();
+    const cancel = operations.manage({ operationId: request.operationId, action: "cancel" });
+    expect(cancel.operation?.observedAt).toBeGreaterThanOrEqual(before);
+    checkedOut.resolve();
+    await expect(run).rejects.toBeInstanceOf(LaunchpadCreationCancelledError);
+    const stages = operations.manage({ operationId: request.operationId, action: "read" }).operation?.stages;
+    expect(stages?.map(({ id, outcome }) => [id, outcome])).toEqual([["worktree", "cancelled"]]);
+  });
+
+  it("ends the running step when the start completes, and skips a worktree step that fell back", async () => {
+    const operations = new LaunchpadCreationOperations();
+    await operations.run(request, undefined, async (operation) => {
+      operation.stage("worktree");
+      operation.stage("worktree", "skip");
+      operation.stage("provider");
+      return result;
+    });
+    const stages = operations.manage({ operationId: request.operationId, action: "read" }).operation?.stages;
+    expect(stages?.map(({ id, outcome }) => [id, outcome])).toEqual([["worktree", "skipped"], ["provider", undefined]]);
+    expect(stages?.every((stage) => stage.endedAt !== undefined)).toBe(true);
+  });
+
   it("shares a creation error without publishing a created thread", async () => {
     const operations = new LaunchpadCreationOperations();
     const creation = Promise.withResolvers<MaterializeDirectoryLaunchpadResponse>();

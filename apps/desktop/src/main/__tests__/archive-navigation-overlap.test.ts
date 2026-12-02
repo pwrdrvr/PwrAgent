@@ -55,6 +55,88 @@ it("uses one complete archived walk when reconciliation precedes navigation's me
   }
 });
 
+it("shares a cold workspace provider read and the archive walk across Federation display scopes", async () => {
+  const temp = createTempStateDb("federation-archive-display-");
+  const db = StateDb.open(temp.dbPath);
+  const overlay = new SqliteOverlayStore(db);
+  setDesktopOverlayStoreForTests(overlay);
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
+    codexClient: client, messagingStore: null, overlayStore: overlay,
+    resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex", version: "0.160.0" }),
+  }));
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.rows = {
+      active: [{ id: "active", cwd: "/fixture/project" }],
+      archived: Array.from({ length: 2_400 }, (_, i) => ({ id: `archived-${i}`, cwd: "/fixture/old" })),
+    };
+    const owner = new DesktopFederationRuntime().localBackend();
+    const read = (requesterInstanceId: string, backend?: "codex") => owner.getNavigationQueryPage!({
+      protocol: 2, consumer: "main-sidebar", backend, query: { kind: "lens", lens: "inbox" },
+    }, { requesterInstanceId });
+    const archivedCursors = () => transport.listings.filter(({ archived }) => archived).map(({ cursor }) => cursor);
+    const expectedCursors = Array.from({ length: 48 }, (_, i) => i ? String(i * 50) : undefined);
+    const activeRequests: Array<string[] | undefined> = [];
+    const workerRequested = Promise.withResolvers<void>();
+    transport.listReply = ({ archived, sourceKinds }) => {
+      if (archived) return undefined;
+      activeRequests.push(sourceKinds);
+      if (activeRequests.length === 2 && sourceKinds?.includes("subAgentThreadSpawn")) {
+        // Raw active pages are complete, but the registry still owns the
+        // provider read while its native-worker discovery is in flight.
+        transport.holdNextListing(false);
+        workerRequested.resolve();
+      }
+      return undefined;
+    };
+    const workspace = registry.resolveThreadWorkspaceCwd("codex", "active");
+    await workerRequested.promise;
+    expect(archivedCursors()).toEqual([]);
+
+    const listThreads = registry.listThreads.bind(registry);
+    const displayRequested = Promise.withResolvers<void>();
+    vi.spyOn(registry, "listThreads").mockImplementation((params) => {
+      const list = listThreads(params);
+      if (params?.callerReason === "federation-navigation-query") displayRequested.resolve();
+      return list;
+    });
+    transport.holdNextListing(true);
+    const display = Promise.all([read("exact-viewer", "codex"), read("all-viewer")]);
+    await displayRequested.promise;
+    await flushAsync();
+    await flushAsync();
+    const cursorsWhileWorkerPending = archivedCursors();
+    transport.releaseListings(false);
+    const pages = await display;
+    expect(await workspace).toBe("/fixture/project");
+    for (const page of pages) expect(page.entries.map(({ row }) => row.id)).toEqual(["active"]);
+    expect(activeRequests).toEqual([["cli", "vscode"], ["subAgent", "subAgentThreadSpawn"]]);
+    expect(cursorsWhileWorkerPending).toEqual([undefined]);
+    await transport.whenListing(true);
+    expect(archivedCursors()).toEqual([undefined]);
+    transport.releaseListings(true);
+    await waitForCondition(() => archivedCursors().length === 48);
+    expect((await read("exact-viewer", "codex")).entries.map(({ row }) => row.id)).toEqual(["active"]);
+    expect((await read("all-viewer")).entries.map(({ row }) => row.id)).toEqual(["active"]);
+    expect(archivedCursors()).toEqual(expectedCursors);
+
+    // A wire lookup has its own deadline and archive membership projection.
+    // Display metadata must not satisfy or borrow that request's authority.
+    expect((await owner.lookupArchivedThreads!({ backend: "codex", threadIds: ["archived-2399"] }, {
+      deadlineAt: Date.now() + 5_000,
+    })).threads.map(({ id }) => id)).toEqual(["archived-2399"]);
+    expect(archivedCursors()).toEqual([...expectedCursors, ...expectedCursors]);
+  } finally {
+    ArchiveCleanupTransport.latest?.releaseListings();
+    await disposeDesktopBackendRegistry();
+    resetDesktopOverlayStoreForTests();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+});
+
 it.each(["missing cursor", "fallback", "old generation"] as const)("refreshes display metadata after an archive read with %s", async (caseName) => {
   const client = new CodexAppServerClient({ directoryResolver: async () => [] });
   await client.getInitializeResult();
@@ -86,6 +168,34 @@ it.each(["missing cursor", "fallback", "old generation"] as const)("refreshes di
   } finally {
     transport.releaseListings();
     await client.close();
+  }
+});
+
+it("keeps identical archive filters private to each Codex client", async () => {
+  const first = new CodexAppServerClient({ directoryResolver: async () => [] });
+  const firstTransport = ArchiveCleanupTransport.latest;
+  const second = new CodexAppServerClient({ directoryResolver: async () => [] });
+  const secondTransport = ArchiveCleanupTransport.latest;
+  try {
+    await Promise.all([first.getInitializeResult(), second.getInitializeResult()]);
+    expect(firstTransport).not.toBe(secondTransport);
+    const read = (client: CodexAppServerClient, archived = false) =>
+      client.listThreads({ archived, filter: "shared query", enrichDirectories: false });
+    for (const [label, transport] of [["First", firstTransport], ["Second", secondTransport]] as const) {
+      transport.listReply = (params) => ({ result: {
+        data: [{ id: "same-id", source: "cli", name: params.archived ? `${label} archived` : "Active title", updatedAt: params.archived ? 2 : 1 }],
+        nextCursor: null,
+      } });
+    }
+    await read(first, true);
+    expect((await read(first))[0]?.title).toBe("First archived");
+    expect((await read(second))[0]?.title).toBe("Active title");
+    await flushAsync();
+    expect((await read(second))[0]?.title).toBe("Second archived");
+    expect(firstTransport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+    expect(secondTransport.listings.filter(({ archived }) => archived)).toHaveLength(1);
+  } finally {
+    await Promise.all([first.close(), second.close()]);
   }
 });
 
@@ -144,4 +254,65 @@ it("shares archive metadata only with its matching filter and keeps its existing
     clock.mockRestore();
     await client.close();
   }
+});
+
+it.each([false, true])("requires current display demand after a restore overtakes the queued timer (replacement already queued=%s)", async (queued) => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    vi.useFakeTimers();
+    const transport = ArchiveCleanupTransport.latest;
+    expect(client.scheduleArchivedThreadMetadataRefresh(undefined, { callerReason: "renderer-navigation-query" })).toBe(true);
+    client.invalidateThreadListings({ method: "thread/unarchived", params: { threadId: "restored" } });
+    if (!queued) {
+      await vi.runOnlyPendingTimersAsync();
+      expect(transport.listings).toEqual([]);
+    }
+    expect(client.scheduleArchivedThreadMetadataRefresh(undefined, { callerReason: "federation-navigation-query" })).toBe(true);
+    await vi.runOnlyPendingTimersAsync();
+    expect(transport.listings.map(({ archived, cursor }) => [archived, cursor])).toEqual([
+      [true, undefined], [true, "1"], [true, "2"],
+    ]);
+  } finally {
+    vi.useRealTimers();
+    await client.close();
+  }
+});
+
+it("a display-owned active listing overtaken by a restore cannot schedule a new archive generation", async () => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.holdNextListing(false);
+    const page = client.listThreads({ enrichDirectories: false }, { callerReason: "renderer-navigation-query" });
+    await transport.whenListing(false);
+    client.invalidateThreadListings({ method: "thread/unarchived", params: { threadId: "restored" } });
+    transport.releaseListings(false);
+    await page;
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toEqual([]);
+  } finally {
+    ArchiveCleanupTransport.latest.releaseListings();
+    await client.close();
+  }
+});
+
+it("a filtered display does not walk the whole archive when the provider rejects its search term", async () => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    const archiveFilters: Array<string | undefined> = [];
+    transport.listReply = ({ archived, searchTerm }) => {
+      if (archived) {
+        archiveFilters.push(searchTerm);
+        if (searchTerm) return { error: { code: -32602, message: "Archive search unsupported" } };
+      }
+      return { result: { data: [], nextCursor: null } };
+    };
+    await client.listThreads({ filter: "one project", enrichDirectories: false });
+    await flushAsync();
+    expect(archiveFilters).toEqual(["one project"]);
+  } finally { await client.close(); }
 });

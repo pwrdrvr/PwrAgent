@@ -1,4 +1,7 @@
+import { isForgeKind } from "@pwragent/shared/forge-product";
 import { discoverGithubEnterpriseAccounts } from "../../pr-status/github-enterprise-auth";
+import { getForgeHostRegistry } from "../../pr-status/forge-host-registry";
+import { clearGitHubRemoteCache } from "../../pr-status/git-remote";
 import { addAbortListener } from "node:events";
 import { codexAuthState } from "../../codex-auth-state";
 import { claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable } from "../../claude/claude-executable";
@@ -64,6 +67,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -106,6 +117,12 @@ import {
   PROVIDER_CATALOG_REFRESH_START_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -125,6 +142,7 @@ import {
   SETTINGS_PICK_GIT_COMMAND_CHANNEL,
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
@@ -199,7 +217,12 @@ import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
 import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
 import { registerGrokSetupIpc } from "./grok-setup";
-import { grokUpdateChecksDisabled, isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
+import {
+  grokUpdateChecksDisabled,
+  isPwrAgentOwnedGrokRuntime,
+  preserveGrokUpdateAcknowledgement,
+} from "../../acp/grok-cli-update";
+import { externalGrokTarget } from "../../acp/grok-cli-user-update";
 import {
   ensureAcpRuntimeDiscoveryWorkspace,
   probeAcpRuntimeCapabilities,
@@ -1894,7 +1917,6 @@ export function registerSettingsIpcHandlers(
       getAntigravityBillingDetector().recordOAuthSignIn({
         commandIdentity: verifiedCommand,
       });
-      await getService(service).reLockAntigravityAutomationRestriction();
     },
     onVerifiedSignIn: () => getDesktopBackendRegistry().confirmAntigravitySignIn(),
     // The same predicate that keeps the Grok vendor check out of E2E captures.
@@ -1904,6 +1926,35 @@ export function registerSettingsIpcHandlers(
   disposeGrokSetup = registerGrokSetupIpc({
     refresh: (probeCapabilities) => refreshGrokSetup(getService(service), probeCapabilities),
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
+    externalUpdate: {
+      readTarget: () => externalGrokTarget(new AcpAgentService().getInstalledAgent("acp:grok")),
+      resolveEnv: async () => await getService(service).resolveTerminalSpawnEnvAsync()
+        .catch(() => process.env),
+      record: (target, result) => {
+        const store = new AcpAgentService();
+        const current = externalGrokTarget(store.getInstalledAgent("acp:grok"));
+        // Discovery may have moved Grok to another command meanwhile; that
+        // command's status is not this run's.
+        if (!current || current.command !== target.command) return;
+        store.upsertInstalledAgent({
+          ...current.record,
+          version: result.version,
+          update: preserveGrokUpdateAcknowledgement(current.record.update, result.update),
+          updateCommand: target.command,
+        });
+      },
+      // The event the ACP adapter raises after its own update check; every
+      // window's Grok notice re-reads on it.
+      notifyUpdated: () => {
+        void getDesktopBackendRegistry().publishLocalEvent({
+          backend: "acp:grok",
+          notification: {
+            method: "backend/acpUpdateStatus/updated",
+            params: { backend: "acp:grok" },
+          },
+        }).catch(() => undefined);
+      },
+    },
   });
   recentAcpRefreshes.clear();
   ipcMain.removeHandler(ACP_AGENTS_LIST_CHANNEL);
@@ -1993,6 +2044,15 @@ export function registerSettingsIpcHandlers(
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
   ipcMain.handle(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL, async () =>
     await discoverGithubEnterpriseAccounts(getService(service).resolveGhCommandPreference()),
+  );
+
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
+    async (_event, request?: { provider?: unknown; recheck?: unknown }) => {
+      const provider = isForgeKind(request?.provider) ? request.provider : "github";
+      return await getForgeHostRegistry().discover(provider, { force: request?.recheck === true });
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
@@ -2100,6 +2160,14 @@ export function registerSettingsIpcHandlers(
         await options?.onConfigPatchWritten?.(request.patch);
       }
       invalidateAcpRefreshCacheAfterWrite(request.patch);
+      if (
+        request.patch.applications?.gh?.hostSelection !== undefined
+        || request.patch.applications?.gh?.allowedHosts !== undefined
+        || request.patch.applications?.glab?.hostSelection !== undefined
+        || request.patch.applications?.glab?.allowedHosts !== undefined
+      ) {
+        clearGitHubRemoteCache();
+      }
       if (service && messagingPatchTouchesRuntime(request.patch)) {
         await applyLatestMessagingRuntimeConfig(activeService);
       }
@@ -2147,6 +2215,48 @@ export function registerSettingsIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_CREATE_CHANNEL,
+    async (_event, request: CreateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).createApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_UPDATE_CHANNEL,
+    async (_event, request: UpdateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).updateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_ROTATE_CHANNEL,
+    async (_event, request: RotateApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).rotateApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_DELETE_CHANNEL,
+    async (_event, request: DeleteApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).deleteApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+    async (_event, request: PromoteLegacyApiKeyRequest): Promise<ApiKeyMutationResponse> =>
+      await getService(service).promoteLegacyApiKey(request),
+  );
+
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_API_KEY_TEST_CHANNEL,
+    async (_event, request: TestApiKeyRequest): Promise<TestApiKeyResponse> =>
+      await getService(service).testApiKey(request),
+  );
+
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
   ipcMain.handle(
     SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
@@ -2172,11 +2282,20 @@ export function registerSettingsIpcHandlers(
       // URL that Settings would refuse to store.
       const [provider] = validateCodexModelProviders([request.provider]);
       // A stored key goes only to the URL it was saved with. A draft that
-      // points somewhere else must bring its own key.
+      // points somewhere else must bring its own key or select an eligible named key.
       const saved = activeService.resolveCodexModelProviders()
         .find((entry) => entry.id === provider.id);
+      const namedKeyId = request.apiKeyId ?? provider.apiKeyId;
+      const fromNamedKey = namedKeyId
+        ? await activeService.resolveNamedApiKeyById(
+            namedKeyId,
+            "codex_model_provider",
+            provider.baseUrl,
+          )
+        : undefined;
       const apiKey = request.apiKey?.trim()
-        || (request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
+        || fromNamedKey
+        || (!namedKeyId && !saved?.apiKeyId && request.useStoredApiKey !== false && saved?.baseUrl === provider.baseUrl
           ? (await activeService.resolveCodexModelProviderKeys())[provider.id]
           : undefined);
       return await new CodexModelProviderCatalog({
@@ -2879,6 +2998,7 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL);
   ipcMain.removeHandler(TOKEN_MISER_READ_USAGE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_BOOTSTRAP_CHANNEL);
   ipcMain.removeHandler(SETTINGS_READ_MESSAGING_CHANNEL);
@@ -2886,6 +3006,12 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_WRITE_CONFIG_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REPLACE_SECRET_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CLEAR_SECRET_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_CREATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_UPDATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_ROTATE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_DELETE_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_API_KEY_TEST_CHANNEL);
   ipcMain.removeHandler(SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL);
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_MODEL_PROVIDER_CATALOGS_CHANNEL);

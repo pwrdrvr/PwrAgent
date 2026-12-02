@@ -143,6 +143,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     ordinary pins and never above a kept pin.
   - A new root thread in a project with **Unpinned** collapsed is
     auto-pinned using the saved fold, even while navigation is loading.
+    A project with pins and no roots in **Unpinned** also auto-pins new roots.
+    The empty section is hidden and treated as folded, including when its
+    former roots are in **Settled** or **Snoozed**.
     Allocate the rank against the saved local and peer pins in the same
     transaction as the pin. Keep any pin the operator already gave the row.
   - Cross tiers only explicitly: the **Keep at Top** check item in the
@@ -192,6 +195,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     and heads its own row at the top of Settled. Its parent link is never
     edited, so Unsettle returns it to the tray it left, as long as that
     parent still exists and is not settled.
+  - While a thread or its tray is filed away, passive navigation serves
+    saved PR summaries and uses observations that other active requests have
+    already made. It does not validate attachments, refresh checkout status,
+    or start polling or Auto-fix for the filed-away rows. Opening, expanding,
+    or refreshing a specific thread can still read what that action needs.
+    An already registered PR watch still observes and can wake its thread.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker
@@ -199,6 +208,21 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     for background task follow-ups before closing its idle query.
     The thread stays available for the next turn. Settle never calls the
     harness's archive.
+  - Settle revokes active messaging bindings (and pending intents) on the
+    settled thread with `origin: "thread-settle"`, mirroring archive cleanup
+    without permanent completion caching (an unsettled thread can be rebound
+    and settled again). Revocation scopes to the thread's owner (local vs
+    remote `federationTarget`), batches across `Settle Unpinned…`, and also
+    revokes active remote bindings on peers subscribed to the owner's
+    `thread/settled/updated` invalidations (`settled: true`).
+  - Settle retires viewer remote mounts (`remote_thread_pins`) in one SQLite
+    commit per pass with coalesced per-peer invalidations: settling a remote
+    thread from a viewer's main window captures and removes its mount
+    (restored on Undo after the owner un-settles), and `RemoteThreadSummaryCache`
+    retires any mounted remote thread whose reachable owner reports
+    `settledAt` (token-guarded like archive retirement) so a settled remote
+    thread never stays pinned or mounted in another viewer's list. Sparse
+    subscribers ignore `thread/settled/updated` for unrelated threads.
   - Each project draws each thread in exactly one section: pins,
     **Unpinned**, then **Settled**. Settled appears only while the project
     has settled threads, starts folded, and uses the Unpinned divider's sticky top and

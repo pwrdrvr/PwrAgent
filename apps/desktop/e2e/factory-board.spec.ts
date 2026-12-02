@@ -1,20 +1,95 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
+import { FACTORY_PROJECT_READ_CHANNEL } from "../src/shared/ipc";
 import { launchElectronApp } from "./fixtures/electron-app";
+import { seedProfileOverlayState } from "./fixtures/overlay-state-seeding";
 import { expect, test } from "./fixtures/electron-test";
 import {
   factoryBranch as branch, factoryIssue as issue, factoryRepositoryName, factoryRepositoryOwner as repositoryOwner,
   factoryReviewId as reviewId, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
 } from "./fixtures/factory-board";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
 const captureDir = process.env.PWRAGENT_FACTORY_CAPTURE_DIR;
 const before = process.env.PWRAGENT_FACTORY_CAPTURE_BASELINE === "1";
 
+test("starts a planning thread and an isolated PR worktree through the owner and replay backend", async () => {
+  const replay = JSON.parse(await readFile(fixturePath, "utf8"));
+  const threadId = "thread-factory-brief";
+  replay.steps[0].result.methods.push("thread/start", "turn/start");
+  replay.steps.push(
+    { id: "assessment-turn", kind: "response", method: "turn/start", result: { threadId: "thread-smoke", turnId: "assess-turn" } },
+    { id: "factory-thread-start", kind: "response", method: "thread/start", result: { threadId } },
+    { id: "factory-turn-start", kind: "response", method: "turn/start", result: { threadId, turnId: "brief-turn" } },
+    { id: "pr-thread-start", kind: "response", method: "thread/start", result: { threadId: "thread-factory-pr" } },
+    { id: "pr-turn-start", kind: "response", method: "turn/start", result: { threadId: "thread-factory-pr", turnId: "pr-turn" } },
+  );
+  const taskFixture = test.info().outputPath("factory-task.fixture.json");
+  await mkdir(path.dirname(taskFixture), { recursive: true });
+  await writeFile(taskFixture, JSON.stringify(replay));
+  const app = await launchElectronApp({
+    fixturePath: taskFixture, contextRailPinned: false,
+    env: { PWRAGENT_GH_ENABLED: "false", PWRAGENT_GLAB_ENABLED: "false" },
+    preLaunchHook: async (homeRoot) => {
+      await seedFactoryBoard(homeRoot);
+      await seedProfileOverlayState(homeRoot, { threads: [{
+        backend: "codex", threadId: "thread-smoke",
+        extraLinkedDirectories: [{ id: "fixture-aster", kind: "local", label: "Aster", path: path.join(homeRoot, "aster") }],
+        prs: [{
+          provider: "github.com", org: repositoryOwner, repo: factoryRepositoryName, number: 3, state: "passing",
+          lifecycleState: "open", url: `https://github.com/${repositoryOwner}/${factoryRepositoryName}/pull/3`,
+        }],
+      }] });
+    },
+  });
+  try {
+    await expect(app.window.getByText("The replay harness is live.").last()).toBeVisible({ timeout: 10_000 });
+    await app.window.locator(".thread-row-shell").first().hover({ position: { x: 40, y: 12 }, timeout: 5_000 });
+    const assessment = app.window.getByRole("button", { name: "Request review & risk assessment" });
+    await expect(assessment).toBeVisible();
+    await expect(app.window.getByRole("button", { name: "Inspect checks & risk" })).toBeVisible();
+    if (captureDir) {
+      await mkdir(captureDir, { recursive: true });
+      await app.window.screenshot({ path: path.join(captureDir, "sidebar-factory-actions.png") });
+    }
+    await assessment.click();
+    await expect(app.window.getByRole("button", { name: /Assessment · (?:Started|Queued) in thread/ })).toBeVisible();
+    const factory = await openFactoryBoard(app, "sidebar");
+    await factory.getByRole("button", { name: "Brief", exact: true }).click();
+    await factory.getByLabel("What should Aster deliver?").fill("Plan cancellation of a running import.");
+    await factory.getByRole("button", { name: "Draft specification" }).click();
+    await expect(factory.getByText("Brief delivered to the planning thread.")).toBeVisible();
+    await expect(factory.getByRole("button", { name: "Open planning thread" })).toBeEnabled();
+    const repository = { host: "github.com", owner: repositoryOwner, name: factoryRepositoryName, id: "R_factory" } as const;
+    await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
+      ipcMain.removeHandler(input.channel);
+      ipcMain.handle(input.channel, (_event, request: FactoryProjectReadRequest): FactoryProjectProjection => ({
+        projectKey: request.projectKey, repository: input.repository, inventory: "observed", truncated: false,
+        authority: { source: "local_owner_github", observedAt: Date.now() },
+        pullRequests: [{
+          number: 42, url: `https://github.com/${input.repository.owner}/${input.repository.name}/pull/42`,
+          title: "Fix import cancellation", lifecycle: "open", draft: false, firstParty: true,
+        }],
+      }));
+    }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository }));
+    await factory.getByRole("button", { name: "Refresh pull requests" }).click();
+    await factory.getByRole("button", { name: "Prepare", exact: true }).click();
+    await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();
+    await factory.getByRole("button", { name: "Prepare 1 for final merge" }).click();
+    await expect(factory.getByText("Started in new worktree")).toBeVisible();
+    await factory.getByRole("button", { name: /^To-dos\b/ }).click();
+    await expect(factory.getByRole("button", { name: "Open thread for #42 · Fix import cancellation" })).toBeVisible();
+  } finally {
+    await app.close();
+  }
+});
+
 for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "light")[]) {
-  test(`opens Factory from View and follows owner evidence (${theme})`, async () => {
+  test(`opens Factory from the sidebar and follows owner evidence (${theme})`, async () => {
     let seed: Awaited<ReturnType<typeof seedFactoryBoard>>;
     const app = await launchElectronApp({
       fixturePath,
@@ -26,7 +101,7 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
 
     try {
       const { worktree, head, base } = seed!;
-      const factory = await openFactoryBoard(app);
+      const factory = await openFactoryBoard(app, before ? "menu" : "sidebar");
       await factory.getByText("Read a local branch", { exact: true }).click();
       await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
       await factory.getByRole("option", { name: "Linear issue", exact: true }).click();

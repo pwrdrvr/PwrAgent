@@ -47,6 +47,7 @@ import {
 } from "../../lib/hover-card-bridge";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
 import { useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
+import { ThreadFactoryActions } from "../factory/ThreadFactoryActions";
 import { ThreadInfoCard, type ThreadInfo } from "../thread-detail/ThreadInfoCard";
 import {
   readThreadInfoCost,
@@ -587,14 +588,26 @@ function SidebarThreadCardContent(props: {
           }
         : undefined}
       actions={(
-        <ThreadCardActions
-          actions={actions}
-          terminal={verified && verified.peerId === peerId && verified.folderPath === folderPath ? verified.terminal : undefined}
-          running={info.facts?.running === true}
-          snoozeClockNow={props.snoozeClockNow}
-          onLayoutChange={props.onLayoutChange}
-          onDone={onDone}
-        />
+        <>
+          {(props.facts.pr || thread.prs?.length) && api ? (
+            <ThreadFactoryActions
+              key={threadKey}
+              api={api}
+              thread={thread}
+              pr={props.facts.pr?.pr}
+              prs={thread.prs}
+              onLayoutChange={props.onLayoutChange}
+            />
+          ) : null}
+          <ThreadCardActions
+            actions={actions}
+            terminal={verified && verified.peerId === peerId && verified.folderPath === folderPath ? verified.terminal : undefined}
+            running={info.facts?.running === true}
+            snoozeClockNow={props.snoozeClockNow}
+            onLayoutChange={props.onLayoutChange}
+            onDone={onDone}
+          />
+        </>
       )}
     />
   );

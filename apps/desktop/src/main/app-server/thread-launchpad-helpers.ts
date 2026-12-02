@@ -1,4 +1,5 @@
 import { hasAgentDraftMcpSelection, parseRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
+import { SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
 import path from "node:path";
 import { createCodexEnvironmentHydrationStorage } from "../storage/desktop-runtime-storage";
 import type { OverlayStoreLike } from "../storage/desktop-overlay-store";
@@ -65,7 +66,7 @@ export function fallbackLaunchpadIdentity(
   return {
     directoryKind: directoryKey.startsWith("workspace:") ? "workspace" : "directory",
     directoryLabel: directoryKey.startsWith("workspace:")
-      ? "Workspaces"
+      ? SCRATCH_WORKSPACE_LABEL
       : directoryKey,
   };
 }

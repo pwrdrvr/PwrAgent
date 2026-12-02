@@ -44,6 +44,8 @@ export function ApplicationsSettings(props: {
   onGlabStatusChange?: (status: GhStatus | undefined) => void;
   onSaveGhEnabled: (enabled: boolean) => Promise<void>;
   onSaveGlabEnabled: (enabled: boolean) => Promise<void>;
+  onSaveGhHostSelection?: (selection: { hostSelection: "all" | "selected"; allowedHosts: string[] }) => Promise<void>;
+  onSaveGlabHostSelection?: (selection: { hostSelection: "all" | "selected"; allowedHosts: string[] }) => Promise<void>;
   onSaveGlabHost: (host: string) => Promise<void>;
   onSaveGlabPath: (path: string) => Promise<void>;
   onSaveGhPath: (path: string) => Promise<void>;
@@ -91,6 +93,7 @@ export function ApplicationsSettings(props: {
         saving={props.saving}
         snapshot={props.snapshot}
         onSaveEnabled={props.onSaveGhEnabled}
+        onSaveHostSelection={props.onSaveGhHostSelection}
         onSaveGhPath={props.onSaveGhPath}
         onStatusChange={props.onGhStatusChange}
       />
@@ -100,6 +103,7 @@ export function ApplicationsSettings(props: {
         saving={props.saving}
         snapshot={props.snapshot}
         onSaveHost={props.onSaveGlabHost}
+        onSaveHostSelection={props.onSaveGlabHostSelection}
         onSaveEnabled={props.onSaveGlabEnabled}
         onSaveGhPath={props.onSaveGlabPath}
         onStatusChange={props.onGlabStatusChange}

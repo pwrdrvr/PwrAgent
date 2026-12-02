@@ -166,10 +166,14 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
     await panel.getByRole("button", { name: "Open Harness settings", exact: true }).click();
     const section = app.window.getByRole("region", { name: "Open Math Harness", exact: true });
     await expect(section.getByRole("radio", { name: "MathOS Platform", exact: true })).toHaveAttribute("aria-checked", "true");
-    const key = section.getByLabel("MathOS Platform API key", { exact: true });
-    await key.fill(PLATFORM_KEY);
-    await key.press("Enter");
-    await expect(section.getByRole("button", { name: "Remove saved MathOS Platform API key", exact: true })).toBeVisible();
+    const keyPicker = section.getByRole("combobox", { name: "MathOS Platform API key", exact: true });
+    await section.getByRole("button", { name: "+ Add key", exact: true }).click();
+    const dialog = app.window.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("API key", { exact: true }).fill(PLATFORM_KEY);
+    await dialog.getByRole("button", { name: "Save key", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await expect(keyPicker).toContainText("MathOS");
     await section.getByRole("button", { name: "Find teams", exact: true }).click();
     await expect(section.getByRole("combobox", { name: "Team", exact: true })).toContainText("Contrived team");
     await section.getByRole("button", { name: "Save", exact: true }).click();

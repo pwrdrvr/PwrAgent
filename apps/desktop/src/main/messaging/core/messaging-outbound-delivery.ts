@@ -1011,6 +1011,7 @@ export function messagingDeliveryPriority(
         context?.userInitiated
         || intent.id.startsWith("status-retire:")
         || intent.id.startsWith("todo-retire:")
+        || intent.id.startsWith("todo-starting:")
       ) {
         return "user_command";
       }

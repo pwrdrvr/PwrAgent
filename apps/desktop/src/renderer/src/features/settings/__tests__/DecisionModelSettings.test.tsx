@@ -83,7 +83,7 @@ describe("decision provider screens", () => {
     fireEvent.change(endpoint, { target: { value: "http://localhost:9911/" } });
     await act(async () => { fireEvent.keyDown(endpoint, { key: "Enter" }); });
     expect(onSave).toHaveBeenCalledWith({ model: "local", local: { endpoint: "http://localhost:9911" } });
-    expect(screen.getByLabelText("API key")).toHaveAttribute("type", "password");
+    expect(screen.getByRole("combobox", { name: "API key" })).toBeInTheDocument();
   });
 
   it("keeps the local endpoint when the model changes, and drops the section when the default is chosen again", async () => {
@@ -172,28 +172,56 @@ describe("decision provider screens", () => {
     expect(selectOptionLabels(screen.getByRole("combobox", { name: "Model" }))).not.toContain("jev-team-tuned");
   });
 
-  it("reads the model list again after a key is replaced in the same store", async () => {
+  it("reads the model list again after switching to a different named API key", async () => {
     const listDecisionModels = vi.fn(async (): Promise<DecisionModelListing> => ({ ok: false, detail: "TypeSafe rejected the API key." }));
     const desktopApi = { listDecisionModels } as unknown as DesktopApi;
+    const onSave = vi.fn(async () => undefined);
+    const snap = {
+      ...snapshot({}, true),
+      apiKeys: {
+        keys: [{
+          id: "ak_jev00000001",
+          provider: "typesafe" as const,
+          name: "Team Jev",
+          fingerprint: "ts-…1234",
+          valueSha256Prefix: "01234567",
+          allowedFeatures: ["decision_jev" as const],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          secretStored: true,
+          boundFeatures: [],
+        }],
+        legacySlots: {
+          audioTranscription: false,
+          openaiDecisions: false,
+          decisionJev: true,
+          decisionLocal: false,
+          researchMathos: false,
+          codexModelProviderIds: [],
+        },
+      },
+    };
     render(
       <DecisionProviderScreen
         provider="jev"
-        snapshot={snapshot({}, true)}
+        snapshot={snap}
         desktopApi={desktopApi}
         saving={false}
-        onSave={vi.fn(async () => undefined)}
+        onSave={onSave}
         onClearSecret={vi.fn(async () => true)}
         onReplaceSecret={vi.fn(async () => true)}
       />,
     );
     expect(await screen.findByText(/TypeSafe rejected the API key/)).toBeInTheDocument();
     listDecisionModels.mockResolvedValueOnce({ ok: true, models: [{ id: "jev-team-tuned" }] });
-    // The snapshot is unchanged: a replaced key stays configured, in the keychain.
-    const key = screen.getByLabelText("API key");
-    fireEvent.change(key, { target: { value: "sample-new-key" } });
-    await act(async () => { fireEvent.keyDown(key, { key: "Enter" }); });
+    const apiKeyTrigger = screen.getByRole("combobox", { name: "API key" });
+    fireEvent.click(apiKeyTrigger);
+    await act(async () => {
+      chooseSelectOption(apiKeyTrigger, "Team Jev · ts-…1234");
+    });
     expect(await screen.findByText(/Lists the models your key can use/)).toBeInTheDocument();
     expect(listDecisionModels).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenCalledWith({ jev: { apiKeyId: "ak_jev00000001" } });
     expect(selectOptionLabels(screen.getByRole("combobox", { name: "Model" }))).toContain("jev-team-tuned");
   });
 

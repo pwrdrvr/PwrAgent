@@ -29,6 +29,7 @@ type Host = {
 async function builtHost(
   signal: AbortSignal,
   observe?: (child: ChildProcess, close: () => Promise<void>) => void,
+  blockForgeProbe = false,
 ): Promise<Host> {
   const { outputDirectory, guard } = requireOracleFixture(inject("headlessDriver"));
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "headless-concurrency-host-")));
@@ -39,7 +40,29 @@ async function builtHost(
   });
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
-  const env = { ...process.env, PWRAGENT_HOME: path.join(root, "home"), PWRAGENT_PROFILE: "fixture", CLAUDE_CONFIG_DIR: path.join(root, "claude") };
+  const env: NodeJS.ProcessEnv = { ...process.env, PWRAGENT_HOME: path.join(root, "home"), PWRAGENT_PROFILE: "fixture", CLAUDE_CONFIG_DIR: path.join(root, "claude") };
+  const forgeProbePidFile = path.join(root, "forge-probe.pid");
+  // Exercise a real auth-status process without network access. Windows keeps
+  // running the concurrency oracle without the POSIX executable fixture.
+  const fixtureGlab = blockForgeProbe && process.platform !== "win32" ? path.join(root, "glab") : undefined;
+  if (fixtureGlab) {
+    const fixtureNode = path.join(root, "fixture node");
+    const script = path.join(root, "glab.cjs");
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    fs.symlinkSync(process.execPath, fixtureNode);
+    fs.writeFileSync(fixtureGlab, `#!/bin/sh\nexec ${quote(fixtureNode)} ${quote(script)} "$@"\n`, { mode: 0o755 });
+    fs.writeFileSync(script, `
+      if (process.argv[2] === "--version") console.log("glab version 1.99.0");
+      else if (process.argv.slice(2).join(" ") === "auth status --all") {
+        const fs = require("node:fs");
+        const marker = ${JSON.stringify(forgeProbePidFile)};
+        fs.writeFileSync(marker + ".tmp", String(process.pid));
+        fs.renameSync(marker + ".tmp", marker);
+        setInterval(() => {}, 60_000);
+      } else process.exitCode = 1;
+    `);
+    env.PWRAGENT_GLAB_COMMAND = fixtureGlab;
+  }
   const profile = ensureNamedProfileExists("fixture", { env });
   const config = new DesktopConfigStore({ configPath: path.join(profile.profileDir, "config.toml") });
   config.recordProviderDiscovery("codex", { candidates: [], selectedCommand: process.execPath, selectedVersion: "0.159.2" });
@@ -103,6 +126,7 @@ async function builtHost(
     child.send(message, error => { if (error) reject(error); else resolve(); });
   });
   let closing: Promise<void> | undefined;
+  let forgeProbePid: number | undefined;
   const close = () => {
     closing ??= (async () => {
       // Keep a failed stop write visible, but still join process and pipe
@@ -112,6 +136,10 @@ async function builtHost(
       const error = await stopped;
       if (error) throw error;
       expect(code, output).toBe(0);
+      const probePid = forgeProbePid;
+      if (probePid !== undefined) {
+        expect(() => process.kill(probePid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      }
     })();
     return closing;
   };
@@ -119,6 +147,15 @@ async function builtHost(
   observe?.(child, close);
   try {
     await Promise.race([once(child, "message"), exited.then(([code]) => { throw new Error(`Node owner exited (${code}): ${output}`); })]);
+    if (fixtureGlab) {
+      const watcher = fs.watch(root);
+      try {
+        while (!fs.existsSync(forgeProbePidFile)) await once(watcher, "change", { signal });
+        forgeProbePid = Number(fs.readFileSync(forgeProbePidFile, "utf8"));
+      } finally {
+        watcher.close();
+      }
+    }
     signal.throwIfAborted();
     if (closing) throw new Error("Node owner retired during startup");
   } catch (error) {
@@ -178,7 +215,9 @@ async function builtHost(
 }
 
 it("admits a new thread and two independently identified turns while both threads are active", async ({ signal }) => {
-  const host = await builtHost(signal);
+  // Owner shutdown must retire the in-flight forge probe and drain its pipes,
+  // even when the probe cannot complete on its own.
+  const host = await builtHost(signal, undefined, true);
   // Claude, an unallowed mode and a sandbox above the mode's are refused. An
   // approval policy is not: the default Outpost asks for approval as a desktop does.
   expect(await host.policyProbe()).toEqual(["refused", "refused", "admitted", "refused"]);

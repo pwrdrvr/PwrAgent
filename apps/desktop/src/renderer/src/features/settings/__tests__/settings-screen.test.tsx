@@ -3976,7 +3976,7 @@ describe("SettingsScreen", () => {
     );
 
     const workspacesGroup = (await screen.findByRole("heading", {
-      name: "Workspaces",
+      name: "Scratch",
     })).closest("section")!;
     expect(within(workspacesGroup).getByText("2")).toBeInTheDocument();
     expect(within(workspacesGroup).getByText("lions roar")).toBeInTheDocument();
@@ -11257,6 +11257,7 @@ describe("SettingsScreen", () => {
       "TypeSafe Jev",
       "OpenAI Decisions",
       "Audio transcription",
+      "API Keys",
     ]);
     const geminiButton = within(nav).getByRole("button", {
       name: /Gemini CLI/,
@@ -11321,6 +11322,7 @@ describe("SettingsScreen", () => {
       "Harnesses",
       "On this computer",
       "Direct API",
+      "Credentials",
     ]);
 
     // A provider that needs a key says so without colour.

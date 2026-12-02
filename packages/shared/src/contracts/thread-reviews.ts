@@ -12,6 +12,18 @@ export const PWRAGENT_THREAD_REVIEW_OPERATION_NAMES = [
   "record_review", "list_reviews", "update_review_item", "update_review",
 ] as const;
 
+/**
+ * A review is a work-queue record, not a transcript copy: it keeps enough of
+ * each finding to show the card and hand the work to an agent after the
+ * transcript has scrolled away. These caps hold that copy to excerpts. See
+ * "Tracked review findings" in docs/thread-history-persistence.md.
+ */
+export const THREAD_REVIEW_TEXT_LIMITS = { title: 300, summary: 1_000, body: 4_000 } as const;
+
+export function reviewTextExcerpt(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit - 1).trimEnd()}…` : text;
+}
+
 export type ThreadReviewStatus = "open" | "handled" | "dismissed";
 /**
  * Where one finding stands. Each name says what was done: `addressed` (fixed,
@@ -52,6 +64,8 @@ export type ThreadReviewItem = {
   priority?: number;
   category?: AppServerReviewFinding["category"];
   codeLocation?: AppServerReviewFinding["code_location"];
+  /** Original provider position when a partial import skipped damaged rows. */
+  sourceIndex?: number;
   status: ThreadReviewItemStatus;
   createdAt: number;
   updatedAt: number;

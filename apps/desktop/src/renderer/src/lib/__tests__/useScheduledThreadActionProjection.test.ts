@@ -338,6 +338,9 @@ describe("scheduled thread action projections", () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const ownerTwoAction = scheduledAction({
       id: "owner-two-action",
+      backend: "acp:antigravity",
+      turn: { input: [{ type: "text", text: "Follow up" }], model: "gemini-flash" },
+      status: "held",
       threadId: "thread-1",
     });
     const listScheduledThreadActions = vi.fn(async (request) => ({
@@ -383,9 +386,9 @@ describe("scheduled thread action projections", () => {
       includeFailed: true,
     }, expect.stringMatching(/^scheduled:/));
     expect(
-      result.current.getQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1", { scope: "remote", instanceId: "owner-two" })),
+      result.current.getQueuedTurns(buildThreadComposerScopeKey("acp:antigravity", "thread-1", { scope: "remote", instanceId: "owner-two" })),
     ).toEqual([
-      expect.objectContaining({ scheduledActionId: "owner-two-action" }),
+      expect.objectContaining({ scheduledActionId: "owner-two-action", model: "gemini-flash", manualReleaseRequired: true }),
     ]);
 
     expect(result.current.getQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1")))

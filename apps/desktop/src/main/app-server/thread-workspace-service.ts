@@ -11,7 +11,10 @@ import {
   type ProviderInvocationCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
-import { buildHandoffTaskRedirectTodoInput } from "./provider-automation-todo-redirect";
+import {
+  buildHandoffTaskRedirectTodoInput,
+  buildRedirectTodoDedupeKey,
+} from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import {
@@ -2687,6 +2690,11 @@ export class ThreadWorkspaceService {
       backend: params.request.context.backend,
       threadId: params.request.context.threadId,
     };
+    const dedupeKey = buildRedirectTodoDedupeKey({
+      operation: "handoff_task",
+      turnId: params.request.context.turnId,
+      callId: params.request.context.callId,
+    });
     const buildInput = (overrides?: { crossProject?: boolean; includeProject?: boolean }) =>
       buildHandoffTaskRedirectTodoInput({
         args: params.request.args,
@@ -2697,6 +2705,7 @@ export class ThreadWorkspaceService {
         executionMode: params.executionMode,
         continueAfter: params.continueAfter,
         reason: params.reason,
+        ...(dedupeKey ? { dedupeKey } : {}),
         ...overrides,
       });
     let created: Awaited<ReturnType<typeof todoHandler.add>>;

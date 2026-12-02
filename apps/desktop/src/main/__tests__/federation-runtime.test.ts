@@ -95,6 +95,7 @@ type RuntimeHarness = {
     sourcePeerId: FederationInstanceId,
   ) => boolean;
   forwardLocalBackendEvent: (event: AgentEvent) => void;
+  relaySubscribedBackendEvent: (envelope: FederationProtocolEnvelope, sourcePeerId: string, eventClass: FederationEventClass) => boolean;
   hydrateLiveThreadMessageOrigin: (event: AgentEvent) => AgentEvent;
   broadcastStarMapArrangement: (
     entries: StarMapArrangementEntry[],
@@ -308,6 +309,59 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it.each(["base", "v1.5.2"])("delivers the quota refresh and the next transcript delta through a %s gateway on one stream", (version) => {
+    const runtime = (id: string) => {
+      const instance = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+      instance.localInstanceId = id;
+      instance.router = new FederationRouter({ localInstanceId: id });
+      return instance;
+    };
+    const viewer = runtime("viewer_one");
+    const gateway = runtime("gateway_one");
+    const owner = runtime("owner_one");
+    viewer.gatewayInstanceId = "gateway_one";
+    owner.gatewayInstanceId = "gateway_one";
+    const capabilities: FederationCapability[] = ["gateway_relay", "event_subscriptions", "thread_navigation", "thread_detail"];
+    viewer.router!.registerConnection(createConnection({ peerId: "gateway_one", capabilities,
+      sendEnvelope: envelope => gateway.applyEventSubscription(envelope, "viewer_one") }));
+    gateway.router!.registerConnection(createConnection({ peerId: "owner_one", capabilities,
+      sendEnvelope: envelope => owner.applyEventSubscription(envelope, "gateway_one") }));
+    owner.router!.registerConnection(createConnection({ peerId: "gateway_one", capabilities, sendEnvelope: envelope => {
+      if (envelope.kind === "notification" && envelope.method === FEDERATION_BACKEND_EVENT_METHOD) {
+        // Freeze the old gateways' classification for this trace. Both treated provider status
+        // as transcript. Only the base gateway knew the ACP capability notification.
+        const method = (envelope.params as AgentEvent).notification.method;
+        const navigation = method === "navigation/invalidated"
+          || (version === "base" && method === "backend/acpRuntimeCapabilities/updated");
+        gateway.relaySubscribedBackendEvent(envelope, "owner_one", navigation ? "navigation" : "transcript");
+      } else {
+        gateway.publishRemoteBackendEvent(envelope, "owner_one");
+      }
+    } }));
+    gateway.router!.registerConnection(createConnection({ peerId: "viewer_one", capabilities,
+      sendEnvelope: envelope => viewer.publishRemoteBackendEvent(envelope, "gateway_one") }));
+
+    const backend = "acp:antigravity";
+    const threadId = "selected";
+    const received: AgentEvent[] = [];
+    viewer.setAgentEventPublisher(event => received.push(event));
+    viewer.setRendererEventSubscriptions(7, "thread-view", [{ sourceInstanceId: "owner_one",
+      eventClasses: ["navigation", "transcript"], threadSelection: { kind: "threads", threads: [{ backend, threadId }] } }]);
+    const invalidate = vi.fn();
+    viewer.remoteThreadSummaryCache = { invalidate };
+    owner.forwardLocalBackendEvent({ backend, notification: { method: "backend/providerStatus/updated", params: { backend } } });
+    // Other providers retain their original classification and consume no sequence on this subscription.
+    owner.forwardLocalBackendEvent({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
+    const delta: AgentEvent = { backend, notification: { method: "item/agentMessage/delta",
+      params: { threadId, turnId: "turn", itemId: "item", delta: "next" } } };
+    owner.forwardLocalBackendEvent(delta);
+    expect(received.at(-1)?.notification).toEqual(delta.notification);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(received.map(event => event.notification.method)).toEqual([
+      "federation/eventStream/changed", "backend/acpRuntimeCapabilities/updated", "item/agentMessage/delta",
+    ]);
+  });
+
   it.each([true, false])("delivers owner identity and review correlation to the viewer (sequenced=%s)", (sequenced) => {
     const viewer = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
@@ -530,6 +584,7 @@ describe("DesktopFederationRuntime", () => {
     const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
       .mockReturnValue({
         archiveThread,
+        threadArchiveBusy: () => undefined,
         publishLocalEvent,
         onEvent: () => () => undefined,
       } as never);
@@ -564,7 +619,7 @@ describe("DesktopFederationRuntime", () => {
         parentThreadId: "remote-thread",
         expectedParent: undefined,
       });
-      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread" });
+      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread", refuseBusy: true });
       expect(await overlayStore.getDirectoryLaunchpad({ directoryKey })).toBeUndefined();
     } finally {
       ungroup.mockRestore();

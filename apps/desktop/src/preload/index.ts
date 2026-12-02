@@ -151,7 +151,7 @@ import {
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
   FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
-  FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -266,6 +266,8 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CancelThreadExecutionModeQueueRequest,
   CancelThreadExecutionModeQueueResponse,
   EnsureDirectoryLaunchpadRequest,
@@ -299,6 +301,7 @@ import type {
   RewindThreadResponse,
   UndoThreadRewindRequest,
   UndoThreadRewindResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   LatestCodexConfigWarningResponse,
@@ -388,6 +391,12 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -564,6 +573,14 @@ import type {
   ReadDesktopFullAccessPolicyResponse,
   ReadDesktopMessagingSettingsResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -959,6 +976,7 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   SCHEDULED_ACTIONS_CANCEL_CHANNEL,
@@ -1010,6 +1028,7 @@ import {
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
@@ -1293,6 +1312,9 @@ import {
   MCP_CONNECTION_TEST_STDIO_CHANNEL,
   MCP_CONNECTION_GITHUB_INSPECT_CHANNEL,
   MCP_CONNECTION_GITHUB_TEST_CHANNEL,
+  MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL,
+  MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL,
   MESSAGING_APPROVE_PAIRING_CHANNEL,
   MESSAGING_CLEAR_DEFAULT_AGENT_CHANNEL,
   MESSAGING_GENERATE_PAIRING_TOKEN_CHANNEL,
@@ -1431,6 +1453,12 @@ import {
   LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL,
   SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
   SETTINGS_CLEAR_SECRET_CHANNEL,
+  SETTINGS_API_KEY_CREATE_CHANNEL,
+  SETTINGS_API_KEY_UPDATE_CHANNEL,
+  SETTINGS_API_KEY_ROTATE_CHANNEL,
+  SETTINGS_API_KEY_DELETE_CHANNEL,
+  SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL,
+  SETTINGS_API_KEY_TEST_CHANNEL,
   SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL,
   SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL,
   SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL,
@@ -1452,6 +1480,7 @@ import {
   SETTINGS_REFRESH_GIT_DISCOVERY_CHANNEL,
   SETTINGS_MANAGED_GIT_ACTION_CHANNEL,
   SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL,
+  SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL,
   SETTINGS_READ_CHANNEL,
   TOKEN_MISER_READ_USAGE_CHANNEL,
   SETTINGS_READ_BOOTSTRAP_CHANNEL,
@@ -1711,6 +1740,18 @@ const desktopApi = Object.freeze({
     request: TestGithubMcpConnectionRequest,
   ): Promise<TestGithubMcpConnectionResponse> =>
     await ipcRenderer.invoke(MCP_CONNECTION_GITHUB_TEST_CHANNEL, request),
+  scanAgentMcpConfigs: async (
+    request: ScanAgentMcpConfigsRequest = {},
+  ): Promise<ScanAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL, request),
+  copyAgentMcpConfig: async (
+    request: CopyAgentMcpConfigRequest,
+  ): Promise<CopyAgentMcpConfigResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL, request),
+  copyAgentMcpConfigs: async (
+    request: CopyAgentMcpConfigsRequest,
+  ): Promise<CopyAgentMcpConfigsResponse> =>
+    await ipcRenderer.invoke(MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL, request),
   setMcpConnectionEnabled: async (
     request: SetMcpConnectionEnabledRequest,
   ): Promise<MutateMcpConnectionResponse> =>
@@ -2444,6 +2485,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(TOKEN_MISER_READ_USAGE_CHANNEL),
   discoverGithubEnterpriseAccounts: async (): Promise<GithubEnterpriseDiscovery> =>
     await ipcRenderer.invoke(SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL),
+  discoverForgeHosts: async (request: { provider: "github" | "gitlab"; recheck?: boolean }) =>
+    await ipcRenderer.invoke(SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL, request),
   readSettings: async (
     request?: ReadDesktopSettingsRequest,
   ): Promise<ReadDesktopSettingsResponse> =>
@@ -2495,6 +2538,30 @@ const desktopApi = Object.freeze({
     request: ClearDesktopSettingsSecretRequest,
   ): Promise<DesktopSettingsSecretWriteResponse> =>
     await ipcRenderer.invoke(SETTINGS_CLEAR_SECRET_CHANNEL, request),
+  createApiKey: async (
+    request: CreateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_CREATE_CHANNEL, request),
+  updateApiKey: async (
+    request: UpdateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_UPDATE_CHANNEL, request),
+  rotateApiKey: async (
+    request: RotateApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_ROTATE_CHANNEL, request),
+  deleteApiKey: async (
+    request: DeleteApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_DELETE_CHANNEL, request),
+  promoteLegacyApiKey: async (
+    request: PromoteLegacyApiKeyRequest,
+  ): Promise<ApiKeyMutationResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL, request),
+  testApiKey: async (
+    request: TestApiKeyRequest,
+  ): Promise<TestApiKeyResponse> =>
+    await ipcRenderer.invoke(SETTINGS_API_KEY_TEST_CHANNEL, request),
   readManagedCodexTrackTags: async (): Promise<ManagedCodexTrackLookup | undefined> =>
     await ipcRenderer.invoke(SETTINGS_READ_MANAGED_CODEX_TRACK_TAGS_CHANNEL),
   refreshCodexDiscovery: async (
@@ -2866,6 +2933,7 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
+  openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   readThreadFamilyPricing: async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> =>
@@ -3008,6 +3076,8 @@ const desktopApi = Object.freeze({
     request: ReloadCodexMcpServersRequest,
   ): Promise<ReloadCodexMcpServersResponse> =>
     await ipcRenderer.invoke(CODEX_MCP_SERVERS_RELOAD_CHANNEL, request),
+  signInThreadMcpServer: async (request: SignInThreadMcpServerRequest): Promise<void> =>
+    await ipcRenderer.invoke(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, request),
   startCodexMcpServerLogin: async (
     request: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> =>
@@ -3036,6 +3106,10 @@ const desktopApi = Object.freeze({
     request: ReleaseQueuedTurnRequest,
   ): Promise<ReleaseQueuedTurnResponse> =>
     await ipcRenderer.invoke(AGENT_RELEASE_QUEUED_TURN_CHANNEL, request),
+  controlThreadTurnRecovery: async (
+    request: ControlThreadTurnRecoveryRequest,
+  ): Promise<ControlThreadTurnRecoveryResponse> =>
+    await ipcRenderer.invoke(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL, request),
   moveQueuedTurn: async (
     request: MoveQueuedTurnRequest,
   ): Promise<MoveQueuedTurnResponse> =>
@@ -4137,8 +4211,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL),
   readCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
     await ipcRenderer.invoke(CODEX_USER_UPDATE_READ_CHANNEL),
-  startCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
-    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL),
+  startCodexUserUpdate: async (offerId?: string): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL, offerId),
   onCodexUserUpdate: (
     callback: (state: CodexUserUpdateState) => void,
   ): (() => void) => {

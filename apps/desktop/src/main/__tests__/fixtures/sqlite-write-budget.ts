@@ -41,7 +41,8 @@ export function expectSqliteWriteBudget(params: {
   note: string;
   scenario: string;
   budgetFile?: string;
-  writes: Omit<SqliteWriteDelta, "tables"> & Partial<Pick<SqliteWriteDelta, "tables">>;
+  writes: Pick<SqliteWriteDelta, "commits" | "rowsChanged" | "statements" | "walBytes">
+    & Partial<Pick<SqliteWriteDelta, "tables">>;
 }): void {
   const budgetPath = params.budgetFile ? path.join(import.meta.dirname, params.budgetFile) : BUDGETS_PATH;
   const { budgets, source } = readBudgets(budgetPath);
@@ -70,21 +71,18 @@ export function expectSqliteWriteBudget(params: {
     );
   }
 
-  // Bytes are never asserted, but losing them entirely is deterministic and
-  // is not a measurement — it means the scenario moved to a database with no
-  // WAL file. `attachSqliteWriteMetrics` resolves no WAL path for `:memory:`,
-  // so a suite converted to `openInMemoryStateDb` keeps every counter below
-  // and silently re-records this scenario's MB/day as zero.
+  // A previously measured WAL write should still be observable. An in-memory
+  // database can preserve the logical counters while losing the byte sample.
   if (
     budget.observedWalBytes > 0
     && measured.observedWalBytes === 0
     && measured.commits > 0
   ) {
     throw new Error(
-      `sqlite write budget "${params.scenario}" recorded no WAL growth `
+      `sqlite write budget "${params.scenario}" recorded no committed WAL bytes `
         + `after ${measured.commits} commits, but its budget records `
         + `${budget.observedWalBytes} bytes.\n`
-        + "An in-memory database has no WAL file. Open this scenario's\n"
+        + "Check whether the scenario still writes to a real WAL. Open its\n"
         + "database from a real path so the MB/day figure stays measurable.",
     );
   }

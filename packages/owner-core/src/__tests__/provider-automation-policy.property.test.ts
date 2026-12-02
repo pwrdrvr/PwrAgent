@@ -5,13 +5,16 @@ import type {
   AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES,
   PROVIDER_AUTOMATION_POLICY_MODES,
   PROVIDER_INVOCATION_CALLER_ORIGINS,
+  isAgentDispatchCallerOrigin,
   isOperatorCallerOrigin,
   normalizeProviderAutomationPolicies,
   resolveFederatedCallerOrigin,
   type DesktopProviderAutomationPolicyEntry,
   type ProviderAutomationAttestation,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyMode,
   type ProviderAutomationPolicyTable,
   type ProviderInvocationCallerOrigin,
@@ -19,6 +22,7 @@ import {
 import {
   ProviderAutomationPolicyEvaluator,
   ProviderAutomationRestrictedError,
+  buildProviderAutomationStatus,
   evaluateProviderAutomationPolicy,
   isProviderAutomationRestrictedError,
   type ProviderAutomationConditionalRuleHook,
@@ -44,6 +48,10 @@ const providerArb = fc.oneof(
 
 const callerOriginArb = fc.constantFrom<ProviderInvocationCallerOrigin>(
   ...PROVIDER_INVOCATION_CALLER_ORIGINS,
+);
+
+const globalDefaultArb = fc.constantFrom<ProviderAutomationGlobalDefaultMode>(
+  ...PROVIDER_AUTOMATION_GLOBAL_DEFAULT_MODES,
 );
 
 const policyModeArb = fc.constantFrom<ProviderAutomationPolicyMode>(
@@ -77,15 +85,23 @@ const optionalRuleArb: fc.Arbitrary<
 );
 
 describe("provider automation policy evaluator properties", () => {
-  it("satisfies the complete (callerOrigin, targetProvider, policyState, conditionalRule) matrix", () => {
+  it("satisfies the complete (callerOrigin, targetProvider, globalDefault, policyState, conditionalRule) matrix", () => {
     fc.assert(
       fc.property(
         callerOriginArb,
         providerArb,
+        globalDefaultArb,
         fc.option(policyModeArb, { nil: undefined }),
         optionalAttestationArb,
         optionalRuleArb,
-        (callerOrigin, provider, storedMode, attestation, ruleResult) => {
+        (
+          callerOrigin,
+          provider,
+          globalDefault,
+          storedMode,
+          attestation,
+          ruleResult,
+        ) => {
           const policies: ProviderAutomationPolicyTable = storedMode
             ? {
                 [provider]: {
@@ -101,6 +117,7 @@ describe("provider automation policy evaluator properties", () => {
           const result = evaluateProviderAutomationPolicy({
             provider,
             callerOrigin,
+            globalDefault,
             policies,
             conditionalRule,
           });
@@ -117,7 +134,7 @@ describe("provider automation policy evaluator properties", () => {
             return;
           }
 
-          // Invariant 2: explicit operator restriction ALWAYS blocks non-operators.
+          // Invariant 2: explicit per-provider full restriction ALWAYS blocks non-operators.
           if (effectiveConfiguredMode === "require_human_dispatch") {
             expect(result.decision).toBe("require_human_dispatch");
             expect(result.source).toBe("operator_override");
@@ -126,8 +143,32 @@ describe("provider automation policy evaluator properties", () => {
             return;
           }
 
-          // Invariant 3: explicit allow permits non-operators unless an
-          // attestation-enforcing conditional rule blocks.
+          // Invariant 3: per-provider agent-dispatch routing redirects agent
+          // handoffs/messages/steering while allowing background callers,
+          // UNLESS an attestation-enforcing provider rule blocks everything.
+          if (effectiveConfiguredMode === "require_human_for_agent_dispatch") {
+            if (
+              ruleResult
+              && ruleResult.decision === "require_human_dispatch"
+              && ruleResult.enforcesAttestation === true
+            ) {
+              expect(result.decision).toBe("require_human_dispatch");
+              expect(result.source).toBe("provider_rule");
+              expect(result.ruleId).toBe(ruleResult.ruleId);
+              expect(result.reason).toBe(ruleResult.reason);
+            } else if (isAgentDispatchCallerOrigin(callerOrigin)) {
+              expect(result.decision).toBe("require_human_dispatch");
+              expect(result.source).toBe("operator_override");
+              expect(result.reason).toContain(provider);
+            } else {
+              expect(result.decision).toBe("allow");
+              expect(result.source).toBe("operator_override");
+            }
+            return;
+          }
+
+          // Invariant 4: explicit allow permits non-operators (overriding any
+          // stricter global default) unless an attestation-enforcing provider rule blocks.
           if (effectiveConfiguredMode === "allow") {
             if (
               ruleResult
@@ -145,14 +186,39 @@ describe("provider automation policy evaluator properties", () => {
             return;
           }
 
-          // Invariant 4: inherit_policy defers to conditional rule or defaults to allow.
-          if (ruleResult) {
-            expect(result.decision).toBe(ruleResult.decision);
+          // Invariant 5: inherit_policy honors restricting provider rules first,
+          // then applies the global default (even over a permitting provider rule).
+          if (ruleResult && ruleResult.decision === "require_human_dispatch") {
+            expect(result.decision).toBe("require_human_dispatch");
             expect(result.source).toBe("provider_rule");
             expect(result.ruleId).toBe(ruleResult.ruleId);
-            if (ruleResult.decision === "require_human_dispatch") {
-              expect(result.reason).toBe(ruleResult.reason);
+            expect(result.reason).toBe(ruleResult.reason);
+            return;
+          }
+
+          if (globalDefault === "require_human_dispatch") {
+            expect(result.decision).toBe("require_human_dispatch");
+            expect(result.source).toBe("global_default");
+            expect(result.reason).toContain(provider);
+            return;
+          }
+
+          if (globalDefault === "require_human_for_agent_dispatch") {
+            if (isAgentDispatchCallerOrigin(callerOrigin)) {
+              expect(result.decision).toBe("require_human_dispatch");
+              expect(result.source).toBe("global_default");
+              expect(result.reason).toContain(provider);
+            } else {
+              expect(result.decision).toBe("allow");
+              expect(result.source).toBe(ruleResult ? "provider_rule" : "global_default");
             }
+            return;
+          }
+
+          if (ruleResult) {
+            expect(result.decision).toBe("allow");
+            expect(result.source).toBe("provider_rule");
+            expect(result.ruleId).toBe(ruleResult.ruleId);
           } else {
             expect(result.decision).toBe("allow");
             expect(result.source).toBe("default");
@@ -160,6 +226,64 @@ describe("provider automation policy evaluator properties", () => {
         },
       ),
     );
+  });
+
+  // Pinned regression: global "To-do cards for handoffs" must still apply to
+  // an inheriting provider whose conditional rule permits supported automation
+  // (such as Antigravity), while background jobs continue to run.
+  it("applies global require_human_for_agent_dispatch over a permitting conditional provider rule", () => {
+    const permittingRule: ProviderAutomationConditionalRuleHook = () => ({
+      decision: "allow",
+      ruleId: "antigravity-supported-harness",
+      reason: "Supported harness allowed.",
+    });
+    const agentEval = evaluateProviderAutomationPolicy({
+      provider: "acp:antigravity",
+      callerOrigin: "agent",
+      globalDefault: "require_human_for_agent_dispatch",
+      conditionalRule: permittingRule,
+    });
+    const backgroundEval = evaluateProviderAutomationPolicy({
+      provider: "acp:antigravity",
+      callerOrigin: "subagent",
+      globalDefault: "require_human_for_agent_dispatch",
+      conditionalRule: permittingRule,
+    });
+    const status = buildProviderAutomationStatus({
+      provider: "acp:antigravity",
+      globalDefault: "require_human_for_agent_dispatch",
+      conditionalRule: permittingRule,
+    });
+    expect(agentEval.decision).toBe("require_human_dispatch");
+    expect(agentEval.source).toBe("global_default");
+    expect(backgroundEval.decision).toBe("allow");
+    expect(status.effectiveDecision).toBe("allow");
+    expect(status.agentDispatchDecision).toBe("require_human_dispatch");
+    expect(status.agentDispatchSource).toBe("global_default");
+  });
+
+  // Pinned regression: a per-provider require_human_for_agent_dispatch override
+  // must never weaken an attestation-enforcing provider policy rule.
+  it("keeps an attestation-enforcing provider rule blocking background callers even under require_human_for_agent_dispatch", () => {
+    const enforcingRule: ProviderAutomationConditionalRuleHook = () => ({
+      decision: "require_human_dispatch",
+      ruleId: "provider-tos-rule",
+      reason: "Provider policy requires human dispatch.",
+      enforcesAttestation: true,
+    });
+    const backgroundEval = evaluateProviderAutomationPolicy({
+      provider: "acp:future-restricted",
+      callerOrigin: "automation",
+      policies: {
+        "acp:future-restricted": {
+          provider: "acp:future-restricted",
+          mode: "require_human_for_agent_dispatch",
+        },
+      },
+      conditionalRule: enforcingRule,
+    });
+    expect(backgroundEval.decision).toBe("require_human_dispatch");
+    expect(backgroundEval.source).toBe("provider_rule");
   });
 
   it("classifies federated message origins so operator actions pass and automated/agent sends enforce policy", () => {
@@ -241,17 +365,28 @@ describe("provider automation policy evaluator properties", () => {
     );
   });
 
-  it("model test: ProviderAutomationPolicyEvaluator matches a reference model across policy & rule mutations", () => {
+  it("model test: ProviderAutomationPolicyEvaluator matches a reference model across global default, policy & rule mutations", () => {
     type ModelState = {
+      globalDefault: ProviderAutomationGlobalDefaultMode;
       policies: Map<AppServerBackendKind, DesktopProviderAutomationPolicyEntry>;
       rules: Map<AppServerBackendKind, ProviderAutomationConditionalRuleResult>;
     };
 
     type RealState = {
+      globalDefault: ProviderAutomationGlobalDefaultMode;
       policies: ProviderAutomationPolicyTable;
       evaluator: ProviderAutomationPolicyEvaluator;
       unregisters: Map<AppServerBackendKind, () => void>;
     };
+
+    const setGlobalDefaultCmd = globalDefaultArb.map((mode) => ({
+      check: () => true,
+      run: (model: ModelState, real: RealState) => {
+        model.globalDefault = mode;
+        real.globalDefault = mode;
+      },
+      toString: () => `setGlobalDefault(${mode})`,
+    }));
 
     const setPolicyCmd = fc
       .tuple(providerArb, policyModeArb, optionalAttestationArb)
@@ -305,12 +440,23 @@ describe("provider automation policy evaluator properties", () => {
           const expected = evaluateProviderAutomationPolicy({
             provider,
             callerOrigin,
+            globalDefault: model.globalDefault,
             policies: Object.fromEntries(model.policies.entries()),
             conditionalRule: model.rules.has(provider)
               ? () => model.rules.get(provider)
               : undefined,
           });
           expect(actual).toEqual(expected);
+          const actualStatus = real.evaluator.statusForProvider(provider);
+          const expectedStatus = buildProviderAutomationStatus({
+            provider,
+            globalDefault: model.globalDefault,
+            policies: Object.fromEntries(model.policies.entries()),
+            conditionalRule: model.rules.has(provider)
+              ? () => model.rules.get(provider)
+              : undefined,
+          });
+          expect(actualStatus).toEqual(expectedStatus);
           if (expected.decision === "require_human_dispatch") {
             expect(() =>
               real.evaluator.assertAllowed({ provider, callerOrigin }),
@@ -331,17 +477,20 @@ describe("provider automation policy evaluator properties", () => {
 
     fc.assert(
       fc.property(
-        fc.commands([setPolicyCmd, setRuleCmd, checkEvalCmd], {
+        fc.commands([setGlobalDefaultCmd, setPolicyCmd, setRuleCmd, checkEvalCmd], {
           maxCommands: 20,
         }),
         (cmds) => {
           const model: ModelState = {
+            globalDefault: "allow",
             policies: new Map(),
             rules: new Map(),
           };
           const real: RealState = {
+            globalDefault: "allow",
             policies: {},
             evaluator: new ProviderAutomationPolicyEvaluator({
+              readGlobalDefault: () => real.globalDefault,
               readPolicies: () => real.policies,
             }),
             unregisters: new Map(),

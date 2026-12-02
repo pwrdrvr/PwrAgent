@@ -83,13 +83,17 @@ import {
   CodexSetupChecklist,
 } from "./HarnessSetupPanels";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
-import type { AntigravityComplianceUpdate } from "./AntigravitySetup";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
-import type { ProviderAutomationPolicyTable } from "@pwragent/shared/provider-automation-policy";
+import type {
+  ProviderAutomationGlobalDefaultMode,
+  ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import {
+  AgentDispatchDefaultsSettings,
   ProviderAutomationPolicySettings,
   type ProviderAutomationPolicyExtensionRenderer,
 } from "./ProviderAutomationPolicySettings";
@@ -117,7 +121,8 @@ import {
 } from "./useAcpAgentCatalog";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { DICTATION_PRICE } from "../../../../shared/audio-transcription";
-import { SecretField } from "./SecretField";
+import { API_KEYS_FOCUS, ApiKeysScreen, apiKeysNavSummary } from "./ApiKeysSettings";
+import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   DECISION_PROVIDER_FOCUS,
   DecisionModelDefaults,
@@ -204,6 +209,7 @@ export function ModelsSettings(props: {
   onFocusChange?: (focus?: string) => void;
   saving: boolean;
   snapshot: DesktopSettingsSnapshot;
+  onApplySnapshot?: (snapshot: DesktopSettingsSnapshot) => void;
   onClearSecret: (secret: DesktopSettingsSecretName) => Promise<boolean>;
   onReplaceSecret: (
     secret: DesktopSettingsSecretName,
@@ -229,15 +235,15 @@ export function ModelsSettings(props: {
   onSaveUsageAccountGroups?: (groups: Record<string, string>) => Promise<unknown>;
   /** Persist a provider screen's Auto-compaction rules (every saved rule). */
   onSaveAutoCompaction?: (rules: DesktopAutoCompactionRule[]) => Promise<boolean>;
+  /** Persist the global default Agent dispatch policy. */
+  onSaveProviderAutomationDefault?: (
+    mode: ProviderAutomationGlobalDefaultMode,
+  ) => Promise<boolean>;
   /** Persist the per-provider automated invocation policy table. */
   onSaveProviderAutomationPolicies?: (
     policies: ProviderAutomationPolicyTable,
   ) => Promise<boolean>;
-  /** Persist Antigravity's automated-invocation attestation and override state. */
-  onSaveAntigravityCompliance?: (
-    update: AntigravityComplianceUpdate,
-  ) => Promise<boolean>;
-  /** Optional provider-specific automation policy extension slot (used by PWR-271). */
+  /** Optional provider-specific automation policy extension slot. */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
@@ -247,6 +253,7 @@ export function ModelsSettings(props: {
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
+  onAudioTranscriptionApiKeyIdChange?: (apiKeyId: string | null) => Promise<unknown>;
   /** Saves `[models.claude] context_window`; main re-reads Claude's models. */
   onClaudeContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
   /** Persist whether PwrAgent downloads and prefers its own Codex build. */
@@ -816,6 +823,10 @@ export function ModelsSettings(props: {
   const saveDecisionModels = async (settings: DesktopDecisionModelSettings) =>
     await props.onSaveDecisionModels?.(settings);
   const decisionProvider = DECISION_PROVIDER_IDS.find((id) => DECISION_PROVIDER_FOCUS[id] === props.focus);
+  const applySnapshot = (nextSnapshot: DesktopSettingsSnapshot) => {
+    if (props.onApplySnapshot) props.onApplySnapshot(nextSnapshot);
+    else void props.onRefresh();
+  };
   if (decisionProvider) {
     return (
       <DecisionProviderScreen
@@ -824,8 +835,19 @@ export function ModelsSettings(props: {
         desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={saveDecisionModels}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
+      />
+    );
+  }
+
+  if (props.focus === API_KEYS_FOCUS) {
+    return (
+      <ApiKeysScreen
+        snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        onApplySnapshot={applySnapshot}
       />
     );
   }
@@ -834,17 +856,16 @@ export function ModelsSettings(props: {
     return (
       <OpenAIDecisionsScreen
         snapshot={props.snapshot}
+        desktopApi={props.desktopApi}
         saving={props.saving}
         onSave={async (settings) => await props.onSaveOpenAIDecisions?.(settings)}
+        onApplySnapshot={applySnapshot}
         onClearSecret={props.onClearSecret}
-        onReplaceSecret={props.onReplaceSecret}
       />
     );
   }
 
   if (props.focus === AUDIO_TRANSCRIPTION_FOCUS) {
-    const key = props.snapshot.models.audioTranscriptionApiKey
-      ?? { configured: false, source: "unset", writable: false };
     return (
       <SettingsSectionStack paneId="models-audio-transcription" aria-label="Audio transcription settings">
         <SettingsPanelHead
@@ -864,14 +885,20 @@ export function ModelsSettings(props: {
                 onChange={props.onAudioTranscriptionEnabledChange}
               />
             ) : null}
-            <SecretField
+            <ApiKeyPicker
               label="OpenAI project API key"
               sub="Use an OpenAI Platform project key with Realtime API access. Billing is separate from your ChatGPT or Codex subscription."
-              secret="openaiTranscriptionApiKey"
-              state={key}
-              disabled={props.saving || !key.writable}
-              onClearSecret={props.onClearSecret}
-              onReplaceSecret={props.onReplaceSecret}
+              feature="audio_transcription"
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              selectedKeyId={props.snapshot.models.audioTranscriptionApiKeyId}
+              legacyConfigured={Boolean(props.snapshot.apiKeys?.legacySlots.audioTranscription)}
+              disabled={props.saving}
+              onApplySnapshot={applySnapshot}
+              onClearLegacy={() => props.onClearSecret("openaiTranscriptionApiKey")}
+              onSelectKeyId={async (apiKeyId) => {
+                await props.onAudioTranscriptionApiKeyIdChange?.(apiKeyId ?? null);
+              }}
             />
           </div>
         </SettingsSection>
@@ -926,6 +953,7 @@ export function ModelsSettings(props: {
           <ProviderAutomationPolicySettings
             backendId="claude"
             providerLabel="Claude"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
             policies={props.snapshot.models.providerAutomationPolicies ?? {}}
             status={props.snapshot.models.providerAutomationStatus?.claude}
             saving={props.saving}
@@ -996,6 +1024,7 @@ export function ModelsSettings(props: {
           <ProviderAutomationPolicySettings
             backendId="codex"
             providerLabel="Codex"
+            globalDefault={props.snapshot.models.providerAutomationDefault?.value}
             policies={props.snapshot.models.providerAutomationPolicies ?? {}}
             status={props.snapshot.models.providerAutomationStatus?.codex}
             saving={props.saving}
@@ -1011,8 +1040,10 @@ export function ModelsSettings(props: {
             ].join("\n")}
             backends={backends}
             desktopApi={props.desktopApi}
+            snapshot={props.snapshot}
             providers={props.snapshot.models.codex.providers ?? []}
             saving={props.saving}
+            onApplySnapshot={applySnapshot}
             onRefresh={props.onRefresh}
             onRefreshCatalogs={props.desktopApi?.refreshCodexModelProviderCatalogs
               ? async (providerId: string) => {
@@ -1066,7 +1097,6 @@ export function ModelsSettings(props: {
           saving={props.saving}
           snapshot={props.snapshot}
           onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
-          onSaveAntigravityCompliance={props.onSaveAntigravityCompliance}
           renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
@@ -1140,6 +1170,18 @@ export function ModelsSettings(props: {
         onSaveMigrations={props.onSaveProviderThreadMigrations}
         onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
       />
+
+      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
+        <AgentDispatchDefaultsSettings
+          globalDefault={props.snapshot.models.providerAutomationDefault}
+          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+          statuses={props.snapshot.models.providerAutomationStatus}
+          saving={props.saving}
+          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
+          onSavePolicies={props.onSaveProviderAutomationPolicies}
+          onOpenProvider={props.onFocusChange}
+        />
+      ) : null}
 
       <HelperModelSettings
         backends={backends}
@@ -1222,6 +1264,27 @@ export function ModelsSettings(props: {
               ))}
             </ProviderKindGroup>
           ))}
+          {(() => {
+            const summary = apiKeysNavSummary(props.snapshot);
+            const keyCount = props.snapshot.apiKeys?.keys.length ?? 0;
+            return (
+              <ProviderKindGroup kind={PROVIDER_KINDS[3]}>
+                <SettingsIndexRow
+                  name="API Keys"
+                  meta="Named provider keys, expiration tracking, and feature permissions"
+                  chip={
+                    summary.hasWarning
+                      ? summary.chip
+                      : keyCount > 0
+                        ? `${keyCount} ${keyCount === 1 ? "key" : "keys"}`
+                        : summary.chip ?? "None"
+                  }
+                  chipKind={summary.dot === "bad" ? "warn" : keyCount > 0 ? "ok" : "muted"}
+                  onOpen={() => props.onFocusChange?.(API_KEYS_FOCUS)}
+                />
+              </ProviderKindGroup>
+            );
+          })()}
         </div>
       </SettingsSection>
     </SettingsSectionStack>
@@ -1333,8 +1396,7 @@ function ProviderDefaultsStrip(props: {
     : undefined;
   const model = providerDefaults?.model;
   const modelLabel = model
-    ? backend?.launchpadOptions?.models?.find((option) => option.id === model)
-      ?.label ?? model
+    ? findModelOption(backend?.launchpadOptions?.models ?? [], model)?.label ?? model
     : "Catalog default model";
   const effort = model
     ? providerDefaults?.reasoningEffortsByModel?.[model]
@@ -1983,7 +2045,7 @@ function ProviderModelDefaultField(props: {
     useSettingsFieldPending();
   const models = props.backend.launchpadOptions?.models ?? [];
   const selectedModel = props.defaults?.model ?? "";
-  const modelOption = models.find((model) => model.id === selectedModel);
+  const modelOption = findOfferedModelOption(models, selectedModel);
   const reasoningOptions = reasoningOptionsFor(
     modelOption,
     props.backend.launchpadOptions?.reasoningEfforts,

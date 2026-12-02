@@ -176,7 +176,8 @@ async function updateRelativeOrder(
       const saved = store.readSubthreadOrderPeerPins();
       // Resolve and commit without yielding to a newer live cache publication.
       const resolved = peers.summaries.readPinnedThreads(saved.pins);
-      peerPins = { fingerprint: saved.fingerprint, archived: archivedRemoteThreadPinMounts(saved.pins, resolved.archived),
+      peerPins = { fingerprint: saved.fingerprint,
+        archived: archivedRemoteThreadPinMounts(saved.pins, [...resolved.archived, ...(resolved.settled ?? [])]),
         refreshed: resolved.refreshed, acknowledgeArchiveDeletion: resolved.acknowledgeArchiveDeletion };
       for (const thread of resolved.threads) {
         const ref = thread.federation?.ref;

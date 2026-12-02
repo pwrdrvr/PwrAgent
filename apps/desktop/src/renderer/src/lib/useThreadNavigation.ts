@@ -1,4 +1,7 @@
 import {
+  archiveSkippedBusyText,
+  threadArchiveRefusalText,
+  threadSettleRefusal,
   threadSettleRefusalText,
   type SetThreadSettledResponse,
   type SettleDirectoryUnpinnedCandidate,
@@ -25,7 +28,7 @@ import { resolveBackgroundCleanupThread } from "./background-archive-cleanup-thr
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
-import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
+import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
@@ -65,6 +68,7 @@ import {
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../features/navigation/pending-thread-starts";
+import { indexStartingThreadHomes } from "../features/navigation/starting-thread-home";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type {
   AppServerBackendKind,
@@ -807,7 +811,7 @@ function resolveCreateThreadTargetDirectory(args: {
         return {
           directoryKey: threadDirectory.key,
           directoryKind: threadDirectory.kind,
-          directoryLabel: threadDirectory.label,
+          directoryLabel: formatDirectoryDisplayLabel(threadDirectory) ?? threadDirectory.label,
           directoryPath: threadDirectory.path,
           gitStatus: threadDirectory.gitStatus,
         };
@@ -819,7 +823,7 @@ function resolveCreateThreadTargetDirectory(args: {
   return {
     directoryKey: workspaceDirectory?.key ?? ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
     directoryKind: "workspace",
-    directoryLabel: workspaceDirectory?.label ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
+    directoryLabel: formatDirectoryDisplayLabel(workspaceDirectory) ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
     directoryPath: workspaceDirectory?.path,
     gitStatus: workspaceDirectory?.gitStatus,
   };
@@ -2328,6 +2332,16 @@ function applyThreadRewindUpdate(
   return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
 }
 
+function loadedThreadIdentityKeys(backend: AppServerBackendKind, threadId: string, federationTarget?: FederationTarget) {
+  // Local rows can have either an ordinary identity or an explicit local target.
+  return federationTarget?.scope === "remote"
+    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
+    : [
+        buildThreadIdentityKey(backend, threadId),
+        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
+      ];
+}
+
 function applyThreadStatusUpdate(
   snapshot: NavigationLoadedRows | undefined,
   params: {
@@ -2337,35 +2351,15 @@ function applyThreadStatusUpdate(
     threadStatus: AppServerThreadStatus;
   }
 ): NavigationLoadedRows | undefined {
-  if (!snapshot) {
-    return snapshot;
+  if (!snapshot) return snapshot;
+  let threadRows: Map<string, NavigationPresentedThread> | undefined;
+  for (const key of loadedThreadIdentityKeys(params.backend, params.threadId, params.federationTarget)) {
+    const row = snapshot.threadRows.get(key);
+    if (!row || row.threadStatus === params.threadStatus) continue;
+    threadRows ??= new Map(snapshot.threadRows);
+    threadRows.set(key, { ...row, threadStatus: params.threadStatus });
   }
-
-  let changed = false;
-  const threads = loadedThreadRows(snapshot).map((thread) => {
-    if (thread.source !== params.backend || thread.id !== params.threadId) {
-      return thread;
-    }
-    if (
-      !federationTargetsEqual(
-        thread.federation?.ref.target,
-        params.federationTarget,
-      )
-    ) {
-      return thread;
-    }
-    if (thread.threadStatus === params.threadStatus) {
-      return thread;
-    }
-
-    changed = true;
-    return {
-      ...thread,
-      threadStatus: params.threadStatus,
-    };
-  });
-
-  return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
+  return threadRows ? { ...snapshot, threadRows } : snapshot;
 }
 
 function applyThreadPullRequestsUpdate(
@@ -2687,15 +2681,8 @@ function applyThreadCodexEnvironmentUpdate(
   }
 
   const { backend, federationTarget, threadId, codexEnvironmentRuntime } = params;
-  // Local rows can have either an ordinary identity or an explicit local target.
-  const keys = federationTarget?.scope === "remote"
-    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
-    : [
-        buildThreadIdentityKey(backend, threadId),
-        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
-      ];
   let threadRows: Map<string, NavigationPresentedThread> | undefined;
-  for (const key of keys) {
+  for (const key of loadedThreadIdentityKeys(backend, threadId, federationTarget)) {
     const row = snapshot.threadRows.get(key);
     if (!row || row.codexEnvironmentRuntime === codexEnvironmentRuntime
       || row.source !== backend || row.id !== threadId || !federationTargetsEqual(row.federation?.ref.target, federationTarget)) continue;
@@ -3238,12 +3225,16 @@ export type PendingLaunchpadCreation = {
   submittedAt: number;
   target?: FederationTarget;
   startup?: LaunchpadCreationStatus;
+  /** This machine's clock minus the owner's, measured when `startup` arrived. */
+  ownerClockOffsetMs?: number;
   cancelling?: boolean;
   cancelError?: string;
   connectionLost?: boolean;
   onCancel?: () => void;
   federatedSession?: FederatedLaunchpadSession;
   setupProgress?: LaunchpadEnvironmentSetupProgress;
+  /** An owner-reported start's steps. A launchpad's own are in `startup`. */
+  stages?: ThreadStartupStage[];
   selectionKey: string;
   directoryKey: string;
   directoryLabel: string;
@@ -3767,7 +3758,7 @@ export function useThreadNavigation(
     thread: NavigationThreadSummary,
     settled: boolean,
     options?: { keepError?: boolean },
-  ) => Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined>;
+  ) => Promise<SetThreadSettledResponse | undefined>;
   /**
    * Snooze or unsnooze a thread on its owner. Passing `null` clears the snooze.
    * Snooze keeps the thread's pin and restores its pinned slot on wake.
@@ -4711,14 +4702,30 @@ export function useThreadNavigation(
 
   useLayoutEffect(() => {
     const ownerKeys = new Map<string, string>();
-    for (const { start, ended, createdThreadId } of pendingThreadStarts) {
-      if (ended && createdThreadId) ownerKeys.set(start.startId, buildThreadIdentityKey(start.backend, createdThreadId));
+    const parentKeysByThreadKey = new Map<string, string>();
+    const directoryKeysByThreadKey = new Map<string, string>();
+    const resolveDirectoryHome = indexStartingThreadHomes(boundedNavigation.directories, rendererFederationTarget);
+    for (const row of pendingThreadStartRowList) {
+      if (row.awaitingCollection && row.threadKey) {
+        ownerKeys.set(row.operationId, row.threadKey);
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
+      }
+    }
+    for (const row of landingLaunchpadRows) {
+      if (row.threadKey) {
+        if (row.parentThreadKey) parentKeysByThreadKey.set(row.threadKey, row.parentThreadKey);
+        const home = resolveDirectoryHome(row) ?? (row.directoryKey || undefined);
+        if (home) directoryKeysByThreadKey.set(row.threadKey, home);
+      }
     }
     if (!ownerKeys.size && !landingLaunchpadRows.length) return;
     const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
     const admitted = settledStartingThreadKeys(keys, {
       browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
       resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
+      parentKeysByThreadKey, directoryKeysByThreadKey, localInstanceId: localFederationInstanceId,
     });
     if (admitted.size === 0) return;
     const retired = retiredPendingThreadStartIdsRef.current;
@@ -4729,7 +4736,7 @@ export function useThreadNavigation(
     if (landingLaunchpadRows.length) {
       setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
     }
-  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.directories, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStartRowList, rendererFederationTarget, shownBrowseMode, state.rows?.threadRows]);
 
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
@@ -6108,11 +6115,6 @@ export function useThreadNavigation(
           agentEventThreadIdentityKey(event, threadId)
         );
         deferredArchiveRemovalsRef.current.delete(agentEventThreadIdentityKey(event, threadId));
-        scheduleEventRefresh();
-        return;
-      }
-
-      if (method === "thread/started") {
         scheduleEventRefresh();
         return;
       }
@@ -8938,6 +8940,9 @@ export function useThreadNavigation(
         });
         const notice = formatArchiveCleanupNotice(response.cleanup ?? []);
         if (notice) setArchiveThreadNotice(notice);
+        if (response.skippedBusy) {
+          failures.push(`${directoryKey.replace(/^directory:/, "")}: ${archiveSkippedBusyText(response.skippedBusy)}`);
+        }
         if (!directoryKey.startsWith("directory:") || response.registrationRetained) continue;
         updateRemovedDirectoryKey(directoryKey, true);
         setLocalLaunchpads((current) => {
@@ -9219,6 +9224,7 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.observedAt !== undefined ? { ownerClockOffsetMs: Date.now() - startup.observedAt } : {}),
               ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
                 startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
               ) } : {}),
@@ -9759,6 +9765,14 @@ export function useThreadNavigation(
           ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
         return [];
       }
+      // A working thread stays, and the notice says why; the owner checks
+      // again, since this row can lag its work.
+      const refusal = threadSettleRefusal(thread);
+      if (refusal) {
+        setArchiveThreadError({ message: threadArchiveRefusalText(refusal),
+          ...threadActionErrorContext(thread, thread.federation?.ref.target ?? readRendererFederationTarget()) });
+        return [];
+      }
 
       const threadKey = threadSummaryIdentityKey(thread);
       let targetThreads: readonly NavigationArchiveMember[];
@@ -9884,6 +9898,11 @@ export function useThreadNavigation(
             // No archive started, so no completion will ever claim the context.
             archiveCleanupContexts.current.delete(cleanupContextKey);
             throw error;
+          }
+          // The owner holds a working thread back; nothing was archived.
+          if (response.refusal) {
+            archiveCleanupContexts.current.delete(cleanupContextKey);
+            throw new Error(threadArchiveRefusalText(response.refusal));
           }
           if (!response.cleanupPending) archiveCleanupContexts.current.delete(cleanupContextKey);
           presentArchiveCleanup(response.cleanup, context, {
@@ -11026,9 +11045,10 @@ export function useThreadNavigation(
       thread: NavigationThreadSummary,
       settled: boolean,
       options?: { keepError?: boolean },
-    ): Promise<(SetThreadSettledResponse & { viewerPinCleared?: true }) | undefined> => {
+    ): Promise<SetThreadSettledResponse | undefined> => {
       if (!setThreadSettledRequest) return undefined;
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
+      const captureViewerMount = settled && !readRendererFederationTarget() && Boolean(thread.federation);
       if (!options?.keepError) publishThreadActionError("settle-thread");
       try {
         const response = await setThreadSettledRequest({
@@ -11037,33 +11057,30 @@ export function useThreadNavigation(
           settled,
           ...(settled && thread.updatedAt !== undefined ? { seenUpdatedAt: thread.updatedAt } : {}),
           ...(federationTarget ? { federationTarget } : {}),
+          ...(captureViewerMount ? { captureViewerMount: true } : {}),
         });
         // The owner checks the whole tray, which this window may not have
         // loaded, so a refusal the menu could not foresee still says why.
-        let viewerPinCleared: true | undefined;
         if (response.refusal) {
           publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
-        } else if (settled && response.settledAt !== undefined
-          && thread.federation && !readRendererFederationTarget()
-          && thread.pinnedRank && setRemoteThreadLocalPinRequest) {
-          // The peer accepted Settle. Only now clear this window's own pin.
+        } else if (captureViewerMount && response.settledAt !== undefined
+          && response.viewerMount === undefined && thread.federation?.ref && removeRemoteThreadPinRequest) {
+          // Settle retires remote mounts like archive does. Remove the local
+          // mount if the bridge did not already capture and remove it.
           try {
-            const cleared = await setRemoteThreadLocalPinRequest({
-              ref: thread.federation.ref, pinned: false, expectedPinnedRank: thread.pinnedRank,
-            });
-            if (cleared.applied === true) viewerPinCleared = true;
+            await removeRemoteThreadPinRequest({ ref: thread.federation.ref });
           } catch (error) {
             publishThreadActionError("settle-thread", error);
           }
         }
         invalidateNavigation();
-        return viewerPinCleared ? { ...response, viewerPinCleared } : response;
+        return response;
       } catch (error) {
         publishThreadActionError("settle-thread", error);
         return undefined;
       }
     },
-    [invalidateNavigation, publishThreadActionError, setRemoteThreadLocalPinRequest, setThreadSettledRequest],
+    [invalidateNavigation, publishThreadActionError, removeRemoteThreadPinRequest, setThreadSettledRequest],
   );
 
   const setThreadSnooze = useCallback(

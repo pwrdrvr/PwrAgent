@@ -224,8 +224,8 @@ import {
   isCodexReviewPromptText,
   isPwrAgentInlineReviewPrompt,
   normalizeReviewDisplayText,
-  normalizeReviewOutputRecord,
 } from "@pwragent/shared/review-command";
+import { normalizeReviewOutputRecord, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
 import {
   extractCodexBrowserUseDetail,
   formatCodexBrowserUseDetailLabel,
@@ -281,6 +281,7 @@ const CODEX_APP_SERVER_EXITED_MID_TURN =
 const DEFAULT_MCP_INVENTORY_TIMEOUT_MS = 120_000;
 const DEFAULT_FULL_MCP_INVENTORY_TIMEOUT_MS = 420_000;
 const ARCHIVED_THREAD_METADATA_REFRESH_INTERVAL_MS = 60_000;
+const MAX_ARCHIVED_METADATA_RETRY_FILTERS = 64;
 const DEFAULT_CODEX_COLLABORATION_MODEL = "gpt-5.5";
 
 const DEFAULT_CODEX_THREAD_TITLE_TIMEOUT_MS = 20_000;
@@ -1172,6 +1173,7 @@ function readMcpServerInventoryPage(value: unknown): {
 }
 
 function readMcpAuthStatus(value: unknown): CodexMcpServerSummary["authStatus"] {
+  if (value === "not_logged_in") return "notLoggedIn";
   if (
     value === "unknown"
     || value === "unsupported"
@@ -1238,6 +1240,7 @@ function readMcpServerStatusPage(
     }
     return {
       name,
+      ...(typeof server?.environmentId === "string" || server?.environmentId === null ? { environmentId: server.environmentId } : {}),
       authStatus: readMcpAuthStatus(server?.authStatus),
       tools: Object.keys(tools).sort((left, right) => left.localeCompare(right)),
       ...(detail === "full"
@@ -1621,6 +1624,9 @@ function normalizeFailedTurnCompletedNotification(
   );
   const durationMs = pickFiniteNumber(turn, ["durationMs", "duration_ms"]);
 
+  const rawCodexErrorInfo = turnError?.codexErrorInfo;
+  const sanitizedCodexErrorInfo = sanitizeCodexErrorInfoForTurnFailure(rawCodexErrorInfo);
+
   return {
     method: "turn/failed",
     params: {
@@ -1636,12 +1642,38 @@ function normalizeFailedTurnCompletedNotification(
         ...(durationMs !== undefined ? { durationMs } : {}),
         error: {
           message,
+          ...(sanitizedCodexErrorInfo !== undefined ? { codexErrorInfo: sanitizedCodexErrorInfo } : {}),
           ...(recovery ? { recovery } : {}),
           ...(block ? { block } : {}),
         },
       },
     },
   };
+}
+
+function sanitizeCodexErrorInfoForTurnFailure(value: unknown): unknown {
+  if (typeof value === "string" && value.trim()) {
+    return value.trim();
+  }
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const key of [
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+    "activeTurnNotSteerable",
+    "contentFilter",
+  ] as const) {
+    if (!(key in record)) continue;
+    const inner = asRecord(record[key]);
+    const status = inner && typeof inner.httpStatusCode === "number" && Number.isFinite(inner.httpStatusCode)
+      ? inner.httpStatusCode
+      : null;
+    result[key] = inner ? { httpStatusCode: status } : {};
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 /**
@@ -2742,9 +2774,9 @@ function collectReviewSuppressionTexts(value: unknown): Set<string> {
       }
     }
 
-    const reviewOutput = normalizeReviewOutput(record);
-    if (reviewOutput?.overall_explanation) {
-      output.add(normalizeSuppressionText(reviewOutput.overall_explanation));
+    const report = normalizeReviewOutputRecord(reviewOutputFromItem(record));
+    if (report?.overall_explanation) {
+      output.add(normalizeSuppressionText(report.overall_explanation));
     }
     const reviewEvent = normalizeReviewEventItem(record);
     if (reviewEvent?.event === "exitedreviewmode") {
@@ -3668,11 +3700,8 @@ function extractReviewEntryFromItem(
   const createdAt =
     timestamps.itemCreatedAt ??
     (event === "exitedreviewmode" ? turn?.completedAt : timestamps.turnCreatedAt);
-  const reviewOutput = normalizeReviewOutput(reviewItem);
-  const review =
-    pickRawString(reviewItem, ["review", "text"]) ??
-    (event === "exitedreviewmode" ? reviewOutput?.overall_explanation : undefined) ??
-    "";
+  const text = pickRawString(reviewItem, ["review", "text"]) ?? "";
+  const fields = reviewFieldsFromItem(reviewItem, text);
 
   return {
     type: "review",
@@ -3680,14 +3709,13 @@ function extractReviewEntryFromItem(
       pickString(parent, ["id", "itemId", "item_id"]) ??
       pickString(reviewItem, ["id", "itemId", "item_id"]) ??
       `review-${event}`,
-    review,
+    ...fields,
     displayText:
       event === "enteredreviewmode"
         ? reviewDisplayText(reviewItem) || "Code review started"
         : undefined,
     ...(createdAt ? { createdAt } : {}),
     ...(turn ? { turn } : {}),
-    ...(reviewOutput ? { output: reviewOutput } : {}),
   };
 }
 
@@ -3724,18 +3752,6 @@ function normalizeReviewEventItem(
   }
 
   return undefined;
-}
-
-function normalizeReviewOutput(
-  item: Record<string, unknown>
-): AppServerThreadReviewEntry["output"] | undefined {
-  const data = asRecord(item.data);
-  const reviewOutput =
-    asRecord(data?.reviewOutput) ??
-    asRecord(data?.review_output) ??
-    asRecord(item.reviewOutput) ??
-    asRecord(item.review_output);
-  return normalizeReviewOutputRecord(reviewOutput);
 }
 
 function reviewDisplayText(item: Record<string, unknown>): string | undefined {
@@ -8372,13 +8388,15 @@ async function requestWithFallbacks(params: {
   timeoutMs: number;
   deadlineAt?: number;
   listingPage?: number;
-  onFallback?: () => void;
+  checkpoint?: (payload?: unknown) => void;
+  onFallback?: (payload: unknown) => void;
 }): Promise<unknown> {
   let lastError: unknown;
   let attempt = 0;
 
   for (const method of params.methods) {
     for (const payload of params.payloads) {
+      params.checkpoint?.(payload);
       const timeoutMs = params.deadlineAt === undefined
         ? params.timeoutMs
         : Math.min(params.timeoutMs, params.deadlineAt - Date.now());
@@ -8390,7 +8408,7 @@ async function requestWithFallbacks(params: {
           ? params.listingDiagnostics?.trace("provider-rpc", { caller: params.diagnostics?.callerReason, page: params.listingPage, attempt,
             ...(attempt > 1 ? { reason: "provider-fallback" } : {}) }, request) ?? request()
           : request());
-        if (attempt > 1) params.onFallback?.();
+        if (attempt > 1) params.onFallback?.(payload);
         return result;
       } catch (error) {
         lastError = error;
@@ -8405,7 +8423,15 @@ async function requestWithFallbacks(params: {
 }
 
 type ThreadPageWalk<T> = { threads: T[]; cursorExhausted: boolean };
-type RawThreadInventory = ThreadPageWalk<RawCodexThreadSummary> & { exactCursorExhaustion: boolean };
+type RawThreadInventory = ThreadPageWalk<RawCodexThreadSummary> & {
+  exactCursorExhaustion: boolean;
+  completeArchiveMetadata: boolean;
+};
+
+function matchesArchiveMetadataScope(payload: unknown, filter?: string): boolean {
+  const params = asRecord(payload);
+  return params?.archived === true && params.searchTerm === (filter?.trim() || undefined);
+}
 
 async function requestThreadListPages(params: {
   listingDiagnostics: CodexListingDiagnostics;
@@ -8422,6 +8448,7 @@ async function requestThreadListPages(params: {
   deadlineAt?: number;
   sourceKinds?: CodexThreadListParams["sourceKinds"];
   ancestorThreadId?: string;
+  checkpoint?: (payload?: unknown) => void;
 }): Promise<RawThreadInventory> {
   const pages: RawCodexThreadSummary[] = [];
   const seenCursors = new Set<string>();
@@ -8433,7 +8460,11 @@ async function requestThreadListPages(params: {
   let rawThreadCount = 0;
   let terminalReason: "max-pages" | "no-next-cursor" | "repeated-cursor" | undefined;
   let exactCursorChain = true;
-  const onFallback = () => { exactCursorChain = false; };
+  let archiveScope = params.archived === true;
+  const onFallback = (payload: unknown) => {
+    exactCursorChain = false;
+    archiveScope &&= matchesArchiveMetadataScope(payload, params.filter);
+  };
   let cursor: string | undefined;
   const requestedLimit = params.limit ?? 50;
   const maxPagesLimit =
@@ -8459,7 +8490,9 @@ async function requestThreadListPages(params: {
       listingPage: pageCount + 1,
       listingDiagnostics: params.listingDiagnostics,
       onFallback,
+      checkpoint: params.checkpoint,
     });
+    params.checkpoint?.();
     const page = extractThreadListPage(result, params.textCache);
     pages.push(...page.threads);
     pageCount += 1;
@@ -8509,7 +8542,8 @@ async function requestThreadListPages(params: {
   });
 
   const cursorExhausted = terminalReason === "no-next-cursor";
-  return { threads: mergedThreads, cursorExhausted, exactCursorExhaustion: cursorExhausted && exactCursorChain };
+  return { threads: mergedThreads, cursorExhausted, exactCursorExhaustion: cursorExhausted && exactCursorChain,
+    completeArchiveMetadata: cursorExhausted && archiveScope };
 }
 
 /**
@@ -8630,6 +8664,7 @@ export class CodexAppServerClient {
     { generation: number; pending: Promise<void> }
   >();
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
+  private readonly archivedMetadataFailures = new Map<string, number>();
   private initialized = false;
   private tokenMiserActivationNegotiated = false;
   private initializationPromise: Promise<void> | null = null;
@@ -8659,7 +8694,7 @@ export class CodexAppServerClient {
   >();
   private readonly threadListTextCache = new ThreadListTextCache();
   private readonly pendingThreadListings = new Map<string, Promise<ThreadPageWalk<AppServerThreadSummary>>>();
-  private readonly pendingThreadInventories = new Map<string, Promise<RawThreadInventory>>();
+  private readonly pendingThreadInventories = new Map<string, { result: Promise<RawThreadInventory>; inventoryReader: boolean }>();
   private activeThreadListingGeneration = 0;
   private archivedThreadListingGeneration = 0;
   private readonly threadListingInvalidations = new WeakSet<AppServerNotification>();
@@ -10760,7 +10795,7 @@ export class CodexAppServerClient {
    * notification on this connection. Existing readers keep their ownership;
    * callers after the fence cannot join the affected inventory's pre-mutation read.
    */
-  invalidateThreadListings(notification?: AppServerNotification): void {
+  invalidateThreadListings(notification?: AppServerNotification, scope: "active" | "all" = "all"): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
       this.threadListingInvalidations.add(notification);
@@ -10771,6 +10806,7 @@ export class CodexAppServerClient {
     if (notification && ["navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered", "thread/subAgents/updated"].includes(notification.method)) return;
     this.activeThreadListingGeneration += 1;
+    if (scope === "active") return;
     // Starting a new thread, turns, status and viewer overlays leave archived
     // inventory alone. Archive/restore/delete still fence both inventories.
     // Keep its in-flight owner joinable while active navigation advances.
@@ -10781,6 +10817,8 @@ export class CodexAppServerClient {
       // A pre-mutation observation can neither decorate active rows nor
       // satisfy freshness after the archive generation advances.
       this.archivedThreadMetadataByFilter.clear();
+      this.archivedThreadMetadataScheduledByFilter.clear();
+      this.archivedMetadataFailures.clear();
     }
   }
 
@@ -10793,6 +10831,8 @@ export class CodexAppServerClient {
     maxPages?: number;
     requireComplete?: boolean;
     skipArchivedMetadataRefresh?: boolean;
+    /** Consume already-observed display metadata without starting a sidecar walk. */
+    cacheOnlyArchivedMetadata?: boolean;
     deadlineAt?: number;
   }, diagnostics?: JsonRpcObserverDiagnostics, onIncompletePageWalk?: () => void): Promise<AppServerThreadSummary[]> {
     await this.ensureInitialized();
@@ -10806,6 +10846,7 @@ export class CodexAppServerClient {
       params?.revalidateDirectories === true,
       params?.filter?.trim() || "", params?.limit, params?.maxPages,
       params?.skipArchivedMetadataRefresh === true, params?.deadlineAt,
+      params?.cacheOnlyArchivedMetadata === true,
       params?.requireComplete === true,
     ]);
     const existing = this.pendingThreadListings.get(key);
@@ -10829,6 +10870,7 @@ export class CodexAppServerClient {
   private async readThreadInventory(
     params: Parameters<CodexAppServerClient["listThreads"]>[0],
     diagnostics?: JsonRpcObserverDiagnostics,
+    displayGeneration?: number,
   ): Promise<RawThreadInventory> {
     // Directory enrichment and archived metadata merging happen after the
     // physical page walk. Different consumers can share that walk without
@@ -10838,30 +10880,42 @@ export class CodexAppServerClient {
       params?.archived === true, params?.filter?.trim() || "", params?.limit,
       params?.maxPages, params?.deadlineAt, params?.requireComplete === true,
     ]);
-    let pending = this.pendingThreadInventories.get(key);
-    const shared = pending !== undefined;
-    if (!pending) {
-      pending = requestThreadListPages({
-        listingDiagnostics: this.host.listingDiagnostics,
-        logger: this.host.logger,
-        textCache: this.threadListTextCache,
-        archived: params?.archived === true,
-        client: this.connection,
-        diagnostics,
-        filter: params?.filter,
-        limit: params?.limit,
-        maxPages: params?.maxPages,
-        requireComplete: params?.requireComplete,
-        requestTimeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-        deadlineAt: params?.deadlineAt,
-      });
-      this.pendingThreadInventories.set(key, pending);
+    const shared = this.pendingThreadInventories.get(key);
+    if (shared) {
+      if (displayGeneration === undefined) shared.inventoryReader = true;
+      return structuredClone(await shared.result);
     }
+    // A superseded display has no use for further pages. An explicit
+    // inventory reader that joined this generation still owns the full walk.
+    const checkpoint = displayGeneration === undefined ? undefined : (payload?: unknown) => {
+      if (this.pendingThreadInventories.get(key)?.inventoryReader) return;
+      if (displayGeneration !== this.archivedThreadListingGeneration) {
+        throw new Error("Archive display observation was superseded.");
+      }
+      if (payload && !matchesArchiveMetadataScope(payload, params?.filter)) {
+        throw new Error("Thread listing fallback does not select the requested archive.");
+      }
+    };
+    const result = requestThreadListPages({
+      listingDiagnostics: this.host.listingDiagnostics,
+      logger: this.host.logger,
+      textCache: this.threadListTextCache,
+      archived: params?.archived === true,
+      client: this.connection,
+      diagnostics,
+      checkpoint,
+      filter: params?.filter,
+      limit: params?.limit,
+      maxPages: params?.maxPages,
+      requireComplete: params?.requireComplete,
+      requestTimeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      deadlineAt: params?.deadlineAt,
+    });
+    this.pendingThreadInventories.set(key, { result, inventoryReader: displayGeneration === undefined });
     try {
-      const rows = await pending;
-      return shared ? structuredClone(rows) : rows;
+      return await result;
     } finally {
-      if (this.pendingThreadInventories.get(key) === pending) this.pendingThreadInventories.delete(key);
+      this.pendingThreadInventories.delete(key);
     }
   }
 
@@ -10882,11 +10936,13 @@ export class CodexAppServerClient {
       && params.deadlineAt === undefined && !params.requireComplete && !this.isArchivedThreadMetadataFresh(cached?.refreshedAt)) {
       this.rememberArchivedThreadMetadata(cacheKey, generation, visible);
     }
-    const refreshMetadata = !params?.archived && !params?.skipArchivedMetadataRefresh;
-    const threads = refreshMetadata && cached
+    const useArchivedMetadata = !params?.archived && !params?.skipArchivedMetadataRefresh;
+    const threads = useArchivedMetadata && cached
       ? mergeArchivedThreadMetadata({ activeThreads: visible, archivedById: cached.rows })
       : visible;
-    if (refreshMetadata) this.scheduleArchivedThreadMetadataRefresh(params?.filter, diagnostics);
+    if (useArchivedMetadata && !params?.cacheOnlyArchivedMetadata && generation === this.archivedThreadListingGeneration) {
+      this.scheduleArchivedThreadMetadataRefresh(params?.filter, diagnostics);
+    }
     return {
       threads: await this.enrichThreads(threads, {
         enrichDirectories: params?.enrichDirectories ?? true,
@@ -11011,40 +11067,53 @@ export class CodexAppServerClient {
 
   private rememberArchivedThreadMetadata(cacheKey: string, generation: number, threads: RawCodexThreadSummary[]): void {
     if (generation === this.archivedThreadListingGeneration) {
+      this.archivedMetadataFailures.delete(cacheKey);
       this.archivedThreadMetadataByFilter.set(cacheKey, {
         refreshedAt: Date.now(), rows: new Map(threads.map((thread) => [thread.id, thread])),
       });
     }
   }
 
-  private scheduleArchivedThreadMetadataRefresh(
+  /** A pending walk, fresh result, or failed attempt still in its retry window. */
+  shouldDeferArchivedThreadMetadataRefresh(filter?: string): boolean {
+    const key = buildThreadMetadataCacheKey(filter);
+    return this.archivedThreadMetadataScheduledByFilter.has(key)
+      || this.archivedThreadMetadataInFlightByFilter.get(key)?.generation === this.archivedThreadListingGeneration
+      || this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(key)?.refreshedAt)
+      || this.isArchivedThreadMetadataFresh(this.archivedMetadataFailures.get(key));
+  }
+
+  /** Request display metadata for an active observation the caller already has. */
+  scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
-  ): void {
+  ): boolean {
+    if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
+    if (this.shouldDeferArchivedThreadMetadataRefresh(filter)) return true;
     const cacheKey = buildThreadMetadataCacheKey(filter);
-    if (
-      this.archivedThreadMetadataScheduledByFilter.has(cacheKey) ||
-      this.archivedThreadMetadataInFlightByFilter.get(cacheKey)?.generation === this.archivedThreadListingGeneration ||
-      this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)
-    ) {
-      return;
-    }
 
     // Reserve the filter before yielding to the timer. Otherwise several
     // active listings can queue callbacks that start sequential full archive
     // walks after the first callback's page sequence has already settled.
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
+    const serverGeneration = this.serverGeneration;
+    const generation = this.archivedThreadListingGeneration;
     setTimeout(() => {
+      // A new display may already hold the reservation after an archive mutation.
+      if (generation !== this.archivedThreadListingGeneration) return;
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
+      if (serverGeneration !== this.serverGeneration || !this.initialized || this.pendingCloses > 0 || this.retired) return;
       if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
       void withCodexRequestActivity({ countsAsActivity: false }, () =>
         this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
+        if (generation !== this.archivedThreadListingGeneration) return;
         this.host.logger.warn("archived thread metadata refresh failed", {
           error: error instanceof Error ? error.message : String(error),
           filter: filter?.trim() || null,
         });
       });
     }, 0);
+    return true;
   }
 
   private async refreshArchivedThreadMetadata(
@@ -11060,17 +11129,26 @@ export class CodexAppServerClient {
 
     // Messaging's archive-membership reconciliation can join these exact
     // provider pages. It still owns its independent cleanup admission fence.
-    const pending = this.readThreadInventory({ archived: true, filter },
-      diagnostics
-        ? {
-            ...diagnostics,
-            callerReason: `${diagnostics.callerReason ?? "thread-list"}:archived-metadata`,
-          }
-        : undefined)
-      .then(({ threads }) => {
-        this.rememberArchivedThreadMetadata(cacheKey, generation, filterVisibleCodexThreads(threads));
+    const archiveDiagnostics = diagnostics && {
+      ...diagnostics, callerReason: `${diagnostics.callerReason ?? "thread-list"}:archived-metadata`,
+    };
+    const pending = this.readThreadInventory({ archived: true, filter }, archiveDiagnostics, generation)
+      .then(({ threads, completeArchiveMetadata }) => {
+        if (completeArchiveMetadata && generation === this.archivedThreadListingGeneration) {
+          this.rememberArchivedThreadMetadata(cacheKey, generation, filterVisibleCodexThreads(threads));
+        }
       })
       .finally(() => {
+        // Keep the last successful rows. Repeated displays of an unavailable
+        // archive retry at the normal refresh cadence, including on a cached index.
+        if (generation === this.archivedThreadListingGeneration
+          && !this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) {
+          this.archivedMetadataFailures.delete(cacheKey);
+          if (this.archivedMetadataFailures.size >= MAX_ARCHIVED_METADATA_RETRY_FILTERS) {
+            this.archivedMetadataFailures.delete(this.archivedMetadataFailures.keys().next().value!);
+          }
+          this.archivedMetadataFailures.set(cacheKey, Date.now());
+        }
         if (this.archivedThreadMetadataInFlightByFilter.get(cacheKey)?.pending === pending) {
           this.archivedThreadMetadataInFlightByFilter.delete(cacheKey);
         }
@@ -11378,8 +11456,16 @@ export class CodexAppServerClient {
         }
       } while (cursor);
 
+      const names = new Set<string>();
+      const ambiguous = new Set<string>();
+      for (const server of servers) {
+        if (names.has(server.name)) ambiguous.add(server.name);
+        names.add(server.name);
+      }
       return servers
         .map((server) => {
+          // Without an environment selector the login RPC resolves by name.
+          if (server.environmentId === null && ambiguous.has(server.name)) delete server.environmentId;
           const startup = this.mcpStartupStatusByContext
             .get(contextKey)
             ?.get(server.name);
@@ -11403,7 +11489,9 @@ export class CodexAppServerClient {
       if (!isThreadNotFoundError(error)) {
         throw error;
       }
-      return await listPages();
+      // A profile inventory is useful to display, but cannot identify the
+      // registration of a missing thread for a scoped login.
+      return (await listPages()).map(({ environmentId: _scope, ...server }) => server);
     }
   }
 
@@ -11420,7 +11508,9 @@ export class CodexAppServerClient {
 
   async startMcpServerOAuthLogin(params: {
     name: string;
-  }): Promise<{ authorizationUrl: string }> {
+    threadId?: string;
+    environmentId?: string | null;
+  }): Promise<{ authorizationUrl: string; loginId?: string }> {
     if (!params.name.trim()) {
       throw new Error("MCP server name is required");
     }
@@ -11428,14 +11518,15 @@ export class CodexAppServerClient {
     const result = await requestWithFallbacks({
       client: this.connection,
       methods: ["mcpServer/oauth/login"],
-      payloads: [{ name: params.name, timeoutSecs: 120 }],
+      payloads: [{ ...params, timeoutSecs: 120 }],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     });
     const authorizationUrl = readStringFromRecord(result, "authorizationUrl");
     if (!authorizationUrl) {
       throw new Error("codex_mcp_oauth_login_missing_authorization_url");
     }
-    return { authorizationUrl };
+    const loginId = readStringFromRecord(result, "loginId");
+    return { authorizationUrl, ...(loginId ? { loginId } : {}) };
   }
 
   async removeMcpServer(params: { name: string }): Promise<void> {

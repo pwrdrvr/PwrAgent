@@ -2,6 +2,8 @@ import type { AppServerBackendKind, ThreadExecutionMode } from "./normalized-app
 import type { FederationTarget } from "./federation";
 import type { DesktopProviderModelDefaults } from "./settings";
 
+export type AntigravityQuotaPool = "gemini" | "claude-gpt";
+
 export type BackendSourceKind = "builtin" | "acp";
 
 export type BackendAcpDistributionKind = "npx" | "uvx" | "binary" | "local";
@@ -257,6 +259,11 @@ export type BackendModelOption = {
   /** Discovered serving capacity, separate from a provider's execution cap. */
   contextWindow?: number;
   current?: boolean;
+  /**
+   * Of a Claude model's paired `X[200k]` and `X[1m]` rows, the one the
+   * Default context window runs, which a saved bare `X` therefore selects.
+   */
+  defaultContextVariant?: boolean;
   /** Older or secondary catalog models shown in the Other Models submenu. */
   other?: boolean;
   defaultReasoningEffort?: string;
@@ -425,6 +432,8 @@ export type BackendSummary = {
   rateLimitsAccountKey?: string;
   /** Epoch milliseconds when the owning provider account can dispatch again. */
   quotaHeldUntil?: number;
+  /** Effective AGY deadlines, including any account-wide hold. An absent pool in this map is available. */
+  quotaHeldUntilByPool?: Partial<Record<AntigravityQuotaPool, number>>;
   serverName?: string;
   serverVersion?: string;
   methods: string[];

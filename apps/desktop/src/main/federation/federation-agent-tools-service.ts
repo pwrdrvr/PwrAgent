@@ -63,6 +63,7 @@ import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contra
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
@@ -703,7 +704,7 @@ async function createInstanceThread(
     if (reference.id && reference.id !== args.model) {
       args = { ...args, model: reference.id };
     }
-    modelOption = options.find((option) => option.id === args.model);
+    modelOption = findOfferedModelOption(options, args.model);
   }
   if (args.tokenMiserEnabled !== undefined && projectBackend !== "codex") {
     return failure(

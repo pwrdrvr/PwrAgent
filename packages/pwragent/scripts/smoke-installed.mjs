@@ -59,7 +59,7 @@ await new Promise(resolve => terminal.onExit(event => { assert.equal(event.exitC
 // workers and fail-closed bridge/hook, not just the owner's exported API.
 async function workerReply(name, request, accepts = () => true) {
   const child = fork(path.join(installedRoot, "dist", name), [], {
-    cwd: temporary, env: { ...env, CLAUDE_CONFIG_DIR: directory(`claude-${name}`) }, execArgv: [], silent: true,
+    cwd: temporary, env: { ...env, CLAUDE_CONFIG_DIR: fs.mkdtempSync(path.join(temporary, "claude-worker-")) }, execArgv: [], silent: true,
   });
   const done = once(child, "exit");
   let errors = "";
@@ -78,6 +78,25 @@ const maintenance = await workerReply("storage-maintenance-worker.js", {
   dbPath: path.join(temporary, "worker.db"), historyEnabled: false, archived: [], active: [],
 }, message => ["complete", "deferred", "error"].includes(message.phase));
 assert.equal(maintenance.phase, "complete");
+const rolloutRoot = directory("acp-rollouts");
+const rolloutFile = path.join(rolloutRoot, "acp_antigravity", "fixture", "rollout.jsonl");
+fs.mkdirSync(path.dirname(rolloutFile), { recursive: true });
+const sharedLines = "unchanged\n".repeat(100);
+fs.writeFileSync(rolloutFile, JSON.stringify({ type: "update", receivedAt: 1, update: {
+  sessionUpdate: "tool_call", content: [{
+    type: "diff", path: "edit.txt", oldText: sharedLines + "before\n", newText: sharedLines + "after\n",
+  }],
+} }) + "\n");
+const rolloutMaintenance = await workerReply("storage-maintenance-worker.js", {
+  dbPath: path.join(temporary, "rollout-worker.db"), database: false, hostPid: process.pid,
+  rolloutRoot, historyEnabled: false, archived: [], active: [],
+}, message => ["complete", "deferred", "error"].includes(message.phase));
+assert.equal(rolloutMaintenance.phase, "complete");
+assert.ok(rolloutMaintenance.afterBytes < rolloutMaintenance.beforeBytes);
+const [compactedDiff] = JSON.parse(fs.readFileSync(rolloutFile, "utf8")).update.content;
+assert.equal(compactedDiff.oldText, "unchanged\n".repeat(3) + "before\n");
+assert.equal(compactedDiff.newText, "unchanged\n".repeat(3) + "after\n");
+assert.equal(compactedDiff._meta.pwragentWindowStartLine, 98);
 const session = await workerReply("claude-session-reader-worker.js", {
   id: 1, method: "getSessionMessages", sessionId: randomUUID(),
 });

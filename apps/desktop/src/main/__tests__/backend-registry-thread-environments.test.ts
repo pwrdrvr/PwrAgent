@@ -1056,7 +1056,7 @@ command = "pnpm grok"
 
     expect(workspace.launchpad).toMatchObject({
       directoryKind: "workspace",
-      directoryLabel: "Workspaces",
+      directoryLabel: "Scratch",
       directoryPath: undefined,
       prompt: "Late directory-less update",
     });
@@ -3580,19 +3580,25 @@ command = "pnpm dev"
   it.each(["clean", "fork"])("reports a %s handoff from before workspace preparation until the child exists", async (seedMode) => {
     const fixture = await environmentHandoffFixture({ prefix: "pwragent-handoff-starting-" });
     try {
-      const phases: string[] = [];
+      const reports: AppServerPendingThreadStartReport[] = [];
+      let preparedBeforeFirstReport: boolean | undefined;
       fixture.registry.onEvent(({ notification }) => {
         if (notification.method !== "thread/start/pending") return;
-        const { phase, start } = notification.params as AppServerPendingThreadStartReport;
-        phases.push(phase);
-        expect(start.title).toBe("Check the recorder");
-        expect(start.progressThread).toEqual({ backend: "codex", threadId: "ordinary-thread" });
-        if (phase === "starting") expect(fixture.prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+        // Recorded, not asserted here: report delivery swallows a throw.
+        preparedBeforeFirstReport ??= fixture.prepareLaunchpadWorkspace.mock.calls.length > 0;
+        reports.push(notification.params as AppServerPendingThreadStartReport);
       });
       const { response } = await fixture.handoff({ title: "Check the recorder", seedMode });
       expect(response).toMatchObject({ success: true });
       expect(fixture.prepareLaunchpadWorkspace).toHaveBeenCalledOnce();
-      expect(phases).toEqual(["starting", "landed", "ended"]);
+      expect(preparedBeforeFirstReport).toBe(false);
+      expect(reports.every(({ start }) => start.title === "Check the recorder"
+        && start.progressThread?.threadId === "ordinary-thread")).toBe(true);
+      // Step changes report the same phase again; the phases still run in order.
+      expect(reports.map(({ phase }) => phase).filter((phase, index, all) => phase !== all[index - 1]))
+        .toEqual(["starting", "landed", "ended"]);
+      expect(reports.at(-1)?.stages?.map(({ id, endedAt, outcome }) => [id, endedAt !== undefined, outcome]))
+        .toEqual([["worktree", true, undefined], ["provider", true, undefined]]);
     } finally {
       await fixture.cleanup();
     }

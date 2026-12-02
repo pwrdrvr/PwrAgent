@@ -12,7 +12,13 @@ import { createPortal } from "react-dom";
 import { CODEX_SPEED_LABELS, type CodexSpeed } from "@pwragent/shared/codex-speed";
 import { formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
-import { buildModelMenu, modelMenuOtherLabel } from "@pwragent/shared/model-menu";
+import {
+  buildModelMenu,
+  findModelOption,
+  isOneMillionModelId,
+  modelContextBaseId,
+  modelMenuOtherLabel,
+} from "@pwragent/shared/model-menu";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
@@ -38,6 +44,12 @@ export type ModelSettingsChoice = {
   selectedLabel?: string;
   /** Longer help, such as why the row cannot be chosen. */
   tooltip?: string;
+  /** Paired 200k / 1M Claude variants rendered as one line with inline chips. */
+  contextPair?: {
+    standardValue: string;
+    oneMillionValue: string;
+    oneMillionLabel: string;
+  };
 };
 
 export type ModelSettingsPickerProps = {
@@ -550,33 +562,92 @@ function handleListKeyDown(event: ReactKeyboardEvent<HTMLElement>): void {
 
 function ChoiceOption(props: {
   choice: ModelSettingsChoice;
-  selected: boolean;
-  tabbable: boolean;
+  selectedValue: string;
+  tabbableValue: string | undefined;
   onPick: (value: string) => void;
   /** Called for every click, the chosen row's included. */
   onActivate?: () => void;
 }) {
   const descriptionId = useId();
+  const pair = props.choice.contextPair;
+  if (pair) {
+    const standardSelected = props.selectedValue === pair.standardValue;
+    const oneMillionSelected = props.selectedValue === pair.oneMillionValue;
+    const isSelected = standardSelected || oneMillionSelected;
+    return (
+      <div
+        className={`model-settings__option-pair${isSelected ? " is-selected" : ""}`}
+        role="presentation"
+      >
+        <button
+          aria-disabled={props.choice.disabled ? true : undefined}
+          aria-label={`${props.choice.label} (200k context)`}
+          aria-selected={standardSelected}
+          className="model-settings__option model-settings__option--paired-main"
+          role="option"
+          tabIndex={pair.standardValue === props.tabbableValue ? 0 : -1}
+          type="button"
+          onClick={() => {
+            if (props.choice.disabled) return;
+            props.onActivate?.();
+            if (standardSelected) return;
+            props.onPick(pair.standardValue);
+          }}
+        >
+          <span aria-hidden="true" className="model-settings__check">
+            {isSelected ? <CheckIcon size={12} /> : null}
+          </span>
+          <span className="model-settings__option-body">
+            <span className="model-settings__option-label">{props.choice.label}</span>
+          </span>
+          <span
+            aria-hidden="true"
+            className={`model-settings__context-chip${standardSelected ? " is-active" : ""}`}
+          >
+            200k
+          </span>
+        </button>
+        <button
+          aria-disabled={props.choice.disabled ? true : undefined}
+          aria-label={`${pair.oneMillionLabel} (1M context)`}
+          aria-selected={oneMillionSelected}
+          className={`model-settings__context-chip model-settings__context-chip--1m${oneMillionSelected ? " is-active" : ""}`}
+          role="option"
+          tabIndex={pair.oneMillionValue === props.tabbableValue ? 0 : -1}
+          type="button"
+          onClick={() => {
+            if (props.choice.disabled) return;
+            props.onActivate?.();
+            if (oneMillionSelected) return;
+            props.onPick(pair.oneMillionValue);
+          }}
+        >
+          1M
+        </button>
+      </div>
+    );
+  }
+  const selected = props.choice.value === props.selectedValue;
   return (
     <button
       aria-describedby={props.choice.description ? descriptionId : undefined}
       aria-description={props.choice.tooltip}
       aria-disabled={props.choice.disabled ? true : undefined}
-      aria-selected={props.selected}
+      aria-selected={selected}
       className={`model-settings__option${props.choice.tooltip ? " tooltip-target" : ""}`}
       data-tooltip={props.choice.tooltip}
       role="option"
-      tabIndex={props.tabbable ? 0 : -1}
+      tabIndex={props.choice.value === props.tabbableValue ? 0 : -1}
       type="button"
       onClick={() => {
         if (props.choice.disabled) return;
         props.onActivate?.();
-        if (props.selected) return;
+        if (selected) return;
         props.onPick(props.choice.value);
       }}
     >
       <span aria-hidden="true" className="model-settings__check">
-        {props.selected ? <CheckIcon size={12} /> : null}
+        {selected ? <CheckIcon size={12} /> : null}
       </span>
       <span className="model-settings__option-body">
         <span className="model-settings__option-label">{props.choice.label}</span>
@@ -590,6 +661,10 @@ function ChoiceOption(props: {
   );
 }
 
+function choiceMatchesValue(choice: ModelSettingsChoice, value: string): boolean {
+  return choice.value === value || choice.contextPair?.oneMillionValue === value;
+}
+
 function ChoiceListbox(props: {
   label: string;
   list?: string;
@@ -599,15 +674,15 @@ function ChoiceListbox(props: {
   onActivate?: () => void;
 }) {
   const all = props.groups.flatMap((group) => group.choices);
-  const tabbableValue = all.some((choice) => choice.value === props.value)
+  const tabbableValue = all.some((choice) => choiceMatchesValue(choice, props.value))
     ? props.value
     : all.find((choice) => !choice.disabled)?.value;
   const render = (choices: ModelSettingsChoice[]) => choices.map((choice) => (
     <ChoiceOption
       choice={choice}
       key={choice.value}
-      selected={choice.value === props.value}
-      tabbable={choice.value === tabbableValue}
+      selectedValue={props.value}
+      tabbableValue={tabbableValue}
       onPick={props.onPick}
       {...(props.onActivate ? { onActivate: props.onActivate } : {})}
     />
@@ -713,6 +788,47 @@ function ProviderRail({ choices, recent, onActivate }: {
   );
 }
 
+/**
+ * Pair a Claude model's standard row (`X[200k]`, or a bare `X` from a peer
+ * that predates it) with its `X[1m]` row as one line with inline chips.
+ */
+function toModelChoices(
+  options: readonly BackendModelOption[],
+  toChoice: (option: BackendModelOption) => ModelSettingsChoice,
+): ModelSettingsChoice[] {
+  const standardByBase = new Map<string, BackendModelOption>();
+  const oneMillionByBase = new Map<string, BackendModelOption>();
+  for (const option of options) {
+    const base = modelContextBaseId(option.id).toLowerCase();
+    const byBase = isOneMillionModelId(option.id) ? oneMillionByBase : standardByBase;
+    if (!byBase.has(base)) byBase.set(base, option);
+  }
+  const choices: ModelSettingsChoice[] = [];
+  for (const option of options) {
+    const base = modelContextBaseId(option.id).toLowerCase();
+    const paired1m = oneMillionByBase.get(base);
+    const pairedStandard = standardByBase.get(base);
+    if (!paired1m || !pairedStandard) {
+      choices.push(toChoice(option));
+      continue;
+    }
+    if (option === paired1m) continue;
+    if (option !== pairedStandard) {
+      choices.push(toChoice(option));
+      continue;
+    }
+    choices.push({
+      ...toChoice(option),
+      contextPair: {
+        standardValue: option.id,
+        oneMillionValue: paired1m.id,
+        oneMillionLabel: paired1m.label ?? `${option.label ?? option.id} 1M`,
+      },
+    });
+  }
+  return choices;
+}
+
 function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   const menu = buildModelMenu({ kind: model.kind, models: model.models, thread: model.thread });
   // A menu scoped to one provider names the model alone; an unscoped one
@@ -725,10 +841,15 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   const leading = model.leadingOptions ?? [];
   const primary = model.models.length === 0 && model.emptyOptions
     ? [...leading, ...model.emptyOptions.map((choice) => model.disabled ? { ...choice, disabled: true } : choice)]
-    : [...leading, ...menu.primary.map(toChoice)];
-  const other = menu.other.map(toChoice);
-  const groups = menu.providerGroups.map((group) => ({ label: group.label, choices: group.models.map(toChoice) }));
+    : [...leading, ...toModelChoices(menu.primary, toChoice)];
+  const other = toModelChoices(menu.other, toChoice);
+  const groups = menu.providerGroups.map((group) => ({ label: group.label, choices: toModelChoices(group.models, toChoice) }));
   const otherLabel = modelMenuOtherLabel(model.kind);
+  // A saved bare Claude id runs the Default context window, so it selects
+  // that window's chip of its 200k / 1M pair, unless a leading row names it.
+  const value = leading.some((choice) => choice.value === model.value)
+    ? model.value
+    : findModelOption(model.models, model.value)?.id ?? model.value;
   const onPick = (value: string) => {
     if (!model.disabled) model.onChange(value);
   };
@@ -739,16 +860,16 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
         groups={[{ choices: primary }, ...groups]}
         label="Model"
         list="model"
-        value={model.value}
+        value={value}
         onPick={onPick}
       />
       {other.length > 0 ? (
-        <Disclosure label={otherLabel} startOpen={other.some((choice) => choice.value === model.value)}>
+        <Disclosure label={otherLabel} startOpen={other.some((choice) => choiceMatchesValue(choice, value))}>
           <ChoiceListbox
             groups={[{ choices: other }]}
             label={`Model: ${otherLabel}`}
             list="model"
-            value={model.value}
+            value={value}
             onPick={onPick}
           />
         </Disclosure>

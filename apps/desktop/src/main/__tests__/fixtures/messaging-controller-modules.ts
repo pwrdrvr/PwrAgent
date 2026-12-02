@@ -24,6 +24,7 @@ import type { MessagingReviewWorkflow } from "../../messaging/core/messaging-rev
 import type { MessagingReviewHost } from "../../messaging/core/messaging-review-context";
 import type { MessagingNewThreadWorkflow } from "../../messaging/core/messaging-new-thread-workflow";
 import type { MessagingNewThreadHost } from "../../messaging/core/messaging-new-thread-context";
+import type { MessagingTodoWorkflow } from "../../messaging/core/messaging-todo-workflow";
 
 // Test-only access to the actual owner and the facade's late-bound host ports.
 // No moved state or moved operation is accessed through the controller.
@@ -53,6 +54,7 @@ export function messagingModules(controller: MessagingController): {
   readonly pendingRequestHost: () => MessagingPendingRequestHost;
   readonly newThreads: MessagingNewThreadWorkflow;
   readonly newThreadHost: () => MessagingNewThreadHost;
+  readonly todos: MessagingTodoWorkflow;
 } {
   const ports = controller as unknown as {
     readonly turns: MessagingTurns;
@@ -80,6 +82,7 @@ export function messagingModules(controller: MessagingController): {
     pendingRequestHost(): MessagingPendingRequestHost;
     readonly newThreadWorkflow: MessagingNewThreadWorkflow;
     newThreadHost(): MessagingNewThreadHost;
+    readonly todoWorkflow: MessagingTodoWorkflow;
   };
   return {
     turns: ports.turns,
@@ -107,5 +110,6 @@ export function messagingModules(controller: MessagingController): {
     pendingRequestHost: () => ports.pendingRequestHost(),
     newThreads: ports.newThreadWorkflow,
     newThreadHost: () => ports.newThreadHost(),
+    todos: ports.todoWorkflow,
   };
 }

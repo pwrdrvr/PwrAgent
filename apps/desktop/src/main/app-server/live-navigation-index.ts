@@ -1,11 +1,12 @@
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -36,6 +37,7 @@ type RowChange = {
   enrichment?: boolean;
   removed?: boolean;
   discovered?: boolean;
+  replayed?: boolean;
   listing?: ProviderRow;
   directoriesChanged?: boolean;
   activity?: boolean;
@@ -68,7 +70,7 @@ type Source = {
   version(): string;
   sqlite(rows: ProviderRow[]): Promise<ProviderRow[]>;
   changedKeys(before: string, after: string): string[] | undefined;
-  list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean): Promise<Listing>;
+  list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean, archiveDisplay?: ArchiveDisplayDemand): Promise<Listing>;
   verifySeedDirectories?(index: NavigationQueryIndex): boolean;
   status?(row: ProviderRow): ProviderRow["threadStatus"];
   refresh?(backend: AppServerBackendKind, id: string, activity: boolean, workers: boolean): Promise<AppServerThreadSummary | undefined> | undefined;
@@ -89,7 +91,7 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(): void;
+  notify(row?: NavigationIdentity): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
@@ -143,6 +145,9 @@ export class LiveNavigationIndex {
   private changes = new Map<string, RowChange>();
   private readonly gaps = new Set<AppServerBackendScope | "overlay" | "saved" | "checkout" | "geometry">();
   private pending?: Promise<void>;
+  private archiveObservation?: ArchiveDisplayDemand;
+  private drainingArchiveDisplay?: ArchiveDisplayDemand;
+  private nextArchiveDisplay?: ArchiveDisplayDemand;
   private reconciling = false;
   private directoryReconciliation = false;
   private background?: ReturnType<typeof Promise.withResolvers<void>>;
@@ -234,6 +239,7 @@ export class LiveNavigationIndex {
       ...previous, ...change,
       enrichment: change.enrichment === true && (!previous || previous.enrichment === true),
       activity: change.activity || previous?.activity,
+      replayed: change.replayed || previous?.replayed,
       workers: change.workers || previous?.workers,
       directoriesChanged: change.directoriesChanged || previous?.directoriesChanged,
       removed: change.discovered ? false : change.removed || previous?.removed,
@@ -254,7 +260,8 @@ export class LiveNavigationIndex {
 
   event(event: AgentEvent): void {
     const n = event.notification;
-    if (n.method === "navigation/invalidated" && n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
+    if (n.method === "navigation/invalidated" && (n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || n.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD)) return;
     if (n.method === "navigation/remoteThreadPins/changed" || n.method === "federation/peerStatus/changed"
       || n.method === "federation/eventStream/changed" || event.federationTarget?.scope === "remote") {
       if (n.method === "federation/peerStatus/changed" || navigationQueryEventRequiresRefresh(n.method, n.params)) {
@@ -265,12 +272,13 @@ export class LiveNavigationIndex {
       }
       return;
     }
+    const replayed = n.method === "thread/started" && n.params.navigationChanged === false;
     if (n.method === "navigation/sidebarEnrichment/updated" || n.method === "pullRequest/status/updated"
-      || !navigationQueryEventRequiresRefresh(n.method, n.params)) return;
+      || (!replayed && !navigationQueryEventRequiresRefresh(n.method, n.params))) return;
     // A discovery notice can repeat the seed's pending scope. The gap set
     // alone cannot distinguish that notice from the scheduled verification.
     this.seedVerification = undefined;
-    this.visibilityChanged ||= navigationInvalidationMayChangeMembership(n.method);
+    this.visibilityChanged ||= !replayed && navigationInvalidationMayChangeMembership(n.method);
     if (n.method === "navigation/providerThreads/refreshed") {
       const provider = (n.params as { backend?: AppServerBackendKind }).backend;
       if (!provider || this.source.backend === "all" || this.source.backend === provider) this.gaps.add(provider ?? this.source.backend);
@@ -308,9 +316,9 @@ export class LiveNavigationIndex {
           provider.title = n.params.threadName.trim();
           provider.titleSource = normalizeRenamedTitleSource(n.params.titleSource);
         }
-        const discovered = n.method === "thread/started" || n.method === "thread/unarchived"
+        const discovered = (n.method === "thread/started" && !replayed) || n.method === "thread/unarchived"
           || (n.method === "navigation/threadDirectories/updated" && n.params.reason === "thread-created");
-        this.mark({ backend: event.backend, id, provider, activity: discovered
+        this.mark({ backend: event.backend, id, provider, replayed, activity: discovered || replayed
           || n.method === "turn/completed" || n.method === "turn/failed" || n.method === "turn/cancelled",
           workers: n.method === "thread/subAgents/updated", directoriesChanged: n.method === "navigation/threadDirectories/updated",
           discovered, removed: n.method === "thread/archived" || n.method === "thread/deleted" });
@@ -373,7 +381,7 @@ export class LiveNavigationIndex {
     if (found) this.snoozeExpiredAt = Math.max(this.snoozeExpiredAt ?? 0, now);
   }
 
-  async read(): Promise<NavigationQueryIndex> {
+  async read(displayCaller?: string): Promise<NavigationQueryIndex> {
     this.observeVersion();
     const now = Date.now();
     if (this.hasExpiredSnooze(now)) {
@@ -381,6 +389,18 @@ export class LiveNavigationIndex {
     }
     if (this.needsRetry || (this.snapshot && this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs)) {
       this.gaps.add(this.source.backend);
+    }
+    if (displayCaller) {
+      this.archiveObservation?.request(displayCaller);
+      if (this.drainingArchiveDisplay && this.drainingArchiveDisplay !== this.archiveObservation) {
+        this.drainingArchiveDisplay.request(displayCaller);
+      }
+      // A read can return the cached page while its revalidation is queued.
+      // Promote that pass too. Later event-driven repairs get a fresh demand.
+      if (this.gaps.size || (!this.snapshot && !this.drainingArchiveDisplay)) {
+        this.nextArchiveDisplay ??= new ArchiveDisplayDemand();
+        this.nextArchiveDisplay.request(displayCaller);
+      }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
       this.schedule();
@@ -396,14 +416,23 @@ export class LiveNavigationIndex {
     return this.snapshot!;
   }
 
+  /** Checks the published snapshot and in-memory reconciliation state. */
+  isSettledSnapshot(index: NavigationQueryIndex): boolean {
+    return this.snapshot === index && !this.disposed && !this.pending && !this.reconciling && !this.changes.size && !this.gaps.size;
+  }
+
   isCurrent(index: NavigationQueryIndex): boolean {
-    return !this.disposed && !this.pending && !this.reconciling && !this.changes.size && !this.gaps.size
-      && this.version === this.source.version() && this.snapshot === index && !this.hasExpiredSnooze(Date.now());
+    return this.isSettledSnapshot(index) && this.version === this.source.version() && !this.hasExpiredSnooze(Date.now());
   }
 
   attachments(ref: NavigationIdentity) {
     const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return position === undefined ? [] : this.snapshot?.threads[position]?.prs ?? [];
+  }
+
+  isThreadSettled(ref: NavigationIdentity): boolean {
+    if (ref.ownerInstanceId || !this.snapshot) return false;
+    return navigationSettledThreadKeys(this.snapshot).has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
   hasPublishedThread(ref: NavigationIdentity): boolean {
@@ -531,6 +560,7 @@ export class LiveNavigationIndex {
       // can keep its seed. Verification consumes the marker before listing.
       if (this.needsRetry || !this.seedVerification) this.source.releaseSeedJoin?.();
       this.pending = undefined;
+      this.drainingArchiveDisplay = undefined;
       this.background = undefined;
       this.reconciling = false;
       if (!this.needsRetry && (this.gaps.size || this.changes.size)) this.schedule();
@@ -539,6 +569,14 @@ export class LiveNavigationIndex {
   }
 
   private async drain(): Promise<void> {
+    const display = this.nextArchiveDisplay ?? new ArchiveDisplayDemand();
+    this.drainingArchiveDisplay = display;
+    this.nextArchiveDisplay = undefined;
+    const list = (scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean) => {
+      if (scope !== "all" && scope !== "codex") return this.source.list(scope, saved, forceRefresh);
+      this.archiveObservation = display;
+      return this.source.list(scope, saved, forceRefresh, display);
+    };
     const observedAt = nextNavigationObservation();
     const prior = this.snapshot;
     let index = prior;
@@ -562,7 +600,7 @@ export class LiveNavigationIndex {
     } else if (index && gaps.length && gaps.every((scope) => scope !== "geometry" && scope !== "checkout" && scope !== "saved" && scope !== "overlay" && scope !== this.source.backend)) {
       for (const scope of gaps) {
         if (scope === "geometry" || scope === "checkout" || scope === "saved" || scope === "overlay") continue;
-        const observed = await this.source.list(scope, false);
+        const observed = await list(scope, false);
         const fresh = new Set<string>();
         const changes = new Map<string, RowChange>();
         for (const row of observed.rows) {
@@ -590,7 +628,7 @@ export class LiveNavigationIndex {
           const includesCodex = this.source.backend === "all" || this.source.backend === "codex";
           const [saved, codex] = await Promise.all([
             this.source.sqlite([...this.providers.values()]),
-            includesCodex ? this.source.list("codex", false, true) : undefined,
+            includesCodex ? list("codex", false, true) : undefined,
           ]);
           const rows = codex?.coverage?.state === "complete" ? saved.filter((row) => row.source !== "codex") : saved;
           this.providers = new Map(rows.map((row) => [key(row), compact(row)]));
@@ -600,7 +638,7 @@ export class LiveNavigationIndex {
         }
         const providerScope = scope;
         this.lastDiscovery = Date.now();
-        const listing = await this.source.list(providerScope, !prior, gaps.includes("saved"));
+        const listing = await list(providerScope, !prior, gaps.includes("saved"));
         if (this.disposed) throw new Error("Navigation source was replaced.");
         // A failed provider listing has no authority to remove its saved rows.
         if (listing.coverage?.state === "complete" || !prior) {
@@ -612,7 +650,10 @@ export class LiveNavigationIndex {
         if (!prior) {
           const verify = listing.verifyAfterSeed ? this.source.backend : listing.checkoutsAfterSeed ? "checkout" : undefined;
           if (verify) {
-            if (!gaps.length && !this.gaps.size && !this.changes.size) this.seedVerification = verify;
+            if (!gaps.length && !this.gaps.size && !this.changes.size) {
+              this.seedVerification = verify;
+              if (listing.verifyAfterSeed) this.nextArchiveDisplay = display;
+            }
             this.gaps.add(verify);
           }
         }
@@ -641,6 +682,7 @@ export class LiveNavigationIndex {
     }
     if (prior) this.seedCoverage = undefined;
     const patch: RowPatch = { rows: new Map(), directories: new Map() };
+    const replays = new Set<string>();
     // Point reads may span several waves of notices before readers get a new
     // snapshot. Keep the replacements against the last published inventory.
     while (!this.disposed) {
@@ -654,6 +696,7 @@ export class LiveNavigationIndex {
       if (!this.changes.size) break;
       const changes = this.changes;
       this.changes = new Map();
+      for (const [id, change] of changes) if (change.replayed) replays.add(id);
       index = await this.apply(index!, changes, patch);
     }
     if (this.disposed) throw new Error("Navigation source was replaced.");
@@ -680,8 +723,32 @@ export class LiveNavigationIndex {
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
-    if (prior && this.reconciling && (gaps.length || index !== prior)) this.source.notify();
+    if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
+      const rows = !gaps.length && !this.directoryReconciliation && index
+        ? this.reconciledReplayRows(prior, index, replays) : undefined;
+      if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });
+      else this.source.notify();
+    }
     this.directoryReconciliation = false;
+  }
+
+  /** Scope a publication only when its immutable delta consists entirely of
+   * resume summaries. An overlapping membership or input change needs discovery. */
+  private reconciledReplayRows(prior: NavigationQueryIndex, index: NavigationQueryIndex, replays: ReadonlySet<string>) {
+    const patch = this.lastPatch;
+    if (!replays.size || !patch?.rows.length || patch.rows.length > replays.size
+      || patch.from.deref() !== prior || patch.to !== index || prior.evaluatedAt !== index.evaluatedAt
+      || prior.inputRequestThreadKeys !== index.inputRequestThreadKeys || prior.openQuestionThreadKeys !== index.openQuestionThreadKeys
+      || prior.approvalRequestThreadKeys !== index.approvalRequestThreadKeys || prior.userInputRequestThreadKeys !== index.userInputRequestThreadKeys) return undefined;
+    const rows = [];
+    for (const position of patch.rows) {
+      const row = index.threads[position]!;
+      const before = prior.threads[position]!;
+      const summary = { title: row.title, titleSource: row.titleSource, threadStatus: row.threadStatus, updatedAt: row.updatedAt, inbox: row.inbox };
+      if (!replays.has(key(row)) || !isDeepStrictEqual({ ...before, ...summary }, { ...row, ...summary })) return undefined;
+      rows.push(row);
+    }
+    return rows;
   }
 
   private publishRowPatch(index: NavigationQueryIndex, patch: RowPatch): NavigationQueryIndex {
@@ -810,7 +877,9 @@ export class LiveNavigationIndex {
         this.source.forget?.(id);
         continue;
       }
-      if (!previous && !change.discovered) continue;
+      // Owner membership can be complete while this provider index lacks the row.
+      const discover = change.discovered || (!previous && change.replayed);
+      if (!previous && !discover) continue;
       const refresh = (change.activity || change.workers)
         ? this.source.refresh?.(change.backend, change.id, Boolean(change.activity), Boolean(change.workers)) : undefined;
       let fresh: AppServerThreadSummary | undefined;
@@ -842,7 +911,7 @@ export class LiveNavigationIndex {
       if (change.activity && change.provider?.updatedAt === undefined && cached?.updatedAt !== undefined
         && (provider.updatedAt ?? 0) < cached.updatedAt) provider.updatedAt = cached.updatedAt;
       provider.threadStatus = this.source.status?.(provider) ?? provider.threadStatus;
-      if (change.discovered) delete provider.archivedAt;
+      if (discover) delete provider.archivedAt;
       if (!refreshCheckouts && provider.source === "codex" && (previous?.projectKey || provider.projectKey || previous?.gitOriginUrl || provider.gitOriginUrl)
         && (!previous || previous.projectKey !== provider.projectKey || previous.gitOriginUrl !== provider.gitOriginUrl
           || !isDeepStrictEqual(previous.linkedDirectories, provider.linkedDirectories))) {

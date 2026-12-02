@@ -1,14 +1,21 @@
 import fs from "node:fs";
 import { performance } from "node:perf_hooks";
+import { compactAntigravityRollouts } from "../acp/acp-rollout-compaction.js";
+import { getMainLogger } from "../log.js";
 import { StateDb } from "./state-db.js";
 import {
   claimStorageMaintenance, compactStorage, createStorageArchiveGraceReader, eligibleStorageThreads, fenceStorageRetention,
-  observeStorageArchive, readStorageMaintenance, storageDetailSlices, writeStorageMaintenance,
+  observeStorageArchive, planStorageCompaction, readStorageMaintenance, StorageCompactionLowDiskError, storageDetailSlices, storageProcessAlive, writeStorageMaintenance,
   type StorageThreadIdentity,
 } from "./storage-maintenance.js";
 import type { StorageMaintenanceStatus } from "../../shared/storage-maintenance.js";
 
-type Request = { dbPath: string; historyEnabled: boolean; archived: StorageThreadIdentity[]; active: StorageThreadIdentity[] };
+type Request = {
+  dbPath: string; hostPid?: number; database?: boolean; rolloutRoot?: string;
+  historyEnabled: boolean; archived: StorageThreadIdentity[]; active: StorageThreadIdentity[];
+};
+const storageLog = getMainLogger("pwragent:storage-maintenance");
+const lowDiskMessage = "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later.";
 const sleep = () => new Promise((resolve) => setTimeout(resolve, 5));
 let started = false;
 process.on("message", (request: Request) => {
@@ -25,9 +32,13 @@ async function run(request: Request): Promise<void> {
   const db = state.raw;
   db.pragma("busy_timeout=100");
   db.pragma("wal_autocheckpoint=0");
+  const databaseBeforeBytes = Math.max(
+    fs.statSync(request.dbPath).size,
+    (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number),
+  );
   let status: StorageMaintenanceStatus = {
     phase: "cleanup", historyEnabled: request.historyEnabled,
-    beforeBytes: (db.pragma("page_count", { simple: true }) as number) * (db.pragma("page_size", { simple: true }) as number),
+    beforeBytes: databaseBeforeBytes,
     completedThreads: 0, eligibleThreads: 0,
   };
   const send = (patch: Partial<StorageMaintenanceStatus>) => {
@@ -35,8 +46,42 @@ async function run(request: Request): Promise<void> {
     process.send?.(status);
   };
   try {
-    const admitted = claimStorageMaintenance(db);
+    const admitted = claimStorageMaintenance(db, Date.now(), {
+      // The original worker request always ran SQLite maintenance. Only an
+      // explicit false opts out for the rollout-only startup migration.
+      database: request.database !== false, antigravityRollouts: request.rolloutRoot !== undefined,
+    });
     if (!admitted) { send({ phase: "deferred", message: "Storage was already checked today." }); return; }
+    const updateRecord = (patch: Partial<ReturnType<typeof readStorageMaintenance>>) =>
+      db.transaction(() => writeStorageMaintenance(db, { ...readStorageMaintenance(db), ...patch })).immediate();
+    let rolloutAfterBytes = 0;
+    if (admitted.antigravityRollouts && request.rolloutRoot) {
+      send({ phase: "cleanup" });
+      const otherProcesses = db.prepare("SELECT process_id FROM app_runtime_instances WHERE exited_at IS NULL AND process_id != ?");
+      const commitIfExclusive = db.transaction((commit: () => void) => {
+        // Owners publish their runtime PID before creating the ACP registry.
+        // Serialize only the final swap with runtime registration. The long
+        // stream runs outside SQLite and changes to the old file cause a retry.
+        const rows = otherProcesses.all(request.hostPid ?? process.ppid) as Array<{ process_id: number }>;
+        if (rows.some(({ process_id }) => storageProcessAlive(process_id))) return false;
+        commit();
+        return true;
+      });
+      const rollouts = await compactAntigravityRollouts(request.rolloutRoot, (commit) => commitIfExclusive.immediate(commit));
+      storageLog.info("Antigravity rollout compaction", rollouts);
+      send({ beforeBytes: databaseBeforeBytes + rollouts.bytesBefore });
+      rolloutAfterBytes = rollouts.bytesAfter;
+      if (!rollouts.complete) {
+        updateRecord({ ownerPid: undefined });
+        send({ phase: "deferred", message: "Unfinished rollout compaction will continue on a later startup." });
+        return;
+      }
+      updateRecord({ antigravityRolloutsCompacted: true, ...(admitted.database ? {} : { ownerPid: undefined }) });
+      if (!admitted.database) {
+        send({ phase: "complete", afterBytes: databaseBeforeBytes + rolloutAfterBytes });
+        return;
+      }
+    }
     const activeKeys = new Set(request.active.map((id) => JSON.stringify([id.backend, id.threadId])));
     const archivedThreads = request.archived.filter((id) => !activeKeys.has(JSON.stringify([id.backend, id.threadId])));
     // Conservatively start unknown archive ages now. Positive active evidence
@@ -94,18 +139,28 @@ async function run(request: Request): Promise<void> {
       await sleep();
     }
     state.cleanupExpired(Date.now(), 0);
-    const available = fs.statfsSync(request.dbPath);
-    const required = status.beforeBytes * 3;
-    if (available.bavail * available.bsize < required) {
-      send({ phase: "deferred", message: "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later." });
+    const strategy = planStorageCompaction(db);
+    if (strategy === "legacy-rebuild") {
+      const available = fs.statfsSync(request.dbPath);
+      const required = databaseBeforeBytes * 3;
+      if (available.bavail * available.bsize < required) {
+        send({ phase: "deferred", message: lowDiskMessage });
+        return;
+      }
+    }
+    if (strategy !== "skip") {
+      send({ phase: "vacuum" });
+      await sleep();
+    }
+    let afterBytes: number;
+    try {
+      afterBytes = await compactStorage(db, strategy) + rolloutAfterBytes;
+    } catch (error) {
+      if (!(error instanceof StorageCompactionLowDiskError)) throw error;
+      send({ phase: "deferred", message: lowDiskMessage });
       return;
     }
-    send({ phase: "vacuum" });
-    await sleep();
-    const afterBytes = compactStorage(db);
-    db.transaction(() => writeStorageMaintenance(db, {
-      ...readStorageMaintenance(db), completedAt: Date.now(), ownerPid: undefined,
-    })).immediate();
+    updateRecord({ completedAt: Date.now(), ownerPid: undefined });
     send({ phase: "complete", afterBytes });
   } finally {
     state.close();

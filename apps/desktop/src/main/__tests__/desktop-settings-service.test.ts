@@ -6118,6 +6118,23 @@ describe("DesktopSettingsService", () => {
     expect(contents).toContain("codex_config_warnings_dismissed = ");
   });
 
+  it("keeps both Codex warning dismissals when their writes overlap", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const options = { configPath, env: {}, secretStore: new MemoryDesktopSecretStore() };
+    const service = new DesktopSettingsService(options);
+    const original = JSON.stringify(["An earlier warning", "", "", "", ""]);
+    const first = JSON.stringify(["First warning", "", "", "", ""]);
+    const second = JSON.stringify(["Second warning", "", "", "", ""]);
+    await service.writeConfigPatchTargeted({ experimental: { codexConfigWarningsDismissed: [original] } });
+    await Promise.all([first, second].map((id) => service.writeConfigPatchTargeted({
+      experimental: { addCodexConfigWarningDismissal: id },
+    })));
+
+    const restarted = new DesktopSettingsService(options);
+    expect((await restarted.readSettingsProjection()).experimental.codexConfigWarningsDismissed?.value)
+      .toEqual([original, first, second]);
+  });
+
   it("defaults Codex default-mode request_user_input to false and persists it", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");

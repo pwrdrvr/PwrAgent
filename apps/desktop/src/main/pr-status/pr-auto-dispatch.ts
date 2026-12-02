@@ -26,6 +26,11 @@ import {
   DEFAULT_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
 } from "@pwragent/shared/contracts/settings";
 import type { PrAutoDispatchStorage } from "@pwragent/owner-core/pr-status-storage";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
+import { formatProviderConcurrencyWaitLabel } from "@pwragent/shared/provider-automation-policy";
 import { describePrRepairDecision } from "./pr-activity";
 import { isTerminalPullRequest } from "./pr-derivations";
 
@@ -101,17 +106,33 @@ export type PrAutoDispatchEvent = {
 
 export class PrAutoDispatchCoordinator {
   private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly slotHeldWakes = new Map<
+    string,
+    {
+      identity: { backend: AppServerBackendKind; threadId: string };
+      fingerprint: string;
+    }
+  >();
   private readonly ownerId = randomUUID();
   private recoveryTimer: NodeJS.Timeout | undefined;
   private resumePromise: Promise<void> | undefined;
   private resumed = false;
+  private closed = false;
+  private readonly unsubscribeSlotAdmissions?: () => void;
 
   constructor(
     private readonly options: {
       store: PrAutoDispatchStorage;
       onActivity?: (event: Omit<PrActivityEvent, "id" | "occurredAt">) => void;
       registry: PrAutoDispatchRegistry;
+      providerConcurrency?: ProviderConcurrencyScheduler;
+      onProviderConcurrencyAdmitted?: (
+        listener: (entries: readonly ProviderConcurrencyWaitEntry[]) => void,
+      ) => () => void;
       isBackgroundPollingEnabled?: () => boolean;
+      isThreadEligible?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isThreadEligibleNow?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isCurrentWinner?: (thread: { backend: AppServerBackendKind; threadId: string }, pr: PrSummary) => boolean | Promise<boolean>;
       isPrAttached?: (params: {
         backend: AppServerBackendKind;
         threadId: string;
@@ -161,7 +182,54 @@ export class PrAutoDispatchCoordinator {
       ) => void | Promise<void>;
       now?: () => number;
     },
-  ) {}
+  ) {
+    if (this.options.onProviderConcurrencyAdmitted) {
+      this.unsubscribeSlotAdmissions = this.options.onProviderConcurrencyAdmitted(
+        (entries) => {
+          this.handleProviderSlotsAdmitted(entries);
+        },
+      );
+    }
+  }
+
+  handleProviderSlotsAdmitted(
+    entries: readonly ProviderConcurrencyWaitEntry[],
+  ): void {
+    for (const entry of entries) {
+      const held = this.slotHeldWakes.get(entry.id);
+      if (!held) continue;
+      this.slotHeldWakes.delete(entry.id);
+      if (this.closed) {
+        this.options.providerConcurrency?.releaseSlot(
+          entry.provider,
+          entry.threadKey,
+          "cancelled",
+        );
+        continue;
+      }
+      void this.dispatchPending(held.identity, held.fingerprint, {
+        fromSlotAdmission: true,
+      });
+    }
+  }
+
+  private clearSlotHeldWakes(): void {
+    for (const waitId of this.slotHeldWakes.keys()) {
+      this.options.providerConcurrency?.cancelWait(waitId);
+    }
+    this.slotHeldWakes.clear();
+  }
+
+  private cancelSlotWaitForThread(
+    identity: { backend: AppServerBackendKind; threadId: string },
+  ): void {
+    const threadKey = this.threadKey(identity);
+    for (const [waitId, held] of this.slotHeldWakes.entries()) {
+      if (this.threadKey(held.identity) !== threadKey) continue;
+      this.slotHeldWakes.delete(waitId);
+      this.options.providerConcurrency?.cancelWait(waitId);
+    }
+  }
 
   async handleStatusSnapshot(params: {
     pr: PrSummary;
@@ -189,6 +257,7 @@ export class PrAutoDispatchCoordinator {
         outcomes.push({ threadKey, status: "disabled" });
         continue;
       }
+      if (this.options.isThreadEligible?.(identity) === false) continue;
 
       await this.options.store.resolveThreadPrAutoDispatchIncident({
         ...identity,
@@ -322,11 +391,16 @@ export class PrAutoDispatchCoordinator {
     return outcomes;
   }
 
+  dispose(): void {
+    this.close();
+  }
+
   async cancelPending(params: {
     backend: AppServerBackendKind;
     threadId: string;
     fingerprint: string;
   }): Promise<boolean> {
+    this.cancelSlotWaitForThread(params);
     const cancelled = await this.options.store.cancelThreadPrAutoDispatch({
       ...params,
       now: this.now(),
@@ -342,6 +416,7 @@ export class PrAutoDispatchCoordinator {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<boolean> {
+    this.cancelSlotWaitForThread(params);
     const reset = await this.options.store
       .resetThreadPrAutoDispatchForOperator(params);
     this.clearTimer(this.threadKey(params));
@@ -390,6 +465,7 @@ export class PrAutoDispatchCoordinator {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<boolean> {
+    this.cancelSlotWaitForThread(params);
     this.clearTimer(this.threadKey(params));
     const record = await this.options.store.getThreadPrAutoDispatchPending(params);
     if (!record) return false;
@@ -413,8 +489,12 @@ export class PrAutoDispatchCoordinator {
     });
   }
 
-  async resume(): Promise<void> {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+  async resume(refreshEligibility = false): Promise<void> {
+    if (refreshEligibility) {
+      await this.resumePromise;
+      this.resumed = false;
+    }
+    if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
     if (this.resumed) return;
     if (this.resumePromise) return await this.resumePromise;
     this.resumePromise = this.resumeFromStore()
@@ -431,10 +511,13 @@ export class PrAutoDispatchCoordinator {
     this.timers.clear();
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
+    this.clearSlotHeldWakes();
     this.resumed = false;
   }
 
   close(): void {
+    this.closed = true;
+    this.unsubscribeSlotAdmissions?.();
     this.pause();
   }
 
@@ -442,7 +525,7 @@ export class PrAutoDispatchCoordinator {
     identity: { backend: AppServerBackendKind; threadId: string },
     pending: ThreadPrAutoDispatchPending,
   ): void {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+    if (this.options.isBackgroundPollingEnabled?.() === false || this.options.isThreadEligible?.(identity) === false) return;
     const threadKey = this.threadKey(identity);
     this.clearTimer(threadKey);
     const timer = setTimeout(() => {
@@ -456,10 +539,18 @@ export class PrAutoDispatchCoordinator {
   private async dispatchPending(
     identity: { backend: AppServerBackendKind; threadId: string },
     fingerprint: string,
+    options?: { fromSlotAdmission?: boolean },
   ): Promise<void> {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+    const threadKey = this.threadKey(identity);
+    const waitId = `pr-auto-dispatch:${threadKey}:${fingerprint}`;
+    let ownsSlot = options?.fromSlotAdmission === true;
+    let slotReleaseReason: "cancelled" | "failed" = "cancelled";
+    try {
+    if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
+    const stillEligible = () => this.options.isThreadEligible?.(identity) !== false;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const record = await this.options.store.getThreadPrAutoDispatchPending(identity);
-    if (!record || record.pending.fingerprint !== fingerprint) return;
+    if (!record || record.pending.fingerprint !== fingerprint || !stillEligible()) return;
     if (this.projectDisallows(identity, record.pending.eventKinds)) {
       await this.cancelForProject(identity, record.pending, this.now());
       return;
@@ -486,7 +577,10 @@ export class PrAutoDispatchCoordinator {
       ...identity,
       prKey: record.pending.prKey,
     })) ?? true;
+    if (!stillEligible()) return;
     const currentPr = this.options.getCurrentPr?.(record.pending.prKey);
+    if (currentPr && this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, currentPr)) return;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const handsOff = currentPr && this.options.handsOff?.(identity, currentPr);
     if (handsOff) {
       await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${handsOff}`);
@@ -532,6 +626,35 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
+    if (this.closed || !stillEligible()) return;
+    if (this.options.providerConcurrency && !ownsSlot) {
+      const slot = this.options.providerConcurrency.requestSlot({
+        id: waitId,
+        provider: identity.backend,
+        threadKey,
+        tier: "background",
+      });
+      if (slot.decision === "held") {
+        this.slotHeldWakes.set(waitId, { identity, fingerprint });
+        if (slot.waitState) {
+          activity(
+            formatProviderConcurrencyWaitLabel({
+              provider: identity.backend,
+              inFlightCount: slot.waitState.inFlightCount,
+              effectiveCap: slot.waitState.effectiveCap,
+            }),
+            "warning",
+          );
+        }
+        return;
+      }
+      // Only claim ownership if a brand-new slot was allocated for this thread.
+      // When the thread already has an active turn (`slot.acquired === false`),
+      // releasing on busy/early return would steal the running turn's slot.
+      ownsSlot = slot.acquired;
+    }
+    this.slotHeldWakes.delete(waitId);
+
     const now = this.now();
     const begin = await this.options.store.beginThreadPrAutoDispatch({
       ...identity,
@@ -558,7 +681,7 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
-    if (this.options.isBackgroundPollingEnabled?.() === false) {
+    if (this.options.isBackgroundPollingEnabled?.() === false || !stillEligible()) {
       await this.restoreAfterBusy(identity, fingerprint, now);
       return;
     }
@@ -604,7 +727,9 @@ export class PrAutoDispatchCoordinator {
 
     let admissionHold: string | undefined;
     let admissionHandsOff: string | undefined;
+    let admissionWinnerChanged = false;
     const currentAdmissionPr = () => {
+      if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
       const latestEvent = latest && buildPrAutoDispatchEvent(latest, this.kindFilter(identity));
       if (!latest || latestEvent?.fingerprint !== fingerprint) return;
@@ -631,6 +756,10 @@ export class PrAutoDispatchCoordinator {
       const { baseRefName, baseSha } = latest;
       admissionHold = await this.options.stackHold?.(latest);
       if (admissionHold) return false;
+      if (this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, latest)) {
+        admissionWinnerChanged = true;
+        return false;
+      }
       const current = currentAdmissionPr();
       // The incident fingerprint survives a retarget. Settlement evidence
       // still belongs to the base branch and tip that the stack read saw.
@@ -684,6 +813,7 @@ export class PrAutoDispatchCoordinator {
         await this.notifyBudgetStatus(completion.budget);
       }
       await this.notifyPending(identity, null);
+      slotReleaseReason = "failed";
       return;
     } finally {
       stopLeaseHeartbeat();
@@ -695,11 +825,14 @@ export class PrAutoDispatchCoordinator {
         return;
       }
       if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
-        if (admissionHold) this.clearTimer(this.threadKey(identity));
-        activity(admissionHold ?? "Thread busy: repair refunded, retrying in 30 seconds", "warning", { delta: 1 });
+        if (admissionHold || admissionWinnerChanged) this.clearTimer(this.threadKey(identity));
+        activity(admissionHold ?? (admissionWinnerChanged ? "Auto-fix owner changed: repair refunded"
+          : "Thread busy: repair refunded, retrying in 30 seconds"), "warning", { delta: 1 });
       }
       return;
     }
+    // Submission succeeded; the started turn now owns the provider slot.
+    ownsSlot = false;
     // Submission succeeded. Persistence or notification failures after this
     // boundary must not be reported or refunded as rejected submissions.
     const completion = await this.options.store.finishThreadPrAutoDispatch({
@@ -715,6 +848,15 @@ export class PrAutoDispatchCoordinator {
       await this.notifyBudgetStatus(completion.budget);
     }
     await this.notifyPending(identity, null);
+    } finally {
+      if (ownsSlot) {
+        this.options.providerConcurrency?.releaseSlot(
+          identity.backend,
+          threadKey,
+          slotReleaseReason,
+        );
+      }
+    }
   }
 
   private async restoreAfterBusy(
@@ -743,14 +885,16 @@ export class PrAutoDispatchCoordinator {
       now,
       scheduledAt: now + PR_AUTO_DISPATCH_DELAY_MS,
     });
-    let records = await this.options.store.listPendingThreadPrAutoDispatches();
+    const readEligible = async () => (await this.options.store.listPendingThreadPrAutoDispatches())
+      .filter((record) => this.options.isThreadEligible?.(record) !== false);
+    let records = await readEligible();
     let refreshedPrKeys: ReadonlySet<string> | undefined;
     if (records.length > 0 && this.options.refreshPendingPrs) {
       try {
         refreshedPrKeys = await this.options.refreshPendingPrs(
           records.map((record) => record.pending),
         );
-        records = await this.options.store.listPendingThreadPrAutoDispatches();
+        records = await readEligible();
       } catch {
         this.armRecovery(this.now() + PR_AUTO_DISPATCH_RESUME_RETRY_MS);
         return;

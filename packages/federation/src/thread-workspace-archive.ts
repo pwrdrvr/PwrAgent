@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { lstat, mkdir, readFile, readdir, readlink, realpath, writeFile } from "node:fs/promises";
+import fs, { lstat, mkdir, readFile, readdir, readlink, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -71,11 +71,9 @@ export async function exportWorkspaceArchive(cwd: string, staging: string, targe
   } else {
     // Pack.add treats every path literally. tar.c interprets leading @ paths
     // as archives to expand, which can read an excluded external symlink.
-    const pack = new tar.Pack({ cwd: root, gzip: true, portable: true, follow: false, noDirRecurse: true, strict: true });
-    const writing = pipeline(pack, createWriteStream(archive));
+    const pack = new tar.Pack({ cwd: root, fs, gzip: true, portable: true, follow: false, noDirRecurse: true, strict: true });
     for (const file of paths.length ? paths : ["."]) pack.add(file);
-    pack.end();
-    await writing;
+    await pipeline(pack.end(), createWriteStream(archive));
     bytes = await readFile(archive);
   }
   if (bytes.length > THREAD_HANDOFF_MAX_BYTES) throw new Error("The non-Git archive exceeds 128 MiB.");

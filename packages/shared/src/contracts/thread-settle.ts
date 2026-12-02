@@ -1,6 +1,6 @@
 import type { FederationCapability, FederationTarget } from "./federation";
-import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "./navigation";
-import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
+import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary, type RemoteThreadPin } from "./navigation";
+import type { AppServerBackendKind, ThreadBusyRefusal, ThreadIdentifier } from "./normalized-app-server";
 
 /**
  * The owner holds `settledAt` on its threads and answers
@@ -37,7 +37,7 @@ export function threadSettleOffered(
 }
 
 /** Why Settle is refused for a thread right now, or undefined when it is allowed. */
-export type ThreadSettleRefusal = "running" | "queued" | "subthread-working";
+export type ThreadSettleRefusal = ThreadBusyRefusal;
 
 type ThreadSettleWork = Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">;
 
@@ -74,6 +74,22 @@ export function threadSettleRefusalText(refusal: ThreadSettleRefusal): string {
   }
 }
 
+/**
+ * Archive is held back from a busy thread for the same reasons Settle is:
+ * archiving a live turn or a queued send would drop work the operator has
+ * not seen finish.
+ */
+export function threadArchiveRefusalText(refusal: ThreadSettleRefusal): string {
+  return refusal === "running"
+    ? "Working now; archive it once it is idle"
+    : threadSettleRefusalText(refusal);
+}
+
+/** Archive Threads on a project skipped these threads because they were working. */
+export function archiveSkippedBusyText(count: number): string {
+  return `Kept ${count === 1 ? "1 working thread" : `${count} working threads`}; archive ${count === 1 ? "it" : "them"} once idle`;
+}
+
 export type SetThreadSettledRequest = {
   backend?: AppServerBackendKind;
   federationTarget?: FederationTarget;
@@ -84,6 +100,8 @@ export type SetThreadSettledRequest = {
    * read watermark never moves past output they have not seen.
    */
   seenUpdatedAt?: number;
+  /** Main-window Settle on a remote thread captures and removes its viewer mount for Undo. */
+  captureViewerMount?: boolean;
 };
 
 export type SetThreadSettledResponse = {
@@ -94,6 +112,8 @@ export type SetThreadSettledResponse = {
   /** Settle was refused; nothing changed. */
   refusal?: ThreadSettleRefusal;
   undoToken?: string;
+  /** Removed viewer mount when `captureViewerMount` was set (`null` if none existed). */
+  viewerMount?: RemoteThreadPin | null;
 };
 
 export type SettleDirectoryUnpinnedCandidate = {

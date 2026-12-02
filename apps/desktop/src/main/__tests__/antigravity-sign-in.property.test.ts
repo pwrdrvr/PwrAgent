@@ -1,3 +1,4 @@
+import { getOwnerHostServices } from "../owner-host";
 import { spawn as spawnProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -152,6 +153,9 @@ describe("Antigravity personal sign-in", () => {
   });
 
   it("opens a session from a fresh process using the selected CLI's sign-in", async () => {
+    const version = "93.7.1+signin";
+    using _packaged = vi.spyOn(getOwnerHostServices().application, "isPackaged", "get").mockReturnValue(true);
+    using _host = vi.spyOn(getOwnerHostServices().application, "getVersion").mockReturnValue(version);
     // A fixture-only sign-in marker gates session/new in a second Node process.
     // The fixture never writes the supplied code to disk or emits it as output.
     const fixtureSource = String.raw`
@@ -170,7 +174,9 @@ describe("Antigravity personal sign-in", () => {
         lines.on('line', (line) => {
           const { id, method, params } = JSON.parse(line);
           let response;
-          if (method === 'initialize' && params.protocolVersion === 1) {
+          if (method === 'initialize' && params.protocolVersion === 1
+            && params.clientInfo?.name === 'pwragent' && params.clientInfo.title === 'PwrAgent'
+            && params.clientInfo.version === ${JSON.stringify(version)}) {
             initialized = true;
             response = { result: { protocolVersion: 1 } };
           } else if (method === 'session/new' && initialized && fs.realpathSync(params.cwd) === fs.realpathSync(process.cwd())

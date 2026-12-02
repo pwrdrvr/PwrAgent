@@ -22,6 +22,7 @@ import type {
 } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
 import { MessagingController } from "../messaging/core/messaging-controller";
+import { messagingModules } from "./fixtures/messaging-controller-modules";
 import type { MessagingAdapter, MessagingBackendBridge } from "../messaging/core/messaging-adapter";
 import { MessagingStore } from "../messaging/core/messaging-store";
 import {
@@ -743,6 +744,7 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
     await harness.controller.handleInboundEvent(
       harness.makeCallback("todo:dispatch:start_thread", { todoId: "t-switch" }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.speed).toBeUndefined();
     expect(harness.runActionCalls[0]?.placement).toBe("sub_thread");
@@ -788,6 +790,7 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
         harness.makeCallback("todo:dispatch:start_thread", { todoId: "t-race" }),
       ),
     ]);
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
   });
 
@@ -812,6 +815,7 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
     await harness.controller.handleInboundEvent(
       harness.makeCallback("todo:full-access:accept", { todoId: "t-shared-fa" }, "actor-a"),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
 
     // Actor B taps Start thread -> MUST see Full Access confirmation, NOT reuse Actor A's confirmation!
@@ -1021,6 +1025,8 @@ describe("messaging todo navigator MBT, 6-platform contract & scaling probes", (
                 break;
             }
           }
+
+          await messagingModules(harness.controller).todos.waitForInFlightDispatches();
 
           // Every delivered intent must satisfy the platform's exact capability contract.
           for (const intent of harness.delivered) {

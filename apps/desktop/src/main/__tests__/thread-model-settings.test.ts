@@ -64,3 +64,45 @@ it("lets an earlier manual selection settle before marking an older migration as
     db.close();
   }
 });
+
+it("reports status unavailable when an ACP thread migration targets a model absent from the catalog", async () => {
+  const db = openInMemoryStateDb();
+  const store = new SqliteOverlayStore(db);
+  const identity = { backend: "acp:antigravity" as const, threadId: "fixture-agy" };
+  const owner = new ThreadModelSettings(store, {}, {
+    acquireClientForSession: async () => { throw new Error("No ACP session expected"); },
+    getInstalledAgent: () => undefined,
+    getSession: () => undefined,
+  }, {
+    resolveCodexModelProvidersFn: () => [],
+    resolveProviderModelDefaultsFn: () => ({}),
+    resolveProviderThreadModelMigrationsFn: () => ({
+      "acp:antigravity": {
+        revision: "rev-2",
+        model: "gemini-4-argon",
+        createdAt: 100,
+      },
+    }),
+  }, async () => {}, () => ({
+    findThreadForWorkspaceHandoff: async () => undefined,
+    getBackendLaunchpadOptions: async () => ({
+      models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", current: true }],
+    }),
+    resolveModelSettings: async (_backend, settings) => settings,
+    threadHasActiveTurn: () => false,
+    acpSessionPromptLocks: new PerKeyAsyncLock(),
+    threadInfoStore: { getSummary: () => undefined },
+  }));
+  try {
+    await store.setThreadModelSettings({ ...identity, model: "gemini-3.8-flash", reasoningEffort: "high" });
+    await expect(owner.applyThreadModelMigration({
+      ...identity,
+      threadCreatedAt: 50,
+    })).resolves.toMatchObject({
+      status: "unavailable",
+      model: "gemini-4-argon",
+    });
+  } finally {
+    db.close();
+  }
+});

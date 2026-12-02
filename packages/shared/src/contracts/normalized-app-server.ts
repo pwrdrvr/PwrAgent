@@ -4,6 +4,7 @@ import type { ProjectForgeAutomation } from "../project-forge-automation";
 import type { ToolAccountingTotals } from "../thread-tool-display";
 import type { ThreadIncidentSummary } from "../thread-incident-summary";
 import type { ThreadPricingDisplay } from "../thread-pricing-display";
+import type { AppServerThreadTurnRecoveryStatus } from "../turn-recovery";
 import type { ThreadGoalState, ThreadGoalView } from "./thread-goal";
 import type {
   AutomationRunFailureReason,
@@ -863,7 +864,7 @@ export type AppServerThreadMessageOrigin = {
   /** Durable cross-thread prerequisite admission. */
   dependencyId?: string;
   stackNotice?: import("./thread-system-messages").StackNotice;
-  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction";
+  systemReason?: "monitor-job-suggestion" | "thread-correspondence" | "app-restart" | "compaction-recovery" | "stack-notice" | "auto-compaction" | "turn-recovery";
   /** Sequence in the sender's durable correspondence log, scoped to this message ID. */
   correspondenceRevision?: number;
   /**
@@ -1433,12 +1434,28 @@ export type ArchiveThreadRequest = {
   backgroundCleanup?: boolean;
   /** Group archive admission revalidates the exact persisted parent before mutation. */
   expectedParent?: { threadId: ThreadIdentifier; backend: AppServerBackendKind; instanceId?: FederationInstanceId } | null;
+  /**
+   * The caller reads `refusal` from the response. Without it, an owner that
+   * refuses a busy thread fails the request, so an older viewer that never
+   * reads `refusal` does not take a refused archive for a done one.
+   */
+  acceptsRefusal?: true;
 };
+
+/**
+ * Why the owner holds an operation back from a thread: a turn or its
+ * sub-agents or background tasks are running, a send is queued, or a thread
+ * in its tray is doing either.
+ */
+export type ThreadBusyRefusal = "running" | "queued" | "subthread-working";
 
 export type ArchiveThreadResponse = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  /** 0 with `refusal`: nothing was archived. */
   archivedAt: number;
+  /** The owner refused to archive a busy thread; nothing changed. */
+  refusal?: ThreadBusyRefusal;
   cleanup: ArchiveThreadCleanupResult[];
   cleanupPending?: boolean;
   /** The viewer mount removed for this archive, if capture was requested. */
@@ -1950,6 +1967,8 @@ export type AppServerReadThreadResponse = {
   display?: ThreadDisplayData;
   /** Transcript read: null if the owner tracks no compaction state. */
   autoCompaction?: AppServerThreadAutoCompactionStatus | null;
+  /** Transcript read: null if the owner tracks no active turn-recovery state. */
+  turnRecovery?: AppServerThreadTurnRecoveryStatus | null;
   /** Opaque hash of the complete owner response, excluding observation timings. */
   replayRevision?: string;
   /** Only in response to knownRevision. Reuse that exact cached response, not this empty replay. */
@@ -2501,6 +2520,8 @@ export type AppServerPendingThreadStartReport = {
   start: AppServerPendingThreadStart;
   phase: AppServerPendingThreadStartPhase;
   createdThreadId?: string;
+  /** The steps begun so far, in order. */
+  stages?: import("./agent").ThreadStartupStage[];
   /** Latest setup state, with bounded cumulative output. */
   setupProgress?: import("./agent").CodexEnvironmentSetupProgressEvent;
   setupFailure?: import("./agent").CodexEnvironmentStartupFailure;
@@ -2708,6 +2729,14 @@ export type AppServerNotification =
             message: string;
             /** This refusal installed a timed account hold for queued work. */
             quotaHeldUntil?: number;
+            /** Explicit rate-limit reset epoch ms reported by the provider protocol. */
+            rateLimitResetAt?: number;
+            /** Sanitized Codex protocol error info for structured failure classification. */
+            codexErrorInfo?: unknown;
+            /** Structured HTTP status code when surfaced by the backend protocol. */
+            httpStatusCode?: number;
+            /** Structured backend error code or result subtype (e.g. Claude subtype or JSON-RPC code). */
+            errorCode?: string | number;
             /**
              * A way forward the client can offer.
              * `claudeSessionGone` resumes the thread in a new session.
@@ -3022,6 +3051,11 @@ export type AppServerNotification =
       params: AppServerThreadAutoCompactionStatus;
     }
   | {
+      /** Sent when the owner's transient turn-recovery status changes. */
+      method: "thread/turnRecovery/updated";
+      params: AppServerThreadTurnRecoveryStatus;
+    }
+  | {
       method: "thread/pricing/updated";
       params: {
         /** Owner listeners may receive changed turn lines. Viewers refetch their selected display. */
@@ -3087,13 +3121,16 @@ export type AppServerNotification =
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
         threadId?: string;
+        threadIds?: string[];
+        settled?: boolean;
+        sidebarEnrichmentRows?: readonly NavigationIdentity[];
         automationId?: string;
         runId?: string;
       };
     }
   | {
       method: "navigation/sidebarEnrichment/updated";
-      params: Record<string, never>;
+      params: { sidebarEnrichmentRows?: readonly NavigationIdentity[] };
     }
   | {
       method: "navigation/providerThreads/refreshed";
@@ -3168,6 +3205,8 @@ export type AppServerNotification =
   | {
       method: "thread/started";
       params: {
+        /** The owner already has this Codex thread in its complete navigation inventory. */
+        navigationChanged?: false;
         threadId?: string;
         thread?: Record<string, unknown>;
       };
@@ -3525,6 +3564,8 @@ export type AppServerNotification =
          * waiting for the next navigation snapshot.
          */
         displayText?: string;
+        /** Explicit model override on the queued entry. */
+        model?: string;
         /** The owner replaced pending input, so existing previews must refresh. */
         inputUpdated?: boolean;
         /**

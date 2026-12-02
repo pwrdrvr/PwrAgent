@@ -1,4 +1,9 @@
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { matchesFactoryOrigin } from "../factory/factory-repository";
+import type {
+  ProviderConcurrencyScheduler,
+  ProviderConcurrencyWaitEntry,
+} from "@pwragent/owner-core/provider-concurrency-scheduler";
 import { DurableTurnRequestError, FACTORY_BUILDER_ISOLATION, type BoundedDurableTurnStart } from "@pwragent/shared/contracts/durable-turn-requests";
 import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
@@ -75,6 +80,7 @@ import { GET_CURRENT_TURN_INPUT_SOURCE } from "../agent-tools/current-turn-input
 import { SELF_STARTED_TURN_ENTRY_PREFIX } from "./thread-pending-wakes";
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
 import type { ThreadTodoMessageTarget } from "@pwragent/shared/contracts/thread-todos";
+import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
 import { ClaudeBackend, ClaudeTurnActiveError } from "../claude/claude-backend";
 import {
   findAdvertisedAcpCompactCommand,
@@ -99,6 +105,11 @@ import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
+import {
+  applySetupProgressToStartupStages,
+  changeThreadStartupStage,
+  settleThreadStartupStages,
+} from "@pwragent/shared/thread-startup-stages";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { TASK_MONITOR_TOOL_NAMESPACE, type TaskMonitorRequest, type TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -177,6 +188,7 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { type ThreadPendingWakeHold } from "@pwragent/shared/contracts/thread-pending-wakes";
 import {
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   navigationWorkingStatePath as resolveThreadWorkingStatePath,
 } from "@pwragent/shared/navigation-query-events";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -248,6 +260,7 @@ import {
   type ArchiveWorktreeResponse,
   type ArchiveThreadRequest,
   type ArchiveThreadResponse,
+  type ThreadBusyRefusal,
   type AppServerListSkillsRequest,
   type AppServerListSkillsResponse,
   type AppServerNotification,
@@ -356,6 +369,7 @@ import {
   type AgentEvent,
   type AppServerCollaborationModeRequest,
   type CodexEnvironmentStartupFailure,
+  type ThreadStartupStage,
   type CodexEnvironmentSetupProgressEvent,
   type CancelQueuedTurnResponse,
   type MoveQueuedTurnRequest,
@@ -378,6 +392,7 @@ import {
   type ReloadCodexMcpServersRequest,
   type RemoveCodexMcpServerRequest,
   type RemoveCodexMcpServerResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type MaterializeDirectoryLaunchpadRequest,
@@ -446,6 +461,7 @@ import { classifyDirectory, navigationPathIdentity, orderByHomePreference } from
 import { mergeThreadLinkedDirectories } from "@pwragent/shared/navigation-state";
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -712,7 +728,10 @@ import {
   assertDesktopProviderAutomationAllowed,
   evaluateDesktopProviderAutomationPolicy,
 } from "../settings/provider-automation-policy-service";
-import { buildSendMessageRedirectTodoInput } from "./provider-automation-todo-redirect";
+import {
+  buildRedirectTodoDedupeKey,
+  buildSendMessageRedirectTodoInput,
+} from "./provider-automation-todo-redirect";
 import {
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
@@ -814,7 +833,7 @@ import {
   pendingRequestDecisionFromMessagingApproval,
   questionnaireAnswerHasValue,
   queuedTurnDisplayText,
-  queuedTurnPauseParams,
+  queuedTurnDispatchParams,
   readFileChangeApprovalFile,
   readNotificationProjectLabel,
   readStatusType,
@@ -847,6 +866,7 @@ import {
   type LocalPullRequestAuthorityResolver,
   type McpProjectToolApprovalCardOffer,
   type MessagingArchiveCleaner,
+  type MessagingArchiveCleanupResult,
   type MessagingArchiveCleanupStore,
   type ModelSettings,
   type ObservedCodexSettings,
@@ -860,6 +880,7 @@ import {
   type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
+  type ArchivedMetadataObservation,
   type StartingTurnOrigin,
   type StartupProviderThreadRefresh,
   type ThreadGitWorkingStateRefreshHandler,
@@ -1114,7 +1135,14 @@ function logBackendLifecycleNotification(
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 /** A thread read at least this slow is logged, so a slow open can be traced. */
 const SLOW_THREAD_READ_MS = 500;
+/** A starting row's setup output refreshes at most this often. */
+const PENDING_START_OUTPUT_REPORT_INTERVAL_MS = 100;
 let threadListCacheSequence = 0;
+
+function requestsStartupArchiveDisplay(callerReason?: ThreadListCallerReason): boolean {
+  return callerReason === "renderer-navigation-query" || callerReason === "federation-navigation-query"
+    || callerReason === "navigation-snapshot" || callerReason === "ipc-list-threads";
+}
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
   return callerReason === "archive-cleanup"
@@ -1183,6 +1211,22 @@ export class DesktopBackendRegistry {
   private readonly codexClient: BackendClient;
   private readonly configStore: RegistryDependencies["configStore"];
   private codexBackendSummary?: BackendSummary;
+  /**
+   * OpenAI-owned models most recently returned by a live Codex `model/list`.
+   * Retained across runtime invalidation and transient `model/list` failures
+   * so updating or switching Codex never drops the catalog back to the static
+   * fallback list while the replacement generation starts.
+   */
+  private lastDiscoveredCodexOwnModels?: BackendModelOption[];
+  /** True once `codexBackendSummary` reflects a live discovery or promotion for this generation. */
+  private codexSummaryDiscovered = false;
+  /** Monotonic revision so an older discovery or promotion refresh cannot overwrite a newer one. */
+  private codexSummaryRefreshRevision = 0;
+  /** Monotonic revision incremented on every Codex model-catalog invalidation so stale `model/list` replies cannot clobber `lastDiscoveredCodexOwnModels`. */
+  private codexModelCatalogRevision = 0;
+  /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
+  private codexSummaryBroadcastBaseline?: string;
+  private codexLiveSummaryRefresh?: Promise<void>;
   private codexBackendGeneration = 0;
   /**
    * Bumped whenever the Codex limits are forgotten (an account or plan
@@ -1471,6 +1515,8 @@ export class DesktopBackendRegistry {
   private durableStartupThreadHydrationAttempted = false;
   private savedStartupThreadRead?: Promise<AppServerThreadSummary[]>;
   private savedStartupThreadMetadataHydrated = false;
+  private savedDisplayArchiveGeneration?: number;
+  private startupArchiveMetadataCacheKey?: string;
   private startupProviderRefreshAttempted = false;
   private startupCodexRefreshFailed = false;
   private startupProviderRefreshPromise?: Promise<void>;
@@ -1511,6 +1557,10 @@ export class DesktopBackendRegistry {
   private lastThreadNameEventSequence = 0;
   private hasLoggedNotificationsEnabledError = false;
   private readonly threadTurnQueue: ThreadTurnQueue;
+  private readonly providerConcurrencyScheduler: ProviderConcurrencyScheduler;
+  private readonly providerConcurrencyAdmissionListeners: Set<
+    (entries: readonly ProviderConcurrencyWaitEntry[]) => void
+  >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
   private appManagementHandler?: PwrAgentAppManagementHandler;
@@ -1837,9 +1887,94 @@ export class DesktopBackendRegistry {
   }
 
   private readThreadAutoCompaction?: (backend: AppServerBackendKind, threadId: string) => AppServerThreadAutoCompactionStatus | undefined;
+  private readThreadTurnRecovery?: (
+    backend: AppServerBackendKind,
+    threadId: string,
+  ) => import("@pwragent/shared/turn-recovery").AppServerThreadTurnRecoveryStatus | undefined;
+  private controlThreadTurnRecoveryHandler?: (request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }) => Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse>;
+  private onTurnRecoveryOperatorActivity?: (params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }) => void;
 
   setThreadAutoCompactionReader(reader: typeof this.readThreadAutoCompaction): void {
     this.readThreadAutoCompaction = reader;
+  }
+
+  setThreadTurnRecoveryReader(reader: typeof this.readThreadTurnRecovery): void {
+    this.readThreadTurnRecovery = reader;
+  }
+
+  setThreadTurnRecoveryController(handler: typeof this.controlThreadTurnRecoveryHandler): void {
+    this.controlThreadTurnRecoveryHandler = handler;
+  }
+
+  setThreadTurnRecoveryOperatorActivityHook(hook: typeof this.onTurnRecoveryOperatorActivity): void {
+    this.onTurnRecoveryOperatorActivity = hook;
+  }
+
+  getBackendRateLimits(
+    backend: AppServerBackendKind,
+  ): readonly BackendRateLimitSummary[] | undefined {
+    return this.planLimits.limits(backend);
+  }
+
+  async resolveTurnRecoveryContext(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    ended?: boolean;
+  }): Promise<import("@pwragent/owner-core/turn-recovery-lifecycle").TurnRecoveryContext> {
+    if (this.closed) {
+      return { turnRunning: false, locked: true };
+    }
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const queued = this.threadTurnQueue.getQueuedEntries({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const hasQueuedWork = queued.some((entry) => !entry.paused);
+    const turnRunning = params.ended
+      ? false
+      : Boolean(this.getActiveTurnForThread({ backend: params.backend, threadId: params.threadId }));
+    const cached = this.getCachedThreadSummary({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    const infoArchived = this.getThreadInfo({
+      backend: params.backend,
+      threadId: params.threadId,
+    })?.archived;
+    const archived =
+      cached?.archivedAt !== undefined
+      || (infoArchived !== undefined
+        ? infoArchived
+        : (overlay?.archiveRetentionStartedAt !== undefined
+          || overlay?.archiveTombstonedAt !== undefined));
+    return {
+      turnRunning,
+      hasQueuedWork,
+      archived,
+      settled: Boolean(overlay?.settledAt),
+      locked: Boolean(overlay?.lock),
+    };
+  }
+
+  async controlThreadTurnRecovery(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    action: import("@pwragent/shared/turn-recovery").ThreadTurnRecoveryAction;
+  }): Promise<import("@pwragent/shared/contracts/agent").ControlThreadTurnRecoveryResponse> {
+    if (!this.controlThreadTurnRecoveryHandler) {
+      return { status: null };
+    }
+    return await this.controlThreadTurnRecoveryHandler(request);
   }
 
   setLocalPullRequestAuthorityResolver(resolver: LocalPullRequestAuthorityResolver | null | undefined): void {
@@ -1893,7 +2028,7 @@ export class DesktopBackendRegistry {
   canonicalizeNavigationThreadPullRequests(
     threads: NavigationSnapshot["threads"],
     demand?: PrMetadataDemand,
-    verifyAttachments = true,
+    verifyAttachments: boolean | ((thread: NavigationSnapshot["threads"][number]) => boolean) = true,
   ): Promise<NavigationSnapshot["threads"]> {
     return this.forgeToolBridge.canonicalizeNavigationThreadPullRequests(threads, demand, verifyAttachments);
   }
@@ -2254,6 +2389,9 @@ export class DesktopBackendRegistry {
     this.modelCatalog = dependencies.modelCatalog;
     this.queuedMessageTitler = dependencies.queuedMessageTitler;
     this.threadTurnQueue = dependencies.threadTurnQueue;
+    this.providerConcurrencyScheduler = dependencies.providerConcurrencyScheduler;
+    this.providerConcurrencyAdmissionListeners =
+      dependencies.providerConcurrencyAdmissionListeners;
     this.isCodexBootstrapDeferredFn = dependencies.isCodexBootstrapDeferredFn;
     this.isBootstrapModeFn = dependencies.isBootstrapModeFn;
     this.planLimits = dependencies.planLimits;
@@ -2616,6 +2754,7 @@ export class DesktopBackendRegistry {
       get threadHandoffReservations() { return current().threadWorkspaceService.threadHandoffReservationRecords; },
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
+      threadArchiveBusy: (params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined => current().threadArchiveBusy(params),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
@@ -3863,6 +4002,8 @@ export class DesktopBackendRegistry {
         ...(nestedHere ? { parentKey } : {}),
         pinned: Boolean(thread.pinnedRank),
         remote: Boolean(thread.federation?.ref),
+        settledAt: thread.settledAt,
+        snoozedUntil: thread.snoozedUntil,
         subthreadsCollapsed: thread.subthreadsCollapsed === true,
         threadId: thread.id,
       });
@@ -4236,7 +4377,10 @@ export class DesktopBackendRegistry {
                 displayText: queuedTurnDisplayText(event.entry.input),
                 manualReleaseRequired:
                   event.entry.manualReleaseRequired === true,
-                ...queuedTurnPauseParams(event.entry),
+                ...queuedTurnDispatchParams(event.entry),
+                ...(event.entry.concurrencyWait
+                  ? { concurrencyWait: event.entry.concurrencyWait }
+                  : {}),
                 ...(event.entry.holdReason
                   ? { errorMessage: event.entry.holdReason }
                   : {}),
@@ -4261,7 +4405,7 @@ export class DesktopBackendRegistry {
                       displayText: queuedTurnDisplayText(event.entry.input),
                       errorMessage: event.reason,
                       manualReleaseRequired: true,
-                      ...queuedTurnPauseParams(event.entry),
+                      ...queuedTurnDispatchParams(event.entry),
                     }
                   : event.type === "blocked"
                     ? {
@@ -4347,9 +4491,10 @@ export class DesktopBackendRegistry {
       ]);
     }
     if (request.refreshModels === true) {
+      this.codexModelCatalogRevision += 1;
       this.modelCatalog.invalidate();
     } else if (request.refreshModels === "codex") {
-      this.modelCatalog.invalidate("codex");
+      this.invalidateCodexModelCatalog();
     }
     if (request.refreshRateLimits) {
       await withCodexRequestActivity({ countsAsActivity: false }, () => this.refreshCodexQuotas());
@@ -4367,7 +4512,7 @@ export class DesktopBackendRegistry {
     const acpSummaries = !policy || policy.enabledBackends.some(isAcpBackendId)
       ? await this.acpBackend.describeInstalledBackends(refreshAntigravityQuota)
       : [];
-    const summaries = [codexSummary, this.claudeBackend.summary()];
+    const summaries = [codexSummary, this.claudeBackend.summary(this.startupProviderRefreshStatus?.state === "checking")];
     const enabled = [...summaries, ...acpSummaries].filter(backend => !policy || policy.enabledBackends.includes(backend.kind))
       .map(backend => !policy ? backend : { ...backend,
         ...(backend.kind === "codex" && !this.codexOpenAiProviderEnabled ? { codexOpenAiProviderEnabled: false as const } : {}),
@@ -4408,8 +4553,12 @@ export class DesktopBackendRegistry {
     // permitted discovery or ordinary provider operation initializes it. A
     // running app server is replaced by a new generation from the selected
     // command, and drains what it is still running.
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.codexBackendGeneration += 1;
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
     this.codexBackendSummary = undefined;
+    this.codexSummaryDiscovered = false;
     this.planLimits.forget("codex");
     this.codexQuotaRefresh = undefined;
     this.codexQuotaRefreshAt = undefined;
@@ -4419,7 +4568,7 @@ export class DesktopBackendRegistry {
       clearTimeout(this.codexRateLimitBroadcastTimer);
       this.codexRateLimitBroadcastTimer = undefined;
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     this.codexRuntimeSupervisor.setRuntimeRestartPending(true);
     await this.codexRuntimeSupervisor.requestCodexRuntimeSwitch();
   }
@@ -4669,6 +4818,10 @@ export class DesktopBackendRegistry {
       ...params,
       enrichDirectories:
         params.enrichDirectories ?? shouldEnrichThreadDirectories(params.callerReason),
+      // To-do and workspace reads use any same-ID metadata already in memory.
+      // A newly scheduled walk cannot contribute to their current active read.
+      cacheOnlyArchivedMetadata: (params.cacheOnlyArchivedMetadata === true || params.callerReason === "thread-todo-owners") && !params.archived
+        && !params.skipArchivedMetadataRefresh && (params.backend === undefined || params.backend === "codex"),
     };
     // A new inventory replaces the previous observation of the same query.
     // Point callers share provider rows, and keep retained hits separate from them.
@@ -4695,8 +4848,12 @@ export class DesktopBackendRegistry {
     const cached = this.findReusableThreadListCache(normalizedParams, cacheKey, now);
     const cachedState = cached && this.threadListCache.get(cached.cacheKey);
     const latestCodex = this.latestCompleteCodexInventory.get(params.archived === true) ?? 0;
+    // Incomplete bulk To-do results enter the complete-inventory retry. The
+    // retry has its own cache and can reuse the newer successful observation.
+    const needsCurrentCodex = nativeOnly || (params.callerReason === "thread-todo-owners" && normalizedParams.cacheOnlyArchivedMetadata
+      && (!cachedState?.threads || !this.isIncompleteThreadList(cachedState.threads)));
     if (cached && cachedState && Boolean(cachedState.lookupOnly) === nativeOnly
-      && (!nativeOnly || (cachedState.observationSequence ?? 0) >= latestCodex)) {
+      && (!needsCurrentCodex || (cachedState.observationSequence ?? 0) >= latestCodex)) {
       listingDiagnostics.link("registry", cached.pending ? "coalesced" : "cache-hit", cached.value, {
         caller: normalizedParams.callerReason,
         provider: normalizedParams.backend === "codex" ? "codex" : normalizedParams.backend ? "acp" : "all",
@@ -4717,7 +4874,15 @@ export class DesktopBackendRegistry {
         source: cached.source,
         threadCount: cached.threadCount,
       });
-      return select(await cached.value, cachedState);
+      this.bindNavigationArchiveDisplay(normalizedParams, cached.cacheKey, cachedState);
+      if (cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState);
+      }
+      const threads = await cached.value;
+      if (!cachedState.archivedMetadataObservation) {
+        this.scheduleArchivedMetadataForDisplay(normalizedParams, cached.cacheKey, cachedState, threads);
+      }
+      return select(threads, cachedState);
     }
 
     const startedAt = Date.now();
@@ -4736,9 +4901,16 @@ export class DesktopBackendRegistry {
     // An event can invalidate or replace this entry while the read awaits
     // enrichment. Only the promise that still owns the key may publish it.
     const displayMetadataObservationSequence = this.reserveThreadInfoObservation();
+    const observesArchiveMetadata = !params.archived && !params.skipArchivedMetadataRefresh && !params.filter?.trim();
     const pendingState: ThreadListCacheState = {
+      forceRefresh: normalizedParams.forceRefresh,
       archived: normalizedParams.archived === true,
       ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
+      deferredArchiveMetadata: normalizedParams.cacheOnlyArchivedMetadata
+        ? params.callerReason === "startup-provider-refresh" ? "startup" : "cache-only" : undefined,
+      ...(!params.backend && observesArchiveMetadata ? { codexArchiveDisplay: new ArchiveDisplayDemand() } : {}),
+      ...(observesArchiveMetadata && params.backend === "codex"
+        ? { archivedMetadataObservation: Promise.withResolvers<ArchivedMetadataObservation | undefined>() } : {}),
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -4817,6 +4989,7 @@ export class DesktopBackendRegistry {
         return threads;
       })
       .catch((error) => {
+        pendingState.archivedMetadataObservation?.resolve(undefined);
         if (this.threadListCache.get(cacheKey) === pendingState) {
           this.threadListCache.delete(cacheKey);
         }
@@ -4839,6 +5012,14 @@ export class DesktopBackendRegistry {
     listingDiagnostics.remember(promise, execution);
     pendingState.promise = promise;
     this.threadListCache.set(cacheKey, pendingState);
+    // A sidebar can paint saved rows before Codex discovery is admitted.
+    if (pendingState.deferredArchiveMetadata === "startup") {
+      this.startupArchiveMetadataCacheKey = cacheKey;
+      if (this.savedDisplayArchiveGeneration === this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")) {
+        this.scheduleArchivedMetadataForDisplay({ callerReason: "navigation-snapshot" }, cacheKey, pendingState);
+      }
+    }
+    this.bindNavigationArchiveDisplay(normalizedParams, cacheKey, pendingState);
     return select(await promise, pendingState);
   }
 
@@ -5561,7 +5742,7 @@ export class DesktopBackendRegistry {
   }
 
   private async readThreadList(
-    params: RegistryThreadListParams & { enrichDirectories: boolean },
+    params: RegistryThreadListParams & { enrichDirectories: boolean; cacheOnlyArchivedMetadata?: boolean },
     displayMetadataObservationSequence: number,
     cache: { cacheKey: string; pendingState: ThreadListCacheState; nativeOnly: boolean },
   ): Promise<AppServerThreadSummary[]> {
@@ -5570,6 +5751,7 @@ export class DesktopBackendRegistry {
       displayMetadataObservationSequence,
     );
     if (durableThreads) {
+      cache.pendingState.archivedMetadataObservation?.resolve(undefined);
       return durableThreads;
     }
     if (params.forceRefresh && !params.skipArchivedMetadataRefresh) {
@@ -5595,9 +5777,20 @@ export class DesktopBackendRegistry {
       const sibling = canShareProviderRead
         ? this.threadListCache.get(this.buildThreadListCacheKey({ ...params, enrichEnvironmentOptions: !enrichEnvironmentOptions }))
         : undefined;
-      const providerRead = sibling?.providerRead ?? {
+      const reusableRead = params.cacheOnlyArchivedMetadata || !sibling?.deferredArchiveMetadata
+        || sibling.archivedMetadataObservation
+        ? sibling?.providerRead : undefined;
+      if (reusableRead && sibling) {
+        cache.pendingState.archivedMetadataObservation?.resolve(sibling.archivedMetadataObservation?.promise);
+        cache.pendingState.deferredArchiveMetadata = sibling.deferredArchiveMetadata;
+        cache.pendingState.archivedMetadataObservation = sibling.archivedMetadataObservation;
+        this.scheduleArchivedMetadataForDisplay(params, cache.cacheKey, cache.pendingState);
+      }
+      const providerRead = reusableRead ?? {
         observationSequence: displayMetadataObservationSequence,
-        result: this.readProviderThreadList(params.backend, params, diagnostics, displayMetadataObservationSequence),
+        result: this.readProviderThreadList(
+          params.backend, params, diagnostics, displayMetadataObservationSequence, cache.pendingState.archivedMetadataObservation,
+        ),
       };
       if (canShareProviderRead) cache.pendingState.providerRead = providerRead;
       const listed = await providerRead.result;
@@ -5622,7 +5815,7 @@ export class DesktopBackendRegistry {
       return inventory;
     }
 
-    const codexParams = { ...params, backend: "codex" as const };
+    const codexParams = { ...params, backend: "codex" as const, archiveDisplay: cache.pendingState.codexArchiveDisplay };
     const codexRead = cache.nativeOnly ? this.readThreadInventory(codexParams, true) : this.listThreads(codexParams);
     const [codexThreads, acpThreads, claudeThreads] = await Promise.all([
       codexRead.then(threads => {
@@ -5665,6 +5858,68 @@ export class DesktopBackendRegistry {
     return threads;
   }
 
+  private bindNavigationArchiveDisplay(params: RegistryThreadListParams, key: string, state: ThreadListCacheState): void {
+    if (!params.archiveDisplay || !(state.archivedMetadataObservation || state.codexArchiveDisplay || state.deferredArchiveMetadata)) return;
+    // An index can outlive the registry entry. Retain neither its provider
+    // rows nor authority to schedule after the entry is replaced.
+    const reference = new WeakRef(state);
+    const filter = params.filter;
+    params.archiveDisplay.bind((callerReason) => {
+      const current = reference.deref();
+      if (current) this.scheduleArchiveForObservation({ callerReason, filter }, key, current, current.threads);
+    });
+  }
+
+  private scheduleArchivedMetadataForDisplay(
+    params: Pick<RegistryThreadListParams, "cacheOnlyArchivedMetadata" | "callerReason" | "filter">,
+    cacheKey: string,
+    state: ThreadListCacheState,
+    threads?: AppServerThreadSummary[],
+  ): void {
+    if (!state.deferredArchiveMetadata || params.cacheOnlyArchivedMetadata) return;
+    if (state.deferredArchiveMetadata === "startup" && !requestsStartupArchiveDisplay(params.callerReason)) return;
+    this.scheduleArchiveForObservation(params, cacheKey, state, threads);
+  }
+
+  private scheduleArchiveForObservation(
+    params: Pick<RegistryThreadListParams, "callerReason" | "filter">,
+    cacheKey: string,
+    state: ThreadListCacheState,
+    threads?: AppServerThreadSummary[],
+  ): void {
+    if (state.codexArchiveDisplay) {
+      if (!this.closed && this.threadListCache.get(cacheKey) === state) state.codexArchiveDisplay.request(params.callerReason ?? "thread-list");
+      return;
+    }
+    const schedule = () => !this.closed && this.threadListCache.get(cacheKey) === state
+      && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
+        callerReason: params.callerReason ?? "thread-list",
+        ownerId: this.threadListCacheOwnerId,
+      });
+    if (state.archivedMetadataObservation) {
+      // A display needs only the active pages to request its sidecar. Its
+      // result still waits for the normal worker and overlay projection.
+      if (state.waitingForArchiveDisplay) return;
+      state.waitingForArchiveDisplay = true;
+      void state.archivedMetadataObservation.promise.then((observation) => {
+        state.waitingForArchiveDisplay = false;
+        if (!observation) return;
+        const scheduleCurrent = () => {
+          const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+          if (observation.cleanupGeneration === generation
+            && (observation.scheduledGeneration !== generation || this.codexClient.shouldDeferArchivedThreadMetadataRefresh?.(params.filter) === false)
+            && schedule()) {
+            observation.scheduledGeneration = generation;
+          }
+        };
+        scheduleCurrent();
+        observation.pendingMembership?.set(state, scheduleCurrent);
+      });
+    } else if (threads && (state.deferredArchiveMetadata === "startup" || !this.isIncompleteThreadList(threads)) && schedule()) {
+      delete state.deferredArchiveMetadata;
+    }
+  }
+
   /**
    * Whether this listing stands in an empty Codex inventory for a failed
    * provider read. Navigation coverage asks this of the listing an index was
@@ -5698,9 +5953,11 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     diagnostics: { callerReason: ThreadListCallerReason; ownerId: string },
     observationSequence: number,
+    archivedMetadataObservation?: ThreadListCacheState["archivedMetadataObservation"],
   ): Promise<{ threads: AppServerThreadSummary[]; enriched: boolean }> {
     if (backend === "claude") {
       const threads = await this.claudeBackend.listThreads(params);
@@ -5711,7 +5968,10 @@ export class DesktopBackendRegistry {
     }
     if (backend === "codex") {
       const archiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
-      const listed = await this.listCodexThreads({
+      const observation: ArchivedMetadataObservation | undefined = archivedMetadataObservation && {
+        cleanupGeneration: archiveGeneration, pendingMembership: new Map(),
+      };
+      const list = this.listCodexThreads({
         archived: params.archived,
         enrichDirectories: params.enrichDirectories,
         ...(params.enrichDirectories && params.forceRefresh ? { revalidateDirectories: true } : {}),
@@ -5719,7 +5979,9 @@ export class DesktopBackendRegistry {
         limit: params.limit,
         maxPages: params.maxPages,
         skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh,
-      }, diagnostics);
+        ...(params.cacheOnlyArchivedMetadata ? { cacheOnlyArchivedMetadata: true } : {}),
+      }, diagnostics, archivedMetadataObservation && (() => archivedMetadataObservation.resolve(observation)));
+      const listed = await (archivedMetadataObservation ? list.finally(() => archivedMetadataObservation.resolve(undefined)) : list);
       const threads = this.inheritThreadListReadState(
         await this.filterArchivedThreadsPresentInActiveList({
           archived: params.archived,
@@ -5743,7 +6005,15 @@ export class DesktopBackendRegistry {
             && !this.isIncompleteThreadList(threads),
           threads,
         });
+        // This read can itself advance the fence by discovering changed
+        // membership. The cleanup updates it synchronously before yielding.
+        const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+        if (observation && generation !== archiveGeneration) {
+          observation.cleanupGeneration = generation;
+          for (const request of observation.pendingMembership!.values()) request();
+        }
       }
+      if (observation) observation.pendingMembership = undefined;
       return { threads, enriched: params.enrichDirectories };
     }
     return {
@@ -5785,6 +6055,8 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       requireComplete?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
+      skipArchivedMetadataRefresh?: boolean;
     },
     displayMetadataObservationSequence: number,
   ): Promise<AppServerThreadSummary[] | undefined> {
@@ -5804,6 +6076,9 @@ export class DesktopBackendRegistry {
     }
 
     this.durableStartupThreadHydrationAttempted = true;
+    if (params.callerReason === "navigation-snapshot" && !params.skipArchivedMetadataRefresh && !params.cacheOnlyArchivedMetadata) {
+      this.requestStartupNavigationArchiveMetadata(undefined, params.callerReason);
+    }
     const rows = await this.hydrateSavedStartupThreads(displayMetadataObservationSequence);
     const limit = params.limit;
     let codexRows = 0;
@@ -5854,6 +6129,21 @@ export class DesktopBackendRegistry {
     });
   }
 
+  /** A display may reuse a saved index without reaching a live provider list. */
+  requestStartupNavigationArchiveMetadata(backend: AppServerBackendScope | undefined, callerReason: ThreadListCallerReason): void {
+    if ((backend && backend !== "all" && backend !== "codex") || !this.providerThreadSnapshotStore
+      || this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return;
+    // Publication transfers demand from the startup Codex key to the aggregate
+    // key. A restore or an overtaking read can evict either observation.
+    const key = this.startupArchiveMetadataCacheKey;
+    if (key === undefined) {
+      this.savedDisplayArchiveGeneration = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
+      return;
+    }
+    const state = this.threadListCache.get(key);
+    if (state?.deferredArchiveMetadata === "startup") this.scheduleArchiveForObservation({ callerReason }, key, state, state.threads);
+  }
+
   private hydrateSavedStartupThreads(sequence?: number): Promise<AppServerThreadSummary[]> {
     if (this.savedStartupThreadRead) return this.savedStartupThreadRead;
     this.savedStartupThreadRead = this.readSavedStartupThreads(sequence ?? this.reserveThreadInfoObservation()).finally(() => {
@@ -5875,7 +6165,8 @@ export class DesktopBackendRegistry {
     if (this.closed) return [];
     if (!this.savedStartupThreadMetadataHydrated) this.confirmRetainedNativeOwners(savedCodex);
     // A completed live listing can contribute threads created by this owner
-    // during startup. Pending starts cover local creation before that listing.
+    // during startup, including a completed To-do read. Pending starts cover
+    // local creation before that listing.
     const key = this.buildThreadListCacheKey({ backend: "codex", enrichDirectories: false });
     const cached = this.threadListCache.get(key);
     const liveCodex = cached?.threads && (cached.expiresAt ?? 0) > Date.now() && !this.isIncompleteThreadList(cached.threads)
@@ -5973,7 +6264,7 @@ export class DesktopBackendRegistry {
       const results = await Promise.allSettled([
         this.refreshCodexProviderAtStartup(permit),
         this.refreshAcpProviderThreadsAtStartup(permit),
-        this.claudeBackend.discover().then(async () => ({
+        this.claudeBackend.discover({ models: "background-gateway" }).then(async () => ({
           backends: ["claude" as const],
           threads: await this.listThreads({ backend: "claude", forceRefresh: true }),
         })),
@@ -6071,6 +6362,7 @@ export class DesktopBackendRegistry {
     const threads = await this.listThreads({
       backend: "codex",
       callerReason: "startup-provider-refresh",
+      cacheOnlyArchivedMetadata: true,
       enrichDirectories: false,
       forceRefresh: true,
     });
@@ -6083,7 +6375,7 @@ export class DesktopBackendRegistry {
     backendRegistryLog.info("startup Codex backend discovery completed", {
       durationMs: Math.round(performance.now() - discoveryStartedAt),
     });
-    return { backends: ["codex"], threads };
+    return { backends: ["codex"], threads, deferredCodexArchiveMetadata: true };
   }
 
   private async refreshAcpProviderThreadsAtStartup(
@@ -6169,7 +6461,13 @@ export class DesktopBackendRegistry {
     // A thread or turn can start during discovery. Keep any newer listing
     // already cached or in flight when discarding the earlier inventory.
     if (this.threadListCacheRevision !== cacheRevision) return;
-    this.invalidateThreadListCache();
+    const deferred = refreshes.some(refresh => refresh.deferredCodexArchiveMetadata);
+    if (deferred) {
+      this.threadArchiveCoordinator.fenceStartupInventoryPublication();
+      this.evictThreadListCache();
+    } else {
+      this.invalidateThreadListCache();
+    }
     const incomplete = codexIncomplete || refreshes.some(({ threads }) => this.isIncompleteThreadList(threads));
     if (incomplete) this.incompleteThreadLists.add(currentThreads);
     if (this.threadListsWithEnvironmentTimeouts.has(acpThreads)
@@ -6180,8 +6478,13 @@ export class DesktopBackendRegistry {
       callerReason: "navigation-snapshot",
       enrichDirectories: false,
     });
+    this.startupArchiveMetadataCacheKey = deferred ? cacheKey : undefined;
+    const archivedMetadataObservation = deferred ? Promise.withResolvers<ArchivedMetadataObservation | undefined>() : undefined;
+    archivedMetadataObservation?.resolve({ cleanupGeneration: this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex") });
     this.threadListCache.set(cacheKey, {
+      archivedMetadataObservation,
       archived: false,
+      deferredArchiveMetadata: deferred ? "startup" : undefined,
       expiresAt: Date.now() + this.threadListReuseWindowMs(currentThreads),
       threads: currentThreads,
       observationSequence,
@@ -7247,23 +7550,72 @@ export class DesktopBackendRegistry {
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
     }));
     lease.bindSession(session.sessionId);
-    if (
-      this.usesSlashControlledAcpExecutionModes(params.backend) &&
-      params.executionMode !== "default"
-    ) {
-      await this.applyAcpThreadExecutionMode({
-        backend: params.backend,
-        threadId: session.sessionId,
-        executionMode: params.executionMode,
-      });
+    const extractRequestedAcpModel = (): string | undefined => {
+      const capabilities = this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+      const modelOptionId = findAcpModelConfigOption(capabilities)?.id;
+      return effectiveAcpRuntime?.currentModelId
+        ?? (modelOptionId ? effectiveAcpRuntime?.configValues?.[modelOptionId] : undefined)
+        ?? effectiveAcpRuntime?.configValues?.model;
+    };
+    const cleanupFailedStartSession = async (): Promise<void> => {
+      const deleted = await client.deleteSession?.(session.sessionId).catch(() => false);
+      if (!deleted) {
+        await client.closeSessionForArchive?.(session.sessionId).catch(() => undefined);
+      }
+      this.acpBackend.discardFailedSession(params.backend, session.sessionId);
+    };
+    try {
+      const requestedModel = extractRequestedAcpModel();
+      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+      if (
+        requestedModel
+        && liveModels.length > 0
+        && !liveModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: liveModels.map((model) => model.id),
+        }));
+      }
+      if (
+        this.usesSlashControlledAcpExecutionModes(params.backend) &&
+        params.executionMode !== "default"
+      ) {
+        await this.applyAcpThreadExecutionMode({
+          backend: params.backend,
+          threadId: session.sessionId,
+          executionMode: params.executionMode,
+        });
+      }
+      await this.applyAcpRuntimeSelection(
+        params.backend,
+        client,
+        session.sessionId,
+        effectiveAcpRuntime,
+        params.reasoningEffort,
+      );
+    } catch (error) {
+      await cleanupFailedStartSession();
+      const requestedModel = extractRequestedAcpModel();
+      const liveModels = this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+      if (
+        requestedModel
+        && liveModels.length > 0
+        && !liveModels.some((model) => model.id === requestedModel)
+      ) {
+        const message = formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: liveModels.map((model) => model.id),
+        });
+        if (error instanceof Error && error.message === message) {
+          throw error;
+        }
+        throw new Error(message, { cause: error });
+      }
+      throw error;
     }
-    await this.applyAcpRuntimeSelection(
-      params.backend,
-      client,
-      session.sessionId,
-      effectiveAcpRuntime,
-      params.reasoningEffort,
-    );
     return {
       threadId: session.sessionId,
       executionMode: this.recordStartedAcpExecutionMode(
@@ -7351,7 +7703,7 @@ export class DesktopBackendRegistry {
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
-    this.acpBackend.assertQuotaAvailable(params.backend);
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
@@ -7409,6 +7761,7 @@ export class DesktopBackendRegistry {
         this.acpBackend.upsertSession(confirmed);
       }
     }
+    const priorAcpRuntime = sessionForTurn.acpRuntime;
     if (sessionForTurn.requiresAgentSessionRebind) {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
@@ -7437,7 +7790,39 @@ export class DesktopBackendRegistry {
       (modelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[modelConfigOption.id]
         : undefined) ??
-      sessionForTurn.acpRuntime?.currentModelId;
+      sessionForTurn.acpRuntime?.currentModelId ??
+      sessionForTurn.acpRuntime?.configValues?.model;
+    const liveModels =
+      this.acpBackend.getLaunchpadOptions(params.backend)?.models ?? [];
+    const targetModel = params.model ?? currentModel;
+    if (
+      targetModel
+      && liveModels.length > 0
+      && !liveModels.some((model) => model.id === targetModel)
+    ) {
+      const latestSession = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId);
+      if (latestSession && priorAcpRuntime) {
+        this.acpBackend.upsertSession({
+          ...latestSession,
+          acpRuntime: priorAcpRuntime,
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: sessionForTurn.sessionId,
+              acpRuntime: priorAcpRuntime,
+            },
+          },
+        });
+      }
+      throw new Error(formatUnavailableModelMessage({
+        backend: params.backend,
+        model: targetModel,
+        availableModels: liveModels.map((model) => model.id),
+      }));
+    }
     const currentReasoningEffort =
       (thoughtLevelConfigOption
         ? sessionForTurn.acpRuntime?.configValues?.[
@@ -7468,7 +7853,7 @@ export class DesktopBackendRegistry {
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
-    this.acpBackend.assertQuotaAvailable(params.backend);
+    this.acpBackend.assertQuotaAvailable(params.backend, params.threadId, params.model);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -7790,10 +8175,36 @@ export class DesktopBackendRegistry {
     return this.threadArchiveCoordinator.publishArchivedThreadAutomationRetirements(retired);
   }
 
+  /** `refuseBusy` re-checks {@link threadArchiveBusy} at the archive's mutation. */
   archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true },
   ): Promise<ArchiveThreadResponse> {
-    return this.threadArchiveCoordinator.archiveThread(request);
+    const backend = request.backend ?? "codex";
+    const result = this.threadArchiveCoordinator.archiveThread(request);
+    void result.then(
+      () => {
+        this.providerConcurrencyScheduler?.releaseSlot(
+          backend,
+          buildThreadIdentityKey(backend, request.threadId),
+          "archived",
+        );
+      },
+      () => undefined,
+    );
+    return result;
+  }
+
+  getProviderConcurrencyScheduler(): ProviderConcurrencyScheduler {
+    return this.providerConcurrencyScheduler;
+  }
+
+  onProviderConcurrencyAdmitted(
+    listener: (entries: readonly ProviderConcurrencyWaitEntry[]) => void,
+  ): () => void {
+    this.providerConcurrencyAdmissionListeners.add(listener);
+    return () => {
+      this.providerConcurrencyAdmissionListeners.delete(listener);
+    };
   }
 
   getArchiveCleanupCountForQuit(): number {
@@ -8725,9 +9136,12 @@ export class DesktopBackendRegistry {
         ...await this.threadUsageLedger.readPricingSubAgents({ backend, threadId: request.threadId, pricing: data.pricing }),
         activeTurnId: this.getActiveTurnForThread({ backend, threadId: request.threadId })?.turnId,
       });
-      return this.readThreadAutoCompaction
+      const withCompaction = this.readThreadAutoCompaction
         ? { ...display, autoCompaction: this.readThreadAutoCompaction(backend, request.threadId) ?? null }
         : display;
+      return this.readThreadTurnRecovery
+        ? { ...withCompaction, turnRecovery: this.readThreadTurnRecovery(backend, request.threadId) ?? null }
+        : withCompaction;
     }
     this.assertNotBootstrap("readThread");
     const { resource, monitorId } = request.display;
@@ -9777,6 +10191,91 @@ export class DesktopBackendRegistry {
     return pinnedRank;
   }
 
+  private async isUnpinnedEmptyForCreation(
+    directory: CreatedThreadDirectoryVisibility,
+    created: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<boolean> {
+    const now = Date.now();
+    const localRootsByBackend = new Map<AppServerBackendKind, CreatedThreadVisibilityRow[]>();
+    let hasPin = false;
+    for (const row of directory.rowsByThreadKey.values()) {
+      if (row.parentKey) continue;
+      if (row.remote) {
+        if (row.pinned) hasPin = true;
+        else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
+        continue;
+      }
+      // The provider can list the new root before creation finishes.
+      if (row.backend === created.backend && row.threadId === created.threadId) continue;
+      const roots = localRootsByBackend.get(row.backend);
+      if (roots) roots.push(row);
+      else localRootsByBackend.set(row.backend, [row]);
+    }
+
+    // Membership comes from the last complete directory read. A placement
+    // edit can commit before that index refreshes, so read local overlays at
+    // acceptance. In particular, an absent snooze on a saved overlay is awake.
+    const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
+    const batchSize = 100;
+    for (const [backend, roots] of localRootsByBackend) {
+      for (let offset = 0; offset < roots.length; offset += batchSize) {
+        const batch = roots.slice(offset, offset + batchSize);
+        const overlays = await readOverlays.call(this.overlayStore, { backend, threadIds: batch.map((row) => row.threadId) });
+        for (const row of batch) {
+          const overlay = overlays[row.threadId];
+          if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+          if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) {
+            hasPin = true;
+            continue;
+          }
+          const placement = overlay ?? row;
+          if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
+        }
+      }
+    }
+    return hasPin;
+  }
+
+  /**
+   * Open every collapsed local ancestor tray along a newly created sub-thread's
+   * parent chain so the child is never trapped behind a folded chevron.
+   */
+  private async uncollapseCreatedThreadParentChain(
+    parent: { backend: AppServerBackendKind; threadId: string },
+  ): Promise<void> {
+    const seen = new Set<string>();
+    let current: { backend: AppServerBackendKind; threadId: string } | undefined = parent;
+    while (current) {
+      const key = buildThreadIdentityKey(current.backend, current.threadId);
+      if (seen.has(key)) break;
+      seen.add(key);
+      const overlay = await this.overlayStore.getThreadOverlayState(current);
+      if (overlay?.subthreadsCollapsed === true) {
+        await this.overlayStore.setSubthreadsCollapsed?.({
+          backend: current.backend,
+          parentThreadId: current.threadId,
+          collapsed: false,
+        });
+        await this.emit({
+          backend: current.backend,
+          notification: {
+            method: "thread/subthreadsCollapsed/updated",
+            params: {
+              parentThreadId: current.threadId,
+              collapsed: false,
+            },
+          },
+        });
+      }
+      const nextParentId = overlay?.parentThreadId?.trim();
+      if (!overlay || !nextParentId || overlay.parentThreadInstanceId) break;
+      current = {
+        backend: overlay.parentThreadBackend ?? current.backend,
+        threadId: nextParentId,
+      };
+    }
+  }
+
   private async finalizeCreatedThreadVisibility(params: {
     backend: AppServerBackendKind;
     directoryKey?: string;
@@ -9788,6 +10287,13 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
+      const parentThreadId = params.parentThreadId?.trim();
+      if (parentThreadId && !params.parentThreadInstanceId) {
+        await this.uncollapseCreatedThreadParentChain({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+        });
+      }
       const checkoutGroups = this.overlayStore.readProjectCheckoutGroups?.();
       const { directoryKey, directory } = this.resolveCreatedThreadDirectoryVisibility(params, checkoutGroups);
       if (!directoryKey) return {};
@@ -9795,18 +10301,7 @@ export class DesktopBackendRegistry {
       // complete navigation inventory or an old scan is still in flight.
       const overlay = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
       const collapsed = overlay?.directoryThreadsCollapsed ?? directory?.directoryThreadsCollapsed;
-      if (!collapsed) {
-        if (!directory?.hasPinnedTopLevelThread) return {};
-        // With only pins left, Unpinned has no disclosure to close.
-        // Treat that empty section as closed too. A refresh may already include
-        // this creation; it must not count as pre-existing unpinned overflow.
-        for (const row of directory.rowsByThreadKey.values()) {
-          if (!row.parentKey && !row.pinned
-            && (row.remote || row.backend !== params.backend || row.threadId !== params.threadId)) {
-            return {};
-          }
-        }
-      }
+      if (!collapsed && !directory?.hasPinnedTopLevelThread) return {};
 
       // A sub-thread renders inside its group, so what has to be visible is the
       // group, not the child. Pinning the child instead would put a `pinnedRank`
@@ -9814,18 +10309,20 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      const parentThreadId = params.parentThreadId?.trim();
       if (parentThreadId) {
         if (params.parentThreadInstanceId) return {};
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };
         const indexed = directory ? this.resolveCreatedThreadVisibilityAncestor({ ...parent, directory }) : undefined;
         const ancestor = indexed ?? await this.resolveUnindexedCreatedThreadParent(parent, directoryKey, checkoutGroups);
         if (!ancestor) return {};
-        if (ancestor !== "outside") return await this.revealCreatedThreadGroup({ ancestor, directoryKey });
+        if (ancestor !== "outside") {
+          return collapsed ? await this.revealCreatedThreadGroup({ ancestor, directoryKey }) : {};
+        }
       }
 
       // No ancestor this directory renders — the new thread is a top-level row
-      // here, so it is the row that needs the pin.
+      // here. A hidden, empty Unpinned section acts as folded for roots only.
+      if (!collapsed && (!directory || !await this.isUnpinnedEmptyForCreation(directory, params))) return {};
       const pinnedRank = await this.prependCreatedThreadPin(params);
       return pinnedRank ? { pinnedRank } : {};
     } catch (error) {
@@ -9977,14 +10474,26 @@ export class DesktopBackendRegistry {
     let createdThreadId: string | undefined;
     let setupProgress: CodexEnvironmentSetupProgressEvent | undefined;
     let setupFailure: CodexEnvironmentStartupFailure | undefined;
+    let stages: ThreadStartupStage[] = [];
     let delivery = Promise.resolve();
+    let ended = false;
+    // Each report carries the start's whole (bounded) setup output, so output
+    // is reported at most once per interval rather than once per chunk.
+    let outputFlush: ReturnType<typeof setTimeout> | undefined;
+    const snapshotOf = (phase: AppServerPendingThreadStartPhase): AppServerPendingThreadStartReport => ({
+      start, phase,
+      ...(createdThreadId ? { createdThreadId } : {}),
+      ...(stages.length ? { stages } : {}),
+      ...(setupProgress ? { setupProgress } : {}),
+      ...(setupFailure ? { setupFailure } : {}),
+    });
     const report = (phase: AppServerPendingThreadStartPhase): Promise<void> => {
-      const snapshot: AppServerPendingThreadStartReport = {
-        start, phase,
-        ...(createdThreadId ? { createdThreadId } : {}),
-        ...(setupProgress ? { setupProgress } : {}),
-        ...(setupFailure ? { setupFailure } : {}),
-      };
+      if (outputFlush) clearTimeout(outputFlush);
+      outputFlush = undefined;
+      if (phase === "ended") ended = true;
+      // A start that ends unlanded failed or was cancelled in its running step.
+      if (phase === "ended") stages = settleThreadStartupStages(stages, Date.now(), createdThreadId ? undefined : "failed");
+      const snapshot = snapshotOf(phase);
       if (phase === "ended") this.inFlightThreadStarts.delete(start.startId);
       else this.inFlightThreadStarts.set(start.startId, snapshot);
       // Queue delivery per start so output cannot overtake its lifecycle reports.
@@ -10001,18 +10510,38 @@ export class DesktopBackendRegistry {
     return {
       report,
       setupProgress: ({ chunk, ...event }) => {
+        if (ended) return;
         setupProgress = {
           ...event,
           directoryKey: start.startId,
           sequence: (setupProgress?.sequence ?? 0) + 1,
           output: (event.output ?? `${setupProgress?.output ?? ""}${chunk ?? ""}`).slice(-32_000),
         };
-        void report("setup");
+        stages = applySetupProgressToStartupStages(stages, event);
+        if (event.phase !== "stdout" && event.phase !== "stderr") {
+          void report("setup");
+        } else {
+          // A window opening now reads the latest output; only the
+          // notification waits.
+          this.inFlightThreadStarts.set(start.startId, snapshotOf("setup"));
+          outputFlush ??= setTimeout(() => {
+            outputFlush = undefined;
+            void report("setup");
+          }, PENDING_START_OUTPUT_REPORT_INTERVAL_MS);
+        }
+      },
+      stage: (id, change = "begin") => {
+        if (createdThreadId || ended) return;
+        const next = changeThreadStartupStage(stages, id, change, Date.now());
+        if (JSON.stringify(next) === JSON.stringify(stages)) return;
+        stages = next;
+        void report(setupProgress ? "setup" : "starting");
       },
       land: async (threadId, failure) => {
         if (createdThreadId) return;
         createdThreadId = threadId;
         setupFailure = failure;
+        stages = settleThreadStartupStages(stages, Date.now());
         await report("landed");
       },
     };
@@ -10087,6 +10616,7 @@ export class DesktopBackendRegistry {
     let resolvedLinkedDirectories = linkedDirectories;
     let effectiveWorkMode = workMode;
     if (workMode === "worktree" && request.cwd?.trim()) {
+      pending?.stage("worktree");
       const preparedWorkspace =
         await (stackWorktree?.prepare() ?? this.gitDirectoryService.prepareLaunchpadWorkspace({
           backend,
@@ -10099,6 +10629,7 @@ export class DesktopBackendRegistry {
           ...(worktreeBase ? { worktreeBase } : {}),
         }));
       resources.setWorkspaceRollback(preparedWorkspace.rollback);
+      pending?.stage("worktree", preparedWorkspace.workMode === "worktree" ? "end" : "skip");
       cwd = preparedWorkspace.cwd;
       effectiveWorkMode = preparedWorkspace.workMode;
       resolvedLinkedDirectories =
@@ -10133,6 +10664,7 @@ export class DesktopBackendRegistry {
           });
       } catch (error) {
         if (error instanceof CodexEnvironmentStartupError) {
+          pending?.stage("setup", "fail");
           codexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -10144,6 +10676,7 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    pending?.stage("provider");
 
     const acpAgent = isAcpBackendId(backend)
       ? this.acpBackend.getInstalledAgent(backend)
@@ -10236,7 +10769,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve([]));
     const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
-      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
+      ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
     const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
@@ -10297,7 +10830,7 @@ export class DesktopBackendRegistry {
       // A gateway session keeps the selection without opening native grants.
       ? async () => {
           mcpConnectionRegistrations = await resources.registerConnections(
-            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend),
+            this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true),
           );
           return toAcpMcpRegistration(mcpConnectionRegistrations);
         }
@@ -10686,6 +11219,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.sourceThreadId,
     });
+    if (request.workMode === "worktree" && !request.importedWorktree) pending?.stage("worktree");
     // Imported worktrees already contain verified index and working-file state.
     // Their caller owns cleanup after retiring any partially created thread.
     const preparedWorkspace = request.importedWorktree
@@ -10714,6 +11248,7 @@ export class DesktopBackendRegistry {
       );
     }
     request.onPreparedWorkspaceRollback?.(preparedWorkspace.rollback);
+    pending?.stage("worktree", "end");
     const cwd = directoryKind === "workspace" && !preparedWorkspace.cwd
       ? await this.createScratchProjectDirectory()
       : preparedWorkspace.cwd;
@@ -10745,6 +11280,7 @@ export class DesktopBackendRegistry {
         })
       : [];
     if (backend === "claude") {
+      pending?.stage("provider");
       // Claude copies the history and forks its session at the first message.
       try {
         result = await this.withArchiveWorkspaceWrite([cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)], async () => await this.claudeBackend.forkThread({
@@ -10762,6 +11298,7 @@ export class DesktopBackendRegistry {
         throw error;
       }
     } else if (isAcpBackendId(backend)) {
+      pending?.stage("provider");
       try {
         const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
           .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
@@ -10835,6 +11372,7 @@ export class DesktopBackendRegistry {
           if (!(error instanceof CodexEnvironmentStartupError)) {
             throw error;
           }
+          pending?.stage("setup", "fail");
           forkedCodexEnvironmentRuntime = error.runtime;
           codexEnvironmentStartupFailure = {
             message: error.message,
@@ -10842,6 +11380,7 @@ export class DesktopBackendRegistry {
             worktreeCleanupAvailable: preparedWorkspace.workMode === "worktree",
           };
         }
+        pending?.stage("provider");
         if (sourceOverlay?.codexAgentToolsMcp) {
           agentToolsMcpRegistration = await this.registerCodexAgentToolsMcp({ tokenMiserEnabled });
         }
@@ -11192,6 +11731,12 @@ export class DesktopBackendRegistry {
     queueIndex?: number,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    if (params.messageOrigin?.systemReason !== "turn-recovery") {
+      this.onTurnRecoveryOperatorActivity?.({
+        backend: params.backend,
+        threadId: params.threadId,
+      });
+    }
     if (
       (params.origin === "automation" && !params.messageOrigin?.operatorApproved)
       || params.boundedStart !== undefined
@@ -11328,6 +11873,10 @@ export class DesktopBackendRegistry {
     input: AppServerTurnInputItem[];
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    this.onTurnRecoveryOperatorActivity?.({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertThreadNotLocked(params.backend, params.threadId);
     this.assertThreadNotHandingOff(params.backend, params.threadId);
@@ -12536,7 +13085,7 @@ export class DesktopBackendRegistry {
             displayText: queuedTurnDisplayText(current.input),
             ...(current.title ? { title: current.title } : {}),
             manualReleaseRequired: current.manualReleaseRequired === true,
-            ...queuedTurnPauseParams(current),
+            ...queuedTurnDispatchParams(current),
             ...(current.holdReason ? { errorMessage: current.holdReason } : {}),
           },
         },
@@ -12679,7 +13228,7 @@ export class DesktopBackendRegistry {
           inputUpdated: true,
           displayText: queuedTurnDisplayText(entry.input),
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -12753,7 +13302,7 @@ export class DesktopBackendRegistry {
           displayText: queuedTurnDisplayText(entry.input),
           title,
           manualReleaseRequired: entry.manualReleaseRequired === true,
-          ...queuedTurnPauseParams(entry),
+          ...queuedTurnDispatchParams(entry),
           ...(entry.holdReason ? { errorMessage: entry.holdReason } : {}),
         },
       },
@@ -12877,6 +13426,20 @@ export class DesktopBackendRegistry {
   }
 
   /**
+   * Why an operator's, Agent's or peer's archive is held back from this
+   * thread now, on the signals that make its row working, as Settle is: a
+   * live turn, a running sub-agent or Claude background task, or a queued
+   * send. Its sub-threads are archived, or ungrouped, on their own.
+   */
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined {
+    const key = buildThreadIdentityKey(params.backend, params.threadId);
+    if (this.threadHasActiveTurn(params.threadId, params.backend)
+      || (this.getInProgressThreadSnapshot().subAgentThreadKeys?.includes(key) ?? false)
+      || (params.backend === "claude" && this.claudeBackend.backgroundTaskThreadIds().includes(params.threadId))) return "running";
+    return this.threadTurnQueue.getQueuedEntries(params).length > 0 ? "queued" : undefined;
+  }
+
+  /**
    * Why Settle must wait, by this owner's own records: a live turn (where an
    * approval or question also waits) or a queued send. Settle never stops
    * or cancels either.
@@ -12918,6 +13481,26 @@ export class DesktopBackendRegistry {
         backend, threadId, error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /**
+   * Revoke active messaging bindings and pending intents for a settled thread,
+   * mirroring archive cleanup without caching permanent completion (a settled
+   * thread can later be unsettled, rebound, and settled again).
+   */
+  async cleanupMessagingForSettledThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    federationTarget?: FederationTarget;
+  }): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThread(params);
+  }
+
+  async cleanupMessagingForSettledThreads(
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
+    federationTarget?: FederationTarget,
+  ): Promise<MessagingArchiveCleanupResult> {
+    return await this.threadArchiveCoordinator.cleanupMessagingForSettledThreads(threads, federationTarget);
   }
 
   /**
@@ -13646,10 +14229,37 @@ export class DesktopBackendRegistry {
       const legacyReviewContextEntryIds = acpCompactTurn
         ? []
         : overlay?.pendingManagedReviewContextEntryIds ?? [];
-      const modelSettings = await this.resolveModelSettings(params.backend, {
-        model: migrationApplied
-          ? overlay?.model
-          : params.model ?? overlay?.model,
+      const existingSession = this.acpBackend.getSession(params.backend, params.threadId);
+      const acpCapabilities =
+        this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities;
+      const acpModelConfigOption = findAcpModelConfigOption(acpCapabilities);
+      const sessionModel =
+        (acpModelConfigOption
+          ? existingSession?.acpRuntime?.configValues?.[acpModelConfigOption.id]
+          : undefined)
+        ?? existingSession?.acpRuntime?.currentModelId
+        ?? existingSession?.acpRuntime?.configValues?.model;
+      const requestedModel = migrationApplied
+        ? overlay?.model
+        : params.model ?? overlay?.model ?? sessionModel;
+      const launchpadOptions = await this.getBackendLaunchpadOptions(
+        params.backend,
+        "thread-start-defaults",
+      );
+      const availableModels = launchpadOptions?.models ?? [];
+      if (
+        requestedModel !== undefined
+        && availableModels.length > 0
+        && !availableModels.some((model) => model.id === requestedModel)
+      ) {
+        throw new Error(formatUnavailableModelMessage({
+          backend: params.backend,
+          model: requestedModel,
+          availableModels: availableModels.map((model) => model.id),
+        }));
+      }
+      const modelSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
+        model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
           : params.reasoningEffort ?? overlay?.reasoningEffort,
@@ -14958,6 +15568,7 @@ export class DesktopBackendRegistry {
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
     this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
+    this.onTurnRecoveryOperatorActivity?.({ backend: params.backend, threadId: params.threadId });
     return await this.withGoalGate(params, "stop", () => this.threadInterruption.interruptTurn(params));
   }
 
@@ -15562,6 +16173,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.reloadCodexMcpServers(params);
   }
 
+  signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
+    return this.threadMcpConnections.signInThreadMcpServer(params);
+  }
+
   startCodexMcpServerLogin(
     params: StartCodexMcpServerLoginRequest,
   ): Promise<StartCodexMcpServerLoginResponse> {
@@ -15894,7 +16509,7 @@ export class DesktopBackendRegistry {
     isRestartGateClosed: () => this.isRestartGateClosed(),
     canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
     isQuotaHeld: (request) => isAcpBackendId(request.backend)
-      && this.acpBackend.quotaHeldUntil(request.backend) !== undefined,
+      && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
     queue: async (params, messageOrigin, origin) => {
@@ -16565,6 +17180,9 @@ export class DesktopBackendRegistry {
     let position = 0;
     for (const entry of this.threadTurnQueue.iterateQueuedEntries(ref)) {
       if (isGoalActivationEntry(entry.id)) continue;
+      const concurrencyWait =
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
+        ?? entry.concurrencyWait;
       yield {
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -16573,7 +17191,8 @@ export class DesktopBackendRegistry {
         position: position++,
         ...(entry.manualReleaseRequired ? { manualReleaseRequired: true } : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       };
     }
@@ -16590,6 +17209,9 @@ export class DesktopBackendRegistry {
       if (isGoalActivationEntry(entry.id)) continue;
       const threadKey = buildThreadIdentityKey(entry.backend, entry.threadId);
       const queue = snapshot[threadKey] ?? [];
+      const concurrencyWait =
+        this.providerConcurrencyScheduler?.waitStateForEntry(entry.id)
+        ?? entry.concurrencyWait;
       queue.push({
         queueEntryId: entry.id,
         origin: entry.origin,
@@ -16600,7 +17222,8 @@ export class DesktopBackendRegistry {
           ? { manualReleaseRequired: true }
           : {}),
         ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
-        ...queuedTurnPauseParams(entry),
+        ...queuedTurnDispatchParams(entry),
+        ...(concurrencyWait ? { concurrencyWait } : {}),
         ...(entry.title ? { title: entry.title } : {}),
       });
       snapshot[threadKey] = queue;
@@ -19628,7 +20251,8 @@ export class DesktopBackendRegistry {
     } else {
       for (const providerId of reread ?? []) this.codexModelProviderCatalog?.invalidateProvider(providerId);
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
+    const catalogRevision = this.codexModelCatalogRevision;
     const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry").then(
       (models) => ({ models }),
       (error: unknown) => ({ error }),
@@ -19639,8 +20263,10 @@ export class DesktopBackendRegistry {
       || generation !== this.codexBackendGeneration
       || providerRevision !== this.codexModelProviderRevision
       || refreshRevision !== this.codexModelProviderRefreshRevision
+      || catalogRevision !== this.codexModelCatalogRevision
     ) return { states, published: false };
     if ("error" in result) throw result.error;
+    this.rememberDiscoveredCodexModels(result.models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
     this.codexProviderCatalogRetry.observe(states);
@@ -19691,6 +20317,7 @@ export class DesktopBackendRegistry {
 
   /** Windows and federation peers re-read backend summaries on this. */
   private async emitCodexProviderStatusUpdated(): Promise<void> {
+    this.codexSummaryBroadcastBaseline = undefined;
     await this.emit({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
   }
 
@@ -19711,7 +20338,7 @@ export class DesktopBackendRegistry {
     this.codexModelProviderRevision += 1;
     const revision = this.codexModelProviderRevision;
     this.codexModelProviderCatalog?.invalidate();
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     const publication = this.codexModelProviderPublication.then(async () => {
       // The same save may have changed the Codex launch. Whichever config
       // subscriber ran first, wait for that invalidation to settle. Its
@@ -19783,10 +20410,32 @@ export class DesktopBackendRegistry {
     await this.codexModelProviderPublication;
   }
 
-  private readCodexDefaultModelsOnce(
+  private invalidateCodexModelCatalog(): void {
+    this.codexModelCatalogRevision += 1;
+    this.modelCatalog.invalidate("codex");
+  }
+
+  private rememberDiscoveredCodexModels(models: readonly BackendModelOption[]): void {
+    const ownModels = models.filter((model) => !model.providerId);
+    if (ownModels.length > 0) {
+      this.lastDiscoveredCodexOwnModels = ownModels;
+    }
+  }
+
+  private async readCodexDefaultModelsOnce(
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
-    return this.modelCatalog.readModels("codex", callerReason);
+    const catalogRevision = this.codexModelCatalogRevision;
+    const backendGeneration = this.codexBackendGeneration;
+    const models = await this.modelCatalog.readModels("codex", callerReason);
+    if (
+      !this.closed
+      && catalogRevision === this.codexModelCatalogRevision
+      && backendGeneration === this.codexBackendGeneration
+    ) {
+      this.rememberDiscoveredCodexModels(models);
+    }
+    return models;
   }
 
   private async getBackendLaunchpadOptions(
@@ -19798,7 +20447,13 @@ export class DesktopBackendRegistry {
       return this.acpBackend.getLaunchpadOptions(backend);
     }
 
-    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => []);
+    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => {
+      const known = this.codexModelProviderCatalog?.knownCatalog().models ?? [];
+      const own = this.codexOpenAiProviderEnabled
+        ? (this.lastDiscoveredCodexOwnModels ?? [])
+        : [];
+      return [...own, ...known];
+    });
     return this.buildCodexLaunchpadOptions(models);
   }
 
@@ -19942,7 +20597,7 @@ export class DesktopBackendRegistry {
           ) {
             await this.recordObservedCodexSettings(notification);
           }
-          if (this.shouldInvalidateThreadListCacheForNotification(notification)) {
+          if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
           }
           if (notification.method === "thread/archived") {
@@ -20170,11 +20825,16 @@ export class DesktopBackendRegistry {
       limit?: number;
       maxPages?: number;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
     },
     cacheKey: string,
     now: number,
   ): ThreadListCacheHit | undefined {
     if (params.forceRefresh === true) {
+      // Display policy does not make an ordinary pending inventory fresh.
+      // Two cache-only refreshes can still share the same forced observation.
+      const pending = this.threadListCache.get(cacheKey);
+      if (pending?.deferredArchiveMetadata && (!params.cacheOnlyArchivedMetadata || params.callerReason === "startup-provider-refresh" || !pending.forceRefresh)) return undefined;
       return this.readPendingThreadListCache(cacheKey, "exact");
     }
 
@@ -20250,14 +20910,18 @@ export class DesktopBackendRegistry {
   // Display metadata and navigation refreshes do not change checkout ownership.
   // Only actual workspace mutations may invalidate a removal's safety scan.
   private invalidateThreadListCache(backend?: AppServerBackendKind, workspaceChanged = false, threadId?: string, paths: readonly string[] = []): void {
-    this.threadListCacheRevision++;
-    if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
     if (workspaceChanged) {
       this.threadArchiveCoordinator.advanceArchiveWorkspaceRevision();
       if (backend) this.threadArchiveCoordinator.recordArchiveWorkspaceChange(threadId ? buildThreadIdentityKey(backend, threadId) : undefined, paths, paths.length > 0);
     }
+    if (!backend) this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
+    this.evictThreadListCache(backend);
+  }
+
+  private evictThreadListCache(backend?: AppServerBackendKind): void {
+    this.threadListCacheRevision++;
+    if (!backend || backend === "codex") this.pendingOppositeMembership.clear();
     if (!backend) {
-      this.threadArchiveCoordinator.invalidateArchiveCleanupReads(undefined, undefined, workspaceChanged);
       this.threadListCache.clear();
       return;
     }
@@ -20276,7 +20940,8 @@ export class DesktopBackendRegistry {
 
   private shouldInvalidateThreadListCacheForNotification(notification: AppServerNotification): boolean {
     const { method } = notification;
-    if (method === "thread/subAgents/updated") return notification.params.navigationChanged !== false;
+    if (method === "navigation/invalidated") return notification.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD;
+    if (method === "thread/subAgents/updated" || method === "thread/started") return notification.params.navigationChanged !== false;
     return (
       method === "navigation/threadDirectories/updated" ||
       method === "thread/branch/updated" ||
@@ -20289,7 +20954,6 @@ export class DesktopBackendRegistry {
       method === "thread/parent/cleared" ||
       method === "thread/parent/set" ||
       method === "thread/rewound" ||
-      method === "thread/started" ||
       method === "thread/status/changed" ||
       method === "thread/subthreadOrder/updated" ||
       method === "thread/subthreadsCollapsed/updated" ||
@@ -20309,14 +20973,16 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    cacheOnlyArchivedMetadata?: boolean;
   } = {}, diagnostics?: {
     callerReason?: string;
     ownerId?: string;
-  }): Promise<AppServerThreadSummary[]> {
+  }, onProviderListed?: () => void): Promise<AppServerThreadSummary[]> {
     const observationSequence = this.reserveThreadInfoObservation();
     const observedFilterThreadIds =
       this.observedCodexThreadIdsMatchingFilter(params.filter);
     let incomplete = false;
+    let providerListingFailed = false;
     // Codex applies searchTerm before returning rows. During its naming lag,
     // fetch unfiltered candidates only when a live observed title matches the
     // query, then retain just those thread ids alongside provider matches.
@@ -20327,6 +20993,7 @@ export class DesktopBackendRegistry {
           // cannot authorize absence. Retry an unexpectedly short walk sooner.
           .listThreads(params, diagnostics, params.maxPages === undefined ? () => { incomplete = true; } : undefined)
           .catch(async (error) => {
+            providerListingFailed = true;
             if (requiresSuccessfulCodexThreadList(diagnostics?.callerReason)) {
               throw error;
             }
@@ -20363,6 +21030,7 @@ export class DesktopBackendRegistry {
             })
           : Promise.resolve([]),
       ]);
+    if (!providerListingFailed) onProviderListed?.();
     if (!params.archived && this.reportedCodexForks.size > 0) {
       // A provider page can already contain a fork while its RPC is still
       // finishing. Pair the start before publishing any of those rows to an
@@ -20702,8 +21370,10 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
-    this.modelCatalog.invalidate("codex");
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);
+    this.codexSummaryDiscovered = false;
     const version = event.current?.version;
     if (this.codexBackendSummary && version) {
       // Capabilities are derived from the version; describe both for the new server.
@@ -20713,18 +21383,144 @@ export class DesktopBackendRegistry {
         capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", version),
       };
     }
+    void this.refreshCodexSummaryFromLiveClient("generation-promoted", event).catch((error) => {
+      backendRegistryLog.warn("Codex summary refresh after generation promotion failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /**
+   * Refresh `codexBackendSummary` from an already-running Codex app server
+   * (after a generation promotion or after a lazy-restarted runtime wakes up
+   * for a quota read). Retains previously discovered OpenAI models if
+   * `model/list` fails transiently, and notifies windows and Federation peers
+   * whenever the published summary changes.
+   */
+  private async refreshCodexSummaryFromLiveClient(
+    callerReason: BackendModelCatalogCallerReason,
+    promotion?: CodexAppServerGenerationPromotion,
+  ): Promise<void> {
+    if (this.closed || this.isBootstrapModeFn()) return;
+    const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    const providerRevision = this.codexModelProviderRevision;
+    const beforeSnapshot = this.codexSummaryBroadcastBaseline ?? JSON.stringify(this.readCodexBackendSummary());
+    const work = (async () => {
+      const { lastKnownGood } = this.readCodexProvider();
+      const [initializeResult, defaultModelsResult, runtimeCommandResult] = await Promise.allSettled([
+        this.codexClient.getInitializeResult(),
+        this.readCodexDefaultModelsOnce(callerReason),
+        this.resolveCodexRuntimeCommandFn?.(),
+      ]);
+      if (
+        this.closed
+        || backendGeneration !== this.codexBackendGeneration
+        || refreshRevision !== this.codexSummaryRefreshRevision
+      ) {
+        return;
+      }
+      if (initializeResult.status !== "fulfilled") return;
+      const init = initializeResult.value;
+      const methods = mergeMethods([init]);
+      const runtimeCommand = runtimeCommandResult.status === "fulfilled"
+        ? runtimeCommandResult.value
+        : undefined;
+      const serverVersion =
+        init.serverInfo?.version
+        ?? codexVersionFromUserAgent(init.userAgent)
+        ?? promotion?.current?.version
+        ?? runtimeCommand?.version
+        ?? lastKnownGood?.selectedVersion;
+      const capabilities = buildCapabilities(methods, "codex", serverVersion);
+      const account = this.codexBackendSummary?.account;
+      const runtimeBuild = codexRuntimeBuild(
+        promotion?.current?.command ?? runtimeCommand?.command ?? lastKnownGood?.selectedCommand,
+      );
+      const modelsSucceeded = defaultModelsResult.status === "fulfilled";
+      const launchpadAndProviders = modelsSucceeded
+        ? {
+            launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+            ...this.codexModelProviderCatalogStates(),
+          }
+        : this.preDiscoveryCodexModelOptions();
+      const summary: BackendSummary = {
+        kind: "codex",
+        label: BACKEND_LABELS.codex,
+        available: true,
+        ...(account ? { account } : {}),
+        serverName: init.serverInfo?.name,
+        serverVersion,
+        runtimeBuild,
+        methods,
+        capabilities,
+        ...launchpadAndProviders,
+        executionModes: [
+          {
+            mode: "default",
+            label: EXECUTION_MODE_SUMMARIES.default.label,
+            available: true,
+            isDefault: true,
+          },
+          codexAutoExecutionMode(true, serverVersion),
+          {
+            mode: "full-access",
+            label: EXECUTION_MODE_SUMMARIES["full-access"].label,
+            available: true,
+          },
+        ],
+      };
+      this.codexBackendSummary = summary;
+      this.codexSummaryDiscovered = modelsSucceeded;
+      if (modelsSucceeded && providerRevision !== this.codexModelProviderRevision) {
+        await this.refreshCodexProviderCatalogs().catch(async (error: unknown) => {
+          backendRegistryLog.warn("Codex model provider refresh after promotion failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          await this.publishKnownCodexProviderModels(this.codexModelProviderRevision);
+        });
+        if (
+          this.closed
+          || backendGeneration !== this.codexBackendGeneration
+          || refreshRevision !== this.codexSummaryRefreshRevision
+        ) {
+          return;
+        }
+      }
+      const afterSnapshot = JSON.stringify(this.readCodexBackendSummary());
+      if (beforeSnapshot !== afterSnapshot) {
+        await this.emitCodexProviderStatusUpdated();
+      } else {
+        this.codexSummaryBroadcastBaseline = undefined;
+      }
+    })();
+    this.codexLiveSummaryRefresh = work;
+    try {
+      await work;
+    } finally {
+      if (this.codexLiveSummaryRefresh === work) {
+        this.codexLiveSummaryRefresh = undefined;
+      }
+    }
   }
 
   private redescribeCachedCodexRuntime(
     runtime?: ManagedCodexSelectionChange["runtime"],
   ): void {
+    this.invalidateCodexModelCatalog();
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
+    this.codexSummaryDiscovered = false;
     if (!this.codexBackendSummary) {
       return;
     }
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    const serverVersion = runtime?.metadata.version;
     this.codexBackendSummary = {
       ...this.codexBackendSummary,
       runtimeBuild: runtime ? codexRuntimeBuild(runtime.command) : undefined,
-      serverVersion: runtime?.metadata.version,
+      serverVersion,
+      capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", serverVersion),
     };
   }
 
@@ -20819,16 +21615,17 @@ export class DesktopBackendRegistry {
   }
 
   /**
-   * Known models and catalog states for configured providers, plus OpenAI
-   * fallback models when enabled. Nothing is fetched here.
+   * Known models and catalog states for configured providers, plus the most
+   * recently discovered OpenAI models (or static fallback models before the
+   * first live discovery) when enabled. Nothing is fetched here.
    */
   private preDiscoveryCodexModelOptions(): Pick<BackendSummary, "launchpadOptions" | "codexModelProviders"> {
     const known = this.codexModelProviderCatalog?.knownCatalog() ?? { models: [], states: [] };
+    const own = this.codexOpenAiProviderEnabled
+      ? (this.lastDiscoveredCodexOwnModels ?? (known.models.length ? getBackendFallbackModels("codex") : []))
+      : [];
     return {
-      launchpadOptions: this.buildCodexLaunchpadOptions(
-        this.codexOpenAiProviderEnabled && known.models.length
-          ? [...getBackendFallbackModels("codex"), ...known.models] : known.models,
-      ),
+      launchpadOptions: this.buildCodexLaunchpadOptions([...own, ...known.models]),
       ...(known.states.length ? { codexModelProviders: known.states } : {}),
     };
   }
@@ -20909,8 +21706,10 @@ export class DesktopBackendRegistry {
         // account recovery or quota reads.
       }
       let account: BackendAccountSummary | undefined;
+      let accountReadSucceeded = false;
       try {
         account = await readClientAccount(this.codexClient);
+        accountReadSucceeded = true;
       } catch (error) {
         backendRegistryLog.warn("Codex account refresh failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -20918,6 +21717,7 @@ export class DesktopBackendRegistry {
       }
       if (this.closed || backendGeneration !== this.codexBackendGeneration) return;
       const currentSummary = this.readCodexBackendSummary();
+      let skipChatgptQuotas = false;
       if (isMeaningfulAccountSummary(account)) {
         const previous = currentSummary.account;
         const accountChanged = previous?.type !== account.type
@@ -20932,14 +21732,55 @@ export class DesktopBackendRegistry {
           // A new account or plan has its own allowance; limits start over.
           this.forgetCodexAccountRateLimits();
         }
-        if (withoutChatgptQuotas) return;
+        skipChatgptQuotas = withoutChatgptQuotas;
       } else if (!this.codexBackendSummary) {
         this.codexBackendSummary = currentSummary;
       }
-      await this.refetchCodexRateLimits({
-        backendGeneration,
-        accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
-      });
+      if (!skipChatgptQuotas) {
+        await this.refetchCodexRateLimits({
+          backendGeneration,
+          accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
+        });
+      }
+      // After a runtime invalidation with a lazy restart, an external upgrade
+      // while Codex was stopped, or a transient post-promotion `model/list`
+      // failure, the first quota poll that talks to the live server finishes
+      // populating its verified version, methods, and models.
+      const runningVersion = this.codexClient.readAppServerExecutable?.()?.version;
+      const runtimeVersionDrifted = Boolean(
+        runningVersion
+        && this.codexBackendSummary?.serverVersion
+        && runningVersion !== this.codexBackendSummary.serverVersion,
+      );
+      if (runtimeVersionDrifted) {
+        this.invalidateCodexModelCatalog();
+        this.codexSummaryDiscovered = false;
+      }
+      if (
+        accountReadSucceeded
+        && !this.closed
+        && backendGeneration === this.codexBackendGeneration
+        && !this.codexSummaryDiscovered
+        && this.lastDiscoveredCodexOwnModels !== undefined
+        && this.codexClient.hasAppServerProcess?.() !== false
+      ) {
+        if (this.codexLiveSummaryRefresh) {
+          await this.codexLiveSummaryRefresh.catch(() => undefined);
+        }
+        if (
+          !this.closed
+          && backendGeneration === this.codexBackendGeneration
+          && !this.codexSummaryDiscovered
+        ) {
+          await this.refreshCodexSummaryFromLiveClient(
+            runtimeVersionDrifted ? "runtime-version-changed" : "quota-summary-recovery",
+          ).catch((error) => {
+            backendRegistryLog.warn("Codex summary recovery after quota refresh failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
     })();
     this.codexQuotaRefresh = work;
     try {
@@ -21055,8 +21896,10 @@ export class DesktopBackendRegistry {
   ): Promise<BackendSummary> {
     assertProviderDiscoveryPermit(permit);
     const previousSummary = this.readCodexBackendSummary();
-    const hadVerifiedHealthySummary = this.codexBackendSummary?.available === true;
+    const hadVerifiedHealthySummary = this.codexSummaryDiscovered && this.codexBackendSummary?.available === true;
     const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    this.codexLiveSummaryRefresh = undefined;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
     const rateLimitsSince = this.planLimits.mark("codex");
@@ -21081,7 +21924,10 @@ export class DesktopBackendRegistry {
       ),
       this.resolveCodexRuntimeCommandFn?.(),
     ]);
-    if (backendGeneration !== this.codexBackendGeneration) {
+    if (
+      backendGeneration !== this.codexBackendGeneration
+      || refreshRevision !== this.codexSummaryRefreshRevision
+    ) {
       return this.readCodexBackendSummary();
     }
     // Resolution rejects when nothing is selected yet; the durable observation
@@ -21094,9 +21940,12 @@ export class DesktopBackendRegistry {
       initializeResult.status === "fulfilled" ? [initializeResult.value] : [];
     const methods = mergeMethods(successful);
     const available = successful.length > 0;
-    const discoveredModels = [defaultModelsResult].flatMap((result) =>
-      result.status === "fulfilled" ? result.value : [],
-    );
+    const launchpadAndProviders = defaultModelsResult.status === "fulfilled"
+      ? {
+          launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+          ...this.codexModelProviderCatalogStates(),
+        }
+      : this.preDiscoveryCodexModelOptions();
     const unavailableReason =
       initializeResult.status === "rejected"
         ? initializeResult.reason instanceof Error
@@ -21157,8 +22006,7 @@ export class DesktopBackendRegistry {
       ),
       methods,
       capabilities,
-      launchpadOptions: this.buildCodexLaunchpadOptions(discoveredModels),
-      ...this.codexModelProviderCatalogStates(),
+      ...launchpadAndProviders,
       executionModes: [
         {
           mode: "default",
@@ -21194,6 +22042,7 @@ export class DesktopBackendRegistry {
       unavailableReason: available ? undefined : unavailableReason || "Codex unavailable",
     };
     this.codexBackendSummary = summary;
+    this.codexSummaryDiscovered = available && !modelRefreshError;
     if (previousSummary.available && !available) {
       // First handshake on a newly selected or startup `lastKnownGood` binary
       // failed. We cached `available: false` above so cached reads (Settings,
@@ -21540,6 +22389,10 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       archived: false,
       callerReason,
+      // The same-ID archive merge can supply workspace fields. Keep the
+      // existing projection and membership checks while leaving new display
+      // walks to callers that will use their results.
+      cacheOnlyArchivedMetadata: true,
     })
       .then((threads) => this.findThreadListRow(threads, params.threadId))
       .catch(() => undefined);
@@ -23707,6 +24560,8 @@ export class DesktopBackendRegistry {
             },
             prompt,
             reason,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
           });
         }
       }
@@ -23888,6 +24743,8 @@ export class DesktopBackendRegistry {
             },
             prompt,
             reason: message,
+            turnId: request.context.turnId,
+            callId: request.context.callId,
           });
         }
       } else if (correspondenceRecorded) {
@@ -24200,6 +25057,8 @@ export class DesktopBackendRegistry {
                 prompt: request.args.prompt,
                 reason,
                 requestId: request.args.requestId,
+                turnId: request.context.turnId,
+                callId: request.context.callId,
               });
             }
           }
@@ -24334,6 +25193,8 @@ export class DesktopBackendRegistry {
           prompt: request.args.prompt,
           reason: message,
           requestId: request.args.requestId,
+          turnId: request.context.turnId,
+          callId: request.context.callId,
         });
       }
       return threadOrchestrationFailure(
@@ -24369,6 +25230,8 @@ export class DesktopBackendRegistry {
     prompt: string;
     reason: string;
     requestId?: string;
+    turnId?: string;
+    callId?: string;
   }): Promise<PwrAgentThreadOrchestrationResponse> {
     if (!this.threadTodoHandler) {
       return threadOrchestrationFailure(
@@ -24381,11 +25244,18 @@ export class DesktopBackendRegistry {
         },
       );
     }
+    const dedupeKey = buildRedirectTodoDedupeKey({
+      operation: params.operation,
+      turnId: params.turnId,
+      callId: params.callId,
+      requestId: params.requestId,
+    });
     const input = buildSendMessageRedirectTodoInput({
       operation: params.operation,
       target: params.target,
       prompt: params.prompt,
       reason: params.reason,
+      ...(dedupeKey ? { dedupeKey } : {}),
     });
     let created: Awaited<ReturnType<typeof this.threadTodoHandler.add>>;
     try {
@@ -25483,6 +26353,13 @@ export class DesktopBackendRegistry {
           // turn an earlier identity into one admitted by a later start.
           if (!turns.has(turnId)) turns.set(turnId, ++this.codexMessageContextTurnSequence);
         }
+      }
+      const knownStart = event.federationTarget?.scope !== "remote" && this.navigationDirectoryScope.knownCodexStart(event.backend, event.notification);
+      if (knownStart) {
+        // Fence provider listings before advancing the revision used by non-live page and index readers.
+        this.invalidateThreadListCache(event.backend);
+        const { params } = event.notification as Extract<AppServerNotification, { method: "thread/started" }>;
+        event = { ...event, notification: { method: "thread/started", params: { ...params, threadId: knownStart, navigationChanged: false } } };
       }
       this.navigationDirectoryScope.invalidate(event);
       const archiveWorkspaceChanged = this.threadArchiveCoordinator.invalidateArchiveCleanupForNotification(event.backend, event.notification);

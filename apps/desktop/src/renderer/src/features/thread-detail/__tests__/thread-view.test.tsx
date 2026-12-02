@@ -5603,6 +5603,137 @@ describe("ThreadView", () => {
     expect(screen.getByText("MCP codex_apps ready")).toBeInTheDocument();
   });
 
+  it.each([
+    {
+      label: "failed MCP startup status",
+      notification: {
+        method: "mcpServer/startupStatus/updated",
+        params: {
+          name: "codex_apps",
+          status: "failed",
+          error: "Unauthorized",
+        },
+      } as AppServerNotification,
+    },
+    {
+      label: "agent message mentioning codex mcp login",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-2",
+          item: {
+            type: "agentMessage",
+            text: "Run `codex mcp login codex_apps` first.",
+          },
+        },
+      } as AppServerNotification,
+    },
+  ])("does not auto-open the Codex MCPs drawer on $label", async ({ notification }) => {
+    const selectedThread = {
+      id: "thread-2",
+      title: "Browser task",
+      titleSource: "explicit" as const,
+      source: "codex" as const,
+      updatedAt: Date.now(),
+      linkedDirectories: [],
+      inbox: {
+        inInbox: false,
+      },
+    };
+    let agentEventHandler: ((event: AgentEvent) => void) | undefined;
+    const listThreadMcpServers = vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "thread-2",
+      detail: "toolsAndAuthOnly" as const,
+      servers: [
+        {
+          name: "codex_apps",
+          environmentId: null,
+          authStatus: "notLoggedIn" as const,
+          tools: [],
+        },
+      ],
+    }));
+
+    render(
+      <ThreadView
+        activeTurnId="turn-1"
+        activeTurnStartedAt={Date.now()}
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[
+          {
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/list", "thread/read", "turn/start", "skills/list"],
+            capabilities: {
+              listThreads: true,
+              createThread: false,
+              resumeThread: true,
+              renameThread: false,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: false,
+              steerTurn: false,
+              transcriptPagination: false,
+              toolUse: true,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [
+              {
+                mode: "default",
+                label: "Default Access",
+                available: true,
+                isDefault: true,
+              },
+            ],
+          },
+        ]}
+        composerDisabled={false}
+        desktopApi={{
+          listThreadMcpServers,
+          onAgentEvent: (callback) => {
+            agentEventHandler = callback as typeof agentEventHandler;
+            return () => undefined;
+          },
+          startTurn: async () => ({
+            backend: "codex",
+            threadId: "thread-2",
+            turnId: "turn-1",
+          }),
+        }}
+        loading={false}
+        loadingMore={false}
+        messageCount={1}
+        selectedThread={selectedThread}
+        skills={[]}
+        transcriptEntries={[
+          {
+            type: "message",
+            id: "message-1",
+            role: "user",
+            text: "Check Jira.",
+          },
+        ]}
+        clearPendingRequest={() => undefined}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+      />
+    );
+
+    await act(async () => {
+      agentEventHandler?.({
+        backend: "codex",
+        notification,
+      });
+      await Promise.resolve();
+    });
+
+    expect(listThreadMcpServers).not.toHaveBeenCalled();
+    expect(screen.queryByRole("complementary", { name: /Codex MCPs/ })).not.toBeInTheDocument();
+  });
+
   it("renders live diff activity from turn/diff/updated and clears it once replay catches up", async () => {
     const selectedThread = {
       id: "thread-2",

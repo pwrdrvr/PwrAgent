@@ -10,23 +10,61 @@ PR #1406 fixed tool accounting running one implicit transaction per streamed
 single `find /`, to persist about nineteen integer counters. The whole suite
 passed either way. It had to be found by hand.
 
-The reason nothing caught it is worth internalizing before you reach for a
-unit test here: **the main-process suites mock the overlay store.**
-`backend-registry.test.ts` alone constructs `createOverlayStoreMock` in 450+
-places, so no sqlite is involved and no assertion about write behavior is
-possible. The code path that writes for real only runs in the app — which the
-E2E harness does exercise, against a real `state.db` under a temp
-`PWRAGENT_HOME`.
+A suite that mocks the overlay store cannot observe SQLite writes. The collector
+attaches to real test databases and live development stores after schema
+setup, including the desktop E2E database under a temporary `PWRAGENT_HOME`.
+The implementation lives in
+[`packages/sqlite-storage/src/sqlite-write-metrics.ts`](../../../packages/sqlite-storage/src/sqlite-write-metrics.ts).
 
-So the instrumentation lives on the database, in
-[`src/main/state/sqlite-write-metrics.ts`](../src/main/state/sqlite-write-metrics.ts),
-and covers vitest, E2E, and dev runs from one place.
+### Reading the counters
 
-**Measure commits, not statements.** Each implicit transaction flushes its
-dirty pages, and a row update drags along every index it moved — in #1406's
-case four 4 KB pages per write, because `observed_at` sits in all three
-indexes on `thread_tool_invocations`. Ranking by statements would call a
-batched migration expensive and a per-event write loop cheap.
+| Field | What it measures |
+|---|---|
+| `preparedDmlAttempts` | Calls to `.run()`, `.get()`, `.all()`, or `.iterate()` on a prepared statement running INSERT, UPDATE, DELETE or REPLACE, including a leading comment or CTE. Includes execution errors, zero-row matches and work later rolled back. Preparing a statement alone adds zero. |
+| `commits`, `statements`, `rowsChanged`, `tables` | The existing logical budget counters. A successful matching `.run()` contributes a statement and its returned row count, including inside a transaction that later rolls back. Autocommit runs contribute one logical commit even when no rows match. A successful outer `db.transaction()` contributes one when its wrapped statements or SQLite's `total_changes()` indicate write activity. |
+| `walCommits`, `walFrames`, `walBytes` | SQLite commits that reached the WAL, the frames through their commit markers, and their encoded bytes. A frame contributes one page plus its 24-byte header. Each newly observed WAL generation with a commit contributes its 32-byte header. |
+| `walSampleErrors` | Failed end-mark or WAL-header reads. A nonzero count indicates that the physical figures may be incomplete. |
+
+SQLite's `wal_checkpoint(NOOP)` provides the current committed end mark
+without copying pages into the main database. The collector checks the WAL
+header, salts and commit frame at that end mark. A batch can contain several
+commits, so the collector steps through its new frame headers. Following a
+checkpoint, SQLite can reuse the same file with a new set of salts. Reused
+frames count even when the file stays the same size. Stale tail frames and
+uncommitted cache spill do not contribute. The real-storage tests check the
+figures against an independent WAL reader that validates rolling checksums
+over both frame headers and payloads.
+[SQLite WAL file format](https://sqlite.org/fileformat2.html#walformat)
+[SQLite checkpoint modes](https://sqlite.org/c3ref/wal_checkpoint_v2.html)
+
+### Measurement limits
+
+- Use a dedicated profile and avoid other writers to the measured files. WAL
+  observations are per file and can include writes by another process between
+  samples. The collector samples the main database of each instrumented
+  connection. SQLite `ATTACH` databases, rollback journals and memory-only
+  databases are outside the WAL figures.
+- The sampling boundaries are prepared statement execution, completed
+  write iterators, `db.transaction()`, `db.exec()` and `db.pragma()`.
+  When an `exec()` batch leaves a transaction open, the collector counts the
+  batch's commit markers at the next successful sample, typically after
+  `COMMIT` or `ROLLBACK`. Attaching another connection to the same path
+  preserves the pending sample.
+  Prepared DML attempts exclude opaque `exec()` batches and failed prepares.
+  The WAL figures include observable commits from `exec()` and maintenance such as
+  `incremental_vacuum` and `optimize`. An `exec()` batch that checkpoints
+  and rewrites earlier commits, or auto-checkpoints and reuses the WAL
+  several times, can hide earlier generations between samples. Use separate
+  calls for checkpoint and write operations when measuring them.
+- WAL byte totals describe committed frame bytes. Main-file checkpoint
+  writes, cache-spill rewrites, filesystem allocation and fsync traffic
+  are outside that measure. Durability on power loss follows SQLite's
+  `synchronous` setting and the filesystem. Batch commit counts assume
+  the stock SQLite VFS, which uses powersafe overwrite by default.
+  A custom VFS that repeats commit frames for sector padding can inflate
+  batch commit counts.
+- Setup and migrations happen before attachment. To exclude workload setup,
+  place it outside the callback passed to `measureSqliteWrites`.
 
 ### Running it
 
@@ -35,11 +73,12 @@ pnpm test:sqlite-writes                       # whole suite, then the ranking
 pnpm test:sqlite-writes apps/desktop/src/main/__tests__/state-db.test.ts
 ```
 
-Every desktop E2E run reports automatically — the harness is the only place
-the real write path executes, the overhead is a `statSync` per commit against
-a run that launches Electron, and the ranking prints at teardown into the run
-log (`e2e.log` on the lab guest). Opt out with
-`PWRAGENT_DEV_SQLITE_WRITE_METRICS=0`.
+Desktop E2E enables metrics by default and prints the ranking at teardown in
+the run log (`e2e.log` on the lab guest). Set
+`PWRAGENT_DEV_SQLITE_WRITE_METRICS=0` to opt out. Unpackaged development runs
+can enable the same collector with `PWRAGENT_DEV_SQLITE_WRITE_METRICS=1` and
+set `PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE` for JSONL output. Packaged
+desktop startup clears these variables before it opens storage.
 
 ### Things that will bite you
 
@@ -59,7 +98,9 @@ log (`e2e.log` on the lab guest). Opt out with
 
 ### Known baselines
 
-Numbers to compare a new write path against, all measured with this harness:
+These historical measurements used the original collector's logical commit
+counts and WAL file growth. The current report labels those fields separately
+when it reads an older JSONL file.
 
 | Path | Cost |
 |---|---|
@@ -86,8 +127,8 @@ over preempting a possibly healthy process.
 
 ### Transcript accounting indexes
 
-The [usage flush budget](../src/main/__tests__/thread-usage-flush-write-budget.test.ts)
-measures 24 single-line storage flushes after seeding a 256-turn ledger.
+The original [usage flush budget](../src/main/__tests__/thread-usage-flush-write-budget.test.ts)
+measured 24 single-line storage flushes after seeding a 256-turn ledger.
 Each measured turn is inserted and then updated by three more observations.
 The control drops the three transcript accounting indexes. Both runs made
 24 commits per scenario.
@@ -104,6 +145,88 @@ for one hour per day. It multiplies measured bytes per flush by 3,600 and uses
 decimal MB. The priced root row is outside all three partial indexes. Its
 three-frame difference reflects SQLite page layout in this sample. An
 unpriced child turn row can enter all three indexes.
+
+### Live usage flushes on Dec 1, 2026
+
+A 30-minute M5 Max capture of packaged 1.6.0-prerelease.5 observed 4,824 WAL
+commits and 51 recycles. At least 203 MiB of WAL frames and 39.7 MiB of sampled
+checkpoint page copies accompanied 3.28 MiB of database growth. Usage lines,
+turns and their indexes dominated the repeatedly checkpointed pages.
+Antigravity rollouts grew 0.91 MiB. Startup maintenance had already
+reclaimed 158.6 MiB before the capture began.
+
+The matched replay sends synthetic Antigravity-style billing notifications
+through the owner to real SQLite. It seeds 128 settled turns outside the
+measurement and disables WAL auto-checkpointing so each phase's frame bytes
+and commit markers survive for inspection. The repeated scenario delivers
+each report three times in separate flush windows.
+
+| Workload | 1.5.2 WAL commits / statements / MiB | 1.6.0-prerelease.5 | Updated code |
+| --- | ---: | ---: | ---: |
+| 24 model calls in six turns | 30 / 54 / 1.505 | 30 / 54 / 1.615 | 30 / 54 / 0.695 |
+| Same calls, with 48 duplicate reports | 78 / 150 / 4.381 | 78 / 150 / 4.664 | 30 / 102 / 0.727 |
+| 240 tool-output chunks in 24 flush windows | 26 / 26 / 0.413 | 26 / 26 / 0.413 | 26 / 26 / 0.413 |
+| 30-minute idle usage and tool drain | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Of the prerelease's 1,693,320 active billing frame bytes, 1,240,120
+belonged to usage lines and their indexes, 346,080 to usage turns and their
+indexes, and 98,880 to pricing summaries. The updated code wrote 498,520,
+123,600 and 98,880 bytes to those groups, respectively. Each version
+executed 24 line statements and 30 turn statements, including six terminal
+writes. The summary trigger's pages are visible in the WAL attribution.
+Observed WAL growth also includes the 32-byte file header.
+One empty hourly expiry sweep executed 16 write statements and produced
+zero WAL frames on all three builds.
+
+Changed billing updates now leave stable usage-line keys and unchanged turn
+metadata out of the write. An exact repeat produces zero WAL frames when the
+aggregate and its pricing summary are current. When turn metadata changes
+without a billing change, the same transaction refreshes the usage line's
+timestamp so startup repair sees the recent observation. The new peak-context
+fixture wrote one commit, two statements, and 20.6 KB of WAL. At one such
+observation per second for one hour each day, the full operation projects
+about 74 MB/day. The generic instrumentation still counts an exact repeat's
+attempted turn upsert as a transaction. The real-storage budget checks the WAL directly
+to distinguish that attempt from a durable commit. At one model call per
+second for one active hour per day with the measured turn mix, the changing
+usage path projects about **109 MB/day** of WAL, down from **254 MB/day**.
+The workload controls compare versions and the patch. They do not estimate
+the share of each feature in the packaged capture.
+
+The existing Codex cadence runner provided a second control with 20,000
+seeded usage rows and five samples per case. During the active phase, median
+WAL bytes for 600 changing samples fell from 3,971,712 to 1,516,192, a **62%**
+reduction. Median bytes for 600 repeated samples fell from 3,971,712 to
+82,432, a **98%** reduction. With ten changing turns, median bytes fell from
+4,243,632 to 1,788,112, a **58%** reduction. The corresponding
+1.5.2 medians were 3,724,512, 3,724,512 and 3,996,432 bytes. The idle phase
+made zero writes.
+
+### Large-profile startup reclamation
+
+A generated 1.14 GiB incremental-auto-vacuum profile held about 49,500
+synthetic 24 KB gate records. Retention removed 6,650 eligible archived
+records and preserved the others. The delete phase made 670 prepared write
+statements and 666 WAL commits, wrote 24.9 MiB of frames, and left 156.1 MiB
+of freelist pages. Its separate truncating checkpoint copied about 1.53 MiB
+of distinct pages. Both paths passed SQLite integrity checking with all
+42,850 retained records and the archived records removed.
+
+| Reclamation phase | WAL commits | WAL frames (MiB) | Checkpoint page copies (MiB) | Database shrink (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Prerelease policy, full rebuild after retention | 2 | 1,015.1 | 1,009.2 | 156.49 |
+| Prerelease policy, full rebuild the next day | 1 | 1,015.1 | 1,009.2 | 0 |
+| Updated policy, first daily pass | 32 | 33.3 | 32.1 | 32.04 |
+| Updated policy, total across five daily passes | 157 | 162.1 | 156.5 | 156.26 |
+| Updated policy, sixth pass with no freelist pages | 0 | 0 | 0 | 0 |
+
+The bounded policy cut cumulative frame bytes by **84%** and checkpoint page
+copies by **84.5%** to recover nearly the same disk space on this layout.
+Under backlog, the first pass cost about 34.9 MB WAL plus 33.6 MB of
+checkpoint copies for one admitted day. The old rebuild cost about 1,064 MB
+WAL plus 1,058 MB of copies every admitted day, including days with no pages
+to reclaim. These are SQLite frame and page-copy counts. They exclude temporary
+VACUUM scratch I/O and filesystem or device write amplification.
 
 ### Antigravity compaction accounting
 
@@ -168,12 +291,12 @@ seeding fixtures all sit outside it. A budget therefore tracks the feature and
 stays put when a test grows more setup — no classifying writes after the fact,
 no arguing about which INSERT was "arrange".
 
-**Only the deterministic counters are asserted.** Commits, write statements,
-and rows changed are a pure function of the code path — same operations, same
-numbers, on any machine under any load, which is what makes an exact assertion
-safe here rather than a tolerance. WAL bytes are *not* deterministic (page fill
-and checkpoint timing move them run to run), so `observedWalBytes` is recorded
-for humans to read and never asserted. Commits are the honest proxy for volume.
+**Budgets assert the deterministic logical counters.** Logical commits,
+successful DML runs and rows changed follow the code path. `observedWalBytes`
+is a diagnostic sample because page fill and checkpoint timing can affect it.
+The budget flags a previously observable WAL measurement that returns zero
+bytes. The WAL oracle verifies exact bytes separately against the frames
+written by its fixture.
 
 Deviation fails in **both** directions. An increase is the regression this
 exists to catch; a decrease means the budget has gone stale and would stop

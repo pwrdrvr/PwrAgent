@@ -29,6 +29,7 @@ import {
   resolveProviderAccessControl,
   type ProviderAccessAcpOption,
 } from "@pwragent/shared/provider-access-mode";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
@@ -1653,7 +1654,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   const threadExecutionMode = selectedConfiguration?.executionMode;
   const modelOptions = backendSummary?.launchpadOptions?.models ?? [];
   const selectedModelOption =
-    modelOptions.find((option) => option.id === threadModel)
+    findModelOption(modelOptions, threadModel)
     ?? modelOptions.find((option) => option.current)
     ?? modelOptions.find((option) => option.supportsReasoning)
     ?? modelOptions[0];
@@ -1802,9 +1803,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     };
     const launchpadOptions = backendSummary?.launchpadOptions;
     const models = launchpadOptions?.models ?? [];
-    const currentModelOption = models.find(
-      (option) => option.id === threadModel,
-    );
+    const currentModelOption = findModelOption(models, threadModel);
     const supportsReasoning =
       currentModelOption?.supportsReasoning
       ?? Boolean(launchpadOptions?.reasoningEfforts?.length);

@@ -173,6 +173,7 @@ describe("resolveThreadCardSettleButtonState (five hover card states)", () => {
       hasSettleCap: fc.boolean(),
       hasNavCap: fc.boolean(),
       isNativeSubAgent: fc.boolean(),
+      pinned: fc.boolean(),
       settled: fc.boolean(),
       snoozeOffsetMs: fc.option(fc.integer({ min: -3_600_000, max: 3_600_000 }), { nil: undefined }),
       running: fc.boolean(),
@@ -192,6 +193,7 @@ describe("resolveThreadCardSettleButtonState (five hover card states)", () => {
         const thread: NavigationThreadSummary = {
           ...base,
           ...(input.isNativeSubAgent ? { codexNativeSubAgent: { parentThreadId: "root" } } : {}),
+          ...(input.pinned ? { pinnedRank: "a0" } : {}),
           ...(input.settled ? { settledAt: BASE_NOW - 10_000 } : {}),
           ...(input.snoozeOffsetMs !== undefined
             ? { snoozedAt: BASE_NOW - 5_000, snoozedUntil: BASE_NOW + input.snoozeOffsetMs }
@@ -224,12 +226,12 @@ describe("resolveThreadCardSettleButtonState (five hover card states)", () => {
         expect(result).toBeDefined();
         expect(result!.snoozeEnabled).toBe(true);
 
-        if (input.settled) {
+        if (input.settled && !input.pinned) {
           expect(result!.kind).toBe("settled");
           expect(result!.primaryLabel).toBe("Unsettle");
           expect(result!.primaryAction).toBe("unsettle");
           expect(result!.primaryDisabled).toBe(false);
-        } else if (input.snoozeOffsetMs !== undefined && input.snoozeOffsetMs > 0) {
+        } else if (!input.settled && input.snoozeOffsetMs !== undefined && input.snoozeOffsetMs > 0) {
           expect(result!.kind).toBe("snoozed");
           expect(result!.primaryLabel).toBe("Wake");
           expect(result!.primaryAction).toBe("wake");

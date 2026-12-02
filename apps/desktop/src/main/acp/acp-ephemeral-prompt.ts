@@ -1,3 +1,4 @@
+import { readAcpClientInfo } from "./acp-client-info.js";
 import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
 import { AcpQuotaRpcError } from "./acp-quota-holds.js";
@@ -17,7 +18,7 @@ import { AcpQuotaRpcError } from "./acp-quota-holds.js";
  */
 export type AcpEphemeralPromptRequest = {
   signal?: AbortSignal;
-  allowPrompt?: () => boolean;
+  allowPrompt?: (model?: string) => boolean;
   /** A directory the operator does not work in; agents key history by cwd. */
   cwd: string;
   prompt: string;
@@ -148,7 +149,7 @@ export async function runAcpEphemeralPrompt(
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
-      clientInfo: { name: "pwragent", title: "PwrAgent", version: "0.0.0" },
+      clientInfo: readAcpClientInfo(),
     }));
     closeSupported = asRecord(asRecord(asRecord(initialized?.agentCapabilities)
       ?.sessionCapabilities)?.close) !== undefined;
@@ -207,7 +208,7 @@ export async function runAcpEphemeralPrompt(
     if (abandoned) {
       throw new AcpEphemeralPromptError("protocol", "The run ended before the prompt.");
     }
-    if (request.allowPrompt?.() === false) {
+    if (request.allowPrompt?.(model) === false) {
       throw new AcpEphemeralPromptError("stopped", "The helper provider was disabled.");
     }
     collecting = true;

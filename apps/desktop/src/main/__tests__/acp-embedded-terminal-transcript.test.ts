@@ -5,6 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AcpAgentClient } from "../acp/acp-client";
+import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import {
   AcpBoundedUtf8Buffer,
   AcpClientTerminalHost,
@@ -66,6 +67,78 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
 
   afterEach(() => {
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("persists settled output when Antigravity first binds an already released terminal", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const rolloutStore = new AcpRolloutStore(path.join(tempDir, "rollouts"));
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { name: "antigravity", version: "1.5.19" }, agentCapabilities: { loadSession: true } },
+    });
+    const liveRequest = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method === "session/prompt") {
+        transport.emitSessionUpdate(String(params?.sessionId), {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Running command" },
+        });
+        return { stopReason: "end_turn" };
+      }
+      return await liveRequest(method, params, timeoutMs);
+    };
+    const child = createFakeChild();
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", store, transport, rolloutStore,
+      clientTerminalHost: new AcpClientTerminalHost({ spawn: () => child }),
+      onRequest: async () => ({ decision: "accept" }),
+    });
+    try {
+      await client.initialize();
+      const metadata = await client.startSession({ cwd: workspaceDir, executionMode: "default" });
+      const sessionId = metadata.sessionId;
+      await client.prompt({ sessionId, prompt: "Run printf" });
+      const { terminalId } = await transport.emitRequest("terminal/create", {
+        sessionId, command: "printf", args: ["late output"], cwd: workspaceDir,
+      }) as { terminalId: string };
+      child.stdout.write("late output");
+      child.finish();
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId });
+      await transport.emitRequest("terminal/release", { sessionId, terminalId });
+      const tool = { toolCallId: "late-tool", kind: "execute", title: "Run printf", status: "completed",
+        content: [{ type: "terminal", terminalId }] };
+      transport.emitSessionUpdate(sessionId, { ...tool, sessionUpdate: "tool_call" });
+      transport.emitSessionUpdate(sessionId, { ...tool, sessionUpdate: "tool_call_update" });
+      const snapshots = rolloutStore.readUpdates(metadata).filter(({ clientTerminalSnapshot }) => clientTerminalSnapshot);
+      expect(snapshots.map(({ update }) => update.output)).toEqual(["late output"]);
+
+      const coldTransport = new FakeAcpAgentTransport({
+        initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      });
+      const request = coldTransport.request.bind(coldTransport);
+      coldTransport.request = async (method, params, timeoutMs) => {
+        if (method !== "session/load") return await request(method, params, timeoutMs);
+        coldTransport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "user_message_chunk", content: { type: "text", text: "Run printf" },
+        });
+        coldTransport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Running command" },
+        });
+        coldTransport.emitSessionUpdate(sessionId, { ...tool, sessionUpdate: "tool_call" });
+        return {};
+      };
+      const cold = new AcpAgentClient({ backendId: metadata.backendId, store, transport: coldTransport, rolloutStore });
+      try {
+        await cold.initialize();
+        const replay = await cold.loadSession(store.getSession(metadata.backendId, sessionId)!);
+        const activities = replay.entries.filter((entry) => entry.type === "activity");
+        expect(activities.flatMap(({ details }) => details).map(({ command }) => command?.output)).toEqual(["late output"]);
+      } finally {
+        await cold.dispose();
+      }
+    } finally {
+      await client.dispose();
+      db.close();
+    }
   });
 
   it("extracts terminal IDs from ToolCallContent::Terminal blocks and enriches updates with bounded output", () => {

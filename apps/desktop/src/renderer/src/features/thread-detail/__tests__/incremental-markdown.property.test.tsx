@@ -71,6 +71,8 @@ const inline = fc.oneof(
   word,
   word.map((w) => `\`${w}\``),
   word.map((w) => `**${w}**`),
+  word.map((w) => `<em>${w}</em>`),
+  word.map((w) => `<kbd>${w}</kbd>`),
   word.map((w) => `[${w}](https://example.com/${w})`),
   fc.constant("https://example.com/bare"),
   fc.constantFrom(":rocket:", ":+1:", ":not_an_emoji:"),
@@ -90,6 +92,9 @@ const block = fc.oneof(
     .map((items) => items.map(([marker, text]) => `${marker}${text}\n`).join("") + "\n"),
   fence.map((code) => `- item\n\n  ${code.replace(/\n/g, "\n  ")}\n\n`),
   fc.tuple(sentence, sentence).map(([a, b]) => `| A | B |\n| --- | --- |\n| ${a} | ${b} |\n\n`),
+  fc.tuple(fc.boolean(), sentence, sentence).map(([open, sum, body]) =>
+    `<details${open ? " open" : ""}>\n<summary>${sum}</summary>\n\n${body}\n\n</details>\n\n`,
+  ),
   fc.constant("[^n]: A footnote.\n\n"),
   fc.constant("[r]: https://example.com/r\n\n"),
   fc.constant("---\n\n"),

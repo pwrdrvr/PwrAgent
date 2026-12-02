@@ -47,7 +47,10 @@ const command: fc.Arbitrary<Command> = fc.oneof(
 const FALLBACK = ["sonnet", "opus", "haiku"];
 
 function catalogFor(account: Account, contextWindow: ContextWindow): BackendModelOption[] {
-  return [{ id: `${account}-models-${contextWindow}`, label: `${account} ${contextWindow}` }];
+  return [
+    { id: `${account}-model[200k]`, label: `${account} model`, current: contextWindow === "standard" },
+    { id: `${account}-model[1m]`, label: `${account} model 1M`, current: contextWindow === "1m" },
+  ];
 }
 
 /**
@@ -61,8 +64,9 @@ async function replay(commands: Command[], options: { slowInspect?: boolean } = 
   const world: { account: Account; contextWindow?: ContextWindow } = { account: "account" };
   const pendingDiscoveries: Array<() => void> = [];
   const discoverModels = vi.fn(((params: Parameters<typeof discoverClaudeModels>[0]) => new Promise<BackendModelOption[]>((resolve) => {
-    // What Claude Code serves is fixed by the sign-in and window at launch.
-    const answer = catalogFor(world.account, params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT === "1" ? "standard" : "1m");
+    // Discovery never disables 1M in env; defaultContextWindow marks the active default.
+    expect(params.env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+    const answer = catalogFor(world.account, params.defaultContextWindow ?? "1m");
     pendingDiscoveries.push(() => resolve(answer));
   })) as typeof discoverClaudeModels);
   const backend = new ClaudeBackend({
@@ -144,16 +148,21 @@ async function replay(commands: Command[], options: { slowInspect?: boolean } = 
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     await settle();
-    const shown = backend.summary().launchpadOptions?.models?.map((model) => model.id);
+    const shownModels = backend.summary().launchpadOptions?.models ?? [];
+    const shown = shownModels.map((model) => model.id);
+    const current = shownModels.filter((model) => model.current).map((model) => model.id);
+    const expectedCatalog = world.account === "signed-out" ? [] : catalogFor(world.account, world.contextWindow ?? "1m");
     expect({
       account: world.account,
       contextWindow: world.contextWindow ?? "1m",
       shown,
+      current,
     }).toEqual({
       account: world.account,
       contextWindow: world.contextWindow ?? "1m",
       // Signed out, no account's catalog may linger: the picker falls back.
-      shown: world.account === "signed-out" ? FALLBACK : catalogFor(world.account, world.contextWindow ?? "1m").map((model) => model.id),
+      shown: world.account === "signed-out" ? FALLBACK : expectedCatalog.map((model) => model.id),
+      current: world.account === "signed-out" ? [] : expectedCatalog.filter((model) => model.current).map((model) => model.id),
     });
   } finally {
     await backend.close?.().catch?.(() => {});

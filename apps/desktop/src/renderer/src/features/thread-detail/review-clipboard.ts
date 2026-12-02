@@ -29,9 +29,8 @@ export type ReviewClipboardModel = {
 };
 
 /**
- * Markdown that has to stay on one line: a heading, or a run of italics. The
- * reviewer authors finding titles, nothing validates them (`normalizeReviewOutputRecord`
- * casts `findings` through without inspecting them), and an embedded newline
+ * Markdown that has to stay on one line: a heading, or a run of italics. A
+ * reviewer-authored finding title can contain an embedded newline that
  * ends the heading early — leaving the rest of the title as a stray paragraph
  * in whatever the operator pasted into.
  */

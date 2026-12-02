@@ -2,6 +2,7 @@ import { codexSpeedOptions, selectedCodexSpeed, type CodexSpeed } from "@pwragen
 import type { ModelSettingsRecent } from "@pwragent/shared/contracts/agent";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 
 /** How many Recent rows a new-thread panel offers. */
 export const NEW_THREAD_RECENTS_LIMIT = 6;
@@ -51,7 +52,7 @@ function resolve(recent: ModelSettingsRecent, backends: readonly BackendSummary[
   const backend = backends.find((entry) => entry.kind === recent.backend && entry.available && entry.capabilities.createThread);
   if (!backend) return undefined;
   const models = backend.launchpadOptions?.models ?? [];
-  const model = recent.model ? models.find((entry) => entry.id === recent.model) : undefined;
+  const model = findOfferedModelOption(models, recent.model);
   if (recent.model && !model) return undefined;
   if (recent.reasoningEffort) {
     if (model?.supportsReasoning === false) return undefined;

@@ -2805,8 +2805,11 @@ describe("DesktopBackendRegistry", () => {
     await waitForCondition(() => messagingStore.revokedBindingIds.includes("gone"));
     await flushAsync();
     const archived = transport.listings.filter((listing) => listing.archived);
-    expect({ walks: archived.filter(({ cursor }) => cursor === undefined).length, pages: archived.length })
-      .toEqual({ walks: 2, pages: 86 });
+    // The old display owned only its held first page. The replacement
+    // inventory must reach the last bound thread before cleanup can revoke it.
+    expect(archived.map(({ cursor }) => cursor)).toEqual([
+      undefined, undefined, ...Array.from({ length: 42 }, (_, index) => String(index + 1)),
+    ]);
   });
 
   it("fences held cleanup evidence on a new active observation even if a restore event was dropped", async () => {

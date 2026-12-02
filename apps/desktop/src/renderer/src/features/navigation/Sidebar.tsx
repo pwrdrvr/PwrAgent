@@ -33,6 +33,7 @@ import {
 import { defaultOpenPullRequest } from "./ThreadRow";
 import { getDesktopApi } from "../../lib/desktop-api";
 import { formatBackendLabel } from "../../lib/backend-label";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import type { IntegratedTerminalPaneRemote } from "../../lib/useIntegratedTerminals";
 import { threadTerminalRequest } from "../../lib/thread-terminal-request";
@@ -209,10 +210,12 @@ import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTime
 import { buildThreadCardSettleAction } from "./thread-card-settle";
 import { bulkSettleTargets } from "./bulk-settle";
 import {
+  threadArchiveRefusalText,
   threadSettleOffered,
   threadSettleRefusal,
   threadSettleRefusalText,
   type SetThreadSettledResponse,
+  type ThreadSettleRefusal,
   type SettleDirectoryUnpinnedCandidate,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
@@ -301,6 +304,64 @@ function hasSettledAncestor(
   return false;
 }
 
+/**
+ * A stacked Archive menu item. A busy thread holds it back, as Settle is held
+ * back, and its reason takes the place of the detail line. An item shown only
+ * to explain a refusal needs no detail or action.
+ */
+function ArchiveMenuItem(props: {
+  label: string;
+  ariaLabel: string;
+  detail?: string;
+  refusal: ThreadSettleRefusal | undefined;
+  onArchive?: () => void;
+}) {
+  const detail = props.refusal ? threadArchiveRefusalText(props.refusal) : props.detail ?? "";
+  return (
+    <button
+      aria-disabled={props.refusal ? "true" : undefined}
+      aria-label={`${props.ariaLabel}. ${detail}`}
+      className="thread-context-menu__button--stacked"
+      role="menuitem"
+      type="button"
+      onClick={(event) => {
+        if (props.refusal) {
+          event.preventDefault();
+          return;
+        }
+        props.onArchive?.();
+      }}
+    >
+      <span>{props.label}</span>
+      <span className="thread-context-menu__item-detail">{detail}</span>
+    </button>
+  );
+}
+
+/**
+ * Why Archive is held back from a thread, as Settle is held back from busy
+ * work. Archiving the thread alone leaves its sub-threads running; the group
+ * archive takes them too, so it also waits for its loaded sub-threads.
+ */
+function archiveRefusals(
+  thread: NavigationThreadSummary,
+  hasChildThreads: boolean,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): { thread: ThreadSettleRefusal | undefined; group: ThreadSettleRefusal | undefined } {
+  return {
+    thread: threadSettleRefusal(thread),
+    group: hasChildThreads ? threadSettleRefusal(thread, loadedDescendants(thread, threadsByKey)) : undefined,
+  };
+}
+
+/** Why Settle or Archive is held back from a thread, read from its live row. */
+function liveSettleRefusal(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): ThreadSettleRefusal | undefined {
+  return threadSettleRefusal(threadsByKey.get(threadSummaryIdentityKey(thread)) ?? thread);
+}
+
 /** The loaded threads in a row's tray, at any depth, within the 32-level group budget. */
 function loadedDescendants(
   thread: NavigationThreadSummary,
@@ -376,6 +437,8 @@ function useRevealListChange<Args extends unknown[], Result>(
 
 import type { NavigationDirectoryDisclosure } from "../../lib/useNavigationDirectoryDisclosure";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { sidebarPrepareMenuSection, SidebarPreparationDialog, type PreparationItem } from "../factory/SidebarPreparationDialog";
+import { FactorySidebarButton } from "../factory/FactorySidebarButton";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 import { ProjectCheckoutsDialog } from "./ProjectCheckoutsDialog";
 import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
@@ -388,6 +451,7 @@ type SidebarProps = {
   mastheadNotificationsControl?: ReactNode;
   /** A small status at the rail's foot, such as a Codex update; renders nothing while idle. */
   footerStatus?: ReactNode;
+  onOpenFactory?: () => Promise<void>;
   directoryDisclosure?: NavigationDirectoryDisclosure;
   /** True while a full-window layer (Settings, Automations) covers it. */
   inert?: boolean;
@@ -889,7 +953,7 @@ function federationProjectDirectory(
 ): FederationProjectDirectory {
   return {
     kind: directory.kind,
-    label: directory.label,
+    label: formatDirectoryDisplayLabel(directory) ?? directory.label,
     ...(directory.path !== undefined ? { path: directory.path } : {}),
     ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
     ...(directory.repositoryKey !== undefined
@@ -1304,6 +1368,8 @@ function SidebarContent(props: SidebarProps) {
   useEffect(() => {
     setRenamingRow(undefined);
   }, [props.browseMode]);
+  const [prepareItems, setPrepareItems] = useState<PreparationItem[]>();
+  const submitPreparation = getDesktopApi()?.submitThreadReply;
   const [lockDialog, setLockDialog] = useState<{
     thread: NavigationThreadSummary;
     mode: "lock" | "edit";
@@ -1311,41 +1377,15 @@ function SidebarContent(props: SidebarProps) {
   const onArchiveThread = props.onArchiveThread ?? (async () => undefined);
   const onRenameThread = props.onRenameThread ?? (async () => undefined);
   const [copiedRuntimeValue, setCopiedRuntimeValue] = useState<"branch" | "cwd">();
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
-  const profileMenuVisible =
-    profileMenuOpen
-    && !federationLabel
-    && Boolean(props.activeProfile)
-    && Boolean(props.profiles?.length);
-  const runtimeGitRefLabel = props.runtimeIdentity
-    ? formatRuntimeGitRef(props.runtimeIdentity)
-    : undefined;
-  const runtimeGitRefValue = props.runtimeIdentity
-    ? runtimeGitRefCopyValue(props.runtimeIdentity)
-    : undefined;
-  const currentActiveProfile = props.activeProfile
-    ? props.profiles?.find((profile) => profile.active)
-      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
-    : undefined;
-  const [startupActiveProfile, setStartupActiveProfile] =
-    useState<DesktopPwrAgentProfileSummary>();
-  useEffect(() => {
-    if (!startupActiveProfile && currentActiveProfile) {
-      setStartupActiveProfile(currentActiveProfile);
-    }
-  }, [currentActiveProfile, startupActiveProfile]);
-  const activeProfile = startupActiveProfile ?? currentActiveProfile;
-  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
-  const profileLabel = props.activeProfile
-    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
-    : undefined;
-  const profileTooltip = props.activeProfile
-    ? formatProfileIdentityTooltip({
-      activeProfile: props.activeProfile,
-      codexBackend,
-      profile: activeProfile,
-    })
-    : undefined;
+  const {
+    profileMenuOpen,
+    setProfileMenuOpen,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  } = useSidebarProfileIdentity(props, federationLabel);
   const attentionScope = props.browseMode === "attention" ? props.attentionScope : undefined;
   const lensResources = [...props.pagedNavigation?.resources.values() ?? []]
     .filter((resource) => props.browseMode === "drafts" ? resource.id.startsWith("drafts:")
@@ -1748,7 +1788,7 @@ function SidebarContent(props: SidebarProps) {
     const federationViewer = isFederationViewerWindow();
     return [...pinned, ...unpinned].map((directory) => ({
       key: directory.key,
-      label: directory.label,
+      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       containsSelection:
         indexSelectedItemKey === buildLaunchpadSelectionKey(directory.key)
         || (selectedThreadDirectoryKeys?.includes(directory.key) ?? false),
@@ -2786,7 +2826,7 @@ function SidebarContent(props: SidebarProps) {
     setDirectoryTargetMenu({
       requestedPosition: position,
       directoryKey: directory.key,
-      directoryLabel: directory.label,
+      directoryLabel: formatDirectoryDisplayLabel(directory) ?? directory.label,
       directory: federationProjectDirectory(directory),
     });
   });
@@ -3322,11 +3362,17 @@ function SidebarContent(props: SidebarProps) {
         if (handled) startRename(thread, origin);
         break;
       case "threads.archive": {
-        const archivable = threads.filter((candidate) =>
-          canArchiveThread(candidate)
-          && threadCanRouteRemoteCapability(candidate, "turn_control"));
-        handled = archivable.length > 0;
+        const routable = threads.filter((candidate) =>
+          canArchiveThread(candidate) && threadCanRouteRemoteCapability(candidate, "turn_control"));
+        // A busy thread stays, as the menu's Archive refuses it. When every
+        // one is busy, the archive's refusal says why.
+        const archivable = routable.filter((candidate) => threadSettleRefusal(candidate) === undefined);
+        handled = routable.length > 0;
         if (!handled) break;
+        if (!archivable.length) {
+          void archiveThreads(routable);
+          break;
+        }
         if (targets?.source === "rows") {
           // Focus moves to the row that takes this one's place, so a run of
           // archives needs no mouse.
@@ -3563,6 +3609,9 @@ function SidebarContent(props: SidebarProps) {
   // checks toggle with the menu still open, so pin state reads the live row.
   const contextMenuPinThread = contextMenu
     ? navigationThreadByKey.get(contextMenuThreadKey!) ?? contextMenu.thread
+    : undefined;
+  const contextMenuArchiveRefusals = contextMenuCanArchive
+    ? archiveRefusals(contextMenuPinThread!, contextMenuHasChildThreads, navigationThreadByKey)
     : undefined;
   // Return on a checkable item closes the menu instead of toggling it again.
   const closeContextMenuOnEnter = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
@@ -3956,8 +4005,11 @@ function SidebarContent(props: SidebarProps) {
   const bulkUnlinkableThreads = contextMenuThreads.filter(
     (thread) => Boolean(thread.parentThreadId),
   );
+  // Busy state reads the live rows: the selection is a snapshot from when the
+  // menu opened, and a thread can start a turn with the menu still open.
   const bulkArchivableThreads = contextMenuThreads.filter((thread) =>
-    canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control"));
+    canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
+    && liveSettleRefusal(thread, navigationThreadByKey) === undefined);
   // A selection settles as the single menu does, tray by tray. Memoize so
   // unrelated Sidebar renders while the menu is open do not re-index all threads.
   const bulkSettle = useMemo(
@@ -4265,6 +4317,7 @@ function SidebarContent(props: SidebarProps) {
       stop: stopActionFor(thread),
       ...(threadCanMarkRead(thread) ? { markRead: () => markReadFromContextMenu([thread]) } : {}),
       ...(!hasChildThreads && canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
+        && threadSettleRefusal(live) === undefined
         ? {
             archive: () => {
               // A sub-thread loaded before its parent's count caught up:
@@ -4419,73 +4472,28 @@ function SidebarContent(props: SidebarProps) {
           </div>
         ) : null}
 
-        {!federationLabel && props.activeProfile ? (
-          <div className="runtime-identity" aria-label="PwrAgent profile">
-            <ProfileIdentityButton
-              buttonRef={profileMenuTriggerRef}
-              hasMenu={Boolean(props.profiles?.length)}
-              label={profileLabel ?? `profile:${props.activeProfile}`}
-              menuOpen={profileMenuVisible}
-              tooltipText={profileTooltip}
-              onRefresh={props.onRefreshRateLimits}
-              onRequestAntigravityQuota={props.onRequestAntigravityQuota}
-              onToggle={(event) => {
-                // Stopped, so the other menus' outside-click listeners never
-                // see this click. Close them here instead.
-                event.stopPropagation();
-                setContextMenu(undefined);
-                setDirectoryContextMenu(undefined);
-                setDirectoryTargetMenu(undefined);
-                setProfileMenuOpen((open) => !open);
-              }}
-            />
-            {profileMenuVisible && props.profiles ? (
-              <div
-                ref={profileMenuRef}
-                className="sidebar__menu sidebar__menu--profile"
-                role="menu"
-                // Every profile can be disabled at once: the only one is the
-                // current one, or this window cannot open another. Focus then
-                // lands on the menu, where Escape and Tab still work.
-                tabIndex={-1}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {/*
-                  The operator's Settings → Profiles order, minus the profiles
-                  switched out of the Profiles menu. The current profile stays,
-                  because this row is also where it says it is current.
-                */}
-                {props.profiles
-                  .filter((profile) => profile.showInMenu || profile.active)
-                  .map((profile) => (
-                    <button
-                      key={profile.name}
-                      className="sidebar__menu-item"
-                      disabled={profile.active || !props.onOpenProfile}
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        void props.onOpenProfile?.(profile.name);
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">
-                        {profile.displayName || profile.name}
-                      </span>
-                      <span className="sidebar__menu-item-detail">
-                        {profile.active
-                          ? profile.default
-                            ? "Current profile - startup default"
-                            : "Current profile"
-                          : profile.default
-                            ? "Startup default - open in new app instance"
-                            : "Open in new app instance"}
-                      </span>
-                    </button>
-                  ))}
-              </div>
-            ) : null}
-          </div>
+        {!federationLabel && (props.activeProfile || props.onOpenFactory) ? (
+          <SidebarProfileIdentityStrip
+            activeProfile={props.activeProfile}
+            profiles={props.profiles}
+            profileLabel={profileLabel}
+            profileTooltip={profileTooltip}
+            profileMenuVisible={profileMenuVisible}
+            profileMenuRef={profileMenuRef}
+            profileMenuTriggerRef={profileMenuTriggerRef}
+            onOpenFactory={props.onOpenFactory}
+            onRefreshRateLimits={props.onRefreshRateLimits}
+            onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+            onOpenProfile={props.onOpenProfile}
+            onToggleMenu={(event) => {
+              event.stopPropagation();
+              setContextMenu(undefined);
+              setDirectoryContextMenu(undefined);
+              setDirectoryTargetMenu(undefined);
+              setProfileMenuOpen((open) => !open);
+            }}
+            onCloseMenu={() => setProfileMenuOpen(false)}
+          />
         ) : null}
 
         {/* The masthead error slot is gone. It rendered five unrelated
@@ -4786,16 +4794,20 @@ function SidebarContent(props: SidebarProps) {
           // menu renders rather than `snoozeClockNow`, which only ticks on
           // snooze wake transitions.
           const menuSnoozeNow = Date.now();
+          const contextMenuThreadSettled = Boolean(
+            contextMenuPinThread && contextMenuPinThread.settledAt !== undefined && !contextMenuPinThread.pinnedRank,
+          );
           const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
             setContextMenu(undefined);
-            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, thread.settledAt === undefined));
+            const settled = thread.settledAt !== undefined && !thread.pinnedRank;
+            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, !settled));
           };
           const contextMenuCanSettle = Boolean(
             contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
-              && (contextMenuPinThread.settledAt !== undefined
+              && (contextMenuThreadSettled
                 || !hasSettledAncestor(contextMenuPinThread, navigationThreadByKey)),
           );
-          const contextMenuSettleRefusal = contextMenuCanSettle && contextMenuPinThread!.settledAt === undefined
+          const contextMenuSettleRefusal = contextMenuCanSettle && !contextMenuThreadSettled
             ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
             : undefined;
           const threadCanSnooze = (thread: NavigationThreadSummary): boolean =>
@@ -4851,6 +4863,16 @@ function SidebarContent(props: SidebarProps) {
               props.onThreadPlacementUndo?.(settled ? "settle" : "unsettle", undo);
             });
           };
+          const prepareAction = contextMenu && !federationTarget && submitPreparation
+            ? sidebarPrepareMenuSection(
+              contextMenuIsBulk ? contextMenuThreads : [contextMenu.thread],
+              contextMenu.pullRequest?.url,
+              (items) => {
+                setContextMenu(undefined);
+                setPrepareItems(items);
+              },
+            )
+            : null;
           return (
             contextMenu ? (
               <div
@@ -4873,6 +4895,7 @@ function SidebarContent(props: SidebarProps) {
               >
                 {contextMenuIsBulk ? (
                   joinMenuSections([
+                    prepareAction,
                     bulkRemovableRemotePins.length > 0 ? (
                         <div key="remote-pins" className="thread-context-menu__section">
                           <button
@@ -5049,6 +5072,7 @@ function SidebarContent(props: SidebarProps) {
                   ])
                 ) : (
                   joinMenuSections([
+                    prepareAction,
                     contextMenu.openIn?.targets.length ? (
                       <ThreadOpenInMenuItems
                         key="open-in"
@@ -5167,44 +5191,40 @@ function SidebarContent(props: SidebarProps) {
                               type="button"
                               onClick={() => settleFromContextMenu(contextMenuPinThread!)}
                             >
-                              {contextMenuPinThread!.settledAt !== undefined ? "Unsettle" : "Settle"}
+                              {contextMenuThreadSettled ? "Unsettle" : "Settle"}
                             </button>
                           )}
                         {contextMenuCanArchive && contextMenuHasChildThreads ? (
                           <>
-                            <button
-                              aria-label={`Archive Thread Only. ${contextMenuUngroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread Only"
+                              detail={contextMenuUngroupLabel}
+                              label="Archive Thread Only"
+                              refusal={contextMenuArchiveRefusals?.thread}
+                              onArchive={() =>
                                 archiveFromContextMenu(contextMenu.thread, {
                                   includeSubthreads: false,
                                 })
                               }
-                            >
-                              <span>Archive Thread Only</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuUngroupLabel}
-                              </span>
-                            </button>
-                            <button
-                              aria-label={`Archive Thread and Sub-Threads. ${contextMenuArchiveGroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
+                            />
+                            <ArchiveMenuItem
+                              ariaLabel="Archive Thread and Sub-Threads"
+                              detail={contextMenuArchiveGroupLabel}
+                              label="Archive Thread + Sub-Threads"
+                              refusal={contextMenuArchiveRefusals?.group}
+                              onArchive={() =>
                                 archiveFromContextMenu(contextMenu.thread, {
                                   includeSubthreads: true,
                                 })
                               }
-                            >
-                              <span>Archive Thread + Sub-Threads</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuArchiveGroupLabel}
-                              </span>
-                            </button>
+                            />
                           </>
+                        ) : contextMenuArchiveRefusals?.thread ? (
+                          <ArchiveMenuItem
+                            ariaLabel="Archive Thread"
+                            label="Archive Thread"
+                            refusal={contextMenuArchiveRefusals.thread}
+                          />
                         ) : contextMenuCanArchive ? (
                           <button
                             role="menuitem"
@@ -5640,6 +5660,11 @@ function SidebarContent(props: SidebarProps) {
           );
         })()}
 
+        {prepareItems && submitPreparation ? (
+          <SidebarPreparationDialog items={prepareItems} submit={submitPreparation}
+            returnFocus={contextMenuOpenerRef} onClose={() => setPrepareItems(undefined)} />
+        ) : null}
+
         {mergingPullRequest && pullRequestMerge ? (
           <MergePullRequestDialog
             pr={mergingPullRequest.pr}
@@ -5864,7 +5889,11 @@ function SidebarContent(props: SidebarProps) {
                     type="button"
                     onClick={() => {
                       setDirectoryContextMenu(undefined);
-                      revealProjectPath(directoryMenuPath, directoryContextMenu.directory.label);
+                      revealProjectPath(
+                        directoryMenuPath,
+                        formatDirectoryDisplayLabel(directoryContextMenu.directory)
+                          ?? directoryContextMenu.directory.label,
+                      );
                     }}
                   >
                     {revealInFileManagerLabel(props.platform)}
@@ -6058,7 +6087,7 @@ function SidebarContent(props: SidebarProps) {
                 : undefined}
               repositorySuggestions={projectRemoteRepositories(directory)}
               projectDetail={directory.repositoryKey ?? directory.path}
-              projectLabel={directory.label}
+              projectLabel={formatDirectoryDisplayLabel(directory) ?? directory.label}
               returnFocus={forgeAutomationDialog.returnFocus ?? directoryContextMenuOpenerRef}
               onCancel={() => setForgeAutomationDialog(undefined)}
               onSubmit={async (automation) => {
@@ -6076,7 +6105,10 @@ function SidebarContent(props: SidebarProps) {
 
         {resumeForgeDialog ? (
           <ResumeForgeAutomationDialog
-            projectLabel={resumeForgeDialog.directory.label}
+            projectLabel={
+              formatDirectoryDisplayLabel(resumeForgeDialog.directory)
+                ?? resumeForgeDialog.directory.label
+            }
             returnFocus={directoryContextMenuOpenerRef}
             wakeups={resumeForgeDialog.wakeups}
             onCancel={() => setResumeForgeDialog(undefined)}
@@ -6661,4 +6693,131 @@ function projectRemoteRepositories(
     }
   }
   return [...repositories.values()].slice(0, 6);
+}
+
+function useSidebarProfileIdentity(props: SidebarProps, federationLabel?: string) {
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const profileMenuVisible =
+    profileMenuOpen
+    && !federationLabel
+    && Boolean(props.activeProfile)
+    && Boolean(props.profiles?.length);
+  const runtimeGitRefLabel = props.runtimeIdentity
+    ? formatRuntimeGitRef(props.runtimeIdentity)
+    : undefined;
+  const runtimeGitRefValue = props.runtimeIdentity
+    ? runtimeGitRefCopyValue(props.runtimeIdentity)
+    : undefined;
+  const currentActiveProfile = props.activeProfile
+    ? props.profiles?.find((profile) => profile.active)
+      ?? props.profiles?.find((profile) => profile.name === props.activeProfile)
+    : undefined;
+  const [startupActiveProfile, setStartupActiveProfile] =
+    useState<DesktopPwrAgentProfileSummary>();
+  useEffect(() => {
+    if (!startupActiveProfile && currentActiveProfile) {
+      setStartupActiveProfile(currentActiveProfile);
+    }
+  }, [currentActiveProfile, startupActiveProfile]);
+  const activeProfile = startupActiveProfile ?? currentActiveProfile;
+  const codexBackend = props.backends.find((backend) => backend.kind === "codex");
+  const profileLabel = props.activeProfile
+    ? formatProfileIdentityLabel(props.activeProfile, activeProfile)
+    : undefined;
+  const profileTooltip = props.activeProfile
+    ? formatProfileIdentityTooltip({
+      activeProfile: props.activeProfile,
+      codexBackend,
+      profile: activeProfile,
+    })
+    : undefined;
+  return {
+    profileMenuOpen,
+    setProfileMenuOpen,
+    profileMenuVisible,
+    runtimeGitRefLabel,
+    runtimeGitRefValue,
+    profileLabel,
+    profileTooltip,
+  };
+}
+
+function SidebarProfileIdentityStrip(props: {
+  activeProfile?: string;
+  profiles?: SidebarProps["profiles"];
+  profileLabel?: string;
+  profileTooltip?: string;
+  profileMenuVisible: boolean;
+  profileMenuRef: RefObject<HTMLDivElement | null>;
+  profileMenuTriggerRef: RefObject<HTMLButtonElement | null>;
+  onOpenFactory?: () => Promise<void>;
+  onRefreshRateLimits?: SidebarProps["onRefreshRateLimits"];
+  onRequestAntigravityQuota?: SidebarProps["onRequestAntigravityQuota"];
+  onOpenProfile?: SidebarProps["onOpenProfile"];
+  onToggleMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onCloseMenu: () => void;
+}) {
+  return (
+    <div className="runtime-identity" aria-label="PwrAgent profile">
+      {props.activeProfile ? (
+        <ProfileIdentityButton
+          buttonRef={props.profileMenuTriggerRef}
+          hasMenu={Boolean(props.profiles?.length)}
+          label={props.profileLabel ?? `profile:${props.activeProfile}`}
+          menuOpen={props.profileMenuVisible}
+          tooltipText={props.profileTooltip}
+          onRefresh={props.onRefreshRateLimits}
+          onRequestAntigravityQuota={props.onRequestAntigravityQuota}
+          onToggle={props.onToggleMenu}
+        />
+      ) : null}
+      {props.onOpenFactory ? <FactorySidebarButton open={props.onOpenFactory} /> : null}
+      {props.profileMenuVisible && props.profiles ? (
+        <div
+          ref={props.profileMenuRef}
+          className="sidebar__menu sidebar__menu--profile"
+          role="menu"
+          // Every profile can be disabled at once: the only one is the
+          // current one, or this window cannot open another. Focus then
+          // lands on the menu, where Escape and Tab still work.
+          tabIndex={-1}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {/*
+            The operator's Settings → Profiles order, minus the profiles
+            switched out of the Profiles menu. The current profile stays,
+            because this row is also where it says it is current.
+          */}
+          {props.profiles
+            .filter((profile) => profile.showInMenu || profile.active)
+            .map((profile) => (
+              <button
+                key={profile.name}
+                className="sidebar__menu-item"
+                disabled={profile.active || !props.onOpenProfile}
+                role="menuitem"
+                type="button"
+                onClick={() => {
+                  props.onCloseMenu();
+                  void props.onOpenProfile?.(profile.name);
+                }}
+              >
+                <span className="sidebar__menu-item-title">
+                  {profile.displayName || profile.name}
+                </span>
+                <span className="sidebar__menu-item-detail">
+                  {profile.active
+                    ? profile.default
+                      ? "Current profile - startup default"
+                      : "Current profile"
+                    : profile.default
+                      ? "Startup default - open in new app instance"
+                      : "Open in new app instance"}
+                </span>
+              </button>
+            ))}
+        </div>
+      ) : null}
+    </div>
+  );
 }

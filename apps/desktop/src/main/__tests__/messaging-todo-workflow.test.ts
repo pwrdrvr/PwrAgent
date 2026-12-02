@@ -649,6 +649,7 @@ describe("messaging todo navigator workflow", () => {
     await harness.controller.handleInboundEvent(
       makeCallbackEvent({ actionId: "todo:dispatch:start_thread", value: { todoId: "t-start" } }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
 
     expect(harness.setAccessCalls).toEqual([
       { id: "t-start", executionMode: "auto" },
@@ -781,6 +782,7 @@ describe("messaging todo navigator workflow", () => {
         value: { todoId: "t-fa" },
       }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.seenExecutionMode).toBe("full-access");
   });
@@ -826,6 +828,7 @@ describe("messaging todo navigator workflow", () => {
         value: { todoId: "t-remote" },
       }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.startOnInstanceId).toBe("peer-mac");
     expect(harness.runActionCalls[0]?.seenExecutionMode).toBe("inherit");
@@ -1000,6 +1003,7 @@ describe("messaging todo navigator workflow", () => {
         value: { todoId: "t-modes-speed" },
       }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.speed).toBe("standard");
   });
@@ -1043,6 +1047,7 @@ describe("messaging todo navigator workflow", () => {
         value: { todoId: "t-remote-owner" },
       }),
     );
+    await messagingModules(harness.controller).todos.waitForInFlightDispatches();
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.startOnInstanceId).toBeUndefined();
     expect(harness.runActionCalls[0]?.placement).toBe("sub_thread");

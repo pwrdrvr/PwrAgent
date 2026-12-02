@@ -4,7 +4,7 @@ import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
-import { compactAcpWholeFileDiffContent } from "../acp/acp-file-edit";
+import { compactAcpWholeFileDiffContent } from "../acp/acp-file-diff-window";
 import { AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
 import {
   AcpSessionReplayNormalizer,

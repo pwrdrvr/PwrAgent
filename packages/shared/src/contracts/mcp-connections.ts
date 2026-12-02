@@ -601,6 +601,8 @@ export const MCP_STDIO_LIMITS = {
 } as const;
 
 export type McpConnectionRecord = {
+  /** Explicit operator consent to open browser OAuth for this remote endpoint. */
+  autoReauthorize?: boolean;
   id: McpConnectionId;
   displayName: string;
   serverUrl: string;
@@ -1054,12 +1056,11 @@ export function mcpConnectionIdsForNewThread(
 }
 
 export function canSeedNewThreadMcpConnection(
-  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state">,
+  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize">,
 ): boolean {
-  return connection.enabled
-    && connection.configured
-    && connection.state !== "disconnected"
-    && connection.state !== "reauthorization_required";
+  return connection.enabled && (connection.autoReauthorize === true || (
+    connection.configured && connection.state !== "disconnected" && connection.state !== "reauthorization_required"
+  ));
 }
 
 /**
@@ -1364,8 +1365,9 @@ export function resolveMcpConnectionSetup(
     headline,
     detail,
     tone,
-    offersAvailabilitySwitch: configured,
-    threadSelectable: state === "ready",
+    offersAvailabilitySwitch: configured || connection.autoReauthorize === true,
+    threadSelectable: state === "ready" || (connection.autoReauthorize === true && connection.enabled
+      && (state === "login_required" || state === "not_authorized")),
   });
 
   // The gateway outranks everything: while it is off, authorizing a
@@ -1521,6 +1523,11 @@ export function resolveMcpConnectionSetup(
     );
   }
 
+  if (connection.autoReauthorize && (!configured || connection.state === "disconnected" || connection.state === "reauthorization_required")) {
+    return connection.enabled
+      ? build("login_required", "Sign in on use", "PwrAgent opens browser sign-in when a selected thread needs this server.", "idle")
+      : build("parked", "Parked", "Turn on Offer to threads to use automatic browser sign-in.", "idle");
+  }
   if (!configured || connection.state === "disconnected") {
     return build(
       "not_authorized",
@@ -1632,6 +1639,7 @@ export function summarizeMcpConnectionReadiness(
  * credentials, because they were issued by the old server.
  */
 export type UpdateMcpConnectionRequest = {
+  autoReauthorize?: boolean;
   /** IPC only. Omit to retain; an empty string removes the encrypted token. */
   ipcBearerToken?: string;
   connectionId: McpConnectionId;
@@ -1858,4 +1866,119 @@ export type DescribeThreadMcpConnectionsResponse = {
   handedOverAt?: number;
   /** Whether the backend can be asked what it actually loaded. */
   agentInventoryAvailable: boolean;
+};
+
+export type AgentMcpImportSourceId =
+  | "claude_code"
+  | "claude_desktop"
+  | "codex"
+  | "cursor"
+  | "gemini"
+  | "grok"
+  | "vscode";
+
+export type AgentMcpImportScope = "user" | "project";
+
+export type AgentMcpImportConflictKind = "none" | "duplicate" | "name_collision";
+
+/**
+ * Redacted preview of one env var or HTTP header discovered in an external
+ * agent CLI config. Secret values are never transmitted over IPC.
+ */
+export type AgentMcpImportFieldPreview = {
+  name: string;
+  secret: boolean;
+  /** Plain value; always omitted when `secret` is true. */
+  value?: string;
+  /** Fixed redaction indicator when `secret` is true; never contains secret bytes. */
+  maskedHint?: string;
+  hasValue: boolean;
+  placeholder: boolean;
+};
+
+export type AgentMcpImportHint =
+  | "github_builtin"
+  | "unsupported_url"
+  | "missing_secret_value";
+
+export type AgentMcpImportCandidate = {
+  /** Deterministic identifier for main-process copy lookup. */
+  importId: string;
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  /** Server key as declared in the external config file. */
+  serverName: string;
+  /** Suggested PwrAgent display name (disambiguated on name_collision). */
+  suggestedName: string;
+  kind: "remote" | "stdio";
+  serverUrl?: string;
+  transport?: "http" | "sse" | "ipc";
+  headers?: AgentMcpImportFieldPreview[];
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: AgentMcpImportFieldPreview[];
+  disabled?: boolean;
+  /** Count of secret fields that copy into PwrAgent's encrypted vault. */
+  secretCount: number;
+  hasPlaceholders: boolean;
+  canDirectImport: boolean;
+  importHint?: AgentMcpImportHint;
+  conflict: AgentMcpImportConflictKind;
+  existingConnectionId?: McpConnectionId;
+  existingConnectionName?: string;
+  warnings: string[];
+};
+
+export type AgentMcpImportSourceSummary = {
+  sourceId: AgentMcpImportSourceId;
+  sourceLabel: string;
+  scope: AgentMcpImportScope;
+  configPath: string;
+  found: boolean;
+  serverCount: number;
+  warning?: string;
+};
+
+export type ScanAgentMcpConfigsRequest = {
+  projectDirectories?: string[];
+};
+
+export type ScanAgentMcpConfigsResponse = {
+  candidates: AgentMcpImportCandidate[];
+  sources: AgentMcpImportSourceSummary[];
+  warnings: string[];
+};
+
+export type CopyAgentMcpConfigRequest = {
+  importId: string;
+  displayName?: string;
+  configPath?: string;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigResponse = {
+  connection: McpConnectionStatus;
+};
+
+export type CopyAgentMcpConfigsRequest = {
+  items: Array<{
+    importId: string;
+    displayName?: string;
+    configPath?: string;
+  }>;
+  projectDirectories?: string[];
+};
+
+export type CopyAgentMcpConfigsResponse = {
+  copied: Array<{
+    importId: string;
+    connection: McpConnectionStatus;
+  }>;
+  failed: Array<{
+    importId: string;
+    error: string;
+  }>;
 };

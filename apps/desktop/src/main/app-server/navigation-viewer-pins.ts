@@ -18,13 +18,26 @@ import type { DesktopOwnerStorage } from "../storage/desktop-overlay-store";
 
 /** Resolve compact viewer membership through the live owner cache, without awaiting a peer. */
 export async function loadViewerNavigationPins(
-  store: Pick<DesktopOwnerStorage, "readMountedRemoteThreadPinNavigationRows" | "updateRemoteThreadPinSnapshots" | "removeRemoteThreadPin">,
+  store: Pick<DesktopOwnerStorage, "readMountedRemoteThreadPinNavigationRows" | "updateRemoteThreadPinSnapshots" | "removeRemoteThreadPin">
+    & Partial<Pick<DesktopOwnerStorage, "removeRemoteThreadPins">>,
   cache: Pick<RemoteThreadSummaryCache, "resolvePinnedThreads">,
 ): Promise<NavigationThreadSummary[]> {
   const pins = await store.readMountedRemoteThreadPinNavigationRows();
   const resolved = await cache.resolvePinnedThreads(pins);
-  for (const mount of archivedRemoteThreadPinMounts(pins, resolved.archived)) {
-    if (await store.removeRemoteThreadPin(mount)) resolved.acknowledgeArchiveDeletion?.(mount);
+  const mountsToRemove = archivedRemoteThreadPinMounts(pins, [...resolved.archived, ...(resolved.settled ?? [])]);
+  if (mountsToRemove.length > 0) {
+    const deleted = typeof store.removeRemoteThreadPins === "function"
+      ? await store.removeRemoteThreadPins(mountsToRemove)
+      : (await Promise.all(mountsToRemove.map(async (mount) =>
+          (await store.removeRemoteThreadPin(mount)) ? mount : undefined))).filter(
+            (mount): mount is (typeof mountsToRemove)[number] => mount !== undefined);
+    if (deleted.length > 0) {
+      if (resolved.acknowledgeArchiveDeletions) {
+        resolved.acknowledgeArchiveDeletions(deleted);
+      } else {
+        for (const mount of deleted) resolved.acknowledgeArchiveDeletion?.(mount);
+      }
+    }
   }
   await store.updateRemoteThreadPinSnapshots(resolved.refreshed);
   const ranks = new Map(pins.map((pin) => [federatedThreadIdentityKey(pin.ref), pin.localPinnedRank]));

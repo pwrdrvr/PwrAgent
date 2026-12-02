@@ -96,13 +96,13 @@ export function CodexUpdatePill(props: {
     setStarting(true);
     setStartError(undefined);
     try {
-      setState(await desktopApi.startCodexUserUpdate());
+      setState(await desktopApi.startCodexUserUpdate(state?.offerId));
     } catch (error) {
       setStartError(error instanceof Error ? error.message : String(error));
     } finally {
       setStarting(false);
     }
-  }, [desktopApi, starting]);
+  }, [desktopApi, starting, state?.offerId]);
 
   if (!view) return null;
   if (view.kind === "run") {

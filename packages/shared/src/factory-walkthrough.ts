@@ -21,7 +21,7 @@ export const FACTORY_WALKTHROUGH_QUEUE_META: Record<
   ready_to_merge: {
     label: "Review ready to merge / deploy",
     shortLabel: "Ready to merge",
-    description: "Open non-draft PRs with green checks or armed auto-merge ready for final clearance or squash merge.",
+    description: "Open PRs with finished passing checks and cleared review, ready for your final decision.",
   },
   backlog: {
     label: "Review backlog / next up",
@@ -102,9 +102,8 @@ export function isWalkthroughItemSnoozed(
  * Deterministic semi-auto walkthrough queue assignment:
  * 1. `needs_you`: anything in the `Needs you` lane (failed checks, conflicts,
  *    changes requested, seats/spec/round-cap/dispatch blockers).
- * 2. `ready_to_merge`: open, non-draft PRs that are not blocked and either have
- *    passing checks, are armed in the client-side auto-merge queue, are queued
- *    in GitHub's merge queue, or have approved review with non-pending checks.
+ * 2. `ready_to_merge`: open, non-draft PRs that are not blocked and have
+ *    finished passing checks and cleared review.
  * 3. `backlog`: drafts, pending/running checks, active agents working, local
  *    branches, and intake items.
  */
@@ -120,12 +119,10 @@ export function classifyWalkthroughQueue(item: FactoryWalkthroughCandidate): Fac
   if (
     isOpenNonDraftPr
     && item.lane !== "Agents working"
-    && (
-      item.checksPassed === true
-      || item.clientMergeQueue?.status === "waiting"
-      || item.queuedInMergeQueue === true
-      || (item.reviewApproved === true && item.checksPending !== true)
-    )
+    && item.checksPassed === true
+    && item.checksPending !== true
+    && item.reviewApproved === true
+    && item.mergeableState !== "blocked"
   ) {
     return "ready_to_merge";
   }

@@ -214,6 +214,54 @@ describe("federated To-do ownership", () => {
     expect(response.unavailableInstances).toEqual([unavailable]);
     expect(response.errors).toBeUndefined();
   });
+
+  it("collects open to-dos across all connected peers once when includeConnectedPeers is set, and reports disconnected peers", async () => {
+    const local = operations();
+    const peerACard: ThreadTodo = {
+      id: "peer-a-card",
+      backend: "codex",
+      threadId: "t-peer-a",
+      kind: "handoff",
+      status: "open",
+      title: "Deferred follow-up on Mac Studio",
+      sourceProject: { key: "directory:/workspace/Aster", label: "Aster", path: "/workspace/Aster", repositoryKey: "github.com/northwind/aster" },
+      action: { type: "start_thread", prompt: "Ship follow-up" },
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const remote = vi.fn(async (peerTarget: FederationRemoteTarget, operation: string, req: unknown) => {
+      expect(operation).toBe("listTodos");
+      // Must strip includeConnectedPeers before forwarding so peers never fan out recursively.
+      expect((req as { includeConnectedPeers?: boolean }).includeConnectedPeers).toBeUndefined();
+      if (peerTarget.instanceId === "peer-a") return { todos: [peerACard] };
+      return { todos: [] };
+    }) as unknown as ThreadTodoRemoteRequest;
+
+    const service = new FederatedThreadTodoService({
+      local,
+      remote,
+      mountedThreads: async () => [
+        // Mounted thread on peer-a must NOT trigger a redundant second RPC to peer-a.
+        { target: { scope: "remote", instanceId: "peer-a" }, backend: "codex", threadId: "t-peer-a" },
+      ],
+      federationPeers: () => [
+        { instanceId: "peer-a", label: "Mac Studio", status: "connected", capabilities: ["thread_detail"] },
+        { instanceId: "peer-offline", label: "Linux Outpost", status: "disconnected", capabilities: ["thread_detail"] },
+      ],
+    });
+
+    const response = await service.request("listTodos", { status: "open", includeConnectedPeers: true });
+    expect(remote).toHaveBeenCalledTimes(1);
+    expect(remote).toHaveBeenCalledWith({ scope: "remote", instanceId: "peer-a" }, "listTodos", { status: "open" });
+    expect(response.todos).toHaveLength(2);
+    expect(response.todos.find((item) => item.federationTarget?.instanceId === "peer-a")).toMatchObject({
+      title: "Deferred follow-up on Mac Studio",
+      sourceProject: expect.objectContaining({ repositoryKey: "github.com/northwind/aster" }),
+    });
+    expect(response.unavailableInstances).toEqual([
+      { instanceId: "peer-offline", label: "Linux Outpost", reason: "disconnected" },
+    ]);
+  });
 });
 
 describe("To-do federation protocol", () => {

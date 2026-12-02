@@ -2,6 +2,7 @@ import type { ForgeCli } from "../forge-product";
 import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
 import type { ProjectForgeAutomation } from "../project-forge-automation";
+import type { ProviderConcurrencyWaitState } from "../provider-automation-policy";
 import type { AppServerTurnInputItem } from "./normalized-app-server";
 import type {
   AcpBackendId,
@@ -405,6 +406,8 @@ export type ThreadQueuedTurnSummary = {
   /** Registry queue entry id — matches thread/turnQueue/updated events. */
   queueEntryId: string;
   origin: "manual" | "automation" | "messaging" | "scheduled";
+  /** Explicit dispatch override. Otherwise the owner uses the current session model. */
+  model?: string;
   /** First text item of the queued input, truncated for display. */
   displayText: string;
   createdAt: number;
@@ -419,6 +422,11 @@ export type ThreadQueuedTurnSummary = {
    * `paused` it has when a read carries an older count.
    */
   pauseRevision?: number;
+  /**
+   * Live provider concurrency wait state when this queued turn is held for a
+   * per-provider in-flight slot. Never persisted to SQLite.
+   */
+  concurrencyWait?: ProviderConcurrencyWaitState;
   /**
    * Generated display title for a message too long to show as typed. Absent
    * until the helper answers, and from owners that predate it; show
@@ -2686,8 +2694,8 @@ export type NavigationRow = {
   viewerChildCount?: number;
   /**
    * Of `ordinaryChildCount`, the children settled apart from this row's tray
-   * and drawn in the project's Settled section. Sent only on a Directories
-   * query that splits out Settled.
+   * and drawn in the project's Settled section. Sent on the project's Pins
+   * page and on Directories queries that split out Settled.
    */
   settledChildCount?: number;
   /**
@@ -4665,6 +4673,8 @@ export type RemoveNavigationDirectoryResponse = {
   directoryKey: string;
   cleanup?: ArchiveThreadCleanupResult[];
   registrationRetained?: true;
+  /** Archive Threads left these threads, and the project, because they were working. */
+  skippedBusy?: number;
 };
 
 /** Resolve complete directory membership on its owner; never accept a renderer row allowlist. */

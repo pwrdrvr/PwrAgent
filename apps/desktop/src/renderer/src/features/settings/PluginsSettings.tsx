@@ -1,3 +1,4 @@
+import { CodexMcpLoginAttempt } from "@pwragent/shared/codex-mcp-login-attempt";
 import {
   useCallback,
   useEffect,
@@ -10,6 +11,7 @@ import {
 import type { CodexMcpServerSummary } from "@pwragent/shared/contracts/agent";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type {
+  AgentMcpImportCandidate,
   McpConnectionSetupState,
   McpConnectionStatus,
   McpConnectionToolApproval,
@@ -19,6 +21,7 @@ import type {
   PwrGitConnectionStatus,
   TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
+import type { ParsedMcpConnectionDraft } from "@pwragent/shared/mcp-paste-parser";
 import type {
   InspectGithubMcpSetupResponse,
   TestGithubMcpConnectionResponse,
@@ -55,12 +58,20 @@ import {
   LocalCommandWhereItRuns,
   emptyLocalCommandDraft,
   localCommandDraftFromCommandLine,
+  localCommandDraftFromImportPreview,
   localCommandDraftFromLaunch,
+  localCommandDraftFromParsedStdio,
   localCommandDraftReady,
   localCommandLaunchInput,
   localCommandTestAllowsAddAnyway,
   type LocalCommandDraft,
 } from "./LocalCommandConnectionForm";
+import {
+  McpQuickPasteZone,
+  type QuickPasteBatchItem,
+  type QuickPasteBatchResult,
+} from "./McpQuickPasteZone";
+import { AgentMcpImportView } from "./AgentMcpImportView";
 import {
   countMcpServerHealth,
   describeManagedMcpConnectionTools,
@@ -145,9 +156,10 @@ type ConnectionAddKind = "remote" | "local";
 
 /**
  * Which page of the plugin store is open: the catalog of known servers,
- * GitHub's or Sandboxer's setup, or the custom-server form.
+ * GitHub's or Sandboxer's setup, the custom-server form, or read-only agent
+ * CLI import.
  */
-type PluginStoreView = "catalog" | "github" | "sandboxer" | "custom";
+type PluginStoreView = "catalog" | "github" | "sandboxer" | "custom" | "import";
 
 /** One line on what each PwrSuite app gives an agent, for its suggestion and tile. */
 const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
@@ -198,6 +210,8 @@ const TOOL_APPROVAL_OPTIONS: SelectOption<McpConnectionToolApproval>[] = [
 
 /** An in-place edit of a stored connection's name and endpoint. */
 type ConnectionEditDraft = {
+  originalAutoReauthorize?: boolean;
+  autoReauthorize?: boolean;
   connectionId: string;
   displayName: string;
   serverUrl: string;
@@ -381,6 +395,9 @@ export function PluginsSettings(props: {
   const [localTest, setLocalTest] = useState<TestMcpStdioConnectionResponse>();
   /** The plugin store dialog and its page, or undefined while it is closed. */
   const [storeView, setStoreView] = useState<PluginStoreView>();
+  useEffect(() => {
+    if (props.focusSectionId === "import") setStoreView("import");
+  }, [props.focusSectionId]);
   const storeTitleId = useId();
   /** A row to scroll to and focus once the store has closed. */
   const [revealConnectionId, setRevealConnectionId] = useState<string>();
@@ -438,6 +455,7 @@ export function PluginsSettings(props: {
   const codexSignInsRef = useRef(new Map<string, {
     attempt: number;
     phase: CodexSignInPhase;
+    providerAttempt?: CodexMcpLoginAttempt;
     timer?: number;
   }>());
   const codexSignInAttemptRef = useRef(0);
@@ -453,7 +471,7 @@ export function PluginsSettings(props: {
    * Codex logins started for each server that have not reported back yet,
    * counting any the operator has since called off.
    *
-   * `mcpServer/oauthLogin/completed` names the server and nothing else. There
+   * Older Codex versions identify completions only by server name. There
    * is no cancel request either, so a called-off login keeps running until
    * Codex times it out -- and its failure is indistinguishable from the retry
    * the row is waiting on. Only the count can tell them apart.
@@ -873,29 +891,27 @@ export function PluginsSettings(props: {
         ? params.serverName
         : undefined;
     if (!name) return;
-    // Every report closes one login Codex was running for this server,
+    // Thread-scoped logins complete on their thread, independently of this profile row.
+    if (typeof params.threadId === "string") return;
+    // Every profile report closes one login Codex was running for this server,
     // whether or not a row is still waiting on it.
     const outstanding = releaseCount(codexLoginsOutstandingRef.current, name);
     const entry = codexSignInsRef.current.get(name);
     if (entry?.phase !== "browser") return;
-    // Codex saved the credentials, whichever login it was.
-    if (params.success === true) {
-      void finishLogin(name, entry.attempt);
-      return;
-    }
-    // A login the operator called off started before the one the row waits
-    // on, and Codex gives each the same timeout, so while an older one is
-    // outstanding a failure is taken to be its. Getting that wrong keeps the
-    // row waiting a little longer; the other way round ended a live sign-in
-    // and blamed it for a failure it never had.
-    if (outstanding > 1) return;
-    endCodexSignIn(name);
-    setCodexSignInError(
-      name,
-      typeof params.error === "string"
-        ? `Sign-in failed: ${params.error}`
-        : "Sign-in did not complete.",
-    );
+    const id = typeof params.loginId === "string" ? params.loginId : undefined;
+    entry.providerAttempt?.onCompletion(id, () => {
+      if (codexSignInsRef.current.get(name) !== entry) return;
+      if (params.success === true) {
+        void finishLogin(name, entry.attempt);
+        return;
+      }
+      // Older profile-only servers report just a name. Their older timeout
+      // must not dismiss the retry while two attempts remain outstanding.
+      if (!id && outstanding > 1) return;
+      endCodexSignIn(name);
+      setCodexSignInError(name, typeof params.error === "string"
+        ? `Sign-in failed: ${params.error}` : "Sign-in did not complete.");
+    });
   }), [
     endCodexSignIn,
     finishLogin,
@@ -951,7 +967,8 @@ export function PluginsSettings(props: {
       endCodexSignIn(name);
       setCodexSignInError(name, "Sign-in timed out. You can try again.");
     }, OAUTH_LOGIN_WAIT_MS);
-    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer });
+    const providerAttempt = new CodexMcpLoginAttempt();
+    codexSignInsRef.current.set(name, { attempt, phase: "browser", timer, providerAttempt });
     publishCodexSignIns();
     setCodexSignInError(name);
     // Counted before the request, so a called-off login that reports while
@@ -963,8 +980,9 @@ export function PluginsSettings(props: {
         codexHome,
         name,
       });
+      providerAttempt.bind(result.loginId);
       // Called off before the link arrived: there is nothing to open.
-      if (!isCurrent()) return;
+      if (!isCurrent() || codexSignInsRef.current.get(name)?.phase !== "browser") return;
       window.open(result.authorizationUrl, "_blank", "noopener,noreferrer");
     } catch (error) {
       // No login started, so none will report.
@@ -1358,7 +1376,7 @@ export function PluginsSettings(props: {
   useEffect(() => {
     if (storeView === undefined || storeView === "github") return;
     pluginStoreDialogRef.current
-      ?.querySelector<HTMLElement>(".plugin-store__body button:not(:disabled), .plugin-store__body input")
+      ?.querySelector<HTMLElement>(".plugin-store__body textarea, .plugin-store__body button:not(:disabled), .plugin-store__body input")
       ?.focus();
   }, [pluginStoreDialogRef, storeView]);
 
@@ -1564,6 +1582,7 @@ export function PluginsSettings(props: {
             connectionId: draft.connectionId,
             displayName: draft.displayName,
             serverUrl: draft.serverUrl,
+            ...(draft.autoReauthorize !== draft.originalAutoReauthorize ? { autoReauthorize: draft.autoReauthorize } : {}),
             // Blank keeps the stored token, as the line under the box says;
             // only an explicit Remove ("") or a real token changes it. Main
             // trims, so spaces alone would otherwise delete it.
@@ -1929,6 +1948,10 @@ export function PluginsSettings(props: {
           displayName: connection.displayName,
           serverUrl: connection.serverUrl,
           originalServerUrl: connection.serverUrl,
+          ...(connection.kind === "remote" && connection.authMode === "oauth" ? {
+            autoReauthorize: connection.autoReauthorize === true,
+            originalAutoReauthorize: connection.autoReauthorize === true,
+          } : {}),
           ...(connection.stdio
             ? {
                 local: {
@@ -1951,6 +1974,109 @@ export function PluginsSettings(props: {
       onRemove={() => setConnectionRemoveCandidate(connection)}
     />
   );
+
+  const applyQuickPasteDraft = (draft: ParsedMcpConnectionDraft) => {
+    setConnectionNotice(undefined);
+    setConnectionName(draft.suggestedName);
+    if (draft.kind === "remote") {
+      setConnectionAddKind("remote");
+      setConnectionUrl(draft.serverUrl);
+      setIpcBearerToken(draft.ipcBearerToken ?? "");
+      setProbe(undefined);
+    } else {
+      setConnectionAddKind("local");
+      setLocalDraft(localCommandDraftFromParsedStdio(draft));
+      setLocalTest(undefined);
+    }
+  };
+
+  const batchCreatePastedDrafts = async (
+    items: QuickPasteBatchItem[],
+  ): Promise<QuickPasteBatchResult> => {
+    const createApi = props.desktopApi?.createMcpConnection;
+    if (!createApi || connectionPendingRef.current) {
+      return {
+        added: [],
+        addedIndices: [],
+        failed: items.map(({ index, draft }) => ({
+          index,
+          name: draft.suggestedName,
+          error: !createApi
+            ? "Adding MCP connections is unavailable in this build."
+            : "Another connection change is already in progress.",
+        })),
+      };
+    }
+    setConnectionPending({ kind: "create" });
+    const added: string[] = [];
+    const addedIndices: number[] = [];
+    const failed: Array<{ index: number; name: string; error: string }> = [];
+    try {
+      for (const { index, draft } of items) {
+        try {
+          if (draft.kind === "remote") {
+            await createApi({
+              displayName: draft.suggestedName,
+              serverUrl: draft.serverUrl,
+              ...(draft.ipcBearerToken ? { ipcBearerToken: draft.ipcBearerToken } : {}),
+            });
+          } else {
+            await createApi({
+              displayName: draft.suggestedName,
+              stdio: {
+                command: draft.command,
+                args: draft.args,
+                ...(draft.cwd ? { cwd: draft.cwd } : {}),
+                env: draft.env.map((entry) => ({
+                  name: entry.name,
+                  secret: entry.secret,
+                  value: entry.value,
+                })),
+              },
+            });
+          }
+          added.push(draft.suggestedName);
+          addedIndices.push(index);
+        } catch (error) {
+          failed.push({
+            index,
+            name: draft.suggestedName,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      if (added.length > 0) {
+        await loadConnections();
+        setConnectionNotice({
+          kind: "success",
+          text: added.length === 1
+            ? `${added[0]} was added.`
+            : `Added ${added.length} MCP connections: ${added.join(", ")}.`,
+        });
+      }
+      return { added, addedIndices, failed };
+    } finally {
+      setConnectionPending(undefined);
+    }
+  };
+
+  const openCustomFromImportCandidate = (candidate: AgentMcpImportCandidate) => {
+    setConnectionNotice(undefined);
+    setConnectionName(candidate.suggestedName);
+    if (candidate.kind === "remote") {
+      setConnectionAddKind("remote");
+      setConnectionUrl(candidate.serverUrl ?? "");
+      setIpcBearerToken("");
+      setProbe(undefined);
+    } else {
+      setConnectionAddKind("local");
+      setLocalDraft(localCommandDraftFromImportPreview(candidate));
+      setLocalTest(undefined);
+    }
+    setStoreView("custom");
+  };
+
+  const agentImportAvailable = Boolean(props.desktopApi?.scanAgentMcpConfigs);
 
   const githubAvailable = Boolean(props.desktopApi?.testGithubMcpConnection);
   const githubConnections = connections.filter((connection) => connection.kind === "github");
@@ -2202,14 +2328,26 @@ export function PluginsSettings(props: {
                   : `${installedConnections.length} connections`}
               </span>
             )}
-            <button
-              className="button button--secondary settings-mcp-bar__action"
-              disabled={Boolean(connectionPending)}
-              type="button"
-              onClick={() => openPluginStore()}
-            >
-              Plugin store
-            </button>
+            <div className="settings-mcp-bar__actions">
+              {agentImportAvailable ? (
+                <button
+                  className="button button--ghost"
+                  disabled={Boolean(connectionPending)}
+                  type="button"
+                  onClick={() => openPluginStore("import")}
+                >
+                  Import from Agent CLIs
+                </button>
+              ) : null}
+              <button
+                className="button button--secondary settings-mcp-bar__action"
+                disabled={Boolean(connectionPending)}
+                type="button"
+                onClick={() => openPluginStore()}
+              >
+                Plugin store
+              </button>
+            </div>
           </div>
           {connectionsLoading ? (
             <p className="settings-empty">Loading connections...</p>
@@ -2468,7 +2606,9 @@ export function PluginsSettings(props: {
                   ? "GitHub"
                   : storeView === "sandboxer"
                     ? "Sandboxer"
-                    : storeView === "custom" ? "Custom server" : "Plugin store"}
+                    : storeView === "import"
+                      ? "Import from Agent CLIs"
+                      : storeView === "custom" ? "Custom server" : "Plugin store"}
               </h2>
               <button
                 className="button button--ghost plugin-store__close"
@@ -2494,6 +2634,35 @@ export function PluginsSettings(props: {
                     {renderConnectionRow(sandboxerConnection, { sandboxerSetupOpen: true })}
                   </div>
                 ) : null
+              ) : storeView === "import" ? (
+                <AgentMcpImportView
+                  desktopApi={props.desktopApi}
+                  disabled={Boolean(connectionPending)}
+                  onCopied={async (copied, authorize) => {
+                    const list = Array.isArray(copied) ? copied : [copied];
+                    await loadConnections();
+                    if (authorize && list.length === 1 && list[0]!.authMode === "oauth") {
+                      revealConnection(list[0]!.id);
+                      await authorizeConnection(list[0]!);
+                      return;
+                    }
+                    if (list.length === 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list[0]!.displayName} was copied into PwrAgent.`,
+                      });
+                    } else if (list.length > 1) {
+                      setConnectionNotice({
+                        kind: "success",
+                        text: `${list.length} MCP servers were copied into PwrAgent.`,
+                      });
+                    }
+                  }}
+                  onOpenBlankCustom={() => setStoreView("custom")}
+                  onOpenCustom={openCustomFromImportCandidate}
+                  onOpenGithub={(name) => openGithubSetup(name ?? "")}
+                  onShowExisting={revealConnection}
+                />
               ) : storeView === "custom" ? (
               <form
                 aria-labelledby={storeTitleId}
@@ -2508,6 +2677,12 @@ export function PluginsSettings(props: {
                   void createConnection();
                 }}
               >
+                <McpQuickPasteZone
+                  disabled={Boolean(connectionPending)}
+                  onApplyDraft={applyQuickPasteDraft}
+                  onBatchAdd={props.desktopApi?.createMcpConnection ? batchCreatePastedDrafts : undefined}
+                  onOpenGithub={githubAvailable ? (name) => openGithubSetup(name ?? "") : undefined}
+                />
                 <SegmentedControl<ConnectionAddKind>
                   disabled={Boolean(connectionPending)}
                   label="Server type"
@@ -2840,6 +3015,16 @@ export function PluginsSettings(props: {
                     description={STORE_TILE_TEXT.custom.description}
                     name="Custom server"
                   >
+                    {agentImportAvailable ? (
+                      <button
+                        className="button button--ghost"
+                        disabled={Boolean(connectionPending)}
+                        type="button"
+                        onClick={() => setStoreView("import")}
+                      >
+                        Import from CLIs
+                      </button>
+                    ) : null}
                     <button
                       className="button button--secondary"
                       disabled={Boolean(connectionPending)}
@@ -2905,6 +3090,20 @@ export function PluginsSettings(props: {
                   />
                 </label>
               )}
+              {connectionEdit.autoReauthorize !== undefined && !editDraftRepointsServer(connectionEdit) ? (
+                <div className="settings-mcp-row__policy-item">
+                  <SettingsSwitch
+                    label="Automatic browser sign-in"
+                    checked={connectionEdit.autoReauthorize}
+                    disabled={Boolean(connectionPending)}
+                    onChange={(autoReauthorize) => setConnectionEdit({ ...connectionEdit, autoReauthorize })}
+                  />
+                  <span className="settings-mcp-row__policy-text">
+                    <span className="settings-mcp-row__policy-label">Automatic browser sign-in</span>
+                    <span className="settings-mcp-row__policy-hint">Open the browser when a thread needs to sign in to this server.</span>
+                  </span>
+                </div>
+              ) : null}
               {!connectionEdit.local && !connectionEdit.github && isMcpIpcUrl(connectionEdit.serverUrl) ? (
                 <label>
                   <span>Session bearer token</span>
@@ -3361,7 +3560,8 @@ function ManagedMcpConnectionRow(props: {
     gatewayEnabled: props.gatewayEnabled,
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
-  const listable = setup.state === "ready" || setup.state === "parked";
+  const listable = setup.state === "ready" || (setup.state === "parked" && connection.configured
+    && connection.state !== "disconnected" && connection.state !== "reauthorization_required");
   const { inventory: fetchedInventory, test: testConnection, testResult } = useManagedConnectionTools({
     connectionId: connection.id,
     desktopApi: props.desktopApi,

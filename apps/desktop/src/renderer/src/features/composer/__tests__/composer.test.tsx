@@ -101,6 +101,8 @@ import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationL
 import { useThreadSkills } from "../../../lib/useThreadSkills";
 import { useThreadSessionState } from "../../../lib/useThreadSessionState";
 import { ContextMoonPreferencesProvider } from "../../../lib/context-moon-preferences";
+import { TOOLTIP_BOUNDS_WIDTH_PROPERTY } from "../../../lib/useViewportTooltip";
+import { TOOLTIP_GAP } from "../../../lib/tooltip-placement";
 import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
 
@@ -305,7 +307,7 @@ function runSplitButton(): HTMLElement {
   return screen.getByRole("button", { name: /^Run / });
 }
 
-/** Opens the Run split's menu: commands, environments, Edit environments. */
+/** Opens the Run split's menu: Edit environments, environments, commands. */
 function openRunSplitMenu(): HTMLElement {
   const existing = screen.queryByRole("menu", { name: "Environment and commands" });
   if (existing) return existing;
@@ -2017,8 +2019,9 @@ describe("Composer", () => {
     });
     expect(agentThread).toHaveAttribute("aria-checked", "false");
     expect(agentThread).not.toHaveTextContent(AGENT_THREAD_CAPABILITIES);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    // A focus tooltip shows on the next frame, after any scroll the focus set off.
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       AGENT_THREAD_CAPABILITIES,
     );
 
@@ -2090,16 +2093,142 @@ describe("Composer", () => {
       expect(screen.getByRole("menu")).toHaveStyle({
         transform: "translateX(208px)",
       });
-      await act(async () => {
-        fireEvent.focus(screen.getByRole("menuitemcheckbox", {
-          name: /Agent thread/,
-        }));
-        await Promise.resolve();
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveStyle({ left: "408px" });
+      // The bounds narrow the stylesheet's own cap through a custom property;
+      // an inline max-width would replace that cap with the whole row's width.
+      expect(tooltip.style.maxWidth).toBe("");
+      expect(tooltip.style.getPropertyValue(TOOLTIP_BOUNDS_WIDTH_PROPERTY)).toBe("300px");
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("shows a thread option's tooltip beside the menu, clear of every row", async () => {
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    const menuBox = box(300, 600, 300, 460);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return menuBox;
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, 304, 328);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
       });
-      expect(screen.getByRole("tooltip")).toHaveStyle({
-        left: "408px",
-        maxWidth: "300px",
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      act(() => screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus());
+
+      const tooltip = await screen.findByRole("tooltip");
+      const left = Number.parseFloat(tooltip.style.left);
+      const top = Number.parseFloat(tooltip.style.top);
+      // Beside the menu (there is room on the right), level with the row.
+      const overlapsMenu = left < menuBox.right && left + 320 > menuBox.left
+        && top < menuBox.bottom && top + 60 > menuBox.top;
+      expect(overlapsMenu).toBe(false);
+      expect(left).toBe(menuBox.right + TOOLTIP_GAP);
+      expect(top).toBe(304);
+    } finally {
+      cleanup();
+      bounds.mockRestore();
+    }
+  });
+
+  it("keeps a focused row's tooltip when focus scrolls the menu to reach it", async () => {
+    // A menu taller than its cap scrolls. Keyboard focus reaching a row outside
+    // the scrolled view scrolls it into view after the focus event, and the
+    // browser dispatches that scroll before the next animation frame. A tooltip
+    // shown from the focus event read the scroll as its anchor leaving and hid.
+    const box = (left: number, right: number, top: number, bottom: number): DOMRect => ({
+      bottom,
+      height: bottom - top,
+      left,
+      right,
+      top,
+      width: right - left,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    });
+    let scrolled = false;
+    const rowTop = () => (scrolled ? 304 : 244);
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
+        if (this.classList.contains("composer__setup")) return box(12, 1012, 700, 740);
+        if (this.classList.contains("composer-thread-options__menu")) return box(300, 600, 300, 460);
+        if (this.classList.contains("composer-thread-options__item")) return box(304, 596, rowTop(), rowTop() + 24);
+        if (this.classList.contains("viewport-tooltip")) return box(0, 320, 0, 60);
+        return box(0, 0, 0, 0);
       });
+
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          disabled={false}
+          launchpad={{
+            directoryKey: "directory:/repo",
+            directoryKind: "directory",
+            directoryLabel: "Repo",
+            directoryPath: "/repo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Thread options" }));
+      const menu = screen.getByRole("menu");
+      act(() => {
+        screen.getByRole("menuitemcheckbox", { name: /Agent thread/ }).focus();
+        // The scroll into view lands before the next frame.
+        scrolled = true;
+        menu.dispatchEvent(new Event("scroll"));
+      });
+
+      const tooltip = await screen.findByRole("tooltip");
+      // Level with the row where the scroll left it.
+      expect(Number.parseFloat(tooltip.style.top)).toBe(304);
     } finally {
       cleanup();
       bounds.mockRestore();
@@ -2252,8 +2381,8 @@ describe("Composer", () => {
     });
     expect(agentThread).toBeEnabled();
     expect(agentThread).not.toHaveTextContent(CODEX_AGENT_THREAD_CHANGE_NOTE);
-    fireEvent.focus(agentThread.parentElement!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(
+    act(() => agentThread.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
       CODEX_AGENT_THREAD_CHANGE_NOTE,
     );
 
@@ -5508,7 +5637,7 @@ describe("Composer", () => {
     expect(runCodexEnvironmentAction).not.toHaveBeenCalled();
   });
 
-  it("offers Edit environments… after the Environment list for the thread's workspace", () => {
+  it("offers Edit environments… outside the Environment list for the thread's workspace", () => {
     const onEditEnvironments = vi.fn();
     const thread = {
       id: "thread-1",
@@ -7975,7 +8104,7 @@ describe("Composer", () => {
       thread={{ id: "invalid-model", source: "claude", title: "Fixture", titleSource: "explicit", model: "gpt-6.1-terra",
         linkedDirectories: [], inbox: { inInbox: false } }} skills={[]} />);
     expect(modelSettingsPill()).toHaveAttribute("data-model", "gpt-6.1-terra");
-    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra");
+    expect(modelSettingsPill()).toHaveAccessibleName("Model settings: gpt-6.1-terra (unavailable)");
     openDropdown("Model");
     expect(screen.getByRole("option", { name: "Opus 5.5" })).toHaveAttribute("aria-selected", "false");
   });
@@ -13719,6 +13848,57 @@ describe("Composer", () => {
     rerender(<Composer {...props} backends={[provider]} />);
     expect(screen.getByRole("group", { name: "Held queued message" })).toHaveTextContent("Held for retry");
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
+  it.each([
+    { held: "claude-gpt", session: "claude-sonnet", override: "gemini-flash" },
+    { held: "gemini", session: "gpt-oss", override: undefined },
+  ] as const)("keeps Retry manual when only $held remains exhausted", async ({ held, session, override }) => {
+    const backend = "acp:antigravity";
+    const federationTarget = { scope: "remote", instanceId: "owner" } as const;
+    const releaseQueuedTurn = vi.fn(async () => ({ disposition: "started" as const, turnId: "retry", queueEntryId: "first" }));
+    let publish!: (event: AgentEvent) => void;
+    const props = {
+      disabled: false, skills: [],
+      desktopApi: { releaseQueuedTurn, onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        publish = listener;
+        return () => undefined;
+      } },
+      thread: {
+        id: "thread-1", title: "Recipient", titleSource: "explicit", source: backend,
+        federation: { ref: { backend, threadId: "thread-1", target: federationTarget }, instanceLabel: "Owner", peerStatus: "connected" },
+        linkedDirectories: [], inbox: { inInbox: false }, acpRuntime: { configValues: { model: session } },
+      },
+    } satisfies ComponentProps<typeof Composer>;
+    const until = Date.now() + 60_000;
+    const legacy = { ...backendSummary(backend), quotaHeldUntil: until };
+    const view = render(<Composer {...props} backends={[legacy]} />);
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "first", displayText: "Queued reply",
+      position: 1, status: "held", origin: "manual", model: override,
+    } } }));
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    // Both pools are held, but this entry's deadline is earlier than the aggregate.
+    const earlier = until - 30_000;
+    const pool = held === "gemini" ? "claude-gpt" : "gemini";
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until, [pool]: earlier } }]} />);
+    expect(retry).toBeDisabled();
+    expect(screen.getByText(/Held · try again at/)).toHaveTextContent(new Date(earlier).toLocaleString([], {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+    }));
+    view.rerender(<Composer {...props} backends={[{ ...legacy, quotaHeldUntilByPool: { [held]: until } }]} />);
+    expect(retry).toBeEnabled();
+    expect(screen.getByText("Held for retry")).toBeInTheDocument();
+    // An unclassified override must take the aggregate even if the session's pool is open.
+    await act(async () => publish({ backend, federationTarget, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: props.thread.id, queueEntryId: "second", displayText: "Unknown pool", position: 2, status: "held", origin: "manual", model: "unknown",
+    } } }));
+    expect(screen.getByText(/Held · try again at/)).toBeInTheDocument();
+    expect(releaseQueuedTurn).not.toHaveBeenCalled();
+    await clickButton("Retry");
+    expect(releaseQueuedTurn).toHaveBeenCalledExactlyOnceWith({ queueEntryId: "first", federationTarget });
   });
 
   it("refreshes an existing queued preview only when the owner replaces input", async () => {
@@ -21246,7 +21426,11 @@ describe("Composer", () => {
     });
   });
 
-  it("routes alias-matched ACP compact commands through compactThread", async () => {
+  it.each([
+    { alias: "compact", draft: "/summarize", submit: "Send" },
+    { alias: "COMPACT", draft: "/compact", submit: "Enter" },
+    { alias: "/COMPACT", draft: "/compact", submit: "Enter" },
+  ])("routes $draft via $submit to ACP compaction with advertised alias $alias", async ({ alias, draft, submit }) => {
     const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -21269,8 +21453,8 @@ describe("Composer", () => {
         providerCommands={[
           {
             name: "summarize",
-            aliases: ["compact"],
-            description: "Summarize the conversation into a checkpoint.",
+            aliases: [alias],
+            description: "Compact this thread",
             backend: "acp:antigravity",
             scope: "session",
             source: "provider",
@@ -21290,8 +21474,13 @@ describe("Composer", () => {
     );
 
     const textarea = screen.getByLabelText("Reply");
-    fireEvent.change(textarea, { target: { value: "/summarize" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.change(textarea, { target: { value: draft } });
+    if (submit === "Enter") {
+      expect(screen.getByRole("option", { name: /Compact this thread/ })).toBeInTheDocument();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    }
 
     await waitFor(() => {
       expect(compactThread).toHaveBeenCalledWith({
@@ -21400,6 +21589,87 @@ describe("Composer", () => {
     await waitFor(() => expect(onLockThread).toHaveBeenCalledWith(""));
     expect(await screen.findByText("Owner Mac is unreachable.")).toBeInTheDocument();
     expect(textarea).toHaveValue("/lock");
+  });
+
+  describe("Enter on immediate slash commands", () => {
+    function renderSlashComposer(providerCommands: ComponentProps<typeof Composer>["providerCommands"] = [{
+      name: "compact", aliases: ["resume-summary"], description: "Compress context",
+      backend: "codex", scope: "backend", source: "provider",
+    }]) {
+      const onShowMcpInventory = vi.fn();
+      const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
+        backend: request.backend, threadId: request.threadId, turnId: "compact-turn",
+      }));
+      const startTurn = vi.fn();
+      render(<Composer
+        desktopApi={{ compactThread, onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        onShowMcpInventory={onShowMcpInventory}
+        providerCommands={providerCommands}
+        skills={[]}
+        thread={{
+          id: "thread-1", title: "Slash commands", titleSource: "explicit", source: "codex",
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />);
+      return { input: screen.getByLabelText("Reply"), onShowMcpInventory, compactThread, startTurn };
+    }
+
+    it("preserves /status and other description-only drafts on Enter", () => {
+      const { input, onShowMcpInventory, compactThread, startTurn } = renderSlashComposer();
+      for (const query of ["/status", "/auth", "/tools", "/list", "/resources", "/templates", "/staged", "/context", "/"]) {
+        fireEvent.change(input, { target: { value: query } });
+        expect(screen.getByRole("listbox", { name: "Commands" })).toBeInTheDocument();
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(onShowMcpInventory).not.toHaveBeenCalled();
+        expect(compactThread).not.toHaveBeenCalled();
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(input).toHaveValue(query);
+      }
+    });
+
+    it("requires fresh navigation to run a description match after editing the query", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/tools" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.change(input, { target: { value: "/resources" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("runs the explicitly highlighted subcommand even when the draft names its parent", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/mcp" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("prefers a typed alias prefix over an MCP description hit", async () => {
+      const { input, onShowMcpInventory, compactThread } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/ReS" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+      expect(compactThread).toHaveBeenCalledTimes(1);
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+    });
+
+    it("navigates past provider commands with the same displayed name", () => {
+      const { input } = renderSlashComposer(["help", "/help", "helper"].map((name) => ({
+        name, description: `Advertised as ${name}`, backend: "codex", scope: "backend", source: "provider",
+      })));
+      fireEvent.change(input, { target: { value: "/help" } });
+      const commands = within(screen.getByRole("listbox", { name: "Commands" }));
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as /help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input).toHaveValue("/helper ");
+    });
   });
 
   it("opens Codex MCP inventory locally instead of sending a turn", async () => {

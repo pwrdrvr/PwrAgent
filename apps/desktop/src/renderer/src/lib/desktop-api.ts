@@ -238,6 +238,8 @@ import type {
   SetQueuedTurnPausedResponse,
   ReleaseQueuedTurnRequest,
   ReleaseQueuedTurnResponse,
+  ControlThreadTurnRecoveryRequest,
+  ControlThreadTurnRecoveryResponse,
   CheckThreadBranchDriftRequest,
   CheckThreadBranchDriftResponse,
   CompactThreadRequest,
@@ -262,6 +264,7 @@ import type {
   ReloadCodexMcpServersRequest,
   RemoveCodexMcpServerRequest,
   RemoveCodexMcpServerResponse,
+  SignInThreadMcpServerRequest,
   StartCodexMcpServerLoginRequest,
   StartCodexMcpServerLoginResponse,
   MaterializeDirectoryLaunchpadRequest,
@@ -362,6 +365,12 @@ import type {
   TestMcpStdioConnectionRequest,
   TestMcpStdioConnectionResponse,
   ProbeMcpConnectionResponse,
+  ScanAgentMcpConfigsRequest,
+  ScanAgentMcpConfigsResponse,
+  CopyAgentMcpConfigRequest,
+  CopyAgentMcpConfigResponse,
+  CopyAgentMcpConfigsRequest,
+  CopyAgentMcpConfigsResponse,
   ListMcpConnectionToolsRequest,
   ListMcpConnectionToolsResponse,
   ReadMcpIpcBearerTokenStateRequest,
@@ -651,6 +660,14 @@ import type {
   ManagedGitActionRequest,
   ManagedGitActionResponse,
   RefreshDesktopCodexDiscoveryRequest,
+  ApiKeyMutationResponse,
+  CreateApiKeyRequest,
+  DeleteApiKeyRequest,
+  PromoteLegacyApiKeyRequest,
+  RotateApiKeyRequest,
+  TestApiKeyRequest,
+  TestApiKeyResponse,
+  UpdateApiKeyRequest,
   SetCodexModelProviderApiKeyRequest,
   SetCodexModelProviderApiKeyResponse,
   TestCodexModelProviderRequest,
@@ -685,6 +702,7 @@ import type {
   SetDefaultDesktopPwrAgentProfileResponse,
   StartDesktopCodexAuthProfileLoginRequest,
   StartDesktopCodexAuthProfileLoginResponse,
+  ForgeHostDiscoverySnapshot,
   GithubEnterpriseDiscovery,
   WriteDesktopSettingsConfigRequest,
 } from "@pwragent/shared/contracts/settings";
@@ -928,6 +946,18 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   testGithubMcpConnection?: (
     request: TestGithubMcpConnectionRequest,
   ) => Promise<TestGithubMcpConnectionResponse>;
+  /** Read-only scan of local agent CLI MCP configs; secret values stay in main. */
+  scanAgentMcpConfigs?: (
+    request?: ScanAgentMcpConfigsRequest,
+  ) => Promise<ScanAgentMcpConfigsResponse>;
+  /** Copy a discovered external CLI server into PwrAgent; secrets move directly into the vault. */
+  copyAgentMcpConfig?: (
+    request: CopyAgentMcpConfigRequest,
+  ) => Promise<CopyAgentMcpConfigResponse>;
+  /** Batch-copy discovered external CLI servers in a single read-only config scan. */
+  copyAgentMcpConfigs?: (
+    request: CopyAgentMcpConfigsRequest,
+  ) => Promise<CopyAgentMcpConfigsResponse>;
   setMcpConnectionEnabled?: (
     request: SetMcpConnectionEnabledRequest,
   ) => Promise<MutateMcpConnectionResponse>;
@@ -1482,6 +1512,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   reloadCodexMcpServers?: (
     request: ReloadCodexMcpServersRequest,
   ) => Promise<ReloadCodexMcpServersResponse>;
+  signInThreadMcpServer?: (request: SignInThreadMcpServerRequest) => Promise<void>;
   startCodexMcpServerLogin?: (
     request: StartCodexMcpServerLoginRequest,
   ) => Promise<StartCodexMcpServerLoginResponse>;
@@ -1502,6 +1533,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   releaseQueuedTurn?: (
     request: ReleaseQueuedTurnRequest,
   ) => Promise<ReleaseQueuedTurnResponse>;
+  controlThreadTurnRecovery?: (
+    request: ControlThreadTurnRecoveryRequest,
+  ) => Promise<ControlThreadTurnRecoveryResponse>;
   moveQueuedTurn?: (
     request: MoveQueuedTurnRequest,
   ) => Promise<MoveQueuedTurnResponse>;
@@ -1575,6 +1609,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openFactoryWindow?: () => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
@@ -1772,6 +1807,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<AcknowledgeAcpAgentUpdateResponse>;
   readTokenMiserUsage?: () => Promise<DesktopTokenMiserUsage>;
   discoverGithubEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
+  discoverForgeHosts?: (request: {
+    provider: "github" | "gitlab";
+    recheck?: boolean;
+  }) => Promise<ForgeHostDiscoverySnapshot>;
   readSettings?: (
     request?: ReadDesktopSettingsRequest
   ) => Promise<ReadDesktopSettingsResponse>;
@@ -1787,6 +1826,24 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   clearSettingsSecret?: (
     request: ClearDesktopSettingsSecretRequest
   ) => Promise<DesktopSettingsSecretWriteResponse>;
+  createApiKey?: (
+    request: CreateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  updateApiKey?: (
+    request: UpdateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  rotateApiKey?: (
+    request: RotateApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  deleteApiKey?: (
+    request: DeleteApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  promoteLegacyApiKey?: (
+    request: PromoteLegacyApiKeyRequest
+  ) => Promise<ApiKeyMutationResponse>;
+  testApiKey?: (
+    request: TestApiKeyRequest
+  ) => Promise<TestApiKeyResponse>;
   readManagedCodexTrackTags?: () => Promise<ManagedCodexTrackLookup | undefined>;
   refreshCodexDiscovery?: (
     request: RefreshDesktopCodexDiscoveryRequest
@@ -2333,7 +2390,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Whether a newer stock Codex is out, and any update this machine is running. */
   readCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
   /** Run the offered Codex update; progress arrives through `onCodexUserUpdate`. */
-  startCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
+  startCodexUserUpdate?: (offerId?: string) => Promise<CodexUserUpdateState>;
   onCodexUserUpdate?: (
     callback: (state: CodexUserUpdateState) => void,
   ) => () => void;

@@ -7,6 +7,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { McpInventoryPanel } from "../McpInventoryPanel";
 
@@ -29,6 +30,47 @@ const thread = {
 };
 
 describe("McpInventoryPanel", () => {
+  it.each([false, true])("preserves the continuation outcome after sign-in (refresh fails=%s)", async (fails) => {
+    const done = Promise.withResolvers<void>();
+    const retry = vi.fn(async () => true);
+    const signInThreadMcpServer = vi.fn(() => done.promise);
+    const onOpenImport = vi.fn();
+    const listThreadMcpServers = vi.fn()
+      .mockResolvedValueOnce({
+        backend: "codex" as const,
+        threadId: thread.id,
+        detail: "toolsAndAuthOnly" as const,
+        servers: [{ name: "atlas", environmentId: "dev", tools: [], authStatus: "notLoggedIn" as const }],
+      });
+    if (fails) {
+      listThreadMcpServers.mockRejectedValueOnce(new Error("offline"));
+    } else {
+      listThreadMcpServers.mockResolvedValueOnce({
+        backend: "codex" as const,
+        threadId: thread.id,
+        detail: "toolsAndAuthOnly" as const,
+        servers: [{ name: "atlas", environmentId: "dev", tools: ["search"], authStatus: "oAuth" as const }],
+      });
+    }
+    render(<McpInventoryPanel
+      desktopApi={{ signInThreadMcpServer, listThreadMcpServers }}
+      thread={thread}
+      onDismiss={vi.fn()}
+      onOpenImport={onOpenImport}
+      onRetry={retry}
+      request={{ detail: "toolsAndAuthOnly", requestId: 1 }}
+    />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy into PwrAgent…" }));
+    expect(onOpenImport).toHaveBeenCalledOnce();
+    expect(signInThreadMcpServer).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in & retry" }));
+    expect(retry).not.toHaveBeenCalled();
+    await act(async () => done.resolve());
+    expect(retry).toHaveBeenCalledOnce();
+    expect(screen.getByRole("status")).toHaveTextContent(fails ? "Signed in. Retry requested. Inventory could not be refreshed." : "Signed in. Retry requested.");
+    expect(signInThreadMcpServer).toHaveBeenCalledWith({ threadId: thread.id, name: "atlas", environmentId: "dev" });
+  });
+
   it("shows the bounded tools-and-auth inventory", async () => {
     const listThreadMcpServers = vi.fn(async () => ({
       backend: "codex" as const,
@@ -225,6 +267,48 @@ describe("McpInventoryPanel", () => {
       screen.getByRole("button", { name: "Show 1 more Resources" }),
     );
     expect(panel).toHaveTextContent("resource-4");
+  });
+
+  it("keeps loaded inventory across summary refreshes and reads again on an owner change", async () => {
+    const listThreadMcpServers = vi.fn<NonNullable<DesktopApi["listThreadMcpServers"]>>(async (request) => ({
+      backend: request.backend,
+      threadId: request.threadId,
+      detail: "toolsAndAuthOnly",
+      servers: [],
+    }));
+    const desktopApi = { listThreadMcpServers };
+    const view = (instanceId?: string) => (
+      <McpInventoryPanel
+        desktopApi={desktopApi}
+        onDismiss={vi.fn()}
+        request={{ detail: "toolsAndAuthOnly", requestId: 1 }}
+        thread={{
+          ...thread,
+          federation: {
+            ref: buildFederatedThreadRef({ backend: thread.source, threadId: thread.id, instanceId }),
+            instanceLabel: instanceId ?? "Local",
+            peerStatus: "connected",
+          },
+        }}
+      />
+    );
+    const { rerender } = render(view("first"));
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view("first"));
+    expect(listThreadMcpServers).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("No MCP servers available.")).toBeInTheDocument();
+
+    rerender(view("second"));
+    expect(screen.getByText("Reading MCP inventory…")).toBeInTheDocument();
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view());
+    expect(await screen.findByText("No MCP servers available.")).toBeInTheDocument();
+    rerender(view());
+    expect(listThreadMcpServers.mock.calls.map(([request]) => request.federationTarget)).toEqual([
+      { scope: "remote", instanceId: "first" },
+      { scope: "remote", instanceId: "second" },
+      { scope: "local" },
+    ]);
   });
 
   it("keeps the federation-window target stable across state updates", async () => {

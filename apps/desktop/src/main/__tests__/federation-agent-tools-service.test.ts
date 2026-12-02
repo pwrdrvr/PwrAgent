@@ -768,12 +768,14 @@ describe("federation agent tools service", () => {
     const response = await handler({ operation: "list_instance_projects", context,
       args: { instanceId: location === "local" ? "pwr_local" : "pwr_studio" } });
     expect(response).toMatchObject({ ok: true, data: { backends: [{
-      backend: "claude", label: "Claude", defaultModel: "opus",
-      models: ["opus", "claude-opus-5", "deployment-id"],
+      backend: "claude", label: "Claude", defaultModel: "opus[1m]",
+      models: ["opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "deployment-id"],
       modelOptions: models,
     }] } });
-    expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus");
-    expect(models.find((model) => model.id === "claude-opus-5")?.other).toBe(true);
+    expect(models.find((model) => model.label === "Opus 5.5")?.id).toBe("opus[200k]");
+    expect(models.find((model) => model.label === "Opus 5.5 1M")?.id).toBe("opus[1m]");
+    expect(models.find((model) => model.id === "claude-opus-5[200k]")?.other).toBe(true);
+    expect(models.find((model) => model.id === "claude-opus-5[1m]")?.other).toBe(true);
     expect(listBackends).toHaveBeenCalledExactlyOnceWith({});
   });
 

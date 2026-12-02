@@ -11,7 +11,7 @@ const model = (value: string, displayName: string, extra: Partial<ModelInfo> = {
 });
 
 describe("Claude model catalog", () => {
-  it("labels the SDK's generic catalog using resolved versions without changing selectable IDs", () => {
+  it("labels the SDK's generic catalog using resolved versions and pairs 1M variants", () => {
     const options = claudeModelOptions([
       model("default", "Default (recommended)", { resolvedModel: "claude-opus-5-5" }),
       model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
@@ -20,12 +20,19 @@ describe("Claude model catalog", () => {
       model("haiku", "Haiku", { resolvedModel: "claude-haiku-5-5" }),
     ]);
     expect(options.map(({ id, label }) => ({ id, label }))).toEqual([
-      { id: "opus", label: "Opus 5.5" },
+      { id: "opus[200k]", label: "Opus 5.5" },
+      { id: "opus[1m]", label: "Opus 5.5 1M" },
       { id: "claude-fable-5-1[1m]", label: "Fable 5.1 (1M context)" },
-      { id: "sonnet", label: "Sonnet 5.5" },
+      { id: "sonnet[200k]", label: "Sonnet 5.5" },
+      { id: "sonnet[1m]", label: "Sonnet 5.5 1M" },
       { id: "haiku", label: "Haiku 5.5" },
     ]);
-    expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["opus"]);
+    expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["opus[1m]"]);
+    const standardDefault = claudeModelOptions([
+      model("default", "Default (recommended)", { resolvedModel: "claude-opus-5-5" }),
+      model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
+    ], { source: "discovery", defaultContextWindow: "standard" });
+    expect(standardDefault.filter((option) => option.current).map((option) => option.id)).toEqual(["opus[200k]"]);
   });
 
   it("groups resolved older versions and preserves explicit, custom, and unresolved labels", () => {
@@ -38,13 +45,16 @@ describe("Claude model catalog", () => {
       model("unresolved", "Haiku"),
       model("opaque", "Sonnet", { resolvedModel: "provider-specific-id" }),
     ]);
-    expect(options.slice(0, 3).map(({ label, other }) => ({ label, other }))).toEqual([
+    expect(options.slice(0, 6).map(({ label, other }) => ({ label, other }))).toEqual([
       { label: "Opus 5.5", other: undefined },
+      { label: "Opus 5.5 1M", other: undefined },
       { label: "Claude Opus 5", other: true },
+      { label: "Claude Opus 5 1M", other: true },
       { label: "Opus 4.8", other: true },
+      { label: "Opus 4.8 1M", other: true },
     ]);
-    expect(options.slice(3).map((option) => option.label)).toEqual([
-      "Opus 5.5 (extended context)", "My organization model", "Haiku", "Sonnet",
+    expect(options.slice(6).map((option) => option.label)).toEqual([
+      "Opus 5.5 (extended context)", "My organization model", "My organization model 1M", "Haiku", "Sonnet",
     ]);
   });
 
@@ -58,9 +68,35 @@ describe("Claude model catalog", () => {
     expect(catalogLog.info.mock.calls).toEqual([["Claude model catalog received", {
       source: "session", cliVersion: "2.1.296", modelCount: 3,
       modelIds: ["opus", "sonnet", "private-deployment-id"],
-      versionedNameCount: 1, resolvedGenericNameCount: 1,
+      modelResolutions: ["opus=claude-opus-5-5"],
+      pickerModelCount: 5, otherModelCount: 0, duplicateDefaultCount: 0, addedContextVariantCount: 2,
     }]]);
     expect(JSON.stringify(catalogLog.info.mock.calls)).not.toContain("Private organization model");
+  });
+
+  // Each input row remains selectable and 1M-capable models expose paired
+  // standard (200k) and 1M rows.
+  it.each([false, true])("accounts for all SDK rows with a 1M variant: %s", (withVariant) => {
+    catalogLog.info.mockClear();
+    const catalog = [
+      model("default", "Default", { resolvedModel: "claude-opus-5-5" }),
+      model("opus", "Opus", { resolvedModel: "claude-opus-5-5" }),
+      model("claude-opus-5", "Opus 5"),
+      model("claude-sonnet-4-6", "Sonnet 4.6"),
+      ...(withVariant ? [model("claude-sonnet-4-6[1m]", "Sonnet 4.6 (1M context)")] : []),
+    ];
+    const options = claudeModelOptions(catalog, { source: "discovery" });
+    expect(catalogLog.info).toHaveBeenCalledWith("Claude model catalog received", expect.objectContaining({
+      modelCount: catalog.length,
+      modelResolutions: ["default=claude-opus-5-5", "opus=claude-opus-5-5"],
+      pickerModelCount: options.length,
+      otherModelCount: options.filter((option) => option.other).length,
+      duplicateDefaultCount: 1,
+      addedContextVariantCount: withVariant ? 2 : 3,
+    }));
+    expect(options.map(({ id }) => id)).toEqual([
+      "opus[200k]", "opus[1m]", "claude-opus-5[200k]", "claude-opus-5[1m]", "claude-sonnet-4-6[200k]", "claude-sonnet-4-6[1m]",
+    ]);
   });
 
   it("uses versioned CLI names, keeps the latest family versions primary, and removes the duplicate default row", () => {
@@ -76,10 +112,13 @@ describe("Claude model catalog", () => {
       model("claude-haiku-4-5-20251001", "Haiku 4.5"),
     ]);
     expect(options.filter((option) => !option.other).map((option) => option.label))
-      .toEqual(["Opus 5.5", "Fable 5.1", "Sonnet 5.5", "Haiku 5.5"]);
+      .toEqual(["Opus 5.5", "Opus 5.5 1M", "Fable 5.1", "Fable 5.1 1M", "Sonnet 5.5", "Sonnet 5.5 1M", "Haiku 5.5"]);
     expect(options.filter((option) => option.other).map((option) => option.id))
-      .toEqual(["claude-opus-4-8", "claude-sonnet-5", "claude-fable-5", "claude-haiku-4-5-20251001"]);
-    expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["fable"]);
+      .toEqual([
+        "claude-opus-4-8[200k]", "claude-opus-4-8[1m]", "claude-sonnet-5[200k]", "claude-sonnet-5[1m]",
+        "claude-fable-5[200k]", "claude-fable-5[1m]", "claude-haiku-4-5-20251001",
+      ]);
+    expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["fable[1m]"]);
   });
 
   it("compares numeric versions in any catalog order and preserves unknown/custom models", () => {
@@ -97,14 +136,15 @@ describe("Claude model catalog", () => {
       model("older", "Haiku 4.5"),
     ]);
     expect(options[0]).toMatchObject({ supportsReasoning: true, defaultReasoningEffort: "default", reasoningEfforts: ["default", "low", "high", "max"] });
-    expect(options[1]).toMatchObject({ supportsReasoning: false, reasoningEfforts: [] });
+    expect(options[1]).toMatchObject({ id: "opus[1m]", supportsReasoning: true, defaultReasoningEffort: "default", reasoningEfforts: ["default", "low", "high", "max"] });
+    expect(options[2]).toMatchObject({ supportsReasoning: false, reasoningEfforts: [] });
   });
 
   it("reads metadata through the official executable without sending a prompt, and closes the session", async () => {
     const close = vi.fn();
     const run = vi.fn(() => ({ supportedModels: async () => [model("fable", "Fable 5.1")], close }) as unknown as Query);
     await expect(discoverClaudeModels({ executable: "/fixture/claude", env: { PATH: "/fixture" }, query: run }))
-      .resolves.toMatchObject([{ id: "fable", label: "Fable 5.1" }]);
+      .resolves.toMatchObject([{ id: "fable[200k]", label: "Fable 5.1" }, { id: "fable[1m]", label: "Fable 5.1 1M" }]);
     const args = (run.mock.calls as unknown as [Parameters<typeof query>[0]][])[0][0];
     expect(args.options).toMatchObject({ pathToClaudeCodeExecutable: "/fixture/claude", persistSession: false,
       systemPrompt: { type: "preset", preset: "claude_code" }, settingSources: ["user"],
@@ -123,7 +163,7 @@ describe("Claude model catalog", () => {
       close: vi.fn(),
     }) as unknown as Query);
     await expect(discoverClaudeModels({ executable: "/fixture/claude", env: {}, query: run }))
-      .resolves.toMatchObject([{ id: "opus" }, { id: "haiku" }]);
+      .resolves.toMatchObject([{ id: "opus[200k]" }, { id: "opus[1m]" }, { id: "haiku" }]);
     await expect(readClaudeMetadata({ executable: "/fixture/claude", env: {}, query: run,
       cwd: "/fixture/restricted-project", read: (session) => session.supportedModels(), timeoutMessage: "Fixture timeout",
     })).resolves.toEqual(projectModels);
@@ -161,7 +201,7 @@ describe("Claude model catalog", () => {
     const pending = discoverClaudeModels({ executable: "/fixture/claude", env: {}, query: run, signal: controller.signal });
     const assertion = outcome === "cancel"
       ? expect(pending).rejects.toThrow("Metadata cancelled")
-      : expect(pending).resolves.toMatchObject([{ id: "fable" }]);
+      : expect(pending).resolves.toMatchObject([{ id: "fable[200k]" }, { id: "fable[1m]" }]);
     let settled = false;
     void pending.then(() => { settled = true; }, () => { settled = true; });
     if (outcome === "cancel") controller.abort(new Error("Metadata cancelled"));

@@ -24,12 +24,12 @@ import type {
 } from "@pwragent/messaging-interface";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { formatDirectoryDisplayLabel, SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import { capabilityProfilePageSize } from "@pwragent/messaging-interface";
 
 export const RESUME_BROWSER_PAGE_SIZE = 8;
 const RESUME_BROWSER_NAV_ACTION_COUNT = 6;
-const WORKSPACES_SCRATCHPAD_LABEL = "Workspaces Scratchpad";
 
 export function resumeBrowserPageSize(
   profile?: MessagingCapabilityProfile,
@@ -232,7 +232,9 @@ export function buildBoundedResumeIntent(params: {
   const totalPages = Math.max(1, Math.ceil(page.totalItems / page.pageSize));
   const start = page.pageIndex * page.pageSize;
   const itemActions: MessagingSurfaceAction[] = projects ? page.projects.map((project, index) => {
-    const label = isNewThreadLaunchAction(session.launchAction) && project.kind === "workspace" ? WORKSPACES_SCRATCHPAD_LABEL : project.label;
+    const label = isNewThreadLaunchAction(session.launchAction) && project.kind === "workspace"
+      ? SCRATCH_WORKSPACE_LABEL
+      : formatDirectoryDisplayLabel(project) ?? project.label;
     const owner = project.owner?.target;
     return { id: "browse:select-project", label: `${start + index + 1}. ${owner ? `[${project.owner!.label}] ` : ""}${label} (${project.counts.total})`,
       style: "primary", fallbackText: String(index + 1), value: { directoryKey: project.key, label,
@@ -581,8 +583,8 @@ function formatProjectPickerLabel(
 ): string {
   return isNewThreadLaunchAction(session.launchAction) &&
     isWorkspaceScratchpadDirectory(project)
-    ? WORKSPACES_SCRATCHPAD_LABEL
-    : project.label;
+    ? SCRATCH_WORKSPACE_LABEL
+    : formatDirectoryDisplayLabel(project) ?? project.label;
 }
 
 // Explicit row sentinels for the resume browser footer. Items above are

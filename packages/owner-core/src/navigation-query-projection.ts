@@ -57,7 +57,13 @@ import {
   pullRequestRollupPriority,
   resolveLifecycleState,
 } from "@pwragent/shared/pull-request-rollup";
-import { canonicalizeNavigationPath, classifyDirectory, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
+import {
+  canonicalizeNavigationPath,
+  classifyDirectory,
+  directoryIncludesCheckout,
+  formatDirectoryDisplayLabel,
+  SCRATCH_WORKSPACE_LABEL,
+} from "@pwragent/shared/directory-navigation";
 import {
   countNavigationStarMapFacets,
   passesNavigationStarMapFilters,
@@ -970,27 +976,7 @@ function directoryThreadSections(
     const parent = parentOf(thread);
     return parent ? byKey.get(identityKey(parent)) : undefined;
   };
-  const settledCache = new Map<NavigationThreadSummary, boolean>();
-  const inSettled = (thread: NavigationThreadSummary): boolean => {
-    const chain = new Set<NavigationThreadSummary>();
-    let current: NavigationThreadSummary | undefined = thread;
-    let settled = false;
-    while (current && chain.size < 32 && !chain.has(current)) {
-      const known = settledCache.get(current);
-      if (known !== undefined) {
-        settled = known;
-        break;
-      }
-      chain.add(current);
-      if (isSettledDirectoryRoot(current)) {
-        settled = true;
-        break;
-      }
-      current = parentThreadOf(current);
-    }
-    for (const visited of chain) settledCache.set(visited, settled);
-    return settled;
-  };
+  const inSettled = settledThreadResolver(parentThreadOf);
   const snoozedCache = new Map<NavigationThreadSummary, boolean>();
   const inSnoozed = (thread: NavigationThreadSummary): boolean => {
     if (inSettled(thread)) return false;
@@ -1038,6 +1024,88 @@ function directoryThreadSections(
       return parentOf(thread);
     },
   };
+}
+
+function settledThreadResolver(parentThreadOf: (thread: NavigationThreadSummary) => NavigationThreadSummary | undefined) {
+  const depthLimit = 32;
+  const settledDistance = new Map<NavigationThreadSummary, number>();
+  return (thread: NavigationThreadSummary): boolean => {
+    const chain = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    let distance: number | undefined;
+    while (current && chain.size <= depthLimit && !chain.has(current)) {
+      distance = settledDistance.get(current);
+      if (distance !== undefined) break;
+      if (isSettledDirectoryRoot(current)) {
+        distance = 0;
+        settledDistance.set(current, distance);
+        break;
+      }
+      chain.add(current);
+      current = parentThreadOf(current);
+    }
+    // Exhausting the budget says nothing about the ancestors near the end
+    // of this walk. A later read of one of them has its own full budget.
+    if (distance === undefined && current && !chain.has(current)) return false;
+    distance ??= Infinity;
+    for (const visited of [...chain].reverse()) settledDistance.set(visited, ++distance);
+    return distance <= depthLimit;
+  };
+}
+
+/** The local trays Settle files away, independent of pages and project filters. */
+export function navigationSettledThreadResolver(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }) {
+  if (!index.threads.some((thread) => !thread.federation && isSettledDirectoryRoot(thread))) return () => false;
+  const candidates = buildParentCandidates(index);
+  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
+  const inSettled = settledThreadResolver((thread) => {
+    const parent = parentIdentity(thread, candidates);
+    return parent && !parent.ownerInstanceId ? local.get(identityKey(parent)) : undefined;
+  });
+  return (thread: NavigationThreadSummary) => !thread.federation && inSettled(thread);
+}
+
+/** In a partial listing a visible row can clear an old inherited placement
+ * only when the owner has observed its chain through the local tray root. */
+export function navigationLocalAncestryKnown(index: NavigationQueryIndex) {
+  const candidates = buildParentCandidates(index);
+  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
+  return (thread: NavigationThreadSummary): boolean => {
+    const seen = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    while (current && seen.size <= 32 && !seen.has(current)) {
+      seen.add(current);
+      const parent = parentIdentity(current, candidates);
+      if (!parent || parent.ownerInstanceId) return true;
+      current = local.get(identityKey(parent));
+    }
+    return false;
+  };
+}
+
+const settledThreadKeysByIndex = new WeakMap<NavigationQueryIndex, ReadonlySet<string>>();
+
+export function navigationSettledThreadKeys(index: NavigationQueryIndex): ReadonlySet<string> {
+  let keys = settledThreadKeysByIndex.get(index);
+  if (!keys) {
+    const inSettled = navigationSettledThreadResolver(index);
+    keys = new Set(index.threads.filter(inSettled).map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    settledThreadKeysByIndex.set(index, keys);
+  }
+  return keys;
+}
+
+export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
+  const { query } = request;
+  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
+    || query.kind === "directory" && query.settled === "only");
+}
+
+export function navigationDirectoriesWithActiveDemand(
+  directories: NavigationDirectorySummary[], settled: ReadonlySet<string>,
+): NavigationDirectorySummary[] {
+  return settled.size ? directories.filter((directory) =>
+    !directory.threadKeys.length || directory.threadKeys.some((key) => !settled.has(key))) : directories;
 }
 
 /** Collect detached settled and snoozed children and per-parent counts in one pass over a project. */
@@ -1679,7 +1747,7 @@ function buildDirectoryRows(params: {
     return {
       key: directory.key,
       kind: directory.kind,
-      label: directory.label,
+      label: formatDirectoryDisplayLabel(directory) ?? directory.label,
       ...(directory.path ? { path: directory.path } : {}),
       ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
       ...(repositoryKey ? { repositoryKey } : {}),
@@ -1746,7 +1814,8 @@ function selectIndexedDirectories(
   if (query.match === "mention") {
     return rankDirectoryMentionMatches(candidates, filter, homedir());
   }
-  return filter ? candidates.filter((directory) => textMatchesJumpQuery(directory.label, filter)
+  return filter ? candidates.filter((directory) =>
+    textMatchesJumpQuery(formatDirectoryDisplayLabel(directory) ?? directory.label, filter)
     || textMatchesJumpQuery(directory.path, filter)
     || directory.checkoutPaths?.some((path) => textMatchesJumpQuery(path, filter))) : candidates;
 }
@@ -2296,7 +2365,7 @@ function buildThreadsByLegacyKey(index: NavigationQueryIndex): Map<string, Navig
   );
 }
 
-function buildParentCandidates(index: NavigationQueryIndex): Map<string, NavigationThreadSummary[]> {
+function buildParentCandidates(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }): Map<string, NavigationThreadSummary[]> {
   const parentCandidates = new Map<string, NavigationThreadSummary[]>();
   for (const thread of index.threads) {
     const ref = navigationIdentity(thread);
@@ -2317,6 +2386,7 @@ function buildChildCounts(
   threads: readonly NavigationThreadSummary[] | ReadonlySet<NavigationThreadSummary>,
   prepared: Pick<ProjectionIndex, "threadsByIdentity" | "parentCandidates">,
   onWork?: NavigationProjectionWork,
+  pinnedSettledChildCounts?: Map<string, number>,
 ): ChildCounts {
   const childCountByParent = new Map<string, number>();
   const viewerChildCountByParent = new Map<string, number>();
@@ -2325,11 +2395,14 @@ function buildChildCounts(
   for (const thread of threads) {
     const parent = parentIdentity(thread, prepared.parentCandidates);
     if (!parent || !isOrdinaryThread(thread)) continue;
-    if (scoped) {
-      const parentThread = prepared.threadsByIdentity.get(identityKey(parent));
-      if (!parentThread || !scoped.has(parentThread)) continue;
-    }
     const key = identityKey(parent);
+    if (scoped) {
+      const parentThread = prepared.threadsByIdentity.get(key);
+      if (!parentThread || !scoped.has(parentThread)) continue;
+      if (pinnedSettledChildCounts && parentThread.pinnedRank !== undefined && isSettledDirectoryRoot(thread)) {
+        pinnedSettledChildCounts.set(key, (pinnedSettledChildCounts.get(key) ?? 0) + 1);
+      }
+    }
     childCountByParent.set(key, (childCountByParent.get(key) ?? 0) + 1);
     if (parent.ownerInstanceId && navigationIdentity(thread).ownerInstanceId !== parent.ownerInstanceId) {
       viewerChildCountByParent.set(key, (viewerChildCountByParent.get(key) ?? 0) + 1);
@@ -2795,8 +2868,12 @@ export function projectNavigationQuery(params: {
   const scopedTray = trays && scopedDirectory
     ? scopedTrayProjection(trays, scopedDirectory, params.index, prepared, snapshot?.trayBudget ?? MAX_TRAY_PROJECTION_BYTES, onWork) : undefined;
   const scopedMembers = scopedTray?.members ?? (scopedDirectory ? new Set(directoryMemberThreads(scopedDirectory, threadsByLegacyKey)) : undefined);
+  // The Pins page can keep the same query when Settled appears. A pinned
+  // root cannot be in Settled, so each directly settled child leaves its tray.
+  const pinnedSettledChildCounts = query.kind === "directory" && query.roots === "pinned" && query.settled === undefined
+    ? new Map<string, number>() : undefined;
   const { childCountByParent, viewerChildCountByParent } = scopedTray?.counts ?? (scopedMembers
-    ? buildChildCounts(scopedMembers, prepared, onWork)
+    ? buildChildCounts(scopedMembers, prepared, onWork, pinnedSettledChildCounts)
     : snapshot?.acceleration.projection ?? buildChildCounts(params.index.threads, prepared, onWork));
   const lensRootOf = query.kind === "lens" && query.roots
     ? lensRootResolver({ threadsByIdentity, parentCandidates }) : undefined;
@@ -2873,7 +2950,7 @@ export function projectNavigationQuery(params: {
     const filter = query.filter?.trim().toLowerCase();
     const directories = buildDirectoryRows({ snapshot: { ...params.index, directories: sourceDirectories }, threadsByLegacyKey: eligibleByLegacyKey, parentCandidates })
       .filter((directory) => !filter || [directory.key, directory.label, directory.path,
-        query.scratchpadFirst && directory.kind === "workspace" ? "Workspaces Scratchpad" : undefined]
+        query.scratchpadFirst && directory.kind === "workspace" ? SCRATCH_WORKSPACE_LABEL : undefined]
         .some((value) => value?.toLowerCase().includes(filter)))
       .sort((left, right) => (query.scratchpadFirst ? Number(right.kind === "workspace") - Number(left.kind === "workspace") : 0)
         || (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0) || left.label.localeCompare(right.label));
@@ -2948,7 +3025,8 @@ export function projectNavigationQuery(params: {
       ? availableParentIdentity(thread, parentCandidates, params.index.coverage) : parent;
     const identity = threadKey(thread);
     const childCount = childCountByParent.get(identity) ?? 0;
-    const settledChildCount = settledChildCounts.get(identity);
+    const settledChildCount = settledChildCounts.get(identity)
+      ?? (placementParent === undefined ? pinnedSettledChildCounts?.get(identity) : undefined);
     const snoozedChildCount = snoozedChildCounts.get(identity);
     const viewerChildCount = params.request.inventory === "viewer" && navigationIdentity(thread).ownerInstanceId
       ? viewerChildCountByParent.get(identity) ?? 0 : undefined;

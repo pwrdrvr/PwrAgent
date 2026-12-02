@@ -150,6 +150,16 @@ export async function readClaudeGatewayUrl(file: string): Promise<string | undef
   return claudeGatewayUrlFromSettings(await readOptionalFile(file).catch(() => undefined));
 }
 
+export async function hasClaudeUserModelPicker(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const file = claudeUserSettingsPath(env);
+  try {
+    return Object.hasOwn(parseSettingsObject(await readOptionalFile(file), file), "modelPicker");
+  } catch {
+    // Leave the catalog to Claude Code when we cannot read its user settings.
+    return true;
+  }
+}
+
 /**
  * Replaces Claude Code's settings file atomically, keeping its mode. A
  * symlinked file (a dotfiles checkout) is written at its target, so the

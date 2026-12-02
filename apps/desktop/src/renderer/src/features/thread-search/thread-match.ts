@@ -1,4 +1,9 @@
-import { agentMetadataMatchesQuery, threadPrNumbers } from "@pwragent/shared/thread-jump-match";
+import {
+  agentMetadataMatchesQuery,
+  parseCanonicalPrNumberQuery,
+  threadPrNumbers,
+} from "@pwragent/shared/thread-jump-match";
+import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { type ThreadSearchResponse, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
 
@@ -7,18 +12,26 @@ import { type ThreadSearchResponse, type ThreadSearchResult } from "@pwragent/sh
 // remote navigation summaries. Re-exported here for existing renderer imports.
 export { agentMetadataMatchesQuery, threadMatchesQuery } from "@pwragent/shared/thread-jump-match";
 
+function searchResultIdentityKey(
+  result: Pick<ThreadSearchResult, "federation" | "identityKey">,
+): string {
+  return result.federation?.ref
+    ? federatedThreadIdentityKey(result.federation.ref)
+    : result.identityKey;
+}
+
+function navigationThreadIdentityKey(thread: NavigationThreadSummary): string {
+  return thread.federation?.ref
+    ? federatedThreadIdentityKey(thread.federation.ref)
+    : buildThreadIdentityKey(thread.source, thread.id);
+}
+
 /**
- * Parse a "bare PR number" query — "779" or "#779" — into its number, or
- * `null` when the query is anything else. Bounded to 7 digits so a long digit
- * run isn't mistaken for a PR.
+ * Parse a "bare PR number" query — "779" or "#779" — into its canonical
+ * positive integer, or `null` for `#0`, leading zeros, or anything else.
  */
 export function parsePrNumberQuery(query: string): number | null {
-  const match = query.trim().match(/^#?(\d{1,7})$/);
-  if (!match) {
-    return null;
-  }
-  const value = Number(match[1]);
-  return Number.isInteger(value) && value > 0 ? value : null;
+  return parseCanonicalPrNumberQuery(query);
 }
 
 /** Threads linked to the given PR number (via persisted overlay PRs). */
@@ -38,7 +51,7 @@ export function prMatchToSearchResult(
   return {
     backend: thread.source,
     threadId: thread.id,
-    identityKey: buildThreadIdentityKey(thread.source, thread.id),
+    identityKey: navigationThreadIdentityKey(thread),
     title: thread.title,
     ...(thread.projectKey ? { projectKey: thread.projectKey } : {}),
     ...(thread.createdAt !== undefined ? { createdAt: thread.createdAt } : {}),
@@ -47,6 +60,15 @@ export function prMatchToSearchResult(
     source: thread.source,
     ...(thread.gitBranch ? { gitBranch: thread.gitBranch } : {}),
     ...(thread.model ? { model: thread.model } : {}),
+    ...(thread.federation
+      ? {
+          federation: {
+            ref: thread.federation.ref,
+            instanceLabel: thread.federation.instanceLabel,
+            ...(thread.federation.peerStatus ? { peerStatus: thread.federation.peerStatus } : {}),
+          },
+        }
+      : {}),
     score: 1,
     confidence: "high",
     matchReasons: [{ kind: "pr_number_match", value: `#${prNumber}` }],
@@ -63,9 +85,10 @@ export function prMatchToSearchResult(
 }
 
 /**
- * When `query` is a bare PR number, prepend its linked threads (deduped
- * against the backend hits) to a search response — so "#779" / "779" finds
- * the right thread even though PR numbers aren't in the FTS index.
+ * When `query` is a bare PR number, promote its linked threads (deduped
+ * against the backend hits) to the front of a search response — so "#779" /
+ * "779" finds and ranks the right thread consistently whether or not it also
+ * matched FTS.
  */
 export function mergePrNumberMatches(
   response: ThreadSearchResponse,
@@ -76,14 +99,39 @@ export function mergePrNumberMatches(
   if (prNumber === null || !threads) {
     return response;
   }
-  const seen = new Set(response.results.map((result) => result.identityKey));
-  const prResults = threadsByPrNumber(threads, prNumber)
-    .map((thread) => prMatchToSearchResult(thread, prNumber))
-    .filter((result) => !seen.has(result.identityKey));
-  if (prResults.length === 0) {
+  const matchingThreads = threadsByPrNumber(threads, prNumber);
+  if (matchingThreads.length === 0) {
     return response;
   }
-  return { ...response, results: [...prResults, ...response.results] };
+  const existingByKey = new Map(
+    response.results.map((result) => [searchResultIdentityKey(result), result]),
+  );
+  const matchedKeys = new Set<string>();
+  const prResults = matchingThreads.map((thread) => {
+    const key = navigationThreadIdentityKey(thread);
+    matchedKeys.add(key);
+    const existing = existingByKey.get(key);
+    if (!existing) {
+      return prMatchToSearchResult(thread, prNumber);
+    }
+    return {
+      ...existing,
+      confidence: "high" as const,
+      matchReasons: [
+        { kind: "pr_number_match" as const, value: `#${prNumber}` },
+        ...existing.matchReasons.filter((reason) => reason.kind !== "pr_number_match"),
+      ],
+    };
+  });
+  return {
+    ...response,
+    results: [
+      ...prResults,
+      ...response.results.filter(
+        (result) => !matchedKeys.has(searchResultIdentityKey(result)),
+      ),
+    ],
+  };
 }
 
 type AgentNavigationThread = NavigationThreadSummary & {

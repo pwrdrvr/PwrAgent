@@ -1,3 +1,4 @@
+import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
   hydrationLifecycleChanged,
   isAutoCompactionActive,
@@ -75,10 +76,8 @@ import {
   createQuestionnaireState,
   type PendingQuestionnaireState,
 } from "../features/thread-detail/questionnaire";
-import {
-  normalizeReviewDisplayText,
-  normalizeReviewOutputRecord,
-} from "../../../shared/review-command";
+import { normalizeReviewDisplayText } from "../../../shared/review-command";
+import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import {
   createMcpElicitationState,
   type PendingMcpInteractionState,
@@ -190,6 +189,7 @@ type PendingTurnUsage = {
 
 type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState & {
   autoCompaction?: ThreadAutoCompactionStatus;
+  turnRecovery?: AppServerThreadTurnRecoveryStatus;
   completionHydrationRetries: number;
   contextWindow?: ThreadContextWindowState;
   error?: string;
@@ -5880,7 +5880,7 @@ function reviewEntryFromCompletedItem(params: {
         ? normalizeReviewDisplayText(review)
         : "Code review started"
       : undefined;
-  const output = normalizeReviewOutputRecord(record.data?.reviewOutput);
+  const fields = reviewFieldsFromItem(record, displayText ?? review);
   const reviewer = normalizeReviewer(record.data?.reviewer);
   const context = normalizeReviewContext(record.data?.context);
   const turn = buildTurnMetadata({
@@ -5892,9 +5892,8 @@ function reviewEntryFromCompletedItem(params: {
   return {
     type: "review",
     id: typeof record.id === "string" ? record.id : `review-${record.type}`,
-    review: displayText ?? review,
+    ...fields,
     ...(displayText ? { displayText } : {}),
-    ...(output ? { output } : {}),
     ...(reviewer ? { reviewer } : {}),
     ...(context ? { context } : {}),
     ...(turn ? { turn } : {}),
@@ -6865,6 +6864,7 @@ export function useThreadSessionState(params: {
   reload: () => Promise<void>;
   messages: AppServerThreadMessage[];
   autoCompaction?: ThreadAutoCompactionStatus;
+  turnRecovery?: AppServerThreadTurnRecoveryStatus;
   contextWindow?: ThreadContextWindowState;
   pendingAssistantMessage?: AppServerThreadMessageEntry;
   pendingMcpInteraction?: PendingMcpInteractionState;
@@ -6927,6 +6927,7 @@ export function useThreadSessionState(params: {
   const liveLifecycleVersionsRef = useRef(new Map<string, ThreadLiveLifecycleVersion>());
   const liveContextWindowVersionsRef = useRef(new Map<string, number>());
   const liveAutoCompactionVersionsRef = useRef(new Map<string, number>());
+  const liveTurnRecoveryVersionsRef = useRef(new Map<string, number>());
   const liveTranscriptVersionsRef = useRef(new Map<string, number>());
   // The live transcript version at which each item was first observed. Only
   // items not yet covered by an adopted read are kept.
@@ -7016,6 +7017,7 @@ export function useThreadSessionState(params: {
     liveLifecycleVersionsRef.current.delete(key);
     liveContextWindowVersionsRef.current.delete(key);
     liveAutoCompactionVersionsRef.current.delete(key);
+    liveTurnRecoveryVersionsRef.current.delete(key);
     liveTranscriptVersionsRef.current.delete(key);
     liveItemVersionsRef.current.delete(key);
     conditionalReadsRef.current.delete(key);
@@ -7234,6 +7236,7 @@ export function useThreadSessionState(params: {
       const liveTranscriptVersion = liveTranscriptVersionsRef.current.get(targetThreadKey);
       const liveContextWindowVersion = liveContextWindowVersionsRef.current.get(targetThreadKey);
       const liveAutoCompactionVersion = liveAutoCompactionVersionsRef.current.get(targetThreadKey);
+      const liveTurnRecoveryVersion = liveTurnRecoveryVersionsRef.current.get(targetThreadKey);
 
       updateSession(targetThreadKey, (current) => ({
         ...current,
@@ -7592,9 +7595,20 @@ export function useThreadSessionState(params: {
           const adoptCompactionSnapshot =
             liveAutoCompactionVersion === liveAutoCompactionVersionsRef.current.get(targetThreadKey)
             && (response.autoCompaction !== undefined || recoveringStream);
+          const adoptTurnRecoverySnapshot =
+            liveTurnRecoveryVersion === liveTurnRecoveryVersionsRef.current.get(targetThreadKey)
+            && (response.turnRecovery !== undefined || recoveringStream);
           return {
             ...currentAfterStaleThinking,
             ...(adoptCompactionSnapshot ? { autoCompaction: response.autoCompaction ?? undefined } : {}),
+            ...(adoptTurnRecoverySnapshot
+              ? {
+                  turnRecovery:
+                    response.turnRecovery && response.turnRecovery.phase !== "idle"
+                      ? response.turnRecovery
+                      : undefined,
+                }
+              : {}),
             ...(snapshotContextWindow ? { contextWindow: snapshotContextWindow } : {}),
             ...transitionHydratedActiveTurn(current, {
               clear: shouldClearStaleThinking,
@@ -8276,6 +8290,23 @@ export function useThreadSessionState(params: {
         const previous = liveAutoCompactionVersionsRef.current.get(targetThreadKey) ?? 0;
         liveAutoCompactionVersionsRef.current.set(targetThreadKey, previous + 1);
         updateSession(targetThreadKey, (current) => ({ ...current, autoCompaction, lastTouchedAt: Date.now() }));
+        return;
+      }
+      if (event.notification.method === "thread/turnRecovery/updated") {
+        const turnRecovery = event.notification.params as AppServerThreadTurnRecoveryStatus;
+        const nextRecovery = turnRecovery.phase === "idle" ? undefined : turnRecovery;
+        const previous = liveTurnRecoveryVersionsRef.current.get(targetThreadKey) ?? 0;
+        liveTurnRecoveryVersionsRef.current.set(targetThreadKey, previous + 1);
+        updateSession(targetThreadKey, (current) => {
+          if (current.turnRecovery === undefined && nextRecovery === undefined) {
+            return current;
+          }
+          return {
+            ...current,
+            turnRecovery: nextRecovery,
+            lastTouchedAt: Date.now(),
+          };
+        });
         return;
       }
       // A local thread can run without any window opening it. Keep its
@@ -11319,6 +11350,7 @@ export function useThreadSessionState(params: {
     reload,
     messages,
     autoCompaction,
+    turnRecovery: selectedSession?.turnRecovery,
     contextWindow: selectedSession?.contextWindow,
     pendingAssistantMessage: selectedSession?.pendingAssistantMessage,
     pendingMcpInteraction: selectedSession?.pendingMcpInteraction,

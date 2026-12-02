@@ -219,6 +219,7 @@ export const AGENT_SUBMIT_THREAD_REPLY_CHANNEL = "agent:submit-thread-reply";
 export const AGENT_READ_QUEUED_TURN_CHANNEL = "agent:read-queued-turn";
 export const AGENT_CANCEL_QUEUED_TURN_CHANNEL = "agent:cancel-queued-turn";
 export const AGENT_RELEASE_QUEUED_TURN_CHANNEL = "agent:release-queued-turn";
+export const AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL = "agent:control-thread-turn-recovery";
 export const AGENT_MOVE_QUEUED_TURN_CHANNEL = "agent:move-queued-turn";
 export const AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL = "agent:set-queued-turn-paused";
 export const SCHEDULED_ACTIONS_LIST_CHANNEL = "scheduled-actions:list";
@@ -317,6 +318,7 @@ export const AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL =
   "agent:reload-codex-mcp-config";
 export const CODEX_MCP_SERVERS_LIST_CHANNEL = "codex-mcp-servers:list";
 export const CODEX_MCP_SERVERS_RELOAD_CHANNEL = "codex-mcp-servers:reload";
+export const CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL = "codex-mcp-server:thread-sign-in";
 export const CODEX_MCP_SERVER_LOGIN_CHANNEL = "codex-mcp-server:login";
 export const CODEX_MCP_SERVER_REMOVE_CHANNEL = "codex-mcp-server:remove";
 export const AGENT_INTERRUPT_TURN_CHANNEL = "agent:interrupt-turn";
@@ -420,6 +422,12 @@ export const MCP_CONNECTION_PROBE_CHANNEL = "mcp-connection:probe";
 export const MCP_CONNECTION_TEST_STDIO_CHANNEL = "mcp-connection:test-stdio";
 export const MCP_CONNECTION_GITHUB_INSPECT_CHANNEL = "mcp-connection:github-inspect";
 export const MCP_CONNECTION_GITHUB_TEST_CHANNEL = "mcp-connection:github-test";
+export const MCP_CONNECTION_SCAN_AGENT_IMPORTS_CHANNEL =
+  "mcp-connection:scan-agent-imports";
+export const MCP_CONNECTION_COPY_AGENT_IMPORT_CHANNEL =
+  "mcp-connection:copy-agent-import";
+export const MCP_CONNECTION_COPY_AGENT_IMPORTS_BATCH_CHANNEL =
+  "mcp-connection:copy-agent-imports-batch";
 export const MCP_CONNECTION_SET_ENABLED_CHANNEL =
   "mcp-connection:set-enabled";
 export const MCP_CONNECTION_SET_SELECT_FOR_NEW_THREADS_CHANNEL =
@@ -936,6 +944,7 @@ export const LAUNCHPAD_ACCESS_NOTICE_READ_CHANNEL =
 export const LAUNCHPAD_ACCESS_NOTICE_DISMISS_CHANNEL =
   "launchpad-access-notice:dismiss";
 export const SETTINGS_DISCOVER_GITHUB_ENTERPRISE_CHANNEL = "settings:discover-github-enterprise";
+export const SETTINGS_DISCOVER_FORGE_HOSTS_CHANNEL = "settings:discover-forge-hosts";
 export const SETTINGS_READ_CHANNEL = "settings:read";
 export const TOKEN_MISER_READ_USAGE_CHANNEL = "token-miser:read-usage";
 export const SETTINGS_READ_BOOTSTRAP_CHANNEL = "settings:read-bootstrap";
@@ -947,6 +956,12 @@ export const SETTINGS_READ_FULL_ACCESS_POLICY_CHANNEL =
 export const SETTINGS_WRITE_CONFIG_CHANNEL = "settings:write-config";
 export const SETTINGS_REPLACE_SECRET_CHANNEL = "settings:replace-secret";
 export const SETTINGS_CLEAR_SECRET_CHANNEL = "settings:clear-secret";
+export const SETTINGS_API_KEY_CREATE_CHANNEL = "settings:api-key-create";
+export const SETTINGS_API_KEY_UPDATE_CHANNEL = "settings:api-key-update";
+export const SETTINGS_API_KEY_ROTATE_CHANNEL = "settings:api-key-rotate";
+export const SETTINGS_API_KEY_DELETE_CHANNEL = "settings:api-key-delete";
+export const SETTINGS_API_KEY_PROMOTE_LEGACY_CHANNEL = "settings:api-key-promote-legacy";
+export const SETTINGS_API_KEY_TEST_CHANNEL = "settings:api-key-test";
 export const SETTINGS_SET_CODEX_MODEL_PROVIDER_KEY_CHANNEL =
   "settings:set-codex-model-provider-key";
 export const SETTINGS_TEST_CODEX_MODEL_PROVIDER_CHANNEL =
@@ -1121,6 +1136,7 @@ export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-att
 
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
+export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 

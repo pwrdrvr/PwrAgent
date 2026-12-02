@@ -46,6 +46,8 @@ import {
   type SetQueuedTurnPausedResponse,
   type ReleaseQueuedTurnRequest,
   type ReleaseQueuedTurnResponse,
+  type ControlThreadTurnRecoveryRequest,
+  type ControlThreadTurnRecoveryResponse,
   type CancelThreadExecutionModeQueueRequest,
   type CancelThreadExecutionModeQueueResponse,
   type CheckThreadBranchDriftRequest,
@@ -108,6 +110,7 @@ import {
   type SteerTurnResponse,
   type StartReviewRequest,
   type StartReviewResponse,
+  type SignInThreadMcpServerRequest,
   type StartCodexMcpServerLoginRequest,
   type StartCodexMcpServerLoginResponse,
   type StartThreadRequest,
@@ -144,6 +147,7 @@ import {
   AGENT_READ_QUEUED_TURN_CHANNEL,
   AGENT_CANCEL_QUEUED_TURN_CHANNEL,
   AGENT_RELEASE_QUEUED_TURN_CHANNEL,
+  AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   AGENT_CANCEL_THREAD_EXECUTION_MODE_QUEUE_CHANNEL,
@@ -157,6 +161,7 @@ import {
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
   CODEX_MCP_SERVERS_RELOAD_CHANNEL,
+  CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL,
   CODEX_MCP_SERVER_LOGIN_CHANNEL,
   CODEX_MCP_SERVER_REMOVE_CHANNEL,
   AGENT_INTERRUPT_TURN_CHANNEL,
@@ -864,6 +869,30 @@ export function registerAgentIpcHandlers(): void {
     },
   );
 
+  ipcMain.removeHandler(AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL);
+  ipcMain.handle(
+    AGENT_CONTROL_THREAD_TURN_RECOVERY_CHANNEL,
+    async (
+      _event,
+      request: ControlThreadTurnRecoveryRequest,
+    ): Promise<ControlThreadTurnRecoveryResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        const { federationTarget, ...remoteRequest } = request;
+        return await getDesktopFederationRuntime()
+          .remoteBackend(federationTarget)
+          .controlThreadTurnRecovery(remoteRequest);
+      }
+      return await registry.controlThreadTurnRecovery({
+        backend: request.backend,
+        threadId: request.threadId,
+        action: request.action,
+      });
+    },
+  );
+
   ipcMain.removeHandler(AGENT_START_REVIEW_CHANNEL);
   ipcMain.handle(
     AGENT_START_REVIEW_CHANNEL,
@@ -1024,7 +1053,13 @@ export function registerAgentIpcHandlers(): void {
       await registry.reloadCodexMcpServers(request),
   );
 
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
+  ipcMain.handle(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL, async (event, request: SignInThreadMcpServerRequest) => {
+    const target = federationTargetForChannelSubscriber(event.sender);
+    if (target && isRemoteFederationTarget(target)) throw new Error("Open this thread on its owner to sign in.");
+    await registry.signInThreadMcpServer(request);
+  });
   ipcMain.handle(
     CODEX_MCP_SERVER_LOGIN_CHANNEL,
     async (
@@ -1753,6 +1788,7 @@ export function disposeAgentIpcHandlers(): void {
   ipcMain.removeHandler(AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_LIST_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVERS_RELOAD_CHANNEL);
+  ipcMain.removeHandler(CODEX_THREAD_MCP_SERVER_SIGN_IN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_LOGIN_CHANNEL);
   ipcMain.removeHandler(CODEX_MCP_SERVER_REMOVE_CHANNEL);
   ipcMain.removeHandler(AGENT_START_TURN_CHANNEL);

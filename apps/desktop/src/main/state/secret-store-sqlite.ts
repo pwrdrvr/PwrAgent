@@ -73,7 +73,7 @@ export class DbBackedSafeStorageSecretStore implements DesktopSecretStore {
     return this.secretAccessErrors.get(name);
   }
 
-  async hasSecret(name: DesktopSettingsSecretName): Promise<boolean> {
+  hasSecretSync(name: DesktopSettingsSecretName): boolean {
     const ciphertext = this.stateDb.getSecret(name);
     if (!ciphertext) {
       this.secretAccessErrors.delete(name);
@@ -85,6 +85,10 @@ export class DbBackedSafeStorageSecretStore implements DesktopSecretStore {
       return false;
     }
     return !this.secretAccessErrors.has(name);
+  }
+
+  async hasSecret(name: DesktopSettingsSecretName): Promise<boolean> {
+    return this.hasSecretSync(name);
   }
 
   getSecretSync(name: DesktopSettingsSecretName): string | undefined {

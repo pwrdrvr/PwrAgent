@@ -116,3 +116,22 @@ describe("new-thread Recent rows", () => {
     ));
   });
 });
+
+// Counterexample: a recent saved with a bare Claude id was dropped once the
+// catalog listed the model only as a 200k / 1M pair.
+describe("a recent that names a bare Claude id", () => {
+  it("resolves to the Default-window row and keeps the id", () => {
+    const claude = backend("claude", {
+      models: [
+        { id: "opus[200k]", supportsReasoning: true, reasoningEfforts: ["low", "high"], defaultContextVariant: true },
+        { id: "opus[1m]", supportsReasoning: true, reasoningEfforts: ["low", "high", "max"] },
+      ],
+    });
+    const recent: ModelSettingsRecent = { backend: "claude", model: "opus", reasoningEffort: "high" };
+    const rows = newThreadRecents({ composer: [recent], todoDispatch: [], backends: [claude] });
+    expect(rows.map((row) => ({ model: row.recent.model, row: row.model?.id }))).toEqual([{ model: "opus", row: "opus[200k]" }]);
+    // The 200k Default-window row does not offer max.
+    expect(newThreadRecents({ composer: [{ ...recent, reasoningEffort: "max" }], todoDispatch: [], backends: [claude] }))
+      .toEqual([]);
+  });
+});

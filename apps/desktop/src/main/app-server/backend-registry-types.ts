@@ -1,4 +1,6 @@
+import type { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { LivePricingLines } from "./live-pricing-lines";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
 import { delegatedTurnAttribution } from "./delegated-turn-attribution";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
@@ -17,6 +19,7 @@ import {
   type ForgeAgentToolRuleGroup,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import type { ListBackgroundTerminalsResponse } from "@pwragent/shared/contracts/background-terminals";
+import type { ThreadStartupStageChange } from "@pwragent/shared/thread-startup-stages";
 import { type ArchiveCleanupContext } from "./archive-cleanup-queue";
 import type { ProjectHeldWakeupStorage } from "../storage/desktop-runtime-storage";
 import type { RestartContinuationStorage } from "../storage/desktop-runtime-storage";
@@ -77,6 +80,7 @@ import {
   type SetThreadPinResponse,
   type NavigationDirectoryGitStatus,
   type NavigationDirectorySummary,
+  type NavigationThreadSummary,
   type NavigationLaunchpadDefaults,
   type DetachThreadPullRequestRequest,
   type DetachThreadPullRequestResponse,
@@ -95,6 +99,7 @@ import {
   type CodexEnvironmentStartupFailure,
   type ControlActiveTurnResponse,
   type ForkThreadRequest,
+  type ThreadStartupStageId,
   type ListThreadMcpServersResponse,
   type CancelThreadPrAutoDispatchRequest,
   type SendThreadPrAutoDispatchNowRequest,
@@ -222,7 +227,9 @@ export type BackendClient = {
   readConfiguredMcpServerNames?(params?: {
     cwd?: string;
   }): Promise<string[]>;
-  invalidateThreadListings?(notification?: AppServerNotification): void;
+  invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
+  shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
+  scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
       archived?: boolean;
@@ -233,6 +240,7 @@ export type BackendClient = {
       maxPages?: number;
       requireComplete?: boolean;
       skipArchivedMetadataRefresh?: boolean;
+      cacheOnlyArchivedMetadata?: boolean;
       deadlineAt?: number;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
@@ -463,6 +471,8 @@ export type BackendClient = {
     threadIds?: readonly string[];
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
+  hasAppServerProcess?(): boolean;
+  readAppServerExecutable?(): { command: string; version?: string } | undefined;
   readAppServerProcessSample?(options?: {
     includeDescendants?: boolean;
     minUptimeMs?: number;
@@ -504,7 +514,9 @@ export type BackendClient = {
   reloadMcpConfig?(): Promise<void>;
   startMcpServerOAuthLogin?(params: {
     name: string;
-  }): Promise<{ authorizationUrl: string }>;
+    threadId?: string;
+    environmentId?: string | null;
+  }): Promise<{ authorizationUrl: string; loginId?: string }>;
   removeMcpServer?(params: { name: string }): Promise<void>;
   steerTurn?(params: {
     threadId: string;
@@ -544,6 +556,8 @@ export type PendingThreadStartSource = Pick<AppServerPendingThreadStart,
 
 export type PendingThreadStartReporter = {
   setupProgress: (event: Omit<CodexEnvironmentSetupProgressEvent, "directoryKey">) => void;
+  /** A worktree or provider step; setup steps follow `setupProgress`. */
+  stage: (id: ThreadStartupStageId, change?: ThreadStartupStageChange) => void;
   land(threadId: string, failure?: CodexEnvironmentStartupFailure): Promise<void>;
 };
 
@@ -1120,9 +1134,14 @@ export type RegistryThreadListParams = {
   limit?: number;
   maxPages?: number;
   skipArchivedMetadataRefresh?: boolean;
+  /** A shared index may acquire a display reader after this listing starts. */
+  archiveDisplay?: ArchiveDisplayDemand;
+  /** Use archived metadata already in memory and leave refresh scheduling to display readers. */
+  cacheOnlyArchivedMetadata?: boolean;
 };
 
 export type StartupProviderThreadRefresh = Readonly<{
+  deferredCodexArchiveMetadata?: true;
   backends: readonly AppServerBackendKind[];
   threads: readonly AppServerThreadSummary[];
 }>;
@@ -1134,9 +1153,24 @@ export type McpGatewayConversationConsent = {
   approved: boolean;
 };
 
+export type ArchivedMetadataObservation = {
+  cleanupGeneration: number;
+  scheduledGeneration?: number;
+  /** Recheck admitted displays only if this listing changes its own membership fence. */
+  pendingMembership?: Map<ThreadListCacheState, () => void>;
+};
+
 export type ThreadListCacheState = {
   archived: boolean;
+  forceRefresh?: boolean;
   backend?: AppServerBackendKind;
+  /** An aggregate cache entry forwards display demand to its nested Codex observation. */
+  codexArchiveDisplay?: ArchiveDisplayDemand;
+  /** Startup can publish a successful active read even if worker discovery was incomplete. */
+  deferredArchiveMetadata?: "startup" | "cache-only";
+  waitingForArchiveDisplay?: boolean;
+  /** Settles at the active provider read, ahead of worker and overlay discovery. */
+  archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;
@@ -1164,7 +1198,7 @@ export type ThreadListCacheHit = {
  * needs: how to reach its top-level ancestor, whether that ancestor renders,
  * and how to address it for a pin.
  */
-export type CreatedThreadVisibilityRow = {
+export type CreatedThreadVisibilityRow = Pick<NavigationThreadSummary, "settledAt" | "snoozedUntil"> & {
   backend: AppServerBackendKind;
   /** Absent once the walk reaches a row this directory renders top-level. */
   parentKey?: string;
@@ -1202,13 +1236,22 @@ export type MessagingArchiveCleanupStore = Pick<
   | "findActiveBindingsForBackend"
   | "findActiveBindingsForThread"
   | "revokeBinding"
->;
+> & Partial<Pick<MessagingStoreLike, "deletePendingIntentsForThreads" | "findActiveBindings">>;
 
 export type MessagingArchiveCleaner = {
   requestBindingRevokeAllForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
-    origin: "thread-archive";
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
+  }): Promise<{
+    notifiedCount: number;
+    revokedCount: number;
+  }>;
+  requestBindingRevokeAllForThreads?(params: {
+    threads: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>;
+    origin: "thread-archive" | "thread-settle";
+    federationTarget?: FederationTarget;
   }): Promise<{
     notifiedCount: number;
     revokedCount: number;

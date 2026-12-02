@@ -100,7 +100,7 @@ describe("buildInstanceClusters", () => {
       ],
     });
     expect(clusters).toHaveLength(1);
-    expect(clusters[0].label).toBe("Workspaces");
+    expect(clusters[0].label).toBe("Scratch");
     expect(clusters[0].threads).toHaveLength(3);
   });
 

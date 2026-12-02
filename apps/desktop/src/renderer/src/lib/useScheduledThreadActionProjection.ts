@@ -424,6 +424,7 @@ function projectionFromAction(action: ScheduledThreadAction, target: FederationT
             ?? "The turn ended before this steering message could be delivered.",
         }
       : {}),
+    model: action.turn?.model ?? action.review?.model,
     input: action.turn?.input,
     text: action.review?.draftText ?? action.displayText,
     imageAttachments: action.imageAttachments ?? [],

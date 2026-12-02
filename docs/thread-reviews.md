@@ -178,8 +178,19 @@ calling `record_review` with its source key explicitly enrolls it again,
 preserving its finding ids and outcomes. No historical finding is declared
 fixed or declined by this correction.
 
-Structured reviews with no findings are handled immediately. Unstructured
-output that cannot be parsed remains open for explicit inspection and handling.
+A valid structured report with an empty findings array is handled immediately.
+When JSON parsing or finding validation fails, PwrAgent reads individually
+delimited findings from the original text and validates each one. A **Partial
+review** lists the verified findings for action and keeps the overall verdict
+inconclusive. If only a location is damaged, the transcript preserves the
+finding's title and body with **Invalid line location**. If a string or item
+boundary becomes ambiguous, recovery stops there. A report with no recoverable
+evidence shows **Review failed** and creates no queue card.
+On replay, the full artifact can repair an untouched empty automatic card from
+an older build. The repair takes one commit (about 8 KB of WAL in the measured
+example, or 0.82 MB for 100 repairs in a day). Subsequent reads reuse the
+recovered finding IDs without writing.
+Plain-text reviews remain available for inspection and handling.
 Archiving a thread dismisses its open reviews with a recorded system reason.
 
 The renderer's `ThreadTodosPanel` accepts a `ThreadTodoFilter` through its

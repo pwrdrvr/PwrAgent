@@ -4,7 +4,7 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadFileDiff,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { acpDiffContentIsWholeFile } from "../acp/acp-file-edit";
+import { acpDiffContentIsWholeFile } from "../acp/acp-file-diff-window";
 import {
   AcpSessionReplayNormalizer,
   acpSessionReplayNormalizerOptions,

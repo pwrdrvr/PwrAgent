@@ -37,7 +37,9 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import type { AntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
 import {
+  normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
+  type ProviderAutomationGlobalDefaultMode,
   type ProviderAutomationPolicyMode,
   type ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
@@ -120,6 +122,7 @@ export type SecretPresence = Readonly<{
 }>;
 
 export type ConfigDomainMap = Readonly<{
+  apiKeys: ConfigSection<"apiKeys">;
   general: NormalizedGeneralConfig;
   onboarding: NormalizedOnboardingConfig;
   experimental: ConfigSection<"experimental">;
@@ -138,6 +141,7 @@ export type ConfigDomainMap = Readonly<{
 }>;
 
 export const CONFIG_DOMAIN_KEYS = [
+  "apiKeys",
   "general",
   "onboarding",
   "experimental",
@@ -233,7 +237,7 @@ export function normalizeConfigDomains(params: {
                 // Ordinary model lists and rates do not change a launch. An
                 // isolated compatibility runtime also owns its model catalog.
                 codexModelProviders: config.models?.codex?.providers?.map(
-                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}`
+                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}\u0000${entry.apiKeyId ?? ""}`
                     + (entry.compatibility || entry.toolDiscovery || entry.modelMetadata?.length ? `\u0000${JSON.stringify({
                         compatibility: entry.compatibility,
                         toolDiscovery: entry.toolDiscovery,
@@ -276,6 +280,7 @@ export function normalizeConfigDomains(params: {
   ) as Record<ProviderId, ProviderProjection>;
 
   return deepFreeze({
+    apiKeys: config.apiKeys ?? {},
     general: {
       appearance: {
         theme:
@@ -360,6 +365,14 @@ export function providerDependencyFingerprint(params: {
       schemaVersion: CONFIG_STORE_DURABLE_SCHEMA_VERSION,
     }))
     .digest("hex");
+}
+
+export function resolveProviderAutomationGlobalDefault(
+  models: ConfigDomainMap["models"],
+): ProviderAutomationGlobalDefaultMode {
+  return normalizeProviderAutomationGlobalDefault(
+    models.providerAutomationDefault,
+  );
 }
 
 export function resolveProviderAutomationPolicies(

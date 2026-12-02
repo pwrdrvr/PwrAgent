@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
-import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { measureSqliteWrites, resetSqliteWriteMetrics, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, openFreshStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
@@ -79,6 +80,108 @@ it.each([
       writes,
     });
   } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+function writtenPages(wal: Buffer): number[] {
+  const result: number[] = [];
+  if (wal.length >= 32) {
+    const frameSize = wal.readUInt32BE(8) + 24;
+    for (let offset = 32; offset + frameSize <= wal.length; offset += frameSize) {
+      result.push(wal.readUInt32BE(offset));
+    }
+  }
+  return result;
+}
+
+it("persists changing live usage without rewriting stable turn or identity pages", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const fixture = createTempStateDb("stable-usage-wal-");
+  const state = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(state);
+  const db = state.raw;
+  const initial = usageLine(0, 0, false, true);
+  const next = usageLine(0, 1, false, true);
+  const identity = { backend: "codex", threadId: next.threadId } as const;
+  const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+  try {
+    db.pragma("wal_autocheckpoint=0");
+    await store.upsertThreadUsageLines({ lines: [initial] });
+    const stable = new Set((db.prepare(
+      "SELECT pageno FROM dbstat WHERE name IN ('thread_usage_turns', 'idx_thread_usage_lines_identity', 'idx_thread_usage_lines_thread')",
+    ).all() as Array<{ pageno: number }>).map(({ pageno }) => pageno));
+    expect(stable.size).toBeGreaterThan(0);
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+
+    clock.mockReturnValue(epoch + 1_000);
+    const { writes } = await measureSqliteWrites(() => store.upsertThreadUsageLines({ lines: [next] }));
+    const touched = writtenPages(readFileSync(fixture.dbPath + "-wal"));
+    expect(touched.length).toBeGreaterThan(0);
+    expect(touched.filter((page) => stable.has(page))).toEqual([]);
+    expect(await store.readThreadPricing(identity))
+      .toMatchObject({ lines: [{ totalTokens: next.totalTokens, totalCostMicros: next.totalCostMicros }] });
+    expectSqliteWriteBudget({ scenario: "stable-live-usage-change", note: "One changing live snapshot after seeding the turn. Stable turn and usage identity pages are untouched.", writes });
+
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+    clock.mockReturnValue(epoch + 2_000);
+    const { writes: repeated } = await measureSqliteWrites(() => store.upsertThreadUsageLines({ lines: [next] }));
+    expect(writtenPages(readFileSync(fixture.dbPath + "-wal"))).toEqual([]);
+    expectSqliteWriteBudget({ scenario: "stable-live-usage-repeat", note: "Identical live usage snapshot in a later flush. No WAL frames.", writes: repeated });
+
+    clock.mockReturnValue(epoch + 3_000);
+    await store.upsertThreadUsageLines({ lines: [{ ...next, startedAt: epoch - 10, peakContextTokens: 300, modelContextWindow: 1_000 }] });
+    const enriched = await store.readThreadPricing(identity);
+    expect(enriched.lines[0]).toMatchObject({ startedAt: epoch - 10, peakContextTokens: 300, modelContextWindow: 1_000 });
+  } finally {
+    clock.mockRestore();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
+    vi.unstubAllEnvs();
+  }
+});
+
+it("keeps a metadata-only usage refresh visible to a second connection's startup repair", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const fixture = createTempStateDb("usage-startup-peer-freshness-");
+  const state = openFreshStateDb(fixture.dbPath);
+  const peer = openFreshStateDb(fixture.dbPath);
+  const store = new SqliteOverlayStore(state);
+  const peerStore = new SqliteOverlayStore(peer);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(epoch);
+  const initial = usageLine(0, 0, false, true);
+  const observed = { ...initial, peakContextTokens: 300 };
+  const lastWriteBefore = epoch + 1_000;
+  try {
+    await store.upsertThreadUsageLines({ lines: [initial] });
+    state.raw.pragma("wal_autocheckpoint=0");
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    resetSqliteWriteMetrics();
+    clock.mockReturnValue(lastWriteBefore);
+    const { writes } = await measureSqliteWrites(() =>
+      store.upsertThreadUsageLines({ lines: [observed] }));
+    expectSqliteWriteBudget({
+      scenario: "stable-live-usage-metadata-change",
+      note: "A new peak context observation refreshes the turn and the live usage timestamp in the same transaction.",
+      writes,
+    });
+
+    state.raw.pragma("wal_checkpoint(TRUNCATE)");
+    clock.mockReturnValue(lastWriteBefore + 1);
+    await store.upsertThreadUsageLines({ lines: [observed] });
+    expect(writtenPages(readFileSync(fixture.dbPath + "-wal"))).toEqual([]);
+
+    expect(await peerStore.repairUnfinishedThreadUsageTurns({ lastWriteBefore, limit: 10 }))
+      .toEqual({ repaired: 0, remaining: false, datedByFirstWrite: 0 });
+    expect(await peerStore.repairUnfinishedThreadUsageTurns({ lastWriteBefore: lastWriteBefore + 1, limit: 10 }))
+      .toEqual({ repaired: 1, remaining: false, datedByFirstWrite: 0 });
+  } finally {
+    clock.mockRestore();
+    peer.close();
+    state.close();
+    removeTempStateDbDir(fixture.tempDir);
     vi.unstubAllEnvs();
   }
 });

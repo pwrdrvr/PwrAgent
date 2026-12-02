@@ -758,6 +758,204 @@ describe("operator delivery", () => {
   });
 });
 
+describe("supervising a local investigation", () => {
+  const parent = { backend: "codex", threadId: "dependencies" } as const;
+  const child = condition("foundation", "marked_done");
+  const terminal = condition("foundation", "pr_terminal");
+  const plan = "Read the child report and check which native measurements are still outstanding.";
+  const register = (agent: ThreadDependencyCoordinator) => create(agent, [child, terminal], { mode: "any", continuation: plan });
+  const report = (agent: ThreadDependencyCoordinator, dependencyId: string) =>
+    agent.manage({ ...parent, action: "mark_done", dependencyId, conditionIndex: 0, note: "Investigation complete" });
+  const observe = (...prs: PrSummary[]) => { snapshots.get(child.threadId)!.prs = prs.map((pr) => ({ pr, fetchedAt: now })); };
+
+  // The first observed completion or bound PR ending yields exactly one reassessment.
+  // Run both admission orders, with redelivery after reopening the coordinator.
+  it.each(["merged", "closed", "report"] as const)("wakes once when %s wins", async (winner) => {
+    const agent = coordinator();
+    const { dependencies: [wait] } = await register(agent);
+    expect(wait?.status).toBe("waiting");
+    if (winner === "report") await report(agent, wait!.id); // A report needs no PR.
+    const lifecycleState = winner === "closed" ? "closed" : "merged";
+    observe(pr({ lifecycleState, state: lifecycleState }));
+    const terminalEvent = agent.handleThreadEvent(child);
+    const lateReport = report(agent, wait!.id);
+    if (winner === "report") await lateReport;
+    else await expect(lateReport).rejects.toThrow("report was not recorded");
+    await terminalEvent;
+    const restarted = coordinator();
+    await restarted.handlePrEvent(pr().url);
+    await restarted.reconcile();
+    if (winner === "report") await report(restarted, wait!.id);
+    else await expect(report(restarted, wait!.id)).rejects.toThrow("report was not recorded");
+    expect(submit).toHaveBeenCalledTimes(1);
+    const item = store.get(parent.backend, parent.threadId, wait!.id)!;
+    const signal = item.evidence.filter((entry) => entry.state === "satisfied");
+    expect(signal).toHaveLength(1);
+    expect(signal[0]).toMatchObject(winner === "report"
+      ? { condition: child, reason: "Investigation complete" }
+      : { condition: terminal, prUrl: pr().url, headSha: "head-one",
+        reason: winner === "merged" ? "PR merged" : "PR closed without merging" });
+    const prompt = buildDependencyPrompt(item);
+    expect(prompt).toContain(signal[0]!.reason);
+    expect(prompt).toContain(plan);
+  });
+
+  it("waits through ambiguous attachments, binds once, and leaves a separate sign-off holding its merge", async () => {
+    const agent = coordinator();
+    const other = pr({ number: 2, url: "https://github.com/example/fixture/pull/2", state: "closed", lifecycleState: "closed" });
+    const { dependencies: [hold] } = await create(agent, [child], { holdMerge: true });
+    const { dependencies } = await register(agent);
+    const wait = dependencies.find((item) => item.mode === "any")!;
+    observe(pr(), other);
+    await agent.handleThreadEvent(child);
+    expect(store.get(parent.backend, parent.threadId, wait.id)?.evidence[1]?.reason).toContain("multiple PRs");
+    observe(pr());
+    await agent.handleThreadEvent(child);
+    const childSnapshot = snapshots.get(child.threadId)!;
+    snapshots.delete(child.threadId);
+    await agent.handlePrEvent(pr().url);
+    snapshots.set(child.threadId, childSnapshot);
+    observe(other);
+    await agent.handlePrEvent(other.url);
+    await agent.handleThreadEvent(child);
+    expect(submit).not.toHaveBeenCalled();
+    observe(other, pr({ state: "merged", lifecycleState: "merged" }));
+    await agent.handlePrEvent(pr().url);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, hold!.id)).toMatchObject({ status: "waiting", holdMerge: true });
+  });
+
+  it("uses an observed closure only for an attached PR, even when a wait names its URL", async () => {
+    observe(pr());
+    const other = pr({ number: 2, url: "https://github.com/example/fixture/pull/2", lifecycleState: "closed" });
+    const agent = coordinator();
+    const { dependencies: [wait] } = await create(agent, [child, { ...terminal, prUrl: other.url }], { mode: "any" });
+    await agent.handleTerminalPrObservations(new Map([[other.url, { pr: other, fetchedAt: now }]]));
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.status).toBe("waiting");
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("admits a single turn when another owner observes the merge during report publication", async () => {
+    const savedReport = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const reportingOwner = coordinator(store, async (item) => {
+      if (item.status === "waiting" && item.evidence[0]?.state === "satisfied") {
+        savedReport.resolve();
+        await resume.promise;
+      }
+    });
+    observe(pr());
+    const { dependencies: [wait] } = await register(reportingOwner);
+    const reporting = report(reportingOwner, wait!.id);
+    await savedReport.promise;
+    try {
+      observe(pr({ state: "merged", lifecycleState: "merged" }));
+      await coordinator().handlePrEvent(pr().url);
+    } finally {
+      resume.resolve();
+      await reporting;
+    }
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.status).toBe("delivered");
+  });
+
+  it("matches the first eligible signal across attachment changes, dispatch holds and restarts", async () => {
+    const commands = fc.array(fc.constantFrom("attach", "ambiguous", "detach", "merge", "close", "closeReopen", "report", "hold", "release", "restart"),
+      { minLength: 2, maxLength: 20, size: "max" });
+    let run = 0;
+    await fc.assert(fc.asyncProperty(commands, async (operations) => {
+      const threadId = `supervisor-${++run}`;
+      const wake = vi.fn<CoordinatorOptions["submit"]>().mockResolvedValue({ status: "started", turnId: "wake" });
+      let allowed = true;
+      const owner = () => coordinator(store, undefined, { submit: wake, canDispatch: () => allowed });
+      let agent = owner();
+      observe();
+      snapshots.set(threadId, { turns: [], prs: [] });
+      const { dependencies: [wait] } = await create(agent, [child, terminal], { mode: "any", threadId });
+      let bound = false;
+      let ready = false;
+      let delivered = false;
+      let reported = false;
+      const unrelated = pr({ url: "https://github.com/example/fixture/pull/2", number: 2, lifecycleState: "merged" });
+      for (const op of operations) {
+        if (op === "report") {
+          const result = agent.manage({ ...parent, threadId, action: "mark_done", dependencyId: wait!.id });
+          if (delivered && !reported) await expect(result).rejects.toThrow("report was not recorded");
+          else {
+            await result;
+            reported = true;
+            ready = true;
+          }
+        } else if (op === "restart") {
+          agent = owner();
+          await agent.reconcile();
+        } else {
+          if (op === "hold") allowed = false;
+          if (op === "release") allowed = true;
+          if (op === "detach") observe();
+          if (op === "attach") { bound = true; observe(pr()); }
+          if (op === "ambiguous") observe(pr(), unrelated);
+          if (op === "closeReopen") {
+            const closed = pr({ state: "closed", lifecycleState: "closed" });
+            const captured = agent.handleTerminalPrObservations(new Map([[closed.url, { pr: closed, fetchedAt: now }]]));
+            observe(pr(), unrelated);
+            ready ||= bound;
+            await captured;
+          }
+          if (op === "merge" || op === "close") {
+            const state = op === "merge" ? "merged" : "closed";
+            // Before binding, these two candidates are ambiguous. Once bound,
+            // only the original PR's lifecycle can release the wait.
+            observe(pr({ state, lifecycleState: state }), unrelated);
+            ready ||= bound;
+          }
+          await agent.handleThreadEvent(child);
+        }
+        delivered ||= ready && allowed;
+        expect(wake).toHaveBeenCalledTimes(delivered ? 1 : 0);
+      }
+      if (!delivered) store.cancel("codex", threadId, wait!.id, now);
+    }), { numRuns: 5 });
+  });
+
+  it("delivers a report note submitted after PR closure while admission is held", async () => {
+    let allowed = false;
+    const agent = coordinator(store, undefined, { canDispatch: () => allowed });
+    observe(pr());
+    const { dependencies: [wait] } = await register(agent);
+    observe(pr({ lifecycleState: "closed" }));
+    await agent.handlePrEvent(pr().url);
+    const { writes } = await measureSqliteWrites(async () => {
+      await report(agent, wait!.id);
+      await report(agent, wait!.id);
+    });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-held-report", writes,
+      note: "Save one report received before admission; replaying the same note writes nothing." });
+    allowed = true;
+    await agent.handleThreadEvent(child);
+    expect(submit).toHaveBeenCalledTimes(1);
+    const input = (submit.mock.calls[0]![0] as unknown as { input: { text: string }[] }).input[0]!.text;
+    expect(input).toContain("Investigation complete");
+    expect(input).toContain("PR closed without merging");
+    await expect(agent.manage({ ...parent, action: "mark_done", dependencyId: wait!.id, note: "A different note" })).rejects.toThrow();
+  });
+
+  it("remembers a close while delivery is held even if the PR reopens", async () => {
+    let allowed = false;
+    const agent = coordinator(store, undefined, { canDispatch: () => allowed });
+    observe(pr());
+    const { dependencies: [wait] } = await register(agent);
+    observe(pr({ state: "closed", lifecycleState: "closed" }));
+    await agent.handlePrEvent(pr().url);
+    expect(submit).not.toHaveBeenCalled();
+    observe(pr());
+    allowed = true;
+    await agent.handlePrEvent(pr().url);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(store.get(parent.backend, parent.threadId, wait!.id)?.evidence[1]?.reason).toBe("PR closed without merging");
+  });
+});
+
 describe("marked-done prerequisites", () => {
   const peerThread = (threadId: string): ThreadDependencyCondition => ({
     backend: "codex", threadId, when: "marked_done", target: { scope: "remote", instanceId: "windows-lab" },

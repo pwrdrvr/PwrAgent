@@ -230,9 +230,15 @@ function renderEntry(params: {
   ) : entry.type === "reasoning" ? (
     <TranscriptReasoning
       key={entry.id}
+      applications={params.applications}
       desktopApi={params.desktopApi}
       entry={entry}
+      expanded={params.expandedActivityIds?.has(entry.id)}
+      fileViewerContext={params.fileViewerContext}
       instanceId={params.threadLinkSource?.instanceId}
+      onExpandedChange={params.onActivityExpandedChange}
+      skills={params.skills}
+      threadLinkSource={params.threadLinkSource}
     />
   ) : entry.type === "review" ? (
     <TranscriptReview

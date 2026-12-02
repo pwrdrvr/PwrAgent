@@ -7,8 +7,8 @@ import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-ser
 import {
   ACP_DIFF_WINDOW_START_LINE_META_KEY,
   compactAcpWholeFileDiffContent,
-  readAcpFileEdit,
-} from "../acp/acp-file-edit";
+} from "../acp/acp-file-diff-window";
+import { readAcpFileEdit } from "../acp/acp-file-edit";
 import { ACP_ROLLOUT_READ_CHUNK_BYTES, AcpRolloutStore } from "../acp/acp-rollout-store";
 import {
   AcpSessionReplayNormalizer,

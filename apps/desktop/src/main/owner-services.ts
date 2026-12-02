@@ -45,6 +45,7 @@ import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, disposeDesktopAutomationService } from "./automations/desktop-automation-service";
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
+import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-recovery-controller";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
@@ -54,6 +55,7 @@ import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
 import { resetSharedCommandDiscovery } from "./settings/command-discovery";
+import { closeForgeHostDiscovery, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
 import { disposeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { disposeDesktopFederationRuntime, getExistingDesktopFederationRuntime } from "./federation/federation-runtime";
 import { disposeRuntimeMessagingLeaseCoordinator, getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
@@ -190,7 +192,9 @@ function invalidateNavigationEvent(event: AgentEvent): void {
     return;
   }
   appServerService.invalidateThreadPendingWakes(event);
-  getDesktopNavigationQueryStore().observeAttentionEvent(event);
+  const store = getDesktopNavigationQueryStore();
+  store.observeAttentionEvent(event);
+  store.observePrEligibilityEvent(event);
   if (event.notification.method === "federation/eventStream/changed" && event.notification.params.navigationContinuous) return;
   if (!navigationQueryEventRequiresRefresh(event.notification.method)) return;
   const params = event.notification.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string } } | undefined;
@@ -437,7 +441,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       {
         name: "settings-discovery",
         timeoutMs: APP_SERVER_SHUTDOWN_TIMEOUT_MS,
-        run: closeDesktopSettingsCommandDiscovery,
+        run: closeOwnerCommandDiscovery,
       },
       {
         name: "app-server",
@@ -462,7 +466,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const bootMode = options.bootMode;
   const state = initializeDesktopState(bootMode);
   options.onStateInitialized?.(state);
-  const leaseManager = initializeRuntimeLeaseManager({ exitedInstanceIds: host.runtimePolicy?.exitedRuntimeInstanceIds });
+  // The startup maintenance worker serializes rollout replacement with this
+  // registration before the ACP registry can accept work for the profile.
+  const leaseManager = initializeRuntimeLeaseManager({
+    exitedInstanceIds: host.runtimePolicy?.exitedRuntimeInstanceIds,
+    recordInstance: bootMode === "active-profile",
+  });
   if (host.runtimePolicy?.exclusiveProfileOwner) {
     for (const kind of ["federation", "messaging"] as const) {
       const result = leaseManager.acquire(kind, "thread_owner");
@@ -1609,6 +1618,8 @@ wireOwnerRendererEvents();
   getDesktopBackendRegistry().setMessagingArchiveCleaner({
     requestBindingRevokeAllForThread: (request) =>
       messagingRuntime.requestBindingRevokeAllForThread(request),
+    requestBindingRevokeAllForThreads: (request) =>
+      messagingRuntime.requestBindingRevokeAllForThreads(request),
   });
   getDesktopBackendRegistry().setMessagingAgentToolService(messagingRuntime);
   if (bootMode === "active-profile") registry.setMessagingWorkingUpdatesSettings(settings);
@@ -1654,6 +1665,20 @@ wireOwnerRendererEvents();
     registry.setThreadAutoCompactionReader(undefined);
     autoCompaction.dispose();
   });
+  const turnRecovery = createRegistryTurnRecoveryController({
+    registry,
+    resolveSettings: () => getDesktopSettingsService().resolveTurnRecoverySettings(),
+    log: mainLog,
+  });
+  registry.setThreadTurnRecoveryReader((backend, threadId) => turnRecovery.readStatus(backend, threadId));
+  registry.setThreadTurnRecoveryController((request) => turnRecovery.control(request));
+  registry.setThreadTurnRecoveryOperatorActivityHook((identity) => turnRecovery.observeOperatorActivity(identity));
+  ownerSubscriptions.add(() => {
+    registry.setThreadTurnRecoveryReader(undefined);
+    registry.setThreadTurnRecoveryController(undefined);
+    registry.setThreadTurnRecoveryOperatorActivityHook(undefined);
+    turnRecovery.dispose();
+  });
   const queues = startOwnerQueues(federationRuntime, {
     registry,
     readDefaultMergeMethod: () => settings.resolveDefaultMergeMethod(),
@@ -1693,6 +1718,8 @@ wireOwnerRendererEvents();
   scheduledActions.start();
   // Compacts threads past their model's auto-compaction threshold.
   autoCompaction.start();
+  // Schedules opt-in rate-limit continuations and bounded transient-error retries.
+  turnRecovery.start();
   // Windows read the status once at load; this tells them when another
   // instance on the profile takes or hands back scheduled automations.
   ownerSubscriptions.add(automations.onSchedulingStatusChanged((status) => {
@@ -1841,6 +1868,9 @@ wireOwnerRendererEvents();
         // Cloudflare ingress switch leaves other peer sessions intact.
         await applyFederationConfigPatch(getDesktopFederationRuntime(), patch.federation);
       }
+      if (patch.general?.turnRecovery !== undefined) {
+        turnRecovery.observeSettingsChanged(patch.general.turnRecovery);
+      }
       if (patch.general?.mcpGatewayEnabled === false) {
         // The switch forbids new bridges on its own, but a session opened
         // while it was on stays authorized until something ends it.
@@ -1966,8 +1996,16 @@ export function releaseOwnerFederationLeaseSync(): void {
   runtimeFederationLeaseCoordinator?.shutdownSync();
 }
 
+async function closeOwnerCommandDiscovery(): Promise<void> {
+  const outcomes = await Promise.allSettled([closeDesktopSettingsCommandDiscovery(), closeForgeHostDiscovery()]);
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") throw outcome.reason;
+  }
+}
+
 export function prepareOwnerShutdown(): void {
   ownerShutdownStarted = true;
+  appServerService?.preparePrPollingShutdown();
   for (const unsubscribe of ownerSubscriptions) unsubscribe();
   ownerSubscriptions.clear();
   try { getExistingDesktopBackendRegistry()?.checkpointArchiveCleanupsForQuit(); }
@@ -1976,7 +2014,10 @@ export function prepareOwnerShutdown(): void {
   getExistingDesktopFederationRuntime()?.shutdown.exiting();
   getExistingRuntimeMessagingLeaseCoordinator()?.stopRecovery();
   getExistingRuntimeFederationLeaseCoordinator()?.stopRecovery();
-  void closeDesktopSettingsCommandDiscovery();
+  void closeOwnerCommandDiscovery().catch((error: unknown) => {
+    // The discovery phase may be skipped if earlier phases use the budget.
+    mainLog.warn("owner command discovery cleanup failed", { error: error instanceof Error ? error.message : String(error) });
+  });
 }
 
 export function disposeOwnerServicesSync(options: { releaseFederationLease?: boolean } = {}): void {
@@ -2023,7 +2064,7 @@ export async function disposeOwnerServices(source: string, remainingTimeoutMs?: 
         await disposeUnstartedHost?.();
         await disposeDesktopMessagingRuntime();
         await disposeDesktopFederationRuntime();
-        await closeDesktopSettingsCommandDiscovery();
+        await closeOwnerCommandDiscovery();
       }
     } finally {
       // The registry has published its buffered pricing on the clean path.
@@ -2065,6 +2106,7 @@ export async function disposeOwnerServicesForBootstrapGraduation(): Promise<void
     resetDesktopNavigationQueryPool();
     resetDesktopNavigationQueryStore();
     await resetSharedCommandDiscovery().catch(() => undefined);
+    resetForgeHostDiscovery();
     disposeAppState();
     ownerStartup = undefined;
     mainProcessShutdownPromise = undefined;

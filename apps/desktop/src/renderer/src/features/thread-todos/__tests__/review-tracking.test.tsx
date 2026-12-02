@@ -66,6 +66,21 @@ describe("review status controls", () => {
     await screen.findByText("Handled");
   });
 
+  it("addresses the surviving finding by its stored identity after an upgrade", async () => {
+    const good = entry.output!.findings[0]!;
+    const damaged = { ...good, code_location: { ...good.code_location, line_range: { start: 0, end: 2 } } };
+    const old = { ...review, items: [damaged, good].map((finding, i) => ({
+      ...review.items[0]!, id: `stored-${i}`, title: finding.title, body: finding.body, codeLocation: finding.code_location,
+    })) };
+    const api = installApi(old, old);
+    render(<TranscriptReview entry={{ ...entry, output: undefined,
+      review: JSON.stringify({ ...entry.output, findings: [damaged, good] }),
+    }} parentThreadId="owner" />);
+    const button = await screen.findByRole("button", { name: "Mark addressed: Abort pending exports" });
+    await act(async () => { fireEvent.click(button); });
+    expect(api.updateThreadReview).toHaveBeenCalledWith({ id: "review", itemId: "stored-1", status: "addressed" });
+  });
+
   it("offers tracking controls for a native result replayed before its turn ends", async () => {
     const api = installApi(review);
     // Codex can publish the result before its enclosing turn finishes.
@@ -199,10 +214,11 @@ describe("review status controls", () => {
     expect(screen.getByText("Settled by the agent · Replaced by the queue rewrite.")).toBeVisible();
   });
 
-  it("renders what a finding says from the transcript and reads only its state from the record", async () => {
+  it("renders the transcript finding without item actions when stored evidence identifies a different finding", async () => {
     installApi(review, { ...review, items: [{ ...review.items[0]!, title: "Stored excerpt…", body: "Stored body" }] });
     render(<TranscriptReview entry={entry} parentThreadId="owner" />);
-    await screen.findByRole("button", { name: "Mark addressed: Abort pending exports" });
+    await screen.findByRole("button", { name: "Dismiss review" });
+    expect(screen.queryByRole("button", { name: "Mark addressed: Abort pending exports" })).not.toBeInTheDocument();
     expect(screen.getByText("Stop the export when its owner closes.")).toBeVisible();
     expect(screen.queryByText("Stored excerpt…")).not.toBeInTheDocument();
     expect(screen.queryByText("Stored body")).not.toBeInTheDocument();

@@ -66,6 +66,9 @@ updates:
         update-types:
           - "version-update:semver-major"
     groups:
+      npm-tar-security:
+        applies-to: security-updates
+        patterns: ["tar"]
       agent-kit:
         patterns:
           - "@pwrdrvr/agent-*"

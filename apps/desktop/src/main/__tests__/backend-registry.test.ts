@@ -6251,7 +6251,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("auto-pins a new child whose parent this directory does not render", async () => {
+  it.each([true, false])("auto-pins a new child whose parent this directory does not render (saved fold: %s)", async (collapsed) => {
     const directoryPath = expectedDir(
       path.join(os.tmpdir(), "pwragent-auto-pin-foreign-parent-project"),
     );
@@ -6301,6 +6301,7 @@ describe("DesktopBackendRegistry", () => {
       directoryKey,
       directoryPath,
       registry,
+      collapsed,
     });
     const events: AgentEvent[] = [];
     registry.onEvent((event) => {
@@ -7426,7 +7427,7 @@ describe("DesktopBackendRegistry", () => {
       mcpConnectionIds: [PWRSNAP_MCP_CONNECTION_ID],
     });
 
-    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex");
+    expect(registerBridge).toHaveBeenCalledWith("pwrsnap", undefined, undefined, "codex", true);
     expect(bindThread).toHaveBeenCalledWith("thread-1");
     const mcpServers = (
       codexClient.lastStartThreadParams!.config as {
@@ -8722,8 +8723,8 @@ describe("DesktopBackendRegistry", () => {
 
     expect(codexClient.listModelsCallCount).toBe(2);
     expect(response.backends[0]?.launchpadOptions?.models?.[0]).toMatchObject({
-      id: "gpt-6-astra",
-      label: "GPT-6-Astra",
+      id: "gpt-6.2-astra",
+      label: "GPT-6.2-Astra",
     });
     expect(codexClient.lastStartThreadParams?.model).toBe("gpt-5.4");
 

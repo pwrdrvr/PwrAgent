@@ -10,6 +10,7 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import { getDesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
@@ -26,6 +27,7 @@ import { formatRelativeTime } from "./thread-time";
 
 export type ArchiveSettledDirectory = {
   key: string;
+  kind?: string;
   label: string;
 };
 
@@ -373,7 +375,14 @@ export function useSidebarArchiveSettled(onBeforeOpen: () => void): SidebarArchi
     }
     onBeforeOpen();
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setMenu({ directory: { key: directory.key, label: directory.label }, requestedPosition });
+    setMenu({
+      directory: {
+        key: directory.key,
+        ...(directory.kind !== undefined ? { kind: directory.kind } : {}),
+        label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+      },
+      requestedPosition,
+    });
   };
 
   const selectOption = (option: ArchiveSettledAgeOption): void => {

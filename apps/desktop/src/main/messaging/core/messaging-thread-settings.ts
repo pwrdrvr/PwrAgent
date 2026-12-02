@@ -19,14 +19,22 @@ import type {
 import { MESSAGING_CALLBACK_HANDLE_TTL_MS } from "@pwragent/messaging-interface";
 import type {
   MessagingBindingRecord, MessagingCapabilityProfile, MessagingConfirmationIntent, MessagingDeliveryResult,
-  MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingPendingIntentRecord, MessagingSurfaceIntent,
+  MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingJsonValue, MessagingPendingIntentRecord,
+  MessagingSurfaceIntent, MessagingSurfaceRef,
 } from "@pwragent/messaging-interface";
+import { formatModelOptionLabel } from "@pwragent/shared/codex-model-providers";
+import {
+  formatUnavailableModelRecoveryPrompt,
+  parseUnavailableModelError,
+} from "@pwragent/shared/unavailable-model";
+import { isAcceptedDeliveryOutcome } from "./messaging-reply-receipts";
 import type { MessagingAccessControl } from "./messaging-access-control";
 import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
 import {
   applyProviderAccessAcpOptionToRuntime,
   resolveProviderAccessControl,
 } from "@pwragent/shared/provider-access-mode";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { acpBackendDeclaresExecutionMode, buildMessagingAcpRuntimeModeSummary } from "./messaging-acp-runtime.js";
 import type { MessagingBackendBridge } from "./messaging-adapter";
 import { federationTargetForBinding, type MessagingDeliveryGuard } from "./messaging-backend-event-helpers";
@@ -43,6 +51,7 @@ import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.
 import {
   buildStatusAcpRuntimeModePickerIntent, buildStatusModelPickerIntent, buildStatusPermissionsPickerIntent,
   buildStatusReasoningPickerIntent, buildStatusResponseModePickerIntent, buildStatusToolUpdateModePickerIntent,
+  buildUnavailableModelRecoveryPickerIntent,
   messagingToolUpdateModeChoices, nextMessagingStreamingResponseMode, resolveMessagingStreamingResponseMode,
   resolveMessagingToolUpdateMode,
 } from "./messaging-status-card.js";
@@ -51,8 +60,12 @@ import type { MessagingNavigationContext, MessagingThreadContext } from "./messa
 
 interface MessagingThreadSettingsContext {
   readonly backend: Pick<MessagingBackendBridge, "setThreadModelSettings" | "setThreadExecutionMode" | "setAcpSessionRuntimeOption">;
-  readonly store: Pick<MessagingStoreLike, "getBinding" | "getBrowseSession" | "upsertBrowseSession" | "upsertPendingIntent" | "upsertBinding">;
-  readonly accessControl: Pick<MessagingAccessControl, "deliverFullAccessPolicyError" | "ensureFullAccessEscalationAllowed" | "requirePermission" | "resolveFullAccessControls" | "resolveFullAccessWarning">;
+  readonly store:
+    Pick<MessagingStoreLike, "getBinding" | "getBrowseSession" | "upsertBrowseSession" | "upsertPendingIntent" | "upsertBinding">
+    & Partial<Pick<MessagingStoreLike, "deletePendingIntent">>;
+  readonly accessControl:
+    Pick<MessagingAccessControl, "deliverFullAccessPolicyError" | "ensureFullAccessEscalationAllowed" | "requirePermission" | "resolveFullAccessControls" | "resolveFullAccessWarning">
+    & Partial<Pick<MessagingAccessControl, "actorHasPermission">>;
   readonly bindingService: Pick<MessagingBindingService, "clearActiveBindingSubmodeIntent" | "deliverAndStoreStatusSubmode" | "renderBindingStatus" | "resolveToolUpdateDefaultMode" | "updateBindingPreferences">;
   readonly inboundTurns: Pick<MessagingInboundTurns, "responseModeForConversation">;
   readonly capabilityProfile: MessagingCapabilityProfile;
@@ -110,6 +123,179 @@ export class MessagingThreadSettings {
         currentModelId,
         models,
         menuValue: event.kind === "callback" ? event.value : undefined,
+      }),
+      binding,
+      event,
+    );
+  }
+
+  async presentUnavailableModelPicker(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundEvent,
+    unavailableModel: string,
+    options?: {
+      targetSurface?: MessagingSurfaceRef;
+      menuValue?: MessagingJsonValue;
+    },
+  ): Promise<void> {
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
+    const summary = await this.context.getBackendSummary(
+      binding.backend,
+      federationTargetForBinding(binding),
+    );
+    const providerLabel = summary?.label ?? binding.backend;
+    const canChangeModel =
+      this.context.accessControl.actorHasPermission?.(event, "thread.settings.model") ?? true;
+    if (!canChangeModel) {
+      await this.context.deliver(
+        buildErrorIntent({
+          id: this.context.newIntentId("unavailable-model-read-only"),
+          createdAt: this.context.now(),
+          title: "Model unavailable",
+          body: `${formatUnavailableModelRecoveryPrompt({
+            model: unavailableModel,
+            providerLabel,
+            hasContext: true,
+          })} Ask an operator with model-change permission to switch the thread's model.`,
+          recoverable: true,
+        }),
+        binding,
+        event,
+      );
+      return;
+    }
+    const models = summary?.launchpadOptions?.models ?? [];
+    if (models.length === 0) {
+      await this.context.deliver(
+        buildErrorIntent({
+          id: this.context.newIntentId("unavailable-model-no-choices"),
+          createdAt: this.context.now(),
+          title: "Model unavailable",
+          body: `${formatUnavailableModelRecoveryPrompt({
+            model: unavailableModel,
+            providerLabel,
+            hasContext: true,
+          })} No replacement models were reported; use /status to refresh.`,
+          recoverable: true,
+        }),
+        binding,
+        event,
+      );
+      return;
+    }
+
+    const intent = buildUnavailableModelRecoveryPickerIntent({
+      id: this.context.newIntentId("unavailable-model-picker"),
+      capabilityProfile: this.context.capabilityProfile,
+      binding,
+      createdAt: this.context.now(),
+      models,
+      menuValue: options?.menuValue ?? (event.kind === "callback" ? event.value : undefined),
+      providerLabel,
+      targetSurface: options?.targetSurface ?? (event.kind === "callback" ? event.sourceSurface : undefined),
+      unavailableModel,
+    });
+    const pendingIntent = await this.context.storePendingIntent(intent, binding, event);
+    const result = await this.context.deliver(intent, binding, event).catch(async (error: unknown) => {
+      await this.context.store.deletePendingIntent?.(pendingIntent.id);
+      throw error;
+    });
+    if (!isAcceptedDeliveryOutcome(result.outcome)) {
+      await this.context.store.deletePendingIntent?.(pendingIntent.id);
+      return;
+    }
+    if (result.surface) {
+      await this.context.store.upsertPendingIntent({
+        ...pendingIntent,
+        surface: result.surface,
+      });
+    }
+  }
+
+  async applyUnavailableModelSelection(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    const model = readStringValue(event.value, "model");
+    if (!model) {
+      await this.context.deliverInvalidStatusSelection(event);
+      return;
+    }
+
+    const summary = await this.context.getBackendSummary(
+      binding.backend,
+      federationTargetForBinding(binding),
+    );
+    const models = summary?.launchpadOptions?.models ?? [];
+    const modelOption = findOfferedModelOption(models, model);
+    if (summary && !modelOption) {
+      await this.presentUnavailableModelPicker(binding, event, model, {
+        targetSurface: event.sourceSurface,
+      });
+      return;
+    }
+
+    let settingsResponse: Awaited<ReturnType<NonNullable<MessagingBackendBridge["setThreadModelSettings"]>>> | undefined;
+    try {
+      settingsResponse = await this.context.backend.setThreadModelSettings?.({
+        backend: binding.backend,
+        federationTarget: federationTargetForBinding(binding),
+        threadId: binding.threadId,
+        model,
+        fastMode: binding.preferences?.fastMode,
+        serviceTier: binding.preferences?.serviceTier,
+      });
+    } catch (error) {
+      const unavailable = parseUnavailableModelError(
+        error instanceof Error ? error.message : String(error),
+      );
+      if (unavailable) {
+        await this.presentUnavailableModelPicker(binding, event, unavailable.model, {
+          targetSurface: event.sourceSurface,
+        });
+        return;
+      }
+      throw error;
+    }
+    const updatedBinding = await this.context.bindingService.updateBindingPreferences(binding, {
+      model,
+      ...(settingsResponse ? { reasoningEffort: settingsResponse.reasoningEffort } : {}),
+    });
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, updatedBinding);
+    const label = modelOption ? formatModelOptionLabel(modelOption) : model;
+    await this.context.deliver(
+      buildConfirmationIntent({
+        id: this.context.newIntentId("unavailable-model-updated"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        delivery: event.sourceSurface
+          ? { mode: "update", fallback: "present_new" }
+          : { mode: "present" },
+        targetSurface: event.sourceSurface,
+        title: "Model updated",
+        body: `Switched this thread to ${label}. Send your message again to continue.`,
+      }),
+      updatedBinding,
+      event,
+    );
+  }
+
+  async cancelUnavailableModelRecovery(
+    binding: MessagingBindingRecord,
+    event: MessagingInboundCallbackEvent,
+  ): Promise<void> {
+    await this.context.bindingService.clearActiveBindingSubmodeIntent(event, binding);
+    await this.context.deliver(
+      buildConfirmationIntent({
+        id: this.context.newIntentId("unavailable-model-cancelled"),
+        capabilityProfile: this.context.capabilityProfile,
+        createdAt: this.context.now(),
+        delivery: event.sourceSurface
+          ? { mode: "update", fallback: "present_new" }
+          : { mode: "present" },
+        targetSurface: event.sourceSurface,
+        title: "Model unchanged",
+        body: "Kept the thread's current model. Choose an available model before sending another message.",
       }),
       binding,
       event,
@@ -309,7 +495,7 @@ export class MessagingThreadSettings {
     );
     const navigation = await this.context.readBoundThreadConfiguration(binding);
     const models = summary?.launchpadOptions?.models ?? [];
-    const modelOption = models.find((candidate) => candidate.id === model);
+    const modelOption = findOfferedModelOption(models, model);
     if (summary && !modelOption) {
       await this.context.bindingService.renderBindingStatus(binding, event);
       return;

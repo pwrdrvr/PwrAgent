@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
-import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { AgentEvent, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerNotification,
   AppServerThreadMessageOrigin,
@@ -52,7 +52,9 @@ type Outcome = {
 
 type LogEntry =
   | { kind: "effect"; start: number; effect: "prepare" | "prepared" | "setup" | "set-up" | "provider" | "provided" | "rollback" }
-  | { kind: "pending"; start: number; phase: string; createdThreadId?: string; setupFailure?: string }
+  | { kind: "pending"; start: number; phase: string; createdThreadId?: string; setupFailure?: string; stages?: ThreadStartupStage[] }
+  /** The step a window reading the owner's starts sees running while this work runs. */
+  | { kind: "running"; start: number; effect: "prepare" | "setup" | "provider"; stage: string | undefined }
   | { kind: "snapshot"; start: number; phase: string; starts: string[] }
   | { kind: "progress"; start: number; output: string | undefined }
   | { kind: "parent-set"; threadId: string }
@@ -77,11 +79,16 @@ const startIndexOf = (path: string | undefined): number => Number(/(\d+)$/.exec(
 
 async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]): Promise<LogEntry[]> {
   const log: LogEntry[] = [];
+  const running = (start: number, effect: "prepare" | "setup" | "provider"): void => {
+    const report = registry.listPendingThreadStarts?.().find((entry) => entry.start.startId === `card-${start}`);
+    log.push({ kind: "running", start, effect, stage: report?.stages?.find((stage) => stage.endedAt === undefined)?.id });
+  };
   const step = async (): Promise<void> => { await scheduler.schedule(Promise.resolve()); };
   const codexClient = new MockBackendClient({ threads: [] });
   vi.spyOn(codexClient, "startThread").mockImplementation(async (params) => {
     const start = startIndexOf(params?.cwd);
     log.push({ kind: "effect", start, effect: "provider" });
+    running(start, "provider");
     await step();
     if (outcomes[start]!.provider === "refused") throw new Error("thread/start refused");
     log.push({ kind: "effect", start, effect: "provided" });
@@ -94,6 +101,7 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
       prepareLaunchpadWorkspace: async (launchpad: { directoryPath: string }) => {
         const start = startIndexOf(launchpad.directoryPath);
         log.push({ kind: "effect", start, effect: "prepare" });
+        running(start, "prepare");
         await step();
         if (outcomes[start]!.worktree === "refused") throw new Error("worktree refused");
         log.push({ kind: "effect", start, effect: "prepared" });
@@ -114,6 +122,7 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
       at: 1, environmentId: "environment", environmentName: "Repo Environment",
       command: "echo setup", phase: "stdout", chunk: `setup for ${start}`,
     });
+    running(start, "setup");
     await step();
     const runtime = { ...sourceRuntime, cwd: params.cwd };
     if (outcomes[start]!.setup === "failed") {
@@ -122,16 +131,20 @@ async function runStarts(scheduler: fc.Scheduler, outcomes: readonly Outcome[]):
     log.push({ kind: "effect", start, effect: "set-up" });
     return { ...runtime, setupStatus: "completed" };
   });
+  const lastProgress = new Map<number, number | undefined>();
   registry.onEvent((event: AgentEvent) => {
     const notification = event.notification as AppServerNotification;
     if (notification.method === "thread/start/pending") {
-      const { start, phase, createdThreadId, setupProgress, setupFailure } = notification.params as PendingReport;
+      const { start, phase, createdThreadId, setupProgress, setupFailure, stages } = notification.params as PendingReport;
       const index = Number(start.startId.replace("card-", ""));
-      if (setupProgress && phase === "setup") {
+      // A step change reports the latest setup progress again.
+      if (setupProgress && phase === "setup" && lastProgress.get(index) !== setupProgress.sequence) {
+        lastProgress.set(index, setupProgress.sequence);
         log.push({ kind: "progress", start: index, output: setupProgress.output });
       }
       log.push({ kind: "pending", start: Number(start.startId.replace("card-", "")), phase,
-        ...(createdThreadId ? { createdThreadId } : {}), ...(setupFailure ? { setupFailure: setupFailure.message } : {}) });
+        ...(createdThreadId ? { createdThreadId } : {}), ...(setupFailure ? { setupFailure: setupFailure.message } : {}),
+        ...(stages ? { stages } : {}) });
       const snapshot = registry.listPendingThreadStarts?.();
       log.push({ kind: "snapshot", start: index, phase, starts: snapshot?.map((entry) => entry.start.startId) ?? [] });
     } else if (notification.method === "thread/parent/set") {
@@ -196,6 +209,29 @@ function expectStartOrder(log: readonly LogEntry[], start: number, outcome: Outc
   expect(settled).toMatchObject({ ok: true, setupFailure: outcome.setup === "failed" });
 }
 
+/**
+ * Each piece of work is the step a window sees running while it runs, and
+ * the last report ends every step: the one running when a start fails ends
+ * failed, and a failed setup stays failed after its thread is created.
+ */
+function expectStartSteps(log: readonly LogEntry[], start: number, outcome: Outcome): void {
+  for (const entry of log) {
+    if (entry.kind !== "running" || entry.start !== start) continue;
+    expect(entry.stage, `start ${start} ${entry.effect}`).toBe({ prepare: "worktree", setup: "setup", provider: "provider" }[entry.effect]);
+  }
+  const ended = log.filter((entry): entry is Extract<LogEntry, { kind: "pending" }> =>
+    entry.kind === "pending" && entry.start === start && entry.phase === "ended").at(-1);
+  const steps = ended?.stages ?? [];
+  expect(steps.every((stage) => stage.endedAt !== undefined)).toBe(true);
+  const expected: [string, string | undefined][] = [["worktree", undefined]];
+  if (outcome.worktree === "refused") expected[0] = ["worktree", "failed"];
+  else {
+    if (outcome.setup !== "none") expected.push(["setup", outcome.setup === "failed" ? "failed" : undefined]);
+    expected.push(["provider", outcome.provider === "refused" ? "failed" : undefined]);
+  }
+  expect(steps.map(({ id, outcome: ended }) => [id, ended]), `start ${start} steps`).toEqual(expected);
+}
+
 function expectInFlightStarts(log: readonly LogEntry[]): void {
   for (const entry of log) {
     if (entry.kind !== "snapshot") continue;
@@ -217,7 +253,10 @@ describe("pending thread start reports", () => {
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), fc.array(outcomeArbitrary, { minLength: 1, maxLength: 3 }), async (scheduler, outcomes) => {
         const log = await runStarts(scheduler, outcomes);
-        outcomes.forEach((outcome, start) => expectStartOrder(log, start, outcome));
+        outcomes.forEach((outcome, start) => {
+          expectStartOrder(log, start, outcome);
+          expectStartSteps(log, start, outcome);
+        });
       }),
       { numRuns: 40 },
     );
@@ -350,8 +389,9 @@ async function expectMaterializedStart(scheduler: fc.Scheduler, origin: Material
   registry.onEvent(({ notification }) => {
     if (notification.method === "thread/start/pending") {
       const report = notification.params as PendingReport;
+      // A step change reports the same phase again; record phase changes.
+      if (reports.at(-1)?.phase !== report.phase) steps.push(report.phase);
       reports.push(report);
-      steps.push(report.phase);
     } else if (notification.method === "thread/parent/set") {
       steps.push("announce");
     }
@@ -422,7 +462,9 @@ it("reports a prepared direct start from a caller that has no launchpad", async 
   try {
     const phases: string[] = [];
     registry.onEvent(({ notification }) => {
-      if (notification.method === "thread/start/pending") phases.push((notification.params as PendingReport).phase);
+      const phase = notification.method === "thread/start/pending" ? (notification.params as PendingReport).phase : undefined;
+      // A step change reports the same phase again; record phase changes.
+      if (phase && phases.at(-1) !== phase) phases.push(phase);
     });
     await registry.startThreadWithoutLaunchpad?.({
       backend: "codex", cwd: "/repo/catalog", workMode: "worktree", directoryKey: "directory:/repo/catalog",
@@ -547,4 +589,92 @@ it("does not publish an independently listed Codex fork before the owner can pai
     await fork;
     await registry.close();
   }
+});
+
+/**
+ * Every pending report carries the start's whole setup output (up to 32 KB),
+ * so reporting once per chunk sent O(chunks × output) bytes: 200 chunks of
+ * 1 KB were 208 reports and 6.1 MB. Output is now reported at most once per
+ * interval; lifecycle reports still go out at once, each with the latest output.
+ */
+describe("pending start setup output", () => {
+  const chunk = (index: number) => `${String(index).padStart(4, "0")}${"x".repeat(1020)}`;
+
+  async function burstFixture(options: { provider: "ok" | "refused"; chunks: number; setupThrows?: boolean }) {
+    const release = Promise.withResolvers<void>();
+    const client = new MockBackendClient({ threads: [] });
+    vi.spyOn(client, "startThread").mockImplementation(async () => {
+      if (options.provider === "refused") throw new Error("thread/start refused");
+      return { threadId: "thread-burst" };
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: { prepareLaunchpadWorkspace: async () => ({
+        cwd: "/worktrees/burst", workMode: "worktree" as const, repositoryPath: "/repo/burst", rollback: async () => {},
+      }) } as never,
+    });
+    const directory = (registry as unknown as { threadDirectoryService: ThreadDirectoryService }).threadDirectoryService;
+    const event = { environmentId: "environment", environmentName: "Repo Environment", command: "echo setup", startedAt: 1 };
+    vi.spyOn(directory, "buildForkedCodexEnvironmentRuntime").mockImplementation(async (params) => {
+      params.onSetupProgress?.({ ...event, at: 1, phase: "started" });
+      for (let index = 0; index < options.chunks; index++) {
+        params.onSetupProgress?.({ ...event, at: 2, phase: "stdout", chunk: chunk(index) });
+      }
+      await release.promise;
+      // An abort or crash ends the start straight after its last output.
+      if (options.setupThrows) throw new Error("setup interrupted");
+      params.onSetupProgress?.({ ...event, at: 3, phase: "completed", durationMs: 2 });
+      return { ...sourceRuntime, cwd: params.cwd, setupStatus: "completed" };
+    });
+    const reports: PendingReport[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method === "thread/start/pending") reports.push(notification.params as PendingReport);
+    });
+    const started = registry.startThread({
+      backend: "codex", cwd: "/repo/burst", workMode: "worktree", codexEnvironmentRuntime: sourceRuntime,
+      pendingStart: { startId: "card-burst", title: "Burst", directoryKey: "directory:/repo/burst" },
+    }).then(() => "ok", () => "refused");
+    return { registry, reports, release, started };
+  }
+
+  it("reports a burst of setup output once per interval, with all of it", async () => {
+    vi.useFakeTimers();
+    const { registry, reports, release, started } = await burstFixture({ provider: "ok", chunks: 200 });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const outputReports = () => reports.filter(({ setupProgress }) => setupProgress?.phase === "stdout").length;
+      expect(outputReports()).toBe(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(outputReports()).toBe(1);
+      const expected = Array.from({ length: 200 }, (_, index) => chunk(index)).join("").slice(-32_000);
+      expect(reports.at(-1)?.setupProgress?.output).toBe(expected);
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await started).toBe("ok");
+      expect(reports.map(({ phase }) => phase).at(-1)).toBe("ended");
+      expect(reports.length).toBeLessThanOrEqual(10);
+    } finally {
+      release.resolve();
+      vi.useRealTimers();
+      await registry.close();
+    }
+  });
+
+  it("drops an output flush still waiting when the start ends", async () => {
+    vi.useFakeTimers();
+    const { registry, reports, release, started } = await burstFixture({ provider: "ok", chunks: 3, setupThrows: true });
+    try {
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await started).toBe("refused");
+      const endedAt = reports.findIndex(({ phase }) => phase === "ended");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(endedAt).toBe(reports.length - 1);
+      expect(registry.listPendingThreadStarts?.()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      await registry.close();
+    }
+  });
 });

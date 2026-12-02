@@ -3,10 +3,12 @@ import {
   formatMcpCommandLine,
   MCP_STDIO_ENV_NAME_PATTERN,
   splitMcpCommandLine,
+  type AgentMcpImportCandidate,
   type McpStdioLaunch,
   type McpStdioLaunchInput,
   type TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
+import type { ParsedMcpStdioDraft } from "@pwragent/shared/mcp-paste-parser";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SecretStatusLine } from "./SecretStatusLine";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
@@ -112,6 +114,41 @@ export function localCommandDraftFromCommandLine(text: string): LocalCommandDraf
   const argv = splitMcpCommandLine(text.trim());
   if (!argv?.length) return undefined;
   return moveLeadingAssignments({ commandLine: text.trim(), cwd: "", env: [] });
+}
+
+/** Populate the form from a universal paste parser stdio draft, preserving secret flags. */
+export function localCommandDraftFromParsedStdio(draft: ParsedMcpStdioDraft): LocalCommandDraft {
+  return {
+    commandLine: formatMcpCommandLine({ command: draft.command, args: draft.args }),
+    cwd: draft.cwd ?? "",
+    env: draft.env.map((entry) => ({
+      key: nextEnvKey(),
+      name: entry.name,
+      value: entry.value,
+      secret: entry.secret,
+      stored: false,
+    })),
+  };
+}
+
+/**
+ * Populate the form from a redacted external CLI import preview. Secret values
+ * never cross IPC, so secret fields start blank for the operator to enter.
+ */
+export function localCommandDraftFromImportPreview(candidate: AgentMcpImportCandidate): LocalCommandDraft {
+  return {
+    commandLine: candidate.command
+      ? formatMcpCommandLine({ command: candidate.command, args: candidate.args ?? [] })
+      : "",
+    cwd: candidate.cwd ?? "",
+    env: (candidate.env ?? []).map((entry) => ({
+      key: nextEnvKey(),
+      name: entry.name,
+      value: entry.secret ? "" : entry.value ?? "",
+      secret: entry.secret,
+      stored: false,
+    })),
+  };
 }
 
 /** The draft's argv, or undefined while it cannot be split. */

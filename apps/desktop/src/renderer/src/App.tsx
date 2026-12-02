@@ -290,6 +290,7 @@ import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueue
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
 import {
   appNoticeReducer,
+  syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
 } from "./features/notifications/app-notice-state";
 import {
@@ -1001,40 +1002,20 @@ function DesktopAppShell(props: {
     const syncGrokCliUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // Sweep every id family this producer can emit, not just the vendor one:
-      // both its notices are durable, so one left standing after its condition
-      // cleared would sit on screen until the window reloaded.
-      for (const prefix of GROK_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, GROK_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncAntigravityUpdateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
 
     const syncCodexVersionNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      // A notice whose condition cleared (Codex updated, or the managed build
-      // took over) must leave the screen, so sweep before showing the current one.
-      for (const prefix of CODEX_VERSION_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_VERSION_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const syncRestartGateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
@@ -1046,13 +1027,8 @@ function DesktopAppShell(props: {
     const syncCodexRestartNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
-      for (const prefix of CODEX_RESTART_NOTICE_ID_PREFIXES) {
-        dispatchAppNotice({ type: "dismiss-prefix", prefix });
-      }
-      if (notice) {
-        showAppNotice(notice);
-      }
-    }, [showAppNotice]);
+      syncAppNoticeFamily(dispatchAppNotice, CODEX_RESTART_NOTICE_ID_PREFIXES, notice);
+    }, [dispatchAppNotice]);
     const openCodexSettings = useCallback(() => {
       openSettingsSection("models", "codex");
     }, [openSettingsSection]);
@@ -1780,10 +1756,7 @@ function DesktopAppShell(props: {
   // The config banner and the thread warning toast save into one list.
   const suppressCodexWarning = (id: string): Promise<boolean> => writeConfig({
     experimental: {
-      codexConfigWarningsDismissed: [...new Set([
-        ...(codexConfigWarningsDismissedRef.current ?? []),
-        id,
-      ])],
+      addCodexConfigWarningDismissal: id,
     },
   });
   const interactiveSvgSkipNotice =
@@ -4234,6 +4207,20 @@ function DesktopAppShell(props: {
         loadingMore: session.loadingMore,
         messageCount: session.messages.length,
         autoCompaction: session.autoCompaction,
+        turnRecovery: session.turnRecovery,
+        onControlTurnRecovery: desktopApi?.controlThreadTurnRecovery && navigation.selectedThread
+          && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
+          ? async (action) => {
+              const target = navigation.selectedThread;
+              if (!target || !desktopApi?.controlThreadTurnRecovery) return;
+              await desktopApi.controlThreadTurnRecovery({
+                backend: target.source,
+                threadId: target.id,
+                action,
+                ...(activeFederationTarget ? { federationTarget: activeFederationTarget } : {}),
+              });
+            }
+          : undefined,
         contextWindow: session.contextWindow,
         pricing: session.response?.pricing,
         tokenMiserAccounting: session.response?.toolAccounting?.tokenMiser,
@@ -4354,6 +4341,7 @@ function DesktopAppShell(props: {
         onOpenMessagingActivity: openMessagingActivityWindow,
         onOpenMessagingSettings: openMessagingSettings,
         onOpenPluginSettings: openPluginSettings,
+        onOpenMcpImport: () => openSettingsSection("plugins", "import"),
         decisionSettings: props.settings,
         onOpenDecisionSettings: (focus?: string) => openSettingsSection("models", focus),
         onOpenResearchSettings: () => openSettingsSection("experimental"),
@@ -4625,6 +4613,7 @@ function DesktopAppShell(props: {
           <Sidebar
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
+            onOpenFactory={desktopApi?.openFactoryWindow}
             footerStatus={(
               <CodexUpdatePill
                 desktopApi={desktopApi}
@@ -5263,7 +5252,7 @@ function DesktopAppShell(props: {
               },
               ...appNotices.transient.map((notice) => ({
                 notice,
-                onDismiss: () => dismissAppNotice(notice.id),
+                onDismiss: () => dispatchAppNotice({ type: "dismiss-notice", notice }),
               })),
             ]}
           >

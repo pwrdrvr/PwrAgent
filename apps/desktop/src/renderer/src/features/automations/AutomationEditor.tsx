@@ -2775,7 +2775,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
                 </div>
                 <p className="automation-field__hint">
                   Runs execute here. Pick a project, or allocate a fresh sandbox
-                  under this profile&rsquo;s Workspaces directory when the
+                  under this profile&rsquo;s Scratch directory when the
                   automation shouldn&rsquo;t touch a repo.
                 </p>
               </div>

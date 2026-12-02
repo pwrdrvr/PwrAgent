@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import type {
   getSessionInfo, getSessionMessages, getSubagentMessages, query, AccountInfo, McpServerStatus, Options, Query, SDKMessage,
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
@@ -64,7 +65,7 @@ import { resolveActiveProfilePath } from "../profile";
 import { toTranscriptImageProtocolUrl } from "../transcript-images";
 import { ClaudeSessionReaderError, type ClaudeSessionReader, type ClaudeSessionReads } from "./claude-session-reader";
 import { buildClaudeSessionPrimer } from "./claude-session-primer";
-import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, isClaudeMachOExecutable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
+import { CLAUDE_SETUP_INSTRUCTIONS, claudeEnvironment, inspectClaudeInstallation, isClaudeInstallationAvailable, isClaudeMachOExecutable, signInWithClaudeCode, signOutOfClaudeCode, supportsClaudeMcpInitialize, supportsClaudeThinkingDisplay, type ClaudeContextWindowPreference, type ClaudeInstallation } from "./claude-executable";
 import { ClaudeGatewaySignInSession, claudeUserSettingsPath, normalizeClaudeGatewayUrl, restoreClaudeGatewaySettingFile, writeClaudeGatewaySetting, type ClaudeGatewaySpawn } from "./claude-gateway";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import {
@@ -73,7 +74,7 @@ import {
 } from "./claude-permissions";
 import { createClaudeElicitationHandler } from "./claude-elicitation";
 import { runClaudeExcerptQuery, type ClaudeExcerptRequest } from "./claude-excerpt-query";
-import { claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus } from "./claude-models";
+import { applyClaudeDefaultContextWindow, claudeHarnessOptions, discoverClaudeModels, readClaudeCatalog, readClaudeMcpServerStatus, resolveClaudeWireModel } from "./claude-models";
 import {
   CLAUDE_TERMINAL_COMMANDS_SEED,
   isClaudeCompactCommandAvailable,
@@ -494,6 +495,8 @@ type RunningTurn = {
   /** Monotonic first-observed sequence for streamed messages and reasoning entries. */
   entryOrder: Map<string, number>;
   entryOrderSeq: number;
+  /** Provider-reported reset timestamp (epoch ms) when a rate_limit_event rejects this turn. */
+  rateLimitResetAt?: number;
   /** Current SSE message id for this turn's stream_events; never leaks across turns. */
   streamMessageId: string;
   /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
@@ -544,6 +547,10 @@ type LiveUsageRefresh = {
 /** What a live session was launched with, compared when a turn reuses it. */
 type ClaudeSessionConfig = {
   model?: string;
+  /** Exact model ID sent to Claude Code (native-1M variants strip `[1m]` on the wire). */
+  wireModel?: string;
+  /** Process-level 1M vs 200k mode (`CLAUDE_CODE_DISABLE_1M_CONTEXT`), fixed at spawn. */
+  contextWindow: ClaudeContextWindowPreference;
   effort?: Options["effort"];
   permissionMode: NonNullable<Options["permissionMode"]>;
   instructions?: string;
@@ -688,9 +695,15 @@ function claudeAdditionalDirectories(session: ClaudeSession, attached: readonly 
     .filter((directory) => directory !== cwd).sort();
 }
 
-function claudeSessionConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
+function claudeSessionConfig(
+  params: ClaudeTurnParams,
+  session: ClaudeSession,
+  resolution: { wireModel: string | undefined; contextWindow: ClaudeContextWindowPreference },
+): ClaudeSessionConfig {
   return {
     model: params.model ?? session.thread.model,
+    wireModel: resolution.wireModel,
+    contextWindow: resolution.contextWindow,
     effort: CLAUDE_EFFORTS.has(params.reasoningEffort ?? "") ? params.reasoningEffort as Options["effort"] : undefined,
     permissionMode: params.collaborationMode?.mode === "plan"
       ? "plan" : claudePermissionMode(params.executionMode ?? session.thread.executionMode ?? "default"),
@@ -800,24 +813,28 @@ export class ClaudeBackend {
    * relaunched it registered the thread's MCP grants again, sharing them.
    */
   private readonly carriedReleases = new Map<string, (() => void)[]>();
-  private installation: ClaudeInstallation = { authStatus: "unknown", message: CLAUDE_SETUP_INSTRUCTIONS };
+  private installation: ClaudeInstallation = { authStatus: "unknown" };
+  private installationCheckFinished = false;
   private authSequence = 0;
   private authObservation = { sequence: 0, expired: false };
   private signInOperation?: Promise<void>;
   private signInController?: AbortController;
   private gatewaySignIn?: ClaudeGatewaySignInSession;
-  private discovery?: { models: boolean; promise: Promise<void> };
+  private discovery?: { installation: Promise<void>; models?: Promise<void> };
   private modelDiscovery?: { epoch: number; promise: Promise<void> };
   /**
-   * Bumped when the sign-in or the context window setting changes. A model
-   * discovery serves only the epoch it started in: a later request does not
-   * reuse it, and its answer is not published once the epoch has moved on.
+   * Bumped when the sign-in changes. A model discovery serves only the sign-in
+   * epoch it started in: a later request does not reuse it, and its answer is
+   * not published once the epoch has moved on. Default context window changes
+   * re-project the verified catalog locally instead of bumping the epoch.
    */
   private launchEpoch = 0;
   private readonly discoveryOperations = new Set<Promise<unknown>>();
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
+  private sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
+  private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
   // entry's account is `claudeAccountKey`; its plan is the subscription
   // Claude reports (`max`, `pro`).
@@ -854,35 +871,61 @@ export class ClaudeBackend {
     });
   }
 
-  async discover(options: { models?: boolean } = {}): Promise<void> {
+  async discover(options: { models?: boolean | "background-gateway" } = {}): Promise<void> {
     if (this.closing) return;
-    const models = options.models !== false;
-    const inFlight = this.discovery;
-    // An installation-only check cannot answer a request for the model catalog.
-    if (inFlight && (inFlight.models || !models)) return await inFlight.promise;
-    if (inFlight) await inFlight.promise.catch(() => {});
-    if (this.closing) return;
-    const discovery = {
-      models,
-      promise: (async () => {
-        const env = await this.launchEnvironment();
-        if (this.closing) return;
-        this.installation = await this.ownDiscoveryOperation(
-          (this.options.inspectInstallation ?? inspectClaudeInstallation)({ env, signal: this.discoveryController.signal }),
-        );
-        if (this.closing) return;
-        if (models && this.installation.executable && this.installation.authStatus !== "sign-in-required") {
-          await this.refreshModelCatalog();
+    const discovery = this.discovery ??= { installation: this.discoverInstallation() };
+    if (options.models === false) return await discovery.installation;
+    // A catalog request can extend an installation-only check. All callers
+    // share the same version and auth probes.
+    discovery.models ??= discovery.installation.then(async () => {
+      if (this.available()) await this.refreshModelCatalog();
+    }).finally(() => { this.discovery = undefined; });
+    if (options.models === "background-gateway") {
+      // Keep the full operation joinable by Settings and sign-in. Only startup
+      // inventory can return after the gateway installation has been checked.
+      void discovery.models.catch((error: unknown) => {
+        if (!this.closing && this.installation.authMethod === "gateway") {
+          claudeBackendLog.warn("Background Claude gateway model discovery failed", { error: String(error) });
         }
-        if (claudeHasNoPlanLimits(this.installation)) {
-          this.clearRateLimits();
-        } else {
-          await this.loadRateLimits();
-        }
-      })(),
-    };
-    this.discovery = discovery;
-    try { await discovery.promise; } finally { if (this.discovery === discovery) this.discovery = undefined; }
+      });
+      await discovery.installation;
+      if (this.installation.authMethod === "gateway") return;
+    }
+    await discovery.models;
+  }
+
+  private async discoverInstallation(): Promise<void> {
+    const previous = this.installation;
+    const wasChecked = this.installationCheckFinished;
+    try {
+      const env = await this.launchEnvironment();
+      if (this.closing) return;
+      const installation = await this.ownDiscoveryOperation(
+        (this.options.inspectInstallation ?? inspectClaudeInstallation)({ env, signal: this.discoveryController.signal }),
+      );
+      if (this.closing) return;
+      this.installation = installation;
+      if (claudeHasNoPlanLimits(installation)) {
+        this.clearRateLimits();
+      } else {
+        await this.loadRateLimits();
+      }
+    } finally {
+      if (!this.closing) {
+        this.installationCheckFinished = true;
+        // Availability is useful before a gateway answers model discovery.
+        if (!wasChecked || !isDeepStrictEqual(previous, this.installation)) await this.reportAuthStatus();
+      }
+      if (this.discovery && !this.discovery.models) this.discovery = undefined;
+    }
+  }
+
+  private async waitForDiscovery(): Promise<void> {
+    const discovery = this.discovery;
+    if (!discovery) return;
+    await discovery.installation.catch(() => {});
+    // A catalog request may have joined while the installation was being checked.
+    await discovery.models?.catch(() => {});
   }
 
   /**
@@ -910,13 +953,19 @@ export class ClaudeBackend {
     return undefined;
   }
 
-  summary(): BackendSummary {
+  summary(startupPending = false): BackendSummary {
     const available = this.available();
+    const hasInstallationResult = Boolean(this.installation.executable || this.installation.message);
+    const discoveryPending = !hasInstallationResult && !this.installationCheckFinished
+      && (startupPending || this.discovery !== undefined);
     return {
       kind: "claude", source: "builtin", label: "Claude", available,
-      claude: this.authObservation.expired && this.installation.executable
-        ? { ...this.installation, authStatus: "session-expired", authMethod: undefined }
-        : { ...this.installation },
+      ...(discoveryPending ? { discoveryPending: true } : {}),
+      ...(hasInstallationResult ? {
+        claude: this.authObservation.expired && this.installation.executable
+          ? { ...this.installation, authStatus: "session-expired", authMethod: undefined }
+          : { ...this.installation },
+      } : {}),
       rateLimits: this.shownRateLimits(),
       unavailableReason: available ? undefined : this.installation.message,
       methods: [],
@@ -998,7 +1047,7 @@ export class ClaudeBackend {
     // Older turns may still report results for the credentials this login replaced.
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     // A probe started before login finished can still report the old account.
-    await this.discovery?.promise.catch(() => {});
+    await this.waitForDiscovery();
     throwIfCancelled();
     // A new sign-in can serve other models: read its catalog now, not at
     // the first turn.
@@ -1077,7 +1126,7 @@ export class ClaudeBackend {
       if (this.closing) return;
       // Older turns may still report results for the credentials this sign-in replaced.
       this.authObservation = { sequence: ++this.authSequence, expired: false };
-      await this.discovery?.promise.catch(() => {});
+      await this.waitForDiscovery();
       // The gateway serves its own models; read them before the next pick.
       await this.discoverAfterSignInChange("gateway sign-in");
     }).catch((error: unknown) => claudeBackendLog.warn("Could not refresh Claude after gateway sign-in", error));
@@ -1102,7 +1151,7 @@ export class ClaudeBackend {
     if (forget) await writeClaudeGatewaySetting((this.options.claudeSettingsPath ?? claudeUserSettingsPath)(env), undefined);
     if (this.closing) return;
     this.authObservation = { sequence: ++this.authSequence, expired: false };
-    await this.discovery?.promise.catch(() => {});
+    await this.waitForDiscovery();
     await this.discoverAfterSignInChange("gateway sign-out");
   }
 
@@ -1116,6 +1165,7 @@ export class ClaudeBackend {
     claudeBackendLog.info("Claude sign-in changed; reading the model catalog again", { reason });
     this.launchEpoch += 1;
     this.models = undefined;
+    this.sdkCatalogResolutions = undefined;
     this.nextModelRefreshAt = 0;
     try {
       await this.discover();
@@ -1131,14 +1181,20 @@ export class ClaudeBackend {
     if (!this.closing) await this.reportAuthStatus();
   }
 
-  /** The context window setting changed: Claude Code lists other variants. */
+  /** The Default context window setting changed: update the default row without re-probing. */
   async contextWindowChanged(): Promise<void> {
-    // Even signed out: a read already running answers for the old window.
-    this.launchEpoch += 1;
     if (this.closing || !this.installation.executable || this.installation.authStatus === "sign-in-required") return;
-    claudeBackendLog.info("Claude context window setting changed; reading the model catalog again", {
-      contextWindow: this.options.readContextWindow?.() ?? "1m",
-    });
+    const contextWindow = this.options.readContextWindow?.() ?? "1m";
+    claudeBackendLog.info("Claude default context window setting changed", { contextWindow });
+    if (this.verifiedModelEpoch === this.launchEpoch && this.models) {
+      await this.publishModels(this.models);
+      return;
+    }
+    if (this.modelDiscovery?.epoch === this.launchEpoch) {
+      await this.modelDiscovery.promise;
+      if (!this.closing && this.models) await this.publishModels(this.models);
+      return;
+    }
     this.nextModelRefreshAt = 0;
     await this.refreshModelCatalog();
   }
@@ -1148,9 +1204,21 @@ export class ClaudeBackend {
     return contextWindow ? { contextWindow } : {};
   }
 
+  private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
+    const model = params.model ?? session.thread.model;
+    return claudeSessionConfig(params, session, this.resolveWireModel(model));
+  }
+
+  private resolveWireModel(model: string | undefined): ReturnType<typeof resolveClaudeWireModel> {
+    return resolveClaudeWireModel(model, {
+      sdkCatalogResolutions: this.sdkCatalogResolutions,
+      defaultContextWindow: this.options.readContextWindow?.() ?? "1m",
+    });
+  }
+
   /** The environment every Claude Code launch outside a thread's turn uses. */
-  private async launchEnvironment(): Promise<NodeJS.ProcessEnv> {
-    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, this.launchOptions());
+  private async launchEnvironment(options: { contextWindow?: ClaudeContextWindowPreference } = this.launchOptions()): Promise<NodeJS.ProcessEnv> {
+    return claudeEnvironment(await this.options.resolveEnv?.() ?? process.env, options);
   }
 
   private async reportAuthStatus(): Promise<void> {
@@ -1638,7 +1706,7 @@ export class ClaudeBackend {
       controller.signal.throwIfAborted();
       const current: LiveSession = live = {
         session, controller, input: new ClaudeInputStream(), inputWrites: Promise.resolve(),
-        config: claudeSessionConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
+        config: this.resolveTurnConfig(params, session), turn, lastTurnId: turn.turnId, onClosed: [],
         tasks: new ClaudeTaskTracker(), publishedTasks: [], publishedTaskKey: "[]", recordedSubAgentKeys: new Map(), publishedActivities: new Map(), toolRows: new Map(), launchedToolUseIds: new Set(),
         sessionWakes: new ClaudeSessionWakeTracker(), publishedWakeKey: "[]",
         messageSeq: 0, lastResultSeq: 0, lastActivitySeq: 0, lastNotificationSeq: 0, heldSelfStarts: 0,
@@ -1665,7 +1733,7 @@ export class ClaudeBackend {
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
-      }, this.launchOptions());
+      }, { contextWindow: config.contextWindow });
       controller.signal.throwIfAborted();
       current.titleEnv = env;
       // Only the account the Settings sign-in can reach may affect its status.
@@ -1719,8 +1787,13 @@ export class ClaudeBackend {
         // Enables an explicit Full Access selection through setPermissionMode;
         // the current permissionMode still governs every tool invocation.
         allowDangerouslySkipPermissions: true,
-        model: config.model,
+        model: config.wireModel,
         ...(config.effort ? { effort: config.effort } : {}),
+        // Newer models default thinking display to "omitted": blocks arrive
+        // with no text and the transcript shows an empty "Thinking…". Ask
+        // for summaries, which bill the same. Only the display is set, so
+        // Claude Code still chooses whether and how much to think.
+        ...(supportsClaudeThinkingDisplay(version) ? { extraArgs: { "thinking-display": "summarized" } } : {}),
         abortController: controller,
         stderr: (data) => { current.stderr = (current.stderr + data).slice(-MAX_TURN_STDERR_LENGTH); },
         ...(initializeMcp ? { mcpServers: initialMcpServers, mcpServersDelivery: "initialize" } : {}),
@@ -1907,7 +1980,7 @@ export class ClaudeBackend {
     const content = await claudeInput(this.claudePrompt(session.cwd, params.input));
     // A message that cannot be sent must not change the session's settings.
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
-    if (!live.closing && !await this.reconfigure(live, claudeSessionConfig(params, session))) {
+    if (!live.closing && !await this.reconfigure(live, this.resolveTurnConfig(params, session))) {
       // Only a new process takes this setting, and this one runs no task.
       claudeBackendLog.info("Relaunching Claude to apply the turn's settings", { threadId });
       // This turn registered the thread's MCP grants again; the new session uses them.
@@ -1980,6 +2053,12 @@ export class ClaudeBackend {
         threadId: live.session.thread.id, taskCount: live.tasks.active().length,
       });
     }
+    if (config.contextWindow !== live.config.contextWindow) {
+      if (!keepTasks) return false;
+      claudeBackendLog.info("Deferring a new Claude context window until the session relaunches", {
+        threadId: live.session.thread.id, taskCount: live.tasks.active().length,
+      });
+    }
     // Without the rules Claude asks before PwrAgent's gateway or forge policy
     // does, which is safe, so running tasks keep the process until it relaunches.
     if (config.allowedTools.join("\n") !== live.config.allowedTools.join("\n")) {
@@ -1998,10 +2077,11 @@ export class ClaudeBackend {
       });
     }
     try {
-      if (config.model !== live.config.model) {
-        await query.setModel(config.model);
-        live.config.model = config.model;
+      if (config.model !== live.config.model && config.wireModel !== live.config.wireModel) {
+        await query.setModel(config.wireModel);
+        live.config.wireModel = config.wireModel;
       }
+      live.config.model = config.model;
       if (config.effort !== live.config.effort) {
         // null returns the session to the model's default effort.
         await query.applyFlagSettings({ effortLevel: config.effort ?? null });
@@ -2189,8 +2269,9 @@ export class ClaudeBackend {
 
   private async publishModels(models: BackendModelOption[]): Promise<void> {
     if (models.length === 0) return;
-    const changed = JSON.stringify(this.models) !== JSON.stringify(models);
-    this.models = models;
+    const projected = applyClaudeDefaultContextWindow(models, this.options.readContextWindow?.() ?? "1m");
+    const changed = JSON.stringify(this.models) !== JSON.stringify(projected);
+    this.models = projected;
     if (changed) await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
   }
 
@@ -2206,15 +2287,31 @@ export class ClaudeBackend {
         // One Claude Code discovery at a time; an older one finishes first.
         await inFlight?.promise.catch(() => {});
         if (this.closing || epoch !== this.launchEpoch) return;
-        // Built here, not by the caller: the window can change while the
-        // caller checks the installation, and that change keeps this epoch
-        // when the installation still read as signed out.
-        const env = await this.launchEnvironment();
+        // Always discover with 1M enabled so `[1m]` variants are visible even
+        // when the operator's Default context window is Standard (200k).
+        const defaultContextWindow = this.options.readContextWindow?.() ?? "1m";
+        const env = await this.launchEnvironment({ contextWindow: "1m" });
         const { executable, version } = this.installation;
         if (this.closing || epoch !== this.launchEpoch || !executable) return;
         const models = await this.ownDiscoveryOperation(
           (this.options.discoverModels ?? discoverClaudeModels)({
             executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
+            defaultContextWindow,
+            onRawCatalog: (rawCatalog) => {
+              if (this.closing || this.launchEpoch !== epoch) return;
+              this.sdkCatalogResolutions = new Map(
+                rawCatalog.map((entry) => [entry.value.toLowerCase(), entry.resolvedModel] as const),
+              );
+            },
+            ...(this.installation.authMethod === "gateway" && this.verifiedModelEpoch !== epoch ? {
+              onInitialGatewayModels: (initial: BackendModelOption[]) => {
+                if (this.closing || this.launchEpoch !== epoch) return;
+                // A status listener may close the backend, which drains this query.
+                void this.publishModels(initial).catch((error: unknown) => {
+                  claudeBackendLog.warn("Could not publish initial Claude gateway models", { error: String(error) });
+                });
+              },
+            } : {}),
             context: {
               authMethod: this.installation.authMethod ?? "unknown",
               ...(this.installation.authMethod === "gateway" && this.installation.gatewayUrl
@@ -2229,6 +2326,7 @@ export class ClaudeBackend {
           claudeBackendLog.info("Dropped a Claude model catalog read before the sign-in or context window changed");
           return;
         }
+        if (models.length) this.verifiedModelEpoch = epoch;
         this.nextModelRefreshAt = Date.now() + 60_000;
         await this.publishModels(models);
       })().finally(() => { if (this.modelDiscovery === discovery) this.modelDiscovery = undefined; }),
@@ -2239,7 +2337,10 @@ export class ClaudeBackend {
 
   private async refreshGlobalModels(): Promise<void> {
     if (this.closing) return;
-    if (Date.now() < this.nextModelRefreshAt) return;
+    // Gateway discovery can validate missing models with one-token requests.
+    // Startup, sign-in and Check again refresh it; ordinary turns reuse it.
+    if (this.installation.authMethod === "gateway" && this.verifiedModelEpoch === this.launchEpoch) return;
+    if (this.modelDiscovery?.epoch === this.launchEpoch || Date.now() < this.nextModelRefreshAt) return;
     // A new turn can recover missing/stale metadata, but never spawns more
     // than one global probe per minute or waits for it to consume the stream.
     this.nextModelRefreshAt = Date.now() + 60_000;
@@ -2382,7 +2483,14 @@ export class ClaudeBackend {
           }
         }
         if (message.type === "rate_limit_event") {
-          if (this.mergeRateLimits(claudeStreamRateLimits(message.rate_limit_info), false)) {
+          const streamLimits = claudeStreamRateLimits(message.rate_limit_info);
+          if (turn) {
+            const info = message.rate_limit_info as { status?: unknown; resetsAt?: unknown } | undefined;
+            if (info?.status === "rejected" && typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt)) {
+              turn.rateLimitResetAt = Math.max(turn.rateLimitResetAt ?? 0, info.resetsAt * 1000);
+            }
+          }
+          if (this.mergeRateLimits(streamLimits, false)) {
             await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
           }
         }
@@ -2734,8 +2842,20 @@ export class ClaudeBackend {
         const recovery = loginRejected && failure === outcome.failure ? "claudeSignIn"
           : failure === CLAUDE_SESSION_GONE_MESSAGE || failure === CLAUDE_FORK_SOURCE_GONE_MESSAGE
             ? "claudeSessionGone" : undefined;
+        const resultSubtype = turn.lastResult && turn.lastResult.subtype !== "success"
+          ? turn.lastResult.subtype
+          : turn.lastResult?.stop_reason === "refusal"
+            ? "refusal"
+            : turn.lastResult?.stop_reason === "max_tokens"
+              ? "max_tokens"
+              : undefined;
         await this.emit({ method: "turn/failed", params: { threadId, turnId, turn: {
-          id: turnId, status: "failed", startedAt: turn.startedAt, error: { message: failure, ...(recovery ? { recovery } : {}) },
+          id: turnId, status: "failed", startedAt: turn.startedAt, error: {
+            message: failure,
+            ...(recovery ? { recovery } : {}),
+            ...(resultSubtype ? { errorCode: resultSubtype } : {}),
+            ...(turn.rateLimitResetAt !== undefined ? { rateLimitResetAt: turn.rateLimitResetAt } : {}),
+          },
         } } });
       } else {
         await this.emit({ method: "turn/completed", params: { threadId, turnId, turn: {
@@ -4197,9 +4317,13 @@ export class ClaudeBackend {
   async summarizeCapture(params: ClaudeExcerptRequest, cwd: string) {
     const { executable } = await this.requireInstallation();
     const startQuery = this.options.query ?? (await loadClaudeAgentSdk()).query;
-    const env = await this.launchEnvironment();
+    // A helper model chosen from the picker may carry PwrAgent's `[200k]`.
+    const resolution = this.resolveWireModel(params.model);
+    const env = await this.launchEnvironment({ contextWindow: resolution.contextWindow });
     this.options.assertOwnerAdmission?.();
-    return await runClaudeExcerptQuery(startQuery, params, claudeHarnessOptions(executable, env), cwd);
+    return await runClaudeExcerptQuery(
+      startQuery, { ...params, model: resolution.wireModel }, claudeHarnessOptions(executable, env), cwd,
+    );
   }
 
   private async runRewindQuery<T>(session: ClaudeSession, run: (control: Query) => Promise<T>): Promise<T> {

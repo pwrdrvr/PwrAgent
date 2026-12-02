@@ -1,4 +1,5 @@
 import type { BackendModelOption } from "./contracts/backend";
+import { findOfferedModelOption } from "./model-context-variant";
 
 /**
  * Model turns PwrAgent starts on the operator's behalf. Each one resolves its
@@ -263,7 +264,7 @@ export function resolveHelperModel(params: {
   }
 
   const offered = (model: string) =>
-    params.models.find((entry) => entry.id === model);
+    findOfferedModelOption(params.models, model);
   const unavailable = {
     ...(choiceModel && !offered(choiceModel)
       ? { unavailableHelperModel: choiceModel }
@@ -276,7 +277,8 @@ export function resolveHelperModel(params: {
     const entry = offered(candidate.model);
     if (entry) {
       return {
-        model: entry.id,
+        // A bare Claude id keeps running the Default context window.
+        model: candidate.model,
         reasoningEffort: resolveHelperReasoningEffort(entry, efforts),
         source: candidate.source,
         verified: true,
@@ -323,7 +325,7 @@ export type DesktopTaskMonitorModelChoice = {
 /** Whole name segments only: "gemini-3-pro" must not pass as "mini". */
 export function isLightweightHelperModel(modelId: string): boolean {
   return /(?:^|[^a-z])(?:mini|lite|flash|haiku|small|nano|luna)(?:$|[^a-z])/iu
-    .test(modelId);
+    .test(modelId) || /^gemini-\d+(?:\.\d+)*-hydrogen$/iu.test(modelId);
 }
 
 /**
