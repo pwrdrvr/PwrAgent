@@ -10793,6 +10793,7 @@ export class CodexAppServerClient {
       // A pre-mutation observation can neither decorate active rows nor
       // satisfy freshness after the archive generation advances.
       this.archivedThreadMetadataByFilter.clear();
+      this.archivedThreadMetadataScheduledByFilter.clear();
     }
   }
 
@@ -10901,7 +10902,7 @@ export class CodexAppServerClient {
     const threads = useArchivedMetadata && cached
       ? mergeArchivedThreadMetadata({ activeThreads: visible, archivedById: cached.rows })
       : visible;
-    if (useArchivedMetadata && !params?.cacheOnlyArchivedMetadata) {
+    if (useArchivedMetadata && !params?.cacheOnlyArchivedMetadata && generation === this.archivedThreadListingGeneration) {
       this.scheduleArchivedThreadMetadataRefresh(params?.filter, diagnostics);
     }
     return {
@@ -11054,7 +11055,10 @@ export class CodexAppServerClient {
     // walks after the first callback's page sequence has already settled.
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     const serverGeneration = this.serverGeneration;
+    const generation = this.archivedThreadListingGeneration;
     setTimeout(() => {
+      // A new display may already hold the reservation after an archive mutation.
+      if (generation !== this.archivedThreadListingGeneration) return;
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
       if (serverGeneration !== this.serverGeneration || !this.initialized || this.pendingCloses > 0 || this.retired) return;
       if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;

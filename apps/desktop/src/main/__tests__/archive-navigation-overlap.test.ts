@@ -255,3 +255,45 @@ it("shares archive metadata only with its matching filter and keeps its existing
     await client.close();
   }
 });
+
+it.each([false, true])("requires current display demand after a restore overtakes the queued timer (replacement already queued=%s)", async (queued) => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    vi.useFakeTimers();
+    const transport = ArchiveCleanupTransport.latest;
+    expect(client.scheduleArchivedThreadMetadataRefresh(undefined, { callerReason: "renderer-navigation-query" })).toBe(true);
+    client.invalidateThreadListings({ method: "thread/unarchived", params: { threadId: "restored" } });
+    if (!queued) {
+      await vi.runOnlyPendingTimersAsync();
+      expect(transport.listings).toEqual([]);
+    }
+    expect(client.scheduleArchivedThreadMetadataRefresh(undefined, { callerReason: "federation-navigation-query" })).toBe(true);
+    await vi.runOnlyPendingTimersAsync();
+    expect(transport.listings.map(({ archived, cursor }) => [archived, cursor])).toEqual([
+      [true, undefined], [true, "1"], [true, "2"],
+    ]);
+  } finally {
+    vi.useRealTimers();
+    await client.close();
+  }
+});
+
+it("a display-owned active listing overtaken by a restore cannot schedule a new archive generation", async () => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    transport.holdNextListing(false);
+    const page = client.listThreads({ enrichDirectories: false }, { callerReason: "renderer-navigation-query" });
+    await transport.whenListing(false);
+    client.invalidateThreadListings({ method: "thread/unarchived", params: { threadId: "restored" } });
+    transport.releaseListings(false);
+    await page;
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toEqual([]);
+  } finally {
+    ArchiveCleanupTransport.latest.releaseListings();
+    await client.close();
+  }
+});

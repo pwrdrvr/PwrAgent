@@ -1,3 +1,4 @@
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationQuerySnapshotToken,
@@ -53,9 +54,10 @@ export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: numb
  */
 export type NavigationIndexCheckpoint = () => void;
 type Load = (signal: AbortSignal, checkpoint: NavigationIndexCheckpoint, previous: () => NavigationQueryIndex | undefined,
-  limitReuseTo: (key: string, index: NavigationQueryIndex) => void) => Promise<NavigationQueryIndex>;
-type Member = { pending: Pending };
+  limitReuseTo: (key: string, index: NavigationQueryIndex) => void, display: ArchiveDisplayDemand) => Promise<NavigationQueryIndex>;
+type Member = { pending: Pending; display?: ArchiveDisplayDemand };
 type Pending = {
+  display: ArchiveDisplayDemand;
   projection: boolean;
   controller: AbortController;
   members: Set<Member>;
@@ -226,7 +228,7 @@ export class NavigationIndexReadPool {
       const entry = this.retained.get(dependencyKey);
       owned.reuseUntil = Math.min(owned.reuseUntil ?? Infinity, entry?.index === index ? entry.expires : 0);
     };
-    const traced = listingDiagnostics.trace(stage, {}, () => owned.load(owned.controller.signal, checkpoint, previous, limitReuseTo));
+    const traced = listingDiagnostics.trace(stage, {}, () => owned.load(owned.controller.signal, checkpoint, previous, limitReuseTo, owned.display));
     listingDiagnostics.remember(owned.promise, traced);
     traced.then((index) => {
       try {
@@ -241,6 +243,7 @@ export class NavigationIndexReadPool {
       const next = slot.next ??= this.create(owned.load, owned.version, owned.projection, owned.retentionMs);
       for (const member of owned.members) {
         member.pending = next;
+        member.display?.bind(next.display.request);
         next.members.add(member);
       }
       owned.members.clear();
@@ -261,7 +264,7 @@ export class NavigationIndexReadPool {
   }
 
   private create(load: Load, version: string | undefined, projection: boolean, retentionMs: number): Pending {
-    const owned: Pending = { projection, controller: new AbortController(), members: new Set(), version, retentionMs, stale: false, inherited: false,
+    const owned: Pending = { display: new ArchiveDisplayDemand(), projection, controller: new AbortController(), members: new Set(), version, retentionMs, stale: false, inherited: false,
       started: false, load, promise: undefined as unknown as Promise<NavigationQueryIndex> };
     owned.promise = new Promise<NavigationQueryIndex>((resolve, reject) => { owned.settle = { resolve, reject }; });
     // A reader that leaves sees its own rejection; no one else awaits this.
@@ -273,7 +276,7 @@ export class NavigationIndexReadPool {
    * physical source slot: its nested owner read owns that admission.
    */
   read(key: string, load: Load, signal?: AbortSignal, version?: string, kind: "source" | "projection" = "source",
-    retentionMs = this.retentionMs): Promise<NavigationQueryIndex> {
+    retentionMs = this.retentionMs, display?: ArchiveDisplayDemand): Promise<NavigationQueryIndex> {
     signal?.throwIfAborted();
     const projection = kind === "projection";
     const stage = projection ? "viewer-index" : "index";
@@ -282,6 +285,7 @@ export class NavigationIndexReadPool {
     if (retained && retained.owner.version === version && retained.expires > now) {
       if (retained.completedAt + retentionMs > now) {
         listingDiagnostics.link(stage, "cache-hit", retained.owner.promise);
+        display?.bind(retained.owner.display.request);
         return Promise.resolve(retained.index);
       }
     } else if (retained) {
@@ -311,7 +315,8 @@ export class NavigationIndexReadPool {
     }
     owned.retentionMs = Math.max(owned.retentionMs, retentionMs);
     const ownedSlot = slot;
-    const member: Member = { pending: owned };
+    display?.bind(owned.display.request);
+    const member: Member = { pending: owned, display };
     owned.members.add(member);
     this.readers += 1;
     return new Promise((resolve, reject) => {

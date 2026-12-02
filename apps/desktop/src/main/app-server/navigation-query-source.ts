@@ -1,5 +1,6 @@
 import { addAbortListener } from "node:events";
 import { isDeepStrictEqual } from "node:util";
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import { LiveNavigationIndex, type NavigationViewerProjection } from "./live-navigation-index";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -562,9 +563,11 @@ export async function awaitStartupProviderCoverage(params: {
  * them, so they come from one read of the active bindings. CI watch marks
  * come from one read of the active watches the same way.
  */
-export async function loadLocalNavigationQueryIndex(params: {
+export function loadLocalNavigationQueryIndex(params: {
   backend?: AppServerBackendScope;
   callerReason: string;
+  /** A page reader requests archive enrichment on whichever index observation serves it. */
+  archiveDisplay?: boolean;
   /** List provider threads afresh rather than from the thread-list cache. */
   refreshProviders?: boolean;
   /** Display and coverage checks can use saved membership while discovery runs. */
@@ -584,6 +587,13 @@ export async function loadLocalNavigationQueryIndex(params: {
   /** Internal scope to keep a viewer's native stack lease independent of the owner's without re-scanning on remote pin churn. */
   stackLeaseScope?: object;
 }): Promise<NavigationQueryIndex> {
+  return readNavigationQueryIndex(params, params.archiveDisplay ? new ArchiveDisplayDemand(params.callerReason) : undefined);
+}
+
+async function readNavigationQueryIndex(
+  params: Parameters<typeof loadLocalNavigationQueryIndex>[0],
+  display?: ArchiveDisplayDemand,
+): Promise<NavigationQueryIndex> {
   params.signal?.throwIfAborted();
   const registry = params.registry ?? getDesktopBackendRegistry();
   if (!params.refreshProviders && !params.requireVerifiedDirectories) {
@@ -616,7 +626,7 @@ export async function loadLocalNavigationQueryIndex(params: {
   const sourceVersion = navigationIndexVersion(registry, overlayStore, Boolean(params.viewer));
   // Named connections use separate stores, outside the overlay's SQLite version.
   const version = `${sourceVersion}|${readMessagingBindingsRevision()}`;
-  return reads.read(key, async (signal, checkpoint, previous, limitReuseTo) => {
+  return reads.read(key, async (signal, checkpoint, previous, limitReuseTo, archiveDisplay) => {
     let navigationChanged = false;
     let stackPrScope: StackPrRelevanceScope | undefined;
     // An event during a scan stops later readers from joining it; they share
@@ -649,8 +659,8 @@ export async function loadLocalNavigationQueryIndex(params: {
         // lease joins the same owner observation before viewer pin publication
         // can advance any durable navigation version.
         const [viewerLocal, nativeStacks] = await Promise.all([
-          loadLocalNavigationQueryIndex({ ...params, includeStacks: false, signal }),
-          loadLocalNavigationQueryIndex({
+          readNavigationQueryIndex({ ...params, includeStacks: false, signal }, archiveDisplay),
+          readNavigationQueryIndex({
             ...params,
             viewer: undefined,
             includeStacks: true,
@@ -700,7 +710,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       // Taken before reading: a change during the read makes its result stale.
       const epoch = backend === "all" && !params.requireVerifiedDirectories ? stackInputEpoch(registry)?.value : undefined;
       // Share the same membership with stack-free queries.
-      const local = await loadLocalNavigationQueryIndex({ ...params, includeStacks: false, stackLeaseScope: undefined, signal });
+      const local = await readNavigationQueryIndex({ ...params, includeStacks: false, stackLeaseScope: undefined, signal }, archiveDisplay);
       const priority = params.callerReason === "selected-stack-detail"
         ? PR_METADATA_PRIORITY.selected
         : PR_METADATA_PRIORITY.background;
@@ -721,7 +731,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       return projected;
     }
     if (params.viewer) {
-      const local = await loadLocalNavigationQueryIndex({ ...params, viewer: undefined, signal });
+      const local = await readNavigationQueryIndex({ ...params, viewer: undefined, signal }, archiveDisplay);
       checkpoint();
       const projected = await params.viewer.project(local);
       signal.throwIfAborted();
@@ -736,7 +746,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       : undefined;
     const directoryScopeCheckpoint = publishesSidebar ? registry.navigationDirectoryScope?.checkpoint() : undefined;
     if (publishesSidebar) latestVisibilityScanByRegistry.set(registry, observedAt);
-    const index = { ...await buildLocalNavigationQueryIndex({ ...params, registry, signal, checkpoint, useSavedStartupInventory }), observedAt };
+    const index = { ...await buildLocalNavigationQueryIndex({ ...params, archiveDisplay, registry, signal, checkpoint, useSavedStartupInventory }), observedAt };
     // Creation uses the same complete membership that the sidebar just read.
     // Waiting for owner PR metadata work can leave visibility uninitialized
     // even after the directory and its pins have appeared in the window.
@@ -755,7 +765,7 @@ export async function loadLocalNavigationQueryIndex(params: {
       getNavigationDirectorySetAnnouncer().observe(index.directories);
     }
     return createNavigationQuerySnapshot(index, undefined, undefined, previous());
-  }, params.signal, version, params.viewer || params.includeStacks ? "projection" : "source");
+  }, params.signal, version, params.viewer || params.includeStacks ? "projection" : "source", undefined, display);
 }
 
 type SidebarStackFields = Pick<NavigationThreadSummary, "stackMemberships" | "stackLeadPrKey">;
@@ -811,7 +821,7 @@ export async function loadSidebarNavigationQueryIndex(
   const overlay = getDesktopOverlayStore();
   const live = liveOwnerIndex(registry, backend, params.callerReason, overlay, !params.registry);
   const { owner, local } = await listingDiagnostics.trace("viewer-index", {}, async () => {
-    const owner = await waitForSidebarRead(live.read(), params.signal);
+    const owner = await waitForSidebarRead(live.read(params.archiveDisplay ? params.callerReason : undefined), params.signal);
     params.signal?.throwIfAborted();
     const local = params.viewerPins ? await waitForSidebarRead(live.viewer(owner, params.viewerPins, overlay.readViewerNavigationSourceVersion?.() ?? overlay.readNavigationSourceVersion?.() ?? ""), params.signal)
       : params.viewer ? createNavigationQuerySnapshot(await waitForSidebarRead(params.viewer.project(owner), params.signal), undefined, owner) : owner;
@@ -1308,7 +1318,7 @@ export async function readNavigationStackLayers(ref: NavigationIdentity, signal?
     return projectSelectedStackLayers({ threads: [], directories: [], stacks: current.stacks }, ref);
   }
   const index = await loadLocalNavigationQueryIndex({
-    callerReason: "selected-stack-detail", includeStacks: true, stackDetailRef: ref, signal,
+    callerReason: "selected-stack-detail", archiveDisplay: true, includeStacks: true, stackDetailRef: ref, signal,
   });
   return projectSelectedStackLayers(index, ref);
 }
@@ -1351,6 +1361,7 @@ export function projectSelectedStackLayers(index: NavigationQueryIndex, ref: Nav
 }
 
 async function buildLocalNavigationQueryIndex(params: {
+  archiveDisplay: ArchiveDisplayDemand;
   backend?: AppServerBackendScope;
   callerReason: string;
   refreshProviders?: boolean;
@@ -1372,6 +1383,8 @@ async function buildLocalNavigationQueryIndex(params: {
     registry.listThreads({
       backend: provider,
       callerReason: params.callerReason,
+      cacheOnlyArchivedMetadata: true,
+      archiveDisplay: params.archiveDisplay,
       enrichDirectories: params.requireVerifiedDirectories === true,
       skipPendingDirectoryEnrichment: !params.requireVerifiedDirectories,
       ...(params.refreshProviders || params.requireVerifiedDirectories ? { forceRefresh: true } : {}),
@@ -1602,12 +1615,13 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       const [nextStorage, nextBindings] = after.split("|");
       return bindings === nextBindings ? overlay.readChangedNavigationThreadKeys?.(storage!, nextStorage!) : undefined;
     },
-    list: async (scope, seed, forceRefresh) => {
+    list: async (scope, seed, forceRefresh, archiveDisplay) => {
       const provider = scope === "all" ? undefined : scope;
       const checking = registry.getStartupProviderRefreshStatus?.()?.state === "checking";
       const saved = (seed || checking) && (registry.readSavedNavigationThreads?.(provider) ?? registry.readStartupNavigationThreads?.(provider));
       const rows = await (saved || withCodexRequestActivity({ countsAsActivity: false }, () => registry.listThreads({
-        backend: provider, callerReason, enrichDirectories: false, skipPendingDirectoryEnrichment: true, ...(forceRefresh ? { forceRefresh } : {}),
+        backend: provider, callerReason, cacheOnlyArchivedMetadata: true, archiveDisplay,
+        enrichDirectories: false, skipPendingDirectoryEnrichment: true, ...(forceRefresh ? { forceRefresh } : {}),
       })));
       return { rows, verifyAfterSeed: Boolean(saved) && !checking,
         checkoutsAfterSeed: seed && !saved && !checking && rows.some((row) => row.source === "codex" && (row.projectKey || row.gitOriginUrl)), coverage: checking || saved ? { state: "checking" }
