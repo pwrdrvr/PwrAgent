@@ -299,8 +299,13 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   // catalog load); only a window resize re-pins to the button.
   useLayoutEffect(() => {
     const update = (trigger: ReactionPickerPlacementTrigger): void => {
-      const anchor = anchorRef.current;
-      if (!anchor) {
+      const pinned = placementStateRef.current;
+      // A content pass keeps the pinned anchor, so only the first pass and a
+      // window resize read the button's rect.
+      const anchorRect = pinned && trigger === "content"
+        ? pinned.pinnedAnchor
+        : anchorRef.current?.getBoundingClientRect();
+      if (!anchorRect) {
         return;
       }
       const measured = surfaceRef.current?.getBoundingClientRect();
@@ -308,9 +313,9 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
         measured && measured.width > 0 ? measured.width : DEFAULT_PICKER_WIDTH;
       const height =
         measured && measured.height > 0 ? measured.height : DEFAULT_PICKER_HEIGHT;
-      const next = placeReactionPicker(placementStateRef.current, {
+      const next = placeReactionPicker(pinned, {
         trigger,
-        anchor: anchor.getBoundingClientRect(),
+        anchor: anchorRect,
         picker: { width, height },
         viewport: { width: window.innerWidth, height: window.innerHeight },
       });
