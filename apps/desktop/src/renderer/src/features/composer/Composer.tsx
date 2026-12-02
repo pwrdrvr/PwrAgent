@@ -2875,6 +2875,8 @@ export function ReviewBranchPicker(props: {
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
   portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -3128,7 +3130,9 @@ export function ReviewBranchPicker(props: {
         }}
         onKeyDown={handleKeyDown}
       />
-      {portal && menuNode ? createPortal(menuNode, document.body) : menuNode}
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -3138,6 +3142,8 @@ function ReviewCommitPicker(props: {
   onChange: (value: string) => void;
   options: NavigationGitCommitSummary[];
   portal?: boolean;
+  /** Portal host outside the scrollable body (defaults to `document.body`). */
+  portalContainerRef?: RefObject<HTMLElement | null>;
   value: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -3347,7 +3353,9 @@ function ReviewCommitPicker(props: {
         }}
         onKeyDown={handleKeyDown}
       />
-      {portal && menuNode ? createPortal(menuNode, document.body) : menuNode}
+      {portal && menuNode
+        ? createPortal(menuNode, props.portalContainerRef?.current ?? document.body)
+        : menuNode}
     </div>
   );
 }
@@ -15027,6 +15035,7 @@ function useComposerController(props: ComposerProps) {
               ariaLabel="Base branch"
               options={reviewBranchPickerOptions}
               portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.branch}
               onChange={(branch) => {
                 setReviewConfig((current) => ({
@@ -15051,6 +15060,7 @@ function useComposerController(props: ComposerProps) {
               inputRef={reviewCommitInputRef}
               options={reviewCommitOptions}
               portal
+              portalContainerRef={reviewConfigRef}
               value={reviewConfig.commit}
               onChange={(commit) => {
                 setReviewConfig((current) => ({

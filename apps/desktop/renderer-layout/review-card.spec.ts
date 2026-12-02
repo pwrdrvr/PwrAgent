@@ -415,21 +415,26 @@ test("scrolls baseBranch and commit fields without overlapping Reviewer in a tig
 });
 
 test("keeps upward pickers unclipped inside the narrow review card", async ({ page }) => {
-  // Base branch picker (portalled out of scrollable `.composer__review-body`)
+  const reviewTarget = page.getByRole("group", { name: "Review target" });
+
+  // Base branch picker (portalled into `<fieldset aria-label="Review target">`,
+  // outside scrollable `.composer__review-body` so scoped option queries keep working)
   await runScenario(page, {
     ...reportedNarrowRailScenario,
     paneWidth: 380,
     paneHeight: 720,
     selectTarget: "baseBranch",
   });
-  await page.locator(".review-branch-picker .composer__review-input").click();
+  await reviewTarget.getByRole("combobox", { name: "Base branch" }).click();
   await expectUnclippedMenu(page, ".review-branch-picker__menu", 150);
+  await expect(reviewTarget.getByRole("option", { name: "main", exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
 
-  // Commit picker (portalled out of scrollable `.composer__review-body`)
+  // Commit picker (portalled into `<fieldset aria-label="Review target">`)
   await page.locator('.composer__review-option[data-review-target="commit"]').click();
-  await page.locator(".review-commit-picker .composer__review-input").click();
+  await reviewTarget.getByRole("combobox", { name: "Commit SHA" }).click();
   await expectUnclippedMenu(page, ".review-commit-picker__menu", 50);
+  await expect(reviewTarget.getByRole("option", { name: /d2efad3/ })).toBeVisible();
   await page.keyboard.press("Escape");
 
   // Reviewer model settings picker (sits outside `.composer__review-body`)
