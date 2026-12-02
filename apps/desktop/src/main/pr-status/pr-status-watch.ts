@@ -85,7 +85,7 @@ export class PrStatusWatchCoordinator {
        * (Forge Automation). A refused claim is released without spending an
        * attempt, so the watch still fires once the project allows it.
        */
-      stackHold?: (pr: PrSummary) => Promise<string | undefined>;
+      stackHold?: (pr: PrSummary, watch?: ThreadPullRequestWatchSummary) => Promise<string | undefined>;
       currentPr?: (key: string) => PrSummary | undefined;
       canStartChecksWake?: (thread: PrStatusWatchThreadRef) => boolean;
       allowsWatchDispatch?: (watch: ThreadPullRequestWatchSummary) => boolean;
@@ -437,7 +437,7 @@ export class PrStatusWatchCoordinator {
       await this.releaseClaim(claim, false);
       return;
     }
-    if (await this.options.stackHold?.(pr)) {
+    if (await this.options.stackHold?.(pr, claim.watch)) {
       await this.releaseClaim(claim, false);
       return;
     }
@@ -478,7 +478,7 @@ export class PrStatusWatchCoordinator {
         origin: "automation",
         canAdmit: async () => {
           const fresh = this.options.currentPr?.(claim.watch.prKey) ?? pr;
-          return matchesWake(fresh) && !await this.options.stackHold?.(fresh)
+          return matchesWake(fresh) && !await this.options.stackHold?.(fresh, claim.watch)
             && matchesWake(this.options.currentPr?.(claim.watch.prKey) ?? pr);
         },
         messageOrigin: {

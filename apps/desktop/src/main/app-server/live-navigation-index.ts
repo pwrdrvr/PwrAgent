@@ -1,3 +1,4 @@
+import { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
@@ -5,7 +6,7 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSu
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -69,7 +70,7 @@ type Source = {
   version(): string;
   sqlite(rows: ProviderRow[]): Promise<ProviderRow[]>;
   changedKeys(before: string, after: string): string[] | undefined;
-  list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean): Promise<Listing>;
+  list(scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean, archiveDisplay?: ArchiveDisplayDemand): Promise<Listing>;
   verifySeedDirectories?(index: NavigationQueryIndex): boolean;
   status?(row: ProviderRow): ProviderRow["threadStatus"];
   refresh?(backend: AppServerBackendKind, id: string, activity: boolean, workers: boolean): Promise<AppServerThreadSummary | undefined> | undefined;
@@ -144,6 +145,9 @@ export class LiveNavigationIndex {
   private changes = new Map<string, RowChange>();
   private readonly gaps = new Set<AppServerBackendScope | "overlay" | "saved" | "checkout" | "geometry">();
   private pending?: Promise<void>;
+  private archiveObservation?: ArchiveDisplayDemand;
+  private drainingArchiveDisplay?: ArchiveDisplayDemand;
+  private nextArchiveDisplay?: ArchiveDisplayDemand;
   private reconciling = false;
   private directoryReconciliation = false;
   private background?: ReturnType<typeof Promise.withResolvers<void>>;
@@ -377,7 +381,7 @@ export class LiveNavigationIndex {
     if (found) this.snoozeExpiredAt = Math.max(this.snoozeExpiredAt ?? 0, now);
   }
 
-  async read(): Promise<NavigationQueryIndex> {
+  async read(displayCaller?: string): Promise<NavigationQueryIndex> {
     this.observeVersion();
     const now = Date.now();
     if (this.hasExpiredSnooze(now)) {
@@ -385,6 +389,18 @@ export class LiveNavigationIndex {
     }
     if (this.needsRetry || (this.snapshot && this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs)) {
       this.gaps.add(this.source.backend);
+    }
+    if (displayCaller) {
+      this.archiveObservation?.request(displayCaller);
+      if (this.drainingArchiveDisplay && this.drainingArchiveDisplay !== this.archiveObservation) {
+        this.drainingArchiveDisplay.request(displayCaller);
+      }
+      // A read can return the cached page while its revalidation is queued.
+      // Promote that pass too. Later event-driven repairs get a fresh demand.
+      if (this.gaps.size || (!this.snapshot && !this.drainingArchiveDisplay)) {
+        this.nextArchiveDisplay ??= new ArchiveDisplayDemand();
+        this.nextArchiveDisplay.request(displayCaller);
+      }
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
       this.schedule();
@@ -412,6 +428,11 @@ export class LiveNavigationIndex {
   attachments(ref: NavigationIdentity) {
     const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return position === undefined ? [] : this.snapshot?.threads[position]?.prs ?? [];
+  }
+
+  isThreadSettled(ref: NavigationIdentity): boolean {
+    if (ref.ownerInstanceId || !this.snapshot) return false;
+    return navigationSettledThreadKeys(this.snapshot).has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
   hasPublishedThread(ref: NavigationIdentity): boolean {
@@ -539,6 +560,7 @@ export class LiveNavigationIndex {
       // can keep its seed. Verification consumes the marker before listing.
       if (this.needsRetry || !this.seedVerification) this.source.releaseSeedJoin?.();
       this.pending = undefined;
+      this.drainingArchiveDisplay = undefined;
       this.background = undefined;
       this.reconciling = false;
       if (!this.needsRetry && (this.gaps.size || this.changes.size)) this.schedule();
@@ -547,6 +569,14 @@ export class LiveNavigationIndex {
   }
 
   private async drain(): Promise<void> {
+    const display = this.nextArchiveDisplay ?? new ArchiveDisplayDemand();
+    this.drainingArchiveDisplay = display;
+    this.nextArchiveDisplay = undefined;
+    const list = (scope: AppServerBackendScope, saved: boolean, forceRefresh?: boolean) => {
+      if (scope !== "all" && scope !== "codex") return this.source.list(scope, saved, forceRefresh);
+      this.archiveObservation = display;
+      return this.source.list(scope, saved, forceRefresh, display);
+    };
     const observedAt = nextNavigationObservation();
     const prior = this.snapshot;
     let index = prior;
@@ -570,7 +600,7 @@ export class LiveNavigationIndex {
     } else if (index && gaps.length && gaps.every((scope) => scope !== "geometry" && scope !== "checkout" && scope !== "saved" && scope !== "overlay" && scope !== this.source.backend)) {
       for (const scope of gaps) {
         if (scope === "geometry" || scope === "checkout" || scope === "saved" || scope === "overlay") continue;
-        const observed = await this.source.list(scope, false);
+        const observed = await list(scope, false);
         const fresh = new Set<string>();
         const changes = new Map<string, RowChange>();
         for (const row of observed.rows) {
@@ -598,7 +628,7 @@ export class LiveNavigationIndex {
           const includesCodex = this.source.backend === "all" || this.source.backend === "codex";
           const [saved, codex] = await Promise.all([
             this.source.sqlite([...this.providers.values()]),
-            includesCodex ? this.source.list("codex", false, true) : undefined,
+            includesCodex ? list("codex", false, true) : undefined,
           ]);
           const rows = codex?.coverage?.state === "complete" ? saved.filter((row) => row.source !== "codex") : saved;
           this.providers = new Map(rows.map((row) => [key(row), compact(row)]));
@@ -608,7 +638,7 @@ export class LiveNavigationIndex {
         }
         const providerScope = scope;
         this.lastDiscovery = Date.now();
-        const listing = await this.source.list(providerScope, !prior, gaps.includes("saved"));
+        const listing = await list(providerScope, !prior, gaps.includes("saved"));
         if (this.disposed) throw new Error("Navigation source was replaced.");
         // A failed provider listing has no authority to remove its saved rows.
         if (listing.coverage?.state === "complete" || !prior) {
@@ -620,7 +650,10 @@ export class LiveNavigationIndex {
         if (!prior) {
           const verify = listing.verifyAfterSeed ? this.source.backend : listing.checkoutsAfterSeed ? "checkout" : undefined;
           if (verify) {
-            if (!gaps.length && !this.gaps.size && !this.changes.size) this.seedVerification = verify;
+            if (!gaps.length && !this.gaps.size && !this.changes.size) {
+              this.seedVerification = verify;
+              if (listing.verifyAfterSeed) this.nextArchiveDisplay = display;
+            }
             this.gaps.add(verify);
           }
         }

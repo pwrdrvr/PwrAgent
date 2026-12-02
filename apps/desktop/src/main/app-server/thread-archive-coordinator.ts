@@ -4962,6 +4962,13 @@ export class ThreadArchiveCoordinator {
       .map(async (scope) => { await scope.prepare(this.archiveWorkspaceMutationsFor(scope, mutations)); }));
   }
 
+  /** Publishing the active rows fences cleanup evidence and active provider reads.
+   * Archive mutations already fence the archived walk at their own boundary. */
+  fenceStartupInventoryPublication(): void {
+    this.archiveCleanupReads.invalidate();
+    this.context.providers.codex.invalidateThreadListings?.(undefined, "active");
+  }
+
   invalidateArchiveCleanupReads(
     backend?: AppServerBackendKind,
     notification?: AppServerNotification,

@@ -55,9 +55,10 @@ async function observeSystemConfig(inputs: InventoryInputs, demand: PrMetadataDe
   }
 }
 
-function shareableConfig(parsed: ReturnType<typeof parsePrConfigWithOrigins>, commonDir: string) {
-  if (!parsed) return undefined;
-  const { configuration, sources, records } = parsed;
+function shareableConfig(
+  { sources, records }: NonNullable<ReturnType<typeof parsePrConfigWithOrigins>>,
+  configuration: GitRemoteConfiguration | undefined, commonDir: string,
+) {
   const remote = configuration?.remotes[0];
   if (!sources?.localOrigins.has(path.join(commonDir, "config")) || configuration?.hasConditionalIncludes
     || configuration?.remotes.length !== 1 || remote?.name !== "origin"
@@ -104,11 +105,12 @@ async function sampleConfig(cwd: string, checkout: LinkedCheckout, inputs: Inven
     const result = await read(demand);
     const parsed = parsePrConfigWithOrigins(checkout.directory, result.stdout);
     if (!parsed) return undefined;
-    // Single-branch evidence belongs to this checkout's Git invocation.
+    // Only the exact bundled Git can supply a single-branch sample. Sharing
+    // it also requires the ordinary checkout and config witnesses below.
     const configuration = parsed.configuration ?? (result.allowSingleBranchOrigin && !result.stderr
       ? parseGitRemoteConfigRecords(parsed.records, true) : undefined);
     const exact: ConfigSample = { configuration, sampleOrder: result.sampleOrder };
-    const sources = shareableConfig(parsed, checkout.commonDir);
+    const sources = shareableConfig(parsed, configuration, checkout.commonDir);
     if (!roots || roots.gitDir !== checkout.gitDir || result.stderr || !sources) return { exact };
     const includes = [...sources.includes].filter((file) => !roots.paths.has(file));
     const trackedPaths = new Set([...roots.paths, ...includes]);

@@ -130,6 +130,9 @@ export class PrAutoDispatchCoordinator {
         listener: (entries: readonly ProviderConcurrencyWaitEntry[]) => void,
       ) => () => void;
       isBackgroundPollingEnabled?: () => boolean;
+      isThreadEligible?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isThreadEligibleNow?: (thread: { backend: AppServerBackendKind; threadId: string }) => boolean;
+      isCurrentWinner?: (thread: { backend: AppServerBackendKind; threadId: string }, pr: PrSummary) => boolean | Promise<boolean>;
       isPrAttached?: (params: {
         backend: AppServerBackendKind;
         threadId: string;
@@ -254,6 +257,7 @@ export class PrAutoDispatchCoordinator {
         outcomes.push({ threadKey, status: "disabled" });
         continue;
       }
+      if (this.options.isThreadEligible?.(identity) === false) continue;
 
       await this.options.store.resolveThreadPrAutoDispatchIncident({
         ...identity,
@@ -485,8 +489,12 @@ export class PrAutoDispatchCoordinator {
     });
   }
 
-  async resume(): Promise<void> {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+  async resume(refreshEligibility = false): Promise<void> {
+    if (refreshEligibility) {
+      await this.resumePromise;
+      this.resumed = false;
+    }
+    if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
     if (this.resumed) return;
     if (this.resumePromise) return await this.resumePromise;
     this.resumePromise = this.resumeFromStore()
@@ -517,7 +525,7 @@ export class PrAutoDispatchCoordinator {
     identity: { backend: AppServerBackendKind; threadId: string },
     pending: ThreadPrAutoDispatchPending,
   ): void {
-    if (this.options.isBackgroundPollingEnabled?.() === false) return;
+    if (this.options.isBackgroundPollingEnabled?.() === false || this.options.isThreadEligible?.(identity) === false) return;
     const threadKey = this.threadKey(identity);
     this.clearTimer(threadKey);
     const timer = setTimeout(() => {
@@ -539,8 +547,10 @@ export class PrAutoDispatchCoordinator {
     let slotReleaseReason: "cancelled" | "failed" = "cancelled";
     try {
     if (this.closed || this.options.isBackgroundPollingEnabled?.() === false) return;
+    const stillEligible = () => this.options.isThreadEligible?.(identity) !== false;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const record = await this.options.store.getThreadPrAutoDispatchPending(identity);
-    if (!record || record.pending.fingerprint !== fingerprint) return;
+    if (!record || record.pending.fingerprint !== fingerprint || !stillEligible()) return;
     if (this.projectDisallows(identity, record.pending.eventKinds)) {
       await this.cancelForProject(identity, record.pending, this.now());
       return;
@@ -567,7 +577,10 @@ export class PrAutoDispatchCoordinator {
       ...identity,
       prKey: record.pending.prKey,
     })) ?? true;
+    if (!stillEligible()) return;
     const currentPr = this.options.getCurrentPr?.(record.pending.prKey);
+    if (currentPr && this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, currentPr)) return;
+    if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
     const handsOff = currentPr && this.options.handsOff?.(identity, currentPr);
     if (handsOff) {
       await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${handsOff}`);
@@ -613,7 +626,7 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
-    if (this.closed) return;
+    if (this.closed || !stillEligible()) return;
     if (this.options.providerConcurrency && !ownsSlot) {
       const slot = this.options.providerConcurrency.requestSlot({
         id: waitId,
@@ -668,7 +681,7 @@ export class PrAutoDispatchCoordinator {
       return;
     }
 
-    if (this.options.isBackgroundPollingEnabled?.() === false) {
+    if (this.options.isBackgroundPollingEnabled?.() === false || !stillEligible()) {
       await this.restoreAfterBusy(identity, fingerprint, now);
       return;
     }
@@ -714,7 +727,9 @@ export class PrAutoDispatchCoordinator {
 
     let admissionHold: string | undefined;
     let admissionHandsOff: string | undefined;
+    let admissionWinnerChanged = false;
     const currentAdmissionPr = () => {
+      if (!stillEligible() || this.options.isThreadEligibleNow?.(identity) === false) return;
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
       const latestEvent = latest && buildPrAutoDispatchEvent(latest, this.kindFilter(identity));
       if (!latest || latestEvent?.fingerprint !== fingerprint) return;
@@ -741,6 +756,10 @@ export class PrAutoDispatchCoordinator {
       const { baseRefName, baseSha } = latest;
       admissionHold = await this.options.stackHold?.(latest);
       if (admissionHold) return false;
+      if (this.options.isCurrentWinner && !await this.options.isCurrentWinner(identity, latest)) {
+        admissionWinnerChanged = true;
+        return false;
+      }
       const current = currentAdmissionPr();
       // The incident fingerprint survives a retarget. Settlement evidence
       // still belongs to the base branch and tip that the stack read saw.
@@ -806,8 +825,9 @@ export class PrAutoDispatchCoordinator {
         return;
       }
       if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
-        if (admissionHold) this.clearTimer(this.threadKey(identity));
-        activity(admissionHold ?? "Thread busy: repair refunded, retrying in 30 seconds", "warning", { delta: 1 });
+        if (admissionHold || admissionWinnerChanged) this.clearTimer(this.threadKey(identity));
+        activity(admissionHold ?? (admissionWinnerChanged ? "Auto-fix owner changed: repair refunded"
+          : "Thread busy: repair refunded, retrying in 30 seconds"), "warning", { delta: 1 });
       }
       return;
     }
@@ -865,14 +885,16 @@ export class PrAutoDispatchCoordinator {
       now,
       scheduledAt: now + PR_AUTO_DISPATCH_DELAY_MS,
     });
-    let records = await this.options.store.listPendingThreadPrAutoDispatches();
+    const readEligible = async () => (await this.options.store.listPendingThreadPrAutoDispatches())
+      .filter((record) => this.options.isThreadEligible?.(record) !== false);
+    let records = await readEligible();
     let refreshedPrKeys: ReadonlySet<string> | undefined;
     if (records.length > 0 && this.options.refreshPendingPrs) {
       try {
         refreshedPrKeys = await this.options.refreshPendingPrs(
           records.map((record) => record.pending),
         );
-        records = await this.options.store.listPendingThreadPrAutoDispatches();
+        records = await readEligible();
       } catch {
         this.armRecovery(this.now() + PR_AUTO_DISPATCH_RESUME_RETRY_MS);
         return;

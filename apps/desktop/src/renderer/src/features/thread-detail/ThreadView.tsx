@@ -226,7 +226,6 @@ import {
 } from "./thread-rewind";
 import { LiveWorkRail } from "./LiveWorkRail";
 import {
-  codexMcpSignInHint,
   McpInventoryPanel,
   type McpInventoryPanelRequest,
 } from "./McpInventoryPanel";
@@ -1694,9 +1693,8 @@ export function ThreadView(props: ThreadViewProps) {
     }
   };
   const [mcpInventoryRequest, setMcpInventoryRequest] =
-    useState<McpInventoryPanelRequest>();
+    useState<McpInventoryPanelRequest & { threadKey: string }>();
   const mcpInventoryRequestSequence = useRef(0);
-  const mcpSignInCheck = useRef<{ key: string; names: Set<string> } | undefined>(undefined);
   useEffect(() => {
     setMcpInventoryRequest(undefined);
   }, [selectedThreadKey]);
@@ -1817,13 +1815,17 @@ export function ThreadView(props: ThreadViewProps) {
   );
   const showMcpInventory = useCallback(
     (detail: McpInventoryPanelRequest["detail"]): void => {
+      if (!selectedThreadKey) {
+        return;
+      }
       mcpInventoryRequestSequence.current += 1;
       setMcpInventoryRequest({
         detail,
         requestId: mcpInventoryRequestSequence.current,
+        threadKey: selectedThreadKey,
       });
     },
-    [],
+    [selectedThreadKey],
   );
   const onSetThreadLock = props.onSetThreadLock;
   const lockThreadFromComposer = useMemo(
@@ -2714,27 +2716,6 @@ export function ThreadView(props: ThreadViewProps) {
         return;
       }
 
-      const hint = selectedThread.source === "codex" ? codexMcpSignInHint(event.notification) : undefined;
-      if (hint && selectedThreadKey && props.desktopApi?.listThreadMcpServers) {
-        const key = selectedThreadKey;
-        if (mcpSignInCheck.current?.key === key) {
-          mcpSignInCheck.current.names.add(hint);
-        } else {
-          const pending = { key, names: new Set([hint]) };
-          mcpSignInCheck.current = pending;
-          const target = selectedThread.federation?.ref.target ?? readRendererFederationTarget();
-          void props.desktopApi.listThreadMcpServers({
-            backend: "codex", threadId: selectedThread.id, federationTarget: target, detail: "toolsAndAuthOnly",
-          }).then(({ servers }) => {
-            if (mcpSignInCheck.current !== pending || selectedThreadKeyRef.current !== key) return;
-            if (servers.some((server) => pending.names.has(server.name) && server.authStatus === "notLoggedIn")) {
-              setMcpInventoryRequest({ requestId: ++mcpInventoryRequestSequence.current, detail: "toolsAndAuthOnly", servers });
-            }
-          }).catch(() => undefined).finally(() => {
-            if (mcpSignInCheck.current === pending) mcpSignInCheck.current = undefined;
-          });
-        }
-      }
       if (
         event.notification.method === "mcpServer/startupStatus/updated"
         || event.notification.method === "mcpServer/oauthLogin/completed"
@@ -3074,7 +3055,6 @@ export function ThreadView(props: ThreadViewProps) {
     deferLiveTranscriptEntry,
     liveNotificationTurnId,
     selectedThread,
-    selectedThreadKey,
     updatePendingProtocolActivityEntries,
   ]);
 
@@ -3761,6 +3741,7 @@ export function ThreadView(props: ThreadViewProps) {
           ) : null}
 
           {mcpInventoryRequest
+            && mcpInventoryRequest.threadKey === selectedThreadKey
             && (selectedThread?.source === "codex"
               || selectedThread?.source === "claude") ? (
             <McpInventoryPanel

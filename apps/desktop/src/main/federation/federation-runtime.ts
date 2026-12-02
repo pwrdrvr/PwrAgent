@@ -517,6 +517,7 @@ import {
   isSidebarDisplayQuery,
   nonLiveNavigationSummaryRevision,
   navigationPullRequestProjection,
+  isExplicitSettledPrRequest,
   navigationQueryShowsStacks,
 } from "../app-server/navigation-query-source";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
@@ -8137,7 +8138,8 @@ async function mountRemoteParentForLocalChild(
         }
         return await getDesktopNavigationQueryStore().readPage({
           request: query, scopeKey: "renderer-local",
-          pullRequests: navigationPullRequestProjection({ kind: query.query.kind, signal }),
+          pullRequests: navigationPullRequestProjection({ kind: query.query.kind, signal, backend: query.backend,
+            explicitSettledDemand: isExplicitSettledPrRequest(query) }),
           loadIndex: async () => {
             const index = await loadLocalNavigationQueryIndex({ backend: query.backend, callerReason: "created-child-parent" });
             signal.throwIfAborted();
@@ -8308,13 +8310,14 @@ function localBackendOperations(
             : Math.min(request.deadlineAt ?? rpcOptions.deadlineAt, rpcOptions.deadlineAt) },
           load: ({ signal, deadlineAt }) => getDesktopNavigationQueryStore().readPage({
             incremental: sidebar,
-            pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend }),
+            pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend,
+        explicitSettledDemand: isExplicitSettledPrRequest(request) }),
             loadIndex: async () => {
               await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               return load({ backend: request.backend,
                 useSavedStartupInventory: request.query.kind === "group-members",
-                callerReason: "federation-navigation-query", includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
+                callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,
           }),

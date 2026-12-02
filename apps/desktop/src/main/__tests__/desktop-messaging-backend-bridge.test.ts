@@ -567,11 +567,13 @@ describe("DesktopMessagingBackendBridge", () => {
   });
 
   it("returns a broad snapshot before its stale directory batch finishes", async () => {
+    const parked: NavigationSnapshot["threads"][number] = { id: "parked", source: "codex", title: "Parked",
+      titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false }, settledAt: 1 };
     reconcileNavigationSnapshot.mockResolvedValueOnce({
       backend: "all",
       fetchedAt: 1_000,
       unchanged: false,
-      threads: [],
+      threads: [parked],
       inboxThreadKeys: [],
       directories: [
         {
@@ -580,6 +582,14 @@ describe("DesktopMessagingBackendBridge", () => {
           label: "PwrAgnt",
           path: "/repos/PwrAgnt",
           threadKeys: [],
+          needsAttentionCount: 0,
+        },
+        {
+          key: "directory:/repos/parked",
+          kind: "directory",
+          label: "Parked",
+          path: "/repos/parked",
+          threadKeys: ["codex:parked"],
           needsAttentionCount: 0,
         },
       ],
@@ -612,7 +622,7 @@ describe("DesktopMessagingBackendBridge", () => {
     const bridge = new DesktopMessagingBackendBridge(registry);
 
     await expect(bridge.getNavigationSnapshot({})).resolves.toMatchObject({
-      directories: [{ key: "directory:/repos/PwrAgnt" }],
+      directories: [{ key: "directory:/repos/PwrAgnt" }, { key: "directory:/repos/parked" }],
     });
     expect(refreshDirectoryGitStatuses).toHaveBeenCalledExactlyOnceWith({
       directoryKeys: ["directory:/repos/PwrAgnt"],

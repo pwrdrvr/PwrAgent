@@ -110,6 +110,9 @@ function createHarness(options: {
   targetStore?: SqliteOverlayStore;
   busy?: boolean;
   gate?: boolean;
+  isThreadEligible?: () => boolean;
+  isThreadEligibleNow?: () => boolean;
+  isCurrentWinner?: () => boolean;
   currentPr?: PrSummary;
   pauseGateWhenBudgetPaused?: boolean;
   onPendingChanged?: (pending: ThreadPrAutoDispatchPending | null) => void;
@@ -151,6 +154,9 @@ function createHarness(options: {
     },
     isPrAttached: () => true,
     isBackgroundPollingEnabled: () => gate,
+    isThreadEligible: options.isThreadEligible,
+    isThreadEligibleNow: options.isThreadEligibleNow,
+    isCurrentWinner: options.isCurrentWinner,
     ...(options.allowsEventKind
       ? { allowsEventKind: (_identity, kind) => options.allowsEventKind!(kind) }
       : {}),
@@ -206,6 +212,50 @@ it("keeps an upper-layer failure from spending an attempt when its parent become
   expect(harness.submitTurnIfIdle.mock.calls[0]?.[0].input[0]).toMatchObject({
     text: expect.stringContaining("Automatic attempt: 1/2"),
   });
+});
+
+it("leaves an already pending repair dormant while the thread is filed away", async () => {
+  let eligible = true;
+  const harness = createHarness({ isThreadEligible: () => eligible });
+  await observe(harness.coordinator, pr());
+  eligible = false;
+  await runCountdown();
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  await harness.coordinator.resume(true);
+  expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  eligible = true;
+  await harness.coordinator.resume(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledOnce();
+  harness.coordinator.close();
+});
+
+it("rechecks the elected thread before a parked repair can submit", async () => {
+  let winner = true;
+  const harness = createHarness({ isCurrentWinner: () => winner });
+  try {
+    await observe(harness.coordinator, pr());
+    winner = false;
+    await runCountdown();
+    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+  } finally {
+    harness.coordinator.close();
+  }
+});
+
+it("blocks a repair when committed placement changes before final turn admission", async () => {
+  let filedAway = false;
+  const harness = createHarness({ isThreadEligible: () => true,
+    isThreadEligibleNow: () => !filedAway, beforeAdmission: () => { filedAway = true; } });
+  try {
+    await observe(harness.coordinator, pr());
+    await runCountdown();
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledOnce();
+    await expect(harness.submitTurnIfIdle.mock.results[0]?.value).resolves.toEqual({ status: "busy" });
+    expect(await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "thread-1" })).toBeDefined();
+  } finally {
+    harness.coordinator.close();
+  }
 });
 
 it("records duplicate held incidents without SQLite writes, then reads the current head", async () => {

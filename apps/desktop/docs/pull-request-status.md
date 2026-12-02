@@ -96,6 +96,15 @@ three per tick, and excludes focused threads. Selection and the owner’s
 seen timestamp can put a thread in that pool. A background inventory event
 does not count as access.
 
+Settled threads and their filed-away trays contribute no passive checkout
+validation, implicit poll targets, or automatic repair demand. Saved PR rows
+remain visible, with canonical status when the owner already has it. A PR
+attached only to filed-away threads no longer claims local status authority
+through those attachments. Active attachments can still own the same PR.
+Persisted watches supply their own by-number demand and can wake the thread.
+When a tray returns to active navigation, the owner reconciles its current
+attachments before restoring ordinary polling and repair eligibility.
+
 Watch creation and Auto-fix delivery check the attached PR against the current
 primary checkout. Auto-fix validates candidates in election order before a
 repair claim. Sandbox cleanup validates attachment membership before treating

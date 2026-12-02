@@ -13,7 +13,7 @@ const MAX_ACTIVE_FILE_PROBES = /^[0-9]{1,4}$/.test(poolSize)
   ? Math.max(0, Math.min(4, Number(poolSize)) - 1) : 0;
 let activeFileProbes = 0;
 let timedOutFileProbes = 0;
-export const PR_METADATA_PRIORITY = { background: 0, page: 1, selected: 2 };
+export const PR_METADATA_PRIORITY = { paused: Number.NEGATIVE_INFINITY, background: 0, page: 1, selected: 2 };
 
 export type PrMetadataDemand = {
   allowForgeLookup?: false;
@@ -201,7 +201,7 @@ export class SharedPrMetadataRead<T> {
         }
       },
       priority: () => {
-        let priority = PR_METADATA_PRIORITY.background;
+        let priority = this.readers.size ? PR_METADATA_PRIORITY.paused : PR_METADATA_PRIORITY.background;
         for (const reader of this.readers) priority = Math.max(priority, reader.priority?.() ?? PR_METADATA_PRIORITY.background);
         return priority;
       },
@@ -213,7 +213,8 @@ export class SharedPrMetadataRead<T> {
     signal?.throwIfAborted();
     const reader = { ...demand };
     this.readers.add(reader);
-    if (reader.priority?.() === PR_METADATA_PRIORITY.selected) wakeProcessJobs();
+    // A new reader can revive a shared job paused by its previous demand.
+    wakeProcessJobs();
     let onAbort: (() => void) | undefined;
     try {
       if (this.checkoutWaits) reader.checkoutWaitChanged?.(true);
