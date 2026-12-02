@@ -1229,7 +1229,12 @@ export class NavigationWindowQueries {
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
       && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && !trayCoveredByIndex;
-    if ((seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
+    const summaryDescriptor = method === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD && request.federationTarget?.scope === "remote"
+      && federationTargetsEqual(request.federationTarget, event.federationTarget)
+      && (request.query.kind === "exact" || request.query.kind === "children")
+      && (!page || Boolean(page.selectionDirectory) || resource.membershipUncertain);
+    if (summaryDescriptor && (resource.membershipUncertain || page?.coverage.state !== "complete")) return true;
+    if ((summaryDescriptor || seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
       && typeof params?.threadId === "string") {
       const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
       // The peer builds its proof before row expansion stamps federated refs.
@@ -1241,6 +1246,7 @@ export class NavigationWindowQueries {
           && request.query.parent.threadId === ref.threadId && request.query.parent.ownerInstanceId === sourceOwner;
         return parent && (seen ? "parent-or-row" : true);
       }
+      if (summaryDescriptor) return true;
       // A complete tray proves its own rows. Its descriptor counts the whole
       // project even when the owner could not include the dependency proof.
       if (request.query.kind === "children" && request.query.directoryKey && page.selectionDirectory) {

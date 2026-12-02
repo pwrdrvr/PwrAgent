@@ -37,6 +37,11 @@ export class NavigationDirectoryScope {
   private byThread?: Map<string, ScopedThread>;
   private byPath?: Map<string, ScopedPath>;
 
+  private resumeRevision = 0;
+
+  /** Non-live reads must observe fresh Codex summaries even when membership is stable. */
+  summaryCheckpoint(): number { return this.resumeRevision; }
+
   checkpoint(): number { return this.revision; }
 
   knownCodexStart(backend: AgentEvent["backend"], notification: AgentEvent["notification"]): string | undefined {
@@ -50,6 +55,10 @@ export class NavigationDirectoryScope {
   invalidate(event: AgentEvent): void {
     if (event.federationTarget?.scope === "remote") return;
     const method = event.notification.method;
+    if (method === "thread/started" && event.backend === "codex" && event.notification.params.navigationChanged === false) {
+      this.resumeRevision++;
+      return;
+    }
     const sourceMethod = method === "navigation/invalidated"
       ? (event.notification.params as { sourceMethod?: unknown }).sourceMethod : method;
     if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;

@@ -18,7 +18,7 @@ import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page
 import { expandWindowNavigationPage, NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 
 function fixture(observe?: (event: AgentEvent) => void, durable = false,
-  refresh?: ConstructorParameters<typeof LiveNavigationIndex>[0]["refresh"], pauseProjection?: () => Promise<void> | undefined) {
+  refresh?: ConstructorParameters<typeof LiveNavigationIndex>[0]["refresh"], pauseProjection?: () => Promise<void> | undefined, degradedCodex = false) {
   const db = durable ? openInMemoryStateDb() : undefined;
   const storage = db && new SqliteOverlayStore(db);
   const providers = new Map<string, AppServerThreadSummary>(["a", "b", "c", "d"].map((id) =>
@@ -61,14 +61,15 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
     return { threads, coverage, ...directories(threads) };
   });
   const live = new LiveNavigationIndex({
-    backend: "all", version: () => `${version}:${changedOverlays.length}`,
+    backend: degradedCodex ? "codex" : "all", version: () => `${version}:${changedOverlays.length}`,
     changedKeys: (before) => changedOverlays.slice(Number(before.split(":")[1])),
     sqlite: async (known) => { const result = structuredClone(rows().filter((row) => known.some((old) => old.id === row.id))); await gate; return result; },
     list: async (scope) => {
       lists.push(scope);
       const captured = structuredClone(rows());
       await gate;
-      return { rows: captured, coverage: { state: "complete" } };
+      return degradedCodex ? { rows: captured.filter((row) => row.id !== "b"), coverage: { state: "degraded" } }
+        : { rows: captured, coverage: { state: "complete" } };
     },
     join,
     cached: (_, id) => providers.get(id), refresh,
@@ -331,6 +332,21 @@ it("does not publish another sidebar invalidation after a delayed replay leaves 
     expect(read).toHaveBeenCalledTimes(2);
     expect((await f.live.read()).threads.find(({ id }) => id === "a")?.title).toBe("New title");
   } finally { reply.resolve(); window.dispose(); f.close(); }
+});
+
+it("recovers a known resume missing from a degraded Codex index by point read", async () => {
+  const refresh = vi.fn(async (_backend: string, id: string) => f.providers.get(id));
+  const f = fixture(undefined, false, refresh, undefined, true);
+  try {
+    expect((await f.live.read()).threads.map(({ id }) => id)).not.toContain("b");
+    f.emit({ method: "thread/started", params: { threadId: "b", navigationChanged: false } });
+    await f.live.read();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const next = await f.live.read();
+    expect(next.threads.find(({ id }) => id === "b")).toMatchObject({ title: f.providers.get("b")!.title });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(f.lists).toEqual(["codex"]);
+  } finally { f.close(); }
 });
 
 it.each([false, true])("publishes only changed summary rows after known child resumes (delayed: %s)", async (delayed) => {

@@ -26016,6 +26016,8 @@ export class DesktopBackendRegistry {
       }
       const knownStart = event.federationTarget?.scope !== "remote" && this.navigationDirectoryScope.knownCodexStart(event.backend, event.notification);
       if (knownStart) {
+        // Fence provider listings before advancing the revision used by non-live page and index readers.
+        this.invalidateThreadListCache(event.backend);
         const { params } = event.notification as Extract<AppServerNotification, { method: "thread/started" }>;
         event = { ...event, notification: { method: "thread/started", params: { ...params, threadId: knownStart, navigationChanged: false } } };
       }

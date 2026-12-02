@@ -283,7 +283,7 @@ describe("NavigationQueryPool", () => {
     pool.release("queue");
   });
 
-  it("serves a pre-event page to its own reader and gives a post-event refresh a page built after it", async () => {
+  it.each(["invalidation", "resume revision"])("serves a pre-event page to its own reader and fences later reads by %s", async (cause) => {
     const pool = new NavigationQueryPool();
     let finish!: (value: NavigationQueryPage) => void;
     let finishStarted!: (value: NavigationQueryPage) => void;
@@ -297,9 +297,10 @@ describe("NavigationQueryPool", () => {
     const remote = pool.read({ consumerId: "remote", request: {
       ...request, federationTarget: { scope: "remote", instanceId: "other-owner" },
     }, load: remoteLoad });
-    pool.invalidateQueryOwner();
-    const refreshed = pool.read({ consumerId: "map", request, load });
-    const joined = pool.read({ consumerId: "star-map", request, load });
+    if (cause === "invalidation") pool.invalidateQueryOwner();
+    const summaryRevision = cause === "resume revision" ? 1 : undefined;
+    const refreshed = pool.read({ consumerId: "map", request, load, summaryRevision });
+    const joined = pool.read({ consumerId: "star-map", request, load, summaryRevision });
     finish(page);
     finishRemote(page);
     await expect(remote).resolves.toEqual(page);

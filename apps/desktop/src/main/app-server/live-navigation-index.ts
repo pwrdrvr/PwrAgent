@@ -844,7 +844,9 @@ export class LiveNavigationIndex {
         this.source.forget?.(id);
         continue;
       }
-      if (!previous && !change.discovered) continue;
+      // Owner membership can be complete while this provider index lacks the row.
+      const discover = change.discovered || (!previous && change.replayed);
+      if (!previous && !discover) continue;
       const refresh = (change.activity || change.workers)
         ? this.source.refresh?.(change.backend, change.id, Boolean(change.activity), Boolean(change.workers)) : undefined;
       let fresh: AppServerThreadSummary | undefined;
@@ -876,7 +878,7 @@ export class LiveNavigationIndex {
       if (change.activity && change.provider?.updatedAt === undefined && cached?.updatedAt !== undefined
         && (provider.updatedAt ?? 0) < cached.updatedAt) provider.updatedAt = cached.updatedAt;
       provider.threadStatus = this.source.status?.(provider) ?? provider.threadStatus;
-      if (change.discovered) delete provider.archivedAt;
+      if (discover) delete provider.archivedAt;
       if (!refreshCheckouts && provider.source === "codex" && (previous?.projectKey || provider.projectKey || previous?.gitOriginUrl || provider.gitOriginUrl)
         && (!previous || previous.projectKey !== provider.projectKey || previous.gitOriginUrl !== provider.gitOriginUrl
           || !isDeepStrictEqual(previous.linkedDirectories, provider.linkedDirectories))) {

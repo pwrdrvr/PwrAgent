@@ -61,6 +61,25 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 
 describe("DesktopBackendRegistry", () => {
+  it("fences cached provider summaries on resume without a sidebar or an eager listing", async () => {
+    const row = { id: "child", source: "codex" as const, title: "Before", titleSource: "explicit" as const, linkedDirectories: [] };
+    const client = new MockBackendClient({ threads: [row] });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    const list = () => registry.listThreads({ backend: "codex", callerReason: "navigation-snapshot" });
+    try {
+      const before = await list();
+      expect(before[0]?.title).toBe(row.title);
+      const scope = registry.navigationDirectoryScope;
+      scope.remember({ threads: [{ ...row, inbox: { inInbox: false } }], directories: [], coverage: { state: "complete" } }, scope.checkpoint());
+      const calls = client.listThreadsCallCount;
+      const updated = { ...row, title: "Provider rename", updatedAt: 123 };
+      client.setThreads([updated]);
+      await client.emit({ method: "thread/started", params: { threadId: row.id } });
+      expect(client.listThreadsCallCount).toBe(calls);
+      expect(await list()).toMatchObject([{ id: updated.id, title: updated.title, updatedAt: updated.updatedAt }]);
+    } finally { await registry.close(); }
+  });
+
   it("keeps known Codex children out of discovery when a resume replays thread/started", async () => {
     const client = new MockBackendClient({ threads: [] });
     const registry = createDesktopBackendRegistry({

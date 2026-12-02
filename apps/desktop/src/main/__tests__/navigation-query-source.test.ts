@@ -108,6 +108,24 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
   };
 }
 
+it("fences retained owner indexes on resume before a peer rereads its pin", async () => {
+  const source = createSource();
+  const row: NavigationThreadSummary = { id: "child", source: "codex", title: "Before", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: false } };
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads }) => ({ threads, directories: [] }));
+  source.listThreads.mockResolvedValue([row]);
+  expect((await source.read()).threads[0]?.title).toBe(row.title);
+  const updated = { ...row, title: "Provider rename" };
+  source.listThreads.mockResolvedValue([updated]);
+  const resume: AgentEvent = { backend: "codex", notification: {
+    method: "thread/started", params: { threadId: row.id, navigationChanged: false },
+  } };
+  source.navigationDirectoryScope.invalidate(resume);
+  for (const listener of source.listeners) listener(resume);
+  expect(joined).toHaveBeenCalledTimes(1);
+  expect((await source.read()).threads[0]?.title).toBe(updated.title);
+});
+
 it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)(
   "scopes Codex lifecycle reads for an %s", async (scenario) => {
   const source = createSource();

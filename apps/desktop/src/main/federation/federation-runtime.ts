@@ -515,6 +515,7 @@ import {
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
   isSidebarDisplayQuery,
+  nonLiveNavigationSummaryRevision,
   navigationPullRequestProjection,
   navigationQueryShowsStacks,
 } from "../app-server/navigation-query-source";
@@ -8302,7 +8303,7 @@ function localBackendOperations(
     async getNavigationQueryPage(request, rpcOptions) {
       const sidebar = isSidebarDisplayQuery(request);
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
-        getDesktopNavigationQueryPool().read({ consumerId, scopeKey,
+        getDesktopNavigationQueryPool().read({ consumerId, scopeKey, summaryRevision: nonLiveNavigationSummaryRevision(request),
           request: { ...request, deadlineAt: rpcOptions?.deadlineAt === undefined ? request.deadlineAt
             : Math.min(request.deadlineAt ?? rpcOptions.deadlineAt, rpcOptions.deadlineAt) },
           load: ({ signal, deadlineAt }) => getDesktopNavigationQueryStore().readPage({

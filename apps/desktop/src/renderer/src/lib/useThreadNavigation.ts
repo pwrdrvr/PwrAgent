@@ -2332,6 +2332,16 @@ function applyThreadRewindUpdate(
   return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
 }
 
+function loadedThreadIdentityKeys(backend: AppServerBackendKind, threadId: string, federationTarget?: FederationTarget) {
+  // Local rows can have either an ordinary identity or an explicit local target.
+  return federationTarget?.scope === "remote"
+    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
+    : [
+        buildThreadIdentityKey(backend, threadId),
+        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
+      ];
+}
+
 function applyThreadStatusUpdate(
   snapshot: NavigationLoadedRows | undefined,
   params: {
@@ -2341,14 +2351,15 @@ function applyThreadStatusUpdate(
     threadStatus: AppServerThreadStatus;
   }
 ): NavigationLoadedRows | undefined {
-  const key = params.federationTarget?.scope === "remote"
-    ? federatedThreadIdentityKey({ backend: params.backend, target: params.federationTarget, threadId: params.threadId })
-    : buildThreadIdentityKey(params.backend, params.threadId);
-  const row = snapshot?.threadRows.get(key);
-  if (!snapshot || !row || row.threadStatus === params.threadStatus) return snapshot;
-  const threadRows = new Map(snapshot.threadRows);
-  threadRows.set(key, { ...row, threadStatus: params.threadStatus });
-  return { ...snapshot, threadRows };
+  if (!snapshot) return snapshot;
+  let threadRows: Map<string, NavigationPresentedThread> | undefined;
+  for (const key of loadedThreadIdentityKeys(params.backend, params.threadId, params.federationTarget)) {
+    const row = snapshot.threadRows.get(key);
+    if (!row || row.threadStatus === params.threadStatus) continue;
+    threadRows ??= new Map(snapshot.threadRows);
+    threadRows.set(key, { ...row, threadStatus: params.threadStatus });
+  }
+  return threadRows ? { ...snapshot, threadRows } : snapshot;
 }
 
 function applyThreadPullRequestsUpdate(
@@ -2670,15 +2681,8 @@ function applyThreadCodexEnvironmentUpdate(
   }
 
   const { backend, federationTarget, threadId, codexEnvironmentRuntime } = params;
-  // Local rows can have either an ordinary identity or an explicit local target.
-  const keys = federationTarget?.scope === "remote"
-    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
-    : [
-        buildThreadIdentityKey(backend, threadId),
-        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
-      ];
   let threadRows: Map<string, NavigationPresentedThread> | undefined;
-  for (const key of keys) {
+  for (const key of loadedThreadIdentityKeys(backend, threadId, federationTarget)) {
     const row = snapshot.threadRows.get(key);
     if (!row || row.codexEnvironmentRuntime === codexEnvironmentRuntime
       || row.source !== backend || row.id !== threadId || !federationTargetsEqual(row.federation?.ref.target, federationTarget)) continue;

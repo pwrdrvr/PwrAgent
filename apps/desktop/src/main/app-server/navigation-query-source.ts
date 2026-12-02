@@ -482,6 +482,13 @@ export function isSidebarDisplayQuery(request: NavigationQueryRequest): boolean 
   return request.consumer === "main-sidebar" && request.query.kind !== "group-members" && request.query.kind !== "star-map";
 }
 
+/** Captured at admission so a peer reading after a resume cannot join a pre-resume page load. */
+export function nonLiveNavigationSummaryRevision(request: NavigationQueryRequest): number | undefined {
+  if (isSidebarDisplayQuery(request) || request.federationTarget?.scope === "remote"
+    || (request.backend && request.backend !== "all" && request.backend !== "codex")) return undefined;
+  return getDesktopBackendRegistry().navigationDirectoryScope?.summaryCheckpoint();
+}
+
 const latestVisibilityScanByRegistry = new WeakMap<DesktopBackendRegistry, number>();
 const sourceIds = new WeakMap<object, number>();
 let nextSourceId = 0;
@@ -589,7 +596,8 @@ export async function loadLocalNavigationQueryIndex(params: {
   // before the pool's (owner PR metadata) would join the stale index.
   const sourceVersion = navigationIndexVersion(registry, overlayStore, Boolean(params.viewer));
   // Named connections use separate stores, outside the overlay's SQLite version.
-  const version = `${sourceVersion}|${readMessagingBindingsRevision()}`;
+  const summaryRevision = backend === "all" || backend === "codex" ? registry.navigationDirectoryScope?.summaryCheckpoint() : undefined;
+  const version = `${sourceVersion}|${readMessagingBindingsRevision()}|${summaryRevision ?? 0}`;
   return reads.read(key, async (signal, checkpoint, previous, limitReuseTo) => {
     let navigationChanged = false;
     let stackPrScope: StackPrRelevanceScope | undefined;
