@@ -60,6 +60,7 @@ assert.equal(headers.get("directory"), 0o2755);
 const open = fs.open;
 const makeDirectory = fs.mkdir;
 const requestedModes: number[] = [];
+let observedDirectoryCreation = false;
 fs.open = (...args) => {
   if (typeof args[0] === "string" && args[0].startsWith(`${destination}${path.sep}`) && typeof args[2] === "number") {
     requestedModes.push(args[2]);
@@ -67,8 +68,11 @@ fs.open = (...args) => {
   return open(...args);
 };
 fs.mkdir = Object.assign((...args: Parameters<typeof makeDirectory>) => {
-  if (typeof args[0] === "string" && args[0].startsWith(`${destination}${path.sep}`) && typeof args[1] === "number") {
-    requestedModes.push(args[1]);
+  const [directory, options] = args;
+  const mode = typeof options === "object" && options !== null ? options.mode : options;
+  if (typeof directory === "string" && directory.startsWith(`${destination}${path.sep}`) && typeof mode === "number") {
+    requestedModes.push(mode);
+    if (directory === path.join(destination, "directory")) observedDirectoryCreation = true;
   }
   return Reflect.apply(makeDirectory, fs, args);
 }, makeDirectory);
@@ -82,6 +86,7 @@ try {
 }
 assert.ok(requestedModes.includes(0o755), "Observed executable creation mode");
 assert.ok(requestedModes.includes(0o644), "Observed regular file creation mode");
+assert.ok(observedDirectoryCreation, "Observed directory creation mode");
 assert.ok(requestedModes.every((mode) => (mode & 0o7000) === 0), "No special bits passed to filesystem creation");
 assert.equal(await readFile(path.join(destination, "directory", "nested.txt"), "utf8"), "nested");
 assert.equal((await lstat(path.join(destination, "directory", "nested.txt"))).mode & 0o7777, mask === 0o077 ? 0o600 : 0o644);

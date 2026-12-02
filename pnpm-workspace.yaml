@@ -226,5 +226,5 @@ patchedDependencies:
   "playwright@1.63.0": "patches/playwright@1.63.0.patch"
   "playwright-core@1.63.0": "patches/playwright-core@1.63.0.patch"
   dependency-cruiser@18.7.0: patches/dependency-cruiser@18.7.0.patch
-  # Feed downloaded headers to tar 8's async extraction API.
+  # Finish hashing downloaded headers before tar 8 extracts them.
   node-gyp@12.4.0: patches/node-gyp@12.4.0.patch
