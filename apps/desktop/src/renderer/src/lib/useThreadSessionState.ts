@@ -614,6 +614,13 @@ function mergeTranscriptEntries(
   // user message is an ordering boundary too, even before its provider id lands.
   let mergedTurnIds = new Set<string>();
   let lastMergedTurnId: string | undefined;
+  // Live rows of a turn usually arrive in sequence order, each placed before
+  // a finished message that followed it. Every row of the turn that the last
+  // placement scanned past had a sequence no greater than that row's, so a
+  // row with a greater sequence resumes after it instead of rescanning the
+  // turn: otherwise placing a long turn's rows is quadratic in its length.
+  // Any insertion or replacement voids that proof; an append does not.
+  let timedScanResume: { turnId: string; sequence: number; index: number } | undefined;
   const recordEntryMetadata = (
     entry: AppServerThreadEntry,
     entryId: string,
@@ -676,6 +683,7 @@ function mergeTranscriptEntries(
     indexMapsDirty = false;
   };
   const insertIndexedEntry = (index: number, entry: AppServerThreadEntry): void => {
+    timedScanResume = undefined;
     merged.splice(index, 0, entry);
     recordEntryMetadata(entry, entry.id, index === merged.length - 1);
     indexMapsDirty = true;
@@ -724,6 +732,7 @@ function mergeTranscriptEntries(
           optimisticEntry,
         );
         merged[existingIndex] = replaced;
+        timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, existingIndex === merged.length - 1);
         continue;
       }
@@ -749,6 +758,7 @@ function mergeTranscriptEntries(
           optimisticEntry,
         );
         merged[matchingReviewIndex] = replaced;
+        timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, matchingReviewIndex === merged.length - 1);
         indexMapsDirty = true;
         continue;
@@ -881,40 +891,51 @@ function mergeTranscriptEntries(
       }
     }
 
-    const timedIndex =
+    let timedIndex = -1;
+    let timedScanResumable = typeof optimisticSequence === "number";
+    if (
       optimisticTurnId &&
       !isTokenUsageActivityEntry(optimisticEntry) &&
       (typeof optimisticCreatedAt === "number" || typeof optimisticSequence === "number")
-        ? merged.findIndex((entry) => {
-            if (entry.turn?.id !== optimisticTurnId) {
-              return false;
-            }
-            const entrySequence = readRendererSequence(entry);
-            if (
-              typeof entrySequence === "number" &&
-              typeof optimisticSequence === "number"
-            ) {
-              // Completion can restamp an earlier message, or omit createdAt.
-              // The live sequence is the authoritative record of observed order.
-              return entrySequence > optimisticSequence;
-            }
-            const entryCreatedAt =
-              typeof entry.createdAt === "number" ? entry.createdAt : undefined;
-            if (
-              typeof entryCreatedAt !== "number" ||
-              typeof optimisticCreatedAt !== "number"
-            ) {
-              return false;
-            }
-            if (entryCreatedAt > optimisticCreatedAt) {
-              return true;
-            }
-            if (entryCreatedAt < optimisticCreatedAt) {
-              return false;
-            }
-            return false;
-          })
-        : -1;
+    ) {
+      const resumeAt = timedScanResume
+        && timedScanResume.turnId === optimisticTurnId
+        && typeof optimisticSequence === "number"
+        && optimisticSequence >= timedScanResume.sequence
+        ? timedScanResume.index + 1
+        : 0;
+      for (let index = resumeAt; index < merged.length; index += 1) {
+        const entry = merged[index]!;
+        if (entry.turn?.id !== optimisticTurnId) {
+          continue;
+        }
+        const entrySequence = readRendererSequence(entry);
+        if (
+          typeof entrySequence === "number" &&
+          typeof optimisticSequence === "number"
+        ) {
+          // Completion can restamp an earlier message, or omit createdAt.
+          // The live sequence is the authoritative record of observed order.
+          if (entrySequence > optimisticSequence) {
+            timedIndex = index;
+            break;
+          }
+          continue;
+        }
+        // A timestamp comparison says nothing about a later row's sequence.
+        timedScanResumable = false;
+        const entryCreatedAt =
+          typeof entry.createdAt === "number" ? entry.createdAt : undefined;
+        if (
+          typeof entryCreatedAt === "number" &&
+          typeof optimisticCreatedAt === "number" &&
+          entryCreatedAt > optimisticCreatedAt
+        ) {
+          timedIndex = index;
+          break;
+        }
+      }
+    }
     // A finished turn's work goes above its answer, however late its stamp.
     // Only a turn with a terminal entry can have an answer to scan for.
     const placedIndex =
@@ -924,6 +945,13 @@ function mergeTranscriptEntries(
 
     if (placedIndex !== -1) {
       insertIndexedEntry(placedIndex, optimisticEntry);
+      if (placedIndex === timedIndex && timedScanResumable) {
+        timedScanResume = {
+          turnId: optimisticTurnId!,
+          sequence: optimisticSequence!,
+          index: placedIndex,
+        };
+      }
       continue;
     }
 
