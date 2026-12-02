@@ -21426,7 +21426,11 @@ describe("Composer", () => {
     });
   });
 
-  it("routes alias-matched ACP compact commands through compactThread", async () => {
+  it.each([
+    { alias: "compact", draft: "/summarize", submit: "Send" },
+    { alias: "COMPACT", draft: "/compact", submit: "Enter" },
+    { alias: "/COMPACT", draft: "/compact", submit: "Enter" },
+  ])("routes $draft via $submit to ACP compaction with advertised alias $alias", async ({ alias, draft, submit }) => {
     const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
       backend: request.backend,
       threadId: request.threadId,
@@ -21449,8 +21453,8 @@ describe("Composer", () => {
         providerCommands={[
           {
             name: "summarize",
-            aliases: ["compact"],
-            description: "Summarize the conversation into a checkpoint.",
+            aliases: [alias],
+            description: "Compact this thread",
             backend: "acp:antigravity",
             scope: "session",
             source: "provider",
@@ -21470,8 +21474,13 @@ describe("Composer", () => {
     );
 
     const textarea = screen.getByLabelText("Reply");
-    fireEvent.change(textarea, { target: { value: "/summarize" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.change(textarea, { target: { value: draft } });
+    if (submit === "Enter") {
+      expect(screen.getByRole("option", { name: /Compact this thread/ })).toBeInTheDocument();
+      fireEvent.keyDown(textarea, { key: "Enter" });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    }
 
     await waitFor(() => {
       expect(compactThread).toHaveBeenCalledWith({
@@ -21583,7 +21592,10 @@ describe("Composer", () => {
   });
 
   describe("Enter on immediate slash commands", () => {
-    function renderSlashComposer() {
+    function renderSlashComposer(providerCommands: ComponentProps<typeof Composer>["providerCommands"] = [{
+      name: "compact", aliases: ["resume-summary"], description: "Compress context",
+      backend: "codex", scope: "backend", source: "provider",
+    }]) {
       const onShowMcpInventory = vi.fn();
       const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
         backend: request.backend, threadId: request.threadId, turnId: "compact-turn",
@@ -21593,10 +21605,7 @@ describe("Composer", () => {
         desktopApi={{ compactThread, onAgentEvent: () => () => undefined, startTurn }}
         disabled={false}
         onShowMcpInventory={onShowMcpInventory}
-        providerCommands={[{
-          name: "compact", aliases: ["resume-summary"], description: "Compress context",
-          backend: "codex", scope: "backend", source: "provider",
-        }]}
+        providerCommands={providerCommands}
         skills={[]}
         thread={{
           id: "thread-1", title: "Slash commands", titleSource: "explicit", source: "codex",
@@ -21646,6 +21655,20 @@ describe("Composer", () => {
       await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
       expect(compactThread).toHaveBeenCalledTimes(1);
       expect(onShowMcpInventory).not.toHaveBeenCalled();
+    });
+
+    it("navigates past provider commands with the same displayed name", () => {
+      const { input } = renderSlashComposer(["help", "/help", "helper"].map((name) => ({
+        name, description: `Advertised as ${name}`, backend: "codex", scope: "backend", source: "provider",
+      })));
+      fireEvent.change(input, { target: { value: "/help" } });
+      const commands = within(screen.getByRole("listbox", { name: "Commands" }));
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      expect(commands.getByRole("option", { selected: true })).toHaveTextContent("Advertised as /help");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input).toHaveValue("/helper ");
     });
   });
 

@@ -429,6 +429,7 @@ import {
   findSlashCommandTrigger,
   isComposerCompactDraft,
   isComposerCompactSuggestion,
+  normalizeSlashCommandName,
 } from "./composer-slash-commands";
 import {
   forkCommandCompletion,
@@ -1286,18 +1287,16 @@ function providerCommandToSlashSuggestion(
   command: ThreadProviderCommand,
   backends: BackendSummary[] = [],
 ): SlashCommandSuggestion {
-  const commandName = command.name.startsWith("/")
-    ? command.name.slice(1)
-    : command.name;
+  const commandName = normalizeSlashCommandName(command.name);
   const sourceLabel = command.backend === "codex" && commandName === "goal"
     ? "Codex"
     : command.backend ? formatBackendLabel(command.backend, backends) : "Provider";
   return {
-    id: `provider:${command.backend ?? "unknown"}:${commandName}`,
+    id: `provider:${command.backend ?? "unknown"}:${command.name}`,
     label: `/${commandName}`,
     insertText: `/${commandName}`,
     description: command.description ?? "Provider command",
-    aliases: command.aliases,
+    aliases: command.aliases?.map(normalizeSlashCommandName),
     skill: command.skill,
     ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
     source: "provider",
