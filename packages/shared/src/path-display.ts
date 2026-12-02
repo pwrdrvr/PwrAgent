@@ -113,6 +113,14 @@ function formatSeparators(value: string, separator: "/" | "\\"): string {
   return separator === "\\" ? value.replace(/\//g, "\\") : value;
 }
 
+/** A local file URL in the owner's path syntax, including UNC authorities. */
+export function fileUrlForPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const rooted = normalized.startsWith("/") ? normalized : `/${normalized}`;
+  const encoded = encodeURI(rooted).replace(/[?#]/g, (char) => encodeURIComponent(char));
+  return rooted.startsWith("//") ? `file:${encoded}` : `file://${encoded}`;
+}
+
 export function isAbsolutePath(value: string): boolean {
   const trimmed = value.trim();
   return trimmed.startsWith("/") || isWindowsFilesystemPath(trimmed);

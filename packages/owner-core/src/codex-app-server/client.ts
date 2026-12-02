@@ -224,8 +224,8 @@ import {
   isCodexReviewPromptText,
   isPwrAgentInlineReviewPrompt,
   normalizeReviewDisplayText,
-  normalizeReviewOutputRecord,
 } from "@pwragent/shared/review-command";
+import { normalizeReviewOutputRecord, reviewFieldsFromItem, reviewOutputFromItem } from "@pwragent/shared/review-output";
 import {
   extractCodexBrowserUseDetail,
   formatCodexBrowserUseDetailLabel,
@@ -2769,9 +2769,9 @@ function collectReviewSuppressionTexts(value: unknown): Set<string> {
       }
     }
 
-    const reviewOutput = normalizeReviewOutput(record);
-    if (reviewOutput?.overall_explanation) {
-      output.add(normalizeSuppressionText(reviewOutput.overall_explanation));
+    const report = normalizeReviewOutputRecord(reviewOutputFromItem(record));
+    if (report?.overall_explanation) {
+      output.add(normalizeSuppressionText(report.overall_explanation));
     }
     const reviewEvent = normalizeReviewEventItem(record);
     if (reviewEvent?.event === "exitedreviewmode") {
@@ -3695,11 +3695,8 @@ function extractReviewEntryFromItem(
   const createdAt =
     timestamps.itemCreatedAt ??
     (event === "exitedreviewmode" ? turn?.completedAt : timestamps.turnCreatedAt);
-  const reviewOutput = normalizeReviewOutput(reviewItem);
-  const review =
-    pickRawString(reviewItem, ["review", "text"]) ??
-    (event === "exitedreviewmode" ? reviewOutput?.overall_explanation : undefined) ??
-    "";
+  const text = pickRawString(reviewItem, ["review", "text"]) ?? "";
+  const fields = reviewFieldsFromItem(reviewItem, text);
 
   return {
     type: "review",
@@ -3707,14 +3704,13 @@ function extractReviewEntryFromItem(
       pickString(parent, ["id", "itemId", "item_id"]) ??
       pickString(reviewItem, ["id", "itemId", "item_id"]) ??
       `review-${event}`,
-    review,
+    ...fields,
     displayText:
       event === "enteredreviewmode"
         ? reviewDisplayText(reviewItem) || "Code review started"
         : undefined,
     ...(createdAt ? { createdAt } : {}),
     ...(turn ? { turn } : {}),
-    ...(reviewOutput ? { output: reviewOutput } : {}),
   };
 }
 
@@ -3751,18 +3747,6 @@ function normalizeReviewEventItem(
   }
 
   return undefined;
-}
-
-function normalizeReviewOutput(
-  item: Record<string, unknown>
-): AppServerThreadReviewEntry["output"] | undefined {
-  const data = asRecord(item.data);
-  const reviewOutput =
-    asRecord(data?.reviewOutput) ??
-    asRecord(data?.review_output) ??
-    asRecord(item.reviewOutput) ??
-    asRecord(item.review_output);
-  return normalizeReviewOutputRecord(reviewOutput);
 }
 
 function reviewDisplayText(item: Record<string, unknown>): string | undefined {

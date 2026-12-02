@@ -132,12 +132,18 @@ export function parseReviewOutputText(
 }
 
 function parseReviewEnvelope(text: string, options?: { exactVerdict?: boolean }): AppServerReviewOutput | undefined {
+  if (!text.startsWith("{")) return undefined;
   const record = readReviewArtifactObject(text);
-  if (!record) {
-    return undefined;
-  }
+  return normalizeReviewOutputRecord(record, options);
+}
+
+export function normalizeReviewOutputRecord(
+  value: unknown, options?: { exactVerdict?: boolean },
+): AppServerReviewOutput | undefined {
+  const record = asRecord(value);
   if (
-    !Array.isArray(record.findings)
+    !record
+    || !Array.isArray(record.findings)
     || typeof record.overall_correctness !== "string"
     || !record.overall_correctness.trim()
     || typeof record.overall_explanation !== "string"
@@ -169,6 +175,28 @@ function parseReviewEnvelope(text: string, options?: { exactVerdict?: boolean })
       ? {}
       : { overall_confidence_score: confidenceScore }),
   };
+}
+
+/** The provider and older snapshots use both field spellings and locations. */
+export function reviewOutputFromItem(item: Record<string, unknown>): unknown {
+  const data = asRecord(item.data);
+  return data?.reviewOutput ?? data?.review_output ?? item.reviewOutput ?? item.review_output;
+}
+
+/** Preserve damaged provider objects as evidence for the text recovery path. */
+export function reviewFieldsFromItem(
+  item: Record<string, unknown>, text: string,
+): Pick<AppServerThreadReviewEntry, "review" | "output"> {
+  const raw = reviewOutputFromItem(item);
+  if (raw == null) return { review: text };
+  const output = normalizeReviewOutputRecord(raw);
+  if (output) return { review: text || output.overall_explanation, output };
+  const serialized = typeof raw === "string" ? raw : JSON.stringify(raw);
+  if (asRecord(raw) || looksLikeReviewJson(serialized)) return { review: serialized };
+  if (looksLikeReviewJson(text)) return { review: text };
+  // The field itself identified this payload as structured. Carry that
+  // information through a text-only entry even if the first token is broken.
+  return { review: ["```json", serialized, "```"].join("\n") };
 }
 
 /**
@@ -308,21 +336,26 @@ export function formatReviewOutputText(
     return [...lines, "", "No findings."].join("\n");
   }
   lines.push("");
-  for (const finding of output.findings.map(withoutRedundantPriorityTag)) {
-    const tag = reviewFindingTag(finding);
-    const range = finding.code_location.line_range;
-    lines.push(
-      `- ${tag ? `[${tag}] ` : ""}${finding.title} (${finding.code_location.absolute_file_path}:${range.start}-${range.end})`,
-      `  ${finding.body}`,
-    );
-  }
+  lines.push(...output.findings.map(formatReviewFindingText));
   return lines.join("\n");
+}
+
+export function formatReviewFindingText(row: AppServerReviewFinding): string {
+  const finding = withoutRedundantPriorityTag(row);
+  const tag = reviewFindingTag(finding);
+  const { absolute_file_path, line_range } = finding.code_location;
+  return `- ${tag ? `[${tag}] ` : ""}${finding.title} (${absolute_file_path}:${line_range.start}-${line_range.end})\n  ${finding.body}`;
 }
 
 function extractJsonObject(value: string): string {
   const start = value.indexOf("{");
   const end = value.lastIndexOf("}");
-  return start === -1 || end <= start ? "" : value.slice(start, end + 1);
+  if (start === -1 || end <= start) return "";
+  // Prose or a closing Markdown fence may follow a report. An unmatched
+  // JSON delimiter belongs to the artifact and must fail strict parsing.
+  const suffix = value.slice(end + 1).trimStart();
+  if (suffix && "[]{}:,".includes(suffix[0]!)) return "";
+  return value.slice(start, end + 1);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -337,25 +370,32 @@ export function parsePlainReview(review: string): {
   explanation: string;
   findings: AppServerReviewFinding[];
 } {
-  const [rawExplanation, rawComments] = review.split(PLAIN_REVIEW_COMMENTS);
-  if (!rawComments) {
+  const heading = PLAIN_REVIEW_COMMENTS.exec(review);
+  if (!heading) {
     return {
       explanation: review,
       findings: [],
     };
   }
 
+  const rawComments = review.slice(heading.index + heading[0].length).replace(/\r\n/g, "\n");
   const findingPattern =
-    /(?:^|\n)- \[P(\d+)\] ([^\n—]+?)\s+—\s+(.+?):(\d+)(?:-(\d+))?\n([\s\S]*?)(?=\n- \[P\d+\] |\n*$)/g;
+    /(?:^|\n)- \[P(\d+)\] ([^\n]+):(\d+)(?:-(\d+))?\n([\s\S]*?)(?=\n- \[P\d+\] |$)/g;
   const findings: AppServerReviewFinding[] = [];
 
   for (const match of rawComments.matchAll(findingPattern)) {
     const priority = Number.parseInt(match[1] ?? "", 10);
-    const title = match[2]?.trim();
-    const absoluteFilePath = match[3]?.trim();
-    const start = Number.parseInt(match[4] ?? "", 10);
-    const end = Number.parseInt(match[5] ?? match[4] ?? "", 10);
-    const body = match[6]?.trim();
+    const heading = match[2]!;
+    // Titles and paths may themselves contain an em dash. Prefer the
+    // separator introducing an absolute path, retaining older relative paths.
+    const separator = /[ \t]+—[ \t]+(?=\/|[A-Za-z]:[\\/]|\\\\)/.exec(heading)
+      ?? /[ \t]+—[ \t]+/.exec(heading);
+    if (!separator) continue;
+    const title = heading.slice(0, separator.index).trim();
+    const absoluteFilePath = heading.slice(separator.index + separator[0].length).trim();
+    const start = Number.parseInt(match[3] ?? "", 10);
+    const end = Number.parseInt(match[4] ?? match[3] ?? "", 10);
+    const body = match[5]?.trim();
 
     if (
       !title ||
@@ -384,7 +424,7 @@ export function parsePlainReview(review: string): {
   }
 
   return {
-    explanation: rawExplanation.trim(),
+    explanation: review.slice(0, heading.index).trim(),
     findings,
   };
 }
@@ -428,15 +468,19 @@ export function readReviewContent(entry: {
   output?: AppServerReviewOutput;
   invalid: boolean;
   partialTitle?: string;
+  sourceIndices?: number[];
   explanation: string;
   findings: AppServerReviewFinding[];
 } {
-  const envelope = entry.output ? undefined : reviewEnvelope(entry.review);
-  const output = entry.output ?? (envelope && parseReviewEnvelope(envelope.text));
+  // Older owners can send an already-projected entry with unchecked rows.
+  const supplied = entry.output && normalizeReviewOutputRecord(entry.output);
+  const text = entry.output && !supplied ? JSON.stringify(entry.output) : entry.review;
+  const envelope = supplied ? undefined : reviewEnvelope(text);
+  const output = supplied ?? (envelope && parseReviewEnvelope(envelope.text));
   if (!output && envelope?.structured) {
     const partial = recoverReviewFindings(envelope.text, readReviewFinding);
     return partial
-      ? { invalid: false, partialTitle: partial.title, explanation: partial.explanation,
+      ? { invalid: false, partialTitle: partial.title, explanation: partial.explanation, sourceIndices: partial.sourceIndices,
           findings: partial.findings.map(withoutRedundantPriorityTag) }
       : { invalid: true, explanation: "", findings: [] };
   }
@@ -451,15 +495,34 @@ export function readReviewContent(entry: {
 
 export const INVALID_REVIEW_JSON_MESSAGE = "Could not parse the review JSON. Run the review again.";
 
+const REVIEW_OBJECT_START = /\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/;
+const REVIEW_OBJECT_LINE = new RegExp(`^[ \\t]*(${REVIEW_OBJECT_START.source})`, "m");
+
 /** Both parsers must start at the same object. A native finding can quote a
  * complete report in its body without granting that example a verdict. */
 function reviewEnvelope(text: string): { text: string; structured: boolean } | undefined {
-  const prefix = /^\s*(?:```json\b\s*|```\s*(?=\{)|(?=\{))/i.exec(text);
-  if (prefix) return { text: text.slice(prefix[0].length), structured: true };
-  const report = /(?:^|\n)[ \t]*\{\s*"(?:findings|overall_correctness|overall_explanation|overall_confidence_score)"\s*:/.exec(text);
+  // A real native comments section identifies the outer document even when
+  // its introduction shows a complete JSON example.
+  if (/(?:^|\n)[ \t]*(?:Full[ \t]+)?Review comments?:[ \t]*\r?\n(?:[ \t]*\r?\n)*- \[P\d+\] /i.test(text)) return undefined;
+  // A bare array has no report-level verdict. Recognize JSON element starts
+  // without mistaking a Markdown priority tag or a link for a review.
+  const candidate = text.trimStart();
+  const fence = /^(?:```json\b\s*|```\s*(?=\{|\[))/i.exec(candidate);
+  if (fence) return { text: candidate.slice(fence[0].length), structured: true };
+  if (candidate.startsWith("{") || /^\[\s*(?:\{|\](?!\()|"|null\b|$)/.test(candidate)) {
+    return { text: candidate, structured: true };
+  }
+  const report = REVIEW_OBJECT_LINE.exec(text) ?? REVIEW_OBJECT_START.exec(text);
   const start = report ? text.indexOf("{", report.index) : text.indexOf("{");
   if (start < 0 || PLAIN_REVIEW_COMMENTS.test(text.slice(0, start))) return undefined;
-  // Existing providers also embed valid JSON directly after their narration.
+  const line = text.slice(text.lastIndexOf("\n", start) + 1, start);
+  if (line.trimStart().startsWith(">")) return undefined;
+  let inlineDelimiter: string | undefined;
+  for (const [ticks] of line.matchAll(/`+/g)) {
+    if (!inlineDelimiter) inlineDelimiter = ticks;
+    else if (ticks === inlineDelimiter) inlineDelimiter = undefined;
+  }
+  if (inlineDelimiter) return undefined;
   return { text: text.slice(start), structured: Boolean(report) };
 }
 

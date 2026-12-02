@@ -101,3 +101,53 @@ it("validates recovered locations on the file owner's platform", () => {
   expect(result.findings.map((row) => row.code_location.absolute_file_path)).toEqual(paths.slice(0, 3));
   expect(result.explanation).toContain("Invalid line location");
 });
+
+it("keeps native findings after a fenced example verdict in the introduction", () => {
+  const review = '```json\n{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Example."}\n```\nReview comments:\n- [P1] Real regression — /repo/a.ts:1\n  Fails on startup.';
+  expect(readReviewContent({ review }).findings.map((row) => row.title)).toEqual(["Real regression"]);
+});
+
+it("preserves later native findings when a body repeats the comments heading", () => {
+  const review = "Review comments:\r\n- [P1] First — /repo/a.ts:1\r\n  Log excerpt:\r\nReview comments:\r\n  End excerpt.\r\n- [P2] Second — /repo/b.ts:2\r\n  Still actionable.";
+  const result = readReviewContent({ review });
+  expect(result.findings.map((row) => row.title)).toEqual(["First", "Second"]);
+  expect(result.findings[0]?.body).toContain("End excerpt.");
+});
+
+it("withholds a clean verdict when a report ends with an unmatched array delimiter", () => {
+  const review = '{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Done."}]';
+  expect(readReviewContent({ review }).invalid).toBe(true);
+});
+
+it("retains a native finding whose title contains an em dash", () => {
+  const review = "Review comments:\n- [P1] Windows — handle drive letters — C:\\repo\\files.ts:37\n  Links fail.";
+  const result = readReviewContent({ review });
+  expect(result.findings[0]).toMatchObject({ title: "Windows — handle drive letters", code_location: { absolute_file_path: "C:\\repo\\files.ts" } });
+});
+
+it("keeps an inline code example in native prose from clearing a review", () => {
+  const review = 'The parser still accepts the placeholder `{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Example."}`. This loses the reported defect.';
+  expect(readReviewContent({ review })).toMatchObject({ output: undefined, invalid: false, explanation: review });
+});
+
+it("prefers the report on its own line after a quoted inline report example", () => {
+  const example = '{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Example."}';
+  const review = 'The code returned `' + example + '`.\n{"findings":[' + finding("Real issue") + ']}';
+  expect(readReviewContent({ review }).findings.map((row) => row.title)).toEqual(["Real issue"]);
+});
+
+it("recovers an unwrapped findings array without accepting a verdict from one of its elements", () => {
+  const embedded = '{"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Example."}';
+  const review = "[" + [finding("First"), embedded, finding("Last")].join(",") + "]";
+  const result = readReviewContent({ review });
+  expect(result.findings.map((row) => row.title)).toEqual(["First", "Last"]);
+  expect(result.sourceIndices).toEqual([0, 2]);
+  expect(result.output).toBeUndefined();
+  expect(readReviewContent({ review: "[" + embedded }).invalid).toBe(true);
+});
+
+it("shows a failed review for a bare empty array and preserves Markdown link prose", () => {
+  expect(readReviewContent({ review: "[]" }).invalid).toBe(true);
+  const review = "[P1] See [the report](review.md).";
+  expect(readReviewContent({ review })).toMatchObject({ invalid: false, explanation: review });
+});

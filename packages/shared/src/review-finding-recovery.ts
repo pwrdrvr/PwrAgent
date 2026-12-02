@@ -74,10 +74,11 @@ function withoutLocation(text: string): Record<string, unknown> | undefined {
 export function recoverReviewFindings(
   text: string,
   validate: (value: unknown) => AppServerReviewFinding | undefined,
-): { title: string; explanation: string; findings: AppServerReviewFinding[] } | undefined {
-  const cursor = member(text, "findings");
+): { title: string; explanation: string; findings: AppServerReviewFinding[]; sourceIndices: number[] } | undefined {
+  const cursor = text.startsWith("[") ? { text, scanner: createScanner(text, true) } : member(text, "findings");
   if (!cursor || next(cursor) !== "[") return undefined;
   const findings: AppServerReviewFinding[] = [];
+  const sourceIndices: number[] = [];
   const evidence: string[] = [];
   let damaged = 0;
   let token = next(cursor);
@@ -88,6 +89,7 @@ export function recoverReviewFindings(
     const object = strictObject(raw);
     const finding = validate(object);
     if (finding) {
+      sourceIndices.push(findings.length + damaged);
       findings.push(finding);
     } else {
       damaged++;
@@ -108,7 +110,7 @@ export function recoverReviewFindings(
   return {
     title: `Partial review · ${counts.join(", ")}`,
     explanation: ["Overall verdict inconclusive.", ...(token === "]" ? [] : ["The findings list could not be read to the end."]), ...evidence].join("\n\n"),
-    findings,
+    findings, sourceIndices,
   };
 }
 

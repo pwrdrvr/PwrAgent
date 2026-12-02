@@ -76,10 +76,8 @@ import {
   createQuestionnaireState,
   type PendingQuestionnaireState,
 } from "../features/thread-detail/questionnaire";
-import {
-  normalizeReviewDisplayText,
-  normalizeReviewOutputRecord,
-} from "../../../shared/review-command";
+import { normalizeReviewDisplayText } from "../../../shared/review-command";
+import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import {
   createMcpElicitationState,
   type PendingMcpInteractionState,
@@ -5882,7 +5880,7 @@ function reviewEntryFromCompletedItem(params: {
         ? normalizeReviewDisplayText(review)
         : "Code review started"
       : undefined;
-  const output = normalizeReviewOutputRecord(record.data?.reviewOutput);
+  const fields = reviewFieldsFromItem(record, displayText ?? review);
   const reviewer = normalizeReviewer(record.data?.reviewer);
   const context = normalizeReviewContext(record.data?.context);
   const turn = buildTurnMetadata({
@@ -5894,9 +5892,8 @@ function reviewEntryFromCompletedItem(params: {
   return {
     type: "review",
     id: typeof record.id === "string" ? record.id : `review-${record.type}`,
-    review: displayText ?? review,
+    ...fields,
     ...(displayText ? { displayText } : {}),
-    ...(output ? { output } : {}),
     ...(reviewer ? { reviewer } : {}),
     ...(context ? { context } : {}),
     ...(turn ? { turn } : {}),

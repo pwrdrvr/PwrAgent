@@ -9,7 +9,7 @@ import type {
   DesktopApplicationsSnapshot,
   MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
-import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
+import { fileUrlForPath, formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
 import { useCallback, useMemo, type MouseEvent } from "react";
 import { normalizeReviewDisplayText } from "../../../../shared/review-command";
 import {
@@ -479,7 +479,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
                   <div className="transcript-review__location">
                     <a
                       className="transcript-review__location-path"
-                      href={fileHref(absoluteFilePath, range.start)}
+                      href={`${fileUrlForPath(absoluteFilePath)}:${range.start}`}
                       onClick={(event) => {
                         openLocalFile(event, absoluteFilePath, range.start);
                       }}
@@ -531,12 +531,4 @@ export function TranscriptReview(props: TranscriptReviewProps) {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-function fileHref(path: string, line: number): string {
-  const encodedPath = path
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `file://${encodedPath}:${line}`;
 }

@@ -18,7 +18,7 @@ import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled
 import type { MessagingRequestSource } from "./messaging-storage";
 import type { MessagingBindingRecord, MessagingActiveTurnSummary, MessagingDeliveryControl, MessagingDeliveryResult, MessagingInboundEvent, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { planEntryFromUpdate } from "./messaging-artifact-renderer.js";
-import { normalizeReviewOutputRecord } from "../../../shared/review-command.js";
+import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import type { MessagingToolActivity } from "./messaging-tool-activity.js";
 
 export const TYPING_ACTIVITY_REFRESH_MS = 10_000;
@@ -334,21 +334,18 @@ export function reviewArtifactForBackendEvent(
   ) {
     return undefined;
   }
-  const reviewOutput = normalizeStructuredReviewOutput(item as Record<string, unknown>);
-  const review = (typeof item.review === "string" ? item.review.trim() : "") ||
-    (typeof item.text === "string" ? item.text.trim() : "") ||
-    reviewOutput?.overall_explanation.trim() ||
-    "";
-  if (!review) {
+  const text = (typeof item.review === "string" ? item.review.trim() : "") ||
+    (typeof item.text === "string" ? item.text.trim() : "");
+  const fields = reviewFieldsFromItem(item, text);
+  if (!fields.review && !fields.output) {
     return undefined;
   }
   return {
     type: "review",
     id: item.id,
     createdAt,
-    review,
+    ...fields,
     displayText: "Code review completed",
-    ...(reviewOutput ? { output: reviewOutput } : {}),
     ...(typeof params.turnId === "string"
       ? {
           turn: {
@@ -357,18 +354,6 @@ export function reviewArtifactForBackendEvent(
         }
       : {}),
   };
-}
-
-export function normalizeStructuredReviewOutput(
-  item: Record<string, unknown>,
-): AppServerThreadReviewEntry["output"] | undefined {
-  const data = asPlainRecord(item.data);
-  const reviewOutput =
-    asPlainRecord(data?.reviewOutput) ??
-    asPlainRecord(data?.review_output) ??
-    asPlainRecord(item.reviewOutput) ??
-    asPlainRecord(item.review_output);
-  return normalizeReviewOutputRecord(reviewOutput);
 }
 
 export function isPlanStepStatus(value: unknown): value is AppServerThreadPlanEntry["steps"][number]["status"] {

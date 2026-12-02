@@ -64,6 +64,8 @@ export type ThreadReviewItem = {
   priority?: number;
   category?: AppServerReviewFinding["category"];
   codeLocation?: AppServerReviewFinding["code_location"];
+  /** Original provider position when a partial import skipped damaged rows. */
+  sourceIndex?: number;
   status: ThreadReviewItemStatus;
   createdAt: number;
   updatedAt: number;

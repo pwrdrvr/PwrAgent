@@ -20,7 +20,7 @@ import {
 } from "@pwragent/shared/contracts/thread-reviews";
 import { buildLegacyEncodedThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReviewStorage } from "@pwragent/owner-core/thread-review-storage";
-import { isReviewResultEntry, looksLikeReviewJson, normalizeReviewCategory, readReviewContent, reviewEntryFailure } from "../../shared/review-output";
+import { INVALID_REVIEW_JSON_MESSAGE, isReviewResultEntry, looksLikeReviewJson, normalizeReviewCategory, readReviewContent, reviewEntryFailure } from "../../shared/review-output";
 
 export { THREAD_REVIEW_TEXT_LIMITS };
 /** Findings one review may track. */
@@ -51,14 +51,16 @@ export class ThreadReviewError extends Error {
 
 // Older builds stored failed artifacts as automatic empty reviews. The JSON
 // summary may be clipped, so identify the envelope without trying to parse it.
-function isUnrecoveredJsonReview(review: ThreadReview): boolean {
+function isUnrecoveredJsonReview(review: ThreadReview, replaySummary?: string): boolean {
   return review.origin === "automatic" && !review.items.length && review.status === "open" && !review.resolution
-    && review.updatedAt === review.createdAt && looksLikeReviewJson(review.summary ?? "");
+    && review.updatedAt === review.createdAt && (looksLikeReviewJson(review.summary ?? "")
+      || (replaySummary !== undefined && review.title === "Code review" && review.summary === replaySummary));
 }
 
 function isFailedAutomaticReview(review: ThreadReview): boolean {
   if (review.origin !== "automatic" || review.items.length || !review.summary) return false;
-  return Boolean(reviewEntryFailure({ review: review.summary }))
+  return review.title === "Review failed" || review.title.startsWith("Partial review · ")
+    || Boolean(reviewEntryFailure({ review: review.summary }))
     || isUnrecoveredJsonReview(review);
 }
 
@@ -124,7 +126,7 @@ export class ThreadReviewService {
     return this.storage.get(id);
   }
 
-  record(identity: ThreadReviewIdentity, input: RecordThreadReviewInput, origin: ThreadReview["origin"] = "explicit"): ThreadReview {
+  record(identity: ThreadReviewIdentity, input: RecordThreadReviewInput, origin: ThreadReview["origin"] = "explicit", replaySummary?: string): ThreadReview {
     if (!input.sourceKey.trim() || !input.title.trim() || input.items.length > THREAD_REVIEW_MAX_FINDINGS) {
       throw new ThreadReviewError(
         "invalid_arguments",
@@ -134,8 +136,8 @@ export class ThreadReviewService {
     const id = reviewId(identity, input.sourceKey);
     const recorded = this.get(id);
     const enroll = (review: ThreadReview): boolean => origin === "explicit" && this.isUntriagedLegacyImport(review);
-    const recover = (review: ThreadReview): boolean => origin === "automatic" && input.items.length > 0
-      && isUnrecoveredJsonReview(review);
+    const recover = (review: ThreadReview): boolean => origin === "automatic" && (input.items.length > 0 || replaySummary !== undefined)
+      && isUnrecoveredJsonReview(review, replaySummary);
     if (recorded && !enroll(recorded) && !recover(recorded)) return recorded;
     let changed = false;
     const review = this.storage.runExclusive(() => {
@@ -194,10 +196,25 @@ export class ThreadReviewService {
       || !Number.isFinite(entry.createdAt) || entry.createdAt < this.trackingStartedAt)) return undefined;
     // A tracked one needs no parse.
     const tracked = this.get(reviewId(identity, entry.id));
-    if (tracked && !isUnrecoveredJsonReview(tracked)) return isFailedAutomaticReview(tracked) ? undefined : tracked;
-    const { output, invalid, findings, partialTitle, explanation } = readReviewContent(entry);
+    // A saved excerpt can end in narration before the first JSON token. Only
+    // the matching complete artifact can establish what that legacy card held.
+    const replaySummary = tracked?.origin === "automatic" && !tracked.items.length
+      && tracked.title === "Code review" && tracked.summary?.endsWith("…")
+      && tracked.summary === reviewTextExcerpt(entry.review, THREAD_REVIEW_TEXT_LIMITS.summary)
+      && looksLikeReviewJson(entry.review) ? tracked.summary : undefined;
+    if (tracked && !isUnrecoveredJsonReview(tracked, replaySummary)) return isFailedAutomaticReview(tracked) ? undefined : tracked;
+    const { output, invalid, findings, partialTitle, explanation, sourceIndices } = readReviewContent(entry);
     // An empty exit artifact has no result to address either.
-    if (invalid || (!output && !entry.review.trim()) || ((partialTitle || tracked) && !findings.length)) return undefined;
+    if (invalid || (partialTitle && !findings.length)) {
+      if (tracked && replaySummary && !isFailedAutomaticReview(tracked)) {
+        this.record(identity, {
+          sourceKey: entry.id, title: partialTitle ?? "Review failed",
+          summary: explanation || INVALID_REVIEW_JSON_MESSAGE, items: [],
+        }, "automatic", replaySummary);
+      }
+      return undefined;
+    }
+    if ((!output && !entry.review.trim()) || (tracked && !replaySummary && !findings.length)) return undefined;
     return this.record(identity, {
       sourceKey: entry.id,
       title: partialTitle ?? "Code review",
@@ -209,12 +226,13 @@ export class ThreadReviewService {
       // fail the import again on every read.
       items: findings
         .slice(0, THREAD_REVIEW_MAX_FINDINGS)
-        .map((finding) => ({
+        .map((finding, index) => ({
+          ...(sourceIndices ? { sourceIndex: sourceIndices[index] } : {}),
           title: finding.title, body: finding.body, priority: finding.priority,
           ...(normalizeReviewCategory(finding.category) ? { category: normalizeReviewCategory(finding.category) } : {}),
           codeLocation: finding.code_location,
         })),
-    }, "automatic");
+    }, "automatic", replaySummary);
   }
 
   /**
@@ -345,16 +363,27 @@ export class ThreadReviewService {
     outcomes: AppServerReviewFindingOutcome[],
   ): ThreadReview | undefined {
     const id = reviewId(identity, sourceKey);
-    const settles = (review: ThreadReview) => outcomes.some(({ index }) => review.items[index]?.status === "open");
+    // Only complete imports preserve array positions. An older partial import
+    // without source indices cannot safely accept positional outcomes.
+    const lookup = (review: ThreadReview) => {
+      if (review.origin !== "automatic" || !review.title.startsWith("Partial review · ")) {
+        return (index: number) => review.items[index];
+      }
+      const bySource = new Map(review.items.map((item) => [item.sourceIndex, item]));
+      return (index: number) => bySource.get(index);
+    };
+    const settles = (itemAt: ReturnType<typeof lookup>) => outcomes.some(({ index }) => itemAt(index)?.status === "open");
     const snapshot = this.get(id);
-    if (!snapshot || !settles(snapshot)) return snapshot;
+    if (!snapshot || !settles(lookup(snapshot))) return snapshot;
     let changed = false;
     const review = this.storage.runExclusive(() => {
       const review = this.get(id);
-      if (!review || !settles(review)) return review;
+      if (!review) return review;
+      const itemAt = lookup(review);
+      if (!settles(itemAt)) return review;
       const now = this.now();
       for (const { index, outcome } of outcomes) {
-        const item = review.items[index];
+        const item = itemAt(index);
         if (item?.status !== "open") continue;
         item.status = outcome === "fixed" ? "addressed" : "declined";
         item.updatedAt = now;

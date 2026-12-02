@@ -723,3 +723,13 @@ describe("TranscriptReview verdict", () => {
     expect(screen.queryByText(/%/)).not.toBeInTheDocument();
   });
 });
+
+it("links recovered Windows drive and share locations from any viewer", () => {
+  const paths = ["C:\\my repo\\a#b.ts", "\\\\server\\my share\\a#b.ts"];
+  const findings = paths.map((path) => ({ title: path, body: "Evidence.", confidence_score: 1,
+    code_location: { absolute_file_path: path, line_range: { start: 2, end: 3 } } }));
+  render(<TranscriptReview entry={{ type: "review", id: "exit", review: JSON.stringify({ findings }) }} />);
+  expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+    "file:///C:/my%20repo/a%23b.ts:2", "file://server/my%20share/a%23b.ts:2",
+  ]);
+});

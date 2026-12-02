@@ -36,3 +36,44 @@ it("matches stored excerpts to a full transcript and suppresses ambiguous displa
   expect(matchReviewFindingItems([row], [item])).toEqual([item]);
   expect(matchReviewFindingItems([row, row], [item])).toEqual([undefined, undefined]);
 });
+
+it("preserves located actions when an unrelated legacy item only has a title", () => {
+  const rows = [finding(1), finding(2), finding(3, "Legacy")];
+  const items = [tracked(rows[0]!), tracked(rows[1]!), { ...tracked(rows[2]!), codeLocation: undefined }];
+  expect(matchReviewFindingItems(rows, items)).toEqual(items);
+});
+
+it("matches same-title findings by the evidence each stored row actually retained", () => {
+  const rows = [finding(1), { ...finding(1), body: "Different bug at the same call." }, finding(2)];
+  const items = rows.map(tracked);
+  items[1] = { ...items[1]!, id: "legacy", codeLocation: undefined };
+  expect(matchReviewFindingItems([...rows].reverse(), items)).toEqual([...items].reverse());
+  const titleOnly = { ...items[1]!, body: undefined };
+  expect(matchReviewFindingItems(rows, [items[0]!, titleOnly, items[2]!])).toEqual([undefined, undefined, undefined]);
+});
+
+it("agrees with unique matches in both directions across mixed generations of stored items", () => {
+  const row = fc.record({ line: fc.integer({ min: 1, max: 3 }), body: fc.constantFrom("One", "Two"),
+    priority: fc.integer({ min: 0, max: 2 }), category: fc.constantFrom("bug", "style"),
+    fields: fc.integer({ min: 0, max: 15 }), display: fc.boolean() });
+  fc.assert(fc.property(fc.array(row, { minLength: 1, maxLength: 15, size: "max" }), (cases) => {
+    const rows = cases.map(({ line, body, priority, category }) => ({ ...finding(line), body, priority, category }));
+    const displayed = rows.filter((_, i) => cases[i]!.display).reverse();
+    const items = rows.map((f, i) => {
+      const { fields } = cases[i]!;
+      return { ...tracked(f), id: String(i), body: fields & 1 ? f.body : undefined,
+        priority: fields & 2 ? f.priority : undefined, category: fields & 4 ? f.category : undefined,
+        codeLocation: fields & 8 ? f.code_location : undefined };
+    });
+    const compatible = (f: AppServerReviewFinding, item: ThreadReviewItem) =>
+      f.title === item.title && (item.body === undefined || f.body === item.body)
+      && (item.priority === undefined || f.priority === item.priority) && (item.category === undefined || f.category === item.category)
+      && (!item.codeLocation || JSON.stringify(f.code_location) === JSON.stringify(item.codeLocation));
+    const expected = displayed.map((f) => {
+      const candidates = items.filter((item) => compatible(f, item));
+      const only = candidates[0];
+      return only && candidates.length === 1 && displayed.filter((other) => compatible(other, only)).length === 1 ? only : undefined;
+    });
+    expect(matchReviewFindingItems(displayed, items)).toEqual(expected);
+  }));
+});

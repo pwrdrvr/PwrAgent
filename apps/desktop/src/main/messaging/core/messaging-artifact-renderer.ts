@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { INVALID_REVIEW_JSON_MESSAGE, looksLikeReviewJson, readReviewContent } from "@pwragent/shared/review-output";
+import { formatReviewFindingText, INVALID_REVIEW_JSON_MESSAGE, looksLikeReviewJson, readReviewContent } from "@pwragent/shared/review-output";
 import type {
   AppServerThreadPlanEntry,
   AppServerThreadPlanStep,
@@ -232,21 +232,19 @@ export function artifactFromPlanEntry(plan: AppServerThreadPlanEntry): Messaging
 }
 
 export function artifactFromReviewEntry(review: AppServerThreadReviewEntry): MessagingArtifact {
-  if (looksLikeReviewJson(review.review)) {
+  const structuredText = looksLikeReviewJson(review.review);
+  if (review.output || structuredText) {
     const content = readReviewContent(review);
     if (content.output) {
       return { kind: "review", title: "Review artifact", summary: review.displayText,
-        markdown: renderReviewMarkdown({ ...review, review: content.output.overall_explanation, output: content.output }) };
+        markdown: renderReviewMarkdown({ ...review, review: structuredText ? content.output.overall_explanation : review.review, output: content.output }) };
     }
     if (content.invalid) {
       return { kind: "review", title: "Review failed", summary: INVALID_REVIEW_JSON_MESSAGE,
         markdown: `# Review failed\n\n${INVALID_REVIEW_JSON_MESSAGE}` };
     }
     if (content.partialTitle) {
-      const rows = content.findings.map((finding) => {
-        const { absolute_file_path, line_range } = finding.code_location;
-        return `- ${finding.title} (${absolute_file_path}:${line_range.start}-${line_range.end})\n  ${finding.body}`;
-      });
+      const rows = content.findings.map(formatReviewFindingText);
       return { kind: "review", title: content.partialTitle, summary: content.partialTitle,
         markdown: [`# ${content.partialTitle}`, content.explanation, ...rows].join("\n\n") };
     }
@@ -307,9 +305,7 @@ function renderReviewMarkdown(review: AppServerThreadReviewEntry): string {
     }
     if (review.output.findings.length > 0) {
       lines.push("", "## Findings");
-      for (const finding of review.output.findings) {
-        lines.push(`- ${finding.title}: ${finding.body}`);
-      }
+      lines.push(...review.output.findings.map(formatReviewFindingText));
     }
   }
   return lines.join("\n").trim();
