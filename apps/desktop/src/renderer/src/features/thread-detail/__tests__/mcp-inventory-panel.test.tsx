@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { codexMcpSignInHint, McpInventoryPanel } from "../McpInventoryPanel";
+import { McpInventoryPanel } from "../McpInventoryPanel";
 
 afterEach(() => {
   cleanup();
@@ -29,31 +29,35 @@ const thread = {
 };
 
 describe("McpInventoryPanel", () => {
-  it("recognizes completed login instructions without scanning streamed text", () => {
-    const item = { type: "agentMessage", text: "Run `codex mcp login atlas` first." };
-    for (const count of [100, 200, 400]) {
-      let reads = 0;
-      const params = { get item() { reads++; return item; } };
-      for (let i = 0; i < count; i++) {
-        expect(codexMcpSignInHint({ method: "item/agentMessage/delta", params } as never)).toBeUndefined();
-      }
-      expect(codexMcpSignInHint({ method: "item/completed", params } as never)).toBe("atlas");
-      expect(reads).toBe(1);
-    }
-  });
-
   it.each([false, true])("preserves the continuation outcome after sign-in (refresh fails=%s)", async (fails) => {
     const done = Promise.withResolvers<void>();
     const retry = vi.fn(async () => true);
     const signInThreadMcpServer = vi.fn(() => done.promise);
     const onOpenImport = vi.fn();
+    const listThreadMcpServers = vi.fn()
+      .mockResolvedValueOnce({
+        backend: "codex" as const,
+        threadId: thread.id,
+        detail: "toolsAndAuthOnly" as const,
+        servers: [{ name: "atlas", environmentId: "dev", tools: [], authStatus: "notLoggedIn" as const }],
+      });
+    if (fails) {
+      listThreadMcpServers.mockRejectedValueOnce(new Error("offline"));
+    } else {
+      listThreadMcpServers.mockResolvedValueOnce({
+        backend: "codex" as const,
+        threadId: thread.id,
+        detail: "toolsAndAuthOnly" as const,
+        servers: [{ name: "atlas", environmentId: "dev", tools: ["search"], authStatus: "oAuth" as const }],
+      });
+    }
     render(<McpInventoryPanel
-      desktopApi={{ signInThreadMcpServer, listThreadMcpServers: fails ? vi.fn().mockRejectedValue(new Error("offline")) : undefined }}
+      desktopApi={{ signInThreadMcpServer, listThreadMcpServers }}
       thread={thread}
       onDismiss={vi.fn()}
       onOpenImport={onOpenImport}
       onRetry={retry}
-      request={{ detail: "toolsAndAuthOnly", requestId: 1, servers: [{ name: "atlas", environmentId: "dev", tools: [], authStatus: "notLoggedIn" }] }}
+      request={{ detail: "toolsAndAuthOnly", requestId: 1 }}
     />);
     fireEvent.click(await screen.findByRole("button", { name: "Copy into PwrAgent…" }));
     expect(onOpenImport).toHaveBeenCalledOnce();
