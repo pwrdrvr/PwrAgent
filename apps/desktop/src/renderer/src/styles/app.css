@@ -15378,6 +15378,61 @@ button.stack-display__thread,
   align-content: start;
 }
 
+/* A fixed-shape notice with `texts` wraps its text instead, in one grid cell
+   it shares with a hidden copy of each text it can show, so the cell is as
+   tall as the longest. The shown text has `contain: size`: it adds nothing
+   to the cell's height and stretches to fill it. A longer one is cut at a
+   whole line, since every copy shares its 17px line height, and the cut
+   text's tooltip carries the rest. */
+.app-notice-toast__text-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 8px;
+}
+
+.app-notice-toast__text-slot > * {
+  grid-area: 1 / 1;
+}
+
+.app-notice-toast__text-sizer {
+  visibility: hidden;
+  font-size: 12.5px;
+  line-height: 17px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+
+.app-notice-toast__text-sizer::before {
+  content: attr(data-text);
+}
+
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__text-slot > .app-notice-toast__message {
+  contain: size;
+  text-overflow: clip;
+  white-space: pre-wrap;
+}
+
+/* A notice button with `labels` is as wide as its widest label: each sits
+   hidden in the shown label's grid cell. */
+.app-notice-toast__label-slot {
+  display: inline-grid;
+  justify-items: center;
+}
+
+.app-notice-toast__label-slot > * {
+  grid-area: 1 / 1;
+}
+
+.app-notice-toast__label-sizer {
+  visibility: hidden;
+  user-select: none;
+}
+
+.app-notice-toast__label-sizer::before {
+  content: attr(data-text);
+}
+
 .app-notice-toast__thread-link {
   display: flex;
   min-width: 0;

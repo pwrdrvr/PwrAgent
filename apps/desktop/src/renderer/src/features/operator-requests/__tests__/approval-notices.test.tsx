@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type { OperatorServerRequest } from "@pwragent/shared/contracts/operator-requests";
@@ -214,7 +215,8 @@ describe("approval notice cards", () => {
       expect(screen.getByRole("button", { name: "Review on GitHub" })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Approve" }));
       expect(review).not.toHaveBeenCalled();
-      expect(screen.getByText(/Approve windows-signing for example\/app run #88, attempt 2, aaaaaaaaaaaa\?/)).toBeInTheDocument();
+      // The facts name the repository, run, attempt and commit.
+      expect(screen.getByText(/^Approve windows-signing for this run\?/)).toBeInTheDocument();
       expect(screen.getByText(/account signed in on the card's PwrAgent/)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       expect(review).not.toHaveBeenCalled();
@@ -228,7 +230,8 @@ describe("approval notice cards", () => {
       const { rerender } = render(<Harness initialWaits={[]} ciApprovalTodos={[reviewable]} reviewCiDeployment={review}
         runningTodoIds={new Set([reviewable.id])} />);
       expect(screen.getByText("Approving…")).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      // In its place, so the card does not reflow; it takes no second click.
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
       const refused = { ...reviewable, error: "GitHub returned HTTP 422: Reviewer is not allowed to approve" };
       rerender(<Harness initialWaits={[]} ciApprovalTodos={[refused]} reviewCiDeployment={review} />);
       expect(screen.getByText(refused.error)).toBeInTheDocument();
@@ -243,6 +246,106 @@ describe("approval notice cards", () => {
       render(<Harness initialWaits={[]} ciApprovalTodos={[older]} reviewCiDeployment={vi.fn()} />);
       expect(screen.getByRole("button", { name: "Review on GitHub" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    });
+
+    describe("keeps one shape from the gate's arrival to its answer", () => {
+      // What sizes the card, in jsdom's terms: the texts its message block
+      // is sized for, the fact rows it keeps, and each footer place with the
+      // labels it is sized for. Approve moved, and the card resized, at each
+      // step because these changed (#4850's fixed shape held only the
+      // waiting state); Chromium measures the result in the layout harness.
+      function shape(): string {
+        const card = document.querySelector(".app-notice-toast")!;
+        const facts = card.querySelector<HTMLElement>(".app-notice-toast__facts");
+        return JSON.stringify({
+          fixed: card.getAttribute("data-fixed-shape"),
+          texts: [...card.querySelectorAll(".app-notice-toast__text-sizer")].map((sizer) => sizer.getAttribute("data-text")),
+          factRows: facts?.style.getPropertyValue("--app-notice-fact-rows"),
+          places: [...card.querySelectorAll(".app-notice-toast__footer button")].map((button) => {
+            const labels = [...button.querySelectorAll(".app-notice-toast__label-sizer")]
+              .map((sizer) => sizer.getAttribute("data-text"));
+            return labels.length > 0 ? labels : button.getAttribute("aria-label") ?? button.textContent;
+          }),
+        });
+      }
+
+      function shownText(): string {
+        return document.querySelector(".app-notice-toast__text-slot > .app-notice-toast__message")?.textContent ?? "";
+      }
+
+      type Step = "approve" | "cancel" | "refuse" | "fail";
+      const REFUSAL = "GitHub returned HTTP 422: Reviewer is not allowed to approve this deployment";
+
+      /** Drives the card through `steps` as the app does, checking the shape after each. */
+      async function walk(start: ThreadTodo, steps: readonly Step[]): Promise<void> {
+        let todo = start;
+        let running = new Set<string>();
+        let settle: ((error?: Error) => void) | undefined;
+        const review = vi.fn(() => new Promise<ThreadTodo | undefined>((resolve, reject) => {
+          settle = (error) => (error ? reject(error) : resolve(undefined));
+        }));
+        const view = () => <Harness initialWaits={[]} ciApprovalTodos={[todo]} reviewCiDeployment={review}
+          runningTodoIds={running} />;
+        const { rerender, unmount } = render(view());
+        const first = shape();
+        const check = (step: string) => {
+          expect(shape(), `after ${step}`).toBe(first);
+          // Approve keeps its place in every state.
+          expect(screen.getByRole("button", { name: "Approve" }), `after ${step}`).toBeInTheDocument();
+          if (screen.queryByRole("button", { name: "Cancel" })) {
+            // The question outranks an earlier refusal.
+            expect(shownText(), `after ${step}`).toMatch(/for this run\?/);
+          }
+        };
+        check("arrival");
+        for (const step of steps) {
+          const approve = screen.getByRole("button", { name: "Approve" });
+          if (step === "approve" && !(approve as HTMLButtonElement).disabled) {
+            const confirming = screen.queryByRole("button", { name: "Cancel" }) !== null;
+            fireEvent.click(approve);
+            if (confirming) {
+              running = new Set([todo.id]);
+              rerender(view());
+            }
+          } else if (step === "cancel" && screen.queryByRole("button", { name: "Cancel" })) {
+            fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+          } else if ((step === "refuse" || step === "fail") && running.size > 0) {
+            running = new Set();
+            if (step === "refuse") todo = { ...todo, error: REFUSAL };
+            await act(async () => settle?.(step === "fail" ? new Error("This card's deployment gate changed.") : undefined));
+            rerender(view());
+          }
+          check(step);
+        }
+        unmount();
+      }
+
+      it("through the reported run: confirm, approve, refusal", async () => {
+        const reported: ThreadTodo = { ...reviewable, ciApprovals: [{ ...reviewable.ciApprovals![0]!,
+          repository: "pwrdrvr/PwrSnap", runId: 46765143972, attempt: 1, environments: ["apple-signing"],
+          headSha: "2d04ac1051e2f00d", ref: "refs/tags/v0.4.0" }] };
+        await walk(reported, ["approve", "approve", "refuse", "approve"]);
+      });
+
+      it("asks its question over an earlier refusal", async () => {
+        await walk({ ...reviewable, error: REFUSAL }, ["approve", "cancel", "approve"]);
+      });
+
+      it("for any gate and any order of steps", async () => {
+        await fc.assert(fc.asyncProperty(
+          fc.record({
+            remote: fc.boolean(),
+            refused: fc.boolean(),
+            environments: fc.subarray(["apple-signing", "windows-signing", "linux-signing"], { minLength: 1 }),
+            steps: fc.array(fc.constantFrom<Step>("approve", "cancel", "refuse", "fail"), { minLength: 1, maxLength: 12 }),
+          }),
+          async ({ remote, refused, environments, steps }) => {
+            const { federationTarget: _target, ...local } = reviewable;
+            const gate = { ...reviewable.ciApprovals![0]!, environments, environmentIds: environments.map((_, i) => 301 + i) };
+            await walk({ ...(remote ? reviewable : local), ciApprovals: [gate], ...(refused ? { error: REFUSAL } : {}) }, steps);
+          },
+        ), { numRuns: 5 });
+      });
     });
   });
 

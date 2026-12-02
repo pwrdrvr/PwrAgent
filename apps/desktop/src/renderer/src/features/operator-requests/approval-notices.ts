@@ -12,7 +12,7 @@ import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { approvalDisplayCommand } from "../thread-detail/approval-display-command";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import type { TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
-import { confirmCiApprovalText, threadTodoCiApprovals } from "../thread-todos/thread-todo-ci-approval";
+import { ciApprovalCheckText, threadTodoCiApprovals } from "../thread-todos/thread-todo-ci-approval";
 import {
   APPROVAL_STILL_OPEN_MESSAGE,
   approvalChoices,
@@ -199,36 +199,74 @@ type CiApprovalNoticeReview = {
   onApprove: () => void;
 };
 
+const CI_APPROVAL_WAITING = "GitHub holds this run until a reviewer approves it.";
+const CI_APPROVAL_RUNNING = "Approving…";
+/** Repository, Run, Environments, Ref and Commit. */
+const CI_APPROVAL_FACT_ROWS = 5;
+
+/**
+ * The question Approve asks. The facts below it name the repository, run,
+ * attempt and commit, so the question names only what it opens.
+ */
+function confirmCiApprovalNoticeText(approval: ThreadTodoCiApproval, remote: boolean): string {
+  return `Approve ${approval.environments.join(", ")} for this run? ${ciApprovalCheckText(remote)}`;
+}
+
+/** Every text a deployment notice can show before a refusal arrives. */
+function ciApprovalNoticeTexts(todo: ThreadTodo, approval: ThreadTodoCiApproval, approvable: boolean): string[] {
+  return approvable
+    ? [CI_APPROVAL_WAITING, confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined), CI_APPROVAL_RUNNING]
+    : [CI_APPROVAL_WAITING];
+}
+
+/**
+ * A deployment notice keeps one shape from the gate's arrival to its
+ * approval, as the stack's other long-lived notices do. Approve used to
+ * widen the card by 48px and add three lines of question, and the running
+ * state took them away again, so the card's top edge and Approve itself
+ * jumped at each click. The card takes the stack's width, its text holds
+ * the height of the longest of `texts` (every deployment notice's, so paging
+ * does not resize it either), each fact is one line, the button beside
+ * Approve is as wide as Review on GitHub or Cancel, whichever it shows, and
+ * Approve keeps its slot, disabled, while the approval runs.
+ */
 function toCiApprovalNotice(
   key: string,
   todo: ThreadTodo,
   approval: ThreadTodoCiApproval,
   titleFor: ApprovalNoticeInput["threadTitleForKey"],
+  texts: readonly string[],
   onHide: () => void,
   onHideAll: () => void,
   review?: CiApprovalNoticeReview,
 ): AppNoticeToastNotice {
   const ownerTitle = todo.threadTitle?.trim();
   const github = { label: "Review on GitHub", onClick: () => openExternalUrl(approval.url) };
+  // Confirming swaps this button for Cancel. Both take the wider one's width,
+  // so the footer wraps the same way and Approve stays where it was clicked.
+  const secondaryLabels = ["Review on GitHub", "Cancel"];
   const refusal = review?.error ?? todo.error;
   return {
     id: approvalNoticeId(key),
     // The one-shot watch saved a milestone. GitHub has the current gate state.
     title: "Deployment approval gate reached",
     message: review?.confirming
-      ? confirmCiApprovalText(approval, todo.federationTarget !== undefined)
-      : `${approval.repository} run #${approval.runId}`,
+      ? confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined)
+      : CI_APPROVAL_WAITING,
     tone: "warning",
     autoDismiss: false,
     facts: [
+      { label: "Repository", value: approval.repository },
+      { label: "Run", value: `#${approval.runId}${approval.attempt ? `, attempt ${approval.attempt}` : ""}` },
       { label: "Environments", value: approval.environments.join(", ") },
       ...(approval.ref ? [{ label: "Ref", value: approval.ref }] : []),
-      ...(approval.attempt ? [{ label: "Attempt", value: String(approval.attempt) }] : []),
       ...(approval.headSha ? [{ label: "Commit", value: approval.headSha.slice(0, 12) }] : []),
     ],
+    fixedShape: { factRows: CI_APPROVAL_FACT_ROWS, texts },
+    // The question outranks an earlier refusal: Approve asks it again.
     ...(review?.running
-      ? { status: { label: "Approving…", state: "progress" as const } }
-      : refusal ? { status: { label: refusal, state: "error" as const } } : {}),
+      ? { status: { label: CI_APPROVAL_RUNNING, state: "progress" as const } }
+      : refusal && !review?.confirming ? { status: { label: refusal, state: "error" as const } } : {}),
     threadLink: {
       backend: todo.backend,
       threadId: todo.threadId,
@@ -237,13 +275,16 @@ function toCiApprovalNotice(
       ...(todo.federationTarget ? { instanceId: todo.federationTarget.instanceId } : {}),
     },
     actions: !review ? [{ ...github, tone: "primary" }]
-      : review.running ? [{ ...github, tone: "secondary" }]
+      : review.running ? [
+          { ...github, tone: "secondary", labels: secondaryLabels },
+          { label: "Approve", tone: "primary", onClick: () => {}, disabled: true },
+        ]
       : review.confirming ? [
-          { label: "Cancel", tone: "secondary", onClick: review.onCancel },
+          { label: "Cancel", tone: "secondary", onClick: review.onCancel, labels: secondaryLabels },
           { label: "Approve", tone: "primary", onClick: review.onApprove },
         ]
       : [
-          { ...github, tone: "secondary" },
+          { ...github, tone: "secondary", labels: secondaryLabels },
           { label: "Approve", tone: "primary", onClick: review.onConfirm },
         ],
     dismissLabel: "Hide notice. The reminder stays in To-dos.",
@@ -359,37 +400,43 @@ export function useApprovalNotices(
           });
       }
     : undefined, [respond, setAnswer]);
-  return useMemo(
-    () => [
+  return useMemo(() => {
+    const shownCiApprovals = ciApprovals.filter(({ key }) => !hiddenKeys.has(key)).map((entry) => ({
+      ...entry,
+      approvable: reviewCiDeployment !== undefined
+        && threadTodoCiDeploymentReviewRequest(entry.todo, entry.approval) !== undefined,
+    }));
+    const ciTexts = [...new Set(shownCiApprovals.flatMap(({ todo, approval, approvable }) =>
+      ciApprovalNoticeTexts(todo, approval, approvable)))];
+    return [
       ...buildApprovalNotices({
         waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
         ...(onAnswer ? { onAnswer, answers } : {}),
       }),
-      ...ciApprovals.filter(({ key }) => !hiddenKeys.has(key))
-        .map(({ key, todo, approval }) => toCiApprovalNotice(key, todo, approval, threadTitleForKey, () => hide([key]), onHideAll,
-          reviewCiDeployment && threadTodoCiDeploymentReviewRequest(todo, approval)
-            ? {
-                confirming: confirmingKey === key,
-                running: runningTodoIds.has(todo.id),
-                ...(ciErrors.has(key) ? { error: ciErrors.get(key) } : {}),
-                onConfirm: () => {
-                  setCiError(key, undefined);
-                  setConfirmingKey(key);
-                },
-                onCancel: () => setConfirmingKey(undefined),
-                onApprove: () => {
-                  setConfirmingKey(undefined);
-                  void reviewCiDeployment(todo, approval).catch((cause: unknown) => {
-                    const reason = cleanComposerErrorMessage(cause instanceof Error ? cause.message : String(cause));
-                    setCiError(key, `Could not approve: ${reason}`);
-                  });
-                },
-              }
-            : undefined)),
-    ],
-    [
-      waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
-      onAnswer, answers, ciApprovals, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
-    ],
-  );
+      ...shownCiApprovals.map(({ key, todo, approval, approvable }) => toCiApprovalNotice(key, todo, approval,
+        threadTitleForKey, ciTexts, () => hide([key]), onHideAll,
+        approvable && reviewCiDeployment
+          ? {
+              confirming: confirmingKey === key,
+              running: runningTodoIds.has(todo.id),
+              ...(ciErrors.has(key) ? { error: ciErrors.get(key) } : {}),
+              onConfirm: () => {
+                setCiError(key, undefined);
+                setConfirmingKey(key);
+              },
+              onCancel: () => setConfirmingKey(undefined),
+              onApprove: () => {
+                setConfirmingKey(undefined);
+                void reviewCiDeployment(todo, approval).catch((cause: unknown) => {
+                  const reason = cleanComposerErrorMessage(cause instanceof Error ? cause.message : String(cause));
+                  setCiError(key, `Could not approve: ${reason}`);
+                });
+              },
+            }
+          : undefined)),
+    ];
+  }, [
+    waits, selectedThreadKey, hiddenKeys, threadTitleForKey, onReview, onHide, onHideAll,
+    onAnswer, answers, ciApprovals, hide, reviewCiDeployment, confirmingKey, runningTodoIds, ciErrors, setCiError,
+  ]);
 }

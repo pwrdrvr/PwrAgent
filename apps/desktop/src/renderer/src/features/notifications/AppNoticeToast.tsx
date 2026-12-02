@@ -27,7 +27,8 @@ const AUTO_DISMISS_MS = 9_000;
 
 /**
  * A fixed-shape line shows its full text in a tooltip only when the ellipsis
- * cut it. This runs before the document-level tooltip layer sees the same
+ * cut it, and a fixed-shape text block only when its height cut lines off.
+ * This runs before the document-level tooltip layer sees the same
  * `pointerover`, so the layer reads the attribute this sets. The widths are
  * unrounded: `scrollWidth` and `clientWidth` round to whole pixels, and a
  * line cut by less than one still draws its ellipsis.
@@ -36,7 +37,8 @@ function nameCutText(event: PointerEvent<HTMLElement>): void {
   const line = event.currentTarget;
   const text = line.ownerDocument.createRange();
   text.selectNodeContents(line);
-  if (text.getBoundingClientRect().width > line.getBoundingClientRect().width) {
+  if (text.getBoundingClientRect().width > line.getBoundingClientRect().width
+    || line.scrollHeight > line.clientHeight) {
     line.setAttribute("data-tooltip", line.textContent ?? "");
   } else {
     line.removeAttribute("data-tooltip");
@@ -62,6 +64,17 @@ export type AppNoticeToastNotice = {
     label: string;
     onClick: () => void;
     tone?: "primary" | "secondary";
+    /**
+     * Keeps the button in its place while its action cannot run, as Approve
+     * does while an approval is sent. The notice's status says why.
+     */
+    disabled?: boolean;
+    /**
+     * Every label this button's place shows, as Cancel replaces Review on
+     * GitHub while Approve asks. The button keeps the widest one's width, so
+     * the buttons after it do not move or wrap when the label changes.
+     */
+    labels?: readonly string[];
     /**
      * Makes the button a split pill, as the composer's Send: the label runs
      * `onClick` and the chevron offers these.
@@ -135,8 +148,14 @@ export type AppNoticeToastNotice = {
    * status when there is one, else the message), and the facts keep room for
    * `factRows` rows. Every line is single and ellipsized, so the card is the
    * same height for each notice and each state it passes through.
+   *
+   * With `texts`, the text wraps instead, and holds the height of the
+   * longest of them: list every message and status the notice can move
+   * between, so none of its steps resizes it. A text longer than all of
+   * them, such as a refusal from elsewhere, is cut at the last whole line
+   * and shown in full in a tooltip.
    */
-  fixedShape?: { factRows: number };
+  fixedShape?: { factRows: number; texts?: readonly string[] };
   threadLink?: ResolvedThreadLink;
   copyText?: string;
   tone?: "neutral" | "warning" | "success" | "error";
@@ -406,7 +425,7 @@ export function AppNoticeToast(props: {
         </div>
       </div>
       {minimized ? null : <div className="app-notice-toast__content">
-        {fixedShape ? (
+        {fixedShape?.texts ? null : fixedShape ? (
           // One line, whichever the notice is reporting: a status replaces
           // the message rather than adding a row above it.
           <p
@@ -457,6 +476,25 @@ export function AppNoticeToast(props: {
               </div>
             ))}
           </dl>
+        ) : null}
+        {fixedShape?.texts ? (
+          // Below the facts, the text sits beside the buttons it describes,
+          // and the room a shorter text leaves falls above the footer.
+          // Invisible copies of each text the notice can show hold the block
+          // at the tallest one's height. Their text is generated content, so
+          // it is neither read aloud nor found by a text search.
+          <div className="app-notice-toast__text-slot">
+            {fixedShape.texts.map((text) => (
+              <span key={text} className="app-notice-toast__text-sizer" aria-hidden="true" data-text={text} />
+            ))}
+            <p
+              className="app-notice-toast__message tooltip-target"
+              data-state={props.notice.status?.state}
+              onPointerOver={nameCutText}
+            >
+              {props.notice.status?.label ?? props.notice.messageContent ?? props.notice.message}
+            </p>
+          </div>
         ) : null}
         {suppressWarning ? (
           <>
@@ -531,9 +569,17 @@ export function AppNoticeToast(props: {
                   key={`${noticeId}:${action.label}`}
                   className={`button button--${action.tone ?? "secondary"} app-notice-toast__button`}
                   type="button"
+                  disabled={action.disabled}
                   onClick={action.onClick}
                 >
-                  {action.label}
+                  {action.labels ? (
+                    <span className="app-notice-toast__label-slot">
+                      {action.labels.map((label) => (
+                        <span key={label} className="app-notice-toast__label-sizer" aria-hidden="true" data-text={label} />
+                      ))}
+                      <span>{action.label}</span>
+                    </span>
+                  ) : action.label}
                 </button>
               ))}
               {navigation?.dismissAll ? (
