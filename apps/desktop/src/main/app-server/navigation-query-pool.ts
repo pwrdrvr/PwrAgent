@@ -65,6 +65,7 @@ type Query = {
   threadKey?: string;
   active: boolean;
   invalidationSequence: number;
+  summaryRevision?: number;
   consumers: Set<string>;
   pages: Map<string, { page: Result; bytes: number }>;
   /** The read each operation's new readers join. */
@@ -119,6 +120,7 @@ export class NavigationQueryPool {
     /** Authenticated owner-side request scope; never taken from query payloads. */
     scopeKey?: string;
     request: NavigationQueryRequest;
+    summaryRevision?: number;
     load: Load<NavigationQueryPage>;
   }): Promise<NavigationQueryPage> {
     const fromPeer = params.scopeKey?.startsWith("federation:") === true;
@@ -179,6 +181,7 @@ export class NavigationQueryPool {
     kind: Query["kind"];
     queryKind?: Query["queryKind"];
     consumer?: string;
+    summaryRevision?: number;
     threadLinkAdmission?: ThreadLinkAdmission;
     detailResource?: "stackLayers";
     ownerKey: string;
@@ -303,6 +306,10 @@ export class NavigationQueryPool {
     } finally {
       admissions.delete(admission);
       if (admissions.size === 0) this.admissions.delete(params.consumerId);
+    }
+    if (params.summaryRevision !== undefined && params.summaryRevision > (query.summaryRevision ?? 0)) {
+      query.summaryRevision = params.summaryRevision;
+      query.invalidationSequence++;
     }
     query.consumers.add(params.consumerId);
     const consumerLeft = (): boolean => !query.consumers.has(params.consumerId);

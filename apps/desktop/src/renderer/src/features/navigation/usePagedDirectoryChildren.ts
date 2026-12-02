@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef } from "react";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import {
-  buildPagedDirectoryChildKeys,
+  buildPagedDirectoryChildKeys, trayChildCount,
   type DirectoryChildren,
   type PagedDirectoryChildInputs,
   type PagedDirectoryChildren,
@@ -52,7 +52,7 @@ function visitInputs(params: PagedDirectoryChildInputs & { threadsByKey: Readonl
       const entries = page?.entries ?? [];
       if (!visit(entries.length)) return false;
       for (const { row } of entries) {
-        if (!visitRef(row.ref, visit) || !visit(row.ordinaryChildCount)) return false;
+        if (!visitRef(row.ref, visit) || !visit(trayChildCount(row))) return false;
       }
     }
     if (params.presentationOrder) {

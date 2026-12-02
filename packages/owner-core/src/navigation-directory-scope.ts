@@ -37,12 +37,28 @@ export class NavigationDirectoryScope {
   private byThread?: Map<string, ScopedThread>;
   private byPath?: Map<string, ScopedPath>;
 
+  private resumeRevision = 0;
+
+  /** Non-live reads must observe fresh Codex summaries even when membership is stable. */
+  summaryCheckpoint(): number { return this.resumeRevision; }
+
   checkpoint(): number { return this.revision; }
+
+  knownCodexStart(backend: AgentEvent["backend"], notification: AgentEvent["notification"]): string | undefined {
+    if (backend !== "codex" || notification.method !== "thread/started" || this.rememberedRevision !== this.revision) return undefined;
+    const params = notification.params as { threadId?: string; thread?: { id?: string } };
+    const id = params.threadId ?? params.thread?.id;
+    return typeof id === "string" && this.byThread?.has(buildThreadIdentityKey(backend, id)) ? id : undefined;
+  }
 
   /** Called at event ingress, before asynchronous recording or listener fan-out. */
   invalidate(event: AgentEvent): void {
     if (event.federationTarget?.scope === "remote") return;
     const method = event.notification.method;
+    if (method === "thread/started" && event.backend === "codex" && event.notification.params.navigationChanged === false) {
+      this.resumeRevision++;
+      return;
+    }
     const sourceMethod = method === "navigation/invalidated"
       ? (event.notification.params as { sourceMethod?: unknown }).sourceMethod : method;
     if (sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
@@ -123,7 +139,8 @@ export class NavigationDirectoryScope {
     if (event.federationTarget?.scope === "remote" || !this.byThread || this.rememberedRevision !== this.revision) return undefined;
     const params = event.notification.params as Record<string, unknown>;
     const method = event.notification.method === "navigation/invalidated" ? params.sourceMethod : event.notification.method;
-    if (navigationInvalidationMayChangeMembership(method)) return undefined;
+    const knownStart = event.notification.method === "thread/started" && params.navigationChanged === false;
+    if (!knownStart && navigationInvalidationMayChangeMembership(method)) return undefined;
     // Directory Git metadata also stamps rows homed elsewhere through their
     // secondary links. Membership alone cannot exclude those dependencies.
     if (method === "navigation/directoryGitStatus/updated") return undefined;

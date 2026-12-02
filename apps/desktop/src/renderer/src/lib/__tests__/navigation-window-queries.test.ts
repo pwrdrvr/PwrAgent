@@ -7,6 +7,7 @@ import type {
   NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { navigationIdentityKey } from "../navigation-query-state";
 import { navigationDemandKey, navigationResumeQueryKey, NavigationWindowQueries } from "../navigation-window-queries";
 
 it("restores multiple Load more blocks in a new controller without saving refreshes", async () => {
@@ -1375,6 +1376,37 @@ it.each(["thread/name/updated", "thread/pin/added", "navigation/thread/seen", "t
     }
   },
 );
+
+it.each([true, false])("refreshes the selected remote directory count after a sibling resumes (proof: %s)", async (proof) => {
+  const target = { scope: "remote" as const, instanceId: "owner" };
+  const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+  let unread = 0;
+  const read = vi.fn(async () => {
+    const descriptor = directoryRows(0, 1)[0]!;
+    return page({ complete: true, nextCursor: undefined, selectionDirectory: { ...descriptor, counts: { ...descriptor.counts, unread } },
+      ...(proof ? { metadataDependencies: { version: 1 as const, threadKeys: [ref("selected"), ref("sibling")].map(navigationIdentityKey).sort(), prKeys: [] } } : {}) });
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["exact", { ...request(), inventory: "owner", federationTarget: target,
+      query: { kind: "exact", identities: [{ ...ref("selected"), ownerInstanceId: target.instanceId }] } }]]));
+    await queries.refresh();
+    const change = async (threadId: string) => {
+      queries.invalidate(undefined, [target], { backend: "codex", federationTarget: target, notification: {
+        method: "navigation/invalidated", params: { sourceMethod: "navigation/threadSummary/updated", threadId },
+      } });
+      await queries.refresh(undefined, [target], true);
+    };
+    const count = () => queries.getSnapshot().resources.get("exact")?.state.page?.selectionDirectory?.counts.unread;
+    expect(count()).toBe(0);
+    unread = 1;
+    await change("sibling");
+    expect(count()).toBe(unread);
+    read.mockClear();
+    await change("another-project");
+    expect(read).toHaveBeenCalledTimes(proof ? 0 : 1);
+  } finally { queries.dispose(); }
+});
 
 it("keeps child invalidation scoped to federation identity", async () => {
   const read = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => {

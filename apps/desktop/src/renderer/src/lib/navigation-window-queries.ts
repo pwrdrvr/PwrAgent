@@ -10,6 +10,7 @@ import {
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
   navigationInvalidationMayChangeMembership,
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationPullRequestKeysMayMatch,
   navigationQueryEventRequiresRefresh,
@@ -41,6 +42,7 @@ import {
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
 // through its forge identity and therefore does not belong in this set.
 const OWNER_ROW_CHANGES = new Set([
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   "thread/started", "thread/archived", "thread/unarchived", "thread/deleted", "thread/parent/set", "thread/parent/cleared",
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/subthreadsCollapsed/updated", "thread/subthreadOrder/updated",
   "thread/settled/updated", "thread/snooze/updated", "thread/operatorRequests/changed",
@@ -371,18 +373,20 @@ export class NavigationWindowQueries {
     const selected = selectedResource?.state;
     const matches = (state: NavigationPageState | undefined): boolean => state?.request.query.kind === "exact"
       && state.request.query.identities.length === 1 && navigationIdentitiesEqual(state.request.query.identities[0]!, selection);
+    const withdrawn = (state: NavigationPageState | undefined): boolean => Boolean(state?.ancestryWithdrawn
+      || (state?.error && !navigationReadWasBusy(state.error)));
+    if (matches(selected) && withdrawn(selected)) return undefined;
     if (!selectedResource?.restoredFromCache && matches(selected) && federationTargetsEqual(selected?.request.federationTarget, target)
-      && (selected?.page || selected?.error)) {
+      && selected?.page) {
       // A busy refresh leaves the accepted placement as the sidebar's
       // baseline until an authority failure or a newer tray supersedes it.
-      if (selected.ancestryWithdrawn || (selected.error && !navigationReadWasBusy(selected.error))) return undefined;
       const page = selected.page;
       if (page && selected.stale && this.traysContradictAncestry(page, selected.request, snapshot)) return undefined;
       return page;
     }
     const ownerResource = snapshot.resources.get("selected-context");
     const owner = ownerResource?.state;
-    if (matches(owner) && (owner?.error || owner?.ancestryWithdrawn)) return undefined;
+    if (matches(owner) && withdrawn(owner)) return undefined;
     // Restored ranges supply provisional membership. Their old absence or
     // relationship cannot supersede the child the operator just clicked.
     const freshOwner = matches(owner) && !ownerResource?.restoredFromCache && !owner?.stale;
@@ -394,7 +398,7 @@ export class NavigationWindowQueries {
     for (const candidate of candidates) {
       const query = candidate?.request.query;
       const page = candidate?.page;
-      if (!candidate || candidate.error || candidate.ancestryWithdrawn || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
+      if (!candidate || withdrawn(candidate) || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
         || candidate.request.inventory !== (target?.scope === "remote" ? "owner" : "viewer")
         || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory
         || this.contradictedAncestry.has(page)) continue;
@@ -1225,7 +1229,12 @@ export class NavigationWindowQueries {
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
       && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && !trayCoveredByIndex;
-    if ((seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
+    const summaryDescriptor = method === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD && request.federationTarget?.scope === "remote"
+      && federationTargetsEqual(request.federationTarget, event.federationTarget)
+      && (request.query.kind === "exact" || request.query.kind === "children")
+      && (!page || Boolean(page.selectionDirectory) || resource.membershipUncertain);
+    if (summaryDescriptor && (resource.membershipUncertain || page?.coverage.state !== "complete")) return true;
+    if ((summaryDescriptor || seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
       && typeof params?.threadId === "string") {
       const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
       // The peer builds its proof before row expansion stamps federated refs.
@@ -1237,6 +1246,7 @@ export class NavigationWindowQueries {
           && request.query.parent.threadId === ref.threadId && request.query.parent.ownerInstanceId === sourceOwner;
         return parent && (seen ? "parent-or-row" : true);
       }
+      if (summaryDescriptor) return true;
       // A complete tray proves its own rows. Its descriptor counts the whole
       // project even when the owner could not include the dependency proof.
       if (request.query.kind === "children" && request.query.directoryKey && page.selectionDirectory) {

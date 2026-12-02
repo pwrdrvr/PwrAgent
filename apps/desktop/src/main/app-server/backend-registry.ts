@@ -188,6 +188,7 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { type ThreadPendingWakeHold } from "@pwragent/shared/contracts/thread-pending-wakes";
 import {
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   navigationWorkingStatePath as resolveThreadWorkingStatePath,
 } from "@pwragent/shared/navigation-query-events";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -20590,7 +20591,7 @@ export class DesktopBackendRegistry {
           ) {
             await this.recordObservedCodexSettings(notification);
           }
-          if (this.shouldInvalidateThreadListCacheForNotification(notification)) {
+          if (this.shouldInvalidateThreadListCacheForNotification(notification) && !this.navigationDirectoryScope.knownCodexStart(backend, notification)) {
             this.invalidateThreadListCache(backend);
           }
           if (notification.method === "thread/archived") {
@@ -20933,7 +20934,8 @@ export class DesktopBackendRegistry {
 
   private shouldInvalidateThreadListCacheForNotification(notification: AppServerNotification): boolean {
     const { method } = notification;
-    if (method === "thread/subAgents/updated") return notification.params.navigationChanged !== false;
+    if (method === "navigation/invalidated") return notification.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD;
+    if (method === "thread/subAgents/updated" || method === "thread/started") return notification.params.navigationChanged !== false;
     return (
       method === "navigation/threadDirectories/updated" ||
       method === "thread/branch/updated" ||
@@ -20946,7 +20948,6 @@ export class DesktopBackendRegistry {
       method === "thread/parent/cleared" ||
       method === "thread/parent/set" ||
       method === "thread/rewound" ||
-      method === "thread/started" ||
       method === "thread/status/changed" ||
       method === "thread/subthreadOrder/updated" ||
       method === "thread/subthreadsCollapsed/updated" ||
@@ -26346,6 +26347,13 @@ export class DesktopBackendRegistry {
           // turn an earlier identity into one admitted by a later start.
           if (!turns.has(turnId)) turns.set(turnId, ++this.codexMessageContextTurnSequence);
         }
+      }
+      const knownStart = event.federationTarget?.scope !== "remote" && this.navigationDirectoryScope.knownCodexStart(event.backend, event.notification);
+      if (knownStart) {
+        // Fence provider listings before advancing the revision used by non-live page and index readers.
+        this.invalidateThreadListCache(event.backend);
+        const { params } = event.notification as Extract<AppServerNotification, { method: "thread/started" }>;
+        event = { ...event, notification: { method: "thread/started", params: { ...params, threadId: knownStart, navigationChanged: false } } };
       }
       this.navigationDirectoryScope.invalidate(event);
       const archiveWorkspaceChanged = this.threadArchiveCoordinator.invalidateArchiveCleanupForNotification(event.backend, event.notification);

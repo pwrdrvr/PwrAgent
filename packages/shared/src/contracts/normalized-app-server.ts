@@ -3205,6 +3205,8 @@ export type AppServerNotification =
   | {
       method: "thread/started";
       params: {
+        /** The owner already has this Codex thread in its complete navigation inventory. */
+        navigationChanged?: false;
         threadId?: string;
         thread?: Record<string, unknown>;
       };

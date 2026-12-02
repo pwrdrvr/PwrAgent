@@ -495,7 +495,7 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, isSidebarDisplayQuery, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
@@ -2139,6 +2139,7 @@ class DesktopAppServerService {
     if (consumerId) {
       return getDesktopNavigationQueryPool().read({
         consumerId,
+        summaryRevision: nonLiveNavigationSummaryRevision(request),
         request,
         load: async ({ signal, deadlineAt }) => {
           signal.throwIfAborted();
@@ -3851,6 +3852,7 @@ class DesktopAppServerService {
   }
 
   handleAgentEventForPrAttachments(event: AgentEvent): void {
+    if (event.notification.method === "thread/started" && event.notification.params.navigationChanged === false) return;
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     if (event.notification.method === "thread/archived") {
       const key = buildThreadIdentityKey(event.backend, event.notification.params.threadId);

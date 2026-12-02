@@ -564,7 +564,7 @@ describe("useThreadNavigation", () => {
     });
   });
 
-  it("keeps runtime thread status current across refreshes and lifecycle events", async () => {
+  it.each([false, true])("keeps runtime thread status current across refreshes and lifecycle events (explicit local: %s)", async (explicitLocal) => {
     let threadStatus: "active" | "idle" = "active";
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
@@ -577,6 +577,8 @@ describe("useThreadNavigation", () => {
       threads: [
         {
           id: "thread-1",
+          ...(explicitLocal ? { federation: { instanceLabel: "Local", ref: { backend: "codex" as const,
+            target: { scope: "local" as const }, threadId: "thread-1" } } } : {}),
           title: "Surviving HMR turn",
           titleSource: "explicit" as const,
           source: "codex" as const,

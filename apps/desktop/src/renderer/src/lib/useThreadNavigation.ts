@@ -2332,6 +2332,16 @@ function applyThreadRewindUpdate(
   return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
 }
 
+function loadedThreadIdentityKeys(backend: AppServerBackendKind, threadId: string, federationTarget?: FederationTarget) {
+  // Local rows can have either an ordinary identity or an explicit local target.
+  return federationTarget?.scope === "remote"
+    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
+    : [
+        buildThreadIdentityKey(backend, threadId),
+        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
+      ];
+}
+
 function applyThreadStatusUpdate(
   snapshot: NavigationLoadedRows | undefined,
   params: {
@@ -2341,35 +2351,15 @@ function applyThreadStatusUpdate(
     threadStatus: AppServerThreadStatus;
   }
 ): NavigationLoadedRows | undefined {
-  if (!snapshot) {
-    return snapshot;
+  if (!snapshot) return snapshot;
+  let threadRows: Map<string, NavigationPresentedThread> | undefined;
+  for (const key of loadedThreadIdentityKeys(params.backend, params.threadId, params.federationTarget)) {
+    const row = snapshot.threadRows.get(key);
+    if (!row || row.threadStatus === params.threadStatus) continue;
+    threadRows ??= new Map(snapshot.threadRows);
+    threadRows.set(key, { ...row, threadStatus: params.threadStatus });
   }
-
-  let changed = false;
-  const threads = loadedThreadRows(snapshot).map((thread) => {
-    if (thread.source !== params.backend || thread.id !== params.threadId) {
-      return thread;
-    }
-    if (
-      !federationTargetsEqual(
-        thread.federation?.ref.target,
-        params.federationTarget,
-      )
-    ) {
-      return thread;
-    }
-    if (thread.threadStatus === params.threadStatus) {
-      return thread;
-    }
-
-    changed = true;
-    return {
-      ...thread,
-      threadStatus: params.threadStatus,
-    };
-  });
-
-  return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
+  return threadRows ? { ...snapshot, threadRows } : snapshot;
 }
 
 function applyThreadPullRequestsUpdate(
@@ -2691,15 +2681,8 @@ function applyThreadCodexEnvironmentUpdate(
   }
 
   const { backend, federationTarget, threadId, codexEnvironmentRuntime } = params;
-  // Local rows can have either an ordinary identity or an explicit local target.
-  const keys = federationTarget?.scope === "remote"
-    ? [federatedThreadIdentityKey({ backend, threadId, target: federationTarget })]
-    : [
-        buildThreadIdentityKey(backend, threadId),
-        federatedThreadIdentityKey({ backend, threadId, target: { scope: "local" } }),
-      ];
   let threadRows: Map<string, NavigationPresentedThread> | undefined;
-  for (const key of keys) {
+  for (const key of loadedThreadIdentityKeys(backend, threadId, federationTarget)) {
     const row = snapshot.threadRows.get(key);
     if (!row || row.codexEnvironmentRuntime === codexEnvironmentRuntime
       || row.source !== backend || row.id !== threadId || !federationTargetsEqual(row.federation?.ref.target, federationTarget)) continue;
@@ -6132,11 +6115,6 @@ export function useThreadNavigation(
           agentEventThreadIdentityKey(event, threadId)
         );
         deferredArchiveRemovalsRef.current.delete(agentEventThreadIdentityKey(event, threadId));
-        scheduleEventRefresh();
-        return;
-      }
-
-      if (method === "thread/started") {
         scheduleEventRefresh();
         return;
       }
