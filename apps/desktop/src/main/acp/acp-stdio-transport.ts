@@ -82,10 +82,12 @@ export type AcpStdioJsonRpcTransportOptions = {
 };
 
 /**
- * Root of a relocatable Git distribution (a Dugite bundle or a downloaded
- * PwrDrvr Git release) whose `bin` or `libexec/git-core` this PATH entry is.
- * Such a distribution keeps its system config at `etc/gitconfig` beside them;
- * an installed Git reads `/etc/gitconfig` or one under `share`.
+ * Root of a Git distribution an app ships (a PwrDrvr Git build, packaged or
+ * downloaded, or a Dugite bundle) whose `bin` or `libexec/git-core` this PATH
+ * entry is. A PwrDrvr build carries `pwrgit-build.json`; a Dugite bundle is a
+ * `git` directory with its system config at `etc/gitconfig`. An installed
+ * Git's prefix, such as `/usr/local` for one built from source, is neither,
+ * and its `bin` holds the operator's other tools too.
  */
 function relocatableGitRoot(entry: string): string | undefined {
   const resolved = path.resolve(entry);
@@ -94,7 +96,9 @@ function relocatableGitRoot(entry: string): string | undefined {
     : path.basename(resolved) === "git-core" && path.basename(path.dirname(resolved)) === "libexec"
       ? path.dirname(path.dirname(resolved))
       : undefined;
-  return root && existsSync(path.join(root, "libexec", "git-core")) && existsSync(path.join(root, "etc", "gitconfig"))
+  if (!root || !existsSync(path.join(root, "libexec", "git-core"))) return undefined;
+  return existsSync(path.join(root, "pwrgit-build.json"))
+    || (path.basename(root) === "git" && existsSync(path.join(root, "etc", "gitconfig")))
     ? root
     : undefined;
 }

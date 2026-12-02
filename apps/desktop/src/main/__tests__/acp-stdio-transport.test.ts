@@ -247,6 +247,32 @@ describe("AcpStdioJsonRpcTransport", () => {
       }
     });
 
+    // Rule: only a Git distribution an app ships leaves agy's PATH. A prefix
+    // where the operator installed Git from source looks similar (git-core,
+    // and etc/gitconfig after `git config --system`), but its bin holds their
+    // other tools as well.
+    it.each([
+      ["a downloaded PwrDrvr Git release", path.join("runtimes", "git", "2.50.1-pwrdrvr.1"), true, false],
+      ["an operator's source-built Git prefix", "local", false, true],
+    ])("keeps Antigravity's PATH clear of only an app's Git: %s", async (_case, relative, dropped, systemConfig) => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-git-prefix-"));
+      const root = path.join(directory, relative);
+      for (const child of ["bin", path.join("libexec", "git-core"), "etc"]) {
+        mkdirSync(path.join(root, child), { recursive: true });
+      }
+      writeFileSync(path.join(root, "bin", "git"), "", { mode: 0o755 });
+      if (systemConfig) writeFileSync(path.join(root, "etc", "gitconfig"), "[core]\n\tautocrlf = input\n");
+      if (dropped) writeFileSync(path.join(root, "pwrgit-build.json"), "{}");
+      const entries = [path.join(root, "bin"), path.join(root, "libexec", "git-core")];
+      try {
+        const env = await spawnedEnv("acp:antigravity", { ...inherited, PATH: [...entries, inherited.PATH].join(path.delimiter) });
+        const kept = (env.PATH?.split(path.delimiter) ?? []).filter((entry) => entries.includes(entry));
+        expect(kept).toEqual(dropped ? [] : entries);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     // Windows has no sandbox, and the bundled Git may be its only Git.
     it("leaves the bundled Git in place for Antigravity on Windows", async () => {
       const env = await spawnedEnv("acp:antigravity", bundledGitEnvironment(inherited), "win32");
