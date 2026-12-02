@@ -4211,8 +4211,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL),
   readCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
     await ipcRenderer.invoke(CODEX_USER_UPDATE_READ_CHANNEL),
-  startCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
-    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL),
+  startCodexUserUpdate: async (offerId?: string): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL, offerId),
   onCodexUserUpdate: (
     callback: (state: CodexUserUpdateState) => void,
   ): (() => void) => {

@@ -5,6 +5,7 @@ import type { CodexUserUpdateState } from "../../../../../shared/codex-user-upda
 import { CodexUpdatePill } from "../CodexUpdatePill";
 
 const OFFER: CodexUserUpdateState = {
+  offerId: "homebrew-offer",
   offer: {
     installedVersion: "0.172.0",
     latestVersion: "0.173.0",
@@ -48,7 +49,7 @@ describe("CodexUpdatePill", () => {
     expect(await screen.findByText("Codex 0.173.0 available")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     expect(await screen.findByText("Updating Codex")).toBeInTheDocument();
-    expect(api.startCodexUserUpdate).toHaveBeenCalledTimes(1);
+    expect(api.startCodexUserUpdate).toHaveBeenCalledExactlyOnceWith(OFFER.offerId);
     expect(screen.getByTestId("codex-update-strip")).toBeInTheDocument();
     expect(screen.getByText("Installing with Homebrew…")).toBeInTheDocument();
     // The Dismiss row is held, hidden, until the run has an outcome.
