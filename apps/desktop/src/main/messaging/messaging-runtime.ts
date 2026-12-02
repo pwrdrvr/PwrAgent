@@ -2730,7 +2730,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
     running.controller.dispose();
     this.captureRateLimitCarryover(running.adapter);
+    const startedAt = Date.now();
+    messagingLog.info("stopping messaging adapter", { channel: running.adapter.channel });
     await running.adapter.stop?.();
+    messagingLog.info("messaging adapter stopped", {
+      channel: running.adapter.channel,
+      durationMs: Date.now() - startedAt,
+    });
   }
 
   private subscribeBackendEvents(): void {

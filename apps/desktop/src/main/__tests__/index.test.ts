@@ -3168,6 +3168,7 @@ describe("bootstrapApp", async () => {
     await flushMicrotasks();
 
     await vi.waitFor(() => expect(disposeDesktopMessagingRuntimeMock).toHaveBeenCalledOnce());
+    expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledOnce();
     expect(disposeAppServerIpcHandlersMock).not.toHaveBeenCalled();
     expect(quitMock).not.toHaveBeenCalled();
 

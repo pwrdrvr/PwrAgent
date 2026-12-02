@@ -415,29 +415,31 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           await options.shutdown?.closeTerminal?.();
         },
       },
-      {
-        name: "messaging",
-        timeoutMs: MESSAGING_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          await options.shutdown?.closeMessagingStatus?.();
-          disposeOwnerMessagingServices();
-          await disposeDesktopMessagingRuntime();
-          if (host.runtimePolicy?.exclusiveProfileOwner) getExistingRuntimeLeaseManager()?.release("messaging", "thread_owner");
+      [
+        {
+          name: "messaging",
+          timeoutMs: MESSAGING_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            await options.shutdown?.closeMessagingStatus?.();
+            disposeOwnerMessagingServices();
+            await disposeDesktopMessagingRuntime();
+            if (host.runtimePolicy?.exclusiveProfileOwner) getExistingRuntimeLeaseManager()?.release("messaging", "thread_owner");
+          },
         },
-      },
-      {
-        name: "federation",
-        timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
-        run: async () => {
-          await disposeDesktopFederationRuntime();
-          // Release the profile lease only after the listener is down: a
-          // replacement that acquired while the old socket was still bound
-          // would hit EADDRINUSE, keep the lease, and stay degraded even
-          // after this process exits. If this phase rejects or times out,
-          // the will-quit/process-exit sync dispose releases instead.
-          releaseOwnerFederationLeaseSync();
+        {
+          name: "federation",
+          timeoutMs: FEDERATION_SHUTDOWN_TIMEOUT_MS,
+          run: async () => {
+            await disposeDesktopFederationRuntime();
+            // Release the profile lease only after the listener is down: a
+            // replacement that acquired while the old socket was still bound
+            // would hit EADDRINUSE, keep the lease, and stay degraded even
+            // after this process exits. If this phase rejects or times out,
+            // the will-quit/process-exit sync dispose releases instead.
+            releaseOwnerFederationLeaseSync();
+          },
         },
-      },
+      ],
       {
         name: "settings-discovery",
         timeoutMs: APP_SERVER_SHUTDOWN_TIMEOUT_MS,
