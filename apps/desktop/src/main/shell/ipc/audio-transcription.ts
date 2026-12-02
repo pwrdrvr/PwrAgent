@@ -100,7 +100,7 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
       const appleStatus = configuredProvider === "openai"
         ? undefined
         : await getAppleSpeechStatusCache().ensureStatus();
-      if (active !== owner) return;
+      if (active !== owner) throw new Error("Dictation ended.");
 
       const needsOpenAiKey = configuredProvider === "openai"
         || (configuredProvider === "auto" && appleStatus?.availability !== "ready");
@@ -110,7 +110,7 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
         : undefined;
       const key = resolvedKey?.value;
       const usedVaultKeyId = resolvedKey?.source === "vault" ? resolvedKey.apiKeyId : undefined;
-      if (active !== owner) return;
+      if (active !== owner) throw new Error("Dictation ended.");
 
       const resolvedProvider = resolveActiveDictationProvider({
         enabled: true,
@@ -125,6 +125,8 @@ export function registerAudioTranscriptionIpc(voiceBusy: () => boolean): void {
           throw new Error("The Apple speech helper is not installed in this build.");
         }
         owner.connection = new AppleSpeechDictationSession(binary, {
+          delta: (text) => publish(owner, { id, kind: "delta", text }),
+          volatile: (text) => publish(owner, { id, kind: "volatile", text }),
           preview: (text) => publish(owner, { id, kind: "preview", text }),
           close: (error) => release(owner, error),
         });

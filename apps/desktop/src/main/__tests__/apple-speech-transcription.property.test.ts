@@ -108,20 +108,31 @@ describe("resolveActiveDictationProvider", () => {
 });
 
 describe("AppleSpeechDictationSession", () => {
-  it("streams raw PCM, handles arbitrarily chunked NDJSON previews, and resolves once on finish", async () => {
+  it("streams raw PCM, handles arbitrarily chunked final/volatile NDJSON events, and resolves once on finish", async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.uint8Array({ minLength: 40, maxLength: 40 }), { minLength: 1, maxLength: 15 }),
-      fc.array(fc.string({ maxLength: 40 }), { maxLength: 15 }),
+      fc.array(
+        fc.oneof(
+          fc.record({ kind: fc.constant("final" as const), text: fc.string({ maxLength: 20 }) }),
+          fc.record({ kind: fc.constant("volatile" as const), text: fc.string({ maxLength: 20 }) }),
+        ),
+        { maxLength: 15 },
+      ),
       fc.string({ minLength: 1, maxLength: 80 }),
       fc.integer({ min: 1, max: 19 }),
-      async (audio, previews, finalText, splitSize) => {
+      async (audio, events, finalText, splitSize) => {
         let helper!: FakeHelperProcess;
         let spawnedArgs: readonly string[] = [];
-        const onPreview = vi.fn();
+        const deltas: string[] = [];
+        const volatiles: string[] = [];
         const onClose = vi.fn();
         const session = new AppleSpeechDictationSession(
           "/fixture/speech-transcriber",
-          { preview: onPreview, close: onClose },
+          {
+            delta: (text) => deltas.push(text),
+            volatile: (text) => volatiles.push(text),
+            close: onClose,
+          },
           {
             spawnProcess: (_binary, args) => {
               spawnedArgs = args;
@@ -139,8 +150,7 @@ describe("AppleSpeechDictationSession", () => {
           session.append(first);
           for (const pcm of audio) session.append(pcm);
 
-          // Deliver transcript previews split across arbitrary byte/char chunks.
-          const payload = previews.map((text) => `${JSON.stringify({ kind: "transcript", text })}\n`).join("");
+          const payload = events.map((ev) => `${JSON.stringify(ev)}\n`).join("");
           for (let i = 0; i < payload.length; i += splitSize) {
             helper.stdout.write(payload.slice(i, i + splitSize));
           }
@@ -154,7 +164,8 @@ describe("AppleSpeechDictationSession", () => {
           helper.emitLine({ kind: "done", text: finalText });
           expect(await finishing).toBe(finalText.trim());
           expect(await duplicate).toBe(finalText.trim());
-          expect(onPreview.mock.calls.flat()).toEqual(previews);
+          expect(deltas).toEqual(events.filter((e) => e.kind === "final").map((e) => e.text));
+          expect(volatiles).toEqual(events.filter((e) => e.kind === "volatile").map((e) => e.text));
 
           const received = Buffer.concat(helper.stdinChunks);
           const expected = Buffer.concat([Buffer.from(first), ...audio.map((pcm) => Buffer.from(pcm))]);
@@ -165,6 +176,130 @@ describe("AppleSpeechDictationSession", () => {
         }
       },
     ), { numRuns: 40 });
+  });
+
+  // Pinned MBT regressions from commit a34684d58 audit.
+  it("rejects finish when helper crashes with non-zero exit or signal during finishing", async () => {
+    for (const [code, signal] of [[1, null], [0, "SIGSEGV"]] as const) {
+      let helper!: FakeHelperProcess;
+      const session = new AppleSpeechDictationSession(
+        "/fixture/speech-transcriber",
+        { preview: vi.fn(), close: vi.fn() },
+        {
+          spawnProcess: () => {
+            helper = new FakeHelperProcess();
+            return helper;
+          },
+        },
+      );
+      helper.emitLine({ kind: "ready", locale: "en_US" });
+      await session.waitUntilReady();
+      session.append(new Uint8Array(4_800));
+      helper.emitLine({ kind: "volatile", text: "partial" });
+      const finishing = session.finish();
+      helper.stdout.end();
+      helper.emit("close", code, signal);
+      await expect(finishing).rejects.toThrow("Apple on-device dictation ended unexpectedly.");
+    }
+  });
+
+  it("flushes a trailing newline-free done event on clean helper exit", async () => {
+    let helper!: FakeHelperProcess;
+    const session = new AppleSpeechDictationSession(
+      "/fixture/speech-transcriber",
+      { preview: vi.fn(), close: vi.fn() },
+      {
+        spawnProcess: () => {
+          helper = new FakeHelperProcess();
+          return helper;
+        },
+      },
+    );
+    helper.emitLine({ kind: "ready", locale: "en_US" });
+    await session.waitUntilReady();
+    session.append(new Uint8Array(4_800));
+    const finishing = session.finish();
+    helper.stdout.write(JSON.stringify({ kind: "done", text: "trailing without newline" }));
+    helper.stdout.end();
+    helper.emit("close", 0, null);
+    await expect(finishing).resolves.toBe("trailing without newline");
+  });
+
+  it("surfaces an error when helper emits done prematurely while still listening", async () => {
+    let helper!: FakeHelperProcess;
+    const onClose = vi.fn();
+    const session = new AppleSpeechDictationSession(
+      "/fixture/speech-transcriber",
+      { preview: vi.fn(), close: onClose },
+      {
+        spawnProcess: () => {
+          helper = new FakeHelperProcess();
+          return helper;
+        },
+      },
+    );
+    helper.emitLine({ kind: "ready", locale: "en_US" });
+    await session.waitUntilReady();
+    helper.emitLine({ kind: "done", text: "premature" });
+    expect(onClose).toHaveBeenCalledWith("Apple on-device dictation ended unexpectedly.");
+    session.close();
+  });
+
+  it("scans chunked stdout lines and batched lines in linear time", async () => {
+    const chunkedScans: Record<number, number> = {};
+    const batchedSlices: Record<number, number> = {};
+    for (const n of [100, 400]) {
+      let helper!: FakeHelperProcess;
+      const session = new AppleSpeechDictationSession(
+        "/fixture/speech-transcriber",
+        { delta: vi.fn(), volatile: vi.fn(), close: vi.fn() },
+        {
+          spawnProcess: () => {
+            helper = new FakeHelperProcess();
+            return helper;
+          },
+        },
+      );
+      helper.emitLine({ kind: "ready" });
+      await session.waitUntilReady();
+
+      const origIndexOf = String.prototype.indexOf;
+      const origSlice = String.prototype.slice;
+      let scans = 0;
+      let sliceChars = 0;
+      String.prototype.indexOf = function (search: string, pos?: number) {
+        if (search === "\n") scans += this.length - (pos ?? 0);
+        return origIndexOf.call(this, search, pos);
+      };
+      try {
+        helper.stdout.write('{"kind":"volatile","text":"');
+        for (let i = 0; i < n; i++) helper.stdout.write("abcdefghij123456");
+        helper.stdout.write('"}\n');
+      } finally {
+        String.prototype.indexOf = origIndexOf;
+      }
+      chunkedScans[n] = scans;
+
+      const batchPayload = Array.from(
+        { length: n },
+        (_, i) => `${JSON.stringify({ kind: "final", text: `word-${i}` })}\n`,
+      ).join("");
+      String.prototype.slice = function (start?: number, end?: number) {
+        const res = origSlice.call(this, start, end);
+        sliceChars += res.length;
+        return res;
+      };
+      try {
+        helper.stdout.write(batchPayload);
+      } finally {
+        String.prototype.slice = origSlice;
+        session.close();
+      }
+      batchedSlices[n] = sliceChars;
+    }
+    // 4x input must scale linearly (<= 6x), not quadratically (~16x).
+    expect(chunkedScans[400] / Math.max(1, chunkedScans[100])).toBeLessThan(6);
+    expect(batchedSlices[400] / Math.max(1, batchedSlices[100])).toBeLessThan(6);
   });
 
   it("settles startup and finish when canceled before ready", async () => {
@@ -256,6 +391,53 @@ describe("probeAppleSpeechStatus and AppleSpeechStatusCache", () => {
     });
     expect(notified).toHaveBeenCalledTimes(2);
     expect(cache.getStatus()).toEqual(after);
+  });
+
+  // Pinned MBT regressions from commit a34684d58 audit.
+  it("deduplicates concurrent installAssets calls and prevents stale refresh from overwriting install", async () => {
+    const READY = { availability: "ready" as const, locales: ["en_US"], supportedLocales: ["en_US"] };
+    const MISSING = { availability: "assets-missing" as const, locales: [], supportedLocales: ["en_US"] };
+    const probeDeferred = Promise.withResolvers<typeof MISSING>();
+    const installDeferred = Promise.withResolvers<typeof READY>();
+    let installStarts = 0;
+    const cache = new AppleSpeechStatusCache(
+      () => probeDeferred.promise,
+      () => {
+        installStarts++;
+        return installDeferred.promise;
+      },
+      "darwin",
+    );
+
+    const staleRefresh = cache.refresh();
+    const installA = cache.installAssets();
+    const installB = cache.installAssets();
+    expect(installStarts).toBe(1);
+
+    installDeferred.resolve(READY);
+    expect(await installA).toEqual(READY);
+    expect(await installB).toEqual(READY);
+
+    // Older probe settles late with assets-missing; it must not regress the ready cache.
+    probeDeferred.resolve(MISSING);
+    await staleRefresh;
+    expect(cache.getStatus()).toEqual(READY);
+  });
+
+  it("re-probes assets-missing in ensureStatus so externally installed speech assets are discovered", async () => {
+    const READY = { availability: "ready" as const, locales: ["en_US"], supportedLocales: ["en_US"] };
+    const MISSING = { availability: "assets-missing" as const, locales: [], supportedLocales: ["en_US"] };
+    let probes = 0;
+    const cache = new AppleSpeechStatusCache(
+      async () => (++probes === 1 ? MISSING : READY),
+      async () => READY,
+      "darwin",
+    );
+    expect(await cache.ensureStatus()).toEqual(MISSING);
+    expect(await cache.ensureStatus()).toEqual(READY);
+    // Once ready, ensureStatus reuses the cached status without re-probing.
+    expect(await cache.ensureStatus()).toEqual(READY);
+    expect(probes).toBe(2);
   });
 });
 

@@ -27,6 +27,8 @@ type Recording = {
   queued: number;
   announced: boolean;
   finishing: boolean;
+  committed: string;
+  volatile: string;
 };
 
 const MAX_AUDIO_BATCHES = 10;
@@ -116,6 +118,8 @@ export function useComposerDictation(
       queued: 0,
       announced: false,
       finishing: false,
+      committed: "",
+      volatile: "",
     };
     recording.current = current;
     setView({ phase: "connecting" });
@@ -180,10 +184,17 @@ export function useComposerDictation(
       else if (event.kind === "connecting") {
         if (event.provider) setView((state) => ({ ...state, provider: event.provider }));
         void startCapture();
+      } else if (event.kind === "volatile") {
+        current.volatile = event.text;
+        setView((state) => ({ ...state, text: `${current.committed}${current.volatile}` }));
       } else if (event.kind === "preview") {
+        current.committed = event.text;
+        current.volatile = "";
         setView((state) => ({ ...state, text: event.text }));
       } else {
-        setView((state) => ({ ...state, text: (state.text ?? "") + event.text }));
+        current.committed += event.text;
+        current.volatile = "";
+        setView((state) => ({ ...state, text: current.committed }));
       }
     });
 

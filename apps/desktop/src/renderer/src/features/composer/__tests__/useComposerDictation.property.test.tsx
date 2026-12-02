@@ -89,10 +89,21 @@ it("announces listening exactly when the provider and a delivering microphone ar
   ), { numRuns: 40 });
 });
 
-it("replaces live preview text cleanly on volatile preview events from on-device dictation", async () => {
+it("tracks committed delta and replaceable volatile tail accurately across mixed events", async () => {
+  type StreamEvent =
+    | { kind: "delta"; text: string }
+    | { kind: "volatile"; text: string }
+    | { kind: "preview"; text: string };
   await fc.assert(fc.asyncProperty(
-    fc.array(fc.string({ minLength: 1, maxLength: 30 }), { minLength: 1, maxLength: 12 }),
-    async (previews) => {
+    fc.array(
+      fc.oneof(
+        fc.record({ kind: fc.constant("delta" as const), text: fc.string({ minLength: 1, maxLength: 16 }) }),
+        fc.record({ kind: fc.constant("volatile" as const), text: fc.string({ maxLength: 16 }) }),
+        fc.record({ kind: fc.constant("preview" as const), text: fc.string({ minLength: 1, maxLength: 20 }) }),
+      ),
+      { minLength: 1, maxLength: 12 },
+    ),
+    async (events: StreamEvent[]) => {
       const ready = Promise.withResolvers<void>();
       let receive: ((event: DictationEvent) => void) | undefined;
       vi.mocked(startDictationCapture).mockReset().mockImplementation(async (_signal, onAudio) => {
@@ -102,7 +113,7 @@ it("replaces live preview text cleanly on volatile preview events from on-device
       const api = {
         start: vi.fn(async (_id: string) => await ready.promise),
         audio: vi.fn(async () => {}),
-        finish: vi.fn(async () => previews[previews.length - 1]),
+        finish: vi.fn(async () => ""),
         cancel: vi.fn(async () => {}),
         onEvent: (listener: (event: DictationEvent) => void) => {
           receive = listener;
@@ -118,11 +129,22 @@ it("replaces live preview text cleanly on volatile preview events from on-device
           ready.resolve();
         });
         expect(hook.result.current.provider).toBe("apple");
-        for (const text of previews) {
+        let committed = "";
+        let volatile = "";
+        for (const ev of events) {
           await act(async () => {
-            receive?.({ id, kind: "preview", text });
+            receive?.({ id, ...ev });
           });
-          expect(hook.result.current.text).toBe(text);
+          if (ev.kind === "delta") {
+            committed += ev.text;
+            volatile = "";
+          } else if (ev.kind === "volatile") {
+            volatile = ev.text;
+          } else {
+            committed = ev.text;
+            volatile = "";
+          }
+          expect(hook.result.current.text).toBe(`${committed}${volatile}`);
         }
       } finally {
         hook.unmount();

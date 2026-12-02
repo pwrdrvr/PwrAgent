@@ -300,8 +300,14 @@ export function ModelsSettings(props: {
   const [appleSpeechStatusOverride, setAppleSpeechStatusOverride] = useState<DesktopAppleSpeechStatus | undefined>();
   const effectiveAppleSpeechStatus = appleSpeechStatusOverride ?? appleSpeechStatus;
   useEffect(() => {
-    setAppleSpeechStatusOverride(undefined);
-  }, [appleSpeechStatus]);
+    if (!appleSpeechStatusOverride || !appleSpeechStatus) return;
+    if (
+      appleSpeechStatus.availability === "ready"
+      || appleSpeechStatus.availability === appleSpeechStatusOverride.availability
+    ) {
+      setAppleSpeechStatusOverride(undefined);
+    }
+  }, [appleSpeechStatus, appleSpeechStatusOverride]);
   const envForced = codex.path.source === "env";
   const managedCodexProgress = useManagedRuntimeProgress(props.desktopApi, "codex");
   const codexStatus = codexSetupStatus({

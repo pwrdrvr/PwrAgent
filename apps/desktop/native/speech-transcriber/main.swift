@@ -25,10 +25,13 @@ private struct StreamReadyEvent: Encodable {
   let engine: String
 }
 
-private struct StreamTranscriptEvent: Encodable {
-  let kind = "transcript"
-  let final: String
-  let volatile: String
+private struct StreamFinalEvent: Encodable {
+  let kind = "final"
+  let text: String
+}
+
+private struct StreamVolatileEvent: Encodable {
+  let kind = "volatile"
   let text: String
 }
 
@@ -98,15 +101,14 @@ private func parseOptions(_ args: ArraySlice<String>) -> (locale: String?, rate:
   return (locale, rate)
 }
 
-private func joinTranscript(_ committed: String, _ volatile: String) -> String {
-  let left = committed.trimmingCharacters(in: .whitespacesAndNewlines)
-  let right = volatile.trimmingCharacters(in: .whitespacesAndNewlines)
-  if left.isEmpty { return right }
-  if right.isEmpty { return left }
-  if let first = right.first, ",.!?;:)]}".contains(first) {
-    return left + right
+private func formatSegmentDelta(hasCommitted: Bool, piece: String) -> String {
+  let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return "" }
+  if !hasCommitted { return trimmed }
+  if let first = trimmed.first, ",.!?;:)]}".contains(first) {
+    return trimmed
   }
-  return left + " " + right
+  return " " + trimmed
 }
 
 @available(macOS 26.0, *)
@@ -426,32 +428,34 @@ private func runStream(preferredLocale: String?, sampleRate: Int) async {
     let collectTask = Task { () throws -> String in
       var committed = ""
       var volatile = ""
+      func handleResult(text: AttributedString, isFinal: Bool) {
+        let delta = formatSegmentDelta(hasCommitted: !committed.isEmpty, piece: String(text.characters))
+        if isFinal {
+          if !delta.isEmpty {
+            committed.append(delta)
+            writeLine(StreamFinalEvent(text: delta))
+          } else if !volatile.isEmpty {
+            writeLine(StreamVolatileEvent(text: ""))
+          }
+          volatile = ""
+        } else {
+          volatile = delta
+          writeLine(StreamVolatileEvent(text: delta))
+        }
+      }
       if let dictationModule {
         for try await result in dictationModule.results {
-          let piece = String(result.text.characters)
-          if result.isFinal {
-            committed = joinTranscript(committed, piece)
-            volatile = ""
-          } else {
-            volatile = piece
-          }
-          let combined = joinTranscript(committed, volatile)
-          writeLine(StreamTranscriptEvent(final: committed, volatile: volatile, text: combined))
+          handleResult(text: result.text, isFinal: result.isFinal)
         }
       } else if let speechModule {
         for try await result in speechModule.results {
-          let piece = String(result.text.characters)
-          if result.isFinal {
-            committed = joinTranscript(committed, piece)
-            volatile = ""
-          } else {
-            volatile = piece
-          }
-          let combined = joinTranscript(committed, volatile)
-          writeLine(StreamTranscriptEvent(final: committed, volatile: volatile, text: combined))
+          handleResult(text: result.text, isFinal: result.isFinal)
         }
       }
-      return joinTranscript(committed, volatile)
+      if !volatile.isEmpty {
+        committed.append(volatile)
+      }
+      return committed
     }
 
     try await analyzer.start(inputSequence: inputStream)

@@ -231,12 +231,15 @@ export class AppleSpeechDictationSession implements DictationSession {
   private state: "connecting" | "listening" | "finishing" | "closed" = "connecting";
   private bytes = 0;
   private stdoutBuffer = "";
-  private latestText = "";
+  private readonly committedParts: string[] = [];
+  private volatileText = "";
 
   constructor(
     binary: string,
     private readonly callbacks: {
-      preview: (text: string) => void;
+      delta?: (text: string) => void;
+      volatile?: (text: string) => void;
+      preview?: (text: string) => void;
       close: (error?: string) => void;
     },
     options?: {
@@ -278,9 +281,15 @@ export class AppleSpeechDictationSession implements DictationSession {
           : "Apple on-device dictation stopped unexpectedly.",
       );
     });
-    this.child.once("close", () => {
-      if (this.state === "finishing") {
-        this.close(undefined, this.latestText.trim());
+    this.child.once("close", (code, signal) => {
+      if (!this.isClosed() && this.stdoutBuffer.length > 0) {
+        const trailing = this.stdoutBuffer.trim();
+        this.stdoutBuffer = "";
+        if (trailing) this.handleEventLine(trailing);
+      }
+      if (this.isClosed()) return;
+      if (this.state === "finishing" && code === 0 && signal === null) {
+        this.close(undefined, this.currentTranscript());
       } else {
         this.close("Apple on-device dictation ended unexpectedly.");
       }
@@ -359,19 +368,35 @@ export class AppleSpeechDictationSession implements DictationSession {
   }
 
   private onStdout(chunk: string): void {
-    if (this.state === "closed") return;
+    if (this.isClosed() || chunk.length === 0) return;
+    const searchFrom = this.stdoutBuffer.length;
     this.stdoutBuffer += chunk;
-    if (this.stdoutBuffer.length > MAX_LINE_BYTES) {
-      this.close("Apple on-device dictation returned too much data.");
+    let lineStart = 0;
+    let newlineIndex = this.stdoutBuffer.indexOf("\n", searchFrom);
+    while (newlineIndex >= 0 && !this.isClosed()) {
+      if (newlineIndex - lineStart > MAX_LINE_BYTES) {
+        this.close("Apple on-device dictation returned too much data.");
+        return;
+      }
+      const line = this.stdoutBuffer.slice(lineStart, newlineIndex).trim();
+      lineStart = newlineIndex + 1;
+      if (line) this.handleEventLine(line);
+      newlineIndex = this.stdoutBuffer.indexOf("\n", lineStart);
+    }
+    if (this.isClosed()) {
+      this.stdoutBuffer = "";
       return;
     }
-    let newlineIndex = this.stdoutBuffer.indexOf("\n");
-    while (newlineIndex >= 0 && !this.isClosed()) {
-      const line = this.stdoutBuffer.slice(0, newlineIndex).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
-      if (line) this.handleEventLine(line);
-      newlineIndex = this.stdoutBuffer.indexOf("\n");
+    if (lineStart > 0) {
+      this.stdoutBuffer = this.stdoutBuffer.slice(lineStart);
     }
+    if (this.stdoutBuffer.length > MAX_LINE_BYTES) {
+      this.close("Apple on-device dictation returned too much data.");
+    }
+  }
+
+  private currentTranscript(): string {
+    return `${this.committedParts.join("")}${this.volatileText}`.trim();
   }
 
   private isClosed(): boolean {
@@ -397,16 +422,41 @@ export class AppleSpeechDictationSession implements DictationSession {
           this.ready.resolve(undefined);
         }
         break;
+      case "final":
+        if ((this.listening || this.state === "finishing") && typeof event.text === "string") {
+          this.committedParts.push(event.text);
+          this.volatileText = "";
+          if (this.callbacks.delta) {
+            this.callbacks.delta(event.text);
+          } else {
+            this.callbacks.preview?.(this.currentTranscript());
+          }
+        }
+        break;
+      case "volatile":
+        if ((this.listening || this.state === "finishing") && typeof event.text === "string") {
+          this.volatileText = event.text;
+          if (this.callbacks.volatile) {
+            this.callbacks.volatile(event.text);
+          } else {
+            this.callbacks.preview?.(this.currentTranscript());
+          }
+        }
+        break;
       case "transcript":
         if ((this.listening || this.state === "finishing") && typeof event.text === "string") {
-          this.latestText = event.text;
-          this.callbacks.preview(event.text);
+          this.committedParts.length = 0;
+          this.committedParts.push(event.text);
+          this.volatileText = "";
+          this.callbacks.preview?.(event.text);
         }
         break;
       case "done":
-        if (this.state === "finishing" || this.listening) {
-          const text = typeof event.text === "string" ? event.text.trim() : this.latestText.trim();
+        if (this.state === "finishing") {
+          const text = typeof event.text === "string" ? event.text.trim() : this.currentTranscript();
           this.close(undefined, text);
+        } else if (this.listening) {
+          this.close("Apple on-device dictation ended unexpectedly.");
         }
         break;
       case "error":
@@ -422,6 +472,8 @@ export class AppleSpeechDictationSession implements DictationSession {
 export class AppleSpeechStatusCache {
   private cached: DesktopAppleSpeechStatus | undefined;
   private inflight: Promise<DesktopAppleSpeechStatus> | undefined;
+  private installInflight: Promise<DesktopAppleSpeechStatus> | undefined;
+  private generation = 0;
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -433,7 +485,7 @@ export class AppleSpeechStatusCache {
   getStatus(options?: { canRefresh?: boolean }): DesktopAppleSpeechStatus {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
     if (this.cached) return this.cached;
-    if (options?.canRefresh && !this.inflight) {
+    if (options?.canRefresh && !this.inflight && !this.installInflight) {
       void this.refresh();
     }
     return UNAVAILABLE_STATUS;
@@ -441,19 +493,32 @@ export class AppleSpeechStatusCache {
 
   async ensureStatus(): Promise<DesktopAppleSpeechStatus> {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
-    if (this.cached && this.cached.availability !== "unavailable") return this.cached;
+    if (this.installInflight) return await this.installInflight;
+    if (
+      this.cached
+      && this.cached.availability !== "unavailable"
+      && this.cached.availability !== "assets-missing"
+    ) {
+      return this.cached;
+    }
     return await this.refresh();
   }
 
   async refresh(): Promise<DesktopAppleSpeechStatus> {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
+    if (this.installInflight) return await this.installInflight;
     if (this.inflight) return await this.inflight;
+    const startGeneration = this.generation;
     const run = this.probeFn()
       .catch(() => UNAVAILABLE_STATUS)
       .then((next) => {
+        if (this.inflight === run) this.inflight = undefined;
+        // Ignore stale probe results if an asset install committed a newer state.
+        if (this.generation !== startGeneration) {
+          return this.cached ?? next;
+        }
         const changed = JSON.stringify(this.cached) !== JSON.stringify(next);
         this.cached = next;
-        this.inflight = undefined;
         if (changed) this.notify();
         return next;
       });
@@ -462,11 +527,21 @@ export class AppleSpeechStatusCache {
   }
 
   async installAssets(): Promise<DesktopAppleSpeechStatus> {
-    const next = await this.installFn();
-    const changed = JSON.stringify(this.cached) !== JSON.stringify(next);
-    this.cached = next;
-    if (changed) this.notify();
-    return next;
+    if (this.installInflight) return await this.installInflight;
+    const run = this.installFn()
+      .then((next) => {
+        this.generation++;
+        this.inflight = undefined;
+        const changed = JSON.stringify(this.cached) !== JSON.stringify(next);
+        this.cached = next;
+        if (changed) this.notify();
+        return next;
+      })
+      .finally(() => {
+        if (this.installInflight === run) this.installInflight = undefined;
+      });
+    this.installInflight = run;
+    return await run;
   }
 
   subscribe(listener: () => void): () => void {

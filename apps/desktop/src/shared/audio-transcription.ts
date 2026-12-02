@@ -38,6 +38,7 @@ export type DictationEvent = { id: string } & (
   // transcription session is still being configured.
   | { kind: "connecting"; provider?: ActiveDictationProvider }
   | { kind: "delta"; text: string }
+  | { kind: "volatile"; text: string }
   | { kind: "preview"; text: string }
   | { kind: "error"; message: string }
 );
