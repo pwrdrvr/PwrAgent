@@ -3,7 +3,6 @@ import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { earliestNextSnoozeWakeAt, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { comparePinnedThreads, isPinnedThread } from "@pwragent/shared/thread-pins";
-import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
@@ -11,41 +10,6 @@ import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 /** A thread with its own settle; a pin wins if both are ever stored. */
 export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRank" | "settledAt">): boolean {
   return thread.settledAt !== undefined && !thread.pinnedRank;
-}
-
-/**
- * Whether live summaries file a thread in Settled: its own settle, or a
- * loaded ancestor's. Pages can lag a Settle or Unsettle; this does not.
- */
-function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
-  const seen = new Set<NavigationThreadSummary>();
-  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
-    if (isSettledThread(current)) return true;
-    seen.add(current);
-    const parentKey: string | undefined = resolveThreadParentKey(current, threadsByKey);
-    current = parentKey ? threadsByKey.get(parentKey) : undefined;
-  }
-  return false;
-}
-
-/**
- * Whether live summaries file a thread in Snoozed: its own active snooze,
- * or a loaded ancestor's (when not settled).
- */
-function inSnoozedLive(
-  thread: NavigationThreadSummary,
-  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
-  now: number,
-): boolean {
-  const seen = new Set<NavigationThreadSummary>();
-  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
-    if (isSettledThread(current)) return false;
-    if (isThreadSnoozed(current, now)) return true;
-    seen.add(current);
-    const parentKey: string | undefined = resolveThreadParentKey(current, threadsByKey);
-    current = parentKey ? threadsByKey.get(parentKey) : undefined;
-  }
-  return false;
 }
 
 /** A row's children still in its tray: the owner counts those settled or snoozed apart from it separately. */
@@ -263,16 +227,21 @@ export function buildPagedDirectoryPresentation(params: {
   const settledCollapsed = directorySettledRootCount === 0 || params.directory.settledCollapsed !== false;
   const settledThreads = settledCollapsed ? [] : settledRoots.filter(isSettledThread);
   const selectedInDirectory = selected?.selectionDirectory?.key === params.directory.key ? selectedThread : undefined;
-  // Keep the open transcript (or its root ancestor) above the collapsed
-  // disclosure without claiming that it has a saved pin. Its section follows
-  // live summaries: the selection's read can predate a Settle, Unsettle,
-  // Snooze, or wake of the thread or a thread above it.
-  const selectedInSettled = selectedInDirectory !== undefined && !isPinnedThread(selectedInDirectory)
-    && inSettledLive(selectedInDirectory, params.threadsByKey);
-  const selectedInSnoozed = selectedInDirectory !== undefined && !selectedInSettled
-    && inSnoozedLive(selectedInDirectory, params.threadsByKey, now);
+  // Exact ancestry already stops at this project's root. Its native parent
+  // can be loaded by a separate owner read without belonging to the project.
+  const selectedInSettled = selectedInDirectory && isSettledThread(selectedInDirectory);
+  const selectedInSnoozed = selectedInDirectory && isThreadSnoozed(selectedInDirectory, now);
+  // Clearing a sub-thread's own filing can reattach it to a tray. Until a
+  // fresh placement arrives, its old detached root cannot prove it belongs
+  // above the folded Unpinned section.
+  // A wake deadline can survive on an ordinary row. The exact page's first
+  // pending wake distinguishes a snooze active at that read from an older one.
+  const firstWake = selected?.selectionDirectory?.nextSnoozeWakeAt;
+  const readClock = firstWake === undefined ? now : Math.min(now, firstWake - 1);
+  const previouslyFiledChild = selectedEntry?.row.parentThreadId !== undefined
+    && (isSettledThread(selectedEntry.row) || isThreadSnoozed(selectedEntry.row, readClock));
   const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedInDirectory
-    && !isPinnedThread(selectedInDirectory) && !selectedInSettled && !selectedInSnoozed
+    && !isPinnedThread(selectedInDirectory) && !selectedInSettled && !selectedInSnoozed && !previouslyFiledChild
     ? [selectedInDirectory] : [];
   const selectedSnoozedThreads = snoozedCollapsed && selectedInDirectory && selectedInSnoozed
     ? [selectedInDirectory] : [];

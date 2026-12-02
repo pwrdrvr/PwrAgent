@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { buildThreadIdentityKey, type NavigationQueryPage, type NavigationQueryRequest, type NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { DirectoriesList as RawDirectoriesList } from "../DirectoriesList";
+import { threadSummaryIdentityKey } from "../../../lib/federated-thread-events";
 import { createNavigationPageState, navigationThreadSelectionKey } from "../../../lib/navigation-query-state";
 import type { NavigationWindowResource } from "../../../lib/navigation-window-queries";
 import { FixtureDirectoriesList as DirectoriesList } from "../../../test/navigation-presentation-fixture";
@@ -206,3 +207,52 @@ it("prefers selected-viewer-mount over selected-context so revealing a locally p
   expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
   expect(rebaseline).not.toHaveBeenCalled();
 });
+
+it.each(["settled", "snoozed"] as const)(
+  "keeps a selected unpinned viewer mount in one row when its %s owner parent loads",
+  (section) => {
+    const { directories, threads } = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1, unpinnedThreadsPerDirectory: 3, directoryThreadsCollapsed: false,
+    });
+    const local = threads[1]!;
+    const mount = threads[2]!;
+    const remoteRef = (id: string) => buildFederatedThreadRef({ backend: "codex", instanceId: "studio", threadId: id });
+    mount.federation = { ref: remoteRef(mount.id), instanceLabel: "Studio" };
+    mount.parentThreadId = "owner-parent";
+    mount.parentThreadBackend = "codex";
+    mount.snoozedUntil = 10; // A previous snooze expired before this selection.
+    const filing = section === "settled" ? { settledAt: 100 } : { snoozedUntil: 10_000 };
+    Object.assign(threads[3]!, filing);
+    const ownerParent = { ...mount, ...filing, id: "owner-parent", parentThreadId: undefined,
+      federation: { ref: remoteRef("owner-parent"), instanceLabel: "Studio" } };
+    const mountKey = threadSummaryIdentityKey(mount);
+    directories[0]!.threadKeys = threads.map(threadSummaryIdentityKey);
+    const props = {
+      directories, ownerThreads: threads, snoozeClockNow: 1_000,
+      onOpenLaunchpad: vi.fn(), onOpenThreadContextMenu: vi.fn(), onReorderThreadPins: vi.fn(),
+      onSelectThread: vi.fn(), onSetDirectoryThreadsCollapsed: vi.fn(),
+      onSetSubthreadsCollapsed: vi.fn(), onUpdateSubthreadOrder: vi.fn(),
+    };
+    const view = render(<DirectoriesList {...props} threads={threads} selectedItemKey={buildThreadIdentityKey(local.source, local.id)} />);
+    const list = screen.getByRole("list", { name: "Threads in Project 1" });
+    const mountRows = () => list.querySelectorAll(`[data-thread-key="${mountKey}"]`);
+    expect(mountRows()).toHaveLength(1);
+    fireEvent.click(within(list).getByRole("button", { name: new RegExp(mount.title!) }));
+    expect(props.onSelectThread).toHaveBeenCalled();
+    // The separate owner read supplies metadata for its parent. Only the
+    // child is mounted in the viewer's project, where it remains a root.
+    view.rerender(<DirectoriesList {...props} threads={[...threads, ownerParent]} selectedItemKey={mountKey} />);
+    expect(mountRows()).toHaveLength(1);
+    expect(mountRows()[0]).toHaveAttribute("data-thread-pin-state", "unpinned");
+    expect(mountRows()[0]!.querySelector(".thread-row.is-selected")).toBeInTheDocument();
+    expect(mountRows()[0]!.querySelector(".thread-row__pin [stroke-dasharray]")).toBeNull();
+
+    // Folding Unpinned retains the same selection above its own divider.
+    view.rerender(<DirectoriesList {...props} threads={[...threads, ownerParent]} selectedItemKey={mountKey}
+      directories={directories.map((directory) => ({ ...directory, directoryThreadsCollapsed: true }))} />);
+    expect(mountRows()).toHaveLength(1);
+    const divider = list.querySelector('[data-section="unpinned"]')!;
+    expect(mountRows()[0]!.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(mountRows()[0]!.querySelector(".thread-row__pin [stroke-dasharray]")).toBeInTheDocument();
+  },
+);

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type {
   NavigationDirectoryRow,
@@ -250,4 +250,36 @@ it("orders only mounted directory children by native owner ranks across exact ba
     expect(trays.subtree(`remote:peer:codex:${parent.id}`).map((row) => row.id))
       .toEqual([...mounted].sort((a, b) => rank.get(a.id)! - rank.get(b.id)!).map((row) => row.id));
   }));
+});
+
+it("classifies a viewer root without searching the window for its unmounted legacy parent", () => {
+  const data = fixture([0], [-1]);
+  const root = data.rows[0]!;
+  root.parentThreadId = "unmounted";
+  root.ref.ownerInstanceId = "studio";
+  root.federation = { ref: buildFederatedThreadRef({ backend: root.source, instanceId: "studio", threadId: root.id }),
+    instanceLabel: "Studio" };
+  data.threadsByKey = new Map([[`remote:studio:codex:${root.id}`, root]]);
+  const directory = data.directories[0]!;
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const iterate = vi.spyOn(data.threadsByKey, Symbol.iterator);
+  const model = buildPagedDirectoryPresentation({ ...data, directory, selectionAncestry: { ...page, selectionDirectory: directory } });
+  expect(model.unpinnedThreads).toEqual([root]);
+  expect(iterate).not.toHaveBeenCalled();
+});
+
+it("drops a woken child's old detached placement while its parent tray admits it again", () => {
+  const data = fixture([0, 0], [-1, 0]);
+  const [parent, child] = data.rows;
+  parent!.pinnedRank = "1024";
+  child!.snoozedUntil = 100;
+  const directory = { ...data.directories[0]!, directoryThreadsCollapsed: true };
+  const page = data.resources.get(`directory:${directory.key}`)!.state.page!;
+  const model = buildPagedDirectoryPresentation({ ...data, directory, now: 101, selectionAncestry: {
+    ...page,
+    selectionDirectory: { ...directory, nextSnoozeWakeAt: 100 },
+    entries: [{ row: child!, placement: { kind: "root" }, orderKey: "0" }],
+  } });
+  expect(model.childThreadsByParentKey.get(`codex:${parent!.id}`)).toEqual([child]);
+  expect(model.selectedUnpinnedThreads).toEqual([]);
 });
