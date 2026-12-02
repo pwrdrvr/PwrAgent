@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { ProviderThreadSnapshot } from "@pwragent/owner-core/provider-thread-snapshot-storage";
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { readLocalNavigationDirectoryIndex } from "../app-server/navigation-directory-index";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
@@ -236,5 +237,83 @@ it("takes a fresh active observation over a pending cache-only list", async () =
     expect((await pending).map(row => row.id)).toEqual(["active-1"]);
     f.publish.resolve();
     await startup;
+  } finally { await f.close(); }
+});
+
+it.each(["completed", "in flight"] as const)("shares a sidebar archive walk across startup publication (%s)", async (state) => {
+  const f = await startupFixture();
+  try {
+    const startup = f.start();
+    await waitForCondition(() => f.snapshots.get("codex")?.threads[0]?.id === "active-1");
+    if (state === "in flight") f.transport.holdNextListing(true);
+    expect((await f.sidebar()).entries.map(({ row }) => row.id)).toEqual(["active-1"]);
+    await f.transport.whenListing(true);
+    await flushAsync();
+    expect(f.pages.archive).toBe(state === "in flight" ? 1 : 2);
+    f.publish.resolve();
+    await startup;
+    expect((await f.sidebar()).entries.map(({ row }) => row.id)).toEqual(["active-1"]);
+    await flushAsync();
+    f.transport.releaseListings(true);
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 2 });
+  } finally { await f.close(); }
+});
+
+it("preserves the first display request after the owner reads its directory index", async () => {
+  const f = await startupFixture();
+  try {
+    f.publish.resolve();
+    await f.start();
+    await readLocalNavigationDirectoryIndex();
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 0 });
+    expect((await f.sidebar()).entries.map(({ row }) => row.id)).toEqual(["active-1"]);
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 2 });
+  } finally { await f.close(); }
+});
+
+it.each(["Claude rename", "Codex restore"] as const)("fences saved display demand by Codex membership before discovery (%s)", async (event) => {
+  const f = await startupFixture();
+  try {
+    f.registry.markStartupProviderRefreshPending();
+    expect((await f.sidebar("codex")).entries.map(({ row }) => row.id)).toEqual(["saved"]);
+    if (event === "Claude rename") {
+      await f.registry.publishLocalEvent({
+        backend: "claude", notification: { method: "thread/name/updated", params: { threadId: "claude-thread", threadName: "Renamed" } },
+      });
+    } else {
+      await f.registry.publishLocalEvent({
+        backend: "codex", notification: { method: "thread/unarchived", params: { threadId: "restored" } },
+      });
+    }
+    const refresh = f.start();
+    await waitForCondition(() => f.snapshots.get("codex")?.threads[0]?.id === "active-1");
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: event === "Claude rename" ? 2 : 0 });
+    f.publish.resolve();
+    await refresh;
+  } finally { await f.close(); }
+});
+
+it("requires fresh cleanup evidence when archive membership was in flight at publication", async () => {
+  const f = await startupFixture({ binding: true });
+  try {
+    f.transport.holdNextListing(true);
+    const startup = f.start();
+    f.bindings.resolve();
+    await f.transport.whenListing(true);
+    // Publishing the active inventory leaves the display walk reusable.
+    // Cleanup must retry its evidence after the publication fence.
+    await f.sidebar();
+    f.publish.resolve();
+    await startup;
+    await f.sidebar();
+    expect(f.store.revokedBindingIds).toEqual([]);
+    f.transport.releaseListings(true);
+    await waitForCondition(() => f.store.revokedBindingIds.length === 1);
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 4 });
+    expect(f.store.revokedBindingIds).toEqual(["bound"]);
   } finally { await f.close(); }
 });

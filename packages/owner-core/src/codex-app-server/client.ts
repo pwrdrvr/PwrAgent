@@ -10771,7 +10771,7 @@ export class CodexAppServerClient {
    * notification on this connection. Existing readers keep their ownership;
    * callers after the fence cannot join the affected inventory's pre-mutation read.
    */
-  invalidateThreadListings(notification?: AppServerNotification): void {
+  invalidateThreadListings(notification?: AppServerNotification, scope: "active" | "all" = "all"): void {
     if (notification) {
       if (this.threadListingInvalidations.has(notification)) return;
       this.threadListingInvalidations.add(notification);
@@ -10782,6 +10782,7 @@ export class CodexAppServerClient {
     if (notification && ["navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered", "thread/subAgents/updated"].includes(notification.method)) return;
     this.activeThreadListingGeneration += 1;
+    if (scope === "active") return;
     // Starting a new thread, turns, status and viewer overlays leave archived
     // inventory alone. Archive/restore/delete still fence both inventories.
     // Keep its in-flight owner joinable while active navigation advances.
