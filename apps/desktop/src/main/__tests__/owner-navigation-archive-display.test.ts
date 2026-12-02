@@ -276,3 +276,139 @@ it("transfers a waiting display when an invalidated index hands its readers to a
     expect(f.schedules.mock.calls.map(([, diagnostics]) => diagnostics?.callerReason)).toEqual(["renderer-navigation-query"]);
   } finally { await f.close(); }
 });
+
+it("coalesces display waiters at the shared active observation while provider pages are pending", async () => {
+  const f = await fixture();
+  try {
+    f.transport.holdNextListing(false);
+    const owner = f.service.startOwnerNavigation();
+    await f.transport.whenListing(false);
+    const state = [...f.registry["threadListCache"].values()].find((entry) => entry.backend === "codex" && entry.archivedMetadataObservation);
+    const subscriptions = vi.spyOn(state!.archivedMetadataObservation!.promise, "then");
+    const readers = Array.from({ length: 8 }, (_, i) => f.display(i % 2 ? "Federation" : "renderer"));
+    await flushAsync();
+    const waiting = subscriptions.mock.calls.length;
+    f.transport.releaseListings(false);
+    await Promise.all([owner, ...readers]);
+    expect(waiting).toBeLessThanOrEqual(1);
+    await flushAsync();
+    expect(f.cursors()).toEqual([undefined, "50"]);
+  } finally { await f.close(); }
+});
+
+it("renews expired archive metadata on a cached sidebar without a second active listing", async () => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    await f.display("renderer", "main-sidebar");
+    await flushAsync();
+    const calls = f.lists.mock.calls.length;
+    clock.mockReturnValue(start + 60_000);
+    await f.display("Federation", "main-sidebar");
+    await flushAsync();
+    expect(f.lists.mock.calls).toHaveLength(calls);
+    expect(f.cursors()).toEqual([undefined, "50", undefined, "50"]);
+  } finally { clock.mockRestore(); await f.close(); }
+});
+
+it("bounds failed archive attempts and retries from the same active observation after the refresh interval", async () => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    f.transport.listReply = ({ archived }) => archived !== false ? { error: { code: -32602, message: "fixture archive unavailable" } } : undefined;
+    await f.display("renderer");
+    await flushAsync();
+    expect(f.cursors().length).toBeGreaterThan(0);
+    const prior = f.cursors().length;
+    for (const reader of ["Federation", "renderer"] as const) {
+      await f.display(reader);
+      await flushAsync();
+      expect(f.cursors()).toHaveLength(prior);
+    }
+    const active = f.transport.listings.filter(({ archived }) => !archived).length;
+    clock.mockReturnValue(start + 60_000);
+    f.transport.listReply = undefined;
+    await f.display("Federation");
+    await flushAsync();
+    expect(f.transport.listings.filter(({ archived }) => !archived)).toHaveLength(active);
+    expect(f.cursors().slice(prior)).toEqual([undefined, "50"]);
+  } finally { clock.mockRestore(); await f.close(); }
+});
+
+it.each([false, true])("continues a superseded archive walk only for an explicit inventory reader (joined=%s)", async (joined) => {
+  const f = await fixture();
+  try {
+    f.transport.holdNextListing(true);
+    await f.display("renderer");
+    await f.transport.whenListing(true);
+    const explicit = joined ? f.client.listThreads({ archived: true, enrichDirectories: false }) : undefined;
+    await flushAsync();
+    await f.restore();
+    f.transport.releaseListings(true);
+    if (explicit) expect(await explicit).toHaveLength(51);
+    await flushAsync();
+    expect(f.cursors()).toEqual(joined ? [undefined, "50"] : [undefined]);
+  } finally { await f.close(); }
+});
+
+it("keeps observed same-ID metadata when a refresh stops at a repeated cursor", async () => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    const row = { id: "target", name: "Observed archive title", cwd: "/fixture/known", updatedAt: 10 };
+    let partial = false;
+    f.transport.listReply = ({ archived, sourceKinds }) => ({ result: {
+      data: sourceKinds?.includes("subAgent") ? [] : archived ? partial ? [] : [row] : [{ ...row, name: "Active", updatedAt: 1 }],
+      nextCursor: archived && partial ? "repeat" : null,
+    } });
+    await f.client.listThreads({ archived: true, enrichDirectories: false });
+    clock.mockReturnValue(start + 60_000);
+    partial = true;
+    await f.display("renderer");
+    await flushAsync();
+    expect((await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false }))[0]?.title)
+      .toBe("Observed archive title");
+    partial = false;
+    clock.mockReturnValue(start + 120_000);
+    await f.display("Federation");
+    await flushAsync();
+    expect(f.cursors()).toEqual([undefined, undefined, "repeat", undefined]);
+  } finally { clock.mockRestore(); await f.close(); }
+});
+
+it.each([false, true])("keeps the last archive metadata when only an unscoped fallback succeeds (inventory reader=%s)", async (joined) => {
+  const f = await fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    const known = { id: "target", cwd: "/fixture/prior", name: "Prior archive", updatedAt: 2 };
+    let rejectArchive = false;
+    let unscoped = 0;
+    const entered = Promise.withResolvers<void>();
+    f.transport.listReply = ({ archived, sourceKinds }) => {
+      if (sourceKinds?.includes("subAgent")) return { result: { data: [], nextCursor: null } };
+      if (archived && rejectArchive) {
+        entered.resolve();
+        return { error: { code: -32602, message: "Archive arguments unsupported" } };
+      }
+      if (archived === undefined) unscoped++;
+      const row = archived ? known : { ...known, name: "Active listing", updatedAt: 1 };
+      return { result: { data: [row], nextCursor: null } };
+    };
+    await f.client.listThreads({ archived: true, enrichDirectories: false });
+    clock.mockReturnValue(start + 60_000);
+    rejectArchive = true;
+    f.transport.holdNextListing(true);
+    await Promise.all([f.display("renderer"), entered.promise]);
+    const explicit = joined ? f.client.listThreads({ archived: true, enrichDirectories: false }) : undefined;
+    await flushAsync();
+    f.transport.releaseListings(true);
+    await explicit;
+    await flushAsync();
+    expect(unscoped).toBe(joined ? 1 : 0);
+    expect((await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false }))[0]?.title).toBe("Prior archive");
+  } finally { clock.mockRestore(); await f.close(); }
+});

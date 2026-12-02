@@ -297,3 +297,22 @@ it("a display-owned active listing overtaken by a restore cannot schedule a new 
     await client.close();
   }
 });
+
+it("a filtered display does not walk the whole archive when the provider rejects its search term", async () => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  try {
+    await client.getInitializeResult();
+    const transport = ArchiveCleanupTransport.latest;
+    const archiveFilters: Array<string | undefined> = [];
+    transport.listReply = ({ archived, searchTerm }) => {
+      if (archived) {
+        archiveFilters.push(searchTerm);
+        if (searchTerm) return { error: { code: -32602, message: "Archive search unsupported" } };
+      }
+      return { result: { data: [], nextCursor: null } };
+    };
+    await client.listThreads({ filter: "one project", enrichDirectories: false });
+    await flushAsync();
+    expect(archiveFilters).toEqual(["one project"]);
+  } finally { await client.close(); }
+});

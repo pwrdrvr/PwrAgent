@@ -5867,10 +5867,14 @@ export class DesktopBackendRegistry {
     if (state.archivedMetadataObservation) {
       // A display needs only the active pages to request its sidecar. Its
       // result still waits for the normal worker and overlay projection.
+      if (state.waitingForArchiveDisplay) return;
+      state.waitingForArchiveDisplay = true;
       void state.archivedMetadataObservation.promise.then((observation) => {
+        state.waitingForArchiveDisplay = false;
         const generation = this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex");
         if (observation?.cleanupGeneration === generation
-          && observation.scheduledGeneration !== generation && schedule()) {
+          && (observation.scheduledGeneration !== generation || this.codexClient.shouldDeferArchivedThreadMetadataRefresh?.(params.filter) === false)
+          && schedule()) {
           observation.scheduledGeneration = generation;
         }
       });

@@ -228,6 +228,7 @@ export type BackendClient = {
     cwd?: string;
   }): Promise<string[]>;
   invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
+  shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
@@ -1163,6 +1164,7 @@ export type ThreadListCacheState = {
   codexArchiveDisplay?: ArchiveDisplayDemand;
   /** Startup can publish a successful active read even if worker discovery was incomplete. */
   deferredArchiveMetadata?: "startup" | "cache-only";
+  waitingForArchiveDisplay?: boolean;
   /** Settles at the active provider read, ahead of worker and overlay discovery. */
   archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;
