@@ -9975,6 +9975,11 @@ export function useThreadSessionState(params: {
             activeTurnStartedAt: undefined,
             contextWindow: event.backend === "claude" ? current.contextWindow : undefined,
             failedHydrationVersion: undefined,
+            // Live rows can rebuild `response` before the next read, and the
+            // active-turn guard then holds that read back until the turn
+            // ends, leaving only post-reset rows on screen. Without an owner
+            // snapshot the selection effect reads the thread regardless.
+            hydratedFromOwner: undefined,
             hydratedUpdatedAt: undefined,
             lastTouchedAt: nextLastTouchedAt,
             loadedHistory: undefined,
