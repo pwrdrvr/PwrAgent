@@ -21582,6 +21582,73 @@ describe("Composer", () => {
     expect(textarea).toHaveValue("/lock");
   });
 
+  describe("Enter on immediate slash commands", () => {
+    function renderSlashComposer() {
+      const onShowMcpInventory = vi.fn();
+      const compactThread = vi.fn(async (request: CompactThreadRequest) => ({
+        backend: request.backend, threadId: request.threadId, turnId: "compact-turn",
+      }));
+      const startTurn = vi.fn();
+      render(<Composer
+        desktopApi={{ compactThread, onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        onShowMcpInventory={onShowMcpInventory}
+        providerCommands={[{
+          name: "compact", aliases: ["resume-summary"], description: "Compress context",
+          backend: "codex", scope: "backend", source: "provider",
+        }]}
+        skills={[]}
+        thread={{
+          id: "thread-1", title: "Slash commands", titleSource: "explicit", source: "codex",
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />);
+      return { input: screen.getByLabelText("Reply"), onShowMcpInventory, compactThread, startTurn };
+    }
+
+    it("preserves /status and other description-only drafts on Enter", () => {
+      const { input, onShowMcpInventory, compactThread, startTurn } = renderSlashComposer();
+      for (const query of ["/status", "/auth", "/tools", "/list", "/resources", "/templates", "/staged", "/context", "/"]) {
+        fireEvent.change(input, { target: { value: query } });
+        expect(screen.getByRole("listbox", { name: "Commands" })).toBeInTheDocument();
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(onShowMcpInventory).not.toHaveBeenCalled();
+        expect(compactThread).not.toHaveBeenCalled();
+        expect(startTurn).not.toHaveBeenCalled();
+        expect(input).toHaveValue(query);
+      }
+    });
+
+    it("requires fresh navigation to run a description match after editing the query", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/tools" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.change(input, { target: { value: "/resources" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("runs the explicitly highlighted subcommand even when the draft names its parent", () => {
+      const { input, onShowMcpInventory } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/mcp" } });
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(onShowMcpInventory).toHaveBeenCalledExactlyOnceWith("full");
+    });
+
+    it("prefers a typed alias prefix over an MCP description hit", async () => {
+      const { input, onShowMcpInventory, compactThread } = renderSlashComposer();
+      fireEvent.change(input, { target: { value: "/ReS" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+      expect(compactThread).toHaveBeenCalledTimes(1);
+      expect(onShowMcpInventory).not.toHaveBeenCalled();
+    });
+  });
+
   it("opens Codex MCP inventory locally instead of sending a turn", async () => {
     const onShowMcpInventory = vi.fn();
     const startTurn = vi.fn(async () => ({
