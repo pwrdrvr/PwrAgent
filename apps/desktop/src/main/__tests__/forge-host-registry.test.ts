@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ForgeHostDiscoverySnapshot } from "@pwragent/shared/forge-hosts";
 import {
   cleanGhAuthEnv,
@@ -7,6 +7,25 @@ import {
   parseGhAllHostsStatus,
   parseGlabAllHostsStatus,
 } from "../pr-status/forge-host-registry";
+
+it("keeps a newer forge recheck in the cache when the older startup probe finishes last", async () => {
+  const older = Promise.withResolvers<ForgeHostDiscoverySnapshot>();
+  const newer = Promise.withResolvers<ForgeHostDiscoverySnapshot>();
+  const discover = vi.fn().mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+  const onHostsChanged = vi.fn();
+  const registry = new ForgeHostRegistry({ discover, onHostsChanged });
+  const startup = registry.discover("gitlab");
+  const recheck = registry.discover("gitlab", { force: true });
+  const current: ForgeHostDiscoverySnapshot = {
+    state: "ready", hosts: [{ kind: "gitlab", host: "current.example.com", accounts: ["fixture"] }],
+  };
+  newer.resolve(current);
+  await recheck;
+  older.resolve({ state: "ready", hosts: [{ kind: "gitlab", host: "old.example.com", accounts: ["fixture"] }] });
+  await startup;
+  expect({ cached: await registry.discover("gitlab"), launches: discover.mock.calls.length, changes: onHostsChanged.mock.calls.length })
+    .toEqual({ cached: current, launches: 2, changes: 1 });
+});
 
 it("joins superseded discovery probes and discards their results on shutdown", async () => {
   const probes = Array.from({ length: 2 }, () => Promise.withResolvers<ForgeHostDiscoverySnapshot>());

@@ -354,11 +354,14 @@ export class ForgeHostRegistry {
       const pending = this.inFlight.get(kind);
       if (pending) return pending;
     }
-    const previous = this.hostSignature();
     const pending = this.discoveryLifetime.run(() => this.runDiscovery(kind, signal).then((snapshot) => {
       if (signal.aborted) return unavailable;
+      // A forced recheck can replace an ordinary probe while it is running.
+      // The superseded probe still belongs to the shutdown drain.
+      if (this.inFlight.get(kind) !== pending) return this.cache.get(kind)?.snapshot ?? snapshot;
+      const previous = this.onHostsChanged && this.hostSignature();
       this.cache.set(kind, { at: this.now(), snapshot });
-      if (this.hostSignature() !== previous) this.onHostsChanged?.();
+      if (this.onHostsChanged && this.hostSignature() !== previous) this.onHostsChanged();
       return snapshot;
     }, (error: unknown) => {
       if (!signal.aborted || error instanceof OwnedCommandCleanupError) throw error;

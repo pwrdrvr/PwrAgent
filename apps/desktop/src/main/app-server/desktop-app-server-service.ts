@@ -1413,6 +1413,7 @@ class DesktopAppServerService {
     (error) => appServerLog.warn("Could not persist bundled Git LFS advisory", { error }),
   );
   private prPollingScheduler: PrPollingScheduler | undefined;
+  private prPollingStartup: "ready" | "started" | undefined;
   private readonly transcriptPrSubscriptions = new TranscriptPrSubscriptions((key) => {
     if (!this.primaryPrThreadsByKey.has(key)) this.prPollingScheduler?.forgetTarget(key);
   });
@@ -7090,6 +7091,7 @@ class DesktopAppServerService {
 
   private stopPrPollingScheduler(): void {
     const wasRunning = this.prPollingScheduler !== undefined;
+    this.prPollingStartup = undefined;
     if (this.prPollingScheduler) {
       this.prPollingScheduler.stop();
       this.prPollingScheduler = undefined;
@@ -7107,17 +7109,14 @@ class DesktopAppServerService {
   }
 
   /**
-   * Boot the background poller once we have a navigation snapshot (and thus
-   * thread→PR contexts to poll). Idempotent: called on every snapshot.
+   * Prepare a scheduler for transcript requests and start background polling
+   * once the owner's PR registries and forge discovery are ready.
    */
   private ensurePrPollingSchedulerStarted(): void {
     if (this.prPollingShuttingDown) return;
     this.ensurePrReviewOfferCoordinator();
     if (this.prPollingScheduler) {
-      if (this.backgroundPrPollingEnabled && this.prStatusRegistryLoaded && this.threadPullRequestLookup.loaded) {
-        this.prPollingScheduler.start();
-        this.startPrDiscoveryRefresh();
-      }
+      this.startReadyPrPollingScheduler(this.prPollingScheduler);
       return;
     }
     appServerLog.debug("creating PR polling scheduler");
@@ -7167,6 +7166,7 @@ class DesktopAppServerService {
       },
     });
     this.prPollingScheduler = scheduler;
+    this.prPollingStartup = undefined;
 
     // The registries are lazily hydrated from sqlite; polling before they load
     // would see an empty target list and idle for a tick. Also discover
@@ -7183,36 +7183,43 @@ class DesktopAppServerService {
         if (this.prPollingScheduler !== scheduler) {
           return;
         }
-        if (!this.backgroundPrPollingEnabled) return;
-        scheduler.start();
-        this.startPrDiscoveryRefresh();
-        appServerLog.info("background PR polling started", {
-          trackedPrCount: this.collectPrPollTargets().length,
-        });
-        void this.retryPendingPrTerminalWatches()
-          .then(() => this.resolveRenamedPrWatchRepositories())
-          .catch((error) => {
-            appServerLog.warn("pr watch repository resolve failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          })
-          .then(() => this.retryPendingPrTerminalWatches())
-          .catch((error) => {
-            appServerLog.warn("pr terminal watch startup retry failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        void this.retryPendingSandboxCleanups().catch((error) => {
-          appServerLog.warn("sandboxer cleanup startup retry failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+        this.prPollingStartup = "ready";
+        this.startReadyPrPollingScheduler(scheduler);
       })
       .catch((error) => {
+        if (this.prPollingScheduler === scheduler) this.stopPrPollingScheduler();
         appServerLog.warn("failed to start PR polling scheduler", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+  }
+
+  private startReadyPrPollingScheduler(scheduler: PrPollingScheduler): void {
+    if (this.prPollingStartup !== "ready" || !this.backgroundPrPollingEnabled) return;
+    this.prPollingStartup = "started";
+    scheduler.start();
+    this.startPrDiscoveryRefresh();
+    appServerLog.info("background PR polling started", {
+      trackedPrCount: this.collectPrPollTargets().length,
+    });
+    void this.retryPendingPrTerminalWatches()
+      .then(() => this.resolveRenamedPrWatchRepositories())
+      .catch((error) => {
+        appServerLog.warn("pr watch repository resolve failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .then(() => this.retryPendingPrTerminalWatches())
+      .catch((error) => {
+        appServerLog.warn("pr terminal watch startup retry failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    void this.retryPendingSandboxCleanups().catch((error) => {
+      appServerLog.warn("sandboxer cleanup startup retry failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /**
