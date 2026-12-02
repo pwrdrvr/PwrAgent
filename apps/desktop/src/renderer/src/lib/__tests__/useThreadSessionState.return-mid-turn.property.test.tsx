@@ -321,8 +321,10 @@ it("keeps the transcript on screen when Claude compacts mid-turn", () => replay(
 ]));
 
 it("agrees with the owner's messages after returning to a thread", async () => {
+  // This renders the real hook, so CI keeps it at the heavy-fixture budget.
+  // Raise numRuns locally (500 passed) to search wider.
   await fc.assert(fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 60, size: "max" }), replay), {
-    numRuns: Number(process.env.MBT_RUNS ?? 5),
+    numRuns: 5,
   });
-}, process.env.MBT_RUNS ? 600_000 : undefined);
+});
 
