@@ -22,6 +22,8 @@ import {
   analyzeFactoryReviewStaleness,
   classifyFactoryReviewDiff,
   classifyReviewChangedPath,
+  diffNormalizedPatchMaps,
+  normalizeUnifiedDiffByFile,
 } from "../factory/factory-review-staleness";
 import {
   resetFactoryCommandBus,
@@ -318,6 +320,43 @@ describe("Factory review-vs-logic staleness classification", () => {
     expect(failClosed.classification).toBe("unknown");
     expect(failClosed.logicChanged).toBe(true);
   });
+
+  it("pinned: normalizes unified diffs ignoring volatile index hashes and @@ line shifts in O(1)", () => {
+    const beforeRebase = [
+      "diff --git a/src/foo.ts b/src/foo.ts",
+      "index 1111111..2222222 100644",
+      "--- a/src/foo.ts",
+      "+++ b/src/foo.ts",
+      "@@ -10,1 +10,2 @@",
+      "+export const a = 1;",
+    ].join("\n");
+    const afterRebase = [
+      "diff --git a/src/foo.ts b/src/foo.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/foo.ts",
+      "+++ b/src/foo.ts",
+      "@@ -42,1 +42,2 @@",
+      "+export const a = 1;",
+    ].join("\n");
+    const afterLogicEdit = [
+      "diff --git a/src/foo.ts b/src/foo.ts",
+      "index 3333333..5555555 100644",
+      "--- a/src/foo.ts",
+      "+++ b/src/foo.ts",
+      "@@ -42,1 +42,2 @@",
+      "+export const a = 2;",
+    ].join("\n");
+
+    expect(diffNormalizedPatchMaps(
+      normalizeUnifiedDiffByFile(beforeRebase),
+      normalizeUnifiedDiffByFile(afterRebase),
+    )).toEqual({ files: [], patchEqual: true });
+
+    expect(diffNormalizedPatchMaps(
+      normalizeUnifiedDiffByFile(beforeRebase),
+      normalizeUnifiedDiffByFile(afterLogicEdit),
+    )).toEqual({ files: ["src/foo.ts"], patchEqual: false });
+  });
 });
 
 describe("Owner-gated immediate merge (merge_factory_pr)", () => {
@@ -361,6 +400,7 @@ describe("Owner-gated immediate merge (merge_factory_pr)", () => {
               lifecycle: "open",
               draft: false,
               headSha: liveSha,
+              checksHeadOid: liveSha,
               mergeableState: "clean",
               checksState,
               independentReviewCoversHead: coversHead,
@@ -527,9 +567,96 @@ describe("Owner-gated immediate merge (merge_factory_pr)", () => {
       context: callerContext,
       args: { repository: REPO, prNumber: 42, expectedHeadSha: HEAD_A },
     });
-    expect(ok).toMatchObject({ ok: true, data: { merged: true, prNumber: 42, headSha: HEAD_A } });
+    expect(ok).toMatchObject({ ok: true, data: { merged: true, queued: false, prNumber: 42, headSha: HEAD_A } });
     expect(mergePullRequest).toHaveBeenCalledTimes(1);
     expect(mergePullRequest).toHaveBeenCalledWith(expect.objectContaining({ headOid: HEAD_A, prNumber: 42 }));
+
+    // 7. Unmatched explicit repository or projectKey fails closed with not_found (never falls back to SAMPLE_PROJECT).
+    const badRepo = await handler({
+      operation: "read_factory_pr_evidence",
+      context: callerContext,
+      args: { repository: "other-org/unknown-repo", prNumber: 42 },
+    });
+    expect(badRepo).toMatchObject({ ok: false, error: { code: "not_found" } });
+
+    const badKey = await handler({
+      operation: "prepare_factory_pr",
+      context: callerContext,
+      args: { projectKey: "directory:/nonexistent", prNumber: 42, instructions: "Run tests" },
+    });
+    expect(badKey).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
+  it("pinned: handleMergePr re-reads focus after GitHub refresh and refuses if operator switched away or checks are unanchored", async () => {
+    const mergePullRequest = vi.fn(async () => ({ merged: true, summary: "merged" }));
+    let currentFocus: OperatorFocusSnapshot = {
+      view: "factory",
+      factory: { mode: "board", repository: REPO, focusedPr: { number: 42, headSha: HEAD_A, title: "PR 42" } },
+    };
+    let driftFocusDuringRead = true;
+    const handler = createFactoryAgentToolsHandler({
+      listProjects: async () => [SAMPLE_PROJECT],
+      readProject: async () => {
+        if (driftFocusDuringRead) {
+          // Simulate operator switching to another PR while GitHub refresh is in flight!
+          currentFocus = {
+            view: "factory",
+            factory: { mode: "board", repository: REPO, focusedPr: { number: 99, headSha: HEAD_B, title: "PR 99" } },
+          };
+        }
+        return makeProjection({ headSha: HEAD_A, checks: "passed" });
+      },
+      readFocus: () => ({ focus: currentFocus, receivedAt: Date.now() }),
+      sendUiCommand: async () => undefined,
+      readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true }),
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      resolveDecisionAuthority: async () => undefined,
+      invokeFactoryAssessment: async () => ({}),
+      readThreadReviewsForPr: () => [{
+        id: "rev-1",
+        backend: "codex",
+        threadId: "thread-42",
+        status: "handled",
+        createdAt: 1,
+        updatedAt: 2,
+        context: { headCommit: HEAD_A },
+        items: [],
+      } as never],
+      dispatchFollowUp: async () => ({ mode: "local_thread", threadRef: "pwragent://thread/t?backend=codex", backend: "codex", threadId: "t" }),
+      mergePullRequest,
+    });
+
+    const drifted = await handler({
+      operation: "merge_factory_pr",
+      context: { caller: { backend: "codex", threadId: "voice-manager" } },
+      args: { repository: REPO, prNumber: 42, expectedHeadSha: HEAD_A },
+    });
+    expect(drifted).toMatchObject({ ok: false, error: { code: "focus_mismatch" } });
+    expect(mergePullRequest).not.toHaveBeenCalled();
+
+    // Unanchored checks (checksHeadOid omitted or mismatched) refuse immediate merge.
+    driftFocusDuringRead = false;
+    const unanchored = evaluateImmediateFactoryMergeGate({
+      args: { repository: REPO, prNumber: 42, expectedHeadSha: HEAD_A },
+      focus: {
+        view: "factory",
+        factory: { mode: "board", repository: REPO, focusedPr: { number: 42, headSha: HEAD_A, title: "PR 42" } },
+      },
+      livePr: {
+        repository: REPO,
+        prNumber: 42,
+        lifecycle: "open",
+        draft: false,
+        headSha: HEAD_A,
+        checksHeadOid: HEAD_B,
+        mergeableState: "clean",
+        checksState: "passed",
+        independentReviewCoversHead: true,
+        openReviewBlockers: 0,
+      },
+      guards: { handsOff: false, mergeHeld: false, forgeAutomationPaused: false },
+    });
+    expect(unanchored).toMatchObject({ allowed: false, code: "ci_not_green" });
   });
 });
 
@@ -1004,6 +1131,7 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
           lifecycle: "open",
           draft: false,
           headSha: HEAD_A,
+          checksHeadOid: HEAD_A,
           mergeableState: "clean",
           checksState: "passed",
           independentReviewCoversHead: true,
@@ -1013,6 +1141,67 @@ describe("Durable conditional merge gate (schedule_factory_merge_after_ready)", 
       });
       expect(result).toMatchObject({ allowed: false, code: "focus_required" });
     }
+  });
+
+  it("pinned: fast turn completion arriving before armGate completes is buffered and replayed upon armGate", async () => {
+    const store = createMemoryAutopilotStore();
+    let clock = 1_790_000_000_000;
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const policy = defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: BASE_SHA, found: true });
+    const merged: string[] = [];
+
+    const coordinator = createFactoryConditionalMergeCoordinator(engine, {
+      now: () => ++clock,
+      readPolicy: async () => policy,
+      readGuards: async () => ({ handsOff: false, mergeHeld: false, forgeAutomationPaused: false }),
+      readLiveObservation: async () => ({
+        lifecycle: "open",
+        draft: false,
+        headOid: HEAD_B,
+        checksHeadOid: HEAD_B,
+        checksState: "passed",
+        mergeableState: "clean",
+        independentReviewCoversHead: true,
+        openReviewBlockers: 0,
+        changedFiles: ["apps/desktop/src/main/factory/voice.ts"],
+        assessmentImpact: "limited",
+        riskBand: "low",
+        filledHumanSeats: 0,
+      }),
+      mergePullRequest: async ({ headOid }) => {
+        merged.push(headOid);
+        return { merged: true, summary: "merged" };
+      },
+      raiseDecisionTodo: async () => ({ todoId: "todo-1" }),
+    });
+
+    // Fast turn completion fires BEFORE armGate runs!
+    await coordinator.observeTurnEvent({
+      backend: "codex",
+      threadId: "thread-fast",
+      turnId: "turn-fast-1",
+      status: "completed",
+    });
+
+    const armed = await coordinator.armGate({
+      projectKey: PROJECT_KEY,
+      repository: REPO,
+      prNumber: 42,
+      prUrl: `https://github.com/${REPO}/pull/42`,
+      prTitle: "PR 42",
+      initialHeadOid: HEAD_A,
+      threadRef: "pwragent://thread/thread-fast?backend=codex",
+      threadBackend: "codex",
+      threadId: "thread-fast",
+      turnId: "turn-fast-1",
+      method: "squash",
+      instructions: "Run MBT",
+      requestedSkills: [],
+      policy,
+    });
+
+    expect(merged).toEqual([HEAD_B]);
+    expect(armed.gate.status).toBe("merged");
   });
 });
 

@@ -3304,3 +3304,94 @@ it("mounts DirectorVoiceButton, publishes view='factory' focus on selection/mode
     }));
   });
 });
+
+it("queues cold-open focus_factory_item commands arriving before listFactoryProjects resolves and answers not_found when no projects exist", async () => {
+  let resolveProjects!: (projects: Array<typeof aster>) => void;
+  const projectsPromise = new Promise<Array<typeof aster>>((resolve) => { resolveProjects = resolve; });
+  const reportFactoryUiCommandResult = vi.fn(async () => {});
+  let commandHandler: ((command: unknown) => void) | undefined;
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: () => projectsPromise,
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(2)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  expect(commandHandler).toBeDefined();
+
+  // Command arrives during cold open while projects are still loading -> must be queued, not dropped!
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      args: { mode: "policy" },
+    });
+    await Promise.resolve();
+  });
+  expect(reportFactoryUiCommandResult).not.toHaveBeenCalled();
+
+  // Projects finish loading -> FactoryBoard mounts and drains the queued command immediately!
+  await act(async () => {
+    resolveProjects([aster]);
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-cold-open",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: true,
+        data: expect.objectContaining({
+          focus: expect.objectContaining({
+            view: "factory",
+            factory: expect.objectContaining({ mode: "policy" }),
+          }),
+        }),
+      }),
+    }));
+  });
+
+  // Clean up and verify empty projects list answers not_found immediately instead of hanging.
+  cleanup();
+  reportFactoryUiCommandResult.mockClear();
+  commandHandler = undefined;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(0)),
+    publishOperatorFocus: vi.fn(async () => {}),
+    onFactoryUiCommand: (listener: (command: unknown) => void) => {
+      commandHandler = listener;
+      return () => { commandHandler = undefined; };
+    },
+    reportFactoryUiCommandResult,
+  });
+
+  render(<FactoryWindow />);
+  await waitFor(() => expect(screen.getByText(/Add a project/i)).toBeVisible());
+  await act(async () => {
+    commandHandler!({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      args: { prNumber: 1 },
+    });
+    await Promise.resolve();
+  });
+  await waitFor(() => {
+    expect(reportFactoryUiCommandResult).toHaveBeenCalledWith(expect.objectContaining({
+      requestId: "cmd-empty",
+      kind: "focus_item",
+      response: expect.objectContaining({
+        ok: false,
+        error: expect.objectContaining({ code: "not_found" }),
+      }),
+    }));
+  });
+});

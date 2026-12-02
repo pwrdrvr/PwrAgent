@@ -20,7 +20,11 @@ export interface ConditionalMergeCoordinatorPorts {
   readPolicy(projectKey: string): Promise<FactoryPolicy>;
   readGuards(run: FactoryRun): Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
-  readLiveObservation(gate: FactoryConditionalMergeGate, run: FactoryRun): Promise<ConditionalMergeObservation>;
+  readLiveObservation(
+    gate: FactoryConditionalMergeGate,
+    run: FactoryRun,
+    turnOutcomeOverride?: ConditionalMergeObservation["turnOutcome"],
+  ): Promise<ConditionalMergeObservation>;
   triggerIndependentReview?: (gate: FactoryConditionalMergeGate, headOid: string) => Promise<void>;
   mergePullRequest(params: {
     projectKey: string;
@@ -29,7 +33,7 @@ export interface ConditionalMergeCoordinatorPorts {
     prUrl: string;
     headOid: string;
     method: FactoryMergeMethod;
-  }): Promise<{ merged: boolean; summary: string }>;
+  }): Promise<{ merged: boolean; queued?: boolean; summary: string }>;
   raiseDecisionTodo(params: {
     gate: FactoryConditionalMergeGate;
     violationKind: ConditionalMergeViolationKind;
@@ -59,17 +63,22 @@ export interface ArmConditionalMergeInput {
   threadInstanceId?: string;
   turnId?: string;
   queueEntryId?: string;
+  /** Optional pre-loaded policy so armGate avoids an async readPolicy window after dispatch. */
+  policy?: FactoryPolicy;
+}
+
+export interface ConditionalMergeTurnEvent {
+  instanceId?: string;
+  backend: string;
+  threadId: string;
+  turnId?: string;
+  queueEntryId?: string;
+  status: "started" | "completed" | "failed" | "interrupted" | "cancelled" | "archived";
 }
 
 export interface ConditionalMergeCoordinator {
   armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }>;
-  observeTurnEvent(event: {
-    backend: string;
-    threadId: string;
-    turnId?: string;
-    queueEntryId?: string;
-    status: "started" | "completed" | "failed" | "interrupted" | "cancelled" | "archived";
-  }): Promise<void>;
+  observeTurnEvent(event: ConditionalMergeTurnEvent): Promise<void>;
   observePrEvent(params: {
     prNumber: number;
     repository?: string;
@@ -79,6 +88,7 @@ export interface ConditionalMergeCoordinator {
     prNumber: number;
   }): Promise<void>;
   observeThreadReviewSettled?: (params: {
+    instanceId?: string;
     backend: string;
     threadId: string;
   }) => Promise<void>;
@@ -104,7 +114,26 @@ export function createFactoryConditionalMergeCoordinator(
   }>();
   const triggeredReviews = new Set<string>();
   const trackedRunsByThread = new Map<string, Array<{ projectKey: string; runId: string }>>();
+  const recentTurnEvents: Array<{ receivedAt: number; event: ConditionalMergeTurnEvent }> = [];
+  const MAX_BUFFERED_TURN_EVENTS = 64;
+  const BUFFERED_TURN_EVENT_TTL_MS = 60_000;
   let hydrated = false;
+
+  function threadKey(backend: string, threadId: string, instanceId?: string): string {
+    return `${instanceId ?? "local"}:${backend}:${threadId}`;
+  }
+
+  function bufferRecentTurnEvent(event: ConditionalMergeTurnEvent): void {
+    const at = now();
+    while (
+      recentTurnEvents.length > 0
+      && (recentTurnEvents.length >= MAX_BUFFERED_TURN_EVENTS
+        || at - recentTurnEvents[0]!.receivedAt > BUFFERED_TURN_EVENT_TTL_MS)
+    ) {
+      recentTurnEvents.shift();
+    }
+    recentTurnEvents.push({ receivedAt: at, event });
+  }
 
   function ensureHydrated(): void {
     if (hydrated) return;
@@ -116,12 +145,8 @@ export function createFactoryConditionalMergeCoordinator(
     }
   }
 
-  function threadKey(backend: string, threadId: string): string {
-    return `${backend}:${threadId}`;
-  }
-
   function trackRun(gate: FactoryConditionalMergeGate, runId: string): void {
-    const key = threadKey(gate.threadBackend, gate.threadId);
+    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
     const list = trackedRunsByThread.get(key) ?? [];
     if (!list.some((entry) => entry.projectKey === gate.projectKey && entry.runId === runId)) {
       list.push({ projectKey: gate.projectKey, runId });
@@ -130,7 +155,7 @@ export function createFactoryConditionalMergeCoordinator(
   }
 
   function untrackRun(gate: FactoryConditionalMergeGate, runId: string): void {
-    const key = threadKey(gate.threadBackend, gate.threadId);
+    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
     const list = trackedRunsByThread.get(key);
     if (!list) return;
     const next = list.filter((entry) => !(entry.projectKey === gate.projectKey && entry.runId === runId));
@@ -160,7 +185,7 @@ export function createFactoryConditionalMergeCoordinator(
 
   async function armGate(input: ArmConditionalMergeInput): Promise<{ run: FactoryRun; gate: FactoryConditionalMergeGate }> {
     const at = now();
-    const policy = await ports.readPolicy(input.projectKey);
+    const policy = input.policy ?? await ports.readPolicy(input.projectKey);
     const attached = engine.attachOrUpdateManualPr({
       projectKey: input.projectKey,
       repository: input.repository,
@@ -195,7 +220,19 @@ export function createFactoryConditionalMergeCoordinator(
     };
     const run = (await saveGate(input.projectKey, attached.run.id, gate, at)) ?? attached.run;
     trackRun(gate, run.id);
-    return { run, gate };
+
+    // Replay any fast queue-start or terminal turn events buffered while dispatchFollowUp was running.
+    const key = threadKey(gate.threadBackend, gate.threadId, gate.threadInstanceId);
+    const cutoff = now() - BUFFERED_TURN_EVENT_TTL_MS;
+    const matching = recentTurnEvents.filter((entry) =>
+      entry.receivedAt >= cutoff
+      && threadKey(entry.event.backend, entry.event.threadId, entry.event.instanceId) === key,
+    );
+    for (const entry of matching) {
+      await observeTurnEvent(entry.event);
+    }
+    const latestRun = engine.readRun(input.projectKey, run.id) ?? run;
+    return { run: latestRun, gate: latestRun.conditionalMergeGate ?? gate };
   }
 
   async function evaluateGate(
@@ -231,7 +268,7 @@ export function createFactoryConditionalMergeCoordinator(
         const [policy, guards, liveObservation] = await Promise.all([
           ports.readPolicy(projectKey),
           ports.readGuards(latestRun),
-          ports.readLiveObservation(latestGate, latestRun),
+          ports.readLiveObservation(latestGate, latestRun, activeOverride),
         ]);
         const observation: ConditionalMergeObservation = {
           ...liveObservation,
@@ -357,6 +394,17 @@ export function createFactoryConditionalMergeCoordinator(
               lastResult = mergedGate;
               break;
             }
+            if (result.queued) {
+              const queuedGate: FactoryConditionalMergeGate = {
+                ...mergingGate,
+                status: "queued",
+                reason: result.summary || `Admitted PR #${evaluation.prNumber} at ${evaluation.headOid.slice(0, 7)} to GitHub merge queue.`,
+                updatedAt: settledAt,
+              };
+              await saveGate(projectKey, runId, queuedGate, settledAt);
+              lastResult = queuedGate;
+              break;
+            }
             const raised = await ports.raiseDecisionTodo({
               gate: mergingGate,
               violationKind: "guard_blocked",
@@ -407,16 +455,13 @@ export function createFactoryConditionalMergeCoordinator(
     }
   }
 
-  async function observeTurnEvent(event: {
-    backend: string;
-    threadId: string;
-    turnId?: string;
-    queueEntryId?: string;
-    status: "started" | "completed" | "failed" | "interrupted" | "cancelled" | "archived";
-  }): Promise<void> {
+  async function observeTurnEvent(event: ConditionalMergeTurnEvent): Promise<void> {
     ensureHydrated();
-    const targets = trackedRunsByThread.get(threadKey(event.backend, event.threadId));
-    if (!targets || targets.length === 0) return;
+    const targets = trackedRunsByThread.get(threadKey(event.backend, event.threadId, event.instanceId));
+    if (!targets || targets.length === 0) {
+      bufferRecentTurnEvent(event);
+      return;
+    }
 
     for (const target of [...targets]) {
       const run = engine.readRun(target.projectKey, target.runId);
@@ -474,9 +519,9 @@ export function createFactoryConditionalMergeCoordinator(
     }
   }
 
-  async function observeThreadReviewSettled(params: { backend: string; threadId: string }): Promise<void> {
+  async function observeThreadReviewSettled(params: { instanceId?: string; backend: string; threadId: string }): Promise<void> {
     ensureHydrated();
-    const targets = trackedRunsByThread.get(threadKey(params.backend, params.threadId));
+    const targets = trackedRunsByThread.get(threadKey(params.backend, params.threadId, params.instanceId));
     if (!targets || targets.length === 0) return;
     for (const target of [...targets]) {
       const run = engine.readRun(target.projectKey, target.runId);

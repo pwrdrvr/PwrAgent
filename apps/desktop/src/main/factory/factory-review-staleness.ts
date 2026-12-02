@@ -293,6 +293,57 @@ async function gitSafe(cwd: string, args: string[], maxBuffer = 262_144): Promis
  * network calls. Detects identical trees and rebase-equivalent patches via
  * `git patch-id --stable` when `baseSha` is available.
  */
+/**
+ * Parses a unified `git diff --unified=0` output into a per-file normalized patch map,
+ * stripping volatile `index <hash>..<hash>` and `@@ -a,b +c,d @@` line-offset headers so
+ * rebase-equivalent diffs compare equal in O(1) subprocesses without per-file git spawns.
+ */
+export function normalizeUnifiedDiffByFile(rawDiff: string): Map<string, string> {
+  const perFile = new Map<string, string[]>();
+  let currentFile: string | undefined;
+  let currentLines: string[] = [];
+
+  const flush = () => {
+    if (currentFile !== undefined) {
+      perFile.set(currentFile, currentLines);
+    }
+  };
+
+  for (const line of rawDiff.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      flush();
+      const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+      currentFile = match ? match[2] : line.slice("diff --git ".length).trim();
+      currentLines = [];
+      continue;
+    }
+    if (currentFile === undefined) continue;
+    if (line.startsWith("index ") || line.startsWith("@@ ")) continue;
+    currentLines.push(line);
+  }
+  flush();
+
+  const normalized = new Map<string, string>();
+  for (const [file, lines] of perFile) {
+    normalized.set(file, lines.join("\n"));
+  }
+  return normalized;
+}
+
+export function diffNormalizedPatchMaps(
+  reviewed: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+): { files: string[]; patchEqual: boolean } {
+  const union = new Set<string>([...reviewed.keys(), ...current.keys()]);
+  const changed: string[] = [];
+  for (const file of union) {
+    if (reviewed.get(file) !== current.get(file)) {
+      changed.push(file);
+    }
+  }
+  return { files: changed, patchEqual: changed.length === 0 };
+}
+
 export async function readLocalReviewDiff(params: {
   projectDir: string;
   reviewedHeadSha: string;
@@ -315,7 +366,7 @@ export async function readLocalReviewDiff(params: {
 
   // If the branch was rebased onto a newer base, the direct diff between
   // reviewedHeadSha and currentHeadSha includes unrelated base commits.
-  // Check whether the PR's patch relative to its merge-base is unchanged.
+  // Compare the PR's normalized patch relative to each merge-base in strictly O(1) subprocesses.
   if (baseSha && isGitObjectId(baseSha)) {
     const [reviewedBase, currentBase] = await Promise.all([
       gitSafe(projectDir, ["merge-base", reviewedHeadSha, baseSha]),
@@ -325,35 +376,17 @@ export async function readLocalReviewDiff(params: {
     const cBase = currentBase?.trim();
     if (rBase && cBase && rBase !== cBase) {
       const [rPatch, cPatch] = await Promise.all([
-        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", rBase, reviewedHeadSha], 2_097_152),
-        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", cBase, currentHeadSha], 2_097_152),
+        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", "--unified=0", rBase, reviewedHeadSha], 2_097_152),
+        gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", "--unified=0", cBase, currentHeadSha], 2_097_152),
       ]);
-      if (rPatch !== undefined && cPatch !== undefined && rPatch === cPatch) {
-        return { files: [], patchEqual: true };
+      if (rPatch === undefined || cPatch === undefined) {
+        // Diff exceeded 2 MiB cap or failed -> fail closed as truncated/unknown.
+        return { files: [], truncated: true };
       }
-      // Compare the changed file sets when rebased onto a newer base: if the
-      // patch text differs, diff the PR-scoped files changed in either version.
-      const [rFilesRaw, cFilesRaw] = await Promise.all([
-        gitSafe(projectDir, ["diff", "--name-only", rBase, reviewedHeadSha]),
-        gitSafe(projectDir, ["diff", "--name-only", cBase, currentHeadSha]),
-      ]);
-      if (rFilesRaw !== undefined && cFilesRaw !== undefined) {
-        const union = new Set<string>([
-          ...rFilesRaw.split(/\r?\n/).filter(Boolean),
-          ...cFilesRaw.split(/\r?\n/).filter(Boolean),
-        ]);
-        const changedBetweenHeads: string[] = [];
-        for (const file of union) {
-          const [oldFilePatch, newFilePatch] = await Promise.all([
-            gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", rBase, reviewedHeadSha, "--", file], 524_288),
-            gitSafe(projectDir, ["diff", "--no-ext-diff", "--no-textconv", cBase, currentHeadSha, "--", file], 524_288),
-          ]);
-          if (oldFilePatch === undefined || newFilePatch === undefined || oldFilePatch !== newFilePatch) {
-            changedBetweenHeads.push(file);
-          }
-        }
-        return { files: changedBetweenHeads, patchEqual: changedBetweenHeads.length === 0 };
-      }
+      return diffNormalizedPatchMaps(
+        normalizeUnifiedDiffByFile(rPatch),
+        normalizeUnifiedDiffByFile(cPatch),
+      );
     }
   }
 

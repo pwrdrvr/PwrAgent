@@ -1,3 +1,4 @@
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
@@ -61,6 +62,98 @@ function reviewMatchesRepositoryPr(review: ThreadReview, repository: string, prN
     && candidate.repo.toLowerCase() === repo.toLowerCase()
     && candidate.number === prNumber,
   );
+}
+
+export function parseGithubCompareForStaleness(
+  raw: { status?: unknown; files?: Array<{ filename?: string }> } | undefined,
+): { files: string[]; truncated: boolean } | undefined {
+  if (!raw || !Array.isArray(raw.files)) return undefined;
+  // GitHub 3-dot compare computes merge-base(base, head)..head; force-pushes,
+  // amends, or resets ("diverged" / "behind") drop reverted changes from `files`.
+  // Fail closed unless GitHub confirms linear "ahead" or "identical".
+  if (raw.status !== "ahead" && raw.status !== "identical") return undefined;
+  const files = raw.files
+    .map((entry) => (typeof entry?.filename === "string" ? entry.filename : ""))
+    .filter(Boolean);
+  return { files, truncated: raw.files.length >= 300 };
+}
+
+export function forwardBackendNotificationToConditionalMerge(
+  event: Pick<AgentEvent, "backend" | "notification" | "federationTarget">,
+  conditionalMerge: Pick<ConditionalMergeCoordinator, "observeTurnEvent" | "observeThreadReviewSettled">,
+): void {
+  const method = event.notification.method;
+  const params = (event.notification.params ?? {}) as Record<string, unknown>;
+  const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
+  if (!threadId) return;
+  const instanceId = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined;
+
+  if (method === "thread/archived") {
+    void conditionalMerge.observeTurnEvent({
+      ...(instanceId ? { instanceId } : {}),
+      backend: event.backend,
+      threadId,
+      status: "archived",
+    }).catch(() => undefined);
+    return;
+  }
+  if (method === "thread/turnQueue/updated") {
+    const queueEntryId = typeof params.queueEntryId === "string" ? params.queueEntryId : undefined;
+    const status = typeof params.status === "string" ? params.status : undefined;
+    const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
+    if (queueEntryId && (status === "started" || status === "cancelled" || status === "failed")) {
+      void conditionalMerge.observeTurnEvent({
+        ...(instanceId ? { instanceId } : {}),
+        backend: event.backend,
+        threadId,
+        queueEntryId,
+        turnId,
+        status: status === "started" ? "started" : status === "cancelled" ? "cancelled" : "failed",
+      }).catch(() => undefined);
+    }
+    return;
+  }
+  if (
+    method === "turn/completed"
+    || method === "turn/failed"
+    || method === "turn/cancelled"
+    || method === "turn/interrupted"
+  ) {
+    const turn = params.turn as { id?: string; status?: unknown } | undefined;
+    const turnId = turn?.id ?? (typeof params.turnId === "string" ? params.turnId : undefined);
+    let status: "completed" | "failed" | "interrupted" | "cancelled";
+    if (method === "turn/failed") {
+      status = "failed";
+    } else if (method === "turn/cancelled") {
+      status = "cancelled";
+    } else if (method === "turn/interrupted") {
+      status = "interrupted";
+    } else {
+      const turnStatus = typeof turn?.status === "string" ? turn.status : undefined;
+      if (turnStatus === "interrupted") status = "interrupted";
+      else if (turnStatus === "cancelled" || turnStatus === "canceled") status = "cancelled";
+      else if (turnStatus === "failed") status = "failed";
+      else status = "completed";
+    }
+    void conditionalMerge.observeTurnEvent({
+      ...(instanceId ? { instanceId } : {}),
+      backend: event.backend,
+      threadId,
+      turnId,
+      status,
+    }).catch(() => undefined);
+    return;
+  }
+  if (method === "item/completed") {
+    const item = params.item as { type?: string } | undefined;
+    if (item?.type === "exitedReviewMode") {
+      void conditionalMerge.observeThreadReviewSettled?.({
+        ...(instanceId ? { instanceId } : {}),
+        backend: event.backend,
+        threadId,
+      }).catch(() => undefined);
+    }
+  }
 }
 
 export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
@@ -128,7 +221,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     prUrl: string;
     headOid: string;
     method: "squash" | "merge" | "rebase";
-  }): Promise<{ merged: boolean; summary: string }> => {
+  }): Promise<{ merged: boolean; queued?: boolean; summary: string }> => {
     if (!settings.isForgeEnabled("github")) {
       throw new Error("GitHub mutations are disabled in Settings.");
     }
@@ -157,12 +250,22 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     const result = await fetcher.mergePullRequest({
       pullRequest: params.prUrl,
       method: params.method,
+      expectedHeadSha: params.headOid,
       assertCanMerge: () => {},
       checkStackOrder: true,
     });
+    if (result.queued) {
+      return { merged: false, queued: true, summary: result.summary };
+    }
     recordTerminalPrLifecycle(params.prUrl, "merged");
-    return { merged: true, summary: result.summary };
+    return { merged: true, queued: false, summary: result.summary };
   };
+
+  const assessmentCache = new Map<string, {
+    impact?: "limited" | "disruptive" | "severe" | "unknown";
+    jevOverrides?: ReturnType<typeof mapFactoryPrAssessmentToJevOverrides>;
+  }>();
+  const MAX_ASSESSMENT_CACHE_ENTRIES = 200;
 
   const conditionalMerge = factoryAutopilot
     ? createFactoryConditionalMergeCoordinator(factoryAutopilot.engine, {
@@ -173,7 +276,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           prUrl: run.prUrl,
           threadId: run.conditionalMergeGate?.threadId,
         }),
-        readLiveObservation: async (gate) => {
+        readLiveObservation: async (gate, run, turnOutcomeOverride) => {
           const live = settings.isForgeEnabled("github")
             ? await fetchGithubPrLiveSnapshot({
                 requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
@@ -183,15 +286,47 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             : undefined;
           const headOid = (live?.headOid ?? gate.targetHeadOid ?? gate.initialHeadOid)?.toLowerCase();
           const [owner = "", repo = ""] = gate.repository.split("/");
-          const projection = owner && repo
+          let projection = owner && repo
             ? await service.readFactoryProject({
                 projectKey: gate.projectKey,
                 repository: repo,
                 refresh: true,
               }).catch(() => undefined)
             : undefined;
-          const prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
-          const checksState = prRow?.activity?.checks;
+          let prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+          if (!prRow && projection?.selected?.kind !== "observed" && projection?.repository.id && repo) {
+            projection = await service.readFactoryProject({
+              projectKey: gate.projectKey,
+              repository: repo,
+              refresh: true,
+              selection: { repositoryId: projection.repository.id, number: gate.prNumber },
+            }).catch(() => projection);
+            prRow = projection?.pullRequests.find((entry) => entry.number === gate.prNumber);
+          }
+          const selectedEvidence = projection?.selected?.kind === "observed" ? projection.selected.evidence : undefined;
+          const selectedHead = selectedEvidence?.revision?.headOid?.toLowerCase();
+          const prRowHead = prRow?.revision?.headOid?.toLowerCase();
+          const mapEvidenceCi = (
+            ci: NonNullable<typeof selectedEvidence>["ci"],
+          ): "passed" | "failed" | "pending" | "absent" | "conflict" =>
+            ci === "passed" ? "passed"
+              : ci === "failed" ? "failed"
+                : ci === "pending" ? "pending"
+                  : ci === "conflict" ? "conflict"
+                    : "absent";
+          let checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined;
+          let checksHeadOid: string | undefined;
+          if (selectedEvidence && selectedHead && (!headOid || selectedHead === headOid)) {
+            checksState = mapEvidenceCi(selectedEvidence.ci);
+            checksHeadOid = selectedHead;
+          } else if (prRow?.activity?.checks && prRowHead) {
+            checksState = prRow.activity.checks;
+            checksHeadOid = prRowHead;
+          } else if (selectedEvidence) {
+            checksState = mapEvidenceCi(selectedEvidence.ci);
+            checksHeadOid = selectedHead;
+          }
+
           const linkedThreads = prRow?.localState?.threads ?? [
             { threadRef: gate.threadRef, ...(gate.threadInstanceId ? { instanceId: gate.threadInstanceId } : {}) },
           ];
@@ -212,46 +347,89 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
               openBlockers += open;
               if (open === 0 && review.status === "handled") coversHead = true;
             }
+            // Also honor owner-ingested Autopilot review verdicts (`run.review`) from separate reviewer threads.
+            if (run.review.lastReviewedHeadOid?.toLowerCase() === headOid) {
+              openBlockers = Math.max(openBlockers, run.review.openBlockers);
+              if (run.review.settled && run.review.openBlockers === 0) {
+                coversHead = true;
+              }
+            }
+            if (prRowHead === headOid && prRow?.localState?.managedReview) {
+              if (prRow.localState.managedReview === "open_findings") {
+                openBlockers = Math.max(openBlockers, prRow.localState.openReviewFindings ?? 1);
+              } else if (prRow.localState.managedReview === "settled" && (prRow.localState.openReviewFindings ?? 0) === 0) {
+                coversHead = true;
+              }
+            }
             if (live?.humanApprovals.some((a) => a.commitOid.toLowerCase() === headOid)) {
               coversHead = true;
             }
           }
+
+          const lifecycle = live?.lifecycle ?? prRow?.lifecycle ?? selectedEvidence?.pullRequest.lifecycle;
+          const draft = live?.draft ?? prRow?.draft ?? selectedEvidence?.pullRequest.draft;
+          const turnDone = gate.status === "waiting_review_and_ci" || turnOutcomeOverride === "completed";
+          const checksReadyForAssessment = Boolean(headOid) && checksHeadOid === headOid && checksState === "passed";
+          const readyForRiskAssessment =
+            turnDone
+            && lifecycle === "open"
+            && !draft
+            && Boolean(headOid && live?.baseOid)
+            && coversHead
+            && openBlockers === 0
+            && checksReadyForAssessment;
+
           let assessmentImpact: "limited" | "disruptive" | "severe" | "unknown" | undefined;
           let jevOverrides;
-          if (headOid && live?.baseOid) {
-            const authority = await resolveDecisionAuthority();
-            if (authority) {
-              try {
-                const raw = await decisionHandler.invokeFactoryAssessment(
-                  { backend: "codex", threadId: gate.threadId },
-                  authority,
-                  {
-                    pullRequest: gate.prUrl,
-                    headSha: headOid,
-                    baseSha: live.baseOid,
-                    outcome: `Conditional merge verification for ${gate.repository}#${gate.prNumber}`,
-                    change: `Changed files (${live.changedFiles.length}): ${live.changedFiles.slice(0, 40).join(", ") || "none listed"}`,
-                    evidence: [],
-                  },
-                  AbortSignal.timeout(45_000),
-                );
-                const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
-                const rawImpact = typeof answers.impact === "string"
-                  ? answers.impact
-                  : typeof (answers.impact as { value?: unknown } | undefined)?.value === "string"
-                    ? String((answers.impact as { value?: unknown }).value)
-                    : undefined;
-                if (
-                  rawImpact === "limited"
-                  || rawImpact === "disruptive"
-                  || rawImpact === "severe"
-                  || rawImpact === "unknown"
-                ) {
-                  assessmentImpact = rawImpact;
+          if (readyForRiskAssessment && headOid && live?.baseOid) {
+            const cacheKey = `${gate.id}:${headOid}`;
+            const cached = assessmentCache.get(cacheKey);
+            if (cached) {
+              assessmentImpact = cached.impact;
+              jevOverrides = cached.jevOverrides;
+            } else {
+              const authority = await resolveDecisionAuthority();
+              if (authority) {
+                try {
+                  const callerBackend: AppServerBackendKind = isAppServerBackendKind(gate.threadBackend)
+                    ? gate.threadBackend
+                    : "codex";
+                  const raw = await decisionHandler.invokeFactoryAssessment(
+                    { backend: callerBackend, threadId: gate.threadId },
+                    authority,
+                    {
+                      pullRequest: gate.prUrl,
+                      headSha: headOid,
+                      baseSha: live.baseOid,
+                      outcome: `Conditional merge verification for ${gate.repository}#${gate.prNumber}`,
+                      change: `Changed files (${live.changedFiles.length}): ${live.changedFiles.slice(0, 40).join(", ") || "none listed"}`,
+                      evidence: [],
+                    },
+                    AbortSignal.timeout(45_000),
+                  );
+                  const answers = (raw.answers ?? raw.result ?? raw) as Record<string, unknown>;
+                  const rawImpact = typeof answers.impact === "string"
+                    ? answers.impact
+                    : typeof (answers.impact as { value?: unknown } | undefined)?.value === "string"
+                      ? String((answers.impact as { value?: unknown }).value)
+                      : undefined;
+                  if (
+                    rawImpact === "limited"
+                    || rawImpact === "disruptive"
+                    || rawImpact === "severe"
+                    || rawImpact === "unknown"
+                  ) {
+                    assessmentImpact = rawImpact;
+                  }
+                  jevOverrides = mapFactoryPrAssessmentToJevOverrides(raw);
+                  if (assessmentCache.size >= MAX_ASSESSMENT_CACHE_ENTRIES) {
+                    const oldest = assessmentCache.keys().next().value;
+                    if (oldest !== undefined) assessmentCache.delete(oldest);
+                  }
+                  assessmentCache.set(cacheKey, { impact: assessmentImpact, jevOverrides });
+                } catch {
+                  // Fall back to deterministic landingRisk + policy evaluation.
                 }
-                jevOverrides = mapFactoryPrAssessmentToJevOverrides(raw);
-              } catch {
-                // Fall back to deterministic landingRisk + policy evaluation.
               }
             }
           }
@@ -273,10 +451,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
             ? new Set((live?.humanApprovals ?? []).filter((a) => a.commitOid.toLowerCase() === headOid).map((a) => a.actor.toLowerCase())).size
             : 0;
           return {
-            lifecycle: live?.lifecycle ?? prRow?.lifecycle,
-            draft: live?.draft ?? prRow?.draft,
+            lifecycle,
+            draft,
             headOid,
-            checksHeadOid: prRow?.revision?.headOid?.toLowerCase(),
+            checksHeadOid,
             checksState,
             mergeableState: live?.mergeableState ?? prRow?.localState?.mergeable,
             reviewDecision: live?.reviewDecision ?? prRow?.activity?.review,
@@ -289,8 +467,17 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
           };
         },
         triggerIndependentReview: async (gate) => {
-          if (gate.threadInstanceId) return;
           if (!isAppServerBackendKind(gate.threadBackend)) return;
+          if (gate.threadInstanceId) {
+            await federationRuntime
+              .remoteBackend({ scope: "remote", instanceId: gate.threadInstanceId })
+              .startReview({
+                backend: gate.threadBackend,
+                threadId: gate.threadId,
+                target: { type: "pullRequest", url: gate.prUrl },
+              });
+            return;
+          }
           await registry.submitReview({
             backend: gate.threadBackend,
             threadId: gate.threadId,
@@ -336,53 +523,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     }));
 
     ownerSubscriptions.add(registry.onEvent((event) => {
-      const method = event.notification.method;
-      const params = (event.notification.params ?? {}) as Record<string, unknown>;
-      const threadId = typeof params.threadId === "string" ? params.threadId : undefined;
-      if (!threadId) return;
-      if (method === "thread/archived") {
-        void conditionalMerge.observeTurnEvent({
-          backend: event.backend,
-          threadId,
-          status: "archived",
-        }).catch(() => undefined);
-        return;
-      }
-      if (method === "thread/turnQueue/updated") {
-        const queueEntryId = typeof params.queueEntryId === "string" ? params.queueEntryId : undefined;
-        const status = typeof params.status === "string" ? params.status : undefined;
-        const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
-        if (queueEntryId && (status === "started" || status === "cancelled" || status === "failed")) {
-          void conditionalMerge.observeTurnEvent({
-            backend: event.backend,
-            threadId,
-            queueEntryId,
-            turnId,
-            status: status === "started" ? "started" : status === "cancelled" ? "cancelled" : "failed",
-          }).catch(() => undefined);
-        }
-        return;
-      }
-      if (method === "turn/completed" || method === "turn/failed" || method === "turn/interrupted") {
-        const turn = params.turn as { id?: string } | undefined;
-        const turnId = turn?.id ?? (typeof params.turnId === "string" ? params.turnId : undefined);
-        void conditionalMerge.observeTurnEvent({
-          backend: event.backend,
-          threadId,
-          turnId,
-          status: method === "turn/completed" ? "completed" : method === "turn/failed" ? "failed" : "interrupted",
-        }).catch(() => undefined);
-      }
-      if (method === "item/completed") {
-        const item = params.item as { type?: string } | undefined;
-        if (item?.type === "exitedReviewMode") {
-          void conditionalMerge.observeThreadReviewSettled?.({
-            backend: event.backend,
-            threadId,
-          }).catch(() => undefined);
-        }
-      }
+      forwardBackendNotificationToConditionalMerge(event, conditionalMerge);
     }));
+
+    if (typeof federationRuntime.onRemoteBackendEvent === "function") {
+      ownerSubscriptions.add(federationRuntime.onRemoteBackendEvent((event) => {
+        forwardBackendNotificationToConditionalMerge(event, conditionalMerge);
+      }));
+    }
   }
 
   const factoryHandler = createFactoryAgentToolsHandler({
@@ -420,12 +568,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       if (!slug) return undefined;
       const raw = await service.getForgeCiClient().requestGithub(slug, {
         path: `repos/${encodeURIComponent(slug.owner)}/${encodeURIComponent(slug.repo)}/compare/${encodeURIComponent(reviewedHeadSha)}...${encodeURIComponent(currentHeadSha)}`,
-      }) as { files?: Array<{ filename?: string }> } | undefined;
-      if (!raw || !Array.isArray(raw.files)) return undefined;
-      const files = raw.files
-        .map((entry) => (typeof entry?.filename === "string" ? entry.filename : ""))
-        .filter(Boolean);
-      return { files, truncated: raw.files.length >= 300 };
+      }) as { status?: unknown; files?: Array<{ filename?: string }> } | undefined;
+      return parseGithubCompareForStaleness(raw);
     },
     readThreadReviewsForPr,
     resolveDecisionAuthority,

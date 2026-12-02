@@ -341,6 +341,7 @@ export type FactoryConditionalMergeStatus =
   | "waiting_turn"
   | "waiting_review_and_ci"
   | "merging"
+  | "queued"
   | "merged"
   | "aborted"
   | "cancelled";

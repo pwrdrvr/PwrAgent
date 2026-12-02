@@ -21,6 +21,8 @@ export interface ImmediateMergePrObservation {
   lifecycle: "open" | "closed" | "merged";
   draft: boolean;
   headSha?: string;
+  /** Head SHA that `checksState` was observed for; must match `expectedHeadSha`. */
+  checksHeadOid?: string;
   mergeableState?: FactoryPrMergeableState;
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -137,6 +139,13 @@ export function evaluateImmediateFactoryMergeGate(input: {
       reason: `Pull request #${args.prNumber} could not be confirmed on ${args.repository}.`,
     };
   }
+  if (normalizeRepoSlug(livePr.repository) !== requestedRepo) {
+    return {
+      allowed: false,
+      code: "focus_mismatch",
+      reason: `Observed PR #${args.prNumber} belongs to ${livePr.repository}, not ${args.repository}.`,
+    };
+  }
   if (livePr.lifecycle !== "open") {
     return {
       allowed: false,
@@ -187,15 +196,19 @@ export function evaluateImmediateFactoryMergeGate(input: {
       reason: "Forge Automation is paused or disallows merging this branch.",
     };
   }
-  if (livePr.checksState !== "passed") {
+  const checksAnchoredAtHead = Boolean(livePr.checksHeadOid)
+    && livePr.checksHeadOid!.trim().toLowerCase() === expectedHead;
+  if (!checksAnchoredAtHead || livePr.checksState !== "passed") {
     return {
       allowed: false,
       code: "ci_not_green",
-      reason: livePr.checksState === "failed"
-        ? `CI checks are failing at ${expectedHead.slice(0, 7)}.`
-        : livePr.checksState === "pending"
-          ? `CI checks are still running at ${expectedHead.slice(0, 7)}.`
-          : `CI checks have not passed at ${expectedHead.slice(0, 7)}.`,
+      reason: !checksAnchoredAtHead
+        ? `CI checks have not been observed for commit ${expectedHead.slice(0, 7)}.`
+        : livePr.checksState === "failed"
+          ? `CI checks are failing at ${expectedHead.slice(0, 7)}.`
+          : livePr.checksState === "pending"
+            ? `CI checks are still running at ${expectedHead.slice(0, 7)}.`
+            : `CI checks have not passed at ${expectedHead.slice(0, 7)}.`,
     };
   }
   if (livePr.reviewDecision === "changes_requested") {
@@ -308,6 +321,7 @@ export function evaluateConditionalMergeGate(input: {
   const { gate, observation, policy, guards } = input;
   if (
     gate.status === "merged"
+    || gate.status === "queued"
     || gate.status === "aborted"
     || gate.status === "cancelled"
     || gate.status === "merging"

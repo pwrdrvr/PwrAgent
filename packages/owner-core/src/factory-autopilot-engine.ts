@@ -1714,6 +1714,22 @@ export function reduceFactoryRun(
           startedAt: event.at,
           completedAt: event.at,
         });
+      } else if (event.gate.status === "queued") {
+        next.stage = "land";
+        next.status = "active";
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        pushStep({
+          id: `conditional-queued:${event.gate.id}`,
+          stage: "land",
+          kind: "client_merge_queued",
+          status: "done",
+          title: `Admitted #${event.gate.prNumber} to merge queue`,
+          detail: event.gate.reason ?? `Admitted commit ${(event.gate.targetHeadOid ?? event.gate.initialHeadOid ?? "").slice(0, 7)} to GitHub merge queue.`,
+          evidenceRef: event.gate.targetHeadOid ?? event.gate.initialHeadOid,
+          startedAt: event.at,
+          completedAt: event.at,
+        });
       } else if (event.gate.status === "aborted") {
         next.status = "needs_you";
         next.blockerKind = "enqueue_failed";

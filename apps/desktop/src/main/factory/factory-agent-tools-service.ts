@@ -119,7 +119,7 @@ export interface FactoryAgentToolsDeps {
     prUrl: string;
     headOid: string;
     method: FactoryMergeMethod;
-  }) => Promise<{ merged: boolean; summary: string }>;
+  }) => Promise<{ merged: boolean; queued?: boolean; summary: string }>;
   conditionalMerge?: ConditionalMergeCoordinator;
   now?: () => number;
 }
@@ -178,16 +178,14 @@ function resolveProjectFromQuery(
   focus: OperatorFocusSnapshot | undefined,
 ): FactoryProjectOption | undefined {
   if (query.projectKey) {
-    const exact = projects.find((p) => p.key === query.projectKey);
-    if (exact) return exact;
+    return projects.find((p) => p.key === query.projectKey);
   }
   if (query.repository) {
     const target = normalizeRepoSlug(query.repository);
-    const matched = projects.find((p) => {
+    return projects.find((p) => {
       const slug = projectRepoSlug(p)?.toLowerCase();
       return slug === target || p.origin?.repository.toLowerCase() === target || p.label.trim().toLowerCase() === target;
     });
-    if (matched) return matched;
   }
   if (focus?.view === "factory" && focus.factory) {
     if (focus.factory.projectKey) {
@@ -856,6 +854,7 @@ export function createFactoryAgentToolsHandler(
         lifecycle: "open",
         draft: false,
         headSha: args.expectedHeadSha,
+        checksHeadOid: args.expectedHeadSha,
         mergeableState: "clean",
         checksState: "passed",
         independentReviewCoversHead: true,
@@ -878,26 +877,47 @@ export function createFactoryAgentToolsHandler(
       threadId: owningThread?.threadId,
     });
 
-    const selectedEvidenceCi = built.projection.selected?.kind === "observed"
-      ? built.projection.selected.evidence.ci
+    // Re-read operator focus immediately before the final merge decision so focus changes
+    // during GitHub refresh cannot silently merge a PR that is no longer focused on screen.
+    const latestFocus = deps.readFocus()?.focus;
+    const selectedEvidence = built.projection.selected?.kind === "observed"
+      ? built.projection.selected.evidence
       : undefined;
-    const checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined =
-      built.pr?.activity?.checks
-      ?? (selectedEvidenceCi === "passed" ? "passed"
-        : selectedEvidenceCi === "failed" ? "failed"
-          : selectedEvidenceCi === "pending" ? "pending"
-            : selectedEvidenceCi === "conflict" ? "conflict"
-              : "absent");
+    const selectedHead = selectedEvidence?.revision?.headOid?.toLowerCase();
+    const prHead = built.pr?.revision?.headOid?.toLowerCase();
+    const selectedEvidenceCi = selectedEvidence?.ci;
+    const mapEvidenceCi = (ci: typeof selectedEvidenceCi): "passed" | "failed" | "pending" | "absent" | "conflict" =>
+      ci === "passed" ? "passed"
+        : ci === "failed" ? "failed"
+          : ci === "pending" ? "pending"
+            : ci === "conflict" ? "conflict"
+              : "absent";
+
+    let checksState: "passed" | "failed" | "pending" | "absent" | "conflict" | undefined;
+    let checksHeadOid: string | undefined;
+    if (selectedEvidence && selectedHead && selectedHead === args.expectedHeadSha.trim().toLowerCase()) {
+      checksState = mapEvidenceCi(selectedEvidenceCi);
+      checksHeadOid = selectedHead;
+    } else if (built.pr?.activity?.checks && prHead) {
+      checksState = built.pr.activity.checks;
+      checksHeadOid = prHead;
+    } else if (selectedEvidence) {
+      checksState = mapEvidenceCi(selectedEvidenceCi);
+      checksHeadOid = selectedHead;
+    } else {
+      checksState = "absent";
+    }
 
     const decision = evaluateImmediateFactoryMergeGate({
       args,
-      focus,
+      focus: latestFocus,
       livePr: {
         repository: built.repository,
         prNumber: args.prNumber,
         lifecycle: built.liveSnapshot?.lifecycle ?? built.pr?.lifecycle ?? "open",
         draft: built.liveSnapshot?.draft ?? built.pr?.draft ?? false,
         headSha: built.headSha,
+        checksHeadOid,
         mergeableState: (built.liveSnapshot?.mergeableState ?? built.pr?.localState?.mergeable ?? built.run?.mergeableState) as FactoryPrMergeableState | undefined,
         checksState,
         reviewDecision: built.liveSnapshot?.reviewDecision ?? built.pr?.activity?.review,
@@ -918,6 +938,21 @@ export function createFactoryAgentToolsHandler(
       headOid: decision.headSha,
       method: decision.method,
     });
+    if (merged.queued) {
+      return {
+        ok: true,
+        data: {
+          merged: false,
+          queued: true,
+          repository: built.repository,
+          prNumber: decision.prNumber,
+          prUrl,
+          headSha: decision.headSha,
+          method: decision.method,
+          summary: merged.summary,
+        },
+      };
+    }
     if (!merged.merged) {
       return {
         ok: false,
@@ -932,6 +967,7 @@ export function createFactoryAgentToolsHandler(
       ok: true,
       data: {
         merged: true,
+        queued: false,
         repository: built.repository,
         prNumber: decision.prNumber,
         prUrl,
@@ -990,6 +1026,8 @@ export function createFactoryAgentToolsHandler(
       instructions: args.instructions,
       skills: normalizedSkills,
     });
+    // Pre-read policy before dispatch so armGate has zero async readPolicy window after dispatch.
+    const policy = await deps.readPolicy(project.key);
     const dispatched = await deps.dispatchFollowUp({
       project,
       repository,
@@ -1020,6 +1058,7 @@ export function createFactoryAgentToolsHandler(
       threadInstanceId: dispatched.instanceId,
       turnId: dispatched.turnId,
       queueEntryId: dispatched.queueEntryId,
+      policy,
     });
 
     return {

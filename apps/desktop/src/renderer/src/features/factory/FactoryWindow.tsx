@@ -14,6 +14,7 @@ import {
 } from "@pwragent/shared/factory-walkthrough";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryUiCommand, FactoryUiCommandResult } from "@pwragent/shared/contracts/factory-tools";
 import type { OperatorFocusSnapshot } from "@pwragent/shared/contracts/star-map-tools";
 import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
@@ -100,6 +101,93 @@ export function FactoryWindow() {
     : undefined;
   useDirectorVoiceShortcut(directorVoiceApi);
   useOperatorFocusPublisher(focusPublisherApi, factoryFocus);
+
+  const boardCommandRunnerRef = useRef<((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null>(null);
+  const pendingUiCommandsRef = useRef<FactoryUiCommand[]>([]);
+  const projectLoadStateRef = useRef({ listing: true, hasProjects: false, unavailable: false });
+  projectLoadStateRef.current = {
+    listing,
+    hasProjects: Boolean(projects?.length),
+    unavailable: !list || !api?.readFactoryProject || !api.openFactoryThread,
+  };
+
+  const reportUiCommand = api?.reportFactoryUiCommandResult;
+  const drainPendingUiCommands = useCallback(() => {
+    const report = reportUiCommand;
+    if (!report || pendingUiCommandsRef.current.length === 0) return;
+    const runner = boardCommandRunnerRef.current;
+    if (runner) {
+      const queued = pendingUiCommandsRef.current.splice(0);
+      for (const command of queued) {
+        void runner(command).then(report, () => undefined);
+      }
+      return;
+    }
+    const state = projectLoadStateRef.current;
+    if (!state.listing || state.unavailable) {
+      const queued = pendingUiCommandsRef.current.splice(0);
+      for (const command of queued) {
+        void report({
+          requestId: command.requestId,
+          kind: "focus_item",
+          response: {
+            ok: false,
+            error: {
+              code: state.unavailable ? "factory_not_open" : "not_found",
+              message: state.unavailable
+                ? "Factory is unavailable in this window."
+                : "No Factory projects are registered in this profile.",
+            },
+          },
+        });
+      }
+    }
+  }, [reportUiCommand]);
+
+  const registerBoardCommandRunner = useCallback(
+    (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => {
+      boardCommandRunnerRef.current = runner;
+      if (runner) drainPendingUiCommands();
+    },
+    [drainPendingUiCommands],
+  );
+
+  // Subscribe at FactoryWindow root so cold-open focus_factory_item commands arriving
+  // while listFactoryProjects() is still in flight are queued rather than dropped.
+  useEffect(() => {
+    const subscribe = api?.onFactoryUiCommand;
+    const report = api?.reportFactoryUiCommandResult;
+    if (!subscribe || !report) return undefined;
+    return subscribe((command) => {
+      const runner = boardCommandRunnerRef.current;
+      if (runner) {
+        void runner(command).then(report, () => undefined);
+        return;
+      }
+      const state = projectLoadStateRef.current;
+      if (state.listing && !state.unavailable) {
+        pendingUiCommandsRef.current.push(command);
+        return;
+      }
+      void report({
+        requestId: command.requestId,
+        kind: "focus_item",
+        response: {
+          ok: false,
+          error: {
+            code: state.unavailable ? "factory_not_open" : "not_found",
+            message: state.unavailable
+              ? "Factory is unavailable in this window."
+              : "No Factory projects are registered in this profile.",
+          },
+        },
+      });
+    });
+  }, [api]);
+
+  useEffect(() => {
+    if (!listing) drainPendingUiCommands();
+  }, [listing, projects?.length, listError, drainPendingUiCommands]);
 
   useEffect(() => {
     if (projects?.length) return;
@@ -195,6 +283,7 @@ export function FactoryWindow() {
           onTogglePolicy={setShowPolicy}
           onAutopilotSnapshot={setTitlebarSnapshot}
           onFactoryFocusChange={setFactoryFocus}
+          onRegisterCommandRunner={registerBoardCommandRunner}
         />
       ) : projects || listError ? (
         <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
@@ -295,6 +384,7 @@ function FactoryBoard(props: {
   onTogglePolicy: (show: boolean) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
+  onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
   const api = useDesktopApi();
   const reads = useFactoryReads(props.read);
@@ -621,14 +711,13 @@ function FactoryBoard(props: {
     publishOperatorFocus: api?.publishOperatorFocus,
   };
 
+  const { onRegisterCommandRunner } = props;
   useEffect(() => {
-    const subscribe = api?.onFactoryUiCommand;
-    const report = api?.reportFactoryUiCommandResult;
-    if (!subscribe || !report) return undefined;
-    return subscribe((command) => {
-      void runFactoryUiCommand(command, uiCommandContextRef.current).then(report, () => undefined);
-    });
-  }, [api]);
+    onRegisterCommandRunner((command) => runFactoryUiCommand(command, uiCommandContextRef.current));
+    return () => {
+      onRegisterCommandRunner(null);
+    };
+  }, [onRegisterCommandRunner]);
   const policyMode = matchedAutopilotSnapshot?.policy.autopilot.mode;
   const setupSemiAuto = policyMode === "off" || policyMode === "observe" ? () => props.onTogglePolicy(true) : undefined;
   const taskTabs: { id: NonNullable<typeof task>; label: string; tooltip: string }[] = [];
