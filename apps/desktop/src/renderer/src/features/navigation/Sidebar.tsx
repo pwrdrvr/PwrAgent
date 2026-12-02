@@ -306,16 +306,17 @@ function hasSettledAncestor(
 
 /**
  * A stacked Archive menu item. A busy thread holds it back, as Settle is held
- * back, and its reason takes the place of the detail line.
+ * back, and its reason takes the place of the detail line. An item shown only
+ * to explain a refusal needs no detail or action.
  */
 function ArchiveMenuItem(props: {
   label: string;
   ariaLabel: string;
-  detail: string;
+  detail?: string;
   refusal: ThreadSettleRefusal | undefined;
-  onArchive: () => void;
+  onArchive?: () => void;
 }) {
-  const detail = props.refusal ? threadArchiveRefusalText(props.refusal) : props.detail;
+  const detail = props.refusal ? threadArchiveRefusalText(props.refusal) : props.detail ?? "";
   return (
     <button
       aria-disabled={props.refusal ? "true" : undefined}
@@ -328,7 +329,7 @@ function ArchiveMenuItem(props: {
           event.preventDefault();
           return;
         }
-        props.onArchive();
+        props.onArchive?.();
       }}
     >
       <span>{props.label}</span>
@@ -351,6 +352,14 @@ function archiveRefusals(
     thread: threadSettleRefusal(thread),
     group: hasChildThreads ? threadSettleRefusal(thread, loadedDescendants(thread, threadsByKey)) : undefined,
   };
+}
+
+/** Why Settle or Archive is held back from a thread, read from its live row. */
+function liveSettleRefusal(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): ThreadSettleRefusal | undefined {
+  return threadSettleRefusal(threadsByKey.get(threadSummaryIdentityKey(thread)) ?? thread);
 }
 
 /** The loaded threads in a row's tray, at any depth, within the 32-level group budget. */
@@ -4013,9 +4022,11 @@ function SidebarContent(props: SidebarProps) {
   const bulkUnlinkableThreads = contextMenuThreads.filter(
     (thread) => Boolean(thread.parentThreadId),
   );
+  // Busy state reads the live rows: the selection is a snapshot from when the
+  // menu opened, and a thread can start a turn with the menu still open.
   const bulkArchivableThreads = contextMenuThreads.filter((thread) =>
     canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
-    && threadSettleRefusal(thread) === undefined);
+    && liveSettleRefusal(thread, navigationThreadByKey) === undefined);
   // A selection settles as the single menu does, tray by tray. Memoize so
   // unrelated Sidebar renders while the menu is open do not re-index all threads.
   const bulkSettle = useMemo(
@@ -5257,10 +5268,8 @@ function SidebarContent(props: SidebarProps) {
                         ) : contextMenuArchiveRefusals?.thread ? (
                           <ArchiveMenuItem
                             ariaLabel="Archive Thread"
-                            detail=""
                             label="Archive Thread"
                             refusal={contextMenuArchiveRefusals.thread}
-                            onArchive={() => undefined}
                           />
                         ) : contextMenuCanArchive ? (
                           <button

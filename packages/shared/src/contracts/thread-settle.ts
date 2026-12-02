@@ -80,14 +80,9 @@ export function threadSettleRefusalText(refusal: ThreadSettleRefusal): string {
  * not seen finish.
  */
 export function threadArchiveRefusalText(refusal: ThreadSettleRefusal): string {
-  switch (refusal) {
-    case "running":
-      return "Working now; archive it once it is idle";
-    case "queued":
-      return "Has a queued message waiting to send";
-    case "subthread-working":
-      return "A sub-thread is working or has a queued message";
-  }
+  return refusal === "running"
+    ? "Working now; archive it once it is idle"
+    : threadSettleRefusalText(refusal);
 }
 
 export type SetThreadSettledRequest = {
