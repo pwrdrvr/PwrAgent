@@ -70,8 +70,9 @@ it("returns the root's instances through every owner getter", async () => {
   expect(() => startOwnerServices(getOwnerHostServices(), { bootMode: "bootstrap", startedAt: 1 })).toThrow(/already/);
 });
 
-it.each(["auto-fix", "ci-watch"] as const)("shares pending collection work according to the %s publication's row impact", async (publication) => {
-  const service = getDesktopAppServerService() as unknown as {
+it.each(["auto-fix", "auto-fix preference", "ci-watch"] as const)("shares pending collection work according to the %s publication's row impact", async (publication) => {
+  const service = getDesktopAppServerService();
+  const publisher = service as unknown as {
     publishPrAutoFixStatesChanged(changed: readonly string[]): Promise<void>;
     publishPrWatchesUpdated(threads: Array<{ backend: "codex"; threadId: string }>): Promise<void>;
   };
@@ -92,15 +93,19 @@ it.each(["auto-fix", "ci-watch"] as const)("shares pending collection work accor
   const early = [readPage("early"), readDetail("early")];
   const reads = [...early];
   try {
-    if (publication === "auto-fix") await service.publishPrAutoFixStatesChanged([buildThreadIdentityKey(ref.backend, ref.threadId)]);
-    else await service.publishPrWatchesUpdated([ref]);
+    if (publication === "auto-fix") await publisher.publishPrAutoFixStatesChanged([buildThreadIdentityKey(ref.backend, ref.threadId)]);
+    else if (publication === "auto-fix preference") {
+      // The registry has already emitted the preference change before this
+      // completion path runs. Only the exact Auto-fix details are now stale.
+      await service.handleThreadPrAutoDispatchPreferences([{ ...ref, enabled: false, previouslyEnabled: true }]);
+    } else await publisher.publishPrWatchesUpdated([ref]);
     reads.push(readPage("late"), readDetail("late"));
     hold.resolve();
     await Promise.all(reads);
-    // Exact selected-thread readers need a fresh projection for either notice.
+    // Exact selected-thread readers need a fresh projection for each notice.
     // Only a CI-watch change can supersede an in-flight collection page.
     expect(loadDetail).toHaveBeenCalledTimes(2);
-    expect(loadPage).toHaveBeenCalledTimes(publication === "auto-fix" ? 1 : 2);
+    expect(loadPage).toHaveBeenCalledTimes(publication === "ci-watch" ? 2 : 1);
   } finally {
     hold.resolve();
     await Promise.allSettled(reads);

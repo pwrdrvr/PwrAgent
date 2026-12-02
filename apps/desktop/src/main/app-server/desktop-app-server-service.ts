@@ -8093,9 +8093,9 @@ class DesktopAppServerService {
     try {
       await this.applyThreadPrAutoDispatchPreferences(requests);
     } finally {
-      // A toggle can move the election to or from another thread, so every
-      // window re-lists the Auto-fix rows.
-      await this.publishPrWatchesUpdated(requests);
+      // The registry already published the preference change. This notice
+      // refreshes the Auto-fix projection after the election is updated.
+      await this.publishPrWatchesUpdated(requests, { ciWatchMarksChanged: false });
     }
   }
 

@@ -13,6 +13,7 @@ import { useStarMapForeground } from "../useStarMapForeground";
 import { useStarMapProjectPages } from "../useStarMapProjectPages";
 import { useStarMapThreads } from "../useStarMapThreads";
 import { useStarMapInstanceLoad } from "../useStarMapInstanceLoad";
+import { useLocalStarMapThreads } from "../useLocalStarMapThreads";
 
 const project = (key: string): NavigationDirectoryRow => ({ key, label: key, kind: "directory", launchpadPresent: false,
   pinnedRootCount: 0, unpinnedRootCount: 23, counts: { total: 23, active: 1, unread: 0, review: 0 } });
@@ -32,6 +33,54 @@ function page(request: NavigationQueryRequest): NavigationQueryPage {
 }
 const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(0); }); };
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+it.each(["local", "peer"] as const)("keeps %s Star Map pages current through Auto-fix-only notices and refreshes CI watch changes", async (owner) => {
+  vi.useFakeTimers();
+  const listeners = new Set<(event: AgentEvent) => void>();
+  const read = vi.fn(async (request: NavigationQueryRequest) => page(request));
+  const api: DesktopApi = {
+    getNavigationQueryPage: read,
+    onAgentEvent: (fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+  };
+  const projects = new Map([[owner, [project("directory:/a")]]]);
+  const connectedPeers = peers.slice(0, 1);
+  const filters = {};
+  const view = renderHook(() => {
+    useStarMapProjectPages({ desktopApi: api, enabled: true, localInstanceId: "local", descriptors: projects, filters });
+    useLocalStarMapThreads({ desktopApi: api, enabled: true, filters, demandedIdentities: [] });
+    useStarMapThreads({ desktopApi: api, enabled: true, peers: connectedPeers });
+  });
+  const emit = async (detailOnly: boolean) => {
+    const params = { threadId: "directory:/a", ...(detailOnly ? { ciWatchMarksChanged: false as const } : {}) };
+    const event: AgentEvent = owner === "peer"
+      ? { backend: "codex", federationTarget: { scope: "remote", instanceId: owner },
+          notification: { method: "navigation/invalidated", params: { ...params, sourceMethod: "thread/prWatches/updated" } } }
+      : { backend: "codex", notification: { method: "thread/prWatches/updated", params: { ...params, backend: "codex" } } };
+    await act(async () => {
+      for (const receive of listeners) receive(event);
+      await vi.advanceTimersByTimeAsync(250);
+    });
+  };
+  try {
+    await settle();
+    expect(read).toHaveBeenCalledTimes(5);
+    read.mockClear();
+    await emit(true);
+    expect(read).not.toHaveBeenCalled();
+
+    await emit(false);
+    const requests = read.mock.calls.map(([request]) => request);
+    expect(requests.map(({ query }) => query.kind === "star-map" && query.projectKey
+      ? "project cards" : query.kind).sort()).toEqual([
+      owner === "peer" ? "lens" : "star-map", "project cards", "star-map-geometry",
+    ].sort());
+    expect(requests.every(({ federationTarget }) => owner === "peer"
+      ? federationTarget?.scope === "remote" && federationTarget.instanceId === owner
+      : federationTarget === undefined || federationTarget.scope === "local")).toBe(true);
+  } finally {
+    view.unmount();
+  }
+});
 
 it("attributes zero inactive map reads, coalesces restoration, and scopes project events", async () => {
   vi.useFakeTimers();
