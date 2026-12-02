@@ -2689,6 +2689,172 @@ describe("app server ipc", () => {
     expect(listThreads).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["removed", "settled"] as const)("retires queued owner PR probes when their threads are %s", async (change) => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const git = await import("../app-server/git-executable");
+    const { prGitSubprocessCaller } = await import("../diagnostics/git-subprocess-diagnostics");
+    const { resolveGitHubRepoForDirectory: readOrigin, clearGitHubRemoteCache } =
+      await vi.importActual<typeof import("../pr-status/git-remote")>("../pr-status/git-remote");
+    const admitted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    const row = (id: string, number: number): AppServerThreadSummary & { prs: PrSummary[] } => ({
+      id, source: "codex", title: id, titleSource: "explicit",
+      linkedDirectories: [{ id, kind: "local", label: "Checkout", path: id }],
+      prs: [githubPr({ number, org: "fixture", repo: "project", state: "passing",
+        url: `https://github.com/fixture/project/pull/${number}` })],
+    });
+    // Hold the inventory's admitted reads. More paths are demanded than the
+    // production pool can admit, even if another reader already has a slot.
+    const runGit = vi.spyOn(git, "runGitCommand").mockImplementation(async (cwd, _args, options) => {
+      if (options?.purpose !== "pr-remotes" || prGitSubprocessCaller.getStore() !== "pr-owner-navigation-inventory") {
+        return { stdout: "", stderr: "" };
+      }
+      starts.push(cwd);
+      admitted.resolve();
+      await release.promise;
+      return { stdout: "local\0remote.origin.url\nhttps://github.com/fixture/project.git\0", stderr: "" };
+    });
+    onTestFinished(() => { release.resolve(); runGit.mockRestore(); clearGitHubRemoteCache(); });
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    const obsolete = Array.from({ length: 17 }, (_, index) => row(`obsolete-inventory-${index}`, index + 1));
+    listThreads.mockResolvedValue(obsolete as never);
+    resolveGitHubRepoForDirectory.mockImplementation((cwd, options) => readOrigin(cwd!, options));
+    registerAppServerIpcHandlers();
+    const started = startAppServerOwnerNavigation();
+    try {
+      await admitted.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const admittedCount = starts.length;
+      const successor = row("current-inventory", 100);
+      listThreads.mockResolvedValue([successor, ...(change === "settled" ? obsolete.map((thread) =>
+        ({ ...thread, settledAt: 1 })) : [])] as never);
+      emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+      release.resolve();
+      await started;
+
+      // Only a generation that can still publish may start owner-only Git
+      // work. Retiring it must still let the current generation finish.
+      expect(starts.slice(admittedCount)).toEqual([successor.id]);
+      expect(appServerService.readPrimaryGitRepository("codex", successor.id)).toBe("github.com/fixture/project");
+      expect(syncThreadPrAutoDispatchCandidatesBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        threads: [{ backend: "codex", threadId: successor.id, prKeys: [buildPullRequestStatusKey(successor.prs![0]!)] }],
+      }));
+    } finally {
+      release.resolve();
+      await started;
+    }
+  });
+
+  it("leaves the PR work of a settled tray dormant until a new owner inventory releases it", async () => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const row = (id: string, number: number, options: { settledAt?: number; parentThreadId?: string; terminal?: boolean } = {}) => ({
+      id, source: "codex" as const, title: id, titleSource: "explicit" as const,
+      linkedDirectories: [{ id, kind: "local" as const, label: "Checkout", path: id }],
+      prs: [githubPr({ number, org: "fixture", repo: "project", state: options.terminal ? "merged" : "passing",
+        url: `https://github.com/fixture/project/pull/${number}` })],
+      ...options,
+    });
+    const root = { ...row("filed-root", 101, { settledAt: 1 }), prAutoDispatchEnabled: true };
+    const child = row("filed-child", 102, { parentThreadId: root.id, terminal: true });
+    const active = row("active-thread", 103);
+    const rows = [root, child, active];
+    overlayStoreFixture.stable = getDesktopOverlayStore();
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    listThreads.mockResolvedValue(rows as never);
+    resolveGitHubRepoForDirectory.mockResolvedValue({ host: "github.com", owner: "fixture", repo: "project" });
+    registerAppServerIpcHandlers();
+    await startAppServerOwnerNavigation();
+
+    expect(resolveGitHubRepoForDirectory.mock.calls.map(([cwd]) => cwd)).toEqual([active.id]);
+    expect(refreshThreadGitWorkingStates.mock.lastCall?.[0].map(({ id }) => id)).toEqual([active.id]);
+    expect(syncThreadPrAutoDispatchCandidatesBatch.mock.lastCall?.[0].threads.map(({ threadId }) => threadId)).toEqual([active.id]);
+    expect(rememberCompleteNavigationSnapshot.mock.lastCall?.[0].threads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: root.id, prs: root.prs }),
+      expect.objectContaining({ id: child.id, prs: child.prs }),
+    ]));
+    appServerService["backgroundPrPollingEnabled"] = true;
+    const openKey = buildPullRequestStatusKey(root.prs[0]!);
+    const childKey = buildPullRequestStatusKey(child.prs[0]!);
+    const watch = { watchId: "persisted", backend: "codex", threadId: root.id, prKey: openKey,
+      prUrl: root.prs[0]!.url, prNumber: 101, headSha: "a".repeat(40), kind: "terminal",
+      notifyOn: ["merged"], createdAt: 1, failureHandledByAutoFix: false };
+    listAllActiveThreadPrStatusWatches.mockResolvedValueOnce([watch] as never);
+    expect((await appServerService["collectPrPollTargetsWithWatches"]()).map(({ prKey, durableWatch }) => [prKey, durableWatch]))
+      .toEqual([[buildPullRequestStatusKey(active.prs[0]!), undefined], [openKey, true]]);
+    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
+    expect(resolveGitHubRepoForDirectory.mock.calls.map(([cwd]) => cwd)).toEqual([active.id]);
+
+    const moved = { ...root, settledAt: undefined, pinnedRank: "a1",
+      gitOriginUrl: "https://github.com/fixture/project.git",
+      linkedDirectories: [{ ...root.linkedDirectories[0]!, path: "relinked-checkout" }] };
+    isIncompleteThreadList.mockReturnValue(true);
+    listThreads.mockResolvedValue([moved, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(false);
+    expect.soft(resolveGitHubRepoForDirectory).toHaveBeenCalledWith("relinked-checkout", expect.objectContaining({ fresh: true }));
+    appServerService["backgroundPrPollingEnabled"] = true;
+    expect.soft(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
+
+    listThreads.mockResolvedValue([moved, child, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect.soft(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
+    expect(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).not.toContain(childKey);
+
+    publishLocalEvent.mockClear();
+    listThreads.mockResolvedValue([{ ...moved, settledAt: 2, pinnedRank: undefined }, child, active] as never);
+    emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
+    await startAppServerOwnerNavigation();
+    expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", notification: {
+      method: "thread/prWatches/updated", params: { backend: "codex", threadId: root.id },
+    } }));
+  });
+
+  it("uses a settled terminal watch's saved checkout for both stack admission and verified cleanup", async () => {
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { buildPullRequestStatusKey } = await import("@pwragent/shared/contracts/navigation");
+    const threadId = "parked-merge-watch";
+    const checkout = "/watch/parked-checkout";
+    const pr = githubPr({ number: 111, org: "fixture", repo: "project", state: "merged",
+      explicitlyAttached: true, linkedDirectoryPaths: [checkout],
+      url: "https://github.com/fixture/project/pull/111", mergedAt: 1_000 });
+    const prKey = buildPullRequestStatusKey(pr);
+    const watch = { watchId: "parked", backend: "codex" as const, threadId, prKey,
+      prUrl: pr.url, prNumber: pr.number, headSha: "a".repeat(40), kind: "terminal" as const,
+      notifyOn: ["merged" as const], createdAt: 1, failureHandledByAutoFix: false };
+    getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId, prs: [pr], settledAt: 1 });
+    listAllActiveThreadPrStatusWatches.mockResolvedValueOnce([watch] as never);
+    const preflight = vi.spyOn(appServerService["stackReader"], "preflightCatalogs").mockResolvedValue([
+      { status: "unavailable", directory: checkout } as never,
+    ]);
+    const cleanupThread = vi.fn(async () => ({}));
+    const internals = appServerService as unknown as { getSandboxerPrCleanup: () => unknown };
+    const cleanup = vi.spyOn(internals, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+    onTestFinished(() => { preflight.mockRestore(); cleanup.mockRestore(); });
+    registerAppServerIpcHandlers();
+
+    const options = appServerService["getPrStatusWatchCoordinator"]()["options"];
+    await expect.soft(options.stackHold?.(pr)).resolves.toBe("Held while stack settlement is unavailable");
+    await expect.soft(options.stackHold?.(pr, watch)).resolves.toBe("Held while stack settlement is unavailable");
+    expect.soft(preflight.mock.calls.map(([directories]) => directories)).toEqual([[checkout], [checkout]]);
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId);
+    expect(cleanupThread).not.toHaveBeenCalled();
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect.soft(cleanupThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId, createdBefore: 1_000 });
+    getThreadOverlayState.mockResolvedValueOnce({ backend: "codex", threadId, prs: [pr] })
+      .mockResolvedValueOnce({ backend: "codex", threadId, prs: [] });
+    await appServerService["cleanupThreadSandboxesIfDone"]("codex", threadId, prKey);
+    expect(cleanupThread).toHaveBeenCalledTimes(1);
+    expect(appServerService.isPullRequestLocallyMonitored(prKey)).toBe(false);
+  });
+
   it.each([20, 40])("only validates demanded PR rows across owner inventory and page reads (%i checkouts)", async (size) => {
     onTestFinished(isolateProcessGitEnvironment());
     const { startAppServerOwnerNavigation } = await import("../shell/ipc/app-server");
@@ -2841,7 +3007,7 @@ describe("app server ipc", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")("shares proved wildcard config across sibling checkouts with explicitly selected bundled Git", async () => {
+  it.skipIf(process.platform === "win32")("shares proved wildcard and single-branch config across sibling checkouts with explicitly selected bundled Git", async () => {
     const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
     const { getDesktopOverlayStore } = await import("../storage/desktop-overlay-store");
     const { bundledGitDirectory, bundledGitExecutable, configureBundledGit } = await import("../bundled-git");
@@ -2919,8 +3085,8 @@ describe("app server ipc", () => {
     registerAppServerIpcHandlers();
     await startAppServerOwnerNavigation();
 
-    // The owner must match each checkout's native origin. Only wildcard
-    // config supplies the proof for borrowing its sibling's sample.
+    // The owner must match each checkout's native origin. The ordinary
+    // checkout and config witnesses allow borrowing for both refspecs.
     expect(expected.map(({ id }) => appServerService.readPrimaryGitRepository("codex", id)))
       .toEqual(expected.map(({ key }) => key));
     if (fleet) {
@@ -2931,25 +3097,16 @@ describe("app server ipc", () => {
       }
       await writeFile(fleet, JSON.stringify(counts, null, 2));
     }
-    const wildcardStarts = new Map<string, string[]>();
-    const narrowPaths = new Set<string>();
-    const narrowClones = new Set<string>();
-    for (const { clone, cwd, variant } of expected) {
-      if (variant === "single-branch") {
-        expect(starts.get(cwd)).toEqual([expect.stringMatching(/^config /)]);
-        narrowPaths.add(cwd);
-        narrowClones.add(clone);
-        continue;
-      }
-      const commands = wildcardStarts.get(clone) ?? [];
+    const startsByClone = new Map<string, string[]>();
+    for (const { clone, cwd } of expected) {
+      const commands = startsByClone.get(clone) ?? [];
       commands.push(...(starts.get(cwd) ?? []));
-      wildcardStarts.set(clone, commands);
+      startsByClone.set(clone, commands);
     }
-    for (const commands of wildcardStarts.values()) {
+    for (const commands of startsByClone.values()) {
       expect(commands).toEqual([expect.stringMatching(/^config .*--show-origin/)]);
     }
-    // Only the seed needs a full checkout proof when the refspec cannot be shared.
-    expect(fullCheckoutProof.mock.calls.filter(([cwd]) => narrowPaths.has(cwd))).toHaveLength(narrowClones.size);
+    expect(new Set(fullCheckoutProof.mock.calls.map(([cwd]) => cwd))).toEqual(new Set(expected.map(({ cwd }) => cwd)));
   });
 
   it("keeps dormant attachments polling by number across checkout-cache expiry and validates a selected checkout", async () => {

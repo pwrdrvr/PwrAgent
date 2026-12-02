@@ -1431,15 +1431,17 @@ export class ForgeToolBridge {
   async canonicalizeNavigationThreadPullRequests(
     threads: NavigationSnapshot["threads"],
     demand?: PrMetadataDemand,
-    verifyAttachments = true,
+    verifyAttachments: boolean | ((thread: NavigationSnapshot["threads"][number]) => boolean) = true,
   ): Promise<NavigationSnapshot["threads"]> {
     threads = this.withNavigationPrimaryGitRepositories(threads);
     const canonicalizer = this.threadPullRequestCanonicalizer;
     if (!canonicalizer) return threads;
     try {
-      return await Promise.all(threads.map(async (thread) => !thread.prs?.length ? thread : {
-        ...thread, prs: await (demand || !verifyAttachments
-          ? canonicalizer(thread.prs, demand, verifyAttachments) : canonicalizer(thread.prs)),
+      return await Promise.all(threads.map(async (thread) => {
+        if (!thread.prs?.length) return thread;
+        const verify = typeof verifyAttachments === "function" ? verifyAttachments(thread) : verifyAttachments;
+        return { ...thread, prs: await (demand || !verify
+          ? canonicalizer(thread.prs, demand, verify) : canonicalizer(thread.prs)) };
       }));
     } catch (error) {
       demand?.signal?.throwIfAborted();

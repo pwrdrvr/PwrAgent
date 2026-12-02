@@ -976,27 +976,7 @@ function directoryThreadSections(
     const parent = parentOf(thread);
     return parent ? byKey.get(identityKey(parent)) : undefined;
   };
-  const settledCache = new Map<NavigationThreadSummary, boolean>();
-  const inSettled = (thread: NavigationThreadSummary): boolean => {
-    const chain = new Set<NavigationThreadSummary>();
-    let current: NavigationThreadSummary | undefined = thread;
-    let settled = false;
-    while (current && chain.size < 32 && !chain.has(current)) {
-      const known = settledCache.get(current);
-      if (known !== undefined) {
-        settled = known;
-        break;
-      }
-      chain.add(current);
-      if (isSettledDirectoryRoot(current)) {
-        settled = true;
-        break;
-      }
-      current = parentThreadOf(current);
-    }
-    for (const visited of chain) settledCache.set(visited, settled);
-    return settled;
-  };
+  const inSettled = settledThreadResolver(parentThreadOf);
   const snoozedCache = new Map<NavigationThreadSummary, boolean>();
   const inSnoozed = (thread: NavigationThreadSummary): boolean => {
     if (inSettled(thread)) return false;
@@ -1044,6 +1024,88 @@ function directoryThreadSections(
       return parentOf(thread);
     },
   };
+}
+
+function settledThreadResolver(parentThreadOf: (thread: NavigationThreadSummary) => NavigationThreadSummary | undefined) {
+  const depthLimit = 32;
+  const settledDistance = new Map<NavigationThreadSummary, number>();
+  return (thread: NavigationThreadSummary): boolean => {
+    const chain = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    let distance: number | undefined;
+    while (current && chain.size <= depthLimit && !chain.has(current)) {
+      distance = settledDistance.get(current);
+      if (distance !== undefined) break;
+      if (isSettledDirectoryRoot(current)) {
+        distance = 0;
+        settledDistance.set(current, distance);
+        break;
+      }
+      chain.add(current);
+      current = parentThreadOf(current);
+    }
+    // Exhausting the budget says nothing about the ancestors near the end
+    // of this walk. A later read of one of them has its own full budget.
+    if (distance === undefined && current && !chain.has(current)) return false;
+    distance ??= Infinity;
+    for (const visited of [...chain].reverse()) settledDistance.set(visited, ++distance);
+    return distance <= depthLimit;
+  };
+}
+
+/** The local trays Settle files away, independent of pages and project filters. */
+export function navigationSettledThreadResolver(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }) {
+  if (!index.threads.some((thread) => !thread.federation && isSettledDirectoryRoot(thread))) return () => false;
+  const candidates = buildParentCandidates(index);
+  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
+  const inSettled = settledThreadResolver((thread) => {
+    const parent = parentIdentity(thread, candidates);
+    return parent && !parent.ownerInstanceId ? local.get(identityKey(parent)) : undefined;
+  });
+  return (thread: NavigationThreadSummary) => !thread.federation && inSettled(thread);
+}
+
+/** In a partial listing a visible row can clear an old inherited placement
+ * only when the owner has observed its chain through the local tray root. */
+export function navigationLocalAncestryKnown(index: NavigationQueryIndex) {
+  const candidates = buildParentCandidates(index);
+  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
+  return (thread: NavigationThreadSummary): boolean => {
+    const seen = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    while (current && seen.size <= 32 && !seen.has(current)) {
+      seen.add(current);
+      const parent = parentIdentity(current, candidates);
+      if (!parent || parent.ownerInstanceId) return true;
+      current = local.get(identityKey(parent));
+    }
+    return false;
+  };
+}
+
+const settledThreadKeysByIndex = new WeakMap<NavigationQueryIndex, ReadonlySet<string>>();
+
+export function navigationSettledThreadKeys(index: NavigationQueryIndex): ReadonlySet<string> {
+  let keys = settledThreadKeysByIndex.get(index);
+  if (!keys) {
+    const inSettled = navigationSettledThreadResolver(index);
+    keys = new Set(index.threads.filter(inSettled).map((thread) => buildThreadIdentityKey(thread.source, thread.id)));
+    settledThreadKeysByIndex.set(index, keys);
+  }
+  return keys;
+}
+
+export function isExplicitSettledPrRequest(request: NavigationQueryRequest): boolean {
+  const { query } = request;
+  return request.readReason === "demand" && (query.kind === "exact" || query.kind === "children"
+    || query.kind === "directory" && query.settled === "only");
+}
+
+export function navigationDirectoriesWithActiveDemand(
+  directories: NavigationDirectorySummary[], settled: ReadonlySet<string>,
+): NavigationDirectorySummary[] {
+  return settled.size ? directories.filter((directory) =>
+    !directory.threadKeys.length || directory.threadKeys.some((key) => !settled.has(key))) : directories;
 }
 
 /** Collect detached settled and snoozed children and per-parent counts in one pass over a project. */
@@ -2303,7 +2365,7 @@ function buildThreadsByLegacyKey(index: NavigationQueryIndex): Map<string, Navig
   );
 }
 
-function buildParentCandidates(index: NavigationQueryIndex): Map<string, NavigationThreadSummary[]> {
+function buildParentCandidates(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }): Map<string, NavigationThreadSummary[]> {
   const parentCandidates = new Map<string, NavigationThreadSummary[]>();
   for (const thread of index.threads) {
     const ref = navigationIdentity(thread);

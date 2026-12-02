@@ -188,6 +188,20 @@ describe("PrPollingScheduler", () => {
     expect(polledNumbers(h.fetched).sort()).toEqual([1, 2, 3]);
   });
 
+  it("carries persisted watch authority with an asynchronous target list", async () => {
+    const watched = { ...target(2, []), durableWatch: true as const };
+    const applyResults = vi.fn(async () => []);
+    const h = harness({ listTargets: async () => [target(1), watched], applyResults });
+    await h.scheduler.tick();
+    expect(polledNumbers(h.fetched)).toEqual([1, 2]);
+    expect(applyResults).toHaveBeenCalledWith(
+      [expect.objectContaining({ number: 1 }), expect.objectContaining({ number: 2 })],
+      h.now, undefined, new Set([watched.prKey]),
+    );
+    expect(assignTier({ target: { ...watched, threadKeys: ["codex:active"] },
+      focusedThreadKeys: new Set(), lastChangedAt: 0, lastInteractionAt: 0, now: 2 * ICEBOX_AFTER_MS })).toBe("cold");
+  });
+
   it("batches disparate repos into a single request", async () => {
     const targets = [
       { ...target(1), pr: pr({ number: 1, url: "https://github.com/a/one/pull/1" }) },

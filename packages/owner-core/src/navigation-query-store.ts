@@ -18,6 +18,7 @@ import {
   projectRetainedAttention,
   navigationAttentionDelta,
   navigationQuerySnapshotToken,
+  navigationSettledThreadKeys,
   type NavigationEntrySources,
   type NavigationQueryIndex,
   type NavigationQueryMaterialization,
@@ -80,6 +81,8 @@ type NavigationQueryGeneration = {
   /** Membership and attachment presence, independent of read-time PR projection. */
   sourceRevision?: string;
   pullRequests?: Map<number, ReturnType<typeof projectNavigationPullRequests>>;
+  settledPrKeys?: ReadonlySet<string>;
+  prEligibilityVersion?: number;
   attentionRows?: NavigationAttentionPageRows;
   attentionRevision?: symbol;
 };
@@ -106,10 +109,16 @@ type AttentionView = {
 type CompleteAttentionProjection = Pick<NavigationQueryGeneration,
   "scopeKey" | "attentionViewId" | "lastAccessedAt" | "attentionRows" | "attentionRevision" | "projectionRequest" | "retainedBytes">;
 
+export type NavigationPrValidationScope = ReadonlySet<string> | "cached-only";
+
 export type NavigationPullRequestProjection = {
-  read: (threads: NavigationIdentity[]) => Promise<PrSummary[][]>;
-  verify: (batches: PrSummary[][]) => Promise<PrSummary[][]>;
+  read: (threads: NavigationIdentity[], settled?: NavigationPrValidationScope) => Promise<PrSummary[][]>;
+  verify: (batches: PrSummary[][], threads?: NavigationIdentity[], settled?: NavigationPrValidationScope) => Promise<PrSummary[][]>;
 };
+
+function sameSettledPrKeys(current: ReadonlySet<string> | undefined, next: ReadonlySet<string> | undefined): boolean {
+  return current === next || Boolean(current && next && current.size === next.size && [...current].every((key) => next.has(key)));
+}
 type PullRequestObservation = readonly [number, ReturnType<typeof projectNavigationPullRequests>];
 
 function pullRequestPositions(generation: NavigationQueryGeneration, start: number, count: number): number[] {
@@ -127,9 +136,12 @@ function pullRequestPositions(generation: NavigationQueryGeneration, start: numb
   return result;
 }
 
-async function readPullRequestPositions(generation: NavigationQueryGeneration, positions: number[], load: NavigationPullRequestProjection["read"]): Promise<PullRequestObservation[]> {
+async function readPullRequestPositions(generation: NavigationQueryGeneration, positions: number[], load: NavigationPullRequestProjection["read"],
+  currentEligibilityVersion: number): Promise<PullRequestObservation[]> {
   if (!positions.length) return [];
-  const results = await load(positions.map((position) => entryAt(generation, position)!.row.ref));
+  const refs = positions.map((position) => entryAt(generation, position)!.row.ref);
+  const scope = generation.prEligibilityVersion === currentEligibilityVersion ? generation.settledPrKeys : "cached-only";
+  const results = scope ? await load(refs, scope) : await load(refs);
   return positions.map((position, index) => [
     position,
     projectNavigationPullRequests(results[index], entryAt(generation, position)!.row.stackLeadPrKey),
@@ -515,6 +527,7 @@ function pageBase(params: {
 
 export class NavigationQueryStore {
   private readonly ownerEpoch = randomUUID();
+  private prEligibilityVersion = 0;
   private readonly attentionLifetimes = new Map<string, { closedAt?: number }>();
   private readonly generations = new Map<string, NavigationQueryGeneration>();
   private readonly currentGenerationByScopeAndQuery = new Map<string, string>();
@@ -592,15 +605,23 @@ export class NavigationQueryStore {
       // An index that does not say when its listing began is taken to have
       // begun with this read.
       const readStartedAt = currentNavigationObservation();
+      const prEligibilityVersion = this.prEligibilityVersion;
       let index = await params.loadIndex();
       const pullRequests = params.pullRequests;
+      const settled = pullRequests ? navigationSettledThreadKeys(index) : undefined;
+      const settledPrKeys = settled?.size ? settled : undefined;
       // Star Map filters and facets depend on PR state before selecting rows.
       // Give that resource a verified inventory for its own read.
       const needsPullRequestMembership = params.request.query.kind === "star-map";
       if (needsPullRequestMembership && pullRequests) {
         const attached = index.threads.filter((thread) => !thread.federation && thread.prs?.length);
         if (attached.length) {
-          const verified = await pullRequests.verify(attached.map((thread) => thread.prs!));
+          const batches = attached.map((thread) => thread.prs!);
+          const scope = this.prEligibilityVersion === prEligibilityVersion ? settledPrKeys : "cached-only";
+          const scoped = params.request.backend !== undefined && params.request.backend !== "all";
+          const verified = scope || scoped ? await pullRequests.verify(batches, attached.map((thread) => ({
+            backend: thread.source, threadId: thread.id,
+          })), scope) : await pullRequests.verify(batches);
           const byThread = new Map(attached.map((thread, i) => [thread, verified[i]!]));
           index = { ...index, threads: index.threads.map((thread) => byThread.has(thread)
             ? { ...thread, prs: byThread.get(thread) } : thread) };
@@ -680,7 +701,10 @@ export class NavigationQueryStore {
             viewerRowOwners,
             childRowDependencies,
             directoryGitProof,
-            retainedBytes,
+            retainedBytes: retainedBytes + (deferPullRequests && settledPrKeys
+              ? [...settledPrKeys].reduce((bytes, key) => bytes + 24 + Buffer.byteLength(key), 0) : 0),
+            settledPrKeys: deferPullRequests ? settledPrKeys : undefined,
+            prEligibilityVersion: deferPullRequests ? prEligibilityVersion : undefined,
             scopeKey: params.scopeKey,
             attentionViewId: params.request.attentionView?.id,
             snapshotToken,
@@ -688,7 +712,7 @@ export class NavigationQueryStore {
             attentionRows: attention?.rows,
             attentionRevision,
           };
-          if (retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+          if (generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
             throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
           }
           newCurrentKey = currentKey;
@@ -766,7 +790,7 @@ export class NavigationQueryStore {
     if (params.request.cursor && hasDeferredPullRequests(generation)) {
       if (!params.pullRequests) throw new NavigationQueryError("navigation_invalid_request", "Navigation cursor needs its owner's attachment projection.");
       const positions = pullRequestPositions(generation, offset, pageSize).filter((position) => !generation.pullRequests?.has(position));
-      projectedPullRequests = await readPullRequestPositions(generation, positions, params.pullRequests.read);
+      projectedPullRequests = await readPullRequestPositions(generation, positions, params.pullRequests.read, this.prEligibilityVersion);
       const retained = this.generations.get(generation.generation);
       if (!retained) {
         throw new NavigationQueryError("navigation_cursor_expired", "Navigation cursor expired during attachment projection; rebaseline around the visible anchor.");
@@ -836,7 +860,9 @@ export class NavigationQueryStore {
   }): Promise<{ reused?: NavigationQueryGeneration; projected: PullRequestObservation[] }> {
     const { current, generation, request, pageOffset, load } = params;
     const pagePositions = pullRequestPositions(generation, pageOffset, request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS);
-    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests) {
+    if (current?.sourceRevision === generation.sourceRevision && current?.pullRequests
+      && current.prEligibilityVersion === generation.prEligibilityVersion
+      && sameSettledPrKeys(current.settledPrKeys, generation.settledPrKeys)) {
       const range = request.retainedRange;
       const proof = range?.ownerEpoch === this.ownerEpoch && range.revision === current.completeRevision
         ? pullRequestPositions(generation, range.start, range.count)
@@ -847,14 +873,14 @@ export class NavigationQueryStore {
       // arbitrary retained range into permission to validate the inventory.
       if (proof && proof.length === current.pullRequests.size && proof.length <= NAVIGATION_QUERY_MAX_PAGE_ROWS
         && proof.every((position) => current.pullRequests!.has(position))) {
-        const fresh = await readPullRequestPositions(generation, proof, load);
+        const fresh = await readPullRequestPositions(generation, proof, load, this.prEligibilityVersion);
         if (this.generations.get(current.generation) === current
           && fresh.every(([position, prs]) => JSON.stringify(prs) === JSON.stringify(current.pullRequests!.get(position)))) {
           return { reused: current, projected: [] };
         }
       }
     }
-    return { projected: await readPullRequestPositions(generation, pagePositions, load) };
+    return { projected: await readPullRequestPositions(generation, pagePositions, load, this.prEligibilityVersion) };
   }
 
   /** Window teardown releases order lifetime; page expiry deliberately does not. */
@@ -1031,6 +1057,15 @@ export class NavigationQueryStore {
       view.listed.delete(key);
       view.pending.add(key);
       view.latestBoundary = observedAt;
+    }
+  }
+
+  /** Older cursors can serve stored rows; their checkout permission expired. */
+  observePrEligibilityEvent(event: AgentEvent): void {
+    if (event.federationTarget?.scope === "remote") return;
+    if (["thread/settled/updated", "thread/parent/set", "thread/parent/cleared", "thread/pin/added",
+      "thread/snooze/updated", "navigation/providerThreads/refreshed"].includes(event.notification.method)) {
+      this.prEligibilityVersion += 1;
     }
   }
 

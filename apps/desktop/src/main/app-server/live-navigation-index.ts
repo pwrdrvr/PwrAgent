@@ -5,7 +5,7 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSu
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -408,6 +408,11 @@ export class LiveNavigationIndex {
   attachments(ref: NavigationIdentity) {
     const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return position === undefined ? [] : this.snapshot?.threads[position]?.prs ?? [];
+  }
+
+  isThreadSettled(ref: NavigationIdentity): boolean {
+    if (ref.ownerInstanceId || !this.snapshot) return false;
+    return navigationSettledThreadKeys(this.snapshot).has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
   hasPublishedThread(ref: NavigationIdentity): boolean {
