@@ -245,6 +245,7 @@ type Harness = {
   refreshTargetVersion: ReturnType<typeof vi.fn>;
   restartCodex: ReturnType<typeof vi.fn>;
   calls: ReturnType<typeof fakeSpawn>["calls"];
+  probes: ReturnType<typeof fakeSpawn>["calls"];
   settled: () => Promise<CodexUserUpdateState>;
 };
 
@@ -252,6 +253,7 @@ function harness(params: {
   version?: string;
   versionAfter?: string;
   latest?: string;
+  brewVersion?: string | null;
   exitCode?: number;
   resolvedPath?: string;
   command?: string;
@@ -264,7 +266,13 @@ function harness(params: {
       managedByPwrAgent: false,
     } as CodexUpdateTarget | undefined,
   };
-  const { spawn, calls } = fakeSpawn({ code: params.exitCode ?? 0, output: "done\n" });
+  const { spawn: install, calls } = fakeSpawn({ code: params.exitCode ?? 0, output: "done\n" });
+  const brewVersion = params.brewVersion === undefined ? "0.173.0" : params.brewVersion;
+  const brewPackage = brewVersion ? [{ name: "codex", current_version: brewVersion, pinned: false }] : [];
+  const { spawn: probe, calls: probes } = fakeSpawn({
+    code: brewVersion ? 1 : 0,
+    output: JSON.stringify({ casks: brewPackage, formulae: brewPackage }),
+  });
   const refreshTargetVersion = vi.fn(async () => {
     if (target.current && params.versionAfter) {
       target.current = { ...target.current, version: params.versionAfter };
@@ -284,7 +292,7 @@ function harness(params: {
     resolveOnPath: NOT_ON_PATH,
     platform: "darwin",
     now: () => 5_000,
-    spawn,
+    spawn: (file, args, options) => (args[0] === "outdated" ? probe : install)(file, args, options),
     ...params.overrides,
   });
   service.subscribe((state) => states.push(state));
@@ -295,7 +303,7 @@ function harness(params: {
     });
     return service.snapshot();
   };
-  return { service, states, target, refreshTargetVersion, restartCodex, calls, settled };
+  return { service, states, target, refreshTargetVersion, restartCodex, calls, probes, settled };
 }
 
 async function readUntilOffered(service: CodexUserUpdateService): Promise<CodexUserUpdateState> {
@@ -305,8 +313,30 @@ async function readUntilOffered(service: CodexUserUpdateService): Promise<CodexU
 }
 
 describe("CodexUserUpdateService", () => {
+  // A Homebrew offer exists only when Homebrew reports a newer Codex.
+  it.each([
+    { installed: "0.172.0", npm: "0.173.0", brew: null, expected: undefined },
+    { installed: "0.171.0", npm: "0.173.0", brew: "0.172.0", expected: "0.172.0" },
+    { installed: "0.172.0", npm: "0.172.0", brew: "0.173.0", expected: "0.173.0" },
+  ])("uses Homebrew availability with installed=$installed, npm=$npm, brew=$brew",
+    async ({ installed, npm, brew, expected }) => {
+      const h = harness({ version: installed, latest: npm, brewVersion: brew });
+      try {
+        await h.service.readState();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect((await h.service.readState()).offer?.latestVersion).toBe(expected);
+        if (!expected) {
+          await expect(h.service.startUpdate()).rejects.toThrow(/cannot run an update/u);
+          expect(h.calls).toEqual([]);
+        }
+      } finally {
+        h.service.dispose();
+      }
+    });
+
   it("offers a runnable Homebrew update, runs it, verifies the new version, then restarts Codex", async () => {
-    const h = harness({ versionAfter: "0.173.0" });
+    const fetchLatestVersion = vi.fn(async () => "0.174.0");
+    const h = harness({ versionAfter: "0.173.0", overrides: { fetchLatestVersion } });
     expect((await readUntilOffered(h.service)).offer).toEqual({
       installedVersion: "0.172.0",
       latestVersion: "0.173.0",
@@ -323,11 +353,73 @@ describe("CodexUserUpdateService", () => {
       file: "/opt/homebrew/bin/brew",
       args: ["upgrade", "--cask", "codex"],
     })]);
+    expect(fetchLatestVersion).not.toHaveBeenCalled();
+    expect(h.probes[0]).toMatchObject({
+      file: "/opt/homebrew/bin/brew",
+      args: ["outdated", "--json=v2", "--cask", "codex"],
+    });
     expect(h.refreshTargetVersion).toHaveBeenCalledExactlyOnceWith("/opt/homebrew/bin/codex");
     expect(h.restartCodex).toHaveBeenCalledTimes(1);
     expect(h.states.map((state) => state.run?.phase).filter(Boolean)).toEqual(
       expect.arrayContaining(["updating", "verifying", "restarting", "succeeded"]),
     );
+  });
+
+  it("uses the same Homebrew formula and prefix for the check and upgrade", async () => {
+    const h = harness({
+      command: "/home/linuxbrew/.linuxbrew/bin/codex",
+      resolvedPath: "/home/linuxbrew/.linuxbrew/Cellar/codex/0.172.0/bin/codex",
+      versionAfter: "0.173.0",
+    });
+    try {
+      await readUntilOffered(h.service);
+      await h.service.startUpdate();
+      await h.settled();
+      const file = "/home/linuxbrew/.linuxbrew/bin/brew";
+      expect(h.probes[0]).toMatchObject({ file, args: ["outdated", "--json=v2", "--formula", "codex"] });
+      expect(h.calls[0]).toMatchObject({ file, args: ["upgrade", "--formula", "codex"] });
+    } finally {
+      h.service.dispose();
+    }
+  });
+
+  it("does not substitute another Homebrew when the owning prefix has no brew", async () => {
+    const h = harness({
+      overrides: {
+        isExecutable: async (file) => file === "/usr/local/bin/brew",
+        resolveOnPath: async () => "/usr/local/bin/brew",
+      },
+    });
+    try {
+      expect((await h.service.readState()).offer).toBeUndefined();
+      expect(h.probes).toEqual([]);
+    } finally {
+      h.service.dispose();
+    }
+  });
+
+  it("shares concurrent Homebrew checks and rechecks availability on click", async () => {
+    const available = fakeSpawn({
+      code: 1,
+      output: JSON.stringify({ casks: [{ name: "codex", current_version: "0.173.0" }] }),
+    });
+    const pinned = fakeSpawn({
+      code: 1,
+      output: JSON.stringify({ casks: [{ name: "codex", current_version: "0.173.0", pinned: true }] }),
+    });
+    const spawn = vi.fn<SpawnCodexUpdate>(available.spawn);
+    const h = harness({ overrides: { spawn } });
+    try {
+      const states = await Promise.all([h.service.readState(), h.service.readState()]);
+      expect(states.every((state) => state.offer?.latestVersion === "0.173.0")).toBe(true);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      spawn.mockImplementation(pinned.spawn);
+      await expect(h.service.startUpdate()).rejects.toThrow(/cannot run an update/u);
+      expect(h.service.snapshot()).toEqual({});
+      expect(spawn.mock.calls.map(([, args]) => args[0])).toEqual(["outdated", "outdated"]);
+    } finally {
+      h.service.dispose();
+    }
   });
 
   it.each([
@@ -703,7 +795,10 @@ describe("review regressions", () => {
     let now = 0;
     const answers: Array<string | undefined> = [undefined, "0.173.0", "0.174.0"];
     const fetchLatestVersion = vi.fn(async () => answers.shift());
-    const h = harness({ overrides: { fetchLatestVersion, now: () => now } });
+    const h = harness({
+      resolvedPath: "/opt/node/lib/node_modules/@openai/codex/bin/codex.js",
+      overrides: { fetchLatestVersion, now: () => now },
+    });
     await h.service.readState();
     await vi.advanceTimersByTimeAsync(0);
     // A deferred first answer schedules a retry in 15 minutes; a window reads at 12.

@@ -28,11 +28,11 @@ import { CodexUserUpdateService, type SpawnCodexUpdate } from "../codex-user-upd
  * - the background check never stops scheduling itself.
  */
 
-const BREW = "/opt/homebrew/bin/codex";
+const NPM = "/opt/node/bin/codex";
 const OTHER = "/usr/local/bin/codex";
 const VERSIONS = ["0.171.0", "0.172.0", "0.173.0", "0.174.0"] as const;
 type Version = (typeof VERSIONS)[number];
-type InstallKind = "homebrew" | "unknown" | "pwragent-openai";
+type InstallKind = "npm" | "unknown" | "pwragent-openai";
 
 type Command =
   | { kind: "read"; wait: boolean }
@@ -71,8 +71,8 @@ type Scenario = {
   initial: Version;
   /** The installer (or something it started) keeps running after SIGTERM. */
   ignoresTerm: boolean;
-  /** Homebrew's `brew` is where the Caskroom says it is. */
-  brewFound: boolean;
+  /** npm is executable in the prefix where Codex is installed. */
+  npmFound: boolean;
   /** The settings service answers `readTarget` only when a command says so,
    *  so a read that began before Codex changed can land after one that began
    *  later. Otherwise it answers at once. */
@@ -80,10 +80,10 @@ type Scenario = {
   commands: Command[];
 };
 const scenario: fc.Arbitrary<Scenario> = fc.record({
-  install: fc.constantFrom<InstallKind>("homebrew", "homebrew", "unknown", "pwragent-openai"),
+  install: fc.constantFrom<InstallKind>("npm", "npm", "unknown", "pwragent-openai"),
   initial: fc.constantFrom(...VERSIONS),
   ignoresTerm: fc.boolean(),
-  brewFound: fc.boolean(),
+  npmFound: fc.boolean(),
   targetReadsLag: fc.boolean(),
   commands: fc.array(command, { minLength: 1, maxLength: 30, size: "max" }),
 });
@@ -106,9 +106,9 @@ async function flush(): Promise<void> {
 
 type FakeChild = ChildProcess & { finished: boolean };
 
-async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag, commands }: Scenario): Promise<void> {
+async function replay({ install, initial, ignoresTerm, npmFound, targetReadsLag, commands }: Scenario): Promise<void> {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-  const initialCommand = install === "unknown" ? "/opt/tools/codex" : BREW;
+  const initialCommand = install === "unknown" ? "/opt/tools/codex" : NPM;
   let target: CodexUpdateTarget = {
     command: initialCommand,
     version: initial,
@@ -128,7 +128,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
   const failedProbes = new Set<number>();
   const published: CodexUserUpdateState[] = [];
 
-  const spawnedFor: Array<{ command: string; install: InstallKind; brewFound: boolean; behind: boolean }> = [];
+  const spawnedFor: Array<{ command: string; install: InstallKind; npmFound: boolean; behind: boolean }> = [];
   const spawn: SpawnCodexUpdate = () => {
     const child = new EventEmitter() as FakeChild;
     const stream = (): EventEmitter & { destroy: () => void } =>
@@ -153,7 +153,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
     spawnedFor.push({
       command: target.command,
       install,
-      brewFound,
+      npmFound,
       behind: lastAnswer !== undefined
         && (knownTarget !== target || below(target.version, lastAnswer)),
     });
@@ -177,7 +177,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
 
   const service = new CodexUserUpdateService({
     readTarget,
-    resolvePath: async (cmd) => (cmd === BREW ? `/opt/homebrew/Caskroom/codex/${target.version}/codex` : cmd),
+    resolvePath: async (cmd) => (cmd === NPM ? "/opt/node/lib/node_modules/@openai/codex/bin/codex.js" : cmd),
     resolveEnv: async () => ({}),
     fetchLatestVersion: () => new Promise<string | undefined>((resolve, reject) => {
       fetches.push(resolve);
@@ -196,7 +196,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
     restartCodex: async () => {
       restarts += 1;
     },
-    isExecutable: async () => brewFound,
+    isExecutable: async () => npmFound,
     resolveOnPath: async () => undefined,
     platform: "darwin",
     spawn,
@@ -209,15 +209,15 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
   let knownTarget: CodexUpdateTarget | undefined;
   let asks = 0;
   let newestAnswer = 0;
-  const internals = service as unknown as { recomputeOffer: () => Promise<boolean> };
+  const internals = service as unknown as { recomputeOffer: (options?: { checkNpm?: boolean }) => Promise<boolean> };
   const recompute = internals.recomputeOffer.bind(service);
-  internals.recomputeOffer = async () => {
+  internals.recomputeOffer = async (options) => {
     const asked = target;
     newestTargetAsked = asked;
     asks += 1;
     const ask = asks;
     try {
-      return await recompute();
+      return await recompute(options);
     } finally {
       if (ask > newestAnswer) {
         newestAnswer = ask;
@@ -270,8 +270,8 @@ async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag
     const state = service.snapshot();
     const run = state.run;
     // An installer starts only for a recognized install that is behind.
-    for (const { install, brewFound, behind } of spawnedFor) {
-      expect({ label, install, brewFound, behind }).toEqual({ label, install: "homebrew", brewFound: true, behind: true });
+    for (const { install, npmFound, behind } of spawnedFor) {
+      expect({ label, install, npmFound, behind }).toEqual({ label, install: "npm", npmFound: true, behind: true });
     }
     for (const { requested, updated } of verifiedCommands) {
       expect({ label, command: requested }).toEqual({ label, command: updated });
@@ -409,10 +409,10 @@ describe("Codex update service model", () => {
   // Waiting for the next offer left the run in verification after the probe failed.
   it("reports a failed version probe while the offer refresh is still waiting", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: true,
       commands: [
         { kind: "read", wait: true },
@@ -427,10 +427,10 @@ describe("Codex update service model", () => {
 
   it("reports a failed verification when the binary moved forward on disk", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: false,
       commands: [
         { kind: "read", wait: true },
@@ -445,10 +445,10 @@ describe("Codex update service model", () => {
   // changed outside PwrAgent, but only that window learned of it.
   it("tells every window when one window's read changes the offer", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.174.0",
       ignoresTerm: false,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: false,
       commands: [
         { kind: "read", wait: true },
@@ -463,10 +463,10 @@ describe("Codex update service model", () => {
   // `sh` the standalone installer starts) ran beside the next Update.
   it("stops a timed-out installer before Update can start another", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: true,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: false,
       commands: [
         { kind: "read", wait: true },
@@ -484,10 +484,10 @@ describe("Codex update service model", () => {
   // nothing, so every window kept offering the update that was gone.
   it("tells every window when an Update press finds nothing newer", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: false,
       commands: [
         { kind: "read", wait: false },
@@ -504,10 +504,10 @@ describe("Codex update service model", () => {
   // told no window.
   it("tells every window when an overlapping recompute clears the offer", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: false,
+      npmFound: false,
       targetReadsLag: true,
       commands: [
         { kind: "read", wait: false },
@@ -523,10 +523,10 @@ describe("Codex update service model", () => {
   // answer landed last and the owner offered an update from 0.171.
   it("keeps the offer for the newest Codex it asked about", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: false,
+      npmFound: false,
       targetReadsLag: true,
       commands: [
         { kind: "read", wait: false },
@@ -539,13 +539,13 @@ describe("Codex update service model", () => {
 
   // Found by this model: Update kept its own copy of the offer while it read
   // the target again. The background check landed meanwhile (Codex 0.173,
-  // the latest) and withdrew the offer, and Update ran `brew upgrade` anyway.
+  // the latest) and withdrew the offer, and Update ran `npm install` anyway.
   it("does not run an update the owner withdrew while it was starting", async () => {
     await replay({
-      install: "homebrew",
+      install: "npm",
       initial: "0.171.0",
       ignoresTerm: false,
-      brewFound: true,
+      npmFound: true,
       targetReadsLag: true,
       commands: [
         { kind: "read", wait: false },

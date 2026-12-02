@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseCodexVersionCore } from "@pwragent/shared/codex-version";
 import {
   CODEX_USER_UPDATE_ACTIVE_PHASES,
+  CODEX_RUNNABLE_UPDATE_INSTALLERS,
   deriveCodexUserUpdateOffer,
   type CodexUserUpdateOffer,
   type CodexUserUpdatePhase,
@@ -180,12 +181,17 @@ export async function resolveCodexUpdateInvocation(
     return { ...wrapWindowsShim(tool, words.slice(1), params.env), env };
   };
   switch (classification.installer) {
-    case "homebrew":
-      return await packageManager(
-        installRoot ? at(installRoot, "bin", "brew") : [],
-        "brew",
-        { HOMEBREW_NO_ENV_HINTS: "1", HOMEBREW_NO_COLOR: "1", NONINTERACTIVE: "1" },
-      );
+    case "homebrew": {
+      // A brew from another prefix would check and upgrade a different install.
+      if (!installRoot) return undefined;
+      const file = joinFor(platform, installRoot, "bin", "brew");
+      if (!await params.isExecutable(file)) return undefined;
+      return {
+        file,
+        args: ["upgrade", words.includes("--cask") ? "--cask" : "--formula", "codex"],
+        env: { HOMEBREW_NO_ENV_HINTS: "1", HOMEBREW_NO_COLOR: "1", NONINTERACTIVE: "1" },
+      };
+    }
     case "npm":
       // An npm from another Node would install into its own prefix and leave
       // this Codex where it is; the prefix pins the one PwrAgent launches.
@@ -328,6 +334,7 @@ export async function runCodexUpdateProcess(
     spawn?: SpawnCodexUpdate;
     timeoutMs?: number;
     platform?: NodeJS.Platform;
+    stdoutOnly?: boolean;
   },
 ): Promise<CodexUpdateProcessResult> {
   const platform = options.platform ?? process.platform;
@@ -390,7 +397,8 @@ export async function runCodexUpdateProcess(
       outputTail = appendOutputTail(outputTail, chunk.toString());
     };
     child.stdout?.on("data", collect);
-    child.stderr?.on("data", collect);
+    if (options.stdoutOnly) child.stderr?.resume();
+    else child.stderr?.on("data", collect);
     child.once("error", (error) => {
       outputTail = appendOutputTail(outputTail, `${error.message}\n`);
       finish({ exitCode: null, signal: null });
@@ -406,6 +414,19 @@ export async function runCodexUpdateProcess(
     });
     child.once("close", (exitCode, signal) => finish({ exitCode, signal }));
   });
+}
+
+function readHomebrewAvailableVersion(output: string, cask: boolean): string | undefined {
+  const body = JSON.parse(output) as { casks?: unknown; formulae?: unknown } | null;
+  const packages = cask ? body?.casks : body?.formulae;
+  if (!Array.isArray(packages)) return undefined;
+  const entry = packages[0] as { current_version?: unknown; name?: unknown; pinned?: unknown } | null | undefined;
+  if (!entry || entry.pinned || typeof entry.current_version !== "string"
+      || typeof entry.name !== "string" || entry.name.split("/").at(-1) !== "codex") {
+    return undefined;
+  }
+  // Homebrew can append a packaging revision or cask version components.
+  return /^(\d+\.\d+\.\d+)(?:$|[_,])/u.exec(entry.current_version)?.[1];
 }
 
 export type CodexUserUpdateServiceOptions = {
@@ -438,9 +459,15 @@ export class CodexUserUpdateService {
   private latestVersion?: string;
   private lastLatestAttemptAt?: number;
   private latestCheck?: Promise<void>;
+  private homebrewCheck?: {
+    key: string;
+    checkedAt: number;
+    version: Promise<string | undefined>;
+  };
   private offer?: CodexUserUpdateOffer;
   /** The Codex the offer describes. */
   private offerTarget?: CodexUpdateTarget;
+  private offerInvocation?: CodexUpdateInvocation;
   /** Recomputes started, and the newest whose answer is the offer. */
   private offerAsks = 0;
   private offerAnswered = 0;
@@ -510,21 +537,21 @@ export class CodexUserUpdateService {
       this.run = undefined;
       changed = true;
     }
-    this.ensureLatestCheck();
     // One window's read must not leave the others showing an old offer.
-    if (await this.recomputeOffer() || changed) this.publish();
+    if (await this.recomputeOffer({ checkNpm: true }) || changed) this.publish();
+    if (!this.latestCheck) this.scheduleRecheck();
     return this.snapshot();
   }
 
-  /** Starts a check unless one is running or one ran recently; returns whether it started. */
-  private ensureLatestCheck(): boolean {
+  /** Starts an npm check unless one is running or one ran recently. */
+  private ensureLatestCheck(): void {
     const now = this.now();
-    if (this.latestCheck) return false;
+    if (this.latestCheck) return;
     if (
       this.lastLatestAttemptAt !== undefined
       && now - this.lastLatestAttemptAt < CODEX_LATEST_RECHECK_INTERVAL_MS
     ) {
-      return false;
+      return;
     }
     this.lastLatestAttemptAt = now;
     this.latestCheck = (async () => {
@@ -542,21 +569,21 @@ export class CodexUserUpdateService {
       if (await this.recomputeOffer()) this.publish();
       this.scheduleRecheck();
     })();
-    return true;
   }
 
   private scheduleRecheck(): void {
     if (this.disposed || this.recheckTimer) return;
     // A deferred check (no cached answer yet) asks again sooner.
-    const delay = this.lastLatestAttemptAt === undefined
+    const delay = this.lastLatestAttemptAt === undefined && !this.homebrewCheck
       ? 15 * 60_000
       : CODEX_LATEST_RECHECK_INTERVAL_MS;
     this.recheckTimer = setTimeout(() => {
       this.recheckTimer = undefined;
       if (this.disposed) return;
-      // A window's read may have checked meanwhile. Keep the cadence going
-      // rather than let the background check stop for the session.
-      if (!this.ensureLatestCheck()) this.scheduleRecheck();
+      void this.recomputeOffer({ checkNpm: true }).then((changed) => {
+        if (changed) this.publish();
+        if (!this.latestCheck) this.scheduleRecheck();
+      });
     }, delay);
     this.recheckTimer.unref?.();
   }
@@ -587,8 +614,51 @@ export class CodexUserUpdateService {
     });
   }
 
+  private readHomebrewVersion(
+    target: CodexUpdateTarget,
+    invocation: CodexUpdateInvocation,
+    refresh: boolean,
+  ): Promise<string | undefined> {
+    const cask = invocation.args.includes("--cask");
+    const key = JSON.stringify([invocation.file, cask, target.command, target.version]);
+    const now = this.now();
+    const cached = this.homebrewCheck;
+    if (!refresh && cached?.key === key && now - cached.checkedAt < CODEX_LATEST_RECHECK_INTERVAL_MS) {
+      return cached.version;
+    }
+    const version = this.probeHomebrewVersion(invocation, cask).catch(() => undefined);
+    this.homebrewCheck = { key, checkedAt: now, version };
+    return version;
+  }
+
+  private async probeHomebrewVersion(
+    invocation: CodexUpdateInvocation,
+    cask: boolean,
+  ): Promise<string | undefined> {
+    const result = await runCodexUpdateProcess({
+      ...invocation,
+      args: ["outdated", "--json=v2", cask ? "--cask" : "--formula", "codex"],
+      env: {
+        ...invocation.env,
+        // Let brew refresh its API metadata without updating brew itself or its taps.
+        HOMEBREW_NO_AUTO_UPDATE: "1",
+        HOMEBREW_FORCE_API_AUTO_UPDATE: "1",
+        HOMEBREW_NO_ANALYTICS: "1",
+      },
+    }, {
+      env: await this.options.resolveEnv(),
+      ...(this.options.spawn ? { spawn: this.options.spawn } : {}),
+      platform: this.platform,
+      timeoutMs: 15_000,
+      stdoutOnly: true,
+    });
+    // With a named package, brew can exit 1 to signal that it found an update.
+    if (result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1)) return undefined;
+    return readHomebrewAvailableVersion(result.outputTail, cask);
+  }
+
   /** Returns whether the offer changed. */
-  private async recomputeOffer(): Promise<boolean> {
+  private async recomputeOffer(options: { checkNpm?: boolean; refreshHomebrew?: boolean } = {}): Promise<boolean> {
     // Recomputes overlap (window reads, the background check, Update). One
     // that asked about Codex before another must not land after it and
     // restore the offer for a Codex that has since changed.
@@ -596,35 +666,38 @@ export class CodexUserUpdateService {
     const ask = this.offerAsks;
     const target = await this.options.readTarget().catch(() => undefined);
     let next: CodexUserUpdateOffer | undefined;
-    if (target && this.latestVersion) {
+    let invocation: CodexUpdateInvocation | undefined;
+    if (target) {
       const classification = await this.classifyTarget(target);
-      // Only look for the tool when there is something to offer.
-      const quick = deriveCodexUserUpdateOffer({
+      let latest = this.latestVersion;
+      if (classification.installer === "homebrew") {
+        invocation = await this.resolveInvocation(target, classification).catch(() => undefined);
+        latest = invocation
+          ? await this.readHomebrewVersion(target, invocation, options.refreshHomebrew === true)
+          : undefined;
+      } else if (options.checkNpm) {
+        this.ensureLatestCheck();
+      }
+      next = deriveCodexUserUpdateOffer({
         installedVersion: target.version,
-        latestVersion: this.latestVersion,
+        latestVersion: latest,
         installer: classification.installer,
         ...(classification.upgradeCommand ? { upgradeCommand: classification.upgradeCommand } : {}),
-        runnable: false,
+        runnable: invocation !== undefined,
       });
-      next = quick && classification.upgradeCommand
-        ? deriveCodexUserUpdateOffer({
-          installedVersion: target.version,
-          latestVersion: this.latestVersion,
-          installer: classification.installer,
-          upgradeCommand: classification.upgradeCommand,
-          runnable: (await this.resolveInvocation(target, classification).catch(() => undefined)) !== undefined,
-        })
-        : quick;
+      if (next && !invocation && classification.upgradeCommand) {
+        invocation = await this.resolveInvocation(target, classification).catch(() => undefined);
+        next.canRunUpdate = invocation !== undefined && CODEX_RUNNABLE_UPDATE_INSTALLERS.has(next.installer);
+      }
     }
     if (ask < this.offerAnswered) return false;
     this.offerAnswered = ask;
     this.offerTarget = target;
+    this.offerInvocation = invocation;
     // Compare with the offer as it is now, not as it was before the awaits:
     // another window's read may have changed it meanwhile, and only a change
     // reported here reaches the windows that did not ask.
     const changed = JSON.stringify(next ?? null) !== JSON.stringify(this.offer ?? null);
-    // An unchanged offer keeps its object, so Update can tell whether a
-    // recompute changed it while Update was starting.
     if (changed) this.offer = next;
     return changed;
   }
@@ -663,23 +736,13 @@ export class CodexUserUpdateService {
     // Codex may have changed since the last read, say updated outside
     // PwrAgent. Every window learns the new offer, even when that refuses
     // this run; otherwise they keep offering an update that is gone.
-    if (await this.recomputeOffer()) this.publish();
+    if (await this.recomputeOffer({ refreshHomebrew: true })) this.publish();
     const offer = this.offer;
     // Run the Codex this offer describes, not whatever a second read returns.
     const target = this.offerTarget;
-    if (!offer?.canRunUpdate || !target) {
+    const invocation = this.offerInvocation;
+    if (!offer?.canRunUpdate || !target || !invocation) {
       throw new Error("PwrAgent cannot run an update for this Codex. Update it the way it was installed.");
-    }
-    const classification = await this.classifyTarget(target);
-    const invocation = await this.resolveInvocation(target, classification);
-    if (!invocation) {
-      throw new Error("PwrAgent could not find the tool that installed this Codex.");
-    }
-    // Another read may have landed while the tool resolved and withdrawn or
-    // changed the offer. The windows already show that one; don't run on
-    // this one.
-    if (this.offer !== offer || this.offerTarget?.command !== target.command) {
-      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
     }
     const startedAt = this.now();
     this.runCount += 1;
