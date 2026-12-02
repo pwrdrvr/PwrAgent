@@ -885,12 +885,23 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
         live.refreshRows(changed, true);
         publishSidebarEnrichment(registry, changed);
       }
-    }).finally(() => {
+    }).finally(async () => {
       clearTimeout(stall);
       read.pending = undefined;
       const requestedAgain = read.requestedAgain;
       read.requestedAgain = false;
-      if (requestedAgain && getDesktopOverlayStore() === overlay && (ownerSnapshotStale || !isCurrent())) publishSidebarEnrichment(registry);
+      if (!requestedAgain || getDesktopOverlayStore() !== overlay || (!ownerSnapshotStale && isCurrent())) return;
+      // A reader already requested the successor. Retry at the owner so a
+      // cancelled observation does not invalidate the viewer's pages.
+      const next = await live.read();
+      const state = sidebarStackReads.get(registry);
+      if (state?.overlay !== overlay || state.reads.get(backend) !== read || getDesktopOverlayStore() !== overlay
+        || read.pending || next.coverage?.state === "checking") return;
+      const nextVersion = navigationIndexVersion(registry, overlay, false);
+      if (read.epoch === epoch?.value && read.version === nextVersion && read.expiresAt > Date.now()) return;
+      // Reconciliation can serve a previous snapshot. Its normal publication
+      // will bring demand back when the new snapshot is ready.
+      refreshSidebarStacks(read, registry, next, live, backend, overlay, nextVersion, epoch);
     }).catch((error: unknown) => {
       if (!controller.signal.aborted || error !== controller.signal.reason) {
         navigationQueryLog.warn("sidebar stack refresh failed", { error: String(error) });
