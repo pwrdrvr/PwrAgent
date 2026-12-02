@@ -11,6 +11,7 @@ import { FORGE_KINDS, FORGE_PRODUCTS, forgeKindForRemoteHost, type ForgeKind } f
 import { isGithubEnterpriseLogin, MIN_GH_ENTERPRISE_DISCOVERY_MINOR } from "@pwragent/shared/github-enterprise-hosts";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-command";
+import { runSharedCommandDiscovery } from "../settings/command-discovery";
 import { CommandDiscoveryLifetime } from "../settings/command-discovery-lifetime";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { discoverGlabCommands } from "../settings/glab-discovery";
@@ -25,18 +26,28 @@ const SAAS_TOKEN_NAMES = ["GH_TOKEN", "GITHUB_TOKEN"] as const;
 type RunCli = (command: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<{ stdout: string; stderr: string }>;
 
 const defaultRunCli: RunCli = async (command, args, env, signal) => {
-  signal?.throwIfAborted();
-  const job = process.platform === "win32" ? wrapCommandInWindowsJob({
-    command, args, env, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
-  }) : undefined;
-  try {
-    return await runOwnedTextCommand({
-      jobName: "forge auth", launch: job ?? { command, args, env }, windowsJob: job,
-      signal, timeout: 15_000, maxBuffer: 1024 * 1024,
-    });
-  } finally {
-    job?.cleanup();
-  }
+  const result = await runSharedCommandDiscovery(async (sharedSignal) => {
+    const probeSignal = signal ? AbortSignal.any([signal, sharedSignal]) : sharedSignal;
+    probeSignal.throwIfAborted();
+    const job = process.platform === "win32" ? wrapCommandInWindowsJob({
+      command, args, env, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
+    }) : undefined;
+    try {
+      const output = await runOwnedTextCommand({
+        jobName: "forge auth", launch: job ?? { command, args, env }, windowsJob: job,
+        signal: probeSignal, timeout: 15_000, maxBuffer: 1024 * 1024,
+      });
+      probeSignal.throwIfAborted();
+      return output;
+    } catch (error) {
+      if (!(error instanceof OwnedCommandCleanupError)) probeSignal.throwIfAborted();
+      throw error;
+    } finally {
+      job?.cleanup();
+    }
+  });
+  if (!result) throw new DOMException("Command discovery is closed.", "AbortError");
+  return result;
 };
 
 /** Strip gh host and token env vars so subprocess calls never leak another host's token. */
@@ -294,7 +305,7 @@ export type ForgeHostRegistryDeps = {
  */
 export class ForgeHostRegistry {
   private readonly cache = new Map<ForgeKind, { at: number; snapshot: ForgeHostDiscoverySnapshot }>();
-  private readonly inFlight = new Map<ForgeKind, Promise<ForgeHostDiscoverySnapshot>>();
+  private readonly inFlight = new Map<ForgeKind, { force: boolean; promise: Promise<ForgeHostDiscoverySnapshot> }>();
   private readonly discoveryLifetime = new CommandDiscoveryLifetime(error => error instanceof OwnedCommandCleanupError);
   private readonly now: () => number;
   private readonly readSelection: (kind: ForgeKind) => ForgeHostSelectionConfig;
@@ -337,9 +348,7 @@ export class ForgeHostRegistry {
 
   /** Seed discovered hosts directly (useful in tests and startup hydration). */
   setDiscoveredHosts(kind: ForgeKind, hosts: DiscoveredForgeHost[], state: ForgeHostDiscoverySnapshot["state"] = "ready"): void {
-    const previous = this.hostSignature();
-    this.cache.set(kind, { at: this.now(), snapshot: { state, hosts } });
-    if (this.hostSignature() !== previous) this.onHostsChanged?.();
+    this.publishDiscovery(kind, { state, hosts });
   }
 
   async discover(kind: ForgeKind, options: { force?: boolean } = {}): Promise<ForgeHostDiscoverySnapshot> {
@@ -350,27 +359,23 @@ export class ForgeHostRegistry {
     if (!options.force && cached && this.now() - cached.at < DISCOVERY_CACHE_TTL_MS) {
       return cached.snapshot;
     }
-    if (!options.force) {
-      const pending = this.inFlight.get(kind);
-      if (pending) return pending;
-    }
-    const pending = this.discoveryLifetime.run(() => this.runDiscovery(kind, signal).then((snapshot) => {
+    const pending = this.inFlight.get(kind);
+    // An explicit recheck supersedes an ordinary scan. Concurrent rechecks
+    // share its result, and shutdown still joins the superseded scan.
+    if (pending && (!options.force || pending.force)) return pending.promise;
+    const promise = this.discoveryLifetime.run(() => this.runDiscovery(kind, signal).then((snapshot) => {
       if (signal.aborted) return unavailable;
-      // A forced recheck can replace an ordinary probe while it is running.
-      // The superseded probe still belongs to the shutdown drain.
-      if (this.inFlight.get(kind) !== pending) return this.cache.get(kind)?.snapshot ?? snapshot;
-      const previous = this.onHostsChanged && this.hostSignature();
-      this.cache.set(kind, { at: this.now(), snapshot });
-      if (this.onHostsChanged && this.hostSignature() !== previous) this.onHostsChanged();
+      if (this.inFlight.get(kind)?.promise !== promise) return this.cache.get(kind)?.snapshot ?? snapshot;
+      this.publishDiscovery(kind, snapshot);
       return snapshot;
     }, (error: unknown) => {
       if (!signal.aborted || error instanceof OwnedCommandCleanupError) throw error;
       return unavailable;
     }).finally(() => {
-      if (this.inFlight.get(kind) === pending) this.inFlight.delete(kind);
+      if (this.inFlight.get(kind)?.promise === promise) this.inFlight.delete(kind);
     }), unavailable);
-    this.inFlight.set(kind, pending);
-    return pending;
+    this.inFlight.set(kind, { force: options.force === true, promise });
+    return promise;
   }
 
   close(): Promise<void> {
@@ -444,10 +449,14 @@ export class ForgeHostRegistry {
     this.inFlight.clear();
   }
 
-  private hostSignature(): string {
-    return FORGE_KINDS.map((kind) =>
-      `${kind}:${this.getDiscoveredHosts(kind).map((entry) => entry.host).sort().join(",")}`,
-    ).join("|");
+  private publishDiscovery(kind: ForgeKind, snapshot: ForgeHostDiscoverySnapshot): void {
+    const previous = this.onHostsChanged && this.hostSignature(kind);
+    this.cache.set(kind, { at: this.now(), snapshot });
+    if (this.onHostsChanged && this.hostSignature(kind) !== previous) this.onHostsChanged();
+  }
+
+  private hostSignature(kind: ForgeKind): string {
+    return this.getDiscoveredHosts(kind).map((entry) => entry.host).sort().join(",");
   }
 }
 
