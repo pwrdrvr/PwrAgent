@@ -51,7 +51,7 @@ export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: numb
  * Gives readers to a waiting follow-up if this scan was overtaken. A stage
  * that observes its abort signal can opt into hand-off while it is running.
  */
-export type NavigationIndexCheckpoint = (handoffWhileRunning?: "handoff-while-running") => void;
+export type NavigationIndexCheckpoint = (canHandOffWhileRunning?: () => boolean) => void;
 type Load = (signal: AbortSignal, checkpoint: NavigationIndexCheckpoint, previous: () => NavigationQueryIndex | undefined,
   limitReuseTo: (key: string, index: NavigationQueryIndex) => void, display: ArchiveDisplayDemand) => Promise<NavigationQueryIndex>;
 type Member = { pending: Pending; display?: ArchiveDisplayDemand };
@@ -67,7 +67,7 @@ type Pending = {
   stale: boolean;
   /** It took readers from an overtaken scan, so it finishes no matter what. */
   inherited: boolean;
-  handoffWhileRunning?: boolean;
+  canHandOffWhileRunning?: () => boolean;
   started: boolean;
   load: Load;
   promise: Promise<NavigationQueryIndex>;
@@ -210,12 +210,12 @@ export class NavigationIndexReadPool {
     if (!owned.projection) this.physical.add(owned);
     const settle = owned.settle!;
     owned.settle = undefined;
-    const checkpoint: NavigationIndexCheckpoint = (handoffWhileRunning) => {
+    const checkpoint: NavigationIndexCheckpoint = (canHandOffWhileRunning) => {
       if (owned.stale && !owned.inherited && slot.next?.members.size) {
         listingDiagnostics.record(stage, "overtaken");
         throw new HandOff();
       }
-      if (handoffWhileRunning) owned.handoffWhileRunning = true;
+      owned.canHandOffWhileRunning = canHandOffWhileRunning;
     };
     const stage = owned.projection ? "viewer-index" : "index";
     const previous = () => {
@@ -326,7 +326,7 @@ export class NavigationIndexReadPool {
     display?.bind(owned.display.request);
     const member: Member = { pending: owned, display };
     owned.members.add(member);
-    if (owned === ownedSlot.next && current?.handoffWhileRunning && !current.inherited && !current.controller.signal.aborted) {
+    if (owned === ownedSlot.next && current && !current.inherited && !current.controller.signal.aborted && current.canHandOffWhileRunning?.()) {
       listingDiagnostics.record(stage, "overtaken");
       current.controller.abort(new HandOff());
     }

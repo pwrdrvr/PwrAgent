@@ -25,6 +25,7 @@ import { SharedPrMetadataRead } from "../pr-status/pr-metadata-process";
 import * as gitExecutable from "../app-server/git-executable";
 import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
+import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { GitUserRefreshBudget } from "../git-info/read-cache";
@@ -1321,6 +1322,42 @@ describe("desktop sidebar background stack Git reuse", () => {
     }
   });
 
+  it.each(["search", "remote-window"] as const)("keeps search and display results distinct when %s arrives first", async (first) => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const pool = new NavigationQueryPool();
+    const store = new NavigationQueryStore();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = (consumer: "search" | "remote-window") => {
+      const query = { kind: "lens", lens: "inbox" } as const;
+      const request = { protocol: 2 as const, query, consumer };
+      return pool.read({ consumerId: consumer, scopeKey: "federation:peer", request, load: async ({ signal }) => {
+        if (consumer === first) {
+          entered.resolve();
+          await release.promise;
+        }
+        return store.readPage({ request, scopeKey: "federation:peer", loadIndex: () => loadLocalNavigationQueryIndex({
+          registry: fixture.registry, callerReason: "federation-navigation-query", signal,
+          includeStacks: navigationQueryShowsStacks(query, consumer),
+        }) });
+      } });
+    };
+    try {
+      const initial = read(first);
+      await entered.promise;
+      const second = read(first === "search" ? "remote-window" : "search");
+      release.resolve();
+      const pages = await Promise.all([initial, second]);
+      const memberships = pages.map((page) => page.entries.find(({ row }) => row.id === "bound-parent")?.row.stackMemberships?.length ?? 0);
+      expect(memberships).toEqual(first === "search" ? [0, 1] : [1, 0]);
+    } finally {
+      release.resolve();
+      pool.release("search");
+      pool.release("remote-window");
+      await fixture.cleanup();
+    }
+  });
+
   it("hands an overtaken owner stack projection to the waiting read before starting checkout Git", async () => {
     const fixture = await createRealGitSidebarFixture(1);
     const entered = Promise.withResolvers<AbortSignal>();
@@ -1352,6 +1389,39 @@ describe("desktop sidebar background stack Git reuse", () => {
       });
       expect(old.stacks).toEqual(current.stacks);
       expect(countLaunches(fixture.launches).stackCheckout).toBe(2);
+    } finally {
+      release.resolve();
+      await fixture.cleanup();
+    }
+  });
+
+  it("reuses a clone status sample when a successor arrives after Git starts", async () => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const sampled = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const run = gitExecutable.runGitCommand;
+    let held = 0;
+    vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (...args) => {
+      const result = await run(...args);
+      if (held < 2 && args[2]?.purpose === "stack-status" && ["worktree", "for-each-ref"].includes(args[1][0]!)) {
+        held++;
+        if (held === 2) sampled.resolve();
+        await release.promise;
+      }
+      return result;
+    });
+    try {
+      const initial = fixture.readOwnerIndex();
+      await sampled.promise;
+      fixture.setParentTitle("New owner title");
+      fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "New owner title" });
+      const successor = fixture.readOwnerIndex();
+      release.resolve();
+      const [first, current] = await Promise.all([initial, successor]);
+      expect(first.stacks).toHaveLength(1);
+      expect(current.stacks?.[0]?.layers[0]?.thread?.title).toBe("New owner title");
+      const launches = countLaunches(fixture.launches).byArgv;
+      expect([launches.get("stack-status:worktree"), launches.get("stack-status:for-each-ref")]).toEqual([1, 1]);
     } finally {
       release.resolve();
       await fixture.cleanup();

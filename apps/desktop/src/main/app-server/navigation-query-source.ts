@@ -6,7 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildPullRequestStatusKey, buildThreadIdentityKey, isThreadLinkNavigationQuery, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
@@ -34,6 +34,7 @@ import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bi
 import { readMessagingBindingsRevision } from "../messaging/named-messaging-bindings";
 import { attachNavigationPrCiWatchMarks } from "./navigation-pr-watch-marks";
 import { NAVIGATION_RETAINED_BYTE_BUDGET, NavigationIndexReadPool, type NavigationIndexCheckpoint } from "./navigation-index-read-pool";
+export { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { resolveNavigationWorktreeProjects } from "./navigation-worktree-projects";
 import {
@@ -492,17 +493,6 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   return canonical.filter((pr) => admitted.has(checkoutBinding(pr)));
 }
 
-export function navigationQueryShowsStacks(
-  query: NavigationQueryRequest["query"],
-  consumer?: NavigationQueryRequest["consumer"],
-): boolean {
-  // Search and the jump palette use these rows to locate a thread. Its
-  // destination reads stack membership through the navigation display path.
-  if (consumer === "search" || consumer === "mentions" || isThreadLinkNavigationQuery({ query, consumer })) return false;
-  return query.kind === "lens" || query.kind === "directory" || query.kind === "children"
-    || query.kind === "exact" || query.kind === "search" || query.kind === "star-map";
-}
-
 export function isSidebarDisplayQuery(request: NavigationQueryRequest): boolean {
   return request.consumer === "main-sidebar" && request.query.kind !== "group-members" && request.query.kind !== "star-map";
 }
@@ -722,9 +712,9 @@ async function readNavigationQueryIndex(
       const priority = params.callerReason === "selected-stack-detail"
         ? PR_METADATA_PRIORITY.selected
         : PR_METADATA_PRIORITY.background;
-      if (priority === PR_METADATA_PRIORITY.background) checkpoint("handoff-while-running");
       const { index: projected, prScope } = await projectNavigationIndexStacks(
         local, registry, sourceVersion, priority, signal, previous, params.stackDetailRef,
+        priority === PR_METADATA_PRIORITY.background ? checkpoint : undefined,
       );
       signal.throwIfAborted();
       stackPrScope = prScope;
@@ -1116,7 +1106,10 @@ type NavigationStackProjection = {
   projection: Pick<NavigationQueryIndex, "threads" | "stacks"> | undefined;
   prScope: StackPrRelevanceScope | undefined;
 };
-const activeStackReads = new Map<string, SharedPrMetadataRead<NavigationStackProjection>>();
+const activeStackReads = new Map<string, {
+  work: SharedPrMetadataRead<NavigationStackProjection>;
+  canHandOff: () => boolean;
+}>();
 
 async function projectNavigationIndexStacks(
   local: NavigationQueryIndex,
@@ -1126,6 +1119,7 @@ async function projectNavigationIndexStacks(
   signal: AbortSignal,
   previous: () => NavigationQueryIndex | undefined,
   detailRef?: NavigationIdentity,
+  checkpoint?: NavigationIndexCheckpoint,
 ): Promise<{ index: NavigationQueryIndex; prScope: StackPrRelevanceScope | undefined }> {
   const nativeRows = navigationQuerySnapshotSharedThreads(local);
   const pins = nativeRows && local.threads !== nativeRows ? local.threads.slice(nativeRows.length) : [];
@@ -1134,10 +1128,13 @@ async function projectNavigationIndexStacks(
   // pins advances the source version while projecting this read.
   const share = priority === PR_METADATA_PRIORITY.background
     && Boolean(nativeRows && observedAt !== undefined && pins.every((thread) => thread.federation));
+  let checkoutStarted = false;
+  if (!share) checkpoint?.(() => !checkoutStarted);
   const { projection, prScope } = share
-    ? await readActiveNavigationStacks(nativeRows!, observedAt!, registry, version, priority, signal)
+    ? await readActiveNavigationStacks(nativeRows!, observedAt!, registry, version, priority, signal, checkpoint)
     : await projectNavigationStacks(local.threads, registry, priority, signal,
-      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation", undefined, detailRef);
+      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation", undefined, detailRef,
+      () => { checkoutStarted = true; });
   if (!projection) return { index: local, prScope };
   return {
     index: createNavigationQuerySnapshot({
@@ -1156,21 +1153,29 @@ async function readActiveNavigationStacks(
   version: string,
   priority: number,
   signal: AbortSignal,
+  checkpoint?: NavigationIndexCheckpoint,
 ): Promise<NavigationStackProjection> {
   signal.throwIfAborted();
   const key = JSON.stringify([sourceId(nativeRows), observedAt, version]);
   const existing = activeStackReads.get(key);
-  if (existing && !existing.signal.aborted) return await existing.read({ signal });
+  if (existing && !existing.work.signal.aborted) {
+    checkpoint?.(existing.canHandOff);
+    return await existing.work.read({ signal });
+  }
+  let checkoutStarted = false;
+  const canHandOff = () => !checkoutStarted;
+  checkpoint?.(canHandOff);
   // Only a running verification is shared. A later consumer must verify
   // Git before starting a new lease, even on identical native membership.
   const release = () => {
-    if (activeStackReads.get(key) === read) activeStackReads.delete(key);
+    if (activeStackReads.get(key)?.work === read) activeStackReads.delete(key);
     unsubscribe?.();
     unsubscribe = undefined;
   };
   const read = new SharedPrMetadataRead(async (demand) => {
     try {
-      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!, "owner-navigation");
+      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!, "owner-navigation", undefined, undefined,
+        () => { checkoutStarted = true; });
     } finally {
       release();
     }
@@ -1179,7 +1184,7 @@ async function readActiveNavigationStacks(
     if (stackIndexEventInvalidates(event.notification)) release();
   });
   read.signal.addEventListener("abort", release, { once: true });
-  activeStackReads.set(key, read);
+  activeStackReads.set(key, { work: read, canHandOff });
   return await read.read({ signal });
 }
 
@@ -1191,6 +1196,7 @@ async function projectNavigationStacks(
   source: StackCheckoutSource,
   sidebar?: { backend: AppServerBackendScope; checkGitDemand: () => void; checkoutWaitChanged: (waiting: boolean) => void },
   detailRef?: NavigationIdentity,
+  onCheckoutStart?: () => void,
 ): Promise<NavigationStackProjection> {
   const prKeys = new Set<string>();
   const repositories = new Set<string>();
@@ -1230,6 +1236,9 @@ async function projectNavigationStacks(
   const validated = new Map<string, readonly PrSummary[]>(rows.map((row) => [
     buildThreadIdentityKey(row.source, row.id), row.prs,
   ]));
+  // The successor can reuse witnessed Git results even if the row changed.
+  // Keep this read alive once StackReader can start producing that evidence.
+  onCheckoutStart?.();
   const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
     new StackReadObservation({ ...demand, checkGitDemand: sidebar?.checkGitDemand, checkoutWaitChanged: sidebar?.checkoutWaitChanged },

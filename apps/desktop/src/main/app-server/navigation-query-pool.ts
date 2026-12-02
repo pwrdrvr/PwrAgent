@@ -17,6 +17,7 @@ import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remo
 import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
+import { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 
 const MAX_QUERIES = 8;
 const MAX_EXACT_RESOURCES = 32;
@@ -134,12 +135,13 @@ export class NavigationQueryPool {
       consumer: params.request.consumer,
       threadLinkAdmission: admission,
       ownerKey: ownerKey(params.request.federationTarget),
-      // Mention reads omit stack projection. Opening a remote card must also
-      // reach the peer as demand even if a passive RPC is already in flight.
+      // Only share a page with requests for the same stack projection. A
+      // remote card must also reach the peer as demand beside a passive RPC.
       key: JSON.stringify(["query", params.scopeKey ?? "renderer", params.request.federationTarget ?? { scope: "local" },
         admission === "outbound-demand",
         isExplicitSettledPrRequest(params.request),
-        params.request.consumer === "mentions", params.request.query.kind === "group-members" && params.request.readReason === "pins",
+        navigationQueryShowsStacks(params.request.query, params.request.consumer),
+        params.request.query.kind === "group-members" && params.request.readReason === "pins",
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
         params.request.completeBaselineRevision ?? null, params.request.retainedRange ?? null, params.request.pageSize ?? 100]),
