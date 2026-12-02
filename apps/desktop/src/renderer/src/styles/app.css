@@ -344,9 +344,10 @@
      subordinate hierarchy survives every notch. */
   --transcript-text-size: 14px;
 
-  /* Label size for a `.button` nothing else sizes. Settings, dialogs, toasts,
-     and toolbars already set 12px on their own buttons; this makes it the
-     default instead of the browser's 16px. Not user-adjustable. */
+  /* Label size for a `.button` nothing else sizes. Most component buttons
+     (toolbars, toasts, Settings rows) already set 12px themselves; this makes
+     it the default for the rest, such as dialog actions, instead of the
+     browser's 16px. Not user-adjustable. */
   --control-text-size: 12px;
   /* Theme picker swatches (GeneralSettings): each color theme's canvas,
      sidebar, accent, and primary text, readable while any other theme

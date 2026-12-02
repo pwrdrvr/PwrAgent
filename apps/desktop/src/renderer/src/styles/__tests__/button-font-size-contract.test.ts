@@ -85,9 +85,16 @@ function specificity(selector: string): [number, number, number] {
     total[2] += heaviest[2];
     return " ";
   });
+  // Drop attribute selectors and pseudo-elements before counting names, so a
+  // word in `[aria-label="Close dialog"]` is not a type and `::before` is not
+  // a pseudo-class.
+  const attributes = rest.match(/\[[^\]]*\]/g)?.length ?? 0;
+  rest = rest.replace(/\[[^\]]*\]/g, "");
+  const pseudoElements = rest.match(/::[\w-]+/g)?.length ?? 0;
+  rest = rest.replace(/::[\w-]+/g, "");
   total[0] += rest.match(/#[\w-]+/g)?.length ?? 0;
-  total[1] += rest.match(/\.[\w-]+|\[[^\]]*\]|:(?!:)[\w-]+/g)?.length ?? 0;
-  total[2] += rest.match(/(?:^|[\s>+~])[a-z][\w-]*/gi)?.length ?? 0;
+  total[1] += attributes + (rest.match(/\.[\w-]+|:[\w-]+/g)?.length ?? 0);
+  total[2] += pseudoElements + (rest.match(/(?:^|[\s>+~])[a-z][\w-]*/gi)?.length ?? 0);
   return total;
 }
 
@@ -105,8 +112,13 @@ function canMatch(compound: string, element: Target): boolean {
     const [whole, name, inner] = match;
     const args = splitTopLevel(inner!, /,/);
     if (name === "is" || name === "where") {
-      const simple = args.filter((argument) => compounds(argument).length === 1);
-      if (!simple.some((argument) => canMatch(argument, element))) return false;
+      // A complex argument (`:is(body > .button)`) must fit the chain above.
+      const fits = args.some((argument) =>
+        compounds(argument).length === 1
+          ? canMatch(argument, element)
+          : matchesUnderBody(argument, element),
+      );
+      if (!fits) return false;
     } else if (name === "not") {
       // `:not(.a)` rules the element out only when the argument is certain to
       // match: a bare type or class list, no state.
@@ -217,9 +229,11 @@ function rootTokens(): Map<string, string> {
   return tokens;
 }
 
+const ROOT_TOKENS = rootTokens();
+
 /** The size a bare button resolves to, following `inherit` up to `body`. */
 function resolvedSize(element: Target): string {
-  const tokens = rootTokens();
+  const tokens = ROOT_TOKENS;
   let chain = [...ROOT_CHAIN, element];
   for (;;) {
     const current = chain.at(-1)!;
@@ -287,16 +301,22 @@ describe("bare .button font size", () => {
     },
   );
 
-  it("keeps the default below every rule that sizes a button with a class", () => {
+  it("keeps the default below every rule that sizes a button", () => {
     const fallback = defaultRule();
     // A class-bearing rule anywhere in the file must outrank the default, so
     // `.review-status__button` defined above it still wins. At `.button`'s
     // own (0,1,0) the default would beat every earlier one-class rule.
     expect(fallback.specificity).toEqual([0, 0, 1]);
+    // A rule that sizes a button without a class outside `:where()`
+    // (`:where(.toolbar) button`) ties the default and loses if it sits
+    // above it. Only the `button { font: inherit }` reset may lose to it.
     const outranked = FONT_SIZE_DECLARATIONS
-      .filter((declaration) =>
-        /[.[]/.test(compounds(declaration.selector).at(-1)!.replace(/:where\([^)]*\)/g, "")),
-      )
+      .filter((declaration) => declaration !== fallback)
+      .filter((declaration) => !/^(?:inherit|unset)$/i.test(declaration.value))
+      .filter((declaration) => {
+        const subject = compounds(declaration.selector).at(-1)!;
+        return BARE_BUTTONS.some((element) => canMatch(subject, element));
+      })
       .filter((declaration) => {
         const ranked = compare(declaration.specificity, fallback.specificity);
         return ranked < 0 || (ranked === 0 && declaration.order < fallback.order);
