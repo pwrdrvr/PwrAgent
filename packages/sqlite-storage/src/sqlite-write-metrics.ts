@@ -50,7 +50,7 @@ const TABLE_NAME =
 
 // The physical sampler also observes statement forms that don't participate
 // in the legacy logical budgets. Strip leading comments for this purpose only.
-const SQL_PREFIX = /^(?:\s|;|--[^\r\n]*(?:\r?\n|\r|$)|\/\*[\s\S]*?\*\/)*/;
+const SQL_PREFIX = /^(?:\s|;|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/;
 const WITH_STATEMENT = /^WITH\b/i;
 const PRAGMA_STATEMENT = /^PRAGMA\b/i;
 const TRANSACTION_END = /^(?:COMMIT|END|RELEASE|ROLLBACK)\b/i;
@@ -147,7 +147,11 @@ class SqliteWriteMetricsCollector {
  */
 let collector: SqliteWriteMetricsCollector | undefined;
 const attached = new WeakSet<BetterSqlite3.Database>();
-const sampledFiles = new Map<string, { sampler: SqliteWalSampler; connections: number }>();
+const sampledFiles = new Map<string, {
+  sampler: SqliteWalSampler;
+  connections: number;
+  pendingMultiple: boolean;
+}>();
 
 function attachWalSampler(
   db: BetterSqlite3.Database,
@@ -167,7 +171,11 @@ function attachWalSampler(
   }
 
   const walPath = `${path.resolve(dbPath)}-wal`;
-  const file = sampledFiles.get(walPath) ?? { sampler: new SqliteWalSampler(walPath), connections: 0 };
+  const file = sampledFiles.get(walPath) ?? {
+    sampler: new SqliteWalSampler(walPath),
+    connections: 0,
+    pendingMultiple: false,
+  };
   sampledFiles.set(walPath, file);
   file.connections++;
   let baselined = false;
@@ -177,9 +185,11 @@ function attachWalSampler(
       if (!status || status.busy !== 0) throw new Error("SQLite WAL end mark unavailable");
       active.recordWal(file.sampler.observe(status.log, baselined ? mode : "baseline"));
       baselined = true;
+      if (mode !== "baseline") file.pendingMultiple = false;
     } catch {
       // Profiling must never alter the SQL result or surface its own errors.
       active.recordWalSampleError();
+      if (mode !== "baseline") file.pendingMultiple = true;
     }
   };
   sample("baseline");
@@ -193,7 +203,11 @@ function attachWalSampler(
   }) as typeof db.close;
 
   return (mode = "single") => {
-    if (db.open && !db.inTransaction) sample(mode);
+    if (!db.open) return;
+    // A batch can commit writes before leaving a transaction open. Keep
+    // scanning for multiple commit markers until this WAL is sampled.
+    if (mode === "multiple") file.pendingMultiple = true;
+    if (!db.inTransaction) sample(file.pendingMultiple ? "multiple" : "single");
   };
 }
 

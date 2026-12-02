@@ -200,6 +200,45 @@ it("counts raw SQL, RETURNING and incremental vacuum against the WAL oracle", as
   }
 });
 
+it.each([
+  { settlement: "COMMIT", walCommits: 3 },
+  { settlement: "ROLLBACK", walCommits: 2 },
+])("counts pending exec commits after a prepared $settlement", async ({ settlement, walCommits }) => {
+  const { db, walPath, close } = openFixture();
+  try {
+    const before = readWal(walPath);
+    const end = db.prepare(settlement);
+    const { writes } = await measureSqliteWrites(() => {
+      db.exec("INSERT INTO entries VALUES (1, NULL); INSERT INTO entries VALUES (2, NULL); "
+        + "BEGIN; INSERT INTO entries VALUES (3, NULL);");
+      expect(db.inTransaction).toBe(true);
+      end.run();
+    });
+    const after = readWal(walPath);
+    expect(after.commits - before.commits).toBe(walCommits);
+    expect(writes).toMatchObject({
+      walCommits, walFrames: after.frames - before.frames, walBytes: after.bytes - before.bytes,
+      walSampleErrors: 0,
+    });
+  } finally {
+    close();
+  }
+});
+
+it("treats a bare carriage return as part of a SQLite line comment", async () => {
+  const { db, close } = openFixture();
+  try {
+    const insert = db.prepare("-- fixture\rstill a comment\nINSERT INTO entries VALUES (1, NULL)");
+    const select = db.prepare("-- fixture\rUPDATE entries\r\nSELECT id FROM entries");
+    const inserted = await measureSqliteWrites(() => insert.run());
+    const selected = await measureSqliteWrites(() => select.get());
+    expect(selected.result).toEqual({ id: 1 });
+    expect([inserted.writes.preparedDmlAttempts, selected.writes.preparedDmlAttempts]).toEqual([1, 0]);
+  } finally {
+    close();
+  }
+});
+
 it("leaves the real profile storage methods untouched with metrics disabled", async () => {
   const directory = mkdtempSync(path.join(tmpdir(), "pwragent-wal-disabled-"));
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "0");
