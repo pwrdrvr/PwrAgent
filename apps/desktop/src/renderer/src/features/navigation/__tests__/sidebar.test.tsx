@@ -6882,7 +6882,7 @@ describe("Sidebar", () => {
       await chooseFromMenu(roots[index]!.title, "Archive Thread", busy(state));
       expect(archivedIds()).toEqual(busy(state) ? [] : [roots[index]!.id]);
     }
-    for (const [index, [, state]] of work.entries()) {
+    for (const index of work.keys()) {
       onArchiveThread.mockClear();
       const target = row(roots[index]!.title);
       target.focus();
@@ -6891,8 +6891,10 @@ describe("Sidebar", () => {
           bubbles: true, cancelable: true, key: "Backspace", code: "Backspace", ctrlKey: true, shiftKey: true,
         }));
       });
+      // A busy thread alone still goes to the archive, whose refusal tells
+      // the operator why nothing happened; the shortcut is never silent.
       expect({ title: roots[index]!.title, archived: archivedIds() })
-        .toEqual({ title: roots[index]!.title, archived: busy(state) ? [] : [roots[index]!.id] });
+        .toEqual({ title: roots[index]!.title, archived: [roots[index]!.id] });
     }
 
     onArchiveThread.mockClear();

@@ -1434,12 +1434,28 @@ export type ArchiveThreadRequest = {
   backgroundCleanup?: boolean;
   /** Group archive admission revalidates the exact persisted parent before mutation. */
   expectedParent?: { threadId: ThreadIdentifier; backend: AppServerBackendKind; instanceId?: FederationInstanceId } | null;
+  /**
+   * The caller reads `refusal` from the response. Without it, an owner that
+   * refuses a busy thread fails the request, so an older viewer that never
+   * reads `refusal` does not take a refused archive for a done one.
+   */
+  acceptsRefusal?: true;
 };
+
+/**
+ * Why the owner holds an operation back from a thread: a turn or its
+ * sub-agents or background tasks are running, a send is queued, or a thread
+ * in its tray is doing either.
+ */
+export type ThreadBusyRefusal = "running" | "queued" | "subthread-working";
 
 export type ArchiveThreadResponse = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
+  /** 0 with `refusal`: nothing was archived. */
   archivedAt: number;
+  /** The owner refused to archive a busy thread; nothing changed. */
+  refusal?: ThreadBusyRefusal;
   cleanup: ArchiveThreadCleanupResult[];
   cleanupPending?: boolean;
   /** The viewer mount removed for this archive, if capture was requested. */

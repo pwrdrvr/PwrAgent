@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -6,6 +7,7 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import type { ArchiveThreadRequest, ArchiveThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { deriveInboxState } from "@pwragent/shared/inbox";
 import { projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 import type { FederationBackendOperations } from "../federation/federation-backend-bridge";
@@ -394,6 +396,33 @@ it("retains the project when a member fails to archive", async () => {
   })).rejects.toThrow("Archive failed");
   expect(await mocks.store!.getDirectoryLaunchpad({ directoryKey: key })).toBeDefined();
   expect(mocks.publish).not.toHaveBeenCalled();
+});
+
+// Rule: Archive Threads archives every idle member, skips and counts each
+// working one, and keeps the project while any working thread remains in it.
+it("skips and counts working members and keeps their project (oracle)", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 5 }), async (working) => {
+    const runDb = openInMemoryStateDb();
+    mocks.store = new SqliteOverlayStore(runDb);
+    try {
+      await mocks.store.upsertDirectoryLaunchpad({ directoryKey: key, directoryKind: "directory", directoryLabel: "Repo", directoryPath: "/repo",
+        backend: "codex", workMode: "local", executionMode: "default", prompt: "Unsent launchpad", createdAt: 1, updatedAt: 1, registeredAt: 1 });
+      const threads = working.map((_busy, index) => ({ id: `member-${index}`, source: "codex" }));
+      const index = { threads, directories: [{ ...directory, threadKeys: threads.map((thread) => `codex:${thread.id}`) }] };
+      mocks.loadIndex.mockReset().mockResolvedValueOnce(index).mockResolvedValueOnce(index)
+        .mockResolvedValue({ threads: [], directories: [directory] });
+      const archive = vi.fn(async ({ threadId }: ArchiveThreadRequest): Promise<ArchiveThreadResponse> => {
+        const busy = working[Number(threadId.slice("member-".length))];
+        return { backend: "codex", threadId, archivedAt: busy ? 0 : 1, cleanup: [], ...(busy ? { refusal: "running" as const } : {}) };
+      });
+      const response = await removeLocalNavigationDirectory({ directoryKey: key, archiveThreads: true }, archive);
+      const busy = working.filter(Boolean).length;
+      expect(archive).toHaveBeenCalledTimes(working.length);
+      expect(response.skippedBusy).toBe(busy || undefined);
+      expect(response.registrationRetained).toBe(busy ? true : undefined);
+      expect(await mocks.store.getDirectoryLaunchpad({ directoryKey: key }) !== undefined).toBe(busy > 0);
+    } finally { runDb.close(); }
+  }), { numRuns: 5, examples: [[[true]], [[false, true]]] });
 });
 
 it("retains a project if new threads arrive while archiving", async () => {

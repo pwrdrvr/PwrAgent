@@ -58,6 +58,7 @@ import {
   type RestoreThreadRequest,
   type RestoreThreadResponse,
   type RestoreThreadWorktreeResult,
+  type ThreadBusyRefusal,
   type ThreadHibernatedWorkspace,
   type WorktreeRecoveryFailureReason,
   type WorktreeSnapshotSummary,
@@ -245,8 +246,23 @@ export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
     backend: AppServerBackendKind;
     threadId: string;
   }): boolean;
+  threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined;
 
 }
+
+/**
+ * An operator's, Agent's or peer's archive found the thread working or with
+ * a queued send at its mutation, so nothing changed.
+ */
+export class ThreadArchiveRefusedError extends Error {
+  constructor(readonly refusal: ThreadBusyRefusal) {
+    super(`Thread archive refused: ${refusal}`);
+    this.name = "ThreadArchiveRefusedError";
+  }
+}
+
+/** `refuseBusy`: an operator, Agent or peer asked; internal archives never set it. */
+type CoordinatorArchiveRequest = ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true };
 
 /**
  * The archive, hibernation and restore domain of the backend registry: the
@@ -1724,7 +1740,7 @@ export class ThreadArchiveCoordinator {
   }
 
   async archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
   ): Promise<ArchiveThreadResponse> {
     const key = buildThreadIdentityKey(request.backend ?? "codex", request.threadId);
     const { result } = await this.archiveRestoreAdmissions.run(key, async () => {
@@ -1740,7 +1756,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async archiveThreadWithAdmission(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
     accepted: () => void,
   ): Promise<ArchiveThreadResponse> {
     const requestedAt = Date.now();
@@ -1778,6 +1794,10 @@ export class ThreadArchiveCoordinator {
       return result;
     }
     catch (error) {
+      if (error instanceof ThreadArchiveRefusedError) {
+        backendRegistryLog.info("thread archive refused", { ...logFields, refusal: error.refusal });
+        throw error;
+      }
       backendRegistryLog.warn("thread archive failed", { ...logFields, durationMs: Date.now() - requestedAt, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
@@ -1785,7 +1805,7 @@ export class ThreadArchiveCoordinator {
   }
 
   private async archiveThreadWithoutLifecycleLock(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    request: CoordinatorArchiveRequest,
     beforeMutation?: () => Promise<() => void>,
     finishMutation?: (archived?: true) => void,
   ): Promise<ArchiveThreadResponse> {
@@ -1800,6 +1820,10 @@ export class ThreadArchiveCoordinator {
         throw new Error("Thread grouping changed before archive. Refresh the group and try again.");
       }
     }
+    // Checked again at the mutation: a turn or send admitted since the
+    // caller's check holds the archive back too.
+    const refusal = request.refuseBusy ? this.host().threadArchiveBusy({ backend, threadId: request.threadId }) : undefined;
+    if (refusal) throw new ThreadArchiveRefusedError(refusal);
     if (backend === "claude") {
       const admit = await beforeMutation?.();
       admit?.();

@@ -530,6 +530,7 @@ describe("DesktopFederationRuntime", () => {
     const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
       .mockReturnValue({
         archiveThread,
+        threadArchiveBusy: () => undefined,
         publishLocalEvent,
         onEvent: () => () => undefined,
       } as never);
@@ -564,7 +565,7 @@ describe("DesktopFederationRuntime", () => {
         parentThreadId: "remote-thread",
         expectedParent: undefined,
       });
-      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread" });
+      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread", refuseBusy: true });
       expect(await overlayStore.getDirectoryLaunchpad({ directoryKey })).toBeUndefined();
     } finally {
       ungroup.mockRestore();

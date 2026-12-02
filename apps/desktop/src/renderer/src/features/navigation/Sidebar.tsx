@@ -3383,13 +3383,17 @@ function SidebarContent(props: SidebarProps) {
         if (handled) startRename(thread, origin);
         break;
       case "threads.archive": {
-        // A busy thread stays, as the menu's Archive refuses it.
-        const archivable = threads.filter((candidate) =>
-          canArchiveThread(candidate)
-          && threadCanRouteRemoteCapability(candidate, "turn_control")
-          && threadSettleRefusal(candidate) === undefined);
-        handled = archivable.length > 0;
+        const routable = threads.filter((candidate) =>
+          canArchiveThread(candidate) && threadCanRouteRemoteCapability(candidate, "turn_control"));
+        // A busy thread stays, as the menu's Archive refuses it. When every
+        // one is busy, the archive's refusal says why.
+        const archivable = routable.filter((candidate) => threadSettleRefusal(candidate) === undefined);
+        handled = routable.length > 0;
         if (!handled) break;
+        if (!archivable.length) {
+          void archiveThreads(routable);
+          break;
+        }
         if (targets?.source === "rows") {
           // Focus moves to the row that takes this one's place, so a run of
           // archives needs no mouse.

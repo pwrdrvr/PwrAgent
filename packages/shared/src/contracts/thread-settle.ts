@@ -1,6 +1,6 @@
 import type { FederationCapability, FederationTarget } from "./federation";
 import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "./navigation";
-import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
+import type { AppServerBackendKind, ThreadBusyRefusal, ThreadIdentifier } from "./normalized-app-server";
 
 /**
  * The owner holds `settledAt` on its threads and answers
@@ -37,7 +37,7 @@ export function threadSettleOffered(
 }
 
 /** Why Settle is refused for a thread right now, or undefined when it is allowed. */
-export type ThreadSettleRefusal = "running" | "queued" | "subthread-working";
+export type ThreadSettleRefusal = ThreadBusyRefusal;
 
 type ThreadSettleWork = Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">;
 
@@ -83,6 +83,11 @@ export function threadArchiveRefusalText(refusal: ThreadSettleRefusal): string {
   return refusal === "running"
     ? "Working now; archive it once it is idle"
     : threadSettleRefusalText(refusal);
+}
+
+/** Archive Threads on a project skipped these threads because they were working. */
+export function archiveSkippedBusyText(count: number): string {
+  return `Kept ${count === 1 ? "1 working thread" : `${count} working threads`}; archive ${count === 1 ? "it" : "them"} once idle`;
 }
 
 export type SetThreadSettledRequest = {

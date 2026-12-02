@@ -439,7 +439,8 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "@pwragent/shared/contracts/thread-settle";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS, threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
+import { archiveLocalThreadUnlessBusy } from "../app-server/thread-archive-refusal";
 import {
   afterLocalThreadParentChanged,
   setLocalThreadSettled,
@@ -8278,7 +8279,7 @@ function localBackendOperations(
       return markLocalNavigationDirectorySeen(request);
     },
     async removeNavigationDirectory(request) {
-      return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
+      return removeLocalNavigationDirectory(request, (member) => this.archiveThread({ ...member, acceptsRefusal: true }));
     },
     async getNavigationLaunchpadConfig(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
@@ -8849,10 +8850,14 @@ function localBackendOperations(
       };
     },
     async archiveThread(request) {
-      await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
-        backend: request.backend ?? "codex", parentThreadId: request.threadId, expectedParent: request.expectedParent,
+      const response = await archiveLocalThreadUnlessBusy(request, async () => {
+        await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
+          backend: request.backend ?? "codex", parentThreadId: request.threadId, expectedParent: request.expectedParent,
+        });
       });
-      return await getDesktopBackendRegistry().archiveThread(request);
+      // An older viewer never reads `refusal`; failing tells it nothing changed.
+      if (response.refusal && !request.acceptsRefusal) throw new Error(threadArchiveRefusalText(response.refusal));
+      return response;
     },
     async restoreThread(request) {
       return await getDesktopBackendRegistry().restoreThread(request);
