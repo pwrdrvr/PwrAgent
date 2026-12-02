@@ -898,6 +898,12 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
   }
 
+  // A continuing message's header floats over its first line. A table, code
+  // block, image grid or file row keeps its controls at that corner, so a
+  // message that opens with one keeps its header in the flow.
+  const continuesAssistantRun =
+    props.continuesAssistantRun === true && opensWithProse(messageSegments[0]);
+
   return (
     <>
       {messageSegments.map((segment, index) => (
@@ -910,7 +916,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               ? "transcript-message--table-wide"
               : undefined,
             index > 0 ? "transcript-message--continuation" : undefined,
-            index === 0 && props.continuesAssistantRun
+            index === 0 && continuesAssistantRun
               ? "transcript-message--run-continuation"
               : undefined,
           ]
@@ -923,7 +929,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             desktopApi: props.desktopApi,
             message: props.message,
             rewind,
-            roleHidden: props.continuesAssistantRun,
+            roleHidden: continuesAssistantRun,
             sourceThreadLink,
             threadLinks,
             text: messageCopyText,
@@ -1053,6 +1059,19 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
 
   flushPendingText();
   return segments;
+}
+
+function opensWithProse(segment: MessagePartSegment | undefined): boolean {
+  if (segment?.type !== "text") {
+    return false;
+  }
+  const lines = segment.part.text.split("\n");
+  const firstLine = lines.find((line) => line.trim() !== "")?.trimStart() ?? "";
+  if (firstLine.startsWith("```") || firstLine.startsWith("~~~")) {
+    return false;
+  }
+  return splitMarkdownTableBlocksFromLines(lines)
+    .find((block) => !block.onlyReferenceDefinitions)?.type !== "table";
 }
 
 type MarkdownBlock =

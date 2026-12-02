@@ -12,13 +12,13 @@ afterEach(cleanup);
 const turn = { id: "turn-1", status: "in_progress" as const };
 const createdAt = Date.parse("2026-12-02T09:24:00Z");
 
-function commentary(id: string): AppServerThreadEntry {
+function commentary(id: string, text = `Commentary ${id}.`): AppServerThreadEntry {
   return {
     type: "message",
     id,
     role: "assistant",
     phase: "commentary",
-    text: `Commentary ${id}.`,
+    text,
     createdAt,
     turn,
   };
@@ -109,5 +109,21 @@ describe("assistant run labels in a work group", () => {
     expect(continuing?.querySelector(".transcript-message__role")?.textContent).toBe("Assistant");
     expect(continuing?.querySelector("time.transcript-message__time")).not.toBeNull();
     expect(continuing?.querySelector("[aria-label='Copy message']")).not.toBeNull();
+  });
+
+  // The floating header would cover the table's Copy, Pin and Expand row, or
+  // a code block's Copy control.
+  it.each([
+    ["a table", "| Check | Result |\n| --- | --- |\n| lint | passed |\n\nBoth checks passed.", ".thread-markdown__table-actions"],
+    ["a code block", "```sh\npnpm lint\n```\n\nLint passed.", ".transcript-codeblock__copy"],
+  ])("keeps the label on a message that opens with %s", (_name, text, corner) => {
+    const { container } = renderOpenGroup([
+      commentary("m0"),
+      commentary("m1", text),
+      commentary("m2"),
+    ]);
+    expect(container.querySelector(corner)).not.toBeNull();
+    expect(labelState(container).map((row) => row.continues)).toEqual([false, false, true]);
+    expect(container.querySelectorAll(".transcript-message__role--hidden")).toHaveLength(1);
   });
 });
