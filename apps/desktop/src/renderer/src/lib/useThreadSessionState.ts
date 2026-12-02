@@ -4456,7 +4456,14 @@ function upsertLiveActivityEntry(
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
     const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
-    optimisticEntries[matchingIndex] = updateActivityEntry(existing, params.details, params.turn);
+    const updated = updateActivityEntry(existing, params.details, params.turn);
+    optimisticEntries[matchingIndex] = updated;
+    // A tool that finishes moves no row, so a last row shown open before the
+    // update stays open; the next tool joins it without merging again.
+    const verifiedAgainst = lastLiveActivityVerifiedAgainst.get(flushed.optimisticEntries);
+    if (verifiedAgainst && sameMergePlacement(existing, updated)) {
+      lastLiveActivityVerifiedAgainst.set(optimisticEntries, verifiedAgainst);
+    }
     return {
       ...flushed,
       expectOwnUpdate: true,

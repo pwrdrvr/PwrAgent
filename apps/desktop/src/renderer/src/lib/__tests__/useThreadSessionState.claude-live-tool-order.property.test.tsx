@@ -539,6 +539,75 @@ it("keeps tools out of the compaction row", () => replay({
   ],
 }));
 
+// Each tool started after a finished one merged the whole transcript again to
+// check its live row was still last, so a turn cost tools × history rows. The
+// merge filters the replay entries first, so counting `filter` on that array
+// counts merges. The thread streams in the background, where nothing renders
+// it, so every merge counted is the live row check.
+it("checks a live tool row once, not once per tool", async () => {
+  const sim = new ClaudeThreadSimulation(false);
+  sim.seedCompletedTurn("turn-0");
+  vi.spyOn(Date, "now").mockImplementation(() => sim.now);
+  let merges = 0;
+  const readThread = vi.fn(async (params: { threadId: string }) => {
+    const snapshot = sim.read();
+    if (params.threadId !== "thread-1") {
+      return {
+        ...snapshot,
+        threadId: params.threadId,
+        threadStatus: "idle" as const,
+        replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
+      };
+    }
+    Object.defineProperty(snapshot.replay.entries, "filter", {
+      value(...args: Parameters<AppServerThreadEntry[]["filter"]>) {
+        merges += 1;
+        return Array.prototype.filter.apply(this, args);
+      },
+    });
+    return snapshot;
+  });
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      sim.emit = listener;
+      return () => undefined;
+    },
+    readThread,
+  };
+  const { result, rerender, unmount } = renderHook(
+    ({ thread }) => useThreadSessionState({ desktopApi, thread }),
+    { initialProps: { thread: buildThread(1_000) } },
+  );
+  const runTools = (from: number, to: number) => {
+    for (let index = from; index < to; index += 1) {
+      act(() => sim.startTool(ACTIVE_TURN, `t${index}`));
+      act(() => sim.finishTool(ACTIVE_TURN, `t${index}`));
+    }
+  };
+  try {
+    await waitFor(() => {
+      expect(result.current.response?.threadId).toBe("thread-1");
+    });
+    act(() => sim.startTurn(ACTIVE_TURN));
+    rerender({ thread: buildThread(2_000, "thread-2") });
+    await waitFor(() => {
+      expect(result.current.response?.threadId).toBe("thread-2");
+    });
+    merges = 0;
+    runTools(0, 5);
+    const afterFive = merges;
+    runTools(5, 20);
+    expect({ afterFive, afterTwenty: merges }).toEqual({ afterFive, afterTwenty: afterFive });
+    rerender({ thread: buildThread(3_000) });
+    await waitFor(() => {
+      expect(result.current.entries.some((entry) => entry.type === "activity" && entry.details.length === 20))
+        .toBe(true);
+    });
+  } finally {
+    unmount();
+  }
+});
+
 it("keeps a running Claude turn's tools in emission order around its commentary", async () => {
   // A mounted hook, so CI keeps five runs. Raise numRuns (and the timeout)
   // locally to search: 1,000 runs were clean.
