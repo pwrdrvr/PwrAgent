@@ -43,7 +43,8 @@ the blocker rather than silently switching tools. Do not install or update it
 without the appropriate authorization.
 
 Count the selected tracked paths in one invocation with `loccount -k -i
---no-duplicates <paths>`. The explicit paths and `-k` avoid repeated Git
+--no-duplicates -- <paths>`. The `--` prevents paths beginning with `-` from
+being parsed as options. The explicit paths and `-k` avoid repeated Git
 lookups; `--no-duplicates` is comparable to the earlier reports' duplicate
 policy. Loccount's own default counts all copies. Check the operating system's
 argument limit first: do not split the list into invocations and sum them,
