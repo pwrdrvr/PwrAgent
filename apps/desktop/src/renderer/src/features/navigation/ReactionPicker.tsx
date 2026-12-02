@@ -28,10 +28,10 @@ import {
   QUICK_REACTIONS,
   REACTION_CATEGORIES,
   REACTION_PICKER_COLUMNS,
-  computeReactionPickerPosition,
   isSyntheticStationaryPointerLeave,
   moveReactionGridIndex,
   normalizeEmojiKey,
+  placeReactionPicker,
   readRecentReactions,
   recordRecentReactionList,
   searchReactionEmojis,
@@ -42,6 +42,8 @@ import {
   type ReactionPickerLeaveEvent,
   type ReactionPickerLeaveState,
   type ReactionPickerPlacement,
+  type ReactionPickerPlacementState,
+  type ReactionPickerPlacementTrigger,
   type ReactionPickerPointerPoint,
 } from "./reaction-picker-model";
 
@@ -181,6 +183,9 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   const gridBodyRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [placement, setPlacement] = useState<ReactionPickerPlacement>();
+  const placementStateRef = useRef<ReactionPickerPlacementState | undefined>(
+    undefined,
+  );
   const [query, setQuery] = useState("");
   const [activeCategory, setActiveCategory] = useState<ReactionCategoryId>("quick");
   const [catalog, setCatalog] = useState<ReactionEmojiCatalog | undefined>(() =>
@@ -285,61 +290,53 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
   const isPlaced = placement !== undefined;
 
   // The picker is portaled to <body> with position:fixed because the sidebar
-  // scroll container clips overflow on both axes. Compute placement from the
-  // anchor rect and re-measure once the portal mounts, when content height
-  // changes (category switch, search, async catalog load), or on viewport
-  // scroll/resize. Ignore scroll events inside the picker's own grid body.
+  // scroll container clips overflow on both axes. It pins the anchor rect when
+  // it opens and holds that position: the row under the button can move while
+  // the pointer rests on the picker (a chip line appears on a row above,
+  // Attention re-ranks), and following it would move the picker out from
+  // under the pointer. Re-measure only the picker's own size once the portal
+  // mounts and whenever its content changes (category switch, search, async
+  // catalog load); only a window resize re-pins to the button.
   useLayoutEffect(() => {
-    const update = (): void => {
-      const anchor = anchorRef.current;
-      if (!anchor) {
+    const update = (trigger: ReactionPickerPlacementTrigger): void => {
+      const pinned = placementStateRef.current;
+      // A content pass keeps the pinned anchor, so only the first pass and a
+      // window resize read the button's rect.
+      const anchorRect = pinned && trigger === "content"
+        ? pinned.pinnedAnchor
+        : anchorRef.current?.getBoundingClientRect();
+      if (!anchorRect) {
         return;
       }
-      const anchorRect = anchor.getBoundingClientRect();
       const measured = surfaceRef.current?.getBoundingClientRect();
       const width =
         measured && measured.width > 0 ? measured.width : DEFAULT_PICKER_WIDTH;
       const height =
         measured && measured.height > 0 ? measured.height : DEFAULT_PICKER_HEIGHT;
-      const next = computeReactionPickerPosition(
-        anchorRect,
-        { width, height },
-        { width: window.innerWidth, height: window.innerHeight },
-      );
-      setPlacement((prev) =>
-        prev
-        && prev.top === next.top
-        && prev.left === next.left
-        && prev.side === next.side
-          ? prev
-          : next,
-      );
+      const next = placeReactionPicker(pinned, {
+        trigger,
+        anchor: anchorRect,
+        picker: { width, height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      });
+      placementStateRef.current = next;
+      setPlacement(next.placement);
     };
+    const handleContentResize = (): void => update("content");
+    const handleViewportResize = (): void => update("viewport");
 
-    const handleScroll = (event: Event): void => {
-      if (
-        event.target instanceof Node
-        && surfaceRef.current?.contains(event.target)
-      ) {
-        return;
-      }
-      update();
-    };
-
-    update();
+    handleContentResize();
 
     let resizeObserver: ResizeObserver | undefined;
     if (typeof ResizeObserver === "function" && surfaceRef.current) {
-      resizeObserver = new ResizeObserver(update);
+      resizeObserver = new ResizeObserver(handleContentResize);
       resizeObserver.observe(surfaceRef.current);
     }
 
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", handleScroll, { capture: true });
+    window.addEventListener("resize", handleViewportResize);
     return () => {
       resizeObserver?.disconnect();
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", handleScroll, { capture: true });
+      window.removeEventListener("resize", handleViewportResize);
     };
   }, [anchorRef, isPlaced, activeCategory, query, catalog, initialRecents.length, initialCurrent.length]);
 

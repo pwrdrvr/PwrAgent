@@ -552,3 +552,98 @@ describe("ReactionPicker", () => {
     expect(screen.queryByRole("dialog", { name: "Add reaction" })).toBeNull();
   });
 });
+
+// The picker is position:fixed and anchored to a sidebar row's add-reaction
+// button. While it is open, that row can move under it: a `/review` starting
+// on a row above adds a chip line, Attention re-ranks rows, or Chromium's
+// scroll anchoring shifts the list. The pointer is on the picker, so the
+// picker must stay where it opened. Before the fix, every re-placement read
+// the button's live rect, so the next scroll anywhere in the window (a
+// streaming transcript) or a search keystroke snapped the picker to the
+// button's new position.
+describe("ReactionPicker holds its position while open", () => {
+  const anchor = { top: 300, left: 200 };
+  let viewport = { width: 1280, height: 800 };
+
+  function rect(top: number, left: number, width: number, height: number): DOMRect {
+    return {
+      top,
+      bottom: top + height,
+      left,
+      right: left + width,
+      width,
+      height,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    } as DOMRect;
+  }
+
+  beforeEach(() => {
+    anchor.top = 300;
+    anchor.left = 200;
+    viewport = { width: 1280, height: 800 };
+    vi.spyOn(window, "innerWidth", "get").mockImplementation(() => viewport.width);
+    vi.spyOn(window, "innerHeight", "get").mockImplementation(() => viewport.height);
+    const original = Element.prototype.getBoundingClientRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.classList.contains("reaction-picker")) {
+        return rect(0, 0, 316, 230);
+      }
+      if (this.tagName === "BUTTON" && this.textContent === "Open reactions") {
+        return rect(anchor.top, anchor.left, 24, 20);
+      }
+      return original.call(this);
+    });
+  });
+
+  function openPicker(): HTMLElement {
+    render(
+      <div>
+        <PickerHarness />
+        <div data-testid="transcript" style={{ overflow: "auto" }} />
+      </div>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Add reaction" });
+    // Opens below the button: 300 + 20 + 6px gap.
+    expect(dialog).toHaveStyle({ top: "326px", left: "200px" });
+    return dialog;
+  }
+
+  it("stays put when another pane scrolls after the row moved", () => {
+    const dialog = openPicker();
+
+    anchor.top = 380;
+    anchor.left = 216;
+    fireEvent.scroll(screen.getByTestId("transcript"));
+
+    expect(dialog).toHaveStyle({ top: "326px", left: "200px" });
+  });
+
+  it("stays put when the search changes after the row moved", () => {
+    const dialog = openPicker();
+
+    anchor.top = 380;
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Smileys & Emotion" }));
+    fireEvent.change(
+      within(dialog).getByRole("searchbox", { name: "Search emoji" }),
+      { target: { value: "rocket" } },
+    );
+
+    expect(dialog).toHaveStyle({ top: "326px", left: "200px" });
+  });
+
+  it("re-anchors to the button when the window itself resizes", () => {
+    const dialog = openPicker();
+
+    anchor.top = 380;
+    viewport = { width: 1100, height: 760 };
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    expect(dialog).toHaveStyle({ top: "406px", left: "200px" });
+  });
+});
