@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComposerRunSplit, type ComposerRunSplitProps } from "../ComposerRunSplit";
 import { ComposerWhere } from "../ComposerWhere";
@@ -112,6 +113,52 @@ describe("ComposerRunSplit", () => {
     expect(rows.at(-1)).toBe(within(menu).getByRole("group", { name: "Environment" }));
     // One separator, between Edit environments and the environments.
     expect(within(menu).getAllByRole("separator")).toHaveLength(1);
+  });
+
+  it("opens on the selected command, not the far-end Edit environments row", () => {
+    const commands = Array.from({ length: 30 }, (_, index) => ({ id: `c${index}`, name: `Command ${index}` }));
+    renderRunSplit({ commands, selectedCommandId: "c12", editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    // A tall menu scrolls; focusing the command brings it into view.
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Command 12" }));
+  });
+
+  it("leaves focus on the first row when the commands cannot be used", () => {
+    renderRunSplit({ runDisabled: true, editAction: { label: "Edit environments…", onSelect: vi.fn() } });
+    const menu = openMenu();
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Edit environments…" }));
+  });
+
+  it("orders any menu as Edit environments, environments, then commands", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 4 }),
+      fc.integer({ min: 0, max: 4 }),
+      fc.boolean(),
+      (environmentCount, commandCount, withEdit) => {
+        const environments = Array.from({ length: environmentCount }, (_, index) => ({ id: `e${index}`, name: `Env ${index}` }));
+        const commands = Array.from({ length: commandCount }, (_, index) => ({ id: `c${index}`, name: `Cmd ${index}` }));
+        renderRunSplit({
+          environmentId: environments[0]?.id ?? "",
+          environments,
+          commands,
+          selectedCommandId: commands[0]?.id,
+          editAction: withEdit ? { label: "Edit environments…", onSelect: vi.fn() } : undefined,
+        });
+        try {
+          const menu = openMenu();
+          const rows = Array.from(menu.children, (row) => (
+            row.getAttribute("role") === "menuitem" ? row.textContent : row.getAttribute("aria-label") ?? row.getAttribute("role")
+          ));
+          expect(rows).toEqual([
+            ...(withEdit ? ["Edit environments…", "separator"] : []),
+            "Environment",
+            ...(commandCount > 0 ? ["separator", "Command"] : []),
+          ]);
+        } finally {
+          cleanup();
+        }
+      },
+    ), { numRuns: 5, examples: [[2, 2, true], [1, 0, true], [0, 3, false]] });
   });
 });
 

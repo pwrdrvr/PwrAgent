@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { ChevronDownIcon, FileCodeIcon, PencilIcon, PlayIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
@@ -55,6 +55,23 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
     includeAriaDisabled: true,
   });
   const menuStyle = useComposerPopoverClamp(open, menuRef);
+  // The menu opens up, so its commands sit at its end, beside the trigger.
+  // Past its height cap it scrolls, and `useMenuNavigation` (whose effect
+  // runs before this one) focuses the first row, Edit environments, leaving
+  // the commands scrolled out of view. Start at the end instead, on the
+  // selected command.
+  useEffect(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    if (menu === null) return;
+    const commands = [
+      ...menu.querySelectorAll<HTMLElement>('[aria-label="Command"] [role="menuitemradio"]:not(:disabled)'),
+    ];
+    const target = commands.find((command) => command.getAttribute("aria-checked") === "true") ?? commands.at(-1);
+    if (target === undefined) return;
+    menu.scrollTop = menu.scrollHeight;
+    target.focus();
+  }, [open]);
   const environment = props.environments.find((candidate) => candidate.id === props.environmentId);
   const selectedCommand = props.commands.find((command) => command.id === props.selectedCommandId);
   const hasEnvironment = Boolean(environment);
