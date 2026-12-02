@@ -343,6 +343,11 @@
      Labels (13px) and code (12px) deliberately stay fixed so the
      subordinate hierarchy survives every notch. */
   --transcript-text-size: 14px;
+
+  /* Label size for a `.button` nothing else sizes. Settings, dialogs, toasts,
+     and toolbars already set 12px on their own buttons; this makes it the
+     default instead of the browser's 16px. Not user-adjustable. */
+  --control-text-size: 12px;
   /* Theme picker swatches (GeneralSettings): each color theme's canvas,
      sidebar, accent, and primary text, readable while any other theme
      renders. The contract test holds each to its theme block. */
@@ -7288,6 +7293,37 @@ button.attention-card__row--pick:hover .attention-card__row-label,
 .button {
   min-height: 34px;
   padding: 0 12px;
+}
+
+/* The label size for a `.button` nothing else sizes. `body` sets no font
+   size and `button { font: inherit }` passes the browser's 16px straight
+   through, so a bare `.button` used to draw 16px labels beside 12px
+   controls. The selector carries element specificity (0,0,1): it beats
+   that reset by coming later, and every component rule that sizes its own
+   button (`.review-status__button`, `.composer__send-submit-button`, …)
+   still wins wherever it sits in this file. */
+:is(button, a):where(.button) {
+  font-size: var(--control-text-size);
+}
+
+/* Panels that set one text size for all their content keep it on their
+   buttons. Each entry is the element that sets the size: `inherit` takes
+   the parent's size, so naming an unsized ancestor would bring 16px back.
+   Same specificity as the default above, so it must stay after it. */
+:where(
+  .cloudflare-setup,
+  .continue-after-review__confirm,
+  .live-work-rail,
+  .settings-aboutkv dd,
+  .codex-provider-catalog-head,
+  .settings-keyboard__notice-row,
+  .settings-field__help,
+  .settings-mcp-local__field,
+  .settings-mcp-edit label,
+  .table-viewer-modal__empty,
+  .context-empty
+) :is(button, a):where(.button) {
+  font-size: inherit;
 }
 
 /* An `<a class="button">` — an external link that reads as an action, e.g. a
