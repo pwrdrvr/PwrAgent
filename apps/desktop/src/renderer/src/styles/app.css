@@ -34518,6 +34518,56 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 0;
 }
 
+/* Assistant commentary that follows other commentary in a work group. The
+   run's first message carries the label, so this one spends no line on a
+   header: its time and copy control sit at the top right and show on hover
+   or keyboard focus. */
+.transcript-message--run-continuation {
+  position: relative;
+}
+
+.transcript-message--run-continuation > .transcript-message__header {
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 0;
+  padding-inline-start: 8px;
+  background: color-mix(in srgb, var(--bg-app) 92%, transparent);
+  opacity: 0;
+}
+
+.transcript-message--run-continuation:hover > .transcript-message__header,
+.transcript-message--run-continuation:focus-within > .transcript-message__header {
+  opacity: 1;
+}
+
+.transcript-message--run-continuation > .transcript-message__text {
+  margin-top: 0;
+}
+
+.transcript-message__role--hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Without hover the header stays in the flow, so its controls are reachable. */
+@media (hover: none) {
+  .transcript-message--run-continuation > .transcript-message__header {
+    position: static;
+    justify-content: flex-end;
+    padding-inline-start: 0;
+    background: transparent;
+    opacity: 1;
+  }
+
+  .transcript-message--run-continuation > .transcript-message__text {
+    margin-top: 4px;
+  }
+}
+
 /* A real box, so the open group's toggle has something to pin within: under
    `display: contents` its containing block was the whole transcript and it
    could never unpin. Its children were already flex items of a column with

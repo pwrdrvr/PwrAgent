@@ -68,6 +68,12 @@ import { asyncQuestionsOfEntry } from "./transcript-render-items";
 
 type TranscriptMessageProps = {
   applications?: DesktopApplicationsSnapshot;
+  /**
+   * Set on assistant commentary that directly follows other commentary in a
+   * work group. Only the first message of a run shows its label; the rest
+   * show their time and copy control on hover.
+   */
+  continuesAssistantRun?: boolean;
   desktopApi?: Pick<
     DesktopApi,
     | "copyText"
@@ -891,6 +897,12 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     );
   }
 
+  // A continuing message's header floats over its first line. A table, code
+  // block, image grid or file row keeps its controls at that corner, so a
+  // message that opens with one keeps its header in the flow.
+  const continuesAssistantRun =
+    props.continuesAssistantRun === true && opensWithProse(messageSegments[0]);
+
   return (
     <>
       {messageSegments.map((segment, index) => (
@@ -903,6 +915,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               ? "transcript-message--table-wide"
               : undefined,
             index > 0 ? "transcript-message--continuation" : undefined,
+            index === 0 && continuesAssistantRun
+              ? "transcript-message--run-continuation"
+              : undefined,
           ]
             .filter(Boolean)
             .join(" ")}
@@ -913,6 +928,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             desktopApi: props.desktopApi,
             message: props.message,
             rewind,
+            roleHidden: continuesAssistantRun,
             sourceThreadLink,
             threadLinks,
             text: messageCopyText,
@@ -942,7 +958,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
 
 TranscriptMessage.displayName = "TranscriptMessage";
 
-type MessagePartSegment =
+export type MessagePartSegment =
   | { type: "linear"; layout: LinearPasteLayout }
   | { type: "text"; part: AppServerThreadTextPart }
   | { type: "table"; text: string; wide: boolean }
@@ -1044,11 +1060,76 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
   return segments;
 }
 
+/**
+ * Whether a segment opens with prose rather than a table or code block: the
+ * first block `splitMarkdownTableBlocksFromLines` would return, skipping
+ * reference definitions, is not a table. It reads only the opening lines, so
+ * it costs the same at every length while a message streams.
+ */
+export function opensWithProse(segment: MessagePartSegment | undefined): boolean {
+  if (segment?.type !== "text") {
+    return false;
+  }
+  const lines = markdownLines(segment.part.text);
+  let sawLine = false;
+  // A heading right above a table joins the table's block.
+  let headingAbove = false;
+  let current = lines.next();
+  while (!current.done) {
+    const line = current.value;
+    const next = lines.next();
+    if (line.trim() === "") {
+      current = next;
+      continue;
+    }
+    if (!sawLine) {
+      sawLine = true;
+      const opening = line.trimStart();
+      if (opening.startsWith("```") || opening.startsWith("~~~")) {
+        return false;
+      }
+    }
+    if (MARKDOWN_FENCE_PATTERN.test(line)) {
+      return true;
+    }
+    if (isMarkdownTableHeaderWithDelimiter(line, next.done ? "" : next.value)) {
+      return false;
+    }
+    if (headingAbove) {
+      if (!isMarkdownThematicBreak(line)) {
+        return true;
+      }
+    } else if (isMarkdownAtxHeading(line)) {
+      headingAbove = true;
+    } else if (!MARKDOWN_REF_DEF_PATTERN.test(line)) {
+      return true;
+    }
+    current = next;
+  }
+  return true;
+}
+
+/** The lines of `text`, as `text.split("\n")` would return them. */
+function* markdownLines(text: string): Generator<string> {
+  let start = 0;
+  for (;;) {
+    const end = text.indexOf("\n", start);
+    if (end === -1) {
+      yield text.slice(start);
+      return;
+    }
+    yield text.slice(start, end);
+    start = end + 1;
+  }
+}
+
+const MARKDOWN_FENCE_PATTERN = /^\s{0,3}(```+|~~~+)/;
+
 type MarkdownBlock =
   | { type: "text"; text: string; onlyReferenceDefinitions: boolean }
   | { type: "table"; text: string; wide: boolean; onlyReferenceDefinitions: false };
 
-function splitMarkdownTableBlocksFromLines(lines: readonly string[]): MarkdownBlock[] {
+export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   let textBuffer: string[] = [];
   let inFence = false;
@@ -1069,7 +1150,7 @@ function splitMarkdownTableBlocksFromLines(lines: readonly string[]): MarkdownBl
 
   while (index < lines.length) {
     const line = lines[index] ?? "";
-    const fence = line.match(/^\s{0,3}(```+|~~~+)/);
+    const fence = line.match(MARKDOWN_FENCE_PATTERN);
     if (fence) {
       const marker = fence[1]?.[0];
       if (!inFence) {
@@ -1378,6 +1459,8 @@ function renderMessageHeader(params: {
   message: AppServerThreadMessageEntry;
   label?: string;
   rewind?: MessageRewindControl;
+  /** Keeps the label for screen readers only, for a message continuing a run. */
+  roleHidden?: boolean;
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
@@ -1432,7 +1515,11 @@ function renderMessageHeader(params: {
             {roleLabel}
           </span>
         ) : (
-          <span className="transcript-message__role">
+          <span
+            className={params.roleHidden
+              ? "transcript-message__role transcript-message__role--hidden"
+              : "transcript-message__role"}
+          >
             {roleLabel}
           </span>
         )}
