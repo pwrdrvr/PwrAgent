@@ -43,13 +43,15 @@ const watchedId = "watched";
 const otherId = "other";
 const HISTORY_LIMIT = 5;
 
-function summary(id: string, updatedAt: number): NavigationThreadSummary {
+type Backend = "claude" | "codex";
+
+function summary(id: string, updatedAt: number, backend: Backend): NavigationThreadSummary {
   return {
     id,
     title: id,
     titleSource: "explicit",
     summary: "",
-    source: "claude",
+    source: backend,
     inbox: { inInbox: false },
     linkedDirectories: [],
     updatedAt,
@@ -60,7 +62,7 @@ function summary(id: string, updatedAt: number): NavigationThreadSummary {
  * Claude's owner pages history by turn, like `ClaudeTranscriptHistory.page`,
  * and streams a running turn's rows as live notifications.
  */
-function makeOwner() {
+function makeOwner(backend: Backend) {
   const entries: AppServerThreadEntry[] = [];
   let activeTurn: { id: string; startedAt: number } | undefined;
   let sequence = 0;
@@ -73,7 +75,7 @@ function makeOwner() {
   function read(request: AppServerReadThreadRequest): AppServerReadThreadResponse {
     if (request.threadId !== watchedId) {
       return {
-        backend: "claude", threadId: request.threadId, fetchedAt: 1,
+        backend, threadId: request.threadId, fetchedAt: 1,
         replay: { entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false } },
       };
     }
@@ -103,7 +105,7 @@ function makeOwner() {
       }
     }
     return {
-      backend: "claude",
+      backend,
       threadId: watchedId,
       fetchedAt: ++sequence,
       threadStatus: activeTurn ? "active" : "idle",
@@ -135,10 +137,10 @@ function makeOwner() {
       entries.push({ type: "message", id: prompt, role: "user", text: `Prompt ${id}`, turn: turnMeta() });
       updatedAt += 1;
       return [
-        { backend: "claude", notification: { method: "turn/started", params: {
+        { backend, notification: { method: "turn/started", params: {
           threadId: watchedId, turn: { id, status: "in_progress", startedAt: activeTurn.startedAt },
         } } },
-        { backend: "claude", notification: { method: "item/completed", params: {
+        { backend, notification: { method: "item/completed", params: {
           threadId: watchedId, turnId: id, item: { id: prompt, type: "userMessage", text: `Prompt ${id}`, content: [] },
         } } },
       ];
@@ -152,10 +154,10 @@ function makeOwner() {
         details: [{ id, kind: "command", label: "ls", status: "completed", command: { rawCommand: "ls", source: "shell" } }],
       } as AppServerThreadEntry);
       return [
-        { backend: "claude", notification: { method: "item/started", params: {
+        { backend, notification: { method: "item/started", params: {
           threadId: watchedId, turnId, item: { id, type: "commandExecution", command: "ls", status: "inProgress" },
         } } },
-        { backend: "claude", notification: { method: "item/completed", params: {
+        { backend, notification: { method: "item/completed", params: {
           threadId: watchedId, turnId, item: { id, type: "commandExecution", command: "ls", status: "completed", aggregatedOutput: "" },
         } } },
       ];
@@ -164,9 +166,9 @@ function makeOwner() {
       const id = `msg-${++sequence}`;
       const turnId = activeTurn!.id;
       entries.push({ type: "message", id, role: "assistant", text: `Reply ${id}`, turn: turnMeta() });
-      return [{ backend: "claude", notification: { method: "item/agentMessage/delta", params: {
+      return [{ backend, notification: { method: "item/agentMessage/delta", params: {
         threadId: watchedId, turnId, itemId: id, delta: "Reply ",
-      } } }, { backend: "claude", notification: { method: "item/completed", params: {
+      } } }, { backend, notification: { method: "item/completed", params: {
         threadId: watchedId, turnId, item: { id, type: "agentMessage", text: `Reply ${id}` },
       } } }];
     },
@@ -174,20 +176,22 @@ function makeOwner() {
       const id = `user:steer-${++sequence}`;
       const turnId = activeTurn!.id;
       entries.push({ type: "message", id, role: "user", text: `Steer ${id}`, turn: turnMeta() });
-      return [{ backend: "claude", notification: { method: "item/completed", params: {
+      return [{ backend, notification: { method: "item/completed", params: {
         threadId: watchedId, turnId, item: { id, type: "userMessage", text: `Steer ${id}`, content: [] },
       } } }];
     },
     compact(): AgentEvent[] {
       // Claude records the boundary as a row in PwrAgent's own transcript, so
       // the owner's history keeps every earlier message after compaction.
+      // Codex's thread read also keeps earlier turns, but the renderer resets
+      // and rereads its transcript on that backend's compaction.
       const id = `compact-${++sequence}`;
       entries.push({
         type: "activity", id, status: "completed",
         summary: "Compacted context", turn: turnMeta(),
         details: [{ id: `${id}:detail`, kind: "read", label: "Compacted context", status: "completed" }],
       } as AppServerThreadEntry);
-      return [{ backend: "claude", notification: { method: "thread/compacted", params: {
+      return [{ backend, notification: { method: "thread/compacted", params: {
         threadId: watchedId, itemId: id,
       } } }];
     },
@@ -201,7 +205,7 @@ function makeOwner() {
       }
       activeTurn = undefined;
       updatedAt += 1;
-      return [{ backend: "claude", notification: { method: "turn/completed", params: {
+      return [{ backend, notification: { method: "turn/completed", params: {
         threadId: watchedId, turnId: turn.id,
         turn: { id: turn.id, status: "completed", startedAt: turn.startedAt, completedAt, output: [] },
       } } }];
@@ -211,8 +215,8 @@ function makeOwner() {
 
 type Scenario = Command[];
 
-async function replay(commands: Scenario) {
-  const owner = makeOwner();
+async function replay(commands: Scenario, backend: Backend = "claude") {
+  const owner = makeOwner(backend);
   const pendingReads: Array<() => void> = [];
   let emit: (event: AgentEvent) => void = () => { throw new Error("missing subscription"); };
   const desktopApi: DesktopApi = {
@@ -226,7 +230,9 @@ async function replay(commands: Scenario) {
   };
   let selected: "watched" | number = "watched";
   const props = () => ({
-    thread: selected === "watched" ? summary(watchedId, owner.updatedAt) : summary(`${otherId}-${selected}`, 1),
+    thread: selected === "watched"
+      ? summary(watchedId, owner.updatedAt, backend)
+      : summary(`${otherId}-${selected}`, 1, backend),
   });
   const hook = renderHook(
     ({ thread }) => useThreadSessionState({ desktopApi, thread, initialHistoryLimit: HISTORY_LIMIT }),
@@ -286,7 +292,7 @@ async function replay(commands: Scenario) {
       }
       const shownBefore = hook.result.current.entries.map((entry) => entry.id);
       for (const event of events) act(() => emit(event));
-      if (cmd.kind === "compact" && selected === "watched") {
+      if (cmd.kind === "compact" && selected === "watched" && backend === "claude") {
         // Claude's compaction appends a row to a transcript that keeps every
         // earlier one, so nothing on screen should drop out, even briefly.
         const shown = new Set(hook.result.current.entries.map((entry) => entry.id));
@@ -312,6 +318,17 @@ it("restores history after a compaction while another thread was selected", () =
   { kind: "burst" },
 ]));
 
+// A backend whose compaction resets the transcript must still reread it when
+// the operator returns mid-turn, rather than wait for the turn to complete.
+it("restores history after a resetting compaction while another thread was selected", () => replay([
+  { kind: "start" },
+  { kind: "select", target: 0 },
+  { kind: "compact" },
+  { kind: "burst" },
+  { kind: "select", target: "watched" },
+  { kind: "burst" },
+], "codex"));
+
 // Compaction used to discard the transcript and the running turn, so the
 // thread went blank until a fresh read landed.
 it("keeps the transcript on screen when Claude compacts mid-turn", () => replay([
@@ -323,7 +340,7 @@ it("keeps the transcript on screen when Claude compacts mid-turn", () => replay(
 it("agrees with the owner's messages after returning to a thread", async () => {
   // This renders the real hook, so CI keeps it at the heavy-fixture budget.
   // Raise numRuns locally (500 passed) to search wider.
-  await fc.assert(fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 60, size: "max" }), replay), {
+  await fc.assert(fc.asyncProperty(fc.array(command, { minLength: 1, maxLength: 60, size: "max" }), (commands) => replay(commands)), {
     numRuns: 5,
   });
 });
