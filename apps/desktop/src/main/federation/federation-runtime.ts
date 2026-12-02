@@ -8312,7 +8312,7 @@ function localBackendOperations(
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
               return load({ backend: request.backend,
                 useSavedStartupInventory: request.query.kind === "group-members",
-                callerReason: "federation-navigation-query", includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
+                callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,
           }),

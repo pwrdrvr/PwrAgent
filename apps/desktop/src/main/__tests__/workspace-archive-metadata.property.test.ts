@@ -319,9 +319,11 @@ async function checkArchiveSchedule(steps: readonly ("display" | "active" | "wor
         await workerRequested.promise;
       }
       if (step === "workers") {
+        // The provider already has the new membership when it releases the
+        // workers. A replacement walk can beat the caller's workspace result.
+        if (discoveredMembership) archiveTitle = "Current archive title";
         transport.releaseListings(false);
         await workspace;
-        if (discoveredMembership) archiveTitle = "Current archive title";
       }
       if (step === "restore") {
         archiveTitle = "Current archive title";
@@ -337,7 +339,7 @@ async function checkArchiveSchedule(steps: readonly ("display" | "active" | "wor
     // to start the old walk. The old response is held through that change.
     const fence = steps.indexOf(discoveredMembership ? "workers" : "restore");
     const startsOldWalk = Math.max(steps.indexOf("active"), steps.indexOf("display")) < fence;
-    const startsCurrentWalk = discoveredMembership && steps.indexOf("display") > fence;
+    const startsCurrentWalk = discoveredMembership;
     const initialRequests = [
       ...(startsOldWalk ? ["Prior archive title"] : []),
       ...(startsCurrentWalk ? ["Current archive title"] : []),
@@ -364,7 +366,7 @@ async function checkArchiveSchedule(steps: readonly ("display" | "active" | "wor
   }
 }
 
-it("rejects an in-flight archive result when the shared workspace read adds active membership", async () => {
+it("replaces an in-flight display walk when its own listing adds active membership", async () => {
   await checkArchiveSchedule(["display", "active", "workers"]);
 });
 

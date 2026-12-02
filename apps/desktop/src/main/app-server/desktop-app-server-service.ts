@@ -2311,6 +2311,7 @@ class DesktopAppServerService {
         const params = {
           backend: request.backend,
           callerReason: "renderer-navigation-query",
+          archiveDisplay: true,
           useSavedStartupInventory: request.query.kind === "group-members",
           includeStacks: navigationQueryShowsStacks(request.query, request.consumer),
           signal: rpcOptions?.signal,

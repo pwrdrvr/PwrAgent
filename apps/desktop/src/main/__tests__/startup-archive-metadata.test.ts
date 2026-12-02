@@ -59,7 +59,7 @@ async function startupFixture(options: { binding?: boolean; activePages?: number
     protocol: 2, consumer: "main-sidebar", backend, query: { kind: "lens", lens: "inbox" },
   }, { requesterInstanceId: "fixture-viewer" });
   let refresh: Promise<void> | undefined;
-  return { registry, snapshots, transport, pages, publish, bindings, store, getBindings, sidebar,
+  return { registry, overlay, snapshots, transport, pages, publish, bindings, store, getBindings, sidebar,
     start() { return refresh = registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup")); },
     async close() {
       transport.releaseListings();
@@ -124,6 +124,53 @@ it("honors the first sidebar display after startup publishes the aggregate inven
       beforeDisplay: { active: 1, worker: 1, archive: 0 }, final: { active: 1, worker: 1, archive: 2 },
     });
   } finally { await f.close(); }
+});
+
+it("withdraws a queued viewer's archive request after startup publication", async () => {
+  const f = await startupFixture();
+  const projecting = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const viewer = { source: {}, project: async (index: Awaited<ReturnType<typeof loadLocalNavigationQueryIndex>>) => {
+    projecting.resolve();
+    await release.promise;
+    return index;
+  } };
+  try {
+    f.publish.resolve();
+    await f.start();
+    const passive = () => loadLocalNavigationQueryIndex({ viewer, callerReason: "owner-navigation-metadata" });
+    const owner = passive();
+    await projecting.promise;
+    vi.spyOn(f.overlay, "readNavigationSourceVersion").mockReturnValue("new-viewer-version");
+    const followup = passive();
+    const controller = new AbortController();
+    const cancelled = loadLocalNavigationQueryIndex({ viewer, callerReason: "renderer-navigation-query",
+      archiveDisplay: true, signal: controller.signal });
+    controller.abort();
+    await expect(cancelled).rejects.toThrow();
+    release.resolve();
+    await Promise.all([owner, followup]);
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 0 });
+  } finally { release.resolve(); await f.close(); }
+});
+
+it("retries archive metadata from the published startup inventory while its sidebar is cached", async () => {
+  const f = await startupFixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    f.publish.resolve();
+    await f.start();
+    await f.sidebar();
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 2 });
+
+    clock.mockReturnValue(start + 60_000);
+    await f.sidebar();
+    await flushAsync();
+    expect(f.pages).toEqual({ active: 1, worker: 1, archive: 4 });
+  } finally { clock.mockRestore(); await f.close(); }
 });
 
 it.each([false, true])("schedules display on an aggregate cache hit (worker failure %s)", async (workerFails) => {

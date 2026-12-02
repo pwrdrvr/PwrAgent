@@ -1,3 +1,4 @@
+import type { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { LivePricingLines } from "./live-pricing-lines";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
@@ -227,6 +228,7 @@ export type BackendClient = {
     cwd?: string;
   }): Promise<string[]>;
   invalidateThreadListings?(notification?: AppServerNotification, scope?: "active" | "all"): void;
+  shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   listThreads(
     params?: {
@@ -1130,6 +1132,8 @@ export type RegistryThreadListParams = {
   limit?: number;
   maxPages?: number;
   skipArchivedMetadataRefresh?: boolean;
+  /** A shared index may acquire a display reader after this listing starts. */
+  archiveDisplay?: ArchiveDisplayDemand;
   /** Use archived metadata already in memory and leave refresh scheduling to display readers. */
   cacheOnlyArchivedMetadata?: boolean;
 };
@@ -1150,13 +1154,19 @@ export type McpGatewayConversationConsent = {
 export type ArchivedMetadataObservation = {
   cleanupGeneration: number;
   scheduledGeneration?: number;
+  /** Recheck admitted displays only if this listing changes its own membership fence. */
+  pendingMembership?: Map<ThreadListCacheState, () => void>;
 };
 
 export type ThreadListCacheState = {
   archived: boolean;
+  forceRefresh?: boolean;
   backend?: AppServerBackendKind;
+  /** An aggregate cache entry forwards display demand to its nested Codex observation. */
+  codexArchiveDisplay?: ArchiveDisplayDemand;
   /** Startup can publish a successful active read even if worker discovery was incomplete. */
   deferredArchiveMetadata?: "startup" | "cache-only";
+  waitingForArchiveDisplay?: boolean;
   /** Settles at the active provider read, ahead of worker and overlay discovery. */
   archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;
