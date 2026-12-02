@@ -342,3 +342,38 @@ it("streams collapsible details sections with nested markdown tables and strips 
   expect(view.container.querySelector("script")).toBeNull();
   expect(view.container.textContent).toContain("Done.");
 });
+
+it("maintains incremental and full-render parity across many balanced HTML blocks and oversized single blocks", () => {
+  // 260 balanced blocks x 2 raw tags each = 520 cumulative raw nodes (> 500),
+  // plus one oversized single block (> 500 raw nodes in one paragraph).
+  const balancedBlock = "<em>ok</em>\n\n";
+  const oversizedSingleBlock = `${"<em>raw</em>".repeat(300)}\n\n`;
+  const chunks = [
+    balancedBlock.repeat(130),
+    balancedBlock.repeat(130),
+    oversizedSingleBlock,
+  ];
+
+  // Stream through IncrementalMarkdown.
+  let streamed = chunks[0]!;
+  const incrementalView = render(<ThreadMarkdown text={streamed} />);
+  for (let i = 1; i < chunks.length; i += 1) {
+    streamed += chunks[i]!;
+    incrementalView.rerender(<ThreadMarkdown text={streamed} />);
+  }
+
+  // Render the complete document through full ReactMarkdown.
+  baseline.enabled = true;
+  let fullView: ReturnType<typeof render>;
+  try {
+    fullView = render(<ThreadMarkdown text={streamed} />);
+  } finally {
+    baseline.enabled = false;
+  }
+
+  expect(incrementalView.container.querySelectorAll("em")).toHaveLength(260);
+  expect(fullView.container.querySelectorAll("em")).toHaveLength(260);
+  expect(incrementalView.container.textContent).toContain("<em>raw</em>");
+  expect(fullView.container.textContent).toContain("<em>raw</em>");
+  expect(incrementalView.container.innerHTML).toBe(fullView.container.innerHTML);
+});

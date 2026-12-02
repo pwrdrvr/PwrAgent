@@ -1586,6 +1586,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           renderTable={(config) => (
             <TableViewerConfigContext.Provider value={config}>
               <ThreadMarkdown
+                allowHtml={props.allowHtml}
                 applications={props.applications}
                 className="table-viewer-modal__markdown"
                 desktopApi={props.desktopApi}

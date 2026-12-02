@@ -1702,6 +1702,101 @@ describe("ThreadMarkdown", () => {
     expect(details?.textContent).toContain("Wraps <CustomTag> literally.");
   });
 
+  it("keeps GFM footnote ids single-prefixed when embedded HTML is present", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "Note with footnote[^1].",
+          "",
+          "<details><summary>Extra</summary>",
+          "",
+          "Body text.",
+          "",
+          "</details>",
+          "",
+          "[^1]: Footnote body.",
+        ].join("\n")}
+      />
+    );
+
+    const footnoteItem = container.querySelector("li#user-content-fn-1");
+    expect(footnoteItem).not.toBeNull();
+    expect(container.querySelector('[id^="user-content-user-content-"]')).toBeNull();
+    const footnoteRef = container.querySelector("a[data-footnote-ref]");
+    expect(footnoteRef?.getAttribute("id")).toBe("user-content-fnref-1");
+    expect(footnoteRef?.getAttribute("href")).toBe("#user-content-fn-1");
+  });
+
+  it("preserves Windows drive-letter links and materialized images alongside embedded HTML", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "<details open><summary>Windows paths</summary>",
+          "",
+          "Open [file](C:/Projects/repo/app.ts) and see ![Preview](D:/a/PwrAgent/mockup.png).",
+          "",
+          "</details>",
+        ].join("\n")}
+        imageParts={[
+          {
+            type: "image",
+            url: "pwragent-image://file/cached",
+            sourceUrl: "file:///D:/a/PwrAgent/mockup.png",
+          },
+        ]}
+      />
+    );
+
+    const link = container.querySelector<HTMLAnchorElement>("details a");
+    expect(link).not.toBeNull();
+    expect(link?.getAttribute("href")).toBe("file://C:/Projects/repo/app.ts");
+    expect(container.querySelector(".thread-markdown__image-literal")).toBeNull();
+  });
+
+  it("keeps allowHtml={false} when expanding a table into TableDocumentModal", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        allowHtml={false}
+        text={[
+          "| Column | Value |",
+          "| --- | --- |",
+          "| Safe | <em>literal</em> <!-- hidden-note --> |",
+        ].join("\n")}
+      />
+    );
+
+    expect(container.querySelector("em")).toBeNull();
+    expect(container.textContent).toContain("<em>literal</em>");
+    expect(container.textContent).toContain("<!-- hidden-note -->");
+
+    const expandButton = screen.getByRole("button", { name: "Open table viewer" });
+    fireEvent.click(expandButton);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelector("em")).toBeNull();
+    expect(dialog.textContent).toContain("<em>literal</em>");
+    expect(dialog.textContent).toContain("<!-- hidden-note -->");
+  });
+
+  it("resolves RTL direction on list items containing a details block", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={[
+          "- <details>",
+          "  <summary>تفاصيل بالعربية</summary>",
+          "",
+          "  محتوى عربي داخل القائمة.",
+          "  </details>",
+        ].join("\n")}
+      />
+    );
+
+    const listItem = container.querySelector("li");
+    const details = container.querySelector("details.thread-markdown__details");
+    expect(details?.getAttribute("dir")).toBe("rtl");
+    expect(listItem?.getAttribute("dir")).toBe("rtl");
+  });
+
   it("keeps markdown-looking syntax literal inside fenced code blocks", () => {
     const { container } = render(
       <ThreadMarkdown

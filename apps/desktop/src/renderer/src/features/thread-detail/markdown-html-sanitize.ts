@@ -196,10 +196,39 @@ function measureRawHtml(node: HastNode, budget: RawHtmlBudget): void {
   }
 }
 
-function shouldParseRawHtml(tree: HastNode): boolean {
-  const budget: RawHtmlBudget = { nodes: 0, chars: 0, exceeded: false };
-  measureRawHtml(tree, budget);
-  return budget.nodes > 0 && !budget.exceeded;
+function convertRawNodesToText(node: HastNode): void {
+  if (node.type === "raw" && typeof node.value === "string") {
+    node.type = "text";
+    return;
+  }
+  if (!node.children) {
+    return;
+  }
+  for (const child of node.children) {
+    convertRawNodesToText(child);
+  }
+}
+
+/**
+ * Enforce the raw HTML budget independently per top-level block so
+ * `IncrementalMarkdown` prefix/suffix splicing produces the exact same output
+ * as a full `ReactMarkdown` parse. Any single top-level block exceeding the
+ * budget falls back to literal text; returns `true` when at least one `raw`
+ * node remains for `rehype-raw` + `rehype-sanitize`.
+ */
+function enforcePerBlockRawHtmlBudget(tree: HastNode): boolean {
+  const blocks = tree.children ?? [tree];
+  let hasRaw = false;
+  for (const block of blocks) {
+    const budget: RawHtmlBudget = { nodes: 0, chars: 0, exceeded: false };
+    measureRawHtml(block, budget);
+    if (budget.exceeded) {
+      convertRawNodesToText(block);
+    } else if (budget.nodes > 0) {
+      hasRaw = true;
+    }
+  }
+  return hasRaw;
 }
 
 function normalizeWindowsUrlProperty(
@@ -282,7 +311,7 @@ function rehypeSanitizedRawHtml() {
   const sanitizeTransform = rehypeSanitize(markdownSanitizeSchema);
   return (tree: HastNode, file: unknown) => {
     preserveUnknownRawTagsAsText(tree);
-    if (!shouldParseRawHtml(tree)) {
+    if (!enforcePerBlockRawHtmlBudget(tree)) {
       return tree;
     }
     const parsed = rawTransform(tree as never, file as never) as HastNode;
