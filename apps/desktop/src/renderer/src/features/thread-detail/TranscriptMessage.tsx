@@ -68,6 +68,12 @@ import { asyncQuestionsOfEntry } from "./transcript-render-items";
 
 type TranscriptMessageProps = {
   applications?: DesktopApplicationsSnapshot;
+  /**
+   * Set on assistant commentary that directly follows other commentary in a
+   * work group. Only the first message of a run shows its label; the rest
+   * show their time and copy control on hover.
+   */
+  continuesAssistantRun?: boolean;
   desktopApi?: Pick<
     DesktopApi,
     | "copyText"
@@ -904,6 +910,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               ? "transcript-message--table-wide"
               : undefined,
             index > 0 ? "transcript-message--continuation" : undefined,
+            index === 0 && props.continuesAssistantRun
+              ? "transcript-message--run-continuation"
+              : undefined,
           ]
             .filter(Boolean)
             .join(" ")}
@@ -914,6 +923,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             desktopApi: props.desktopApi,
             message: props.message,
             rewind,
+            roleHidden: props.continuesAssistantRun,
             sourceThreadLink,
             threadLinks,
             text: messageCopyText,
@@ -1379,6 +1389,8 @@ function renderMessageHeader(params: {
   message: AppServerThreadMessageEntry;
   label?: string;
   rewind?: MessageRewindControl;
+  /** Keeps the label for screen readers only, for a message continuing a run. */
+  roleHidden?: boolean;
   sourceThreadLink?: ResolvedThreadLink;
   threadLinks: ReturnType<typeof useThreadLinks>;
   /** Thread chip label before the link resolves; defaults to the source thread title. */
@@ -1433,7 +1445,11 @@ function renderMessageHeader(params: {
             {roleLabel}
           </span>
         ) : (
-          <span className="transcript-message__role">
+          <span
+            className={params.roleHidden
+              ? "transcript-message__role transcript-message__role--hidden"
+              : "transcript-message__role"}
+          >
             {roleLabel}
           </span>
         )}
