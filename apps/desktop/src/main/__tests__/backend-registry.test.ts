@@ -8723,8 +8723,8 @@ describe("DesktopBackendRegistry", () => {
 
     expect(codexClient.listModelsCallCount).toBe(2);
     expect(response.backends[0]?.launchpadOptions?.models?.[0]).toMatchObject({
-      id: "gpt-6-astra",
-      label: "GPT-6-Astra",
+      id: "gpt-6.2-astra",
+      label: "GPT-6.2-Astra",
     });
     expect(codexClient.lastStartThreadParams?.model).toBe("gpt-5.4");
 

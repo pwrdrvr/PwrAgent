@@ -471,6 +471,8 @@ export type BackendClient = {
     threadIds?: readonly string[];
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
+  hasAppServerProcess?(): boolean;
+  readAppServerExecutable?(): { command: string; version?: string } | undefined;
   readAppServerProcessSample?(options?: {
     includeDescendants?: boolean;
     minUptimeMs?: number;

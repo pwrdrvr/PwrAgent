@@ -1209,6 +1209,22 @@ export class DesktopBackendRegistry {
   private readonly codexClient: BackendClient;
   private readonly configStore: RegistryDependencies["configStore"];
   private codexBackendSummary?: BackendSummary;
+  /**
+   * OpenAI-owned models most recently returned by a live Codex `model/list`.
+   * Retained across runtime invalidation and transient `model/list` failures
+   * so updating or switching Codex never drops the catalog back to the static
+   * fallback list while the replacement generation starts.
+   */
+  private lastDiscoveredCodexOwnModels?: BackendModelOption[];
+  /** True once `codexBackendSummary` reflects a live discovery or promotion for this generation. */
+  private codexSummaryDiscovered = false;
+  /** Monotonic revision so an older discovery or promotion refresh cannot overwrite a newer one. */
+  private codexSummaryRefreshRevision = 0;
+  /** Monotonic revision incremented on every Codex model-catalog invalidation so stale `model/list` replies cannot clobber `lastDiscoveredCodexOwnModels`. */
+  private codexModelCatalogRevision = 0;
+  /** Serialized summary snapshot captured before unbroadcast synchronous mutations so version-only and runtimeBuild-only transitions still emit `backend/providerStatus/updated`. */
+  private codexSummaryBroadcastBaseline?: string;
+  private codexLiveSummaryRefresh?: Promise<void>;
   private codexBackendGeneration = 0;
   /**
    * Bumped whenever the Codex limits are forgotten (an account or plan
@@ -4473,9 +4489,10 @@ export class DesktopBackendRegistry {
       ]);
     }
     if (request.refreshModels === true) {
+      this.codexModelCatalogRevision += 1;
       this.modelCatalog.invalidate();
     } else if (request.refreshModels === "codex") {
-      this.modelCatalog.invalidate("codex");
+      this.invalidateCodexModelCatalog();
     }
     if (request.refreshRateLimits) {
       await withCodexRequestActivity({ countsAsActivity: false }, () => this.refreshCodexQuotas());
@@ -4534,8 +4551,12 @@ export class DesktopBackendRegistry {
     // permitted discovery or ordinary provider operation initializes it. A
     // running app server is replaced by a new generation from the selected
     // command, and drains what it is still running.
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
     this.codexBackendGeneration += 1;
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
     this.codexBackendSummary = undefined;
+    this.codexSummaryDiscovered = false;
     this.planLimits.forget("codex");
     this.codexQuotaRefresh = undefined;
     this.codexQuotaRefreshAt = undefined;
@@ -4545,7 +4566,7 @@ export class DesktopBackendRegistry {
       clearTimeout(this.codexRateLimitBroadcastTimer);
       this.codexRateLimitBroadcastTimer = undefined;
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     this.codexRuntimeSupervisor.setRuntimeRestartPending(true);
     await this.codexRuntimeSupervisor.requestCodexRuntimeSwitch();
   }
@@ -20223,7 +20244,8 @@ export class DesktopBackendRegistry {
     } else {
       for (const providerId of reread ?? []) this.codexModelProviderCatalog?.invalidateProvider(providerId);
     }
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
+    const catalogRevision = this.codexModelCatalogRevision;
     const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry").then(
       (models) => ({ models }),
       (error: unknown) => ({ error }),
@@ -20234,8 +20256,10 @@ export class DesktopBackendRegistry {
       || generation !== this.codexBackendGeneration
       || providerRevision !== this.codexModelProviderRevision
       || refreshRevision !== this.codexModelProviderRefreshRevision
+      || catalogRevision !== this.codexModelCatalogRevision
     ) return { states, published: false };
     if ("error" in result) throw result.error;
+    this.rememberDiscoveredCodexModels(result.models);
     // A refresh from Settings that finds a provider down arms the automatic
     // retry. The retry's own refresh is ignored here; it observes on return.
     this.codexProviderCatalogRetry.observe(states);
@@ -20286,6 +20310,7 @@ export class DesktopBackendRegistry {
 
   /** Windows and federation peers re-read backend summaries on this. */
   private async emitCodexProviderStatusUpdated(): Promise<void> {
+    this.codexSummaryBroadcastBaseline = undefined;
     await this.emit({ backend: "codex", notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } } });
   }
 
@@ -20306,7 +20331,7 @@ export class DesktopBackendRegistry {
     this.codexModelProviderRevision += 1;
     const revision = this.codexModelProviderRevision;
     this.codexModelProviderCatalog?.invalidate();
-    this.modelCatalog.invalidate("codex");
+    this.invalidateCodexModelCatalog();
     const publication = this.codexModelProviderPublication.then(async () => {
       // The same save may have changed the Codex launch. Whichever config
       // subscriber ran first, wait for that invalidation to settle. Its
@@ -20378,10 +20403,32 @@ export class DesktopBackendRegistry {
     await this.codexModelProviderPublication;
   }
 
-  private readCodexDefaultModelsOnce(
+  private invalidateCodexModelCatalog(): void {
+    this.codexModelCatalogRevision += 1;
+    this.modelCatalog.invalidate("codex");
+  }
+
+  private rememberDiscoveredCodexModels(models: readonly BackendModelOption[]): void {
+    const ownModels = models.filter((model) => !model.providerId);
+    if (ownModels.length > 0) {
+      this.lastDiscoveredCodexOwnModels = ownModels;
+    }
+  }
+
+  private async readCodexDefaultModelsOnce(
     callerReason: BackendModelCatalogCallerReason,
   ): Promise<BackendModelOption[]> {
-    return this.modelCatalog.readModels("codex", callerReason);
+    const catalogRevision = this.codexModelCatalogRevision;
+    const backendGeneration = this.codexBackendGeneration;
+    const models = await this.modelCatalog.readModels("codex", callerReason);
+    if (
+      !this.closed
+      && catalogRevision === this.codexModelCatalogRevision
+      && backendGeneration === this.codexBackendGeneration
+    ) {
+      this.rememberDiscoveredCodexModels(models);
+    }
+    return models;
   }
 
   private async getBackendLaunchpadOptions(
@@ -20393,7 +20440,13 @@ export class DesktopBackendRegistry {
       return this.acpBackend.getLaunchpadOptions(backend);
     }
 
-    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => []);
+    const models = await this.readCodexDefaultModelsOnce(callerReason).catch(() => {
+      const known = this.codexModelProviderCatalog?.knownCatalog().models ?? [];
+      const own = this.codexOpenAiProviderEnabled
+        ? (this.lastDiscoveredCodexOwnModels ?? [])
+        : [];
+      return [...own, ...known];
+    });
     return this.buildCodexLaunchpadOptions(models);
   }
 
@@ -21310,8 +21363,10 @@ export class DesktopBackendRegistry {
   private handleCodexAppServerGenerationPromoted(
     event: CodexAppServerGenerationPromotion,
   ): void {
-    this.modelCatalog.invalidate("codex");
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    this.invalidateCodexModelCatalog();
     this.tokenMiserServerCapabilities.delete(this.codexClient);
+    this.codexSummaryDiscovered = false;
     const version = event.current?.version;
     if (this.codexBackendSummary && version) {
       // Capabilities are derived from the version; describe both for the new server.
@@ -21321,18 +21376,144 @@ export class DesktopBackendRegistry {
         capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", version),
       };
     }
+    void this.refreshCodexSummaryFromLiveClient("generation-promoted", event).catch((error) => {
+      backendRegistryLog.warn("Codex summary refresh after generation promotion failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /**
+   * Refresh `codexBackendSummary` from an already-running Codex app server
+   * (after a generation promotion or after a lazy-restarted runtime wakes up
+   * for a quota read). Retains previously discovered OpenAI models if
+   * `model/list` fails transiently, and notifies windows and Federation peers
+   * whenever the published summary changes.
+   */
+  private async refreshCodexSummaryFromLiveClient(
+    callerReason: BackendModelCatalogCallerReason,
+    promotion?: CodexAppServerGenerationPromotion,
+  ): Promise<void> {
+    if (this.closed || this.isBootstrapModeFn()) return;
+    const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    const providerRevision = this.codexModelProviderRevision;
+    const beforeSnapshot = this.codexSummaryBroadcastBaseline ?? JSON.stringify(this.readCodexBackendSummary());
+    const work = (async () => {
+      const { lastKnownGood } = this.readCodexProvider();
+      const [initializeResult, defaultModelsResult, runtimeCommandResult] = await Promise.allSettled([
+        this.codexClient.getInitializeResult(),
+        this.readCodexDefaultModelsOnce(callerReason),
+        this.resolveCodexRuntimeCommandFn?.(),
+      ]);
+      if (
+        this.closed
+        || backendGeneration !== this.codexBackendGeneration
+        || refreshRevision !== this.codexSummaryRefreshRevision
+      ) {
+        return;
+      }
+      if (initializeResult.status !== "fulfilled") return;
+      const init = initializeResult.value;
+      const methods = mergeMethods([init]);
+      const runtimeCommand = runtimeCommandResult.status === "fulfilled"
+        ? runtimeCommandResult.value
+        : undefined;
+      const serverVersion =
+        init.serverInfo?.version
+        ?? codexVersionFromUserAgent(init.userAgent)
+        ?? promotion?.current?.version
+        ?? runtimeCommand?.version
+        ?? lastKnownGood?.selectedVersion;
+      const capabilities = buildCapabilities(methods, "codex", serverVersion);
+      const account = this.codexBackendSummary?.account;
+      const runtimeBuild = codexRuntimeBuild(
+        promotion?.current?.command ?? runtimeCommand?.command ?? lastKnownGood?.selectedCommand,
+      );
+      const modelsSucceeded = defaultModelsResult.status === "fulfilled";
+      const launchpadAndProviders = modelsSucceeded
+        ? {
+            launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+            ...this.codexModelProviderCatalogStates(),
+          }
+        : this.preDiscoveryCodexModelOptions();
+      const summary: BackendSummary = {
+        kind: "codex",
+        label: BACKEND_LABELS.codex,
+        available: true,
+        ...(account ? { account } : {}),
+        serverName: init.serverInfo?.name,
+        serverVersion,
+        runtimeBuild,
+        methods,
+        capabilities,
+        ...launchpadAndProviders,
+        executionModes: [
+          {
+            mode: "default",
+            label: EXECUTION_MODE_SUMMARIES.default.label,
+            available: true,
+            isDefault: true,
+          },
+          codexAutoExecutionMode(true, serverVersion),
+          {
+            mode: "full-access",
+            label: EXECUTION_MODE_SUMMARIES["full-access"].label,
+            available: true,
+          },
+        ],
+      };
+      this.codexBackendSummary = summary;
+      this.codexSummaryDiscovered = modelsSucceeded;
+      if (modelsSucceeded && providerRevision !== this.codexModelProviderRevision) {
+        await this.refreshCodexProviderCatalogs().catch(async (error: unknown) => {
+          backendRegistryLog.warn("Codex model provider refresh after promotion failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          await this.publishKnownCodexProviderModels(this.codexModelProviderRevision);
+        });
+        if (
+          this.closed
+          || backendGeneration !== this.codexBackendGeneration
+          || refreshRevision !== this.codexSummaryRefreshRevision
+        ) {
+          return;
+        }
+      }
+      const afterSnapshot = JSON.stringify(this.readCodexBackendSummary());
+      if (beforeSnapshot !== afterSnapshot) {
+        await this.emitCodexProviderStatusUpdated();
+      } else {
+        this.codexSummaryBroadcastBaseline = undefined;
+      }
+    })();
+    this.codexLiveSummaryRefresh = work;
+    try {
+      await work;
+    } finally {
+      if (this.codexLiveSummaryRefresh === work) {
+        this.codexLiveSummaryRefresh = undefined;
+      }
+    }
   }
 
   private redescribeCachedCodexRuntime(
     runtime?: ManagedCodexSelectionChange["runtime"],
   ): void {
+    this.invalidateCodexModelCatalog();
+    this.codexSummaryRefreshRevision += 1;
+    this.codexLiveSummaryRefresh = undefined;
+    this.codexSummaryDiscovered = false;
     if (!this.codexBackendSummary) {
       return;
     }
+    this.codexSummaryBroadcastBaseline ??= JSON.stringify(this.readCodexBackendSummary());
+    const serverVersion = runtime?.metadata.version;
     this.codexBackendSummary = {
       ...this.codexBackendSummary,
       runtimeBuild: runtime ? codexRuntimeBuild(runtime.command) : undefined,
-      serverVersion: runtime?.metadata.version,
+      serverVersion,
+      capabilities: buildCapabilities(this.codexBackendSummary.methods ?? [], "codex", serverVersion),
     };
   }
 
@@ -21427,16 +21608,17 @@ export class DesktopBackendRegistry {
   }
 
   /**
-   * Known models and catalog states for configured providers, plus OpenAI
-   * fallback models when enabled. Nothing is fetched here.
+   * Known models and catalog states for configured providers, plus the most
+   * recently discovered OpenAI models (or static fallback models before the
+   * first live discovery) when enabled. Nothing is fetched here.
    */
   private preDiscoveryCodexModelOptions(): Pick<BackendSummary, "launchpadOptions" | "codexModelProviders"> {
     const known = this.codexModelProviderCatalog?.knownCatalog() ?? { models: [], states: [] };
+    const own = this.codexOpenAiProviderEnabled
+      ? (this.lastDiscoveredCodexOwnModels ?? (known.models.length ? getBackendFallbackModels("codex") : []))
+      : [];
     return {
-      launchpadOptions: this.buildCodexLaunchpadOptions(
-        this.codexOpenAiProviderEnabled && known.models.length
-          ? [...getBackendFallbackModels("codex"), ...known.models] : known.models,
-      ),
+      launchpadOptions: this.buildCodexLaunchpadOptions([...own, ...known.models]),
       ...(known.states.length ? { codexModelProviders: known.states } : {}),
     };
   }
@@ -21517,8 +21699,10 @@ export class DesktopBackendRegistry {
         // account recovery or quota reads.
       }
       let account: BackendAccountSummary | undefined;
+      let accountReadSucceeded = false;
       try {
         account = await readClientAccount(this.codexClient);
+        accountReadSucceeded = true;
       } catch (error) {
         backendRegistryLog.warn("Codex account refresh failed", {
           error: error instanceof Error ? error.message : String(error),
@@ -21526,6 +21710,7 @@ export class DesktopBackendRegistry {
       }
       if (this.closed || backendGeneration !== this.codexBackendGeneration) return;
       const currentSummary = this.readCodexBackendSummary();
+      let skipChatgptQuotas = false;
       if (isMeaningfulAccountSummary(account)) {
         const previous = currentSummary.account;
         const accountChanged = previous?.type !== account.type
@@ -21540,14 +21725,55 @@ export class DesktopBackendRegistry {
           // A new account or plan has its own allowance; limits start over.
           this.forgetCodexAccountRateLimits();
         }
-        if (withoutChatgptQuotas) return;
+        skipChatgptQuotas = withoutChatgptQuotas;
       } else if (!this.codexBackendSummary) {
         this.codexBackendSummary = currentSummary;
       }
-      await this.refetchCodexRateLimits({
-        backendGeneration,
-        accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
-      });
+      if (!skipChatgptQuotas) {
+        await this.refetchCodexRateLimits({
+          backendGeneration,
+          accountKey: accountGroupRead ? usageAccountKey(account, usageAccountGroup) : undefined,
+        });
+      }
+      // After a runtime invalidation with a lazy restart, an external upgrade
+      // while Codex was stopped, or a transient post-promotion `model/list`
+      // failure, the first quota poll that talks to the live server finishes
+      // populating its verified version, methods, and models.
+      const runningVersion = this.codexClient.readAppServerExecutable?.()?.version;
+      const runtimeVersionDrifted = Boolean(
+        runningVersion
+        && this.codexBackendSummary?.serverVersion
+        && runningVersion !== this.codexBackendSummary.serverVersion,
+      );
+      if (runtimeVersionDrifted) {
+        this.invalidateCodexModelCatalog();
+        this.codexSummaryDiscovered = false;
+      }
+      if (
+        accountReadSucceeded
+        && !this.closed
+        && backendGeneration === this.codexBackendGeneration
+        && !this.codexSummaryDiscovered
+        && this.lastDiscoveredCodexOwnModels !== undefined
+        && this.codexClient.hasAppServerProcess?.() !== false
+      ) {
+        if (this.codexLiveSummaryRefresh) {
+          await this.codexLiveSummaryRefresh.catch(() => undefined);
+        }
+        if (
+          !this.closed
+          && backendGeneration === this.codexBackendGeneration
+          && !this.codexSummaryDiscovered
+        ) {
+          await this.refreshCodexSummaryFromLiveClient(
+            runtimeVersionDrifted ? "runtime-version-changed" : "quota-summary-recovery",
+          ).catch((error) => {
+            backendRegistryLog.warn("Codex summary recovery after quota refresh failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
     })();
     this.codexQuotaRefresh = work;
     try {
@@ -21663,8 +21889,10 @@ export class DesktopBackendRegistry {
   ): Promise<BackendSummary> {
     assertProviderDiscoveryPermit(permit);
     const previousSummary = this.readCodexBackendSummary();
-    const hadVerifiedHealthySummary = this.codexBackendSummary?.available === true;
+    const hadVerifiedHealthySummary = this.codexSummaryDiscovered && this.codexBackendSummary?.available === true;
     const backendGeneration = this.codexBackendGeneration;
+    const refreshRevision = ++this.codexSummaryRefreshRevision;
+    this.codexLiveSummaryRefresh = undefined;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
     const rateLimitsSince = this.planLimits.mark("codex");
@@ -21689,7 +21917,10 @@ export class DesktopBackendRegistry {
       ),
       this.resolveCodexRuntimeCommandFn?.(),
     ]);
-    if (backendGeneration !== this.codexBackendGeneration) {
+    if (
+      backendGeneration !== this.codexBackendGeneration
+      || refreshRevision !== this.codexSummaryRefreshRevision
+    ) {
       return this.readCodexBackendSummary();
     }
     // Resolution rejects when nothing is selected yet; the durable observation
@@ -21702,9 +21933,12 @@ export class DesktopBackendRegistry {
       initializeResult.status === "fulfilled" ? [initializeResult.value] : [];
     const methods = mergeMethods(successful);
     const available = successful.length > 0;
-    const discoveredModels = [defaultModelsResult].flatMap((result) =>
-      result.status === "fulfilled" ? result.value : [],
-    );
+    const launchpadAndProviders = defaultModelsResult.status === "fulfilled"
+      ? {
+          launchpadOptions: this.buildCodexLaunchpadOptions(defaultModelsResult.value),
+          ...this.codexModelProviderCatalogStates(),
+        }
+      : this.preDiscoveryCodexModelOptions();
     const unavailableReason =
       initializeResult.status === "rejected"
         ? initializeResult.reason instanceof Error
@@ -21765,8 +21999,7 @@ export class DesktopBackendRegistry {
       ),
       methods,
       capabilities,
-      launchpadOptions: this.buildCodexLaunchpadOptions(discoveredModels),
-      ...this.codexModelProviderCatalogStates(),
+      ...launchpadAndProviders,
       executionModes: [
         {
           mode: "default",
@@ -21802,6 +22035,7 @@ export class DesktopBackendRegistry {
       unavailableReason: available ? undefined : unavailableReason || "Codex unavailable",
     };
     this.codexBackendSummary = summary;
+    this.codexSummaryDiscovered = available && !modelRefreshError;
     if (previousSummary.available && !available) {
       // First handshake on a newly selected or startup `lastKnownGood` binary
       // failed. We cached `available: false` above so cached reads (Settings,
