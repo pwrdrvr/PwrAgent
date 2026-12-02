@@ -43,7 +43,11 @@ import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type Forge
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
-import { collectFactoryLocalPrStates, type FactoryLiveReviewRef } from "../factory/factory-local-pr-state";
+import {
+  collectFactoryLocalPrStates,
+  projectPersistedRemotePinForFactory,
+  type FactoryLiveReviewRef,
+} from "../factory/factory-local-pr-state";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -4234,11 +4238,54 @@ class DesktopAppServerService {
               return [];
             }
           },
+          federatedThreads: () => this.readFactoryFederatedThreads(),
         });
       },
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),
     });
+  }
+
+  private async readFactoryFederatedThreads(): Promise<NavigationThreadSummary[]> {
+    const seen = new Set<string>();
+    const threads: NavigationThreadSummary[] = [];
+    let connectedByInstanceId = new Map<string, string>();
+    try {
+      const federation = getDesktopFederationRuntime();
+      connectedByInstanceId = new Map(
+        federation.connectedPeerTargets().map((peer) => [peer.target.instanceId, peer.label]),
+      );
+      for (const thread of federation.remoteThreadSummaries().cachedRemoteThreads()) {
+        const key = thread.federation?.ref
+          ? federatedThreadIdentityKey(thread.federation.ref)
+          : buildThreadIdentityKey(thread.source, thread.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        threads.push(thread);
+      }
+    } catch {
+      // Federation runtime may be uninitialized in isolated local tests.
+    }
+    try {
+      const overlayStore = this.getOverlayStore();
+      if (typeof overlayStore.listRemoteThreadPins === "function") {
+        const pins = await overlayStore.listRemoteThreadPins();
+        for (const pin of pins) {
+          if (pin.ref.target.scope !== "remote" || !pin.summary) continue;
+          const key = federatedThreadIdentityKey(pin.ref);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const instanceId = pin.ref.target.instanceId;
+          threads.push(projectPersistedRemotePinForFactory({
+            pin: { ref: pin.ref, summary: pin.summary, instanceLabel: pin.instanceLabel },
+            connectedLabel: connectedByInstanceId.get(instanceId),
+          }));
+        }
+      }
+    } catch {
+      // Overlay pin reads are best-effort; cached remote threads still apply.
+    }
+    return threads;
   }
 
   async listFactoryProjects(): Promise<FactoryProjectOption[]> {
@@ -4263,9 +4310,24 @@ class DesktopAppServerService {
         this.factoryOrigins.set(project.path, cached);
       }
       const origin = await cached.origin;
-      return origin?.host === "github.com" && !origin.owner.includes("/")
-        ? { ...project, origin: { owner: origin.owner, repository: origin.repo } }
-        : project;
+      const githubOrigin = origin?.host === "github.com" && !origin.owner.includes("/")
+        ? { owner: origin.owner, repository: origin.repo }
+        : undefined;
+      const cachedRepo = this.directoryGitStatus.getCachedRepositoryIdentity(project.key);
+      const originKey = githubOrigin
+        ? `github.com/${githubOrigin.owner}/${githubOrigin.repository}`.toLowerCase()
+        : undefined;
+      const repositoryKey = originKey ?? cachedRepo?.repositoryKey;
+      const mergedRemoteKeys = [...new Set([
+        ...(repositoryKey ? [repositoryKey] : []),
+        ...(cachedRepo?.repositoryKeys ?? []),
+      ])];
+      return {
+        ...project,
+        ...(githubOrigin ? { origin: githubOrigin } : {}),
+        ...(repositoryKey ? { repositoryKey } : {}),
+        ...(mergedRemoteKeys.length > 0 ? { repositoryKeys: mergedRemoteKeys } : {}),
+      };
     }));
   }
 

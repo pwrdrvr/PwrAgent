@@ -1,6 +1,7 @@
 import { useState, type RefObject } from "react";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
+import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
 import type {
   FactoryChangeSummary,
   FactoryEvidenceSnapshot,
@@ -17,7 +18,16 @@ import {
 import { rememberFactoryHandoff } from "./factory-handoffs";
 import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
 import type { factoryTaskStarter } from "./factory-start-task";
-import { assessmentMessage, formatFactoryError, prepareForFinalMerge, preparationMessage, type SubmitPreparation } from "./prepare-for-merge";
+import {
+  assessmentMessage,
+  factoryThreadTargetUrl,
+  formatFactoryError,
+  isFactoryThreadOffline,
+  parseFactoryThreadTarget,
+  prepareForFinalMerge,
+  preparationMessage,
+  type SubmitPreparation,
+} from "./prepare-for-merge";
 
 export function FactoryDecisionDrawer(props: {
   row: FactoryRow;
@@ -72,19 +82,17 @@ export function FactoryDecisionDrawer(props: {
 
   const prThreads = row.pr?.localState?.threads ?? [];
   const candidateRef = row.linkedThread?.threadRef ?? (prThreads.length === 1 ? prThreads[0]?.threadRef : undefined);
-  const candidateLink = candidateRef ? parseThreadUrl(candidateRef) : undefined;
-  const localTarget = candidateLink?.backend && !candidateLink.instanceId && !candidateLink.profile
-    ? { backend: candidateLink.backend, threadId: candidateLink.threadId }
-    : undefined;
-  const createdLink = prepReceipt?.threadRef ? parseThreadUrl(prepReceipt.threadRef) : undefined;
-  const createdTarget = createdLink?.backend && !createdLink.instanceId && !createdLink.profile
-    ? { backend: createdLink.backend, threadId: createdLink.threadId }
-    : undefined;
-  const effectiveTarget = localTarget ?? createdTarget;
+  const candidateThread = candidateRef ? prThreads.find((candidate) => candidate.threadRef === candidateRef) : undefined;
+  const candidateOffline = candidateThread ? isFactoryThreadOffline(candidateThread) : false;
+  const candidateTarget = candidateOffline ? undefined : parseFactoryThreadTarget(candidateRef);
+  const createdTarget = parseFactoryThreadTarget(prepReceipt?.threadRef);
+  const effectiveTarget = candidateTarget ?? createdTarget;
+  const effectiveHostLabel = candidateThread?.instanceLabel ?? candidateThread?.instanceId;
   const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
   const alreadyPreparedForHead = Boolean(
     prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
   );
+  // Never offer a duplicate local worktree when any local or federated peer owns a thread.
   const canCreateWorktree = Boolean(
     row.pr?.lifecycle === "open" && row.pr.firstParty && !candidateRef && !createdTarget
     && prThreads.length === 0 && props.taskStarter,
@@ -107,6 +115,7 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     try {
       const pr = row.pr;
+      const repositoryKey = canonicalRepositoryKeyFromPrUrl(pr.url);
       if (action === "prepare" && !effectiveTarget && canCreateWorktree && props.taskStarter) {
         const start = await props.taskStarter();
         const result = await start(preparationMessage(pr.url, prepFeedback), true);
@@ -134,17 +143,21 @@ export function FactoryDecisionDrawer(props: {
       const receipt = action === "prepare"
         ? await prepareForFinalMerge(props.submitPreparation, effectiveTarget, pr.url, prepFeedback)
         : await props.submitPreparation({ ...effectiveTarget, input: [{ type: "text", text: assessmentMessage(pr.url) }] });
-      const threadRef = buildThreadUrl(effectiveTarget);
+      const threadRef = factoryThreadTargetUrl(effectiveTarget);
       const started = receipt.queueStatus === "started";
-      void rememberFactoryHandoff(props.projectKey, pr, threadRef, {
+      const remoteInstanceId = effectiveTarget.federationTarget?.scope === "remote"
+        ? effectiveTarget.federationTarget.instanceId
+        : undefined;
+      void rememberFactoryHandoff(props.projectKey ?? (repositoryKey ? `repo:${repositoryKey}` : undefined), pr, threadRef, {
         delivery: started ? "started" : "queued",
         hasFeedback: action === "prepare" && Boolean(prepFeedback.trim()),
       });
+      const hostSuffix = remoteInstanceId && effectiveHostLabel ? ` on ${effectiveHostLabel}` : "";
       setPrepReceipt({
         action,
         label: action === "assess"
-          ? (started ? "Assessment · Started in thread" : "Assessment · Queued in thread")
-          : (started ? "Started in thread" : "Queued in thread"),
+          ? (started ? `Assessment · Started in thread${hostSuffix}` : `Assessment · Queued in thread${hostSuffix}`)
+          : (started ? `Started in thread${hostSuffix}` : `Queued in thread${hostSuffix}`),
         threadRef,
         headOid: currentHeadOid,
       });
@@ -407,23 +420,30 @@ function LocalThreadsSection(props: {
         <ul className="factory-linked-threads">
           {localState.threads.map((thread) => {
             const target = parseThreadUrl(thread.threadRef);
-            const canOpen = Boolean(target?.backend && !target.instanceId && !target.profile);
-            const stateLabel = thread.running
-              ? "Agent running"
-              : thread.settled
-                ? "Settled"
-                : thread.snoozed
-                  ? "Snoozed"
-                  : "Active";
-            const stateTone = thread.running ? "accent" : "neutral";
+            const canOpen = Boolean(target?.backend && !target.profile);
+            const offline = isFactoryThreadOffline(thread);
+            const hostLabel = thread.instanceLabel ?? thread.instanceId;
+            const stateLabel = offline
+              ? "Offline"
+              : thread.running
+                ? (hostLabel ? `Running on ${hostLabel}` : "Agent running")
+                : thread.settled
+                  ? "Settled"
+                  : thread.snoozed
+                    ? "Snoozed"
+                    : "Active";
+            const stateTone = offline ? "warning" : thread.running ? "accent" : "neutral";
             return (
               <li key={thread.threadRef} className="factory-linked-thread">
                 <div className="factory-linked-thread__info">
                   <span className="factory-card-pill" data-tone={stateTone}>
-                    {thread.running ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
+                    {thread.running && !offline ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
                     {stateLabel}
                   </span>
-                  <code className="factory-linked-thread__id">{target?.threadId ?? thread.threadRef}</code>
+                  {hostLabel && (!thread.running || offline) ? (
+                    <span className="factory-card-pill" data-tone={offline ? "warning" : "neutral"}>{hostLabel}</span>
+                  ) : null}
+                  <code className="factory-linked-thread__id">{thread.title ?? target?.threadId ?? thread.threadRef}</code>
                 </div>
                 {canOpen ? (
                   <button
@@ -505,7 +525,7 @@ function SpecGateSection(props: {
 }) {
   const { spec } = props.run;
   const threadTarget = spec.threadRef ? parseThreadUrl(spec.threadRef) : undefined;
-  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.profile);
   return (
     <section className="factory-drawer-section" aria-label="Specification gate">
       <div className="factory-timeline-header">
@@ -680,7 +700,7 @@ function RunTimelineSection(props: {
   const canPause = canControl && run.status !== "paused";
   const canResume = run.status === "paused";
   const threadTarget = props.activeThreadRef ? parseThreadUrl(props.activeThreadRef) : undefined;
-  const canOpenThread = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  const canOpenThread = Boolean(threadTarget?.backend && !threadTarget.profile);
 
   return (
     <section className="factory-drawer-section" aria-label="Run timeline">
@@ -732,7 +752,7 @@ function RunTimelineSection(props: {
 
 function TimelineStep({ step, onOpenThread }: { step: FactoryRunStep; onOpenThread: (reference: string) => void }) {
   const threadTarget = step.threadRef ? parseThreadUrl(step.threadRef) : undefined;
-  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.profile);
   return (
     <li className="factory-timeline-step" data-status={step.status}>
       <span className="factory-timeline-dot" aria-hidden="true" />

@@ -124,6 +124,7 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     local: localThreadTodoOperations,
     remote: (target, operation, request) => runtime.requestThreadTodoOperation(target, operation, request),
     mountedThreads,
+    federationPeers: () => runtime.listVisiblePeers(),
     onUnavailable,
   });
   const unsubscribeRemoteTodos = runtime.onRemoteBackendEvent((event) => {

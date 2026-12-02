@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   primary: vi.fn(),
   route: vi.fn(),
   showFactory: vi.fn(),
+  localInstanceId: vi.fn<() => string | undefined>(() => undefined),
 }));
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => null },
@@ -21,6 +22,9 @@ vi.mock("electron", () => ({
     handle: (name: string, handler: (event: Invoke, request?: unknown) => unknown) => mocks.handlers.set(name, handler),
     removeHandler: (name: string) => mocks.handlers.delete(name),
   },
+}));
+vi.mock("../federation/federation-runtime", () => ({
+  getDesktopFederationRuntime: () => ({ localFederationInstanceId: mocks.localInstanceId }),
 }));
 vi.mock("../shell/factory-window", () => ({ showFactoryWindow: mocks.showFactory }));
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: mocks.primary }));
@@ -82,7 +86,7 @@ it("limits reads, enumeration and window creation to their authorized top-level 
   expect(list).toHaveBeenCalledOnce();
 });
 
-it("routes only local anchored evidence from the Factory top frame, without a fallback window", () => {
+it("routes local and federated anchored thread links from the Factory top frame, without a fallback window", () => {
   const main = windowFrame(WINDOW_KIND_MAIN);
   const factory = windowFrame(WINDOW_KIND_FACTORY);
   mocks.primary.mockReturnValue(main.sender);
@@ -92,13 +96,34 @@ it("routes only local anchored evidence from the Factory top frame, without a fa
     { backend: "codex", threadId: "fixture-review", messageId: "review-proof" },
     { preferWebContents: main.sender, requirePreferred: true },
   );
-  for (const invalid of [null, "https://github.com/", "pwragent://thread/thread", reference + "&profile=other",
-    reference + "&instanceId=pwr_00000000-0000-4000-a000-000000000042"]) {
-    expect(() => invoke(FACTORY_OPEN_THREAD_CHANNEL, factory, invalid)).toThrow("local thread link");
+
+  // Valid remote instanceId thread links route to the owning Federation peer in the main window.
+  const remoteInstanceId = "pwr_00000000-0000-4000-a000-000000000042";
+  invoke(FACTORY_OPEN_THREAD_CHANNEL, factory, `${reference}&instanceId=${remoteInstanceId}`);
+  expect(mocks.route).toHaveBeenLastCalledWith(
+    {
+      backend: "codex",
+      threadId: "fixture-review",
+      messageId: "review-proof",
+      federationTarget: { scope: "remote", instanceId: remoteInstanceId },
+    },
+    { preferWebContents: main.sender, requirePreferred: true },
+  );
+
+  // Links pointing at this machine's own local Federation instanceId normalize to local routing.
+  mocks.localInstanceId.mockReturnValue(remoteInstanceId);
+  invoke(FACTORY_OPEN_THREAD_CHANNEL, factory, `${reference}&instanceId=${remoteInstanceId}`);
+  expect(mocks.route).toHaveBeenLastCalledWith(
+    { backend: "codex", threadId: "fixture-review", messageId: "review-proof" },
+    { preferWebContents: main.sender, requirePreferred: true },
+  );
+
+  for (const invalid of [null, "https://github.com/", "pwragent://thread/thread", `${reference}&profile=other`]) {
+    expect(() => invoke(FACTORY_OPEN_THREAD_CHANNEL, factory, invalid)).toThrow("valid PwrAgent thread link");
   }
   expect(() => invoke(FACTORY_OPEN_THREAD_CHANNEL, { ...factory, senderFrame: {} }, reference)).toThrow("Factory window");
   expect(() => invoke(FACTORY_OPEN_THREAD_CHANNEL, main, reference)).toThrow("Factory window");
-  expect(mocks.route).toHaveBeenCalledOnce();
+  expect(mocks.route).toHaveBeenCalledTimes(3);
 
   mocks.route.mockReturnValue(undefined);
   expect(() => invoke(FACTORY_OPEN_THREAD_CHANNEL, factory, reference)).toThrow("Open the main PwrAgent window");

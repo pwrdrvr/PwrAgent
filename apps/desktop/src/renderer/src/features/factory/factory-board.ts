@@ -75,6 +75,21 @@ function isMergeQueueBlocked(localState?: FactoryLocalPullRequestState): boolean
   return localState?.mergeQueueState === "unmergeable" || localState?.mergeQueueState === "removed";
 }
 
+function runningThreadReason(localState: FactoryLocalPullRequestState, draft: boolean): string {
+  if (localState.managedReview === "running") {
+    return draft ? "Managed review running on draft" : "Managed review running";
+  }
+  const hasLocalRunning = localState.threads.some((thread) => thread.running && !thread.instanceId);
+  if (!hasLocalRunning) {
+    const remoteRunning = localState.threads.find((thread) => thread.running && thread.instanceId);
+    if (remoteRunning) {
+      const host = remoteRunning.instanceLabel ?? remoteRunning.instanceId!;
+      return draft ? `Running on ${host} (draft)` : `Running on ${host}`;
+    }
+  }
+  return draft ? "Agent thread running on draft" : "Agent thread running";
+}
+
 export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEvidenceSnapshot): FactoryStatus {
   if (!pr.firstParty) return { lane: "Waiting", reason: "Head is outside the selected repository" };
   if (pr.lifecycle !== "open") return { lane: "Waiting", reason: pr.lifecycle === "merged" ? "Merged on GitHub" : "Closed on GitHub" };
@@ -82,7 +97,7 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
     if (pr.localState?.agentRunning) {
       return {
         lane: "Agents working",
-        reason: pr.localState.managedReview === "running" ? "Managed review running on draft" : "Agent thread running on draft",
+        reason: runningThreadReason(pr.localState, true),
       };
     }
     return { lane: "Waiting", reason: "Draft pull request" };
@@ -101,7 +116,7 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (pr.localState?.agentRunning) {
     return {
       lane: "Agents working",
-      reason: pr.localState.managedReview === "running" ? "Managed review running" : "Agent thread running",
+      reason: runningThreadReason(pr.localState, false),
     };
   }
   if (evidence.ci === "pending") return { lane: "Agents working", reason: "Checks in progress" };
@@ -129,7 +144,7 @@ function activityStatus(
   if (localState?.agentRunning) {
     return {
       lane: "Agents working",
-      reason: localState.managedReview === "running" ? "Managed review running" : "Agent thread running",
+      reason: runningThreadReason(localState, false),
     };
   }
   if (activity?.checks === "pending") return { lane: "Agents working", reason: "Checks in progress" };

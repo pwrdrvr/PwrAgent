@@ -1820,6 +1820,42 @@
   border-color: var(--border-strong);
 }
 
+.factory-decision-card[data-stale="true"],
+.factory-handoff-row[data-stale="true"] {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.factory-backlog-origin {
+  margin: 0;
+  font-size: 12px;
+}
+
+.factory-decision-card__steps--plan {
+  list-style: none;
+  padding-inline-start: 0;
+}
+
+.factory-decision-card__steps--plan li[data-checked="true"] {
+  opacity: 0.72;
+}
+
+.factory-backlog-host-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.factory-backlog-host-pick .select-trigger {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
 .factory-decision-card__head {
   display: flex;
   flex-wrap: wrap;

@@ -655,6 +655,40 @@ export class RemoteThreadSummaryCache {
   }
 
   /**
+   * Read-only view of all remote navigation thread summaries currently cached
+   * in memory across peers (zero peer RPCs, zero SQLite writes). Each row is
+   * stamped with the peer's current connection status and label; disconnected
+   * peers never report active turns.
+   */
+  cachedRemoteThreads(): NavigationThreadSummary[] {
+    const result: NavigationThreadSummary[] = [];
+    for (const [instanceId, entry] of this.cache) {
+      const current = this.options.peerStatus(instanceId);
+      const connected = current.status === "connected";
+      for (const thread of entry.threads) {
+        if (!isThreadOwnedByPeer(thread, instanceId)) continue;
+        if (!connected) {
+          result.push(this.heldOfflineThread(thread, instanceId));
+          continue;
+        }
+        if (thread.federation) {
+          result.push({
+            ...thread,
+            federation: {
+              ...thread.federation,
+              instanceLabel: current.label ?? thread.federation.instanceLabel,
+              peerStatus: "connected",
+            },
+          });
+        } else {
+          result.push(thread);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
    * A single thread from a connected peer's snapshot, fetching when the cache
    * has lapsed; undefined when the peer is unreachable or the thread is absent
    * (e.g. archived). Tier 3 — it can wait on the peer. Callers that only need

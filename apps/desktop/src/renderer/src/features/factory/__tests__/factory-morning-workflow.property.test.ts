@@ -7,6 +7,15 @@ import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRow } from "../factory-board";
 import { buildHandoffStatusIndex, filterProjectDecisionTodos, handoffLiveStatus } from "../FactoryDecisionInbox";
 import {
+  buildBacklogStartRequest,
+  createEmptyFederatedTodoSnapshotState,
+  deriveCrossHostMorningHandoffs,
+  formatBacklogContinueAfterStatus,
+  partitionProjectTodos,
+  reconcileFederatedTodoSnapshot,
+} from "../factory-federation-todos";
+import { boardPreparationItems } from "../FactoryPreparation";
+import {
   projectRecentHandoffs,
   readFactoryHandoffs,
   rememberFactoryBriefHandoff,
@@ -624,5 +633,361 @@ describe("Factory morning workflow properties & scaling bounds", () => {
     }));
     expect(eligibleThreadFactoryPrs(prs, prs[0])).toHaveLength(P);
     expect(prUrlReads).toBeLessThanOrEqual(P * 4);
+  });
+
+  it("joins federated to-dos strictly by canonical repository identity across differing paths and never collides basenames", () => {
+    const repoPathArb = fc.constantFrom(
+      "/Users/alice/src/PwrAgent",
+      "/workspace/PwrAgent",
+      "/srv/build/PwrAgent",
+      "C:/dev/PwrAgent",
+    );
+    const repoIdArb = fc.constantFrom(
+      "github.com/pwrdrvr/pwragent",
+      "github.com/PwrDrvr/PwrAgent",
+      "github.com/other-org/pwragent",
+      "gitlab.com/pwrdrvr/pwragent",
+    );
+    const peerIdArb = fc.constantFrom("peer-mac", "peer-linux", "peer-win");
+
+    fc.assert(
+      fc.property(
+        repoPathArb,
+        fc.array(
+          fc.record({
+            id: fc.integer({ min: 1, max: 50 }),
+            path: repoPathArb,
+            repo: repoIdArb,
+            peer: peerIdArb,
+            useTarget: fc.boolean(),
+          }),
+          { minLength: 1, maxLength: 16 },
+        ),
+        (localPath, specs) => {
+          const projectRepo = "github.com/pwrdrvr/pwragent";
+          const todos: ThreadTodo[] = specs.map((spec, idx) => {
+            const proj = {
+              key: `directory:${spec.path}`,
+              label: "PwrAgent",
+              path: spec.path,
+              repositoryKey: spec.repo,
+            };
+            return {
+              id: `remote-todo:${spec.peer}:c-${spec.id}-${idx}`,
+              backend: "codex",
+              threadId: `t-${idx}`,
+              kind: "reminder",
+              status: "open",
+              title: `Card ${idx}`,
+              ...(spec.useTarget ? { targetProject: proj } : { sourceProject: proj }),
+              federationTarget: { scope: "remote", instanceId: spec.peer },
+              createdAt: idx + 1,
+              updatedAt: idx + 1,
+            };
+          });
+          const matched = filterProjectDecisionTodos(todos, {
+            projectKey: `directory:${localPath}`,
+            projectRepositoryKeys: [projectRepo],
+          })!;
+          const expectedIds = todos
+            .filter((_, idx) => specs[idx]!.repo.toLowerCase() === projectRepo)
+            .map((card) => card.id);
+          expect(matched.map((card) => card.id)).toEqual(expectedIds);
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("never offers duplicate local New worktree when a remote peer owns a PR (connected or disconnected)", () => {
+    const peerStatusArb = fc.constantFrom(
+      "connected" as const,
+      "disconnected" as const,
+      "connecting" as const,
+      "degraded" as const,
+    );
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            number: fc.integer({ min: 1, max: 20 }),
+            running: fc.boolean(),
+            settled: fc.boolean(),
+            peerStatus: peerStatusArb,
+          }),
+          { minLength: 1, maxLength: 10 },
+        ),
+        (prSpecs) => {
+          const seen = new Set<number>();
+          const unique = prSpecs.filter((spec) => {
+            if (seen.has(spec.number)) return false;
+            seen.add(spec.number);
+            return true;
+          });
+          const rows: FactoryRow[] = unique.map((spec) => {
+            const online = spec.peerStatus === "connected";
+            const running = online && spec.running;
+            return {
+              key: `pr:repo:${spec.number}`,
+              lane: running ? "Agents working" : "Waiting",
+              title: `PR #${spec.number}`,
+              context: `#${spec.number}`,
+              reason: running ? "Running on Mac Studio" : "Checks passing",
+              pr: {
+                number: spec.number,
+                url: `https://github.com/northwind/aster/pull/${spec.number}`,
+                title: `PR #${spec.number}`,
+                lifecycle: "open",
+                draft: false,
+                firstParty: true,
+                localState: {
+                  threads: [{
+                    threadRef: `pwragent://thread/t-${spec.number}?backend=codex&instanceId=peer-mac`,
+                    running,
+                    snoozed: false,
+                    settled: !running && spec.settled,
+                    instanceId: "peer-mac",
+                    instanceLabel: "Mac Studio",
+                    peerStatus: spec.peerStatus,
+                  }],
+                  agentRunning: running,
+                  snoozed: false,
+                  settled: !running && spec.settled,
+                },
+              },
+            };
+          });
+          const items = boardPreparationItems(rows, true, "directory:/aster");
+          expect(items).toHaveLength(unique.length);
+          for (let i = 0; i < items.length; i += 1) {
+            const item = items[i]!;
+            const spec = unique[i]!;
+            // A remote-owned PR must NEVER offer a duplicate local worktree.
+            expect(item.createThread).toBe(false);
+            if (spec.peerStatus !== "connected") {
+              expect(item.target).toBeUndefined();
+              expect(item.reason).toContain("Mac Studio");
+              expect(item.reason).toContain("offline");
+            } else if (spec.running) {
+              expect(item.defaultSkipReason).toContain("Mac Studio");
+            } else {
+              expect(item.reason).toBeUndefined();
+              expect(item.defaultSkipReason).toBeUndefined();
+              expect(item.target?.federationTarget).toEqual({ scope: "remote", instanceId: "peer-mac" });
+            }
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("reconciles out-of-order peer snapshots, preserves disconnected stale cards, and replaces on reconnect (MBT)", () => {
+    const peerIdArb = fc.constantFrom("peer-a", "peer-b");
+    const cmdArb = fc.oneof(
+      fc.record({
+        type: fc.constant("connected_snapshot" as const),
+        peer: peerIdArb,
+        cardIds: fc.uniqueArray(fc.integer({ min: 1, max: 6 }), { maxLength: 3 }),
+      }),
+      fc.record({
+        type: fc.constant("disconnect" as const),
+        peer: peerIdArb,
+      }),
+      fc.record({
+        type: fc.constant("late_stale_snapshot" as const),
+        peer: peerIdArb,
+        staleOffset: fc.integer({ min: 1, max: 3 }),
+      }),
+      fc.record({
+        type: fc.constant("reconnect" as const),
+        peer: peerIdArb,
+        cardIds: fc.uniqueArray(fc.integer({ min: 10, max: 16 }), { maxLength: 3 }),
+      }),
+    );
+
+    const makePeerCard = (peer: string, n: number): ThreadTodo => ({
+      id: `remote-todo:${peer}:c-${n}`,
+      backend: "codex",
+      threadId: `t-${n}`,
+      kind: "reminder",
+      status: "open",
+      title: `Card ${peer} #${n}`,
+      federationTarget: { scope: "remote", instanceId: peer },
+      createdAt: n * 10,
+      updatedAt: n * 10,
+    });
+
+    fc.assert(
+      fc.property(fc.array(cmdArb, { minLength: 1, maxLength: 20 }), (commands) => {
+        let state = createEmptyFederatedTodoSnapshotState();
+        let seq = 0;
+        const modelCards = new Map<string, ThreadTodo[]>();
+        const modelDisconnected = new Set<string>();
+
+        for (const cmd of commands) {
+          if (cmd.type === "late_stale_snapshot") {
+            const oldSeq = Math.max(0, seq - cmd.staleOffset);
+            if (oldSeq < state.lastSeq) {
+              const before = state;
+              state = reconcileFederatedTodoSnapshot(state, {
+                seq: oldSeq,
+                response: { todos: [makePeerCard(cmd.peer, 99)] },
+              });
+              expect(state).toBe(before);
+            }
+            continue;
+          }
+
+          seq += 1;
+          if (cmd.type === "connected_snapshot" || cmd.type === "reconnect") {
+            const peerCards = cmd.cardIds.map((n) => makePeerCard(cmd.peer, n));
+            modelCards.set(cmd.peer, peerCards);
+            modelDisconnected.delete(cmd.peer);
+          } else if (cmd.type === "disconnect") {
+            modelDisconnected.add(cmd.peer);
+          }
+
+          const liveTodos: ThreadTodo[] = [];
+          const unavailable: Array<{ instanceId: string; label: string; reason: "disconnected" }> = [];
+          for (const peer of ["peer-a", "peer-b"]) {
+            if (modelDisconnected.has(peer)) {
+              unavailable.push({ instanceId: peer, label: peer.toUpperCase(), reason: "disconnected" });
+            } else {
+              liveTodos.push(...(modelCards.get(peer) ?? []));
+            }
+          }
+
+          state = reconcileFederatedTodoSnapshot(state, {
+            seq,
+            response: { todos: liveTodos, unavailableInstances: unavailable },
+          });
+
+          // Every disconnected peer stays flagged stale and retains its previously observed cards.
+          for (const peer of ["peer-a", "peer-b"]) {
+            expect(state.disconnectedInstanceIds.has(peer)).toBe(modelDisconnected.has(peer));
+            const expectedIds = (modelCards.get(peer) ?? []).map((card) => card.id).sort();
+            const actualIds = state.todos
+              .filter((card) => card.federationTarget?.instanceId === peer)
+              .map((card) => card.id)
+              .sort();
+            expect(actualIds).toEqual(expectedIds);
+          }
+          // Never duplicate card IDs.
+          expect(new Set(state.todos.map((card) => card.id)).size).toBe(state.todos.length);
+        }
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 60) },
+    );
+  });
+
+  it("partitions lanes, builds cross-host backlog start requests with worktree default, and derives cross-host handoffs in O(H+T+R)", () => {
+    const remoteStartCard: ThreadTodo = {
+      id: "remote-todo:peer-a:backlog-1",
+      backend: "codex",
+      threadId: "t-origin",
+      kind: "handoff",
+      status: "open",
+      title: "Follow-up pagination",
+      federationTarget: { scope: "remote", instanceId: "peer-a" },
+      action: {
+        type: "start_thread",
+        prompt: "Implement pagination",
+        executionMode: "full-access",
+        continueAfter: {
+          mode: "all",
+          continuation: "Implement pagination",
+          conditions: [{ backend: "codex", threadId: "t-origin", when: "pr_merged", prUrl: "https://github.com/northwind/aster/pull/42" }],
+        },
+      },
+      createdAt: 100,
+      updatedAt: 100,
+    };
+
+    const lanes = partitionProjectTodos([remoteStartCard]);
+    expect(lanes.backlogCards).toHaveLength(1);
+    expect(lanes.mergeCards).toHaveLength(0);
+    expect(lanes.decisionCards).toHaveLength(0);
+    expect(formatBacklogContinueAfterStatus(remoteStartCard)).toEqual({
+      gated: true,
+      label: "Waiting on PR #42 merge",
+    });
+
+    // Starting on the card's own owner omits startOnInstanceId and enforces worktree mode + seenExecutionMode.
+    expect(buildBacklogStartRequest({
+      card: remoteStartCard,
+      targetHostKey: "peer-a",
+      localInstanceId: "local-id",
+    })).toEqual({
+      id: remoteStartCard.id,
+      federationTarget: { scope: "remote", instanceId: "peer-a" },
+      workMode: "worktree",
+      seenExecutionMode: "full-access",
+      seenNativeAccessMode: "none",
+    });
+
+    // Starting on this machine routes startOnInstanceId = localInstanceId.
+    expect(buildBacklogStartRequest({
+      card: remoteStartCard,
+      targetHostKey: "local",
+      localInstanceId: "local-id",
+    })).toEqual({
+      id: remoteStartCard.id,
+      federationTarget: { scope: "remote", instanceId: "peer-a" },
+      startOnInstanceId: "local-id",
+      workMode: "worktree",
+      seenExecutionMode: "full-access",
+      seenNativeAccessMode: "none",
+    });
+
+    // Linear O(H + T + R) scaling for cross-host derived handoffs with empty localStorage.
+    const N = 200;
+    let rowReads = 0;
+    const rows: FactoryRow[] = Array.from({ length: N }, (_, i) => new Proxy({
+      key: `pr:r:${i + 1}`,
+      lane: "Agents working" as const,
+      title: `PR #${i + 1}`,
+      context: `#${i + 1}`,
+      reason: "Running on Mac Studio",
+      pr: {
+        number: i + 1,
+        url: `https://github.com/northwind/aster/pull/${i + 1}`,
+        title: `PR #${i + 1}`,
+        lifecycle: "open" as const,
+        draft: false,
+        firstParty: true,
+        localState: {
+          threads: [{
+            threadRef: `pwragent://thread/rt-${i + 1}?backend=codex&instanceId=peer-a`,
+            running: true,
+            snoozed: false,
+            settled: false,
+            instanceId: "peer-a",
+            instanceLabel: "Mac Studio",
+            peerStatus: "connected" as const,
+          }],
+          agentRunning: true,
+          snoozed: false,
+          settled: false,
+        },
+      },
+    }, {
+      get(target, prop, receiver) {
+        if (prop === "pr") rowReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    }));
+    const index = buildHandoffStatusIndex([], rows);
+    const derived = deriveCrossHostMorningHandoffs({
+      rows,
+      cards: [],
+      optimisticHandoffs: [],
+      statusIndex: index,
+      peerLabels: new Map([["peer-a", "Mac Studio"]]),
+      disconnectedInstanceIds: new Set(),
+    });
+    expect(derived).toHaveLength(N);
+    expect(derived[0]?.status.label).toBe("Running on Mac Studio");
+    expect(rowReads).toBeLessThanOrEqual(N * 4);
   });
 });

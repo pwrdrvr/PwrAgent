@@ -1,9 +1,10 @@
 import type { DirectorySummaryKind } from "@pwragent/shared/contracts/navigation";
 import type { LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ProjectRepositoryIdentity } from "@pwragent/shared/federation-project-match";
-import type { ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
+import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import { canonicalizeNavigationPath, classifyDirectory, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { findPeerCounterpartDirectory } from "@pwragent/shared/federation-project-match";
+import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
 
 /** One row of the Directories lens, as the directory-index query lists it. */
 export type ThreadTodoProjectCandidate = ProjectRepositoryIdentity & {
@@ -21,6 +22,20 @@ export type ThreadTodoProjectMatch =
 
 const MAX_LISTED_PROJECTS = 20;
 
+function projectRepositoryFields(source: ProjectRepositoryIdentity | undefined): ProjectRepositoryIdentity {
+  if (!source) return {};
+  const repositoryKey = normalizeCanonicalRepositoryKey(source.repositoryKey);
+  const keys = new Set<string>();
+  for (const key of source.repositoryKeys ?? []) {
+    const normalized = normalizeCanonicalRepositoryKey(key);
+    if (normalized) keys.add(normalized);
+  }
+  return {
+    ...(repositoryKey ? { repositoryKey } : {}),
+    ...(keys.size > 0 ? { repositoryKeys: [...keys] } : {}),
+  };
+}
+
 /**
  * The projects a card can name: the Directories lens rows that are real
  * directories. Workspaces and unlinked rows are not somewhere work can be
@@ -37,6 +52,7 @@ export function threadTodoProjectChoices(
       key: candidate.key,
       label: candidate.label,
       path: candidate.path,
+      ...projectRepositoryFields(candidate),
     });
   }
   return [...projects.values()];
@@ -153,17 +169,22 @@ export function threadTodoProjectForDirectory(
   if (!directory) return undefined;
   const descriptor = classifyDirectory(directory);
   const row = candidates.find((candidate) => candidate.key === descriptor.key);
+  const identity = projectRepositoryFields({
+    repositoryKey: row?.repositoryKey ?? directory.repositoryKey,
+    repositoryKeys: row?.repositoryKeys?.length ? row.repositoryKeys : directory.repositoryKeys,
+  });
   return {
     key: descriptor.key,
     label: row?.label ?? descriptor.label,
     path: descriptor.path ?? directory.path,
+    ...identity,
   };
 }
 
 /**
  * The repository a card's project clones, read from this machine's own row
- * for it. The card stores only key, label and path, and a key is a path on
- * this machine, so the row is found by key and then by path.
+ * for it, falling back to any canonical repository identity already captured
+ * on the card's project.
  */
 export function threadTodoProjectIdentity(
   project: ThreadTodoProject,
@@ -172,11 +193,65 @@ export function threadTodoProjectIdentity(
   const row = candidates.find((candidate) => candidate.key === project.key)
     ?? candidates.find((candidate) =>
       candidate.path !== undefined && samePath(candidate.path, project.path, false));
+  const identity = projectRepositoryFields({
+    repositoryKey: row?.repositoryKey ?? project.repositoryKey,
+    repositoryKeys: row?.repositoryKeys?.length ? row.repositoryKeys : project.repositoryKeys,
+  });
   return {
     ...project,
-    ...(row?.repositoryKey ? { repositoryKey: row.repositoryKey } : {}),
-    ...(row?.repositoryKeys?.length ? { repositoryKeys: row.repositoryKeys } : {}),
+    ...identity,
   };
+}
+
+/**
+ * Hydrates missing canonical repository identity on stored cards in O(P + T)
+ * using already-cached directory metadata (zero extra git spawns and zero
+ * SQLite writes).
+ */
+export function hydrateThreadTodosProjectIdentity(
+  todos: readonly ThreadTodo[],
+  candidates: readonly ThreadTodoProjectCandidate[],
+): ThreadTodo[] {
+  if (todos.length === 0 || candidates.length === 0) return [...todos];
+  const byKey = new Map<string, ThreadTodoProjectCandidate>();
+  const byPath = new Map<string, ThreadTodoProjectCandidate>();
+  for (const candidate of candidates) {
+    if (!candidate.repositoryKey && !candidate.repositoryKeys?.length) continue;
+    if (!byKey.has(candidate.key)) byKey.set(candidate.key, candidate);
+    if (candidate.path) {
+      const normalized = navigationPathIdentity(candidate.path, false);
+      if (normalized && !byPath.has(normalized)) byPath.set(normalized, candidate);
+    }
+  }
+  if (byKey.size === 0 && byPath.size === 0) return [...todos];
+  const hydrate = (project: ThreadTodoProject | undefined): ThreadTodoProject | undefined => {
+    if (!project || (project.repositoryKey && project.repositoryKeys?.length)) return project;
+    const match = byKey.get(project.key)
+      ?? byPath.get(navigationPathIdentity(project.path, false));
+    if (!match) return project;
+    const identity = projectRepositoryFields({
+      repositoryKey: project.repositoryKey ?? match.repositoryKey,
+      repositoryKeys: project.repositoryKeys?.length ? project.repositoryKeys : match.repositoryKeys,
+    });
+    if (!identity.repositoryKey && !identity.repositoryKeys?.length) return project;
+    if (
+      identity.repositoryKey === project.repositoryKey
+      && (!identity.repositoryKeys?.length || Boolean(project.repositoryKeys?.length))
+    ) {
+      return project;
+    }
+    return { ...project, ...identity };
+  };
+  return todos.map((todo) => {
+    const sourceProject = hydrate(todo.sourceProject);
+    const targetProject = hydrate(todo.targetProject);
+    if (sourceProject === todo.sourceProject && targetProject === todo.targetProject) return todo;
+    return {
+      ...todo,
+      ...(sourceProject ? { sourceProject } : {}),
+      ...(targetProject ? { targetProject } : {}),
+    };
+  });
 }
 
 /**

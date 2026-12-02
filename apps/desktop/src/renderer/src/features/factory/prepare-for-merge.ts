@@ -1,9 +1,55 @@
 import type { SubmitThreadReplyRequest, SubmitThreadReplyResponse } from "@pwragent/shared/contracts/agent";
 import { resolvePullRequestIdentity, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
+import type { FactoryLinkedThreadSummary } from "@pwragent/shared/factory-projection";
 import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 
 export type SubmitPreparation = (request: SubmitThreadReplyRequest) => Promise<SubmitThreadReplyResponse>;
+export type FactoryThreadTarget = Pick<SubmitThreadReplyRequest, "backend" | "threadId" | "federationTarget">;
+
+/** Parses a navigation thread URL into a local or federated submit target. */
+export function parseFactoryThreadTarget(ref: string | undefined): FactoryThreadTarget | undefined {
+  const link = ref ? parseThreadUrl(ref) : undefined;
+  if (!link?.backend || link.profile) return undefined;
+  return {
+    backend: link.backend,
+    threadId: link.threadId,
+    ...(link.instanceId ? { federationTarget: { scope: "remote" as const, instanceId: link.instanceId } } : {}),
+  };
+}
+
+/** Builds a navigation thread URL preserving any remote federation `instanceId`. */
+export function factoryThreadTargetUrl(target: FactoryThreadTarget): string {
+  return buildThreadUrl({
+    backend: target.backend,
+    threadId: target.threadId,
+    ...(target.federationTarget?.scope === "remote" ? { instanceId: target.federationTarget.instanceId } : {}),
+  });
+}
+
+/** Builds a navigation thread URL for a local or federated to-do card. */
+export function threadTodoUrl(card: Pick<ThreadTodo, "backend" | "threadId" | "federationTarget">): string {
+  return buildThreadUrl({
+    backend: card.backend,
+    threadId: card.threadId,
+    ...(card.federationTarget?.scope === "remote" ? { instanceId: card.federationTarget.instanceId } : {}),
+  });
+}
+
+export function isFactoryThreadOffline(thread: Pick<FactoryLinkedThreadSummary, "instanceId" | "peerStatus">): boolean {
+  return Boolean(thread.instanceId && thread.peerStatus && thread.peerStatus !== "connected");
+}
+
+export function formatFactoryThreadTargetLabel(
+  thread: Pick<FactoryLinkedThreadSummary, "running" | "instanceId" | "instanceLabel" | "peerStatus">,
+): string {
+  const host = thread.instanceLabel ?? thread.instanceId;
+  if (!host) return thread.running ? "Running locally" : "Existing thread";
+  if (isFactoryThreadOffline(thread)) return `Offline · ${host}`;
+  return thread.running ? `Running on ${host}` : `Existing thread · ${host}`;
+}
 
 export function attachedPrProjectKey(thread: NavigationThreadSummary, pr: PrSummary): string | undefined {
   const projectKey = thread.homeProject?.directoryKey ?? thread.checkoutProject?.key;

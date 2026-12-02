@@ -11,6 +11,7 @@ import {
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
 } from "../../../shared/ipc";
+import { getDesktopFederationRuntime } from "../../federation/federation-runtime";
 import { showFactoryWindow } from "../factory-window";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
@@ -90,10 +91,22 @@ export function registerFactoryIpcHandlers(
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);
     const ref = typeof reference === "string" && reference.length <= 1024 ? parseThreadUrl(reference) : undefined;
-    if (!ref?.backend || ref.instanceId || ref.profile) throw new Error("This evidence has no local thread link.");
+    if (!ref?.backend || ref.profile) throw new Error("This evidence has no valid PwrAgent thread link.");
+    let localInstanceId: string | undefined;
+    if (ref.instanceId) {
+      try {
+        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      } catch {
+        localInstanceId = undefined;
+      }
+    }
+    const remoteInstanceId = ref.instanceId && ref.instanceId !== localInstanceId ? ref.instanceId : undefined;
     const target = primaryMainWindowWebContents();
     const routed = target && requestShowThread({
-      backend: ref.backend, threadId: ref.threadId, messageId: ref.messageId,
+      backend: ref.backend,
+      threadId: ref.threadId,
+      ...(ref.messageId ? { messageId: ref.messageId } : {}),
+      ...(remoteInstanceId ? { federationTarget: { scope: "remote", instanceId: remoteInstanceId } } : {}),
     }, { preferWebContents: target, requirePreferred: true });
     if (!routed) throw new Error("Open the main PwrAgent window to view this thread.");
   });

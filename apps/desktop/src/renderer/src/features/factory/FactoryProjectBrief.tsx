@@ -19,14 +19,19 @@ export function projectBriefMessage(projectLabel: string, brief: string): string
 export function FactoryProjectBrief({
   project,
   api,
+  initialBrief,
+  initialBriefNonce,
   onOpenDecisions,
 }: {
   project: FactoryProjectOption;
   api: DesktopApi;
+  initialBrief?: string;
+  initialBriefNonce?: number;
   onOpenDecisions?: () => void;
 }) {
   const [prevProjectKey, setPrevProjectKey] = useState(project.key);
-  const [brief, setBrief] = useState("");
+  const [prevInitialNonce, setPrevInitialNonce] = useState(initialBriefNonce);
+  const [brief, setBrief] = useState(() => initialBrief ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [thread, setThread] = useState<MaterializeDirectoryLaunchpadResponse>();
@@ -40,7 +45,17 @@ export function FactoryProjectBrief({
 
   if (prevProjectKey !== project.key) {
     setPrevProjectKey(project.key);
-    setBrief("");
+    setPrevInitialNonce(initialBriefNonce);
+    setBrief(initialBrief ?? "");
+    setBusy(false);
+    setError("");
+    setThread(undefined);
+    setSent(false);
+    submitting.current = false;
+    requestSeqRef.current += 1;
+  } else if (initialBriefNonce !== undefined && initialBriefNonce !== prevInitialNonce) {
+    setPrevInitialNonce(initialBriefNonce);
+    setBrief(initialBrief ?? "");
     setBusy(false);
     setError("");
     setThread(undefined);

@@ -461,7 +461,13 @@ async function observeGithub(
     || !id || !name || fullName?.toLowerCase() !== `${remote.owner}/${remote.repo}`.toLowerCase()
     || (selection && id !== selection.repositoryId)) repositoryError();
 
-  const repository = { host: HOST, id, owner: remote.owner, name } as const;
+  const repository = {
+    host: HOST,
+    id,
+    owner: remote.owner,
+    name,
+    repositoryKey: `${HOST}/${remote.owner}/${name}`.toLowerCase(),
+  } as const;
   const observedAt = now();
   const page = record(data.pullRequests);
   const morePullRequests = record(page.pageInfo).hasNextPage;
@@ -602,7 +608,13 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const branch = requestedBranch ? await readFactoryBranch(project.path, `${HOST}/${owner}/${remote.repo}`, requestedBranch, ports.readReview, now) : undefined;
   const candidate = branch?.candidate;
   if (candidate && !selection) return {
-    projectKey, repository: { host: HOST, owner, name: remote.repo },
+    projectKey,
+    repository: {
+      host: HOST,
+      owner,
+      name: remote.repo,
+      repositoryKey: `${HOST}/${owner}/${remote.repo}`.toLowerCase(),
+    },
     authority: { source: "local_owner_git", observedAt: candidate.authority.observedAt },
     inventory: "unobserved", pullRequests: [], truncated: false, candidate,
   };

@@ -59,6 +59,7 @@ import { readPullRequestBase } from "../pr-status/pull-request-base-lookup";
 import { createThreadTodoStorage } from "../storage/desktop-runtime-storage.js";
 import {
   findPeerThreadTodoProject,
+  hydrateThreadTodosProjectIdentity,
   threadTodoProjectIdentity,
   matchThreadTodoProject,
   threadTodoProjectChoices,
@@ -344,7 +345,15 @@ export function installThreadTodoRuntime(params: {
     ],
     loadOwners: params.feed.loadOwners,
     managedThreadKeys: params.feed.managedThreadKeys,
-    withDispatchDefaults: (cards) => todos.withDispatchDefaults(cards),
+    withDispatchDefaults: async (cards) => {
+      const withDefaults = await todos.withDispatchDefaults(cards);
+      const needsRepositoryHydration = withDefaults.some((todo) =>
+        (todo.sourceProject && !todo.sourceProject.repositoryKey)
+        || (todo.targetProject && !todo.targetProject.repositoryKey),
+      );
+      if (!needsRepositoryHydration) return withDefaults;
+      return hydrateThreadTodosProjectIdentity(withDefaults, await listProjects().catch(() => []));
+    },
     mergeMethods: () => todos.mergeMethodPreferences(),
   }, params.feed.onDelta);
   const liveFeed = feed;

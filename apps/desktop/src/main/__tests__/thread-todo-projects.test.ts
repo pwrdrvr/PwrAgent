@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   findPeerThreadTodoProject,
+  hydrateThreadTodosProjectIdentity,
   matchThreadTodoProject,
   threadTodoProjectChoices,
   threadTodoProjectIdentity,
@@ -173,5 +174,41 @@ describe("matching a project across machines by its repository", () => {
   it("ignores malformed repository keys in a peer's request", () => {
     const request = { ...card, repositoryKey: 42, repositoryKeys: [null, ORIGIN] } as unknown as typeof card;
     expect(findPeerThreadTodoProject(request, windows)?.key).toBe("directory:C:/src/PwrAgent");
+  });
+
+  it("hydrates missing canonical repository identity onto stored to-do cards in O(P + T) without extra git spawns", () => {
+    const stored = [
+      {
+        id: "t1",
+        backend: "codex" as const,
+        threadId: "th-1",
+        kind: "reminder" as const,
+        status: "open" as const,
+        title: "Older stored card",
+        sourceProject: { key: "directory:/Users/fixture/src/PwrAgnt", label: "PwrAgnt", path: "/Users/fixture/src/PwrAgnt" },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "t2",
+        backend: "codex" as const,
+        threadId: "th-2",
+        kind: "reminder" as const,
+        status: "open" as const,
+        title: "Already stamped",
+        sourceProject: {
+          key: "directory:/Users/fixture/src/PwrAgnt",
+          label: "PwrAgnt",
+          path: "/Users/fixture/src/PwrAgnt",
+          repositoryKey: ORIGIN,
+        },
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ];
+    const hydrated = hydrateThreadTodosProjectIdentity(stored, mac);
+    expect(hydrated[0]?.sourceProject?.repositoryKey).toBe(ORIGIN);
+    // Already-stamped card keeps the exact same reference (no unnecessary allocations).
+    expect(hydrated[1]).toBe(stored[1]);
   });
 });

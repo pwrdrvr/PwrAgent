@@ -182,6 +182,10 @@ function FactoryKanbanCard(props: {
   const activity = row.pr?.activity;
   const localState = row.pr?.localState;
   const threads = linkedThreadCount(row);
+  const remoteOwner = localState?.threads.find((thread) => thread.running && thread.instanceId)
+    ?? localState?.threads.find((thread) => Boolean(thread.instanceId));
+  const remoteHostLabel = remoteOwner ? (remoteOwner.instanceLabel ?? remoteOwner.instanceId) : undefined;
+  const remoteOffline = Boolean(remoteOwner?.peerStatus && remoteOwner.peerStatus !== "connected");
   const agentActive = Boolean(localState?.agentRunning || row.run?.status === "active");
   const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning && row.run?.status !== "active");
   const size = activity?.size;
@@ -206,6 +210,11 @@ function FactoryKanbanCard(props: {
           {agentActive ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
           {status.label}
         </span>{" "}
+        {remoteHostLabel ? (
+          <span className="factory-card-pill" data-tone={remoteOffline ? "warning" : "neutral"}>
+            {remoteOffline ? `${remoteHostLabel} · offline` : remoteHostLabel}
+          </span>
+        ) : null}
         {row.role && !status.label.startsWith(row.role) ? (
           <span className="factory-role-chip">
             <span className="factory-role-dot" aria-hidden="true" />
