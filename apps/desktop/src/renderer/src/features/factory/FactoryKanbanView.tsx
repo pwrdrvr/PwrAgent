@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { SignalCount } from "../../components/SignalCount";
 import { ChevronDownIcon } from "../../icons/ChevronDownIcon";
 import { ChevronRightIcon } from "../../icons/ChevronRightIcon";
@@ -18,6 +19,7 @@ import {
 export function FactoryKanbanView(props: {
   rows: readonly FactoryRow[];
   selectedKey?: string;
+  preparedPrUrls?: ReadonlySet<string>;
   onSelect: (row: FactoryRow) => void;
 }) {
   const columns = partitionKanbanRows(props.rows);
@@ -46,6 +48,7 @@ export function FactoryKanbanView(props: {
             column={column}
             rows={columns[column]}
             selectedKey={props.selectedKey}
+            preparedPrUrls={props.preparedPrUrls}
             onSelect={props.onSelect}
           />
         ))}
@@ -86,6 +89,7 @@ export function FactoryKanbanView(props: {
                       row={row}
                       column="Snoozed / Intake"
                       selected={props.selectedKey === row.key}
+                      prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
                       onSelect={props.onSelect}
                     />
                   </li>
@@ -105,6 +109,7 @@ function FactoryKanbanColumnView(props: {
   column: FactoryKanbanColumn;
   rows: readonly FactoryRow[];
   selectedKey?: string;
+  preparedPrUrls?: ReadonlySet<string>;
   onSelect: (row: FactoryRow) => void;
 }) {
   const { column, rows } = props;
@@ -129,6 +134,7 @@ function FactoryKanbanColumnView(props: {
                 row={row}
                 column={column}
                 selected={props.selectedKey === row.key}
+                prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
                 onSelect={props.onSelect}
               />
             </li>
@@ -168,9 +174,10 @@ function FactoryKanbanCard(props: {
   row: FactoryRow;
   column: FactoryKanbanColumn;
   selected: boolean;
+  prepared?: boolean;
   onSelect: (row: FactoryRow) => void;
 }) {
-  const { row, column, selected } = props;
+  const { row, column, selected, prepared } = props;
   const status = factoryCardStatus(row);
   const activity = row.pr?.activity;
   const localState = row.pr?.localState;
@@ -204,6 +211,9 @@ function FactoryKanbanCard(props: {
             <span className="factory-role-dot" aria-hidden="true" />
             {row.role}
           </span>
+        ) : null}
+        {prepared && !agentActive && row.pr?.lifecycle === "open" ? (
+          <span className="factory-card-pill" data-tone="info">Prepared</span>
         ) : null}
       </span>{" "}
 

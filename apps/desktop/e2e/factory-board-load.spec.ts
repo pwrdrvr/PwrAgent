@@ -3,7 +3,7 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
-import { FACTORY_PROJECT_READ_CHANNEL } from "../src/shared/ipc";
+import { AGENT_SUBMIT_THREAD_REPLY_CHANNEL, FACTORY_PROJECT_READ_CHANNEL } from "../src/shared/ipc";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { expect, test } from "./fixtures/electron-test";
 import {
@@ -304,8 +304,8 @@ for (const theme of themes) {
       const queue = factory.getByRole("region", { name: "Outcomes", exact: true });
       await expect(queue.getByRole("region", { name: "Needs you", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
       await expect(queue.getByRole("region", { name: "Draft / Building", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
-      await expect(queue.getByRole("region", { name: "Checks & Review", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
-      await expect(queue.getByRole("region", { name: "Ready to land", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
+      await expect(queue.getByRole("region", { name: "Checks & Review", exact: true }).locator("[data-pr-number]")).toHaveCount(3);
+      await expect(queue.getByRole("region", { name: "Ready to land", exact: true }).locator("[data-pr-number]")).toHaveCount(1);
 
       // Snoozed / Intake shelf starts collapsed.
       const snoozedToggle = queue.getByRole("button", { name: /Snoozed \/ Intake/ });
@@ -315,6 +315,25 @@ for (const theme of themes) {
         await mkdir(captureDir, { recursive: true });
         await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-kanban-${theme}-after.png`) });
       }
+
+      const prepare = queue.getByRole("button", { name: "Prepare pull requests", exact: true });
+      await prepare.click();
+      await queue.getByRole("checkbox", { name: /#401 Fix queue retry/ }).check();
+      await queue.getByRole("checkbox", { name: /#407 Add live Kanban/ }).check();
+      await queue.getByLabel("Feedback for #401").fill("Cover the rate-limit retry path.");
+      if (captureDir) {
+        await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-prepare-${theme}.png`) });
+      }
+      // These fixture PRs name synthetic threads. Accept their messages at the owner's IPC boundary.
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, channel) => {
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, (_event, request: { threadId: string }) => ({
+          threadId: request.threadId, backend: "codex", queueStatus: "queued", queueEntryId: `fixture-${request.threadId}`,
+        }));
+      }, AGENT_SUBMIT_THREAD_REPLY_CHANNEL));
+      await queue.getByRole("button", { name: "Prepare 2 for final merge", exact: true }).click();
+      await expect(queue.getByText("Queued in thread", { exact: true })).toHaveCount(2);
+      await prepare.click();
 
       // Expand Snoozed / Intake and verify PR #409 appears.
       await snoozedToggle.click();

@@ -5810,6 +5810,20 @@ textarea,
   line-height: 1;
 }
 
+.runtime-identity__factory {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.runtime-identity__factory-icon {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
 .runtime-identity__button:hover,
 .runtime-identity__button:focus-visible {
   border-color: var(--accent-border);
@@ -10962,6 +10976,94 @@ button.stack-display__thread,
   margin-left: -1px;
   background: var(--text-primary);
   opacity: 0.72;
+}
+
+.thread-factory-actions {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.thread-factory-actions__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.thread-factory-actions__eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.thread-factory-actions__note-toggle {
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.thread-factory-actions__note-toggle:hover {
+  text-decoration: underline;
+}
+
+.thread-factory-actions__note {
+  width: 100%;
+  min-height: 28px;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.thread-factory-actions__primary {
+  display: grid;
+}
+
+.thread-factory-actions__secondary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+
+.thread-factory-actions__btn {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  text-align: center;
+  justify-content: center;
+}
+
+.thread-factory-actions__status {
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.thread-factory-actions__reasons {
+  margin: 4px 0 0;
+  padding-inline-start: 16px;
+}
+
+.thread-factory-actions__error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .sidebar-thread-card__footer {

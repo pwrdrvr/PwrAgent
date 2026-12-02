@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { registerWindowChannels, WINDOW_KIND_FACTORY, WINDOW_KIND_MAIN } from "../shell/window-channels";
@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (event: Invoke, request?: unknown) => unknown>(),
   primary: vi.fn(),
   route: vi.fn(),
+  showFactory: vi.fn(),
 }));
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => null },
@@ -21,6 +22,7 @@ vi.mock("electron", () => ({
     removeHandler: (name: string) => mocks.handlers.delete(name),
   },
 }));
+vi.mock("../shell/factory-window", () => ({ showFactoryWindow: mocks.showFactory }));
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: mocks.primary }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: mocks.route }));
 
@@ -66,6 +68,12 @@ it("limits reads, enumeration and window creation to their authorized top-level 
     expect(() => invoke(FACTORY_PROJECT_READ_CHANNEL, denied)).toThrow("local operator");
   }
   expect(read).toHaveBeenCalledTimes(2);
+
+  invoke(FACTORY_OPEN_WINDOW_CHANNEL, local);
+  for (const denied of [remote, factory, subframe, mainSubframe]) {
+    expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, denied)).toThrow("local sidebar");
+  }
+  expect(mocks.showFactory).toHaveBeenCalledOnce();
 
   invoke(FACTORY_PROJECTS_CHANNEL, factory);
   for (const denied of [local, remote, subframe]) {

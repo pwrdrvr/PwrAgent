@@ -39,6 +39,7 @@ export function FactoryWalkthroughPanel(props: {
   actionError?: string;
   onSelectQueue: (queueId: FactoryWalkthroughQueueId) => void;
   onBack: () => void;
+  onSetupSemiAuto?: () => void;
   onPass: (rowKey: string) => void;
   onResetPassed: () => void;
   onOpenThread: (threadRef: string) => void;
@@ -70,6 +71,25 @@ export function FactoryWalkthroughPanel(props: {
   const canSquashMerge = Boolean(
     prNumber && prUrl && !current?.prDraft && (current?.prLifecycle === undefined || current?.prLifecycle === "open"),
   );
+  const hasConflict = run?.mergeableState === "conflicting" || run?.mergeableState === "dirty"
+    || pr?.localState?.mergeable === "conflicting";
+  const isBlocked = run?.mergeableState === "blocked";
+  const mergeReady = Boolean(
+    canSquashMerge && current?.checksPassed && !current?.checksPending && current?.reviewApproved && !hasConflict && !isBlocked,
+  );
+  const mergeCaution = !canSquashMerge
+    ? undefined
+    : hasConflict
+      ? "Merge conflicts must be resolved before merging."
+      : isBlocked
+        ? "Branch protection or merge rules currently block merging."
+        : current?.checksPending
+          ? "Checks are still running on this commit."
+          : !current?.checksPassed
+            ? "Required checks have not passed on this commit."
+            : !current?.reviewApproved
+              ? "Independent review or approval seats are not yet cleared."
+              : undefined;
   const canArmAutoMerge = Boolean(
     prNumber && prUrl && headOid && (current?.prLifecycle === undefined || current?.prLifecycle === "open") && !isClientAutoMergeArmed,
   );
@@ -90,6 +110,9 @@ export function FactoryWalkthroughPanel(props: {
           <p className="factory-context">{meta.description}</p>
         </div>
         <div className="factory-actions">
+          {props.onSetupSemiAuto ? (
+            <button className="button button--secondary" type="button" onClick={props.onSetupSemiAuto}>Set up semi-auto</button>
+          ) : null}
           {props.partition.passedKeys.length > 0 ? (
             <button className="button button--secondary" type="button" onClick={props.onResetPassed} disabled={props.busy}>
               Reset passed ({props.partition.passedKeys.length})
@@ -236,9 +259,10 @@ export function FactoryWalkthroughPanel(props: {
                 Every action runs only when you dispatch it. Client auto-merge pins to commit{" "}
                 <code>{headOid ? headOid.slice(0, 7) : "unknown"}</code> and cancels automatically if a new push lands.
               </p>
+              {mergeCaution ? <p className="factory-warning">{mergeCaution}</p> : null}
               <div className="factory-actions">
                 <button
-                  className="button button--primary"
+                  className={mergeReady ? "button button--primary" : "button button--secondary"}
                   type="button"
                   disabled={props.busy || !canSquashMerge}
                   onClick={() => {

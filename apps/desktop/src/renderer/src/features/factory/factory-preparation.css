@@ -1,0 +1,213 @@
+.factory-preparation {
+  padding: 14px 24px 24px;
+  display: grid;
+  gap: 12px;
+}
+
+.factory-preparation-intro {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+  max-width: 78ch;
+}
+
+.factory-preparation fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.factory-preparation-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.factory-preparation-summary[data-tone="warning"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.factory-preparation-summary[data-tone="success"] {
+  border-color: var(--border-strong);
+}
+
+.factory-preparation-summary__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.factory-preparation-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.factory-preparation-hint {
+  margin-inline-start: 4px;
+}
+
+.factory-preparation-list {
+  display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.factory-preparation-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.factory-preparation-item:last-child {
+  border-bottom: 0;
+}
+
+.factory-preparation-item[data-selected="true"] {
+  background: var(--bg-row-active);
+}
+
+.factory-preparation-item[data-error="true"] {
+  background: var(--accent-soft);
+}
+
+.factory-preparation-item[data-disabled="true"] {
+  opacity: 0.65;
+}
+
+.factory-preparation-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.factory-preparation-pr {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.factory-preparation-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.factory-preparation-item[data-disabled="true"] .factory-preparation-label,
+.factory-preparation-item[data-accepted="true"] .factory-preparation-label {
+  cursor: default;
+}
+
+.factory-preparation-label input[type="checkbox"] {
+  flex: 0 0 auto;
+  margin: 0;
+  align-self: center;
+  accent-color: var(--accent);
+}
+
+.factory-preparation-num {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.factory-preparation-title {
+  overflow-wrap: anywhere;
+}
+
+.factory-preparation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-inline-start: 22px;
+}
+
+.factory-preparation-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 1 auto;
+}
+
+.factory-preparation-target {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.factory-preparation-thread-pick {
+  min-width: 170px;
+}
+
+.factory-preparation-feedback {
+  padding-inline-start: 22px;
+}
+
+.factory-preparation-feedback .settings-input {
+  width: 100%;
+  max-width: 680px;
+  box-sizing: border-box;
+}
+
+.factory-preparation-error {
+  padding-inline-start: 22px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.sidebar-preparation-dialog {
+  width: min(720px, 92vw);
+  max-width: 720px;
+  max-height: 82vh;
+  overflow: auto;
+  display: grid;
+  gap: 12px;
+}
+
+.sidebar-preparation-dialog .factory-preparation {
+  padding: 0;
+}
+
+.sidebar-preparation-dialog__header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sidebar-preparation-dialog__header h2 {
+  margin: 0;
+  font-size: 16px;
+}

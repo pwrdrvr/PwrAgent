@@ -113,3 +113,14 @@ export function mainWindowEventChannels(
     WINDOW_SHOW_THREAD_CHANNEL,
   ];
 }
+
+/**
+ * Push channels subscribed by the Factory auxiliary window: appearance theme
+ * updates, live Project to-dos changes, and runtime settings updates (such as
+ * a custom worktree base directory).
+ */
+export const FACTORY_WINDOW_EVENT_CHANNELS = [
+  APPEARANCE_CHANGED_EVENT_CHANNEL,
+  THREAD_TODOS_CHANGED_EVENT_CHANNEL,
+  SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
+] as const;
