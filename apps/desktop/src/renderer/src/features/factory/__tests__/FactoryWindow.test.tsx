@@ -7,7 +7,7 @@ import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { chooseSelectOption } from "../../../test/select";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
-import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
+import { FactoryPolicyPanel, semiAutoPolicyPrPrompt } from "../FactoryPolicyPanel";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { projectBriefMessage } from "../FactoryProjectBrief";
 import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
@@ -2318,6 +2318,13 @@ it("starts an isolated worktree PR for .pwragent/factory.toml in FactoryPolicyPa
     input: [{ type: "text", text: expect.stringContaining(".pwragent/factory.toml") }],
   }));
   expect(screen.getByRole("alert")).toHaveTextContent("Codex busy");
+  // Even on startup/turn failure, record an attention policy handoff so recovery via Open PR thread still surfaces in Project to-dos.
+  expect(readFactoryHandoffs()).toEqual([expect.objectContaining({
+    kind: "policy",
+    projectKey: aster.key,
+    threadRef: "pwragent://thread/wt-policy-1?backend=codex",
+    delivery: "attention",
+  })]);
 
   // Retrying after turnStartFailure reuses the created worktree thread instead of spawning a second worktree.
   await click(screen.getByRole("button", { name: "Retry starting turn" }));
@@ -2373,4 +2380,134 @@ it("keeps Factory prompts aligned with live agent guardrails (advisory decisions
   const brief = projectBriefMessage("Aster", "Add exponential backoff");
   expect(brief).toContain("Keep this pass planning-only: do not edit files or start implementation yet");
   expect(brief).toContain("stable key");
+
+  const policyPr = semiAutoPolicyPrPrompt({ projectLabel: "Aster", defaultBranch: "main", policyFound: false });
+  expect(policyPr).toContain("action.type=merge_pull_request");
+  expect(policyPr).toContain("omit unchecked items");
+  expect(policyPr).toContain("prAutomation.reviewReadiness");
+  expect(policyPr).toContain("list_todos");
+  expect(policyPr).toContain("stable key");
+});
+
+it("ignores stale FactoryPolicyPanel submissions after switching away and back to the same project", async () => {
+  let rejectFirst!: (reason: unknown) => void;
+  const materializeDirectoryLaunchpad = vi.fn(() => new Promise((_, reject) => { rejectFirst = reject; }));
+  const api = {
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+    })),
+    materializeDirectoryLaunchpad,
+  } as never;
+  const makeSnapshot = (key: string) => ({
+    projectKey: key,
+    repository: "northwind-labs/Aster",
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt,
+  });
+  const otherProject = { ...aster, key: "directory:/example/other", label: "Other" };
+  const { rerender } = render(
+    <FactoryPolicyPanel snapshot={makeSnapshot(aster.key)} origin={aster.origin} project={aster} api={api} onBack={() => {}} />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
+  await waitFor(() => expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce());
+
+  // Switch away to another project and back to the original project before the first submission settles.
+  rerender(
+    <FactoryPolicyPanel snapshot={makeSnapshot(otherProject.key)} origin={otherProject.origin} project={otherProject} api={api} onBack={() => {}} />,
+  );
+  rerender(
+    <FactoryPolicyPanel snapshot={makeSnapshot(aster.key)} origin={aster.origin} project={aster} api={api} onBack={() => {}} />,
+  );
+  await act(async () => {
+    rejectFirst(new Error("Stale launch failure"));
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Start semi-auto PR in worktree" })).toBeEnabled();
+});
+
+it("clears walkthrough queue and open PR drawer when opening Project to-dos from FactoryPolicyPanel, and hides the button without listThreadTodos", async () => {
+  const autopilotSnapshot = {
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {},
+    runs: [],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+    observeEntries: [],
+    observedAt,
+  };
+  const baseBridge = {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => list(1)),
+    openFactoryThread: vi.fn(async () => {}),
+    factoryAutopilot: vi.fn(async () => autopilotSnapshot),
+    getNavigationLaunchpadConfig: vi.fn(async () => ({
+      defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+    })),
+    materializeDirectoryLaunchpad: vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "wt-pol-nav",
+      executionMode: "default" as const,
+      workMode: "worktree" as const,
+    })),
+  };
+
+  // Without listThreadTodos, View Project to-dos must not appear after starting a policy PR.
+  vi.stubGlobal("pwragent", baseBridge);
+  const firstRender = render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByRole("button", { name: /Autopilot · Off/ }));
+  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("Started semi-auto policy PR thread in a worktree.");
+  expect(screen.queryByRole("button", { name: "View Project to-dos" })).toBeNull();
+  firstRender.unmount();
+  window.localStorage.clear();
+
+  // With listThreadTodos, clicking View Project to-dos from Policy exits both an open PR drawer and an active walkthrough queue.
+  vi.stubGlobal("pwragent", {
+    ...baseBridge,
+    listThreadTodos: vi.fn(async () => ({ todos: [], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByRole("button", { name: /^Improve cache 1\s+#1\b/ }));
+  expect(await screen.findByRole("complementary")).toBeVisible();
+  const walkthroughBar = screen.getByRole("group", { name: "Semi-auto walkthrough" });
+  await click(within(walkthroughBar).getByRole("button", { name: /Review needs you/ }));
+  await click(screen.getByRole("button", { name: "Set up semi-auto" }));
+  await click(screen.getByRole("button", { name: "Start semi-auto PR in worktree" }));
+  await click(await screen.findByRole("button", { name: "View Project to-dos" }));
+  expect(screen.getByRole("heading", { level: 1, name: "Project to-dos" })).toBeVisible();
+  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(screen.queryByRole("region", { name: /Walkthrough/i })).toBeNull();
 });

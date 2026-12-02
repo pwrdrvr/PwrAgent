@@ -37,7 +37,7 @@ export function semiAutoPolicyPrPrompt(options: {
     `Verify this isolated worktree is based on the latest \`${options.defaultBranch}\`. Create a dedicated branch (for example \`chore/factory-semi-auto-policy\`).`,
     editInstruction,
     "Keep the diff limited to `.pwragent/factory.toml`. Commit the change, push the branch, open a pull request targeting the default branch, and attach the PR to this thread with `attach_thread_pull_request`.",
-    "Run any lightweight repository validation checks if applicable and wait for CI using durable waits. Once the PR is open and ready, raise a single to-do card (updating it in place with a stable key) so I can review and merge it — never merge automatically. Mention that fetching the default branch and refreshing Factory after merge activates `semi_auto`.",
+    "Run any lightweight repository validation checks if applicable, obtain independent managed review if required, and wait for CI using durable waits. Check `get_thread_status` (`prAutomation.reviewReadiness`) and `list_todos` before raising cards: if PwrAgent already raised an open `merge_pull_request` offer for the PR head, do not duplicate it. Otherwise, once ready, raise one `add_todo` with a stable key and `action.type=merge_pull_request` for the opened PR URL (omit unchecked items so the merge action is unblocked), or a keyed blocker to-do if you need my input — never merge automatically. Mention that fetching the default branch and refreshing Factory after merge activates `semi_auto`.",
   ].join("\n\n");
 }
 
@@ -59,6 +59,7 @@ export function FactoryPolicyPanel(props: {
   const [sent, setSent] = useState(false);
 
   const submittingRef = useRef(false);
+  const requestSeqRef = useRef(0);
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
   const mountedRef = useRef(true);
@@ -72,6 +73,7 @@ export function FactoryPolicyPanel(props: {
     setCreatedThread(undefined);
     setSent(false);
     submittingRef.current = false;
+    requestSeqRef.current += 1;
   }
 
   const shortOid = policy.source.commitOid.slice(0, 7);
@@ -103,7 +105,13 @@ export function FactoryPolicyPanel(props: {
     if (submittingRef.current || !project || !api?.materializeDirectoryLaunchpad || !api.getNavigationLaunchpadConfig) return;
     submittingRef.current = true;
     const requestedProjectKey = projectKey;
-    const isCurrent = () => mountedRef.current && activeProjectKeyRef.current === requestedProjectKey;
+    const seq = ++requestSeqRef.current;
+    const isCurrent = () => mountedRef.current
+      && activeProjectKeyRef.current === requestedProjectKey
+      && requestSeqRef.current === seq;
+    const handoffTitle = policy.source.found
+      ? "Update .pwragent/factory.toml to semi_auto"
+      : "Add .pwragent/factory.toml (semi_auto)";
     setBusy(true);
     setError("");
     try {
@@ -122,19 +130,19 @@ export function FactoryPolicyPanel(props: {
         });
       } else {
         const start = await factoryTaskStarter(api, project);
+        if (!isCurrent()) return;
         const result = await start(text, true);
         activeThread = result;
         if (isCurrent()) setCreatedThread(result);
         const failure = result.turnStartFailure
           ?? result.codexEnvironmentStartupFailure
           ?? result.codexSkillProfilePersistenceFailure;
-        if (failure) throw new Error(failure.message);
+        if (failure) {
+          void rememberFactoryPolicyHandoff(project.key, handoffTitle, buildThreadUrl(result), "attention");
+          throw new Error(failure.message);
+        }
       }
-      void rememberFactoryPolicyHandoff(
-        project.key,
-        policy.source.found ? "Update .pwragent/factory.toml to semi_auto" : "Add .pwragent/factory.toml (semi_auto)",
-        buildThreadUrl(activeThread),
-      );
+      void rememberFactoryPolicyHandoff(project.key, handoffTitle, buildThreadUrl(activeThread), "new_worktree");
       if (isCurrent()) setSent(true);
     } catch (cause) {
       if (isCurrent()) {

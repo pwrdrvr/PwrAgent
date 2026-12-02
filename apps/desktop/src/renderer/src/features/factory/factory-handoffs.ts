@@ -132,6 +132,7 @@ export async function rememberFactoryPolicyHandoff(
   projectKey: string | undefined,
   title: string,
   threadRef: string,
+  delivery: FactoryHandoffDelivery = "new_worktree",
 ): Promise<void> {
   if (!projectKey) return;
   const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
@@ -144,7 +145,7 @@ export async function rememberFactoryPolicyHandoff(
     title: trimmed || "Enable Factory semi-auto policy",
     threadRef,
     acceptedAt: Date.now(),
-    delivery: "new_worktree",
+    delivery,
   };
   await writeHandoffs(
     [receipt],

@@ -688,10 +688,14 @@ function FactoryBoard(props: {
             project={project}
             api={api ?? undefined}
             snapshot={matchedAutopilotSnapshot}
-            onOpenDecisions={() => {
-              props.onTogglePolicy(false);
-              setTask("decisions");
-            }}
+            onOpenDecisions={api?.listThreadTodos
+              ? () => {
+                  setWalkthroughQueue(undefined);
+                  setSelection(undefined);
+                  props.onTogglePolicy(false);
+                  setTask("decisions");
+                }
+              : undefined}
             onBack={() => props.onTogglePolicy(false)}
           />
         ) : (
