@@ -20,10 +20,11 @@ export function FactoryPolicyPanel(props: {
   const shortOid = policy.source.commitOid.slice(0, 7);
 
   const branch = policy.source.ref.replace(/^refs\/(?:remotes\/origin|heads)\//, "");
+  const encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
   const path = props.origin && `https://github.com/${encodeURIComponent(props.origin.owner)}/${encodeURIComponent(props.origin.repository)}`;
   const setupUrl = path && (policy.source.found
-    ? `${path}/edit/${encodeURIComponent(branch)}/.pwragent/factory.toml`
-    : `${path}/new/${encodeURIComponent(branch)}?${new URLSearchParams({
+    ? `${path}/edit/${encodedBranch}/.pwragent/factory.toml`
+    : `${path}/new/${encodedBranch}?${new URLSearchParams({
       filename: ".pwragent/factory.toml",
       value: SEMI_AUTO_SNIPPET,
     })}`);
@@ -70,7 +71,7 @@ export function FactoryPolicyPanel(props: {
               <dd><code>false</code> (fixed — agent approval never fills a human seat)</dd>
             </div>
           </dl>
-          {setupUrl && policy.autopilot.mode !== "semi_auto" ? (
+          {setupUrl && (policy.autopilot.mode === "off" || policy.autopilot.mode === "observe") ? (
             <div className="factory-policy-setup">
               <h4>Set up semi-auto</h4>
               <p className="factory-context">

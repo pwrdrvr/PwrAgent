@@ -73,16 +73,23 @@ export function FactoryWalkthroughPanel(props: {
   );
   const hasConflict = run?.mergeableState === "conflicting" || run?.mergeableState === "dirty"
     || pr?.localState?.mergeable === "conflicting";
-  const mergeReady = Boolean(canSquashMerge && current?.checksPassed && current?.reviewApproved && !hasConflict);
+  const isBlocked = run?.mergeableState === "blocked";
+  const mergeReady = Boolean(
+    canSquashMerge && current?.checksPassed && !current?.checksPending && current?.reviewApproved && !hasConflict && !isBlocked,
+  );
   const mergeCaution = !canSquashMerge
     ? undefined
     : hasConflict
       ? "Merge conflicts must be resolved before merging."
-      : !current?.checksPassed
-        ? current?.checksPending ? "Checks are still running on this commit." : "Required checks have not passed on this commit."
-        : !current?.reviewApproved
-          ? "Independent review or approval seats are not yet cleared."
-          : undefined;
+      : isBlocked
+        ? "Branch protection or merge rules currently block merging."
+        : current?.checksPending
+          ? "Checks are still running on this commit."
+          : !current?.checksPassed
+            ? "Required checks have not passed on this commit."
+            : !current?.reviewApproved
+              ? "Independent review or approval seats are not yet cleared."
+              : undefined;
   const canArmAutoMerge = Boolean(
     prNumber && prUrl && headOid && (current?.prLifecycle === undefined || current?.prLifecycle === "open") && !isClientAutoMergeArmed,
   );

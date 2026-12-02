@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AGENT_EVENT_CHANNEL,
+  APPEARANCE_CHANGED_EVENT_CHANNEL,
   CODEX_RESTART_STATUS_CHANGED_EVENT_CHANNEL,
   HOT_CPU_FINAL_CAPTURE_FAILED_EVENT_CHANNEL,
   HOT_CPU_POST_CAP_EVENT_CHANNEL,
@@ -8,12 +9,13 @@ import {
   MCP_CONNECTIONS_CHANGED_EVENT_CHANNEL,
   OPERATOR_REQUESTS_CHANGED_EVENT_CHANNEL,
   PWRSUITE_INSTALLER_EVENT_CHANNEL,
+  SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL,
   THREAD_ARCHIVE_SWEEP_STATUS_CHANGED_EVENT_CHANNEL,
   THREAD_MAINTENANCE_RUN_CHANGED_EVENT_CHANNEL,
   THREAD_TODOS_CHANGED_EVENT_CHANNEL,
   WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL,
 } from "../../shared/ipc";
-import { mainWindowEventChannels } from "../shell/main-window-channels";
+import { FACTORY_WINDOW_EVENT_CHANNELS, mainWindowEventChannels } from "../shell/main-window-channels";
 
 const viewer = mainWindowEventChannels({ scope: "remote", instanceId: "pwr_owner" });
 const local = mainWindowEventChannels();
@@ -47,5 +49,12 @@ describe("main window event channels", () => {
   it("gives a local window every channel a viewer has", () => {
     expect(local).toEqual(expect.arrayContaining(viewer));
     expect(new Set(local).size).toBe(local.length);
+  });
+
+  it("subscribes the Factory window to appearance, live to-dos, and runtime settings updates", () => {
+    expect(FACTORY_WINDOW_EVENT_CHANNELS).toContain(APPEARANCE_CHANGED_EVENT_CHANNEL);
+    expect(FACTORY_WINDOW_EVENT_CHANNELS).toContain(THREAD_TODOS_CHANGED_EVENT_CHANNEL);
+    expect(FACTORY_WINDOW_EVENT_CHANNELS).toContain(SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL);
+    expect(new Set(FACTORY_WINDOW_EVENT_CHANNELS).size).toBe(FACTORY_WINDOW_EVENT_CHANNELS.length);
   });
 });

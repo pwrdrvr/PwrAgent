@@ -13,18 +13,13 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { formatRelativeTime } from "../navigation/thread-time";
 import type { FactoryRow } from "./factory-board";
-import { onFactoryHandoffsChanged, readFactoryHandoffs, type FactoryHandoff } from "./factory-handoffs";
+import {
+  onFactoryHandoffsChanged,
+  readFactoryHandoffs,
+  sameFactoryProjectKey,
+  type FactoryHandoff,
+} from "./factory-handoffs";
 import { formatFactoryError } from "./prepare-for-merge";
-
-function normalizeProjectKey(key: string | undefined): string | undefined {
-  if (!key) return undefined;
-  return key.replace(/^directory:\/private\/var\//, "directory:/var/").replace(/\/+$/, "");
-}
-
-function sameProjectKey(left: string | undefined, right: string | undefined): boolean {
-  if (!left || !right) return false;
-  return left === right || normalizeProjectKey(left) === normalizeProjectKey(right);
-}
 
 export function filterProjectDecisionTodos(
   todos: readonly ThreadTodo[] | undefined,
@@ -36,8 +31,8 @@ export function filterProjectDecisionTodos(
   const prs = new Set(recent.filter((item) => item.prUrl).map((item) => item.prUrl.toLowerCase()));
   return todos.filter((card) => {
     if (card.federationTarget) return false;
-    if (card.targetProject) return sameProjectKey(card.targetProject.key, projectKey);
-    if (sameProjectKey(card.sourceProject?.key, projectKey)) return true;
+    if (card.targetProject) return sameFactoryProjectKey(card.targetProject.key, projectKey);
+    if (sameFactoryProjectKey(card.sourceProject?.key, projectKey)) return true;
     // A new worktree can file its card under its own checkout. Recover the project
     // from this operator's accepted handoff while respecting explicit destinations.
     if (!threads.has(buildThreadUrl(card))) return false;
@@ -84,6 +79,7 @@ function handoffLiveStatus(
 export function FactoryDecisionInbox(props: {
   projectKey: string;
   rows?: readonly FactoryRow[];
+  worktreeFolderRevision?: number;
   list: NonNullable<DesktopApi["listThreadTodos"]>;
   runAction?: DesktopApi["runThreadTodoAction"];
   resolveTodo?: DesktopApi["resolveThreadTodo"];
@@ -94,22 +90,31 @@ export function FactoryDecisionInbox(props: {
   const [refresh, setRefresh] = useState(0);
   const [todos, setTodos] = useState<ThreadTodo[]>();
   const [mergeMethods, setMergeMethods] = useState<ThreadTodoMergeMethodPreferences>();
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState<string>();
   const [confirmMergeId, setConfirmMergeId] = useState<string>();
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
-  const { list, onCountChange, onTodosChanged, projectKey } = props;
+  const { list, onCountChange, onTodosChanged, projectKey, worktreeFolderRevision = 0 } = props;
   const rows = props.rows ?? [];
 
-  const recent = useMemo(
-    () => handoffs.filter((item) => sameProjectKey(item.projectKey, projectKey)),
-    [handoffs, projectKey],
-  );
-  const cards = useMemo(
-    () => filterProjectDecisionTodos(todos, projectKey, recent),
-    [projectKey, recent, todos],
-  );
+  const recent = useMemo(() => {
+    const seen = new Set<string>();
+    const filtered: FactoryHandoff[] = [];
+    for (const item of handoffs) {
+      if (!sameFactoryProjectKey(item.projectKey, projectKey)) continue;
+      const dedupeKey = item.kind === "brief" ? `brief:${item.threadRef}` : `pr:${item.prUrl.toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      filtered.push(item);
+    }
+    return filtered;
+  }, [handoffs, projectKey]);
+  const cards = useMemo(() => {
+    void worktreeFolderRevision;
+    return filterProjectDecisionTodos(todos, projectKey, recent);
+  }, [projectKey, recent, todos, worktreeFolderRevision]);
   const mergeCards = useMemo(
     () => (cards ?? []).filter((card) => card.action?.type === "merge_pull_request"),
     [cards],
@@ -132,14 +137,14 @@ export function FactoryDecisionInbox(props: {
 
   useEffect(() => {
     let active = true;
-    setError("");
+    setLoadError("");
     void list({ status: "open" }).then((result) => {
       if (!active) return;
       setTodos(result.todos);
       setMergeMethods(result.mergeMethods);
-      setError(result.errors?.join(" · ") ?? "");
+      setLoadError(result.errors?.join(" · ") ?? "");
     }, (cause: unknown) => {
-      if (active) setError(formatFactoryError(cause, "Could not load project to-dos."));
+      if (active) setLoadError(formatFactoryError(cause, "Could not load project to-dos."));
     });
     const reload = () => setRefresh((value) => value + 1);
     window.addEventListener("focus", reload);
@@ -152,16 +157,20 @@ export function FactoryDecisionInbox(props: {
   const handleMerge = useCallback(async (card: ThreadTodo) => {
     if (!props.runAction) return;
     setBusyId(card.id);
-    setError("");
+    setActionError("");
     setNotice("");
     try {
       const mergeMethod = resolveThreadTodoMergeMethod(card, mergeMethods);
       const response = await props.runAction({ id: card.id, mergeMethod });
       setConfirmMergeId(undefined);
-      setNotice(response.todo.result ? `${card.title} — ${response.todo.result}` : `Merged: ${card.title}`);
+      if (response.todo.error || response.todo.status !== "done") {
+        setActionError(formatFactoryError(response.todo.error, "Could not merge pull request."));
+      } else {
+        setNotice(response.todo.result ? `${card.title} — ${response.todo.result}` : `Merged: ${card.title}`);
+      }
       setRefresh((value) => value + 1);
     } catch (cause) {
-      setError(formatFactoryError(cause, "Could not merge pull request."));
+      setActionError(formatFactoryError(cause, "Could not merge pull request."));
     } finally {
       setBusyId(undefined);
     }
@@ -170,7 +179,7 @@ export function FactoryDecisionInbox(props: {
   const handleResolve = useCallback(async (card: ThreadTodo, status: "done" | "dismissed") => {
     if (!props.resolveTodo) return;
     setBusyId(card.id);
-    setError("");
+    setActionError("");
     setNotice("");
     try {
       await props.resolveTodo({ id: card.id, status });
@@ -178,17 +187,19 @@ export function FactoryDecisionInbox(props: {
       setNotice(status === "done" ? `Marked done: ${card.title}` : `Dismissed: ${card.title}`);
       setRefresh((value) => value + 1);
     } catch (cause) {
-      setError(formatFactoryError(cause, "Could not update to-do."));
+      setActionError(formatFactoryError(cause, "Could not update to-do."));
     } finally {
       setBusyId(undefined);
     }
   }, [props]);
 
   const openCardThread = useCallback((ref: string) => {
-    setError("");
+    setActionError("");
     void props.openThread(ref).catch((cause: unknown) =>
-      setError(formatFactoryError(cause, "Could not open thread.")));
+      setActionError(formatFactoryError(cause, "Could not open thread.")));
   }, [props]);
+
+  const bannerError = actionError || loadError;
 
   return (
     <section className="factory-preparation factory-decisions" aria-label="Project to-dos">
@@ -200,12 +211,19 @@ export function FactoryDecisionInbox(props: {
               ? "No open decisions or blockers for this project."
               : `${mergeCards.length} ready for final merge · ${decisionCards.length} ${decisionCards.length === 1 ? "decision or blocker" : "decisions & blockers"} needing you.`}
         </p>
-        <button type="button" className="button button--secondary" onClick={() => setRefresh((value) => value + 1)}>
+        <button
+          type="button"
+          className="button button--secondary"
+          onClick={() => {
+            setActionError("");
+            setRefresh((value) => value + 1);
+          }}
+        >
           Refresh to-dos
         </button>
       </div>
 
-      {error ? <p role="alert" className="factory-warning">{error}</p> : null}
+      {bannerError ? <p role="alert" className="factory-warning">{bannerError}</p> : null}
       {notice ? <p role="status" className="factory-preparation-summary" data-tone="success">{notice}</p> : null}
 
       {mergeCards.length > 0 ? (
@@ -361,7 +379,7 @@ export function FactoryDecisionInbox(props: {
         </section>
       ) : null}
 
-      {cards && cards.length === 0 && !error ? (
+      {cards && cards.length === 0 && !bannerError ? (
         <div className="factory-decisions-empty" role="status">
           <strong>All clear in Project to-dos</strong>
           <p className="factory-context">
@@ -384,7 +402,7 @@ export function FactoryDecisionInbox(props: {
                 ? `Open planning thread · ${item.title}`
                 : `Open thread for #${item.number}${item.title ? ` · ${item.title}` : ""}`;
               return (
-                <li key={isBrief ? item.threadRef : item.prUrl} className="factory-handoff-row">
+                <li key={isBrief ? `brief:${item.threadRef}` : `pr:${item.prUrl.toLowerCase()}`} className="factory-handoff-row">
                   <div className="factory-handoff-row__main">
                     <span className="factory-card-pill" data-tone={live.tone}>{live.label}</span>
                     {isBrief ? (

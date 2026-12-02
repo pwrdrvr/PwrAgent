@@ -1,5 +1,4 @@
 import { BrowserWindow } from "electron";
-import { APPEARANCE_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import { readBootstrapAppearance, themedWindowAdditionalArguments } from "../settings/appearance-bootstrap";
 import {
   auxiliaryWindowChromeOptions,
@@ -8,6 +7,7 @@ import {
   showAndFocusAuxiliaryWindow,
   showAuxiliaryWindowWhenReady,
 } from "./auxiliary-window-chrome";
+import { FACTORY_WINDOW_EVENT_CHANNELS } from "./main-window-channels";
 import { themedWindowBackgroundColor } from "./native-appearance";
 import { applyWindowSecurityHardening, getRendererEntry, rendererPreloadWebPreferences } from "./window";
 import { registerWindowChannels, WINDOW_KIND_FACTORY } from "./window-channels";
@@ -49,7 +49,7 @@ export function showFactoryWindow(source: WindowPlacementSource): void {
   registerAuxiliaryWindowTitle(window, "Factory");
   hideAuxiliaryWindowMenuBar(window);
   applyWindowSecurityHardening(window);
-  registerWindowChannels(window, WINDOW_KIND_FACTORY, [APPEARANCE_CHANGED_EVENT_CHANNEL]);
+  registerWindowChannels(window, WINDOW_KIND_FACTORY, FACTORY_WINDOW_EVENT_CHANNELS);
 
   const entry = getRendererEntry();
   if (entry.kind === "url") void window.loadURL(`${entry.value}#factory`);

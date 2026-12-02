@@ -19,6 +19,16 @@ export interface FactoryHandoff {
 const STORAGE_KEY = "pwragent.factory.recentHandoffs.v1";
 const LIMIT = 100;
 
+export function normalizeFactoryProjectKey(key: string | undefined): string | undefined {
+  if (!key) return undefined;
+  return key.replace(/^directory:\/private\/var\//, "directory:/var/").replace(/\/+$/, "");
+}
+
+export function sameFactoryProjectKey(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  return left === right || normalizeFactoryProjectKey(left) === normalizeFactoryProjectKey(right);
+}
+
 export function readFactoryHandoffs(): FactoryHandoff[] {
   try {
     const saved: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "[]");
@@ -47,9 +57,11 @@ export async function rememberFactoryHandoff(
   meta?: { delivery?: FactoryHandoffDelivery; hasFeedback?: boolean },
 ): Promise<void> {
   if (!projectKey) return;
+  const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
+  const prUrlLower = pr.url.toLowerCase();
   const receipt: FactoryHandoff = {
     kind: "pr",
-    projectKey,
+    projectKey: normalizedProjectKey,
     prUrl: pr.url,
     number: pr.number,
     title: pr.title ?? "",
@@ -58,7 +70,10 @@ export async function rememberFactoryHandoff(
     ...(meta?.delivery ? { delivery: meta.delivery } : {}),
     ...(meta?.hasFeedback ? { hasFeedback: true } : {}),
   };
-  await writeHandoff(receipt, (item) => item.projectKey !== projectKey || item.prUrl !== pr.url);
+  await writeHandoff(
+    receipt,
+    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.prUrl.toLowerCase() !== prUrlLower,
+  );
 }
 
 export async function rememberFactoryBriefHandoff(
@@ -67,10 +82,11 @@ export async function rememberFactoryBriefHandoff(
   threadRef: string,
 ): Promise<void> {
   if (!projectKey) return;
+  const normalizedProjectKey = normalizeFactoryProjectKey(projectKey) ?? projectKey;
   const trimmed = title.trim().replace(/\s+/g, " ").slice(0, 120);
   const receipt: FactoryHandoff = {
     kind: "brief",
-    projectKey,
+    projectKey: normalizedProjectKey,
     prUrl: "",
     number: 0,
     title: trimmed || "Project specification",
@@ -78,7 +94,10 @@ export async function rememberFactoryBriefHandoff(
     acceptedAt: Date.now(),
     delivery: "started",
   };
-  await writeHandoff(receipt, (item) => item.projectKey !== projectKey || item.threadRef !== threadRef);
+  await writeHandoff(
+    receipt,
+    (item) => !sameFactoryProjectKey(item.projectKey, normalizedProjectKey) || item.threadRef !== threadRef,
+  );
 }
 
 async function writeHandoff(receipt: FactoryHandoff, keep: (item: FactoryHandoff) => boolean): Promise<void> {

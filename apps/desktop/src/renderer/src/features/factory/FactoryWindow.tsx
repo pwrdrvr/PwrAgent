@@ -16,6 +16,7 @@ import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
+import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { SignalCount } from "../../components/SignalCount";
 import { useDesktopApi, type DesktopApi } from "../../lib/desktop-api";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -25,7 +26,7 @@ import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { factoryTaskStarter } from "./factory-start-task";
-import { onFactoryHandoffsChanged, readFactoryHandoffs } from "./factory-handoffs";
+import { onFactoryHandoffsChanged, readFactoryHandoffs, sameFactoryProjectKey } from "./factory-handoffs";
 import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
@@ -408,8 +409,32 @@ function FactoryBoard(props: {
 
   const listThreadTodos = api?.listThreadTodos;
   const onThreadTodosChanged = api?.onThreadTodosChanged;
+  const readSettings = api?.readSettings;
+  const onSettingsRuntimeChanged = api?.onSettingsRuntimeChanged;
+  const [worktreeFolderRevision, setWorktreeFolderRevision] = useState(0);
+
+  useEffect(() => {
+    if (!readSettings) return undefined;
+    let active = true;
+    const syncWorktreeFolder = () => {
+      void readSettings({}).then((response) => {
+        if (!active) return;
+        setConfiguredWorktreeFolder(response.snapshot?.worktrees?.baseDirectory);
+        setWorktreeFolderRevision((value) => value + 1);
+      }, () => {});
+    };
+    syncWorktreeFolder();
+    const dispose = onSettingsRuntimeChanged?.(syncWorktreeFolder);
+    window.addEventListener("focus", syncWorktreeFolder);
+    return () => {
+      active = false;
+      dispose?.();
+      window.removeEventListener("focus", syncWorktreeFolder);
+    };
+  }, [onSettingsRuntimeChanged, readSettings]);
+
   const projectHandoffs = useMemo(
-    () => (projectKey ? handoffs.filter((item) => item.projectKey === projectKey) : []),
+    () => (projectKey ? handoffs.filter((item) => sameFactoryProjectKey(item.projectKey, projectKey)) : []),
     [handoffs, projectKey],
   );
   const preparedPrUrls = useMemo(
@@ -449,9 +474,10 @@ function FactoryBoard(props: {
       setOpenDecisionCount(0);
       return;
     }
+    void worktreeFolderRevision;
     const matched = filterProjectDecisionTodos(rawOpenTodos, projectKey, projectHandoffsRef.current);
     setOpenDecisionCount(matched?.length ?? 0);
-  }, [projectHandoffs, projectKey, rawOpenTodos]);
+  }, [projectHandoffs, projectKey, rawOpenTodos, worktreeFolderRevision]);
 
   const runsForProject = useMemo(
     () => (autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
@@ -843,6 +869,7 @@ function FactoryBoard(props: {
                     key={project.key}
                     projectKey={project.key}
                     rows={rows}
+                    worktreeFolderRevision={worktreeFolderRevision}
                     list={api.listThreadTodos}
                     runAction={api.runThreadTodoAction}
                     resolveTodo={api.resolveThreadTodo}

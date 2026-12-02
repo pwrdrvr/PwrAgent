@@ -54,7 +54,13 @@ export function FactoryDecisionDrawer(props: {
   const [prepFeedback, setPrepFeedback] = useState("");
   const [showPrepNote, setShowPrepNote] = useState(false);
   const [prepBusy, setPrepBusy] = useState<"prepare" | "assess">();
-  const [prepReceipt, setPrepReceipt] = useState<{ label: string; threadRef: string; error?: string }>();
+  const [prepReceipt, setPrepReceipt] = useState<{
+    action: "prepare" | "assess";
+    label: string;
+    threadRef: string;
+    error?: string;
+    headOid?: string;
+  }>();
   const revision = evidence?.revision ?? (row.branch
     ? { headOid: row.branch.headOid, baseOid: row.branch.baseOid }
     : run?.headOid ? { headOid: run.headOid, baseOid: run.baseOid ?? "" } : undefined);
@@ -70,22 +76,38 @@ export function FactoryDecisionDrawer(props: {
   const localTarget = candidateLink?.backend && !candidateLink.instanceId && !candidateLink.profile
     ? { backend: candidateLink.backend, threadId: candidateLink.threadId }
     : undefined;
+  const createdLink = prepReceipt?.threadRef ? parseThreadUrl(prepReceipt.threadRef) : undefined;
+  const createdTarget = createdLink?.backend && !createdLink.instanceId && !createdLink.profile
+    ? { backend: createdLink.backend, threadId: createdLink.threadId }
+    : undefined;
+  const effectiveTarget = localTarget ?? createdTarget;
+  const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
+  const alreadyPreparedForHead = Boolean(
+    prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
+  );
   const canCreateWorktree = Boolean(
-    row.pr?.lifecycle === "open" && row.pr.firstParty && !candidateRef && prThreads.length === 0 && props.taskStarter,
+    row.pr?.lifecycle === "open" && row.pr.firstParty && !candidateRef && !createdTarget
+    && prThreads.length === 0 && props.taskStarter,
   );
   const canDispatchPr = Boolean(
     row.pr?.lifecycle === "open" && row.pr.firstParty && props.unavailable !== "missing"
-    && ((localTarget && props.submitPreparation) || canCreateWorktree),
+    && ((effectiveTarget && props.submitPreparation) || canCreateWorktree),
+  );
+  const prepareDisabled = Boolean(
+    prepBusy
+    || (alreadyPreparedForHead && (!prepFeedback.trim() || !props.submitPreparation))
+    || (!effectiveTarget && !canCreateWorktree),
   );
   const isReadyToLand = factoryKanbanColumn({ ...row, evidence: evidence ?? row.evidence }) === "Ready to land";
 
   async function dispatchDrawerPr(action: "prepare" | "assess") {
     if (!row.pr || prepBusy) return;
+    if (action === "prepare" && alreadyPreparedForHead && !prepFeedback.trim()) return;
     setPrepBusy(action);
     setNavigationError("");
     try {
       const pr = row.pr;
-      if (action === "prepare" && !localTarget && canCreateWorktree && props.taskStarter) {
+      if (action === "prepare" && !effectiveTarget && canCreateWorktree && props.taskStarter) {
         const start = await props.taskStarter();
         const result = await start(preparationMessage(pr.url, prepFeedback), true);
         const problem = result.turnStartFailure?.message ?? result.codexEnvironmentStartupFailure?.message
@@ -96,31 +118,37 @@ export function FactoryDecisionDrawer(props: {
           hasFeedback: Boolean(prepFeedback.trim()),
         });
         setPrepReceipt({
+          action: "prepare",
           label: problem ? "Thread needs attention" : "Started in new worktree",
           threadRef,
           error: problem ? formatFactoryError(problem, problem) : undefined,
+          headOid: currentHeadOid,
         });
+        if (!problem) setPrepFeedback("");
         setShowPrepNote(false);
         return;
       }
-      if (!localTarget || !props.submitPreparation) {
+      if (!effectiveTarget || !props.submitPreparation) {
         throw new Error("Choose an owning thread to send this action.");
       }
       const receipt = action === "prepare"
-        ? await prepareForFinalMerge(props.submitPreparation, localTarget, pr.url, prepFeedback)
-        : await props.submitPreparation({ ...localTarget, input: [{ type: "text", text: assessmentMessage(pr.url) }] });
-      const threadRef = buildThreadUrl(localTarget);
+        ? await prepareForFinalMerge(props.submitPreparation, effectiveTarget, pr.url, prepFeedback)
+        : await props.submitPreparation({ ...effectiveTarget, input: [{ type: "text", text: assessmentMessage(pr.url) }] });
+      const threadRef = buildThreadUrl(effectiveTarget);
       const started = receipt.queueStatus === "started";
       void rememberFactoryHandoff(props.projectKey, pr, threadRef, {
         delivery: started ? "started" : "queued",
         hasFeedback: action === "prepare" && Boolean(prepFeedback.trim()),
       });
       setPrepReceipt({
+        action,
         label: action === "assess"
           ? (started ? "Assessment · Started in thread" : "Assessment · Queued in thread")
           : (started ? "Started in thread" : "Queued in thread"),
         threadRef,
+        headOid: currentHeadOid,
       });
+      if (action === "prepare") setPrepFeedback("");
       setShowPrepNote(false);
     } catch (cause) {
       setNavigationError(formatFactoryError(cause, "Could not send action to thread."));
@@ -224,14 +252,20 @@ export function FactoryDecisionDrawer(props: {
           {canDispatchPr && row.pr ? (
             <>
               <button
-                className="button button--primary"
+                className={alreadyPreparedForHead && !prepFeedback.trim() ? "button button--secondary" : "button button--primary"}
                 type="button"
-                disabled={Boolean(prepBusy)}
+                disabled={prepareDisabled}
                 onClick={() => void dispatchDrawerPr("prepare")}
               >
-                {prepBusy === "prepare" ? "Sending…" : `Prepare #${row.pr.number} for final merge`}
+                {prepBusy === "prepare"
+                  ? "Sending…"
+                  : prepReceipt?.error && createdTarget
+                    ? `Retry prepare #${row.pr.number}`
+                    : alreadyPreparedForHead && !prepFeedback.trim()
+                      ? `Prepared #${row.pr.number}`
+                      : `Prepare #${row.pr.number} for final merge`}
               </button>
-              {localTarget && props.submitPreparation ? (
+              {effectiveTarget && props.submitPreparation ? (
                 <button
                   className="button button--secondary"
                   type="button"

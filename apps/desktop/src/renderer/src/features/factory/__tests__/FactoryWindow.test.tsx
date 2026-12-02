@@ -3,8 +3,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, it, vi } from "vitest";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
 import { chooseSelectOption } from "../../../test/select";
 import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
+import { rememberFactoryHandoff } from "../factory-handoffs";
+import { FactoryPolicyPanel } from "../FactoryPolicyPanel";
 import { FactoryWindow } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -1685,4 +1688,324 @@ it("demotes Squash merge PR on failed checks in Walkthrough and omits contradict
   await click(screen.getByRole("button", { name: /Ready to merge/i }));
   const readyMergeBtn = screen.getByRole("button", { name: "Squash merge PR" });
   expect(readyMergeBtn).toHaveClass("button--primary");
+});
+
+it("surfaces failed merge to-do responses as errors instead of Merged and preserves the alert across reload", async () => {
+  const mergeCard = {
+    id: "m-fail", backend: "codex" as const, threadId: "t7", kind: "merge" as const, status: "open" as const,
+    title: "Merge PR #7", detail: "CI passed · Risk low",
+    action: { type: "merge_pull_request" as const, pullRequest: `https://github.com/${repo.owner}/${repo.name}/pull/7` },
+    sourceProject: aster, createdAt: observedAt, updatedAt: observedAt,
+  };
+  let currentCard: typeof mergeCard & { error?: string } = mergeCard;
+  const runAction = vi.fn(async () => {
+    currentCard = { ...mergeCard, status: "open", error: "Head branch is out of date" };
+    return { todo: currentCard };
+  });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(0)),
+    listThreadTodos: vi.fn(async () => ({ todos: [currentCard], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+    runThreadTodoAction: runAction,
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ }));
+  await click(screen.getByRole("button", { name: "Squash merge #7" }));
+  await click(screen.getByRole("button", { name: "Confirm squash merge #7" }));
+  expect(runAction).toHaveBeenCalledWith({ id: "m-fail", mergeMethod: "squash" });
+  expect((await screen.findAllByRole("alert")).some((el) => /Head branch is out of date/.test(el.textContent ?? ""))).toBe(true);
+  expect(screen.queryByText(/Merged:/)).toBeNull();
+});
+
+it("strips unsent composer draft fields when factoryTaskStarter creates a worktree thread", async () => {
+  const config = vi.fn(async () => ({
+    defaults: { backend: "codex", executionMode: "default" },
+    launchpad: {
+      directoryKey: projectKey,
+      directoryKind: "directory",
+      directoryLabel: "Aster",
+      backend: "codex",
+      executionMode: "auto",
+      model: "gpt-5.4",
+      reasoningEffort: "high",
+      codexEnvironmentId: "env-1",
+      tokenMiserEnabled: true,
+      prAutoDispatchEnabled: false,
+      workMode: "local",
+      prompt: "Unsent draft prompt",
+      branchName: "feat/unrelated-draft",
+      agent: { id: "agent-1", name: "Release Bot", instructions: "Do not leak" },
+      agentPresetId: "preset-1",
+      agentDraftMcpSelection: true,
+      mcpConnectionIds: ["mcp-draft-only"],
+      parentThreadId: "parent-123",
+      parentThreadBackend: "codex",
+      parentThreadInstanceId: "pwr_owner",
+      sourceThreadId: "source-456",
+      editorDocument: { type: "doc", content: [] },
+      imageAttachments: [{ id: "img-1", path: "/tmp/a.png", mimeType: "image/png" }],
+      fileAttachments: [{ id: "file-1", path: "/tmp/a.txt", name: "a.txt" }],
+    },
+  }));
+  const start = vi.fn(async () => ({ backend: "codex", threadId: "prepared-clean" }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(),
+    submitThreadReply: vi.fn(),
+    readFactoryProject: async () => list(1),
+    getNavigationLaunchpadConfig: config,
+    materializeDirectoryLaunchpad: start,
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(screen.getByRole("button", { name: "Prepare pull requests" }));
+  await click(screen.getByRole("button", { name: "Select eligible" }));
+  await click(screen.getByRole("button", { name: "Prepare 1 for final merge" }));
+  expect(start).toHaveBeenCalledOnce();
+  const materialized = (start.mock.calls[0] as unknown as [{ launchpad: Record<string, unknown> }])[0]!.launchpad;
+  expect(materialized.backend).toBe("codex");
+  expect(materialized.executionMode).toBe("auto");
+  expect(materialized.model).toBe("gpt-5.4");
+  expect(materialized.reasoningEffort).toBe("high");
+  expect(materialized.codexEnvironmentId).toBe("env-1");
+  expect(materialized.tokenMiserEnabled).toBe(true);
+  expect(materialized.prAutoDispatchEnabled).toBe(false);
+  expect(materialized.workMode).toBe("worktree");
+  for (const leaked of [
+    "agent", "agentPresetId", "agentDraftMcpSelection", "mcpConnectionIds",
+    "parentThreadId", "parentThreadBackend", "parentThreadInstanceId", "sourceThreadId",
+    "editorDocument", "imageAttachments", "fileAttachments",
+  ]) {
+    expect(materialized[leaked]).toBeUndefined();
+  }
+});
+
+it("normalizes project keys for handoffs/badges and syncs configured worktree folders for custom-worktree to-dos", async () => {
+  const varProject = { ...aster, key: "directory:/var/aster", path: "/var/aster" };
+  const inventory = { ...list(1), projectKey: varProject.key };
+  try {
+    // Seed a handoff under macOS /private/var/ with trailing slash and uppercase PR URL.
+    await rememberFactoryHandoff(
+      "directory:/private/var/aster/",
+      { url: `https://github.com/${repo.owner.toUpperCase()}/${repo.name}/pull/1`, number: 1, title: "Improve cache 1" },
+      "pwragent://thread/custom-wt-thread?backend=codex",
+      { delivery: "new_worktree" },
+    );
+    // Recording again under normalized key + lowercase URL deduplicates instead of creating a second row.
+    await rememberFactoryHandoff(
+      "directory:/var/aster",
+      { url: `https://github.com/${repo.owner}/${repo.name}/pull/1`, number: 1, title: "Improve cache 1" },
+      "pwragent://thread/custom-wt-thread?backend=codex",
+      { delivery: "new_worktree" },
+    );
+    const customWorktreeTodo = {
+      id: "wt-blocker-1",
+      backend: "codex" as const,
+      threadId: "custom-wt-thread",
+      kind: "reminder" as const,
+      status: "open" as const,
+      title: "Custom worktree blocker",
+      detail: "Needs human call",
+      sourceProject: { key: "directory:/custom/worktrees/ab12cd/aster", label: "aster", path: "/custom/worktrees/ab12cd/aster" },
+      createdAt: observedAt,
+      updatedAt: observedAt,
+    };
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [varProject],
+      openFactoryThread: vi.fn(async () => {}),
+      readFactoryProject: vi.fn(async () => inventory),
+      readSettings: vi.fn(async () => ({ snapshot: { worktrees: { baseDirectory: "/custom/worktrees" } } })),
+      listThreadTodos: vi.fn(async () => ({ todos: [customWorktreeTodo], mergeMethods: { defaultMethod: "squash", byProject: {} } })),
+    });
+    render(<FactoryWindow />);
+    await load();
+    // Kanban card picks up the normalized handoff ("Prepared" pill) AND badge includes the custom-worktree blocker.
+    expect(await screen.findByText("Prepared")).toBeVisible();
+    await click(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ }));
+    expect(await screen.findByText("Custom worktree blocker")).toBeVisible();
+    const handoffList = within(screen.getByRole("region", { name: "Recent handoffs" }));
+    expect(handoffList.getAllByRole("listitem")).toHaveLength(1);
+  } finally {
+    setConfiguredWorktreeFolder(undefined);
+  }
+});
+
+it("demotes Squash merge PR in Walkthrough when checksPending is true or mergeableState is blocked", async () => {
+  const inventory = list(2);
+  inventory.pullRequests[0]!.activity = { checks: "pending", review: "approved", author: "mira" };
+  inventory.pullRequests[1]!.activity = { checks: "passed", review: "approved", author: "casey" };
+  const policy = {
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: false },
+    autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+    intake: { label: "factory", redMain: true },
+    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+    verify: { commands: [], uiPaths: [] },
+    review: { maxRounds: 3, laterRounds: "new_diff" as const },
+    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false },
+  };
+  const blockedRun = {
+    id: "run-blocked",
+    projectKey,
+    repository: "northwind-labs/Aster",
+    sourceKey: "pr:repo-A:2",
+    source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 2, url: inventory.pullRequests[1]!.url },
+    title: "Improve cache 2",
+    referenceLabel: "#2",
+    policy,
+    stage: "land" as const,
+    status: "waiting" as const,
+    prNumber: 2,
+    prUrl: inventory.pullRequests[1]!.url,
+    prLifecycle: "open" as const,
+    mergeableState: "blocked" as const,
+    headOid,
+    baseOid,
+    changedFiles: ["src/a.ts"],
+    spec: { required: false, approved: true },
+    review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: true, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventory),
+    factoryAutopilot: vi.fn(async () => ({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      policy,
+      policyWarnings: [],
+      todaySpendUsd: 0,
+      dailySpendCapUsd: 60,
+      activeRunCount: 0,
+      maxConcurrentRuns: 3,
+      linkedThreadsByPrUrl: {},
+      runs: [blockedRun],
+      observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+      observeEntries: [],
+      observedAt,
+    })),
+  });
+  render(<FactoryWindow />);
+  await load();
+
+  // PR #1 (checksPending) lands in Backlog / next up; Squash merge PR must stay secondary with pending caution.
+  await click(await screen.findByRole("button", { name: /Review backlog \/ next up/i }));
+  expect(screen.getByText(/Checks are still running on this commit/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Squash merge PR" })).toHaveClass("button--secondary");
+
+  // Pass PR #1 to reach PR #2 (mergeableState: "blocked"); Squash merge PR must stay secondary with blocked caution.
+  await click(screen.getByRole("button", { name: "Pass for now" }));
+  expect(screen.getByText(/Branch protection or merge rules currently block merging/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Squash merge PR" })).toHaveClass("button--secondary");
+});
+
+it("prevents duplicate worktree creation when retrying or re-clicking Prepare in FactoryDecisionDrawer", async () => {
+  const inventory = list(1);
+  const start = vi.fn(async () => ({
+    backend: "codex" as const,
+    threadId: "wt-drawer-1",
+    turnStartFailure: { message: "Initial turn timed out" },
+  }));
+  const submit = vi.fn(async () => ({ threadId: "wt-drawer-1", backend: "codex" as const, queueStatus: "started" as const }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    submitThreadReply: submit,
+    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => {
+      if (req.selection) {
+        return {
+          ...inventory,
+          selected: {
+            kind: "observed",
+            evidence: {
+              pullRequest: inventory.pullRequests[0]!,
+              revision: { headOid, baseOid },
+              revisionState: "current",
+              ci: "failed",
+              review: "absent",
+              reviewCoverage: "complete",
+              digest: "d1",
+              candidate: { kind: "none" },
+              receipts: [],
+            },
+          },
+        };
+      }
+      return inventory;
+    }),
+    getNavigationLaunchpadConfig: vi.fn(async () => ({ defaults: { backend: "codex", executionMode: "default" } })),
+    materializeDirectoryLaunchpad: start,
+  });
+  render(<FactoryWindow />);
+  await load();
+
+  await click(screen.getByRole("button", { name: /#1/ }));
+  const drawer = within(screen.getByRole("complementary"));
+  await click(await drawer.findByRole("button", { name: "Prepare #1 for final merge" }));
+  expect(start).toHaveBeenCalledOnce();
+  expect(await drawer.findByText(/Initial turn timed out/)).toBeVisible();
+
+  // Retry uses the already-created thread instead of spawning a second worktree.
+  await click(drawer.getByRole("button", { name: "Retry prepare #1" }));
+  expect(start).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "wt-drawer-1" }));
+
+  // Once prepared without error for this head, the button disables so re-clicks cannot spawn duplicates.
+  expect(await drawer.findByRole("button", { name: "Prepared #1" })).toBeDisabled();
+});
+
+it("encodes slash default branches per segment and hides semi-auto setup in enforce mode in FactoryPolicyPanel", async () => {
+  const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+  try {
+    const basePolicy = {
+      source: { ref: "refs/remotes/origin/release/main", commitOid: headOid, path: ".pwragent/factory.toml" as const, found: false },
+      autopilot: { mode: "off" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: [], agentApprovalCounts: false as const },
+    };
+    const makeSnapshot = (mode: "off" | "enforce") => ({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      policy: { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode } },
+      policyWarnings: [],
+      todaySpendUsd: 0,
+      dailySpendCapUsd: 60,
+      activeRunCount: 0,
+      maxConcurrentRuns: 3,
+      linkedThreadsByPrUrl: {},
+      runs: [],
+      observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 0, capUsd: 540 },
+      observeEntries: [],
+      observedAt,
+    });
+
+    const { rerender } = render(
+      <FactoryPolicyPanel snapshot={makeSnapshot("off")} origin={{ owner: repo.owner, repository: repo.name }} onBack={() => {}} />,
+    );
+    await click(screen.getByRole("button", { name: "Create semi-auto policy on GitHub" }));
+    expect(openSpy).toHaveBeenCalledWith(
+      expect.stringContaining("https://github.com/northwind-labs/Aster/new/release/main?"),
+      "_blank",
+      "noopener,noreferrer",
+    );
+    expect(openSpy).not.toHaveBeenCalledWith(expect.stringContaining("release%2Fmain"), expect.anything(), expect.anything());
+
+    rerender(
+      <FactoryPolicyPanel snapshot={makeSnapshot("enforce")} origin={{ owner: repo.owner, repository: repo.name }} onBack={() => {}} />,
+    );
+    expect(screen.queryByRole("heading", { name: "Set up semi-auto" })).toBeNull();
+  } finally {
+    openSpy.mockRestore();
+  }
 });
