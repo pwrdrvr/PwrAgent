@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createNativeHelperFixture, runNativeFixtureCommand } from "../../test-setup/native-helper-fixture";
 import { buildOwnerFixture } from "./helpers/built-owner-fixture";
 
-const forgeExports = `export { discoverGhHosts, discoverGlabHosts } from "../pr-status/forge-host-registry";`;
+const forgeExports = `export { discoverGhHosts, discoverGlabHosts, ForgeHostRegistry } from "../pr-status/forge-host-registry";`;
 
 function writeForgeCli(directory: string, cli: "gh" | "glab"): string {
   mkdirSync(directory, { recursive: true });
@@ -75,17 +75,22 @@ describe.skipIf(process.platform === "win32").each([
         }
         return spawn.call(this, options);
       };
-      const { discoverGhHosts, discoverGlabHosts } = require("./dist/index.js");
-      Promise.all([
-        discoverGhHosts({ configuredCommand: ${JSON.stringify(ghConfig)}, env: {} }),
-        discoverGlabHosts({ configuredCommand: ${JSON.stringify(glabConfig)}, env: {} }),
-      ]).then((snapshots) => {
+      const { discoverGhHosts, discoverGlabHosts, ForgeHostRegistry } = require("./dist/index.js");
+      const registry = new ForgeHostRegistry({
+        discover: (kind) => kind === "github"
+          ? discoverGhHosts({ configuredCommand: ${JSON.stringify(ghConfig)}, env: {} })
+          : discoverGlabHosts({ configuredCommand: ${JSON.stringify(glabConfig)}, env: {} }),
+      });
+      const readers = ["github", "gitlab", "github", "gitlab"];
+      Promise.all(readers.map((kind) => registry.discover(kind, { force: true }))).then((snapshots) => {
         require("node:fs").writeFileSync(${JSON.stringify(result)}, JSON.stringify({ launches, snapshots }));
       }).catch((error) => { console.error(error); process.exitCode = 1; });
     `);
     run = runNativeFixtureCommand(process.execPath, ["--require", await fixture.ready, driver], signal);
     await run;
     const { launches, snapshots } = JSON.parse(readFileSync(result, "utf8"));
+    const [github, gitlab] = snapshots;
+    expect(snapshots).toEqual([github, gitlab, github, gitlab]);
     if (useFixtureCommands) {
       expect(launches).toHaveLength(4);
       expect(launches).toEqual(expect.arrayContaining([
@@ -94,13 +99,13 @@ describe.skipIf(process.platform === "win32").each([
         [forgeCommands.glab, "--version"],
         [forgeCommands.glab, "auth", "status", "--all"],
       ]));
-      expect(snapshots).toEqual([
+      expect([github, gitlab]).toEqual([
         { state: "ready", hosts: [] },
         { state: "ready", hosts: [{ kind: "gitlab", host: "gitlab.example.test", accounts: ["fixture"], activeLogin: "fixture" }] },
       ]);
     } else {
       expect(launches).toEqual([]);
-      expect(snapshots).toEqual([{ state: "missing", hosts: [] }, { state: "missing", hosts: [] }]);
+      expect([github, gitlab]).toEqual([{ state: "missing", hosts: [] }, { state: "missing", hosts: [] }]);
     }
   });
 });

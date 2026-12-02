@@ -299,7 +299,7 @@ export type ForgeHostRegistryDeps = {
  */
 export class ForgeHostRegistry {
   private readonly cache = new Map<ForgeKind, { at: number; snapshot: ForgeHostDiscoverySnapshot }>();
-  private readonly inFlight = new Map<ForgeKind, Promise<ForgeHostDiscoverySnapshot>>();
+  private readonly inFlight = new Map<ForgeKind, { force: boolean; promise: Promise<ForgeHostDiscoverySnapshot> }>();
   private readonly now: () => number;
   private readonly readSelection: (kind: ForgeKind) => ForgeHostSelectionConfig;
   private readonly readExtraKnownHosts: (kind: ForgeKind) => string[];
@@ -341,9 +341,7 @@ export class ForgeHostRegistry {
 
   /** Seed discovered hosts directly (useful in tests and startup hydration). */
   setDiscoveredHosts(kind: ForgeKind, hosts: DiscoveredForgeHost[], state: ForgeHostDiscoverySnapshot["state"] = "ready"): void {
-    const previous = this.hostSignature();
-    this.cache.set(kind, { at: this.now(), snapshot: { state, hosts } });
-    if (this.hostSignature() !== previous) this.onHostsChanged?.();
+    this.publishDiscovery(kind, { state, hosts });
   }
 
   async discover(kind: ForgeKind, options: { force?: boolean } = {}): Promise<ForgeHostDiscoverySnapshot> {
@@ -351,20 +349,18 @@ export class ForgeHostRegistry {
     if (!options.force && cached && this.now() - cached.at < DISCOVERY_CACHE_TTL_MS) {
       return cached.snapshot;
     }
-    if (!options.force) {
-      const pending = this.inFlight.get(kind);
-      if (pending) return pending;
-    }
-    const previous = this.hostSignature();
-    const pending = this.runDiscovery(kind).then((snapshot) => {
-      this.cache.set(kind, { at: this.now(), snapshot });
-      if (this.hostSignature() !== previous) this.onHostsChanged?.();
+    const pending = this.inFlight.get(kind);
+    // The first explicit recheck supersedes an ordinary scan. Rechecks
+    // arriving while that scan is active share its result.
+    if (pending && (!options.force || pending.force)) return pending.promise;
+    const promise = this.runDiscovery(kind).then((snapshot) => {
+      if (this.inFlight.get(kind)?.promise === promise) this.publishDiscovery(kind, snapshot);
       return snapshot;
     }).finally(() => {
-      if (this.inFlight.get(kind) === pending) this.inFlight.delete(kind);
+      if (this.inFlight.get(kind)?.promise === promise) this.inFlight.delete(kind);
     });
-    this.inFlight.set(kind, pending);
-    return pending;
+    this.inFlight.set(kind, { force: options.force === true, promise });
+    return promise;
   }
 
   async discoverAll(options: { force?: boolean } = {}): Promise<Record<ForgeKind, ForgeHostDiscoverySnapshot>> {
@@ -434,10 +430,14 @@ export class ForgeHostRegistry {
     this.inFlight.clear();
   }
 
-  private hostSignature(): string {
-    return FORGE_KINDS.map((kind) =>
-      `${kind}:${this.getDiscoveredHosts(kind).map((entry) => entry.host).sort().join(",")}`,
-    ).join("|");
+  private publishDiscovery(kind: ForgeKind, snapshot: ForgeHostDiscoverySnapshot): void {
+    const previous = this.onHostsChanged && this.hostSignature(kind);
+    this.cache.set(kind, { at: this.now(), snapshot });
+    if (this.onHostsChanged && this.hostSignature(kind) !== previous) this.onHostsChanged();
+  }
+
+  private hostSignature(kind: ForgeKind): string {
+    return this.getDiscoveredHosts(kind).map((entry) => entry.host).sort().join(",");
   }
 }
 
