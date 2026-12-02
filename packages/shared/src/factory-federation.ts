@@ -102,7 +102,8 @@ export function todoCardCanonicalRepositoryKeys(
     const key = canonicalRepositoryKeyFromPrUrl(card.action.pullRequest);
     if (key) fallback.add(key);
   } else if (card.action?.type === "add_forge_hands_off_rule") {
-    const key = normalizeCanonicalRepositoryKey(`github.com/${card.action.repository}`);
+    const key = normalizeCanonicalRepositoryKey(card.action.repository)
+      ?? normalizeCanonicalRepositoryKey(`github.com/${card.action.repository}`);
     if (key) fallback.add(key);
   }
   for (const approval of card.ciApprovals ?? []) {
@@ -112,9 +113,8 @@ export function todoCardCanonicalRepositoryKeys(
       continue;
     }
     if (approval.repository) {
-      const key = normalizeCanonicalRepositoryKey(
-        approval.repository.includes(".") ? approval.repository : `github.com/${approval.repository}`,
-      );
+      const key = normalizeCanonicalRepositoryKey(approval.repository)
+        ?? normalizeCanonicalRepositoryKey(`github.com/${approval.repository}`);
       if (key) fallback.add(key);
     }
   }

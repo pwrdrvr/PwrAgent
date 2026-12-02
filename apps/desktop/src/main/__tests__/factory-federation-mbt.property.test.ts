@@ -244,16 +244,68 @@ describe("Factory Federation main-process MBT & scaling audit", () => {
             },
           );
 
-          for (const [, state] of states) {
-            const refs = state.threads.map((t) => t.threadRef);
+          const nonArchivedRefsByPr = new Map<number, Set<string>>();
+          const archivedOnlyRefsByPr = new Map<number, Set<string>>();
+          for (const spec of specs) {
+            const ref = `pwragent://thread/t-${spec.threadNum}?backend=codex&instanceId=peer-${spec.peerIdx}`;
+            if (!spec.archived) {
+              let set = nonArchivedRefsByPr.get(spec.prNum);
+              if (!set) {
+                set = new Set();
+                nonArchivedRefsByPr.set(spec.prNum, set);
+              }
+              set.add(ref);
+            }
+          }
+          for (const spec of specs) {
+            const ref = `pwragent://thread/t-${spec.threadNum}?backend=codex&instanceId=peer-${spec.peerIdx}`;
+            if (spec.archived && !nonArchivedRefsByPr.get(spec.prNum)?.has(ref)) {
+              let set = archivedOnlyRefsByPr.get(spec.prNum);
+              if (!set) {
+                set = new Set();
+                archivedOnlyRefsByPr.set(spec.prNum, set);
+              }
+              set.add(ref);
+            }
+          }
+
+          for (const prNum of [1, 2, 3]) {
+            const state = states.get(prNum);
+            const expectedLive = nonArchivedRefsByPr.get(prNum);
+            if (!expectedLive || expectedLive.size === 0) {
+              expect(state).toBeUndefined();
+              continue;
+            }
+            expect(state).toBeDefined();
+            const resolvedState = state!;
+            const refs = resolvedState.threads.map((t) => t.threadRef);
             expect(new Set(refs).size).toBe(refs.length);
-            for (const thread of state.threads) {
+            const archivedOnly = archivedOnlyRefsByPr.get(prNum);
+            for (const ref of refs) {
+              expect(archivedOnly?.has(ref) ?? false).toBe(false);
+              expect(expectedLive.has(ref)).toBe(true);
+            }
+            const statusRank = (entry: (typeof resolvedState.threads)[number]) =>
+              entry.running ? 0 : (!entry.snoozed && !entry.settled) ? 1 : entry.snoozed ? 2 : 3;
+            const offlineBit = (entry: (typeof resolvedState.threads)[number]) =>
+              !entry.instanceId || !entry.peerStatus || entry.peerStatus === "connected" ? 0 : 1;
+            for (let index = 0; index < resolvedState.threads.length; index += 1) {
+              const thread = resolvedState.threads[index]!;
               if (thread.peerStatus && thread.peerStatus !== "connected") {
                 expect(thread.running).toBe(false);
               }
+              if (index > 0) {
+                const prev = resolvedState.threads[index - 1]!;
+                const prevRank = statusRank(prev);
+                const currRank = statusRank(thread);
+                expect(prevRank).toBeLessThanOrEqual(currRank);
+                if (prevRank === currRank) {
+                  expect(offlineBit(prev)).toBeLessThanOrEqual(offlineBit(thread));
+                }
+              }
             }
-            const hasRunning = state.threads.some((t) => t.running);
-            expect(state.agentRunning).toBe(hasRunning);
+            const hasRunning = resolvedState.threads.some((t) => t.running);
+            expect(resolvedState.agentRunning).toBe(hasRunning);
           }
         },
       ),

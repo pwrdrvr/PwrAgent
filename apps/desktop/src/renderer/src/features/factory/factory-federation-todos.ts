@@ -99,13 +99,11 @@ export function reconcileFederatedTodoSnapshot(
       disconnected.add(instance.instanceId);
     }
   }
+  // Authoritative peer connectivity comes from `unavailableInstances` in this
+  // snapshot; `peerStatuses` only enriches display labels so stale health
+  // never traps a reconnected zero-card peer as offline.
   for (const [instanceId, info] of incoming.peerStatuses ?? []) {
     if (info.label) peerLabels.set(instanceId, info.label);
-    // Live cards served directly by this peer in the current snapshot supersede
-    // a stale disconnected flag from an earlier readFederationHealth read.
-    if (!info.connected && !incomingByOwner.has(instanceId)) {
-      disconnected.add(instanceId);
-    }
   }
   for (const busy of incoming.response.busyThreads ?? []) {
     busyOwners.add(busy.federationTarget.instanceId);

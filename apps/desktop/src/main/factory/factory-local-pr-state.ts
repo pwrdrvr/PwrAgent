@@ -77,6 +77,38 @@ function compareThreadSummaries(left: FactoryLinkedThreadSummary, right: Factory
   return left.threadRef < right.threadRef ? -1 : left.threadRef > right.threadRef ? 1 : 0;
 }
 
+/**
+ * Projects a persisted SQLite remote-pin fallback summary for Factory PR state.
+ * A saved running flag from a previous session is never evidence of a live turn
+ * in this process, so activity indicators are cleared unconditionally until a
+ * live owner snapshot arrives in `RemoteThreadSummaryCache`.
+ */
+export function projectPersistedRemotePinForFactory(params: {
+  pin: {
+    ref: NonNullable<NonNullable<NavigationThreadSummary["federation"]>["ref"]>;
+    summary: NavigationThreadSummary;
+    instanceLabel?: string;
+  };
+  connectedLabel?: string;
+}): NavigationThreadSummary {
+  const { pin, connectedLabel } = params;
+  const instanceId = pin.ref.target.scope === "remote" ? pin.ref.target.instanceId : "";
+  const peerStatus = connectedLabel ? ("connected" as const) : ("disconnected" as const);
+  const summary = pin.summary;
+  return {
+    ...summary,
+    ...(summary.threadStatus === "active" ? { threadStatus: undefined } : {}),
+    ...(summary.hasActiveSubAgent ? { hasActiveSubAgent: false } : {}),
+    ...(summary.hasBackgroundTasks ? { hasBackgroundTasks: false } : {}),
+    federation: {
+      ...summary.federation,
+      ref: pin.ref,
+      instanceLabel: connectedLabel ?? summary.federation?.instanceLabel ?? pin.instanceLabel ?? instanceId,
+      peerStatus,
+    },
+  };
+}
+
 function summarizeFederatedPrThread(
   thread: NavigationThreadSummary,
   now: number,

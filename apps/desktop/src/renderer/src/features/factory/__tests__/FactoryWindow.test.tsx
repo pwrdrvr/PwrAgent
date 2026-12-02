@@ -3030,3 +3030,164 @@ it("dispatches federated sidebar ThreadFactoryActions with federationTarget and 
   expect(screen.getByText(/Factory · #77 · Mac Studio \(offline\)/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Request review & risk assessment" })).toBeNull();
 });
+
+it("updates stale cards and Start-on peer options live when peer connectivity changes while Factory stays focused", async () => {
+  const todoListeners = new Set<() => void>();
+  let peerMacConnected = true;
+  let peerOutpostConnected = false;
+  let outpostCards: unknown[] = [];
+
+  const localBacklog = {
+    id: "local-backlog-1",
+    backend: "codex" as const,
+    threadId: "t-local",
+    kind: "handoff" as const,
+    status: "open" as const,
+    title: "Refactor cache eviction",
+    sourceProject: { ...aster, repositoryKey: "github.com/northwind-labs/aster" },
+    action: { type: "start_thread" as const, prompt: "Refactor cache eviction", executionMode: "default" as const },
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+  const outpostCard = {
+    id: "remote-todo:peer-outpost:c-1",
+    backend: "codex" as const,
+    threadId: "t-outpost",
+    kind: "reminder" as const,
+    status: "open" as const,
+    title: "Outpost blocker resolved while offline",
+    sourceProject: {
+      key: "directory:/srv/Aster",
+      label: "Aster",
+      path: "/srv/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-outpost" },
+    createdAt: observedAt - 5,
+    updatedAt: observedAt - 5,
+  };
+  outpostCards = [outpostCard];
+
+  const readFederationHealth = vi.fn(async () => ({
+    health: {
+      enabled: true,
+      role: "client",
+      status: "connected",
+      instanceId: "local-laptop",
+      localLabel: "MacBook Pro",
+      peers: [
+        { id: "peer-mac", label: "Mac Studio", role: "gateway", status: peerMacConnected ? "connected" : "disconnected", capabilities: ["thread_detail"] },
+        { id: "peer-outpost", label: "Linux Outpost", role: "outpost", status: peerOutpostConnected ? "connected" : "disconnected", capabilities: ["thread_detail"] },
+      ],
+    },
+  }));
+  const listThreadTodos = vi.fn(async () => ({
+    todos: [localBacklog, ...(peerOutpostConnected ? outpostCards : [])],
+    unavailableInstances: [
+      ...(!peerMacConnected ? [{ instanceId: "peer-mac", label: "Mac Studio", reason: "disconnected" as const }] : []),
+      ...(!peerOutpostConnected ? [{ instanceId: "peer-outpost", label: "Linux Outpost", reason: "disconnected" as const }] : []),
+    ],
+    mergeMethods: { defaultMethod: "squash" as const, byProject: {} },
+  }));
+
+  // First connect peer-outpost briefly so its card is cached, then flip connectivity live.
+  peerOutpostConnected = true;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [{ ...aster, repositoryKey: "github.com/northwind-labs/aster" }],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => list(0)),
+    readFederationHealth,
+    listThreadTodoProjects: vi.fn(async () => ({
+      projects: [{ key: "directory:/workspace/Aster", label: "Aster", path: "/workspace/Aster", repositoryKey: "github.com/northwind-labs/aster" }],
+    })),
+    listThreadTodos,
+    onThreadTodosChanged: (cb: () => void) => {
+      todoListeners.add(cb);
+      return () => { todoListeners.delete(cb); };
+    },
+    runThreadTodoAction: vi.fn(async () => ({ todo: { id: localBacklog.id, status: "done" } })),
+    resolveThreadTodo: vi.fn(async () => ({ todo: { id: localBacklog.id, status: "dismissed" } })),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+  await click(await screen.findByRole("button", { name: /^Project to-dos\s+2$/ }));
+  const decisionRegion = within(screen.getByRole("region", { name: "Decisions and blockers" }));
+  expect(decisionRegion.getByText("Outpost blocker resolved while offline")).toBeVisible();
+
+  // Outpost disconnects -> its card is retained and flagged stale.
+  peerOutpostConnected = false;
+  await act(async () => {
+    for (const cb of todoListeners) cb();
+    await Promise.resolve();
+  });
+  expect(await decisionRegion.findByText("Stale · Linux Outpost offline")).toBeVisible();
+
+  // Outpost reconnects with 0 open to-dos AND Mac Studio disconnects while window stays focused!
+  peerOutpostConnected = true;
+  outpostCards = [];
+  peerMacConnected = false;
+  await act(async () => {
+    for (const cb of todoListeners) cb();
+    await Promise.resolve();
+  });
+
+  // Reconnected zero-card Outpost must clear its stale card immediately.
+  await waitFor(() => expect(screen.queryByText("Outpost blocker resolved while offline")).toBeNull());
+  expect(screen.queryByText("Stale · Linux Outpost offline")).toBeNull();
+
+  // Disconnected Mac Studio must no longer appear in the Backlog Start-on picker.
+  const hostCombo = screen.getByRole("combobox", { name: "Start host for Refactor cache eviction" });
+  await click(hostCombo);
+  expect(screen.queryByRole("option", { name: "Mac Studio" })).toBeNull();
+});
+
+it("scopes board rows to the active project so switching projects never bleeds the previous project's repo or to-dos", async () => {
+  const projectA = { ...aster, repositoryKey: "github.com/northwind-labs/aster" };
+  const projectB = { key: "directory:/example/local-only", label: "LocalOnly", path: "/example/local-only" };
+  const inventoryA = list(1);
+  const remoteAsterTodo = {
+    id: "remote-todo:peer-mac:aster-only",
+    backend: "codex" as const,
+    threadId: "t-aster-only",
+    kind: "reminder" as const,
+    status: "open" as const,
+    title: "Aster-only federated blocker",
+    sourceProject: {
+      key: "directory:/workspace/Aster",
+      label: "Aster",
+      path: "/workspace/Aster",
+      repositoryKey: "github.com/northwind-labs/aster",
+    },
+    federationTarget: { scope: "remote" as const, instanceId: "peer-mac" },
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [projectA, projectB],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventoryA),
+    listThreadTodos: vi.fn(async () => ({
+      todos: [remoteAsterTodo],
+      mergeMethods: { defaultMethod: "squash" as const, byProject: {} },
+    })),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+  // Project A shows the 1 matched federated to-do.
+  expect(await screen.findByRole("button", { name: /^Project to-dos\s+1$/ })).toBeVisible();
+
+  // Switch to Project B (no GitHub origin, so board still holds Project A's inventory).
+  await click(screen.getByRole("button", { name: "Project: Aster" }));
+  await click(await screen.findByRole("option", { name: /LocalOnly/ }));
+
+  // Project A's board rows must NOT bleed Aster's repo or federated to-do into LocalOnly.
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "Project to-dos" })).toBeVisible();
+  });
+  await click(screen.getByRole("button", { name: "Project to-dos" }));
+  expect(screen.queryByText("Aster-only federated blocker")).toBeNull();
+  expect(screen.getByText("All clear in Project to-dos")).toBeVisible();
+});

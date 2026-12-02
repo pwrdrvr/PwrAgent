@@ -127,13 +127,22 @@ export function boardPreparationItems(rows: FactoryRow[], canStart: boolean, pro
       : target || createThread ? undefined
         : offlineHost ? `${offlineHost} is offline`
           : threads.length > 1 ? "Choose a thread from the sidebar" : "Attach this PR to a thread to prepare it";
-    const ownerSummary = singleThread ?? threads[0];
+    const targetRef = target ? factoryThreadTargetUrl(target) : undefined;
+    const targetThread = targetRef
+      ? threads.find((candidate) => {
+          const parsed = parseFactoryThreadTarget(candidate.threadRef);
+          return parsed ? factoryThreadTargetUrl(parsed) === targetRef : candidate.threadRef === targetRef;
+        })
+      : undefined;
+    const ownerSummary = targetThread ?? singleThread ?? threads[0];
     const targetLabel = createThread
       ? "New worktree"
       : ownerSummary
         ? formatFactoryThreadTargetLabel(ownerSummary)
         : defaultOption?.hostLabel ? `Existing thread · ${defaultOption.hostLabel}` : "Existing thread";
-    const hostLabel = ownerSummary?.instanceLabel ?? ownerSummary?.instanceId ?? defaultOption?.hostLabel;
+    const hostLabel = ownerSummary
+      ? (ownerSummary.instanceLabel ?? ownerSummary.instanceId)
+      : defaultOption?.hostLabel;
     const cardStatus = factoryCardStatus(row);
     const prKey = normalizeFactoryPrUrl(pr.url) ?? pr.url.toLowerCase();
     return [{

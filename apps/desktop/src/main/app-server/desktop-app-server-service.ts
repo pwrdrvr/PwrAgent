@@ -43,7 +43,11 @@ import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type Forge
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
-import { collectFactoryLocalPrStates, type FactoryLiveReviewRef } from "../factory/factory-local-pr-state";
+import {
+  collectFactoryLocalPrStates,
+  projectPersistedRemotePinForFactory,
+  type FactoryLiveReviewRef,
+} from "../factory/factory-local-pr-state";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -4272,21 +4276,10 @@ class DesktopAppServerService {
           if (seen.has(key)) continue;
           seen.add(key);
           const instanceId = pin.ref.target.instanceId;
-          const connectedLabel = connectedByInstanceId.get(instanceId);
-          const peerStatus = connectedLabel ? "connected" : "disconnected";
-          const summary = pin.summary;
-          threads.push({
-            ...summary,
-            ...(peerStatus !== "connected" && summary.threadStatus === "active"
-              ? { threadStatus: undefined }
-              : {}),
-            federation: {
-              ...summary.federation,
-              ref: pin.ref,
-              instanceLabel: connectedLabel ?? summary.federation?.instanceLabel ?? pin.instanceLabel ?? instanceId,
-              peerStatus,
-            },
-          });
+          threads.push(projectPersistedRemotePinForFactory({
+            pin: { ref: pin.ref, summary: pin.summary, instanceLabel: pin.instanceLabel },
+            connectedLabel: connectedByInstanceId.get(instanceId),
+          }));
         }
       }
     } catch {

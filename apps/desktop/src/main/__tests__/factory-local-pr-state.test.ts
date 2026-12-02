@@ -6,6 +6,7 @@ import type { FactoryLinkedThreadSummary } from "@pwragent/shared/factory-projec
 import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
 import {
   collectFactoryLocalPrStates,
+  projectPersistedRemotePinForFactory,
   summarizeFactoryLocalPrState,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
@@ -425,6 +426,64 @@ describe("collectFactoryProject cached mergeability and local state enrichment",
       instanceId: "peer-win",
       instanceLabel: "Windows Box",
       peerStatus: "disconnected",
+    });
+  });
+
+  it("clears persisted running flags on remote pin fallbacks even when the peer is connected", async () => {
+    const persisted = {
+      id: "t-stale-pin",
+      source: "codex" as const,
+      title: "Saved active pin from previous session",
+      titleSource: "explicit" as const,
+      directoryKey: "directory:/workspace/Aster",
+      linkedDirectories: [],
+      threadStatus: "active" as const,
+      hasActiveSubAgent: true,
+      hasBackgroundTasks: true,
+      prs: [{
+        provider: "github.com",
+        org: "northwind-labs",
+        repo: "Aster",
+        number: 25,
+        url: "https://github.com/northwind-labs/Aster/pull/25",
+        state: "passing" as const,
+        lifecycleState: "open" as const,
+      }],
+    } as unknown as NavigationThreadSummary;
+
+    const projected = projectPersistedRemotePinForFactory({
+      pin: {
+        ref: { target: { scope: "remote", instanceId: "peer-mac" }, backend: "codex", threadId: "t-stale-pin" },
+        summary: persisted,
+        instanceLabel: "Mac Studio",
+      },
+      connectedLabel: "Mac Studio",
+    });
+
+    const states = await collectFactoryLocalPrStates(
+      REPO,
+      [{ number: 25, headOid: HEAD }],
+      10_000,
+      {
+        linkedThreadKeys: () => undefined,
+        readOverlays: async () => ({}),
+        isArchived: () => false,
+        hasActiveTurn: () => false,
+        liveReviews: () => [],
+        iterateThreadReviews: () => [],
+        federatedThreads: () => [projected],
+      },
+    );
+
+    const pr25 = states.get(25)!;
+    expect(pr25.agentRunning).toBe(false);
+    expect(pr25.threads).toHaveLength(1);
+    expect(pr25.threads[0]).toMatchObject({
+      threadRef: "pwragent://thread/t-stale-pin?backend=codex&instanceId=peer-mac",
+      running: false,
+      instanceId: "peer-mac",
+      instanceLabel: "Mac Studio",
+      peerStatus: "connected",
     });
   });
 });

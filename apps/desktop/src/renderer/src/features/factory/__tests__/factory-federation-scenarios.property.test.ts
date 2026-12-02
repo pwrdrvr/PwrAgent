@@ -2,8 +2,12 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
+import {
+  normalizeCanonicalRepositoryKey,
+  todoCardCanonicalRepositoryKeys,
+} from "@pwragent/shared/factory-federation";
 import type { FactoryRow } from "../factory-board";
+import { boardPreparationItems } from "../FactoryPreparation";
 import {
   buildHandoffStatusIndex,
   createEmptyFederatedTodoSnapshotState,
@@ -27,6 +31,151 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
     for (const form of forms) {
       expect(normalizeCanonicalRepositoryKey(form)).toBe("github.com/pwrdrvr/pwragent");
     }
+  });
+
+  // Pinned counterexample: dot-containing owner/repo names in ciApprovals and add_forge_hands_off_rule
+  // must still normalize under github.com while preserving explicit host prefixes.
+  it("pinned: normalizes dot-containing owner/repo names in ciApprovals and hands-off rule fallbacks", () => {
+    const ciCard: ThreadTodo = {
+      id: "remote-todo:peer-a:ci-docs",
+      backend: "codex",
+      threadId: "t-docs",
+      kind: "reminder",
+      status: "open",
+      title: "Approve docs deployment",
+      ciApprovals: [
+        {
+          url: "https://github.com/pwrdrvr/docs.pwragent.ai/actions/runs/10",
+          repository: "pwrdrvr/docs.pwragent.ai",
+          runId: 10,
+          attempt: 1,
+          headSha: "a".repeat(40),
+          environments: ["production"],
+        },
+        {
+          url: "https://gitlab.example.com/team/docs.site/-/pipelines/5",
+          repository: "gitlab.example.com/team/docs.site",
+          runId: 5,
+          attempt: 1,
+          headSha: "b".repeat(40),
+          environments: ["prod"],
+        },
+      ],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    expect(todoCardCanonicalRepositoryKeys(ciCard)).toEqual([
+      "github.com/pwrdrvr/docs.pwragent.ai",
+      "gitlab.example.com/team/docs.site",
+    ]);
+
+    const ruleCard: ThreadTodo = {
+      id: "remote-todo:peer-a:rule-docs",
+      backend: "codex",
+      threadId: "t-rule",
+      kind: "handoff",
+      status: "open",
+      title: "Add hands-off rule",
+      action: { type: "add_forge_hands_off_rule", repository: "pwrdrvr/docs.pwragent.ai" },
+      createdAt: 2,
+      updatedAt: 2,
+    };
+    expect(todoCardCanonicalRepositoryKeys(ruleCard)).toEqual(["github.com/pwrdrvr/docs.pwragent.ai"]);
+  });
+
+  // Pinned counterexample: when boardPreparationItems falls back from an offline first thread (Host A)
+  // to an online thread (Host B or local), hostLabel and targetLabel must reflect the chosen target.
+  it("pinned: boardPreparationItems labels and attributes fallback online thread instead of skipped offline host", () => {
+    const row: FactoryRow = {
+      key: "pr:r:7",
+      lane: "Waiting",
+      title: "PR #7",
+      context: "#7",
+      reason: "Checks passing",
+      pr: {
+        number: 7,
+        url: "https://github.com/northwind/aster/pull/7",
+        title: "PR #7",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        localState: {
+          threads: [
+            {
+              threadRef: "pwragent://thread/t-offline?backend=codex&instanceId=peer-a",
+              running: false,
+              snoozed: false,
+              settled: false,
+              instanceId: "peer-a",
+              instanceLabel: "Host A",
+              peerStatus: "disconnected",
+            },
+            {
+              threadRef: "pwragent://thread/t-online?backend=codex&instanceId=peer-b",
+              running: false,
+              snoozed: false,
+              settled: true,
+              instanceId: "peer-b",
+              instanceLabel: "Host B",
+              peerStatus: "connected",
+            },
+          ],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+        },
+      },
+    };
+    const [item] = boardPreparationItems([row], true, "directory:/aster");
+    expect(item).toBeDefined();
+    expect(item!.target).toEqual({
+      backend: "codex",
+      threadId: "t-online",
+      federationTarget: { scope: "remote", instanceId: "peer-b" },
+    });
+    expect(item!.hostLabel).toBe("Host B");
+    expect(item!.targetLabel).toBe("Existing thread · Host B");
+  });
+
+  // Pinned counterexample: a reconnected peer with 0 open to-dos must clear stale cards and
+  // disconnected status even when cached peerStatuses from readFederationHealth is still stale.
+  it("pinned: reconnected zero-card peer clears stale cards and disconnected status despite stale health", () => {
+    const staleCard: ThreadTodo = {
+      id: "remote-todo:peer-a:done-while-offline",
+      backend: "codex",
+      threadId: "t-1",
+      kind: "reminder",
+      status: "open",
+      title: "Completed while offline",
+      federationTarget: { scope: "remote", instanceId: "peer-a" },
+      createdAt: 10,
+      updatedAt: 10,
+    };
+    const connected = reconcileFederatedTodoSnapshot(createEmptyFederatedTodoSnapshotState(), {
+      seq: 1,
+      response: { todos: [staleCard] },
+      peerStatuses: new Map([["peer-a", { label: "Mac Studio", connected: true }]]),
+    });
+    const disconnected = reconcileFederatedTodoSnapshot(connected, {
+      seq: 2,
+      response: {
+        todos: [],
+        unavailableInstances: [{ instanceId: "peer-a", label: "Mac Studio", reason: "disconnected" }],
+      },
+      peerStatuses: new Map([["peer-a", { label: "Mac Studio", connected: false }]]),
+    });
+    expect(disconnected.disconnectedInstanceIds.has("peer-a")).toBe(true);
+    expect(disconnected.todos.map((c) => c.id)).toEqual([staleCard.id]);
+
+    // Peer reconnects and now has 0 open to-dos (omitted from unavailableInstances),
+    // while readFederationHealth still lags with connected: false.
+    const reconnectedEmpty = reconcileFederatedTodoSnapshot(disconnected, {
+      seq: 3,
+      response: { todos: [] },
+      peerStatuses: new Map([["peer-a", { label: "Mac Studio", connected: false }]]),
+    });
+    expect(reconnectedEmpty.disconnectedInstanceIds.has("peer-a")).toBe(false);
+    expect(reconnectedEmpty.todos).toEqual([]);
   });
 
   // Pinned counterexample (Bug 4): a federated card with an explicit targetProject lacking repositoryKey
@@ -195,7 +344,7 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
       fc.record({
         kind: fc.constant("live_todos" as const),
         peer: peerArb,
-        ids: fc.uniqueArray(fc.integer({ min: 1, max: 4 }), { minLength: 1, maxLength: 3 }),
+        ids: fc.uniqueArray(fc.integer({ min: 1, max: 4 }), { minLength: 0, maxLength: 3 }),
         healthLags: fc.boolean(),
       }),
       fc.record({ kind: fc.constant("disconnect" as const), peer: peerArb }),

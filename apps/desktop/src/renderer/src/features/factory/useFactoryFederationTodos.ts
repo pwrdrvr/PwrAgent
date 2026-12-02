@@ -92,13 +92,16 @@ export function useFactoryFederationTodos(params: {
   const todosRequestSeqRef = useRef(0);
   const todosScheduledRef = useRef(false);
   const refreshTodosNowRef = useRef<() => void>(() => {});
+  const refreshHealthNowRef = useRef<() => void>(() => {});
   const healthRequestSeqRef = useRef(0);
   const peerProjectsSeqRef = useRef(0);
 
-  // Read enrolled Federation peer health on mount & window focus (never per card).
+  // Read enrolled Federation peer health on mount, window focus, and to-do
+  // refreshes (never per card).
   useEffect(() => {
     if (!readFederationHealth) {
       setPeerDirectory(EMPTY_DIRECTORY);
+      refreshHealthNowRef.current = () => {};
       return undefined;
     }
     let active = true;
@@ -130,10 +133,12 @@ export function useFactoryFederationTodos(params: {
         });
       }, () => {});
     };
+    refreshHealthNowRef.current = loadHealth;
     loadHealth();
     window.addEventListener("focus", loadHealth);
     return () => {
       active = false;
+      refreshHealthNowRef.current = () => {};
       window.removeEventListener("focus", loadHealth);
     };
   }, [readFederationHealth]);
@@ -215,10 +220,16 @@ export function useFactoryFederationTodos(params: {
       todosScheduledRef.current = true;
       queueMicrotask(() => {
         todosScheduledRef.current = false;
-        if (active && activeProjectKeyRef.current === requestedKey) runFetch();
+        if (active && activeProjectKeyRef.current === requestedKey) {
+          refreshHealthNowRef.current();
+          runFetch();
+        }
       });
     };
-    refreshTodosNowRef.current = runFetch;
+    refreshTodosNowRef.current = () => {
+      refreshHealthNowRef.current();
+      runFetch();
+    };
     runFetch();
     const dispose = onThreadTodosChanged?.(scheduleRefresh);
     window.addEventListener("focus", scheduleRefresh);
@@ -240,16 +251,15 @@ export function useFactoryFederationTodos(params: {
   }, [peerDirectory.statusMap, snapshot.peerLabels]);
 
   const mergedDisconnectedIds = useMemo(() => {
+    // Once a live `includeConnectedPeers` snapshot has loaded, trust its
+    // authoritative `unavailableInstances` set instead of stale health state.
+    if (loaded) return snapshot.disconnectedInstanceIds;
     const set = new Set(snapshot.disconnectedInstanceIds);
     for (const [id, info] of peerDirectory.statusMap) {
-      // Do not re-mark a peer disconnected from stale health when the latest
-      // to-do snapshot already received live cards from that peer.
-      if (!info.connected && !(snapshot.cardsByOwner.has(id) && !snapshot.disconnectedInstanceIds.has(id))) {
-        set.add(id);
-      }
+      if (!info.connected) set.add(id);
     }
     return set;
-  }, [peerDirectory.statusMap, snapshot.cardsByOwner, snapshot.disconnectedInstanceIds]);
+  }, [loaded, peerDirectory.statusMap, snapshot.disconnectedInstanceIds]);
 
   const sharedTodos = useMemo<SharedFactoryTodos>(
     () => ({
@@ -305,7 +315,7 @@ export function useFactoryFederationTodos(params: {
       },
     ];
     for (const peer of peerDirectory.peers) {
-      if (!peer.connected || !peerMatchingIds.has(peer.id)) continue;
+      if (!peer.connected || mergedDisconnectedIds.has(peer.id) || !peerMatchingIds.has(peer.id)) continue;
       options.push({
         key: peer.id,
         label: peer.label,
@@ -313,7 +323,7 @@ export function useFactoryFederationTodos(params: {
       });
     }
     return options;
-  }, [peerDirectory.localInstanceId, peerDirectory.localMachineLabel, peerDirectory.peers, peerMatchingIds]);
+  }, [mergedDisconnectedIds, peerDirectory.localInstanceId, peerDirectory.localMachineLabel, peerDirectory.peers, peerMatchingIds]);
 
   return {
     projectRepositoryKeys,

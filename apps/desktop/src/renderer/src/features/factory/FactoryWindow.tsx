@@ -224,6 +224,7 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
 }
 
 const FILTERS = ["All", ...FACTORY_LANES] as const;
+const EMPTY_PROJECT_ROWS: readonly FactoryRow[] = [];
 const INVENTORY_RETURN_REFRESH_MS = 15 * 60_000;
 
 function shouldRefreshOnReturn(lastVisit: number | undefined): boolean {
@@ -452,12 +453,13 @@ function FactoryBoard(props: {
     }
     return factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
   }, [board?.branch, board?.details, board?.inventory, linkedThreadsByPrUrl, runsForProject]);
+  const activeProjectRows = board?.scope.projectKey === projectKey ? rows : EMPTY_PROJECT_ROWS;
   const federationTodos = useFactoryFederationTodos({
     api: api ?? undefined,
     project,
     boardRepositoryKey: board?.scope.projectKey === projectKey ? board?.repository.repositoryKey : undefined,
     handoffs,
-    rows,
+    rows: activeProjectRows,
     worktreeFolderRevision,
   });
   const {
@@ -864,7 +866,7 @@ function FactoryBoard(props: {
                     key={project.key}
                     projectKey={project.key}
                     projectRepositoryKeys={projectRepositoryKeys}
-                    rows={rows}
+                    rows={activeProjectRows}
                     worktreeFolderRevision={worktreeFolderRevision}
                     sharedTodos={sharedTodos}
                     desktopApi={api}
