@@ -2694,8 +2694,8 @@ export type NavigationRow = {
   viewerChildCount?: number;
   /**
    * Of `ordinaryChildCount`, the children settled apart from this row's tray
-   * and drawn in the project's Settled section. Sent only on a Directories
-   * query that splits out Settled.
+   * and drawn in the project's Settled section. Sent on the project's Pins
+   * page and on Directories queries that split out Settled.
    */
   settledChildCount?: number;
   /**
