@@ -202,7 +202,8 @@ function makeOwner(backend: Backend) {
       return [{ backend, notification: { method: "item/completed", params: {
         threadId: watchedId, turnId: activeTurn!.id, item: { id, type: "contextCompaction", text: label },
       } } }, { backend, notification: { method: "thread/compacted", params: {
-        // ClaudeBackend sends the compaction item's own id here.
+        // ClaudeBackend sends the compaction item's own id here. The Codex
+        // model reuses it; the renderer only keys live versions on it.
         threadId: watchedId, itemId: id,
       } } }];
     },
