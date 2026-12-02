@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { runGitCommand, streamGitCommand } from "../app-server/git-executable";
-import { collectProcessTreeIds } from "../process-tree";
+import { collectProcessTreeIds, terminateOwnedProcessTree } from "../process-tree";
+import { discoverGhHosts, ForgeHostRegistry } from "../pr-status/forge-host-registry";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 
@@ -30,6 +31,76 @@ vi.mock("../windows-job-wrapper", () => ({
   formatWindowsJobStartupTimeout: () => "Windows Job startup timed out",
   windowsJobCleanupVerified: vi.fn(() => true),
 }));
+
+it.skipIf(process.platform === "win32")("bounds the pipe drain after the owned group has exited", async () => {
+  vi.useFakeTimers();
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+    pid: 123, exitCode: null, signalCode: null,
+  });
+  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
+  const groupExited = Promise.withResolvers<void>();
+  vi.mocked(terminateOwnedProcessTree).mockReturnValueOnce(groupExited.promise);
+  const controller = new AbortController();
+  let outcome: unknown;
+  const running = runGitCommand("/fixture/checkout", ["rev-parse", "HEAD"], { ownProcessTree: true, signal: controller.signal })
+    .catch((error: unknown) => { outcome = error; });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(child.stdout.destroyed).toBe(false);
+    groupExited.resolve();
+    // A descriptor inherited outside the group suppresses the child's close event.
+    await vi.advanceTimersByTimeAsync(500);
+    expect({ outcome, stdoutClosed: child.stdout.destroyed, stderrClosed: child.stderr.destroyed }).toMatchObject({
+      outcome: { message: expect.stringContaining("stdio") }, stdoutClosed: true, stderrClosed: true,
+    });
+  } finally {
+    groupExited.resolve();
+    child.emit("close", null, "SIGTERM");
+    await running;
+    vi.clearAllMocks();
+    vi.useRealTimers();
+  }
+});
+
+it("reports an unconfirmed Windows Job drain through forge discovery shutdown", async () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
+  vi.useFakeTimers();
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+    pid: 123, exitCode: null, signalCode: null, kill: vi.fn(),
+  });
+  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
+  vi.mocked(startWindowsJobReadyPoll).mockReturnValue({ cancel: vi.fn() });
+  vi.mocked(windowsJobCleanupVerified).mockReturnValueOnce(false);
+  const registry = new ForgeHostRegistry({
+    discover: (_kind, signal) => discoverGhHosts({
+      env: {}, signal,
+      discover: async () => ({ selectedCommand: "fixture-gh.exe", candidates: [] }),
+      runCli: () => runGitCommand("/fixture/checkout", ["auth", "status"], { ownProcessTree: true, signal }),
+    }),
+  });
+  const discovery = registry.discover("github").catch((error: unknown) => error);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    const closing = registry.close().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    child.emit("close", null, "SIGKILL");
+    const error = await discovery;
+    expect(error).toMatchObject({ message: "The Windows Git Job exited without confirming cleanup." });
+    expect(await closing).toBe(error);
+  } finally {
+    child.emit("close", null, "SIGKILL");
+    await discovery;
+    vi.clearAllMocks();
+    vi.useRealTimers();
+    Object.defineProperty(process, "platform", originalPlatform);
+  }
+});
 
 it.each([false, true])("starts the owned Git execution timeout at readiness (expires: %s)", async (expires) => {
   const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;

@@ -9,6 +9,43 @@ import {
   parseGlabAllHostsStatus,
 } from "../pr-status/forge-host-registry";
 
+it("joins superseded discovery probes and discards their results on shutdown", async () => {
+  const probes = Array.from({ length: 2 }, () => Promise.withResolvers<ForgeHostDiscoverySnapshot>());
+  const signals: AbortSignal[] = [];
+  const registry = new ForgeHostRegistry({
+    discover: (_kind, signal) => {
+      const probe = probes[signals.length];
+      signals.push(signal);
+      return probe.promise;
+    },
+  });
+  const older = registry.discover("gitlab");
+  const newer = registry.discover("gitlab", { force: true });
+  const joined = registry.discover("gitlab");
+  const closing = registry.close();
+  let closed = false;
+  void closing.then(() => { closed = true; });
+  const result: ForgeHostDiscoverySnapshot = {
+    state: "ready",
+    hosts: [{ kind: "gitlab", host: "forge.example.com", accounts: ["fixture"] }],
+  };
+  const unavailable = { state: "unavailable", hosts: [] };
+  try {
+    expect(signals.map(signal => signal.aborted)).toEqual([true, true]);
+    expect(registry.close()).toBe(closing);
+    expect(await registry.discover("gitlab", { force: true })).toEqual(unavailable);
+    probes[1].resolve(result);
+    expect(await newer).toEqual(unavailable);
+    expect(await joined).toEqual(unavailable);
+    expect(closed).toBe(false);
+  } finally {
+    for (const probe of probes) probe.resolve(result);
+    await closing;
+  }
+  expect(await older).toEqual(unavailable);
+  expect(registry.getDiscoveredHosts()).toEqual([]);
+});
+
 describe("forge host discovery refreshes", () => {
   function snapshot(kind: ForgeKind, host: string): ForgeHostDiscoverySnapshot {
     return { state: "ready", hosts: [{ kind, host, accounts: ["fixture"] }] };
@@ -39,16 +76,17 @@ describe("forge host discovery refreshes", () => {
   });
 
   it("keeps the newer recheck when a background scan finishes last", async () => {
-    const { registry, scans } = controlledDiscovery();
+    const { registry, scans, onHostsChanged } = controlledDiscovery();
     const earlier = registry.discover("gitlab");
     const recheck = registry.discover("gitlab", { force: true });
     const fresh = snapshot("gitlab", "fresh.example.test");
     scans[1]!.resolve(fresh);
     expect(await recheck).toEqual(fresh);
     scans[0]!.resolve(snapshot("gitlab", "stale.example.test"));
-    await earlier;
+    expect(await earlier).toEqual(fresh);
     expect(await registry.discover("gitlab")).toEqual(fresh);
     expect(registry.getDiscoveredHosts("gitlab")).toEqual(fresh.hosts);
+    expect(onHostsChanged).toHaveBeenCalledOnce();
   });
 
   it("ignores a background result while its superseding recheck is in flight", async () => {

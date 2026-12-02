@@ -1336,10 +1336,6 @@ export class ThreadPullRequestLookup {
     await this.ports.getOverlayStore().writePrLookupCacheEntry(entry);
   }
 
-  get loaded(): boolean {
-    return this.prLookupRegistryLoaded;
-  }
-
   startedAt(prKey: string): number | undefined {
     return this.prLookupsInFlight.startedAt(prKey);
   }

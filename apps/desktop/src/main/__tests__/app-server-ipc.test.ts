@@ -12946,6 +12946,73 @@ describe("app server ipc", () => {
     });
   });
 
+  it.each([true, false])("waits for forge discovery across repeated requests to start PR polling (initially enabled: %s)", async (initiallyEnabled) => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const forge = getForgeHostRegistry();
+    const discovery = Promise.withResolvers<Awaited<ReturnType<typeof forge.discoverAll>>>();
+    const unavailable: Awaited<ReturnType<typeof forge.discoverAll>> = {
+      github: { state: "unavailable", hosts: [] }, gitlab: { state: "unavailable", hosts: [] },
+    };
+    const hosts = vi.spyOn(forge, "discoverAll").mockReturnValue(discovery.promise);
+    try {
+      await Promise.all([service["loadPrStatusRegistry"](), service.threadPullRequestLookup.loadPrLookupRegistry()]);
+      service["backgroundPrPollingEnabled"] = initiallyEnabled;
+      service["ensurePrPollingSchedulerStarted"]();
+      const start = vi.spyOn(service["prPollingScheduler"]!, "start");
+      service["ensurePrPollingSchedulerStarted"]();
+      expect(start).not.toHaveBeenCalled();
+      discovery.resolve(unavailable);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(start).toHaveBeenCalledTimes(initiallyEnabled ? 1 : 0);
+      service["backgroundPrPollingEnabled"] = true;
+      service["ensurePrPollingSchedulerStarted"]();
+      service["ensurePrPollingSchedulerStarted"]();
+      expect(start).toHaveBeenCalledOnce();
+      expect(hosts).toHaveBeenCalledOnce();
+    } finally {
+      discovery.resolve(unavailable);
+      await service.close();
+      hosts.mockRestore();
+    }
+  });
+
+  it("does not start PR polling or retry watch work when forge discovery settles after shutdown begins", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const forge = getForgeHostRegistry();
+    const discovery = Promise.withResolvers<Awaited<ReturnType<typeof forge.discoverAll>>>();
+    const unavailable: Awaited<ReturnType<typeof forge.discoverAll>> = {
+      github: { state: "unavailable", hosts: [] }, gitlab: { state: "unavailable", hosts: [] },
+    };
+    const tasks = service as unknown as {
+      retryPendingPrTerminalWatches(): Promise<void>;
+      retryPendingSandboxCleanups(): Promise<void>;
+    };
+    const hosts = vi.spyOn(forge, "discoverAll").mockReturnValue(discovery.promise);
+    const watches = vi.spyOn(tasks, "retryPendingPrTerminalWatches").mockResolvedValue(undefined);
+    const cleanups = vi.spyOn(tasks, "retryPendingSandboxCleanups").mockResolvedValue(undefined);
+    try {
+      await Promise.all([service["loadPrStatusRegistry"](), service.threadPullRequestLookup.loadPrLookupRegistry()]);
+      service["backgroundPrPollingEnabled"] = true;
+      service["ensurePrPollingSchedulerStarted"]();
+      const scheduler = service["prPollingScheduler"]!;
+      const start = vi.spyOn(scheduler, "start");
+      service.preparePrPollingShutdown();
+      discovery.resolve(unavailable);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      service["ensurePrPollingSchedulerStarted"]();
+      expect({ starts: start.mock.calls.length, watches: watches.mock.calls.length, cleanups: cleanups.mock.calls.length, discovery: hosts.mock.calls.length })
+        .toEqual({ starts: 0, watches: 0, cleanups: 0, discovery: 1 });
+    } finally {
+      discovery.resolve(unavailable);
+      await service.close();
+      hosts.mockRestore();
+      watches.mockRestore();
+      cleanups.mockRestore();
+    }
+  });
+
   it("publishes one transcript batch per window for attached and mentioned PRs in a poll", async () => {
     const { appServerService: service } = await import("../shell/ipc/app-server");
     const batch = [1, 2, 3].map((number) => githubPr({

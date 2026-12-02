@@ -63,12 +63,10 @@ setInterval(() => {}, 60_000);
     const running = discoverGlabHosts();
     try {
       await Promise.race([ready.promise, running.then(() => { throw new Error("Forge auth probe completed before readiness"); })]);
-      const kill = vi.spyOn(child!, "kill");
       const closing = closeSharedCommandDiscovery();
-      // Check signal delivery before awaiting close so a broken stop still reaches cleanup.
-      if (ignoresSigterm) expect(kill).toHaveBeenCalledWith("SIGKILL");
       await closing;
       expect(childClosed).toBe(true);
+      // The POSIX runner escalates against the whole group after its grace period.
       if (ignoresSigterm) expect(child?.signalCode).toBe("SIGKILL");
       expect(await running).toEqual({ state: "unavailable", hosts: [] });
       expect(await discoverGlabHosts()).toEqual({ state: "unavailable", hosts: [] });

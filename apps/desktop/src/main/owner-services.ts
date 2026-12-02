@@ -55,6 +55,7 @@ import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
 import { resetSharedCommandDiscovery } from "./settings/command-discovery";
+import { closeForgeHostDiscovery, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
 import { disposeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { disposeDesktopFederationRuntime, getExistingDesktopFederationRuntime } from "./federation/federation-runtime";
 import { disposeRuntimeMessagingLeaseCoordinator, getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
@@ -438,7 +439,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       {
         name: "settings-discovery",
         timeoutMs: APP_SERVER_SHUTDOWN_TIMEOUT_MS,
-        run: closeDesktopSettingsCommandDiscovery,
+        run: closeOwnerCommandDiscovery,
       },
       {
         name: "app-server",
@@ -1991,8 +1992,16 @@ export function releaseOwnerFederationLeaseSync(): void {
   runtimeFederationLeaseCoordinator?.shutdownSync();
 }
 
+async function closeOwnerCommandDiscovery(): Promise<void> {
+  const outcomes = await Promise.allSettled([closeDesktopSettingsCommandDiscovery(), closeForgeHostDiscovery()]);
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") throw outcome.reason;
+  }
+}
+
 export function prepareOwnerShutdown(): void {
   ownerShutdownStarted = true;
+  appServerService?.preparePrPollingShutdown();
   for (const unsubscribe of ownerSubscriptions) unsubscribe();
   ownerSubscriptions.clear();
   try { getExistingDesktopBackendRegistry()?.checkpointArchiveCleanupsForQuit(); }
@@ -2001,7 +2010,10 @@ export function prepareOwnerShutdown(): void {
   getExistingDesktopFederationRuntime()?.shutdown.exiting();
   getExistingRuntimeMessagingLeaseCoordinator()?.stopRecovery();
   getExistingRuntimeFederationLeaseCoordinator()?.stopRecovery();
-  void closeDesktopSettingsCommandDiscovery();
+  void closeOwnerCommandDiscovery().catch((error: unknown) => {
+    // The discovery phase may be skipped if earlier phases use the budget.
+    mainLog.warn("owner command discovery cleanup failed", { error: error instanceof Error ? error.message : String(error) });
+  });
 }
 
 export function disposeOwnerServicesSync(options: { releaseFederationLease?: boolean } = {}): void {
@@ -2048,7 +2060,7 @@ export async function disposeOwnerServices(source: string, remainingTimeoutMs?: 
         await disposeUnstartedHost?.();
         await disposeDesktopMessagingRuntime();
         await disposeDesktopFederationRuntime();
-        await closeDesktopSettingsCommandDiscovery();
+        await closeOwnerCommandDiscovery();
       }
     } finally {
       // The registry has published its buffered pricing on the clean path.
@@ -2090,6 +2102,7 @@ export async function disposeOwnerServicesForBootstrapGraduation(): Promise<void
     resetDesktopNavigationQueryPool();
     resetDesktopNavigationQueryStore();
     await resetSharedCommandDiscovery().catch(() => undefined);
+    resetForgeHostDiscovery();
     disposeAppState();
     ownerStartup = undefined;
     mainProcessShutdownPromise = undefined;

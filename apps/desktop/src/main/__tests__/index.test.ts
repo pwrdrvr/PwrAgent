@@ -40,6 +40,7 @@ const startAppServerOwnerNavigationMock = vi.fn(async () => undefined);
 const pruneOperatorRequestsMock = vi.fn();
 const disposeAppServerIpcHandlersMock = vi.fn();
 const closeDesktopSettingsCommandDiscoveryMock = vi.fn<() => Promise<void>>();
+const preparePrPollingShutdownMock = vi.fn();
 const registerAgentIpcHandlersMock = vi.fn();
 const disposeAgentIpcHandlersMock = vi.fn();
 const registerScheduledActionIpcHandlersMock = vi.fn();
@@ -3009,7 +3010,7 @@ describe("bootstrapApp", async () => {
     expect(closeMcpConnectionGatewayServiceMock).toHaveBeenCalledTimes(1);
   });
 
-  it("closes discovery admission immediately and awaits its drain before quit", async () => {
+  it("fences PR polling before closing discovery admission and awaits the drain before quit", async () => {
     let finishDiscovery!: () => void;
     closeDesktopSettingsCommandDiscoveryMock.mockReturnValue(new Promise<void>((resolve) => {
       finishDiscovery = resolve;
@@ -3023,6 +3024,10 @@ describe("bootstrapApp", async () => {
     // The first call closes admission synchronously; the resource phase
     // subsequently awaits the same drain after the other owners settle.
     expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock).toHaveBeenCalledOnce();
+    expect(preparePrPollingShutdownMock.mock.invocationCallOrder[0]).toBeLessThan(
+      closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0],
+    );
     await vi.waitFor(() => expect(closeDesktopSettingsCommandDiscoveryMock).toHaveBeenCalledTimes(2));
     expect(closeDesktopSettingsCommandDiscoveryMock.mock.invocationCallOrder[0]).toBeLessThan(
       stopWindowDiagnosticsMock.mock.invocationCallOrder[0],
@@ -3812,6 +3817,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
+    preparePrPollingShutdown: preparePrPollingShutdownMock,
     close: vi.fn(async () => {}),
   };
   return {

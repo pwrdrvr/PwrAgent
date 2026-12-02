@@ -4,6 +4,8 @@ export class CommandDiscoveryLifetime {
   private readonly pending = new Set<Promise<unknown>>();
   private closing?: Promise<void>;
 
+  constructor(private readonly isCleanupFailure?: (error: unknown) => error is Error) {}
+
   get signal(): AbortSignal {
     return this.controller.signal;
   }
@@ -21,6 +23,14 @@ export class CommandDiscoveryLifetime {
     // Cancel admission before taking the snapshot. Each active probe owns its
     // child's stdio close, whether the probe drains normally or aborts.
     this.controller.abort();
-    return this.closing ??= Promise.allSettled([...this.pending]).then(() => undefined);
+    return this.closing ??= Promise.allSettled([...this.pending]).then(results => {
+      const failures = results.flatMap(result => {
+        if (result.status !== "rejected") return [];
+        const error: unknown = result.reason;
+        return this.isCleanupFailure?.(error) ? [error] : [];
+      });
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, failures.map(error => error.message).join(" "));
+    });
   }
 }

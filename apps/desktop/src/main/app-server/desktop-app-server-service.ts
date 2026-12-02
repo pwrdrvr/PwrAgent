@@ -1413,10 +1413,12 @@ class DesktopAppServerService {
     (error) => appServerLog.warn("Could not persist bundled Git LFS advisory", { error }),
   );
   private prPollingScheduler: PrPollingScheduler | undefined;
+  private prPollingStartup: "ready" | "started" | undefined;
   private readonly transcriptPrSubscriptions = new TranscriptPrSubscriptions((key) => {
     if (!this.primaryPrThreadsByKey.has(key)) this.prPollingScheduler?.forgetTarget(key);
   });
   private backgroundPrPollingEnabled = false;
+  private prPollingShuttingDown = false;
   private prAutoDispatchAllowed = false;
   private prAutoDispatchBudgetConfig: PrAutoDispatchBudgetConfig = {
     capacity: DEFAULT_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
@@ -6843,6 +6845,7 @@ class DesktopAppServerService {
    * both gates take effect independently of renderer navigation demand.
    */
   syncPrPollingSchedulerState(): void {
+    if (this.prPollingShuttingDown) return;
     const settingsSyncGeneration = ++this.prPollingSettingsSyncGeneration;
     void (async () => {
       let backgroundPollingEnabled = DEFAULT_BACKGROUND_PR_POLLING;
@@ -7077,8 +7080,18 @@ class DesktopAppServerService {
     }
   }
 
+  preparePrPollingShutdown(): void {
+    if (this.prPollingShuttingDown) return;
+    this.prPollingShuttingDown = true;
+    this.prPollingSettingsSyncGeneration += 1;
+    this.backgroundPrPollingEnabled = false;
+    this.prAutoDispatchAllowed = false;
+    this.stopPrPollingScheduler();
+  }
+
   private stopPrPollingScheduler(): void {
     const wasRunning = this.prPollingScheduler !== undefined;
+    this.prPollingStartup = undefined;
     if (this.prPollingScheduler) {
       this.prPollingScheduler.stop();
       this.prPollingScheduler = undefined;
@@ -7096,16 +7109,14 @@ class DesktopAppServerService {
   }
 
   /**
-   * Boot the background poller once we have a navigation snapshot (and thus
-   * thread→PR contexts to poll). Idempotent: called on every snapshot.
+   * Prepare a scheduler for transcript requests and start background polling
+   * once the owner's PR registries and forge discovery are ready.
    */
   private ensurePrPollingSchedulerStarted(): void {
+    if (this.prPollingShuttingDown) return;
     this.ensurePrReviewOfferCoordinator();
     if (this.prPollingScheduler) {
-      if (this.backgroundPrPollingEnabled && this.prStatusRegistryLoaded && this.threadPullRequestLookup.loaded) {
-        this.prPollingScheduler.start();
-        this.startPrDiscoveryRefresh();
-      }
+      this.startReadyPrPollingScheduler(this.prPollingScheduler);
       return;
     }
     appServerLog.debug("creating PR polling scheduler");
@@ -7155,6 +7166,7 @@ class DesktopAppServerService {
       },
     });
     this.prPollingScheduler = scheduler;
+    this.prPollingStartup = undefined;
 
     // The registries are lazily hydrated from sqlite; polling before they load
     // would see an empty target list and idle for a tick. Also discover
@@ -7166,41 +7178,48 @@ class DesktopAppServerService {
       getForgeHostRegistry().discoverAll().catch(() => undefined),
     ])
       .then(() => {
-        // A late toggle-off could have torn the scheduler down while the
-        // registries were still loading; don't resurrect it.
+        // Toggling off or beginning shutdown can retire the scheduler while
+        // the registries are loading and forge discovery is settling.
         if (this.prPollingScheduler !== scheduler) {
           return;
         }
-        if (!this.backgroundPrPollingEnabled) return;
-        scheduler.start();
-        this.startPrDiscoveryRefresh();
-        appServerLog.info("background PR polling started", {
-          trackedPrCount: this.collectPrPollTargets().length,
-        });
-        void this.retryPendingPrTerminalWatches()
-          .then(() => this.resolveRenamedPrWatchRepositories())
-          .catch((error) => {
-            appServerLog.warn("pr watch repository resolve failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          })
-          .then(() => this.retryPendingPrTerminalWatches())
-          .catch((error) => {
-            appServerLog.warn("pr terminal watch startup retry failed", {
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        void this.retryPendingSandboxCleanups().catch((error) => {
-          appServerLog.warn("sandboxer cleanup startup retry failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+        this.prPollingStartup = "ready";
+        this.startReadyPrPollingScheduler(scheduler);
       })
       .catch((error) => {
+        if (this.prPollingScheduler === scheduler) this.stopPrPollingScheduler();
         appServerLog.warn("failed to start PR polling scheduler", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+  }
+
+  private startReadyPrPollingScheduler(scheduler: PrPollingScheduler): void {
+    if (this.prPollingStartup !== "ready" || !this.backgroundPrPollingEnabled) return;
+    this.prPollingStartup = "started";
+    scheduler.start();
+    this.startPrDiscoveryRefresh();
+    appServerLog.info("background PR polling started", {
+      trackedPrCount: this.collectPrPollTargets().length,
+    });
+    void this.retryPendingPrTerminalWatches()
+      .then(() => this.resolveRenamedPrWatchRepositories())
+      .catch((error) => {
+        appServerLog.warn("pr watch repository resolve failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .then(() => this.retryPendingPrTerminalWatches())
+      .catch((error) => {
+        appServerLog.warn("pr terminal watch startup retry failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    void this.retryPendingSandboxCleanups().catch((error) => {
+      appServerLog.warn("sandboxer cleanup startup retry failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /**
@@ -10044,6 +10063,7 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.preparePrPollingShutdown();
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();
@@ -10073,18 +10093,8 @@ class DesktopAppServerService {
     } catch {
       // Profile state never opened; nothing was installed.
     }
-    this.prPollingScheduler?.stop();
-    this.prPollingScheduler = undefined;
-    this.prPollingSettingsSyncGeneration += 1;
-    this.backgroundPrPollingEnabled = false;
-    this.prAutoDispatchAllowed = false;
     this.prAutoDispatchBudgetPaused = false;
     this.prAutoDispatchBudgetPausedAt = undefined;
-    if (this.prDiscoveryTimer) {
-      clearInterval(this.prDiscoveryTimer);
-      this.prDiscoveryTimer = undefined;
-    }
-    this.prDiscoveryLastRefreshedAt.clear();
     this.prPollingSettingsUnsubscribe?.();
     this.prPollingSettingsUnsubscribe = undefined;
     this.prGraphqlClient = undefined;
