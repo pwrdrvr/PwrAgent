@@ -133,6 +133,7 @@ import {
 import {
   markdownHtmlRehypePlugins,
   markdownRemarkRehypeOptions,
+  remarkDetailsBlocks,
 } from "./markdown-html-sanitize";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
@@ -1218,7 +1219,8 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
       } satisfies RemarkEmojiShortcodesOptions,
     ],
     remarkTableProfile,
-  ], [emojiCatalog, props.mathRuntime, requestEmojiCatalog]);
+    ...(props.allowHtml ? [remarkDetailsBlocks] : []),
+  ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog]);
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => {
     const mathPlugins = props.mathRuntime?.rehypePlugins;
     if (!props.allowHtml) {

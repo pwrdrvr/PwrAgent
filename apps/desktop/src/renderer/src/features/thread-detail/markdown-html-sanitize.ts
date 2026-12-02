@@ -12,6 +12,34 @@ type HastNode = {
   children?: HastNode[];
 };
 
+type MdastPosition = {
+  start?: { line?: number; column?: number; offset?: number };
+  end?: { line?: number; column?: number; offset?: number };
+};
+
+type MdastNode = {
+  type: string;
+  value?: string;
+  position?: MdastPosition;
+  data?: {
+    hName?: string;
+    hProperties?: Record<string, unknown>;
+  };
+  children?: MdastNode[];
+};
+
+const DETAILS_OPEN_BLOCK_RE =
+  /^<details(\s[^>]*)?>\s*(?:<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>\s*)?$/i;
+const DETAILS_CLOSE_BLOCK_RE = /^<\/details\s*>$/i;
+const DETAILS_OPEN_TAG_RE = /<details(?:\s[^>]*)?>/gi;
+const DETAILS_CLOSE_TAG_RE = /<\/details\s*>/gi;
+const DETAILS_CONTAINER_PARENT_TYPES = new Set([
+  "root",
+  "blockquote",
+  "listItem",
+  "detailsBlock",
+]);
+
 const SAFE_TABLE_CELL_ALIGN_STYLE = /^text-align:\s*(?:left|center|right);?$/i;
 const MAX_RAW_HTML_NODES = 500;
 const MAX_RAW_HTML_CHARS = 16_384;
@@ -319,6 +347,96 @@ function rehypeSanitizedRawHtml() {
     const sanitized = sanitizeTransform(parsed as never) as HastNode;
     collapseDoubleClobberPrefixes(sanitized);
     return sanitized;
+  };
+}
+
+function hasOpenBooleanAttribute(rawAttributes: string | undefined): boolean {
+  if (!rawAttributes) {
+    return false;
+  }
+  const stripped = rawAttributes.replace(/"[^"]*"|'[^']*'/g, '""');
+  return /(?:^|\s)open(?=\s|=|$)/i.test(stripped);
+}
+
+function foldDetailsChildren(children: MdastNode[]): MdastNode[] {
+  const result: MdastNode[] = [];
+  for (let index = 0; index < children.length; index += 1) {
+    const node = children[index]!;
+    if (node.type === "html" && typeof node.value === "string") {
+      const openMatch = DETAILS_OPEN_BLOCK_RE.exec(node.value.trim());
+      if (openMatch) {
+        let depth = 1;
+        let closeIndex = -1;
+        for (let scan = index + 1; scan < children.length; scan += 1) {
+          const candidate = children[scan]!;
+          if (candidate.type !== "html" || typeof candidate.value !== "string") {
+            continue;
+          }
+          const opens = candidate.value.match(DETAILS_OPEN_TAG_RE)?.length ?? 0;
+          const closes = candidate.value.match(DETAILS_CLOSE_TAG_RE)?.length ?? 0;
+          depth += opens - closes;
+          if (depth === 0) {
+            if (DETAILS_CLOSE_BLOCK_RE.test(candidate.value.trim())) {
+              closeIndex = scan;
+            }
+            break;
+          }
+        }
+        if (closeIndex > index) {
+          const closeNode = children[closeIndex]!;
+          const innerChildren = foldDetailsChildren(children.slice(index + 1, closeIndex));
+          const detailsChildren: MdastNode[] = [];
+          const summaryContent = openMatch[2];
+          if (summaryContent !== undefined) {
+            const needsRawSummary = summaryContent.includes("<") || summaryContent.includes("&");
+            detailsChildren.push({
+              type: "paragraph",
+              data: { hName: "summary" },
+              children: [
+                needsRawSummary
+                  ? { type: "html", value: summaryContent }
+                  : { type: "text", value: summaryContent },
+              ],
+            });
+          }
+          detailsChildren.push(...innerChildren);
+          result.push({
+            type: "detailsBlock",
+            position: node.position?.start && closeNode.position?.end
+              ? { start: node.position.start, end: closeNode.position.end }
+              : node.position,
+            data: {
+              hName: "details",
+              hProperties: hasOpenBooleanAttribute(openMatch[1]) ? { open: true } : {},
+            },
+            children: detailsChildren,
+          });
+          index = closeIndex;
+          continue;
+        }
+      }
+    }
+    if (node.children && DETAILS_CONTAINER_PARENT_TYPES.has(node.type)) {
+      node.children = foldDetailsChildren(node.children);
+    }
+    result.push(node);
+  }
+  return result;
+}
+
+/**
+ * Group balanced multi-block `<details>...</details>` HTML nodes into a single
+ * MDAST container node before `remark-rehype`. This keeps a 1-to-1 top-level
+ * alignment between MDAST and HAST so `@ai-markdown/engine`'s incremental
+ * prefix freeze stays O(n) while streaming documents with `<details>` blocks,
+ * and avoids running `parse5` (`rehype-raw`) on pure `<details>` + Markdown
+ * bodies.
+ */
+export function remarkDetailsBlocks() {
+  return (tree: MdastNode) => {
+    if (tree.children) {
+      tree.children = foldDetailsChildren(tree.children);
+    }
   };
 }
 

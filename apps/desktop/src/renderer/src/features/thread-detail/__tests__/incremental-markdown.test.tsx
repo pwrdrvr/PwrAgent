@@ -14,6 +14,11 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { remarkPullRequestReferences } from "../remark-pull-request-references";
 import { remarkTableProfile } from "../remark-table-profile";
+import {
+  markdownHtmlRehypePlugins,
+  markdownRemarkRehypeOptions,
+  remarkDetailsBlocks,
+} from "../markdown-html-sanitize";
 import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import remarkMath from "remark-math";
@@ -376,4 +381,64 @@ it("maintains incremental and full-render parity across many balanced HTML block
   expect(incrementalView.container.textContent).toContain("<em>raw</em>");
   expect(fullView.container.textContent).toContain("<em>raw</em>");
   expect(incrementalView.container.innerHTML).toBe(fullView.container.innerHTML);
+});
+
+it("keeps incremental parsing linear and skips re-rendering frozen details blocks during streaming", () => {
+  let characters = 0;
+  const observe = () => (_tree: unknown, file: { value: unknown }) => {
+    characters += String(file.value).length;
+  };
+  const plugins: AdvanceOptions["remarkPlugins"] = [
+    remarkBreaks,
+    [remarkGfm, { singleTilde: false }],
+    remarkPullRequestReferences,
+    remarkTableProfile,
+    remarkDetailsBlocks,
+    observe,
+  ];
+  const options: AdvanceOptions = {
+    remarkPlugins: plugins,
+    rehypePlugins: markdownHtmlRehypePlugins,
+    remarkRehypeOptions: markdownRemarkRehypeOptions,
+    depsKey: [plugins, markdownHtmlRehypePlugins, markdownRemarkRehypeOptions],
+    defListEnabled: false,
+    gfmTaskListItems: true,
+    mathFlow: false,
+  };
+  const chunks = 32;
+  let state: IncrementalParseState | null = null;
+  let content = "";
+  let incrementalFrames = 0;
+  for (let i = 0; i < chunks; i += 1) {
+    content += `<details>\n<summary>Section ${i}</summary>\n\n| K | V |\n| --- | ---: |\n| item-${i} | ${i} |\n\n</details>\n\n`;
+    const result = advanceIncrementalParse(state, content, options);
+    state = result.nextState;
+    if (result.usedIncremental) {
+      incrementalFrames += 1;
+    }
+  }
+  // Pre-fix, multi-block <details> collapsed 3 MDAST nodes into 1 HAST node,
+  // breaking alignPrefixCut (0/31 incremental frames and O(n^2) reparses).
+  expect(incrementalFrames).toBe(chunks - 1);
+  expect(characters).toBeLessThanOrEqual(content.length * 2);
+
+  const spy = vi.spyOn(markdownDirection, "resolveMarkdownContainerDirection");
+  try {
+    const prefix = Array.from(
+      { length: 16 },
+      (_, i) => `<details>\n<summary>Section ${i}</summary>\n\nBody ${i}.\n\n</details>\n\n`,
+    ).join("");
+    const view = render(<ThreadMarkdown text={prefix} />);
+    const afterPrefix = spy.mock.calls.length;
+    expect(afterPrefix).toBeGreaterThan(0);
+
+    let streamed = prefix;
+    for (let chunk = 0; chunk < 16; chunk += 1) {
+      streamed += `Ordinary streaming paragraph ${chunk}.\n\n`;
+      view.rerender(<ThreadMarkdown text={streamed} />);
+    }
+    expect(spy.mock.calls.length - afterPrefix).toBe(0);
+  } finally {
+    spy.mockRestore();
+  }
 });
