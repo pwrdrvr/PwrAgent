@@ -14711,6 +14711,8 @@ function useComposerController(props: ComposerProps) {
   }
 
   function renderComposerReviewConfig(): ReactNode {
+    const selectedReviewTargetOption =
+      reviewTargetOptions[selectedReviewOptionIndex] ?? reviewTargetOptions[0];
     return (
       <fieldset
         ref={reviewConfigRef}
@@ -14719,7 +14721,8 @@ function useComposerController(props: ComposerProps) {
         onKeyDown={handleReviewConfigKeyDown}
       >
         <legend>Review target</legend>
-        {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
+        <div className="composer__review-body">
+          {reviewConfig?.reviewTodo && reviewConfig.reviewTodoTitle ? (
           <p className="composer__review-origin">
             <span className="composer__review-origin-label">From to-do</span>
             <span className="composer__review-origin-title">{reviewConfig.reviewTodoTitle}</span>
@@ -14808,6 +14811,11 @@ function useComposerController(props: ComposerProps) {
             </button>
           ))}
         </div>
+        {selectedReviewTargetOption ? (
+          <p aria-hidden="true" className="composer__review-option-summary">
+            {selectedReviewTargetOption.description}
+          </p>
+        ) : null}
 
         {reviewPullRequestState.unavailableReason ? (
           <p className="composer__review-note">
@@ -14952,6 +14960,7 @@ function useComposerController(props: ComposerProps) {
             />
           </label>
         ) : null}
+        </div>
 
         {props.thread ? (
           <div className="composer__review-field composer__review-reviewer">
@@ -14999,29 +15008,31 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
-          <button
-            type="button"
-            className="composer__secondary-action"
-            onClick={exitReviewComposer}
-          >
-            Cancel
-          </button>
-          <button
-            ref={reviewStartButtonRef}
-            type="button"
-            className="composer__primary-action"
-            disabled={reviewStartDisabled}
-            onClick={() => {
-              void submitConfiguredReviewComposer();
-            }}
-          >
-            {futureScheduledDraftSendAt
-              ? `Send in ${formatScheduledSendCountdown(
-                  futureScheduledDraftSendAt,
-                  scheduleNow,
-                )}`
-              : reviewStartLabel}
-          </button>
+          <div className="composer__review-action-buttons">
+            <button
+              type="button"
+              className="composer__secondary-action"
+              onClick={exitReviewComposer}
+            >
+              Cancel
+            </button>
+            <button
+              ref={reviewStartButtonRef}
+              type="button"
+              className="composer__primary-action"
+              disabled={reviewStartDisabled}
+              onClick={() => {
+                void submitConfiguredReviewComposer();
+              }}
+            >
+              {futureScheduledDraftSendAt
+                ? `Send in ${formatScheduledSendCountdown(
+                    futureScheduledDraftSendAt,
+                    scheduleNow,
+                  )}`
+                : reviewStartLabel}
+            </button>
+          </div>
         </div>
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
