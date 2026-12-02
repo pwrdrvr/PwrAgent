@@ -10,23 +10,57 @@ PR #1406 fixed tool accounting running one implicit transaction per streamed
 single `find /`, to persist about nineteen integer counters. The whole suite
 passed either way. It had to be found by hand.
 
-The reason nothing caught it is worth internalizing before you reach for a
-unit test here: **the main-process suites mock the overlay store.**
-`backend-registry.test.ts` alone constructs `createOverlayStoreMock` in 450+
-places, so no sqlite is involved and no assertion about write behavior is
-possible. The code path that writes for real only runs in the app — which the
-E2E harness does exercise, against a real `state.db` under a temp
-`PWRAGENT_HOME`.
+A suite that mocks the overlay store cannot observe SQLite writes. The collector
+attaches to real test databases and live development stores after schema
+setup, including the desktop E2E database under a temporary `PWRAGENT_HOME`.
+The implementation lives in
+[`packages/sqlite-storage/src/sqlite-write-metrics.ts`](../../../packages/sqlite-storage/src/sqlite-write-metrics.ts).
 
-So the instrumentation lives on the database, in
-[`src/main/state/sqlite-write-metrics.ts`](../src/main/state/sqlite-write-metrics.ts),
-and covers vitest, E2E, and dev runs from one place.
+### Reading the counters
 
-**Measure commits, not statements.** Each implicit transaction flushes its
-dirty pages, and a row update drags along every index it moved — in #1406's
-case four 4 KB pages per write, because `observed_at` sits in all three
-indexes on `thread_tool_invocations`. Ranking by statements would call a
-batched migration expensive and a per-event write loop cheap.
+| Field | What it measures |
+|---|---|
+| `preparedDmlAttempts` | Calls to `.run()`, `.get()`, `.all()`, or `.iterate()` on a prepared statement running INSERT, UPDATE, DELETE or REPLACE, including a leading comment or CTE. Includes execution errors, zero-row matches and work later rolled back. Preparing a statement alone adds zero. |
+| `commits`, `statements`, `rowsChanged`, `tables` | The existing logical budget counters. A successful matching `.run()` contributes a statement and its returned row count, including inside a transaction that later rolls back. Autocommit runs contribute one logical commit even when no rows match. A successful outer `db.transaction()` contributes one when its wrapped statements or SQLite's `total_changes()` indicate write activity. |
+| `walCommits`, `walFrames`, `walBytes` | SQLite commits that reached the WAL, the frames through their commit markers, and their encoded bytes. A frame contributes one page plus its 24-byte header. Each newly observed WAL generation with a commit contributes its 32-byte header. |
+| `walSampleErrors` | Failed end-mark or WAL-header reads. A nonzero count indicates that the physical figures may be incomplete. |
+
+SQLite's `wal_checkpoint(NOOP)` provides the current committed end mark
+without copying pages into the main database. The collector checks the WAL
+header, salts and commit frame at that end mark. A batch can contain several
+commits, so the collector steps through its new frame headers. Following a
+checkpoint, SQLite can reuse the same file with a new set of salts. Reused
+frames count even when the file stays the same size. Stale tail frames and
+uncommitted cache spill do not contribute. The real-storage tests check the
+figures against an independent WAL reader that validates rolling checksums
+over both frame headers and payloads.
+[SQLite WAL file format](https://sqlite.org/fileformat2.html#walformat)
+[SQLite checkpoint modes](https://sqlite.org/c3ref/wal_checkpoint_v2.html)
+
+### Measurement limits
+
+- Use a dedicated profile and avoid other writers to the measured files. WAL
+  observations are per file and can include writes by another process between
+  samples. The collector samples the main database of each instrumented
+  connection. SQLite `ATTACH` databases, rollback journals and memory-only
+  databases are outside the WAL figures.
+- The sampling boundaries are prepared statement execution, completed
+  write iterators, `db.transaction()`, `db.exec()` and `db.pragma()`.
+  Prepared DML attempts exclude opaque `exec()` batches and failed prepares.
+  The WAL figures include observable commits from `exec()` and maintenance such as
+  `incremental_vacuum` and `optimize`. An `exec()` batch that checkpoints
+  and rewrites earlier commits, or auto-checkpoints and reuses the WAL
+  several times, can hide earlier generations between samples. Use separate
+  calls for checkpoint and write operations when measuring them.
+- WAL byte totals describe committed frame bytes. Main-file checkpoint
+  writes, cache-spill rewrites, filesystem allocation and fsync traffic
+  are outside that measure. Durability on power loss follows SQLite's
+  `synchronous` setting and the filesystem. Batch commit counts assume
+  the stock SQLite VFS, which uses powersafe overwrite by default.
+  A custom VFS that repeats commit frames for sector padding can inflate
+  batch commit counts.
+- Setup and migrations happen before attachment. To exclude workload setup,
+  place it outside the callback passed to `measureSqliteWrites`.
 
 ### Running it
 
@@ -35,11 +69,12 @@ pnpm test:sqlite-writes                       # whole suite, then the ranking
 pnpm test:sqlite-writes apps/desktop/src/main/__tests__/state-db.test.ts
 ```
 
-Every desktop E2E run reports automatically — the harness is the only place
-the real write path executes, the overhead is a `statSync` per commit against
-a run that launches Electron, and the ranking prints at teardown into the run
-log (`e2e.log` on the lab guest). Opt out with
-`PWRAGENT_DEV_SQLITE_WRITE_METRICS=0`.
+Desktop E2E enables metrics by default and prints the ranking at teardown in
+the run log (`e2e.log` on the lab guest). Set
+`PWRAGENT_DEV_SQLITE_WRITE_METRICS=0` to opt out. Unpackaged development runs
+can enable the same collector with `PWRAGENT_DEV_SQLITE_WRITE_METRICS=1` and
+set `PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE` for JSONL output. Packaged
+desktop startup clears these variables before it opens storage.
 
 ### Things that will bite you
 
@@ -59,7 +94,9 @@ log (`e2e.log` on the lab guest). Opt out with
 
 ### Known baselines
 
-Numbers to compare a new write path against, all measured with this harness:
+These historical measurements used the original collector's logical commit
+counts and WAL file growth. The current report labels those fields separately
+when it reads an older JSONL file.
 
 | Path | Cost |
 |---|---|
@@ -250,12 +287,12 @@ seeding fixtures all sit outside it. A budget therefore tracks the feature and
 stays put when a test grows more setup — no classifying writes after the fact,
 no arguing about which INSERT was "arrange".
 
-**Only the deterministic counters are asserted.** Commits, write statements,
-and rows changed are a pure function of the code path — same operations, same
-numbers, on any machine under any load, which is what makes an exact assertion
-safe here rather than a tolerance. WAL bytes are *not* deterministic (page fill
-and checkpoint timing move them run to run), so `observedWalBytes` is recorded
-for humans to read and never asserted. Commits are the honest proxy for volume.
+**Budgets assert the deterministic logical counters.** Logical commits,
+successful DML runs and rows changed follow the code path. `observedWalBytes`
+is a diagnostic sample because page fill and checkpoint timing can affect it.
+The budget flags a previously observable WAL measurement that returns zero
+bytes. The WAL oracle verifies exact bytes separately against the frames
+written by its fixture.
 
 Deviation fails in **both** directions. An increase is the regression this
 exists to catch; a decrease means the budget has gone stale and would stop

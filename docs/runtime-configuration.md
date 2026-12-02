@@ -128,7 +128,9 @@ These variables are for development only.
 
 `PWRAGENT_DEV_SQLITE_WRITE_METRICS=1`
 
-- Count process-level SQLite commits, statements, rows, WAL growth, and table activity.
+- Count committed WAL frames and bytes, prepared DML attempts, and the logical
+  write counters used by test budgets.
+- Use `PWRAGENT_DEV_SQLITE_WRITE_METRICS=0` to opt out of desktop E2E collection.
 - `StateDb.open` installs the metrics wrapper after schema setup.
 - Set `PWRAGENT_DEV_SQLITE_WRITE_METRICS_FILE=<path>` to select an output file.
 - The metrics file gets one JSON line of totals for each source.
