@@ -12,10 +12,11 @@ function writeForgeCli(directory: string, cli: "gh" | "glab"): string {
   const auth = cli === "gh"
     ? '{"hosts":null}'
     : "gitlab.example.test\n  Logged in to gitlab.example.test as fixture";
+  // glab can report a reachable host while exiting nonzero for another host.
   writeFileSync(command, `#!/bin/sh
 case "$1" in
   --version) printf '%s\\n' '${cli} version 2.99.0';;
-  auth) printf '%s\\n' '${auth}';;
+  auth) printf '%s\\n' '${auth}'; exit ${cli === "gh" ? 0 : 1};;
 esac
 `, { mode: 0o700 });
   return command;

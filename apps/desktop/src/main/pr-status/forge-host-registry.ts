@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { promisify } from "node:util";
 import {
   canonicalForgeHost,
@@ -28,18 +29,27 @@ const defaultRunCli: RunCli = async (command, args, env) => {
   const result = await runSharedCommandDiscovery(async (signal) => {
     const request = execFileAsync(command, args, {
       env,
-      signal,
-      // Auth status is a read-only network probe. It may outlast owner shutdown.
       killSignal: "SIGKILL",
       timeout: 15_000,
       maxBuffer: 1024 * 1024,
       encoding: "utf8",
       windowsHide: true,
     });
-    // execFile rejects on abort before the child's stdio has closed.
-    const closed = new Promise<void>((resolve) => request.child.once("close", () => resolve()));
+    const child = request.child;
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    // execFile's killSignal controls the timeout. Its AbortSignal uses SIGTERM.
+    using _stop = addAbortListener(signal, () => {
+      child.kill("SIGKILL");
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    });
     try { return await request; }
-    finally { await closed; }
+    finally {
+      await closed;
+      // Owner cancellation supersedes both a completed result and buffered
+      // output on a CLI error. Only an uninterrupted scan may publish hosts.
+      signal.throwIfAborted();
+    }
   });
   if (!result) throw new DOMException("Command discovery is closed.", "AbortError");
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
