@@ -831,5 +831,33 @@ describe("AppNoticeToast", () => {
       expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
       expect(container.querySelectorAll(".app-notice-toast__footer button")).toHaveLength(2);
     });
+
+    it("disables a split pill in place, as a plain button", () => {
+      const onClick = vi.fn();
+      render(<AppNoticeToast notice={shaped({ actions: [
+        { label: "Review", onClick, disabled: true, menu: { label: "Answer options",
+          entries: [{ kind: "item", id: "allow", label: "Allow once", onSelect: () => {} }] } },
+      ] })} onDismiss={() => {}} />);
+      const review = screen.getByRole("button", { name: "Review" });
+      expect(review).toBeDisabled();
+      fireEvent.click(review);
+      expect(onClick).not.toHaveBeenCalled();
+    });
+
+    it("sizes a repeated text or label once", () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const { container } = render(<AppNoticeToast notice={shaped({
+          fixedShape: { factRows: 5, texts: [...texts, question] },
+          actions: [{ label: "Cancel", onClick: () => {}, labels: ["Cancel", "Cancel"] }],
+        })} onDismiss={() => {}} />);
+        expect([...container.querySelectorAll(".app-notice-toast__text-sizer")].map((sizer) => sizer.getAttribute("data-text")))
+          .toEqual(texts);
+        expect(container.querySelectorAll(".app-notice-toast__label-sizer")).toHaveLength(1);
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
   });
 });

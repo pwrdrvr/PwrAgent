@@ -212,17 +212,22 @@ function confirmCiApprovalNoticeText(approval: ThreadTodoCiApproval, remote: boo
   return `Approve ${approval.environments.join(", ")} for this run? ${ciApprovalCheckText(remote)}`;
 }
 
-/** Every text a deployment notice can show before a refusal arrives. */
+/**
+ * Every text a deployment notice can show before a refusal arrives. A notice
+ * that cannot approve never changes state, so a refusal it already carries is
+ * sized in full rather than cut to the waiting line.
+ */
 function ciApprovalNoticeTexts(todo: ThreadTodo, approval: ThreadTodoCiApproval, approvable: boolean): string[] {
-  return approvable
-    ? [CI_APPROVAL_WAITING, confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined), CI_APPROVAL_RUNNING]
-    : [CI_APPROVAL_WAITING];
+  if (approvable) {
+    return [CI_APPROVAL_WAITING, confirmCiApprovalNoticeText(approval, todo.federationTarget !== undefined), CI_APPROVAL_RUNNING];
+  }
+  return todo.error ? [CI_APPROVAL_WAITING, todo.error] : [CI_APPROVAL_WAITING];
 }
 
 /**
  * A deployment notice keeps one shape from the gate's arrival to its
  * approval, as the stack's other long-lived notices do. Approve used to
- * widen the card by 48px and add three lines of question, and the running
+ * widen the card and add three lines of question, and the running
  * state took them away again, so the card's top edge and Approve itself
  * jumped at each click. The card takes the stack's width, its text holds
  * the height of the longest of `texts` (every deployment notice's, so paging

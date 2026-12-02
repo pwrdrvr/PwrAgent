@@ -331,6 +331,14 @@ describe("approval notice cards", () => {
         await walk({ ...reviewable, error: REFUSAL }, ["approve", "cancel", "approve"]);
       });
 
+      it("sizes a refusal in full when the notice cannot approve", () => {
+        render(<Harness initialWaits={[]} ciApprovalTodos={[{ ...reviewable, error: REFUSAL }]} />);
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+        expect(shownText()).toBe(REFUSAL);
+        // Only the waiting line was sized, so the refusal was cut to one line.
+        expect(JSON.parse(shape()).texts).toContain(REFUSAL);
+      });
+
       it("for any gate and any order of steps", async () => {
         await fc.assert(fc.asyncProperty(
           fc.record({

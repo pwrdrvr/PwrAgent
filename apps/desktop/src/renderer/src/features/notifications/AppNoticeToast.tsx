@@ -72,7 +72,8 @@ export type AppNoticeToastNotice = {
     /**
      * Every label this button's place shows, as Cancel replaces Review on
      * GitHub while Approve asks. The button keeps the widest one's width, so
-     * the buttons after it do not move or wrap when the label changes.
+     * the buttons after it do not move or wrap when the label changes. A
+     * split pill (`menu`) sizes to its current label.
      */
     labels?: readonly string[];
     /**
@@ -484,7 +485,7 @@ export function AppNoticeToast(props: {
           // at the tallest one's height. Their text is generated content, so
           // it is neither read aloud nor found by a text search.
           <div className="app-notice-toast__text-slot">
-            {fixedShape.texts.map((text) => (
+            {[...new Set(fixedShape.texts)].map((text) => (
               <span key={text} className="app-notice-toast__text-sizer" aria-hidden="true" data-text={text} />
             ))}
             <p
@@ -562,6 +563,7 @@ export function AppNoticeToast(props: {
                   label={action.label}
                   menuLabel={action.menu.label}
                   entries={action.menu.entries}
+                  disabled={action.disabled}
                   onClick={action.onClick}
                 />
               ) : (
@@ -574,7 +576,7 @@ export function AppNoticeToast(props: {
                 >
                   {action.labels ? (
                     <span className="app-notice-toast__label-slot">
-                      {action.labels.map((label) => (
+                      {[...new Set(action.labels)].map((label) => (
                         <span key={label} className="app-notice-toast__label-sizer" aria-hidden="true" data-text={label} />
                       ))}
                       <span>{action.label}</span>
