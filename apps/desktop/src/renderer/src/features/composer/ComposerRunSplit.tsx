@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { ChevronDownIcon, FileCodeIcon, PencilIcon, PlayIcon } from "../../icons";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { startMenuAtEnd } from "./composer-menu-start-at-end";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
 
 export type ComposerRunSplitCommand = {
@@ -61,16 +62,7 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
   // the commands scrolled out of view. Start at the end instead, on the
   // selected command.
   useEffect(() => {
-    if (!open) return;
-    const menu = menuRef.current;
-    if (menu === null) return;
-    const commands = [
-      ...menu.querySelectorAll<HTMLElement>('[aria-label="Command"] [role="menuitemradio"]:not(:disabled)'),
-    ];
-    const target = commands.find((command) => command.getAttribute("aria-checked") === "true") ?? commands.at(-1);
-    if (target === undefined) return;
-    menu.scrollTop = menu.scrollHeight;
-    target.focus();
+    if (open && menuRef.current !== null) startMenuAtEnd(menuRef.current, true);
   }, [open]);
   const environment = props.environments.find((candidate) => candidate.id === props.environmentId);
   const selectedCommand = props.commands.find((command) => command.id === props.selectedCommandId);
@@ -158,8 +150,9 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
  * composer, so its last rows sit beside the trigger, under the pointer: the
  * commands, used most, go there, and Edit environments, used least, goes to
  * the far end. The split's dropdown and the submenu the split folds into
- * under ⋮ both render these, so the two cannot drift apart. `close` runs
- * before any row acts.
+ * under ⋮ both render these, so the two cannot drift apart; both open at
+ * their end (`startMenuAtEnd`), and the submenu lines its last row up with
+ * the ⋮ row. `close` runs before any row acts.
  */
 export function ComposerRunMenuItems(props: ComposerRunSplitProps & { close: () => void }) {
   const close = props.close;

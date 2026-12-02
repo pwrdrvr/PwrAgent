@@ -16,6 +16,7 @@ import { ChevronRightIcon } from "../../icons";
 import { HOVER_TRANSITION_GRACE_MS } from "../../lib/useHoverTransitionGrace";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { placeMenuFlyout } from "./composer-menu-flyout-placement";
+import { startMenuAtEnd } from "./composer-menu-start-at-end";
 
 /**
  * The id of the composer menu a cascade's submenu belongs to. The submenu is
@@ -45,6 +46,10 @@ export function isInsideComposerSubmenu(target: EventTarget | null, menuId: stri
  * `children` receives `close`, which closes the whole menu with focus back
  * on this row first, so the menu hands focus back to its trigger as it does
  * for its own rows.
+ *
+ * With `align="end"`, for a submenu whose most-used rows are its last, its
+ * last row lines up with this row instead, it opens scrolled to its end, and
+ * focus starts on its last checked row (`startMenuAtEnd`).
  */
 export function ComposerMenuCascade(props: {
   /** The row's label. */
@@ -57,6 +62,8 @@ export function ComposerMenuCascade(props: {
   closeMenu: () => void;
   /** The row cannot open its submenu. */
   disabled?: boolean;
+  /** Which of the submenu's rows lines up with this row; see above. */
+  align?: "start" | "end";
   children: (close: () => void) => ReactNode;
 }) {
   const ownerId = useContext(ComposerMenuOwnerContext);
@@ -108,6 +115,13 @@ export function ComposerMenuCascade(props: {
     includeAriaDisabled: true,
   });
 
+  // After `useMenuNavigation`'s effect, which focuses the first row.
+  const placed = placement !== undefined;
+  const alignEnd = props.align === "end";
+  useEffect(() => {
+    if (open && placed && alignEnd && flyoutRef.current !== null) startMenuAtEnd(flyoutRef.current, focusInside);
+  }, [alignEnd, focusInside, open, placed]);
+
   // Placed against the whole menu, not the row, so it never covers the
   // menu's other rows. Measured before paint; it renders hidden until then.
   useLayoutEffect(() => {
@@ -121,6 +135,7 @@ export function ComposerMenuCascade(props: {
       width: flyout.offsetWidth,
       height: flyout.offsetHeight,
       viewport: { width: window.innerWidth, height: window.innerHeight },
+      align: props.align,
     });
     setPlacement((current) =>
       current && current.left === next.left && current.top === next.top ? current : next);

@@ -16,6 +16,8 @@ import {
  *   2. It stays inside the window whenever it is no larger than the window.
  *   3. Its first row sits level with the row that opened it whenever the
  *      window has room below for it.
+ *   4. With `align: "end"`, its last row sits level with that row whenever
+ *      the window has room above for it. Rules 1 and 2 hold either way.
  */
 type Scene = {
   viewport: { width: number; height: number };
@@ -54,8 +56,10 @@ const scene: fc.Arbitrary<Scene> = fc
     };
   });
 
-function placed(s: Scene): FlyoutBox {
-  const { left, top } = placeMenuFlyout(s);
+const align = fc.constantFrom("start" as const, "end" as const);
+
+function placed(s: Scene, alignment?: "start" | "end"): FlyoutBox {
+  const { left, top } = placeMenuFlyout({ ...s, align: alignment });
   return { left, top, right: left + s.width, bottom: top + s.height };
 }
 
@@ -69,8 +73,8 @@ const fitsLeft = (s: Scene) => s.menu.left - FLYOUT_GAP - s.width >= FLYOUT_WIND
 describe("placeMenuFlyout", () => {
   it("never covers the menu while either side of it has room", () => {
     fc.assert(
-      fc.property(scene.filter((s) => fitsRight(s) || fitsLeft(s)), (s) => {
-        expect(overlapsHorizontally(placed(s), s.menu)).toBe(false);
+      fc.property(scene.filter((s) => fitsRight(s) || fitsLeft(s)), align, (s, alignment) => {
+        expect(overlapsHorizontally(placed(s, alignment), s.menu)).toBe(false);
       }),
     );
   });
@@ -91,8 +95,9 @@ describe("placeMenuFlyout", () => {
         scene.filter((s) =>
           s.width <= s.viewport.width - 2 * FLYOUT_WINDOW_MARGIN
           && s.height <= s.viewport.height - 2 * FLYOUT_WINDOW_MARGIN),
-        (s) => {
-          const box = placed(s);
+        align,
+        (s, alignment) => {
+          const box = placed(s, alignment);
           expect({
             left: box.left >= FLYOUT_WINDOW_MARGIN,
             right: box.right <= s.viewport.width - FLYOUT_WINDOW_MARGIN,
@@ -111,6 +116,17 @@ describe("placeMenuFlyout", () => {
         if (preferred < FLYOUT_WINDOW_MARGIN) return;
         if (preferred + s.height > s.viewport.height - FLYOUT_WINDOW_MARGIN) return;
         expect(placeMenuFlyout(s).top).toBe(preferred);
+      }),
+    );
+  });
+
+  it("lines its last row up with the row that opened it, for align end, when there is room above", () => {
+    fc.assert(
+      fc.property(scene, (s) => {
+        const preferred = s.row.bottom + FLYOUT_ROW_ALIGN - s.height;
+        if (preferred < FLYOUT_WINDOW_MARGIN) return;
+        if (preferred + s.height > s.viewport.height - FLYOUT_WINDOW_MARGIN) return;
+        expect(placeMenuFlyout({ ...s, align: "end" }).top).toBe(preferred);
       }),
     );
   });

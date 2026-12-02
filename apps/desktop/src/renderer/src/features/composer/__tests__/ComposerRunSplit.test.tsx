@@ -123,10 +123,10 @@ describe("ComposerRunSplit", () => {
     expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Command 12" }));
   });
 
-  it("leaves focus on the first row when the commands cannot be used", () => {
+  it("opens on the selected environment when the commands cannot be used", () => {
     renderRunSplit({ runDisabled: true, editAction: { label: "Edit environments…", onSelect: vi.fn() } });
     const menu = openMenu();
-    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Edit environments…" }));
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitemradio", { name: "Demo" }));
   });
 
   it("orders any menu as Edit environments, environments, then commands", () => {
