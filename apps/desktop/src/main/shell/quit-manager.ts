@@ -270,7 +270,8 @@ export function createQuitManager(
       return immediateQuit();
     }
 
-    dependencies.log.warn?.("quit requested with active work", {
+    dependencies.log.warn?.(snapshot.count ? "quit requested with active work" : "quit requested with connected federation peers", {
+      federationPeerCount,
       count: snapshot.count,
       actionRunCount: snapshot.actionRunCount,
       ...(snapshot.archiveCleanupCount ? { archiveCleanupCount: snapshot.archiveCleanupCount } : {}),

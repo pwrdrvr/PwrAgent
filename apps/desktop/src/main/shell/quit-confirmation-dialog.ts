@@ -426,6 +426,8 @@ function raiseQuitDialog(active: ActiveQuitDialog): void {
 export async function showQuitConfirmationDialog(
   options: QuitConfirmationDialogOptions,
 ): Promise<QuitConfirmationDialogResult> {
+  const startedAt = performance.now();
+  let shownAt: number | undefined;
   const token = `${Date.now()}-${Math.random()
     .toString(36)
     .slice(2)}`;
@@ -536,6 +538,13 @@ export async function showQuitConfirmationDialog(
     const finish = (result: QuitConfirmationDialogResult): void => {
       if (settled) return;
       settled = true;
+      quitDialogLog.info("quit dialog resolved", {
+        result,
+        ...(shownAt !== undefined ? {
+          timeToShowMs: Math.round(shownAt - startedAt),
+          visibleMs: Math.round(performance.now() - shownAt),
+        } : { shown: false }),
+      });
       if (hardCeiling) clearTimeout(hardCeiling);
       if (refreshTimer) clearInterval(refreshTimer);
       if (completionTimer) clearTimeout(completionTimer);
@@ -755,6 +764,7 @@ export async function showQuitConfirmationDialog(
     window.once("ready-to-show", () => {
       active.ready = true;
       raiseQuitDialog(active);
+      shownAt = performance.now();
       if (options.refresh) {
         void refreshDialog();
         refreshTimer = setInterval(

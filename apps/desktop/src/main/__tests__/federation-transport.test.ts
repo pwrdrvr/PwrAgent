@@ -78,25 +78,55 @@ it("waits for both server close callbacks before completing stop", async () => {
     store,
     onEnvelope: vi.fn(),
   });
+  const client = { close: vi.fn(), terminate: vi.fn() };
+  const clients = new Set([client]);
   let finishWebSocketClose!: () => void;
   let finishHttpClose!: () => void;
   const httpClose = vi.fn((callback: () => void) => { finishHttpClose = callback; });
   Object.assign(server, {
-    wsServer: { clients: new Set(), close: (callback: () => void) => { finishWebSocketClose = callback; } },
-    httpServer: { close: httpClose },
+    wsServer: { clients, close: (callback: () => void) => { finishWebSocketClose = callback; } },
+    httpServer: { close: httpClose, closeAllConnections: vi.fn() },
   });
-  let stopped = false;
-  const pending = server.stop().then(() => { stopped = true; });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(httpClose).not.toHaveBeenCalled();
-  expect(stopped).toBe(false);
-  finishWebSocketClose();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(httpClose).toHaveBeenCalledOnce();
-  expect(stopped).toBe(false);
-  finishHttpClose();
-  await pending;
-  expect(stopped).toBe(true);
+  vi.useFakeTimers();
+  try {
+    let stopped = false;
+    const pending = server.stop().then(() => { stopped = true; });
+    expect(httpClose).toHaveBeenCalledOnce();
+    expect(client.close).toHaveBeenCalledOnce();
+    expect(client.terminate).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(client.terminate).toHaveBeenCalledOnce();
+    finishWebSocketClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    finishHttpClose();
+    await pending;
+    expect(stopped).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("releases the listener when a connected peer stops reading", async () => {
+  server = new FederationGatewayWebSocketServer({
+    gatewayInstanceId: "gateway_one",
+    gatewayPrivateKeyPem: gatewayKeyPair.privateKeyPem,
+    gatewayPublicKeyPem: gatewayKeyPair.publicKeyPem,
+    host: "127.0.0.1",
+    port: 0,
+    store,
+    onEnvelope: vi.fn(),
+  });
+  const { url } = await server.start();
+  const socket = new WebSocket(url);
+  try {
+    await waitForSocketOpen(socket);
+    socket.pause();
+    await server.stop();
+  } finally {
+    socket.terminate();
+  }
 });
 
 beforeEach(() => {
