@@ -354,6 +354,19 @@ it("keeps the transcript on screen when Claude compacts mid-turn", () => replay(
   { kind: "compact" },
 ]));
 
+// The live compaction row outlived its turn only until the next turn's prompt
+// landed ahead of a read issued before the compaction; pruning then took the
+// row for one that read already covered.
+it("keeps a live compaction row after a later turn starts", () => replay([
+  { kind: "start" },
+  { kind: "complete" },
+  { kind: "start" },
+  { kind: "compact" },
+  { kind: "complete" },
+  { kind: "start" },
+  { kind: "reply" },
+]));
+
 it("agrees with the owner's messages after returning to a thread", async () => {
   // This renders the real hook, so CI keeps it at the heavy-fixture budget.
   // Raise numRuns locally (500 passed) to search wider.

@@ -9431,6 +9431,10 @@ export function useThreadSessionState(params: {
             // already carry it.
             if (compactionEntry
               && !current.response?.replay.entries.some((entry) => entry.id === compactionEntry.id)) {
+              // Pruning reads a row's details to tell whether a read issued
+              // before the row could cover it. Without this, the row vanishes
+              // once a later turn's message lands ahead of that read.
+              for (const detail of compactionEntry.details) recordLiveItemVersion(detail.id);
               const flushed = flushPendingAssistantToOptimistic(current);
               return {
                 ...flushed,
