@@ -834,22 +834,17 @@
   border-style: dashed;
 }
 
-/* Buttons */
+/* Buttons: size only. The emphasis variant (`.button--primary`,
+   `--secondary`, `--ghost`, `--danger`) sets the border, fill, and label. */
 .button.resources-button {
   display: inline-flex;
   min-height: 28px;
   align-items: center;
   padding: 0 10px;
-  border: 1px solid var(--border-subtle);
   border-radius: 6px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-}
-
-.button.resources-button--danger {
-  border-color: var(--danger-border);
-  color: var(--danger-text);
 }
 
 /* A blocked action keeps its ring and stays readable: muted paint at full

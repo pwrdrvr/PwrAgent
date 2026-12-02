@@ -2569,7 +2569,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={actionsDisabled}
                 type="button"
                 onClick={() => void removeServer()}
@@ -3287,7 +3287,7 @@ export function PluginsSettings(props: {
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={Boolean(connectionPending)}
                 type="button"
                 onClick={() => void removeConnection()}

@@ -22,8 +22,9 @@ export function ResourceActionButton(props: {
       ? "button--primary"
       : props.emphasis === "ghost"
         ? "button--ghost"
-        : "button--secondary",
-    props.emphasis === "danger" ? "resources-button--danger" : undefined,
+        : props.emphasis === "danger"
+          ? "button--danger"
+          : "button--secondary",
     "resources-button",
     blocked ? "tooltip-target" : undefined,
   ].filter(Boolean).join(" ");

@@ -456,7 +456,7 @@ function PwrAgentProfileCard(props: {
             past a wider gap so it is not a misclick neighbour of Open.
           */}
           <button
-            className="button button--ghost settings-profile-card__button settings-danger-button settings-profile-card__button--apart"
+            className="button button--danger settings-profile-card__button settings-profile-card__button--apart"
             disabled={props.busy || !profile.canDelete}
             type="button"
             onClick={props.onDelete}
@@ -588,7 +588,7 @@ function ProfileDeleteDialog(props: {
             Cancel
           </button>
           <button
-            className="button button--ghost settings-danger-button"
+            className="button button--danger"
             disabled={props.busy}
             type="button"
             onClick={props.onConfirm}

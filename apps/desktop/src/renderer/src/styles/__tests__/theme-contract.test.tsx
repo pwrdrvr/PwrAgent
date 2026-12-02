@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appStyleRules, parseStyleRules } from "./css-style-rules";
@@ -994,9 +994,45 @@ describe("Tangerine Terminal theme contract", () => {
       expect(frame).toContain("border: 1px solid var(--border-subtle);");
       expect(frame).not.toContain("--danger");
     }
+  });
+
+  it("tones every destructive button through one unscoped .button--danger", () => {
+    // `.button--danger` was once selected only under the detach-PR dialog, so
+    // the Delete profile and Delete key confirms that also carried it drew as
+    // plain buttons. Five other classes each restated the tone their own way.
+    const sheets = readdirSync(path.resolve(testDir, "../.."), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+      .map((entry) => path.join(entry.parentPath, entry.name));
+    const rules = sheets.flatMap((sheet) =>
+      parseStyleRules(readFileSync(sheet, "utf8")).map((rule) => ({
+        ...rule,
+        sheet: path.basename(sheet),
+      })),
+    );
+
+    const base = rules.filter((rule) => rule.selectors.includes(".button--danger"));
+    expect(base.map((rule) => [rule.sheet, rule.atRules])).toEqual([["app.css", []]]);
+    expect(base[0]?.body).toContain("border-color: var(--danger-border);");
+    expect(base[0]?.body).toContain("color: var(--danger-text);");
+
+    // Any other rule that selects the modifier may size or place it, never
+    // retone it. A `:not(.button--danger)` exemption does not select it.
+    const retones = rules
+      .filter((rule) => rule.selectors.some((selector) => {
+        const selects = selector.replace(/:not\([^)]*\)/g, "");
+        return /\.button--danger\b/.test(selects) && !selects.startsWith(".button--danger:");
+      }))
+      .filter((rule) => !rule.selectors.includes(".button--danger"))
+      .filter((rule) => /(^|\s|;)(border|border-color|background|background-color|color)\s*:/.test(rule.body))
+      .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`);
+    expect(retones).toEqual([]);
+
+    const retired = /\.(settings-danger-button|resources-button--danger|research-button--danger|env-button--danger|composer__action-button--danger)\b/;
     expect(
-      extractRuleBody(css, ".pr-detach-warning-dialog__actions .button--danger"),
-    ).toContain("border-color: var(--danger-border);");
+      rules
+        .filter((rule) => rule.selectors.some((selector) => retired.test(selector)))
+        .map((rule) => `${rule.sheet}: ${rule.selectors.join(", ")}`),
+    ).toEqual([]);
   });
 
   it("keeps the Codex config warning card neutral with a readable amber eyebrow", () => {

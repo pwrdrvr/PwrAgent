@@ -123,7 +123,7 @@ export function ResearchRunCard({ run, now, coordinator, writable, readOnlyNote,
       <p>{harness ? harness.mode === "import" ? "Stop observing? Source work is not affected; it may continue." : "Ask the bridge to cancel this swarm? It is stopped only when the bridge confirms. A model call in flight may still bill."
         : counts.slotsInUse ? `Stop ${plural(counts.slotsInUse, "active worker")} and end the run?` : "End the run?"} Its findings and candidates are kept. A stopped run cannot be resumed.</p>
       <span className="research-actions">
-        <button type="button" className="research-button research-button--danger" disabled={busy} onClick={() => { setConfirmingStop(false); onStop(); }}>{harness?.mode === "import" ? "Stop observing" : "Stop run"}</button>
+        <button type="button" className="research-button button--danger" disabled={busy} onClick={() => { setConfirmingStop(false); onStop(); }}>{harness?.mode === "import" ? "Stop observing" : "Stop run"}</button>
         <button type="button" className="research-button research-button--ghost" autoFocus onClick={() => setConfirmingStop(false)}>Keep running</button>
       </span>
     </div>}
