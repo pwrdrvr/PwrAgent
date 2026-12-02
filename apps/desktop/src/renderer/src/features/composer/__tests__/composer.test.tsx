@@ -21617,7 +21617,7 @@ describe("Composer", () => {
 
     it("preserves /status and other description-only drafts on Enter", () => {
       const { input, onShowMcpInventory, compactThread, startTurn } = renderSlashComposer();
-      for (const query of ["/status", "/auth", "/tools", "/list", "/resources", "/templates", "/staged", "/context", "/"]) {
+      for (const query of ["/status", "/auth", "/tools", "/list", "/resources", "/templates", "/staged", "/context"]) {
         fireEvent.change(input, { target: { value: query } });
         expect(screen.getByRole("listbox", { name: "Commands" })).toBeInTheDocument();
         fireEvent.keyDown(input, { key: "Enter" });
@@ -21627,6 +21627,64 @@ describe("Composer", () => {
         expect(input).toHaveValue(query);
       }
     });
+
+    it.each(["codex", "claude", "acp:antigravity"] as const)(
+      "opens and starts a review with / Enter Enter on %s",
+      async (source) => {
+        const startReview = vi.fn(async (request: StartReviewRequest) => ({
+          backend: request.backend,
+          threadId: request.threadId,
+          reviewThreadId: request.threadId,
+          turnId: "review-turn",
+        }));
+        const directory = {
+          key: "directory:/tmp/PwrAgnt",
+          kind: "directory" as const,
+          label: "PwrAgnt",
+          path: "/tmp/PwrAgnt",
+          branch: "feat/demo",
+          defaultBranch: "main",
+        };
+        const linkedDirectory = {
+          id: "dir-1",
+          kind: "local" as const,
+          label: "PwrAgnt",
+          path: "/tmp/PwrAgnt",
+        };
+        render(
+          <Composer
+            backends={[backendSummary(source)]}
+            desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+            directory={directory}
+            disabled={false}
+            skills={[]}
+            thread={{
+              id: "thread-1",
+              title: "Slash review",
+              titleSource: "explicit",
+              source,
+              executionMode: "default",
+              linkedDirectories: [linkedDirectory],
+              inbox: { inInbox: false },
+            }}
+          />,
+        );
+
+        const input = screen.getByLabelText("Reply");
+        fireEvent.change(input, { target: { value: "/" } });
+        const commands = within(screen.getByRole("listbox", { name: "Commands" }));
+        expect(commands.getByRole("option", { selected: true })).toHaveTextContent("/review");
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(screen.getByRole("button", { name: "Start review" })).toBeInTheDocument();
+        expect(document.activeElement).toHaveAttribute("data-review-target");
+
+        await act(async () => {
+          fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+        });
+        await waitFor(() => expect(startReview).toHaveBeenCalledTimes(1));
+      },
+    );
 
     it("requires fresh navigation to run a description match after editing the query", () => {
       const { input, onShowMcpInventory } = renderSlashComposer();
