@@ -61,6 +61,43 @@ import { GitWorkingStateService } from "../app-server/git-working-state-service"
 import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 
 describe("DesktopBackendRegistry", () => {
+  it("keeps known Codex children out of discovery when a resume replays thread/started", async () => {
+    const client = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    const { navigationQueryEventRequiresRefresh } = await import("@pwragent/shared/navigation-query-events");
+    const { navigationInvalidationForLocalEvent, eventMatchesThreadSelection } = await import("../federation/federation-runtime");
+    try {
+      for (const size of [8, 64, 512]) {
+        const threads = Array.from({ length: size }, (_, i) => ({
+          id: `child-${i}`, parentThreadId: "parent", source: "codex" as const, title: "Child", titleSource: "explicit" as const,
+          linkedDirectories: [], inbox: { inInbox: false },
+        }));
+        const scope = registry.navigationDirectoryScope;
+        scope.remember({ threads, directories: [], coverage: { state: "complete" } }, scope.checkpoint());
+        const before = scope.checkpoint();
+        for (const id of [threads.at(-1)!.id, threads.at(-1)!.id, "undiscovered"]) {
+          await client.emit({ method: "thread/started", params: { threadId: id, thread: { id } } });
+          const event = events.findLast(({ notification }) => notification.method === "thread/started" && notification.params.threadId === id)!;
+          const discovery = id === "undiscovered";
+          const notice = navigationInvalidationForLocalEvent(event)!;
+          const matches = (threadId: string) => eventMatchesThreadSelection(notice, "navigation", {
+            kind: "threads", threads: [{ backend: "codex", threadId }],
+          });
+          expect(matches(id)).toBe(true);
+          expect({
+            membershipChanged: scope.checkpoint() !== before,
+            sidebarRefresh: navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params),
+            unrelatedPeer: matches("another-thread"),
+          }).toEqual({ membershipChanged: discovery, sidebarRefresh: discovery, unrelatedPeer: discovery });
+        }
+      }
+    } finally { await registry.close(); }
+  });
+
   it("supplies authoritative directory scope and withdraws it before asynchronous membership recording", async () => {
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ threads: [] }),

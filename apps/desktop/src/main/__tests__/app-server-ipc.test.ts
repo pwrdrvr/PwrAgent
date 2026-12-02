@@ -3484,6 +3484,27 @@ describe("app server ipc", () => {
     expect(owner(buildPullRequestStatusKey(pr))).toBe(false);
   });
 
+  it("starts no owner inventory read for a known child's resume and turn-start notifications", async () => {
+    const { startAppServerOwnerNavigation, appServerService } = await import("../shell/ipc/app-server");
+    getStartupProviderRefreshStatus.mockReturnValue({ state: "ready" });
+    registerAppServerIpcHandlers();
+    await startAppServerOwnerNavigation();
+    listThreads.mockClear();
+    const threadId = "existing-child";
+    for (const notification of [
+      { method: "thread/started", params: { threadId, navigationChanged: false } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "idle" } } },
+      { method: "turn/started", params: { threadId, turn: { id: "turn" } } },
+      { method: "thread/status/changed", params: { threadId, status: { type: "active" } } },
+    ] as const) appServerService.handleAgentEventForPrAttachments({ backend: "codex", notification });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(listThreads).not.toHaveBeenCalled();
+    appServerService.handleAgentEventForPrAttachments({ backend: "codex", notification: {
+      method: "thread/started", params: { threadId: "new-child" },
+    } });
+    await vi.waitFor(() => expect(listThreads).toHaveBeenCalledTimes(1));
+  });
+
   it("does not repopulate owner metadata when startup finishes after shutdown", async () => {
     const { startAppServerOwnerNavigation } = await import("../shell/ipc/app-server");
     let finish!: (threads: never[]) => void;

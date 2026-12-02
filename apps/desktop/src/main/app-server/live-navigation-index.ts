@@ -2,7 +2,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
 import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
@@ -36,6 +36,7 @@ type RowChange = {
   enrichment?: boolean;
   removed?: boolean;
   discovered?: boolean;
+  replayed?: boolean;
   listing?: ProviderRow;
   directoriesChanged?: boolean;
   activity?: boolean;
@@ -89,7 +90,7 @@ type Source = {
     userInputRequestThreadKeys: ReadonlySet<string>;
   };
   openQuestionKeys?(): ReadonlySet<string>;
-  notify(): void;
+  notify(row?: NavigationIdentity): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
 };
@@ -234,6 +235,7 @@ export class LiveNavigationIndex {
       ...previous, ...change,
       enrichment: change.enrichment === true && (!previous || previous.enrichment === true),
       activity: change.activity || previous?.activity,
+      replayed: change.replayed || previous?.replayed,
       workers: change.workers || previous?.workers,
       directoriesChanged: change.directoriesChanged || previous?.directoriesChanged,
       removed: change.discovered ? false : change.removed || previous?.removed,
@@ -254,7 +256,8 @@ export class LiveNavigationIndex {
 
   event(event: AgentEvent): void {
     const n = event.notification;
-    if (n.method === "navigation/invalidated" && n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) return;
+    if (n.method === "navigation/invalidated" && (n.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      || n.params.sourceMethod === NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD)) return;
     if (n.method === "navigation/remoteThreadPins/changed" || n.method === "federation/peerStatus/changed"
       || n.method === "federation/eventStream/changed" || event.federationTarget?.scope === "remote") {
       if (n.method === "federation/peerStatus/changed" || navigationQueryEventRequiresRefresh(n.method, n.params)) {
@@ -265,12 +268,13 @@ export class LiveNavigationIndex {
       }
       return;
     }
+    const replayed = n.method === "thread/started" && n.params.navigationChanged === false;
     if (n.method === "navigation/sidebarEnrichment/updated" || n.method === "pullRequest/status/updated"
-      || !navigationQueryEventRequiresRefresh(n.method, n.params)) return;
+      || (!replayed && !navigationQueryEventRequiresRefresh(n.method, n.params))) return;
     // A discovery notice can repeat the seed's pending scope. The gap set
     // alone cannot distinguish that notice from the scheduled verification.
     this.seedVerification = undefined;
-    this.visibilityChanged ||= navigationInvalidationMayChangeMembership(n.method);
+    this.visibilityChanged ||= !replayed && navigationInvalidationMayChangeMembership(n.method);
     if (n.method === "navigation/providerThreads/refreshed") {
       const provider = (n.params as { backend?: AppServerBackendKind }).backend;
       if (!provider || this.source.backend === "all" || this.source.backend === provider) this.gaps.add(provider ?? this.source.backend);
@@ -308,9 +312,9 @@ export class LiveNavigationIndex {
           provider.title = n.params.threadName.trim();
           provider.titleSource = normalizeRenamedTitleSource(n.params.titleSource);
         }
-        const discovered = n.method === "thread/started" || n.method === "thread/unarchived"
+        const discovered = (n.method === "thread/started" && !replayed) || n.method === "thread/unarchived"
           || (n.method === "navigation/threadDirectories/updated" && n.params.reason === "thread-created");
-        this.mark({ backend: event.backend, id, provider, activity: discovered
+        this.mark({ backend: event.backend, id, provider, replayed, activity: discovered || replayed
           || n.method === "turn/completed" || n.method === "turn/failed" || n.method === "turn/cancelled",
           workers: n.method === "thread/subAgents/updated", directoriesChanged: n.method === "navigation/threadDirectories/updated",
           discovered, removed: n.method === "thread/archived" || n.method === "thread/deleted" });
@@ -645,6 +649,7 @@ export class LiveNavigationIndex {
     }
     if (prior) this.seedCoverage = undefined;
     const patch: RowPatch = { rows: new Map(), directories: new Map() };
+    const replays = new Set<string>();
     // Point reads may span several waves of notices before readers get a new
     // snapshot. Keep the replacements against the last published inventory.
     while (!this.disposed) {
@@ -658,6 +663,7 @@ export class LiveNavigationIndex {
       if (!this.changes.size) break;
       const changes = this.changes;
       this.changes = new Map();
+      for (const [id, change] of changes) if (change.replayed) replays.add(id);
       index = await this.apply(index!, changes, patch);
     }
     if (this.disposed) throw new Error("Navigation source was replaced.");
@@ -684,8 +690,32 @@ export class LiveNavigationIndex {
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     // A delayed point observation can settle without changing any rows.
     // A discovery gap still needs to announce that verification finished.
-    if (prior && this.reconciling && (gaps.length || index !== prior)) this.source.notify();
+    if (prior && (this.reconciling || replays.size) && (gaps.length || index !== prior)) {
+      const rows = !gaps.length && !this.directoryReconciliation && index
+        ? this.reconciledReplayRows(prior, index, replays) : undefined;
+      if (rows) for (const row of rows) this.source.notify({ backend: row.source, threadId: row.id });
+      else this.source.notify();
+    }
     this.directoryReconciliation = false;
+  }
+
+  /** Scope a publication only when its immutable delta consists entirely of
+   * resume summaries. An overlapping membership or input change needs discovery. */
+  private reconciledReplayRows(prior: NavigationQueryIndex, index: NavigationQueryIndex, replays: ReadonlySet<string>) {
+    const patch = this.lastPatch;
+    if (!replays.size || !patch?.rows.length || patch.rows.length > replays.size
+      || patch.from.deref() !== prior || patch.to !== index || prior.evaluatedAt !== index.evaluatedAt
+      || prior.inputRequestThreadKeys !== index.inputRequestThreadKeys || prior.openQuestionThreadKeys !== index.openQuestionThreadKeys
+      || prior.approvalRequestThreadKeys !== index.approvalRequestThreadKeys || prior.userInputRequestThreadKeys !== index.userInputRequestThreadKeys) return undefined;
+    const rows = [];
+    for (const position of patch.rows) {
+      const row = index.threads[position]!;
+      const before = prior.threads[position]!;
+      const summary = { title: row.title, titleSource: row.titleSource, threadStatus: row.threadStatus, updatedAt: row.updatedAt, inbox: row.inbox };
+      if (!replays.has(key(row)) || !isDeepStrictEqual({ ...before, ...summary }, { ...row, ...summary })) return undefined;
+      rows.push(row);
+    }
+    return rows;
   }
 
   private publishRowPatch(index: NavigationQueryIndex, patch: RowPatch): NavigationQueryIndex {

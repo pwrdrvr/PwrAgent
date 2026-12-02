@@ -118,7 +118,7 @@ import {
   FEDERATION_HEALTH_CHANGED_METHOD,
   FEDERATION_SHUTDOWN_CHANGED_METHOD,
 } from "@pwragent/shared/contracts/federation";
-import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, readNavigationSidebarEnrichmentRows } from "@pwragent/shared/navigation-query-events";
 import { THREAD_TODO_FEED_ACKNOWLEDGED_METHOD } from "@pwragent/shared/thread-todo-feed";
 import { mcpConnectionsForPeer } from "@pwragent/shared/contracts/mcp-connections";
 import { projectThreadDisplayEvent } from "../app-server/thread-display-events";
@@ -1088,7 +1088,10 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
     notification: {
       method: "navigation/invalidated",
       params: {
-        sourceMethod: event.notification.method,
+        // Sparse pin consumers can exist without an owner sidebar. They still
+        // need a row hint on resume, even when nobody is watching a live index.
+        sourceMethod: event.notification.method === "thread/started" && params.navigationChanged === false
+          ? NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD : event.notification.method,
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
@@ -8013,7 +8016,8 @@ export class DesktopFederationRuntime {
     // transcript deltas still never trigger a collection fetch.
     if (event.notification.method === "navigation/invalidated"
       || (NAVIGATION_EVENT_METHODS.has(event.notification.method)
-        && !(event.notification.method === "thread/subAgents/updated" && event.notification.params.navigationChanged === false))) {
+        && !((event.notification.method === "thread/subAgents/updated" || event.notification.method === "thread/started")
+          && event.notification.params.navigationChanged === false))) {
       this.remoteThreadSummaryCache?.invalidate(sourceInstanceId, event);
     }
     this.publishReceivedBackendEvent(event);

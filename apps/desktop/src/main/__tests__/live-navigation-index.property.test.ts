@@ -333,6 +333,39 @@ it("does not publish another sidebar invalidation after a delayed replay leaves 
   } finally { reply.resolve(); window.dispose(); f.close(); }
 });
 
+it.each([false, true])("publishes only changed summary rows after known child resumes (delayed: %s)", async (delayed) => {
+  const release = Promise.withResolvers<void>();
+  const checked = vi.fn(async (_backend: string, id: string) => {
+    if (delayed) await release.promise;
+    return f.providers.get(id);
+  });
+  const f = fixture(undefined, false, checked);
+  try {
+    f.overlays.set("b", { parentThreadId: "a", parentThreadBackend: "codex" });
+    f.overlays.set("c", { parentThreadId: "a", parentThreadBackend: "codex" });
+    f.overlays.set("a", { pinnedRank: "1024", subthreadOrder: ["c", "b"] });
+    const initial = await f.live.read();
+    const children = (index: typeof initial) => projectNavigationQuery({ index, request: {
+      protocol: 2, consumer: "main-sidebar", query: { kind: "children", directoryKey: initial.directories[0]!.key,
+        parent: { backend: "codex", threadId: "a" } },
+    } }).entries.map(({ row }) => row.id);
+    expect(children(initial)).toEqual(["c", "b"]);
+    f.providers.get("b")!.title = "Renamed while unloaded";
+    for (const threadId of ["b", "c"]) f.emit({ method: "thread/started", params: { threadId, navigationChanged: false } });
+    const reading = f.live.read();
+    if (delayed) expect(children(await reading)).toEqual(["c", "b"]);
+    release.resolve();
+    await reading;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const next = await f.live.read();
+    expect(children(next)).toEqual(["c", "b"]);
+    expect(next.threads.find(({ id }) => id === "b")!.title).toBe("Renamed while unloaded");
+    expect(f.notified.mock.calls).toEqual([[{ backend: "codex", threadId: "b" }]]);
+    expect(f.lists).toEqual(["all"]);
+    expect(checked).toHaveBeenCalledTimes(2);
+  } finally { release.resolve(); f.close(); }
+});
+
 it.each(["provider rejection", "scope closure"] as const)("releases the raw cold seed on %s before joining again", async (outcome) => {
   const rows: NavigationThreadSummary[] = [{ id: "saved", source: "codex", title: "Saved", titleSource: "explicit",
     linkedDirectories: [], inbox: { inInbox: false } }];
@@ -357,7 +390,7 @@ it.each(["provider rejection", "scope closure"] as const)("releases the raw cold
     join, releaseSeedJoin: () => { seedRetained = false; },
     cached: () => rows[0], sqlite: async () => rows, projectRows: async () => rows,
     directories: async () => ({ directories: [] }), inputKeys: () => new Set(),
-    failed: failed.resolve, notify: published.resolve,
+    failed: failed.resolve, notify: () => published.resolve(),
   };
   const live = new LiveNavigationIndex(source);
   try {

@@ -3817,6 +3817,7 @@ class DesktopAppServerService {
   }
 
   handleAgentEventForPrAttachments(event: AgentEvent): void {
+    if (event.notification.method === "thread/started" && event.notification.params.navigationChanged === false) return;
     if (event.federationTarget && isRemoteFederationTarget(event.federationTarget)) return;
     if (event.notification.method === "thread/archived") {
       this.setThreadPrAttachment(buildThreadIdentityKey(event.backend, event.notification.params.threadId), undefined);

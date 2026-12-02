@@ -11,6 +11,7 @@ import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
   NAVIGATION_DIRECTORY_SET_CHANGED_METHOD,
   NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
+  NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationPullRequestKeysMayMatch,
@@ -1696,9 +1697,11 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       ? { requestKindKeys: () => registry.getNavigationPendingRequestThreadKeysByKind() }
       : {}),
     openQuestionKeys: () => getLocalOpenQuestionThreadKeys(),
-    notify: () => {
-      void registry.publishLocalEvent?.({ backend: backend === "all" ? "codex" : backend, notification: {
-        method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+    notify: (row) => {
+      void registry.publishLocalEvent?.({ backend: row?.backend ?? (backend === "all" ? "codex" : backend), notification: {
+        method: "navigation/invalidated", params: row
+          ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
+          : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
       } }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
     },
     retentionChanged: (bytes) => admitLiveIndex(owner, backend, live, bytes),

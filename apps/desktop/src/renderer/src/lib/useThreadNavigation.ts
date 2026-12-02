@@ -2341,35 +2341,14 @@ function applyThreadStatusUpdate(
     threadStatus: AppServerThreadStatus;
   }
 ): NavigationLoadedRows | undefined {
-  if (!snapshot) {
-    return snapshot;
-  }
-
-  let changed = false;
-  const threads = loadedThreadRows(snapshot).map((thread) => {
-    if (thread.source !== params.backend || thread.id !== params.threadId) {
-      return thread;
-    }
-    if (
-      !federationTargetsEqual(
-        thread.federation?.ref.target,
-        params.federationTarget,
-      )
-    ) {
-      return thread;
-    }
-    if (thread.threadStatus === params.threadStatus) {
-      return thread;
-    }
-
-    changed = true;
-    return {
-      ...thread,
-      threadStatus: params.threadStatus,
-    };
-  });
-
-  return changed ? { ...snapshot, threadRows: indexLoadedThreadRows(threads) } : snapshot;
+  const key = params.federationTarget?.scope === "remote"
+    ? federatedThreadIdentityKey({ backend: params.backend, target: params.federationTarget, threadId: params.threadId })
+    : buildThreadIdentityKey(params.backend, params.threadId);
+  const row = snapshot?.threadRows.get(key);
+  if (!snapshot || !row || row.threadStatus === params.threadStatus) return snapshot;
+  const threadRows = new Map(snapshot.threadRows);
+  threadRows.set(key, { ...row, threadStatus: params.threadStatus });
+  return { ...snapshot, threadRows };
 }
 
 function applyThreadPullRequestsUpdate(
@@ -6132,11 +6111,6 @@ export function useThreadNavigation(
           agentEventThreadIdentityKey(event, threadId)
         );
         deferredArchiveRemovalsRef.current.delete(agentEventThreadIdentityKey(event, threadId));
-        scheduleEventRefresh();
-        return;
-      }
-
-      if (method === "thread/started") {
         scheduleEventRefresh();
         return;
       }
