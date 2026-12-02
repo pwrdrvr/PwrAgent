@@ -57,6 +57,7 @@ import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
+  navigationQueryShowsStacks,
   projectSelectedStackLayers,
   readNavigationStackLayers,
 } from "../app-server/navigation-query-source";
@@ -1284,6 +1285,75 @@ describe("desktop sidebar background stack Git reuse", () => {
       expect(concurrentReaderCounts.byArgv.get("stack-status:worktree")).toBe(2);
       expect(concurrentReaderCounts.byArgv.get("stack-status:for-each-ref")).toBe(2);
     } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("finds a stack thread in the jump palette without starting checkout discovery", async () => {
+    const fixture = await createRealGitSidebarFixture(1);
+    try {
+      const store = new NavigationQueryStore();
+      const readPage = (consumer: NavigationQueryRequest["consumer"], query: NavigationQueryRequest["query"]) =>
+        store.readPage({
+          request: { protocol: 2, consumer, query },
+          scopeKey: "owner",
+          loadIndex: () => loadLocalNavigationQueryIndex({
+            registry: fixture.registry,
+            callerReason: "federation-navigation-query",
+            includeStacks: navigationQueryShowsStacks(query, consumer),
+          }),
+        });
+      const query = { kind: "search", text: "Bound stack parent" } as const;
+      // Search identifies the thread to reveal. Its destination still needs
+      // the same stack binding and selected details as direct navigation.
+      const found = await readPage("search", query);
+      expect(found.entries.map(({ row }) => row.id)).toEqual(["bound-parent"]);
+      const recent = await readPage("search", { kind: "lens", lens: "inbox" });
+      expect(recent.entries.some(({ row }) => row.id === "bound-parent")).toBe(true);
+      expect(countLaunches(fixture.launches).stackCheckout).toBe(0);
+
+      const ref = found.entries[0]!.row.ref;
+      const destination = await readPage("remote-window", { kind: "exact", identities: [ref] });
+      expect(destination.entries[0]?.row).toMatchObject({ id: "bound-parent", stackMemberships: [expect.anything()] });
+      expect((await readNavigationStackLayers(ref)).count).toBe(1);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("hands an overtaken owner stack projection to the waiting read before starting checkout Git", async () => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const entered = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    const original = fixture.registry.canonicalizeNavigationPullRequests;
+    let hold = true;
+    fixture.registry.canonicalizeNavigationPullRequests = async (prs, demand, verify) => {
+      if (hold && verify === false) {
+        hold = false;
+        entered.resolve(demand!.signal!);
+        await release.promise;
+      }
+      return await original(prs, demand, verify);
+    };
+    try {
+      const first = fixture.readOwnerIndex();
+      const stackSignal = await entered.promise;
+      fixture.setParentTitle("New owner title");
+      fixture.emit("thread/name/updated", { threadId: "bound-parent", threadName: "New owner title" });
+      const successor = fixture.readOwnerIndex();
+      const overtaken = stackSignal.aborted;
+      release.resolve();
+      const [old, current] = await Promise.all([first, successor]);
+      // A waiting successor can answer both display readers. Only the
+      // successor can still produce reusable stack and row evidence.
+      expect({ overtaken, old: old.threads.find(({ id }) => id === "bound-parent")?.title,
+        current: current.threads.find(({ id }) => id === "bound-parent")?.title }).toEqual({
+        overtaken: true, old: "New owner title", current: "New owner title",
+      });
+      expect(old.stacks).toEqual(current.stacks);
+      expect(countLaunches(fixture.launches).stackCheckout).toBe(2);
+    } finally {
+      release.resolve();
       await fixture.cleanup();
     }
   });

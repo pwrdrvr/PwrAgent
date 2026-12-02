@@ -48,11 +48,10 @@ export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: numb
 }
 
 /**
- * Called by a scan after its provider listing and before its SQLite
- * projection. It throws only when the scan should hand its readers to the
- * follow-up instead (see `NavigationIndexReadPool`).
+ * Gives readers to a waiting follow-up if this scan was overtaken. A stage
+ * that observes its abort signal can opt into hand-off while it is running.
  */
-export type NavigationIndexCheckpoint = () => void;
+export type NavigationIndexCheckpoint = (handoffWhileRunning?: "handoff-while-running") => void;
 type Load = (signal: AbortSignal, checkpoint: NavigationIndexCheckpoint, previous: () => NavigationQueryIndex | undefined,
   limitReuseTo: (key: string, index: NavigationQueryIndex) => void, display: ArchiveDisplayDemand) => Promise<NavigationQueryIndex>;
 type Member = { pending: Pending; display?: ArchiveDisplayDemand };
@@ -68,6 +67,7 @@ type Pending = {
   stale: boolean;
   /** It took readers from an overtaken scan, so it finishes no matter what. */
   inherited: boolean;
+  handoffWhileRunning?: boolean;
   started: boolean;
   load: Load;
   promise: Promise<NavigationQueryIndex>;
@@ -88,12 +88,10 @@ class HandOff extends Error {}
  * reader that arrives meanwhile shares. A key has at most one scan running
  * and one queued, however many changes land.
  *
- * An overtaken scan finishes for its readers, with one saving: if it is
- * still before its SQLite projection and the follow-up already has readers,
- * it hands its readers to that follow-up and stops. The follow-up has to run
- * anyway, so this adds no scan and skips a projection nobody would keep. A
- * scan that received readers this way never hands them on, so a reader waits
- * for at most two scans.
+ * An overtaken scan finishes for its readers unless it reaches a checkpoint
+ * or is in a cancellable stage when a follow-up has readers. It then hands
+ * its readers to that follow-up and stops. A scan that receives readers this
+ * way never hands them on, so a reader waits for at most two scans.
  */
 export class NavigationIndexReadPool {
   private readonly slots = new Map<string, Slot>();
@@ -212,11 +210,12 @@ export class NavigationIndexReadPool {
     if (!owned.projection) this.physical.add(owned);
     const settle = owned.settle!;
     owned.settle = undefined;
-    const checkpoint = (): void => {
+    const checkpoint: NavigationIndexCheckpoint = (handoffWhileRunning) => {
       if (owned.stale && !owned.inherited && slot.next?.members.size) {
         listingDiagnostics.record(stage, "overtaken");
         throw new HandOff();
       }
+      if (handoffWhileRunning) owned.handoffWhileRunning = true;
     };
     const stage = owned.projection ? "viewer-index" : "index";
     const previous = () => {
@@ -327,6 +326,10 @@ export class NavigationIndexReadPool {
     display?.bind(owned.display.request);
     const member: Member = { pending: owned, display };
     owned.members.add(member);
+    if (owned === ownedSlot.next && current?.handoffWhileRunning && !current.inherited && !current.controller.signal.aborted) {
+      listingDiagnostics.record(stage, "overtaken");
+      current.controller.abort(new HandOff());
+    }
     this.readers += 1;
     return new Promise((resolve, reject) => {
       let settled = false;

@@ -496,7 +496,9 @@ export function navigationQueryShowsStacks(
   query: NavigationQueryRequest["query"],
   consumer?: NavigationQueryRequest["consumer"],
 ): boolean {
-  if (consumer === "mentions" || isThreadLinkNavigationQuery({ query, consumer })) return false;
+  // Search and the jump palette use these rows to locate a thread. Its
+  // destination reads stack membership through the navigation display path.
+  if (consumer === "search" || consumer === "mentions" || isThreadLinkNavigationQuery({ query, consumer })) return false;
   return query.kind === "lens" || query.kind === "directory" || query.kind === "children"
     || query.kind === "exact" || query.kind === "search" || query.kind === "star-map";
 }
@@ -720,9 +722,11 @@ async function readNavigationQueryIndex(
       const priority = params.callerReason === "selected-stack-detail"
         ? PR_METADATA_PRIORITY.selected
         : PR_METADATA_PRIORITY.background;
+      if (priority === PR_METADATA_PRIORITY.background) checkpoint("handoff-while-running");
       const { index: projected, prScope } = await projectNavigationIndexStacks(
         local, registry, sourceVersion, priority, signal, previous, params.stackDetailRef,
       );
+      signal.throwIfAborted();
       stackPrScope = prScope;
       if (prScope) stackPrScopes.set(projected, prScope);
       // Owner and viewer leases project the same native stacks, so either can
