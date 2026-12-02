@@ -13,19 +13,45 @@ function replaceOnce(file: string, source: string, expected: string, replacement
   return source.replace(expected, () => replacement);
 }
 
-/** Fresh process and module graph, real composition root; only UI and provider
- * boundaries are fixtures. This never launches Electron or an installed agent. */
-export async function buildOwnerFixture(directory: string, kind: "desktop" | "headless" = "headless", extraExports = "", transport: "in-process" | "stdio" = "in-process"): Promise<string> {
+/** Fresh process and module graph with fixture-owned UI and CLI boundaries. */
+export async function buildOwnerFixture(
+  directory: string,
+  kind: "desktop" | "headless" = "headless",
+  extraExports = "",
+  transport: "in-process" | "stdio" = "in-process",
+  forgeCommands: Partial<Record<"gh" | "glab", string>> = {},
+): Promise<string> {
   const main = path.resolve(import.meta.dirname, "../..");
   const fixture = path.join(main, "__tests__/fixtures/owner-conformance-codex-transport.ts");
   const packageRoot = path.resolve(main, "../../../../packages/pwragent");
+  const settings = path.join(main, "settings");
   fs.mkdirSync(path.join(directory, "src"), { recursive: true });
   fs.cpSync(path.join(packageRoot, "bin"), path.join(directory, "bin"), { recursive: true });
   for (const name of ["cli", "daemon", "client", "wire", "version", "sandbox-preflight"]) {
     fs.copyFileSync(path.join(packageRoot, `src/${name}.js`), path.join(directory, `src/${name}.js`));
   }
   fs.copyFileSync(path.join(packageRoot, "package.json"), path.join(directory, "package.json"));
-  const plugins: Plugin[] = [{ name: "owned-provider-and-ui", setup(builder) {
+  const plugins: Plugin[] = [{ name: "owner-fixture-boundaries", setup(builder) {
+    builder.onResolve({ filter: /^\.\/command-discovery$/ }, args => {
+      if (args.namespace !== "file" || path.dirname(args.importer) !== settings) return;
+      const cli = path.basename(args.importer, "-discovery.ts");
+      if (cli === "gh" || cli === "glab") return { path: cli, namespace: "owned-forge-discovery" };
+    });
+    builder.onLoad({ filter: /^(gh|glab)$/, namespace: "owned-forge-discovery" }, args => {
+      const command = args.path === "gh" ? forgeCommands.gh : forgeCommands.glab;
+      const fixedCandidates = command ? [{ command: path.resolve(directory, command), source: "config" }] : [];
+      // Keep version and auth probes for explicit test fakes. Ambient PATH,
+      // profile preferences, environment overrides and absolute fallback
+      // paths must never supply the executable for automatic discovery.
+      return { contents: `
+        import { discoverCommands as discover } from "./command-discovery";
+        export { buildCommandDiscoveryCandidate } from "./command-discovery";
+        export const discoverCommands = options => discover({
+          ...options,
+          fixedCandidates: ${JSON.stringify(fixedCandidates)},
+          autoCandidates: [],
+        });`, loader: "js", resolveDir: settings };
+    });
     if (transport === "in-process") builder.onResolve({ filter: /(?:^|\/)stdio-transport$/ }, () => ({ path: "codex", namespace: "owned-provider" }));
     builder.onLoad({ filter: /.*/, namespace: "owned-provider" }, () => ({ contents: `
       import { appendFileSync, readFileSync } from "node:fs"; import path from "node:path";
