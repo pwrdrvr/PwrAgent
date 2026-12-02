@@ -4,6 +4,7 @@ import {
   type DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { ModelSettingsPicker, type ModelSettingsChoice } from "../composer/ModelSettingsPicker";
 import { helperModelRunningLabel } from "./HelperModelSettings";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
@@ -40,7 +41,7 @@ export function TaskMonitorModelSettings(props: {
   const backend = props.backends.find((candidate) => candidate.kind === props.backendId);
   const models = backend?.launchpadOptions?.models ?? [];
   const labelOf = (id: string): string =>
-    models.find((model) => model.id === id)?.label ?? id;
+    findModelOption(models, id)?.label ?? id;
   const current = props.choices[props.backendId];
   const savedModel = current?.source === "provider" ? current.model : undefined;
   const automaticModel = automaticProviderMonitorModel(models);
@@ -55,7 +56,7 @@ export function TaskMonitorModelSettings(props: {
   const leadingOptions: ModelSettingsChoice[] = [
     { value: AUTOMATIC_VALUE, label: automaticLabel },
     { value: HELPER_VALUE, label: helperRowLabel, description: "Runs on Codex." },
-    ...(savedModel && !models.some((model) => model.id === savedModel)
+    ...(savedModel && !findOfferedModelOption(models, savedModel)
       ? [{
           value: savedModel,
           // Only a catalog that was read can say a model is not offered.

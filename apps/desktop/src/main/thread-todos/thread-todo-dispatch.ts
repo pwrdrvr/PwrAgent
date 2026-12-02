@@ -12,6 +12,7 @@ import type {
 import { CODEX_SPEED_LABELS, codexSpeedSettings, selectedCodexSpeed } from "@pwragent/shared/codex-speed";
 import { threadTodoActionProject, threadTodoStartActionForRun } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   listCodexEnvironmentOptions,
   resolveCodexEnvironmentSelector,
@@ -52,7 +53,7 @@ export function resolveThreadTodoStartSpeed(params: {
     if (!fastAllowed) {
       throw new ThreadTodoError("invalid_arguments", "Fast mode is turned off in Settings → Models on this PwrAgent.");
     }
-    const model = params.catalog?.models?.find((entry) => entry.id === params.model);
+    const model = findModelOption(params.catalog?.models ?? [], params.model);
     const lacks = requested === "fast"
       ? model?.supportsFast === false
       : model !== undefined && !(model.serviceTiers ?? []).includes("ultrafast");

@@ -259,6 +259,11 @@ export type BackendModelOption = {
   /** Discovered serving capacity, separate from a provider's execution cap. */
   contextWindow?: number;
   current?: boolean;
+  /**
+   * Of a Claude model's paired `X[200k]` and `X[1m]` rows, the one the
+   * Default context window runs, which a saved bare `X` therefore selects.
+   */
+  defaultContextVariant?: boolean;
   /** Older or secondary catalog models shown in the Other Models submenu. */
   other?: boolean;
   defaultReasoningEffort?: string;

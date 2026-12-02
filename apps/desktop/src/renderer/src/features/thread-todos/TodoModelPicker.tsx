@@ -11,6 +11,7 @@ import {
   resolveThreadTodoModelSettings,
   sameThreadTodoModelSettings,
 } from "@pwragent/shared/contracts/thread-todos";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import {
   ModelSettingsPicker,
@@ -86,7 +87,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const providerEntries = useMemo(() => buildProviderPickerEntries(providers), [providers]);
   const backend = backends.find((entry) => entry.kind === selection.settings.backend);
   const models = backend?.launchpadOptions?.models ?? [];
-  const model = models.find((entry) => entry.id === selection.settings.model);
+  const model = findModelOption(models, selection.settings.model);
   const efforts = model?.supportsReasoning === false ? [] : model?.reasoningEfforts ?? backend?.launchpadOptions?.reasoningEfforts ?? [];
   const { stops, hasModelDefault } = splitEffortChoices(efforts);
   const recentRows = recents.filter((recent) => todoDispatchRecentResolves(recent, backends)).slice(0, 5);
@@ -94,7 +95,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
   const providerLabel = formatOwnerProviderLabel(selection.settings.backend, selection.settings.model, backends);
   const stopsFor = (settings: ThreadTodoModelSettings): string[] => {
     const summary = backends.find((entry) => entry.kind === settings.backend);
-    const entry = summary?.launchpadOptions?.models?.find((candidate) => candidate.id === settings.model);
+    const entry = findModelOption(summary?.launchpadOptions?.models ?? [], settings.model);
     return splitEffortChoices(entry?.supportsReasoning === false
       ? []
       : entry?.reasoningEfforts ?? summary?.launchpadOptions?.reasoningEfforts ?? []).stops;
@@ -106,7 +107,7 @@ export function TodoModelPicker(props: MachinePickerProps) {
     detail?: string,
   ): ModelSettingsQuickRow => {
     const summary = backends.find((entry) => entry.kind === settings.backend);
-    const entry = summary?.launchpadOptions?.models?.find((candidate) => candidate.id === settings.model);
+    const entry = findModelOption(summary?.launchpadOptions?.models ?? [], settings.model);
     return {
       key,
       provider: formatOwnerProviderLabel(settings.backend, settings.model, backends),

@@ -1542,7 +1542,7 @@ describe("Claude SDK backend", () => {
     const discoverModels = vi.fn(async ({ onRawCatalog, defaultContextWindow }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => {
       onRawCatalog?.([{ value: "claude-opus-5-5", displayName: "Opus 5.5", description: "Opus 5.5" }]);
       return [
-        { id: "claude-opus-5-5", label: "Opus 5.5", contextWindow: 200_000, current: defaultContextWindow === "standard" },
+        { id: "claude-opus-5-5[200k]", label: "Opus 5.5", contextWindow: 200_000, current: defaultContextWindow === "standard" },
         { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", contextWindow: 1_000_000, current: defaultContextWindow !== "standard" },
       ];
     });
@@ -1555,12 +1555,12 @@ describe("Claude SDK backend", () => {
     await backend.contextWindowChanged();
     // Changing Default context window updates the default marker locally with 0 extra probes.
     expect(discoverModels).toHaveBeenCalledTimes(1);
-    expect(backend.summary().launchpadOptions?.models?.filter((m) => m.current).map((m) => m.id)).toEqual(["claude-opus-5-5"]);
+    expect(backend.summary().launchpadOptions?.models?.filter((m) => m.current).map((m) => m.id)).toEqual(["claude-opus-5-5[200k]"]);
 
     // Standard model runs with CLAUDE_CODE_DISABLE_1M_CONTEXT=1; switching to
     // the 1M variant relaunches without it and sends the native wire ID.
     const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default", model: "claude-opus-5-5" });
-    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }], model: "claude-opus-5-5" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hi" }], model: "claude-opus-5-5[200k]" });
     await f.waitForTurn();
     expect(f.backendOptions.query.mock.calls[0][0].options?.env?.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
     expect(f.backendOptions.query.mock.calls[0][0].options?.model).toBe("claude-opus-5-5");
@@ -1851,7 +1851,7 @@ describe("Claude SDK backend", () => {
     const f = await fixture();
     let window: "1m" | "standard" = "1m";
     const discoverModels = vi.fn(async ({ defaultContextWindow }: Parameters<NonNullable<ClaudeBackendOptions["discoverModels"]>>[0]) => [
-      { id: "claude-opus-5-5", label: "Opus 5.5", current: defaultContextWindow === "standard" },
+      { id: "claude-opus-5-5[200k]", label: "Opus 5.5", current: defaultContextWindow === "standard" },
       { id: "claude-opus-5-5[1m]", label: "Opus 5.5 1M", current: defaultContextWindow !== "standard" },
     ]);
     const backend = f.openBackend({
@@ -1869,7 +1869,7 @@ describe("Claude SDK backend", () => {
       expect(currentIds()).toEqual(["claude-opus-5-5[1m]"]);
       window = "standard";
       await backend.contextWindowChanged();
-      expect(currentIds()).toEqual(["claude-opus-5-5"]);
+      expect(currentIds()).toEqual(["claude-opus-5-5[200k]"]);
       await turn();
       // Verified gateway catalog is reused without extra discovery probes.
       expect(discoverModels).toHaveBeenCalledTimes(1);
@@ -1887,7 +1887,7 @@ describe("Claude SDK backend", () => {
       await failed;
     }
     await turn();
-    await vi.waitFor(() => expect(currentIds()).toEqual(["claude-opus-5-5"]));
+    await vi.waitFor(() => expect(currentIds()).toEqual(["claude-opus-5-5[200k]"]));
     expect(discoverModels).toHaveBeenCalledTimes(2);
   });
 

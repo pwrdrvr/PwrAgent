@@ -97,6 +97,18 @@ describe("findModelOption", () => {
     expect(findModelOption(options, "claude-opus-4-6[1M]")).toEqual({ id: "claude-opus-4-6" });
   });
 
+  it("selects the Default context window's row for a bare id saved before the explicit 200k row", () => {
+    const paired = [
+      { id: "claude-opus-5-5[200k]" },
+      { id: "claude-opus-5-5[1m]", defaultContextVariant: true },
+    ];
+    expect(findModelOption(paired, "claude-opus-5-5")).toEqual(paired[1]);
+    expect(findModelOption(paired, "claude-opus-5-5[200k]")).toEqual(paired[0]);
+    const standardDefault = [{ id: "opus[200k]", defaultContextVariant: true }, { id: "opus[1m]" }];
+    expect(findModelOption(standardDefault, "opus")).toEqual(standardDefault[0]);
+    expect(findModelOption(standardDefault, "opus[1m]")).toEqual(standardDefault[1]);
+  });
+
   it("matches nothing for an unknown or missing id", () => {
     expect(findModelOption(options, "claude-haiku-4-5")).toBeUndefined();
     expect(findModelOption(options, undefined)).toBeUndefined();

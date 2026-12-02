@@ -25,6 +25,7 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
   applyActionCapabilityLimits,
   type MessagingBindingRecord,
@@ -384,9 +385,7 @@ export function resolveEffectiveTodoStartConfig(params: {
     ? selectedCodexSpeed(todo.dispatchDefaults.threadSpeed)
     : undefined;
   const rawSpeed = draft?.speed ?? (backend === "codex" ? inheritedSpeed : undefined);
-  const modelOption = destinationBackendSummary?.launchpadOptions?.models?.find(
-    (candidate) => candidate.id === model,
-  );
+  const modelOption = findModelOption(destinationBackendSummary?.launchpadOptions?.models ?? [], model);
   const allowedSpeeds: CodexSpeed[] = backend === "codex"
     ? codexSpeedOptions(
         modelOption,
@@ -504,9 +503,7 @@ export function buildTodoNavigatorIntent(params: {
       })
     : undefined;
   const modelOption = startConfig
-    ? params.destinationBackendSummary?.launchpadOptions?.models?.find(
-        (candidate) => candidate.id === startConfig.model,
-      )
+    ? findModelOption(params.destinationBackendSummary?.launchpadOptions?.models ?? [], startConfig.model)
     : undefined;
   const reasoningEfforts = startConfig
     ? reasoningEffortsForModel(

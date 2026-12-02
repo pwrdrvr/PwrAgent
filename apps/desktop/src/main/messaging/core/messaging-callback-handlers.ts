@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { permissionForActionId } from "@pwragent/shared/contracts/rbac";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingCallbackHandleRecord, MessagingBrowseSessionRecord, MessagingDefaultAgentAssignmentRecord, MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingInboundTextEvent, MessagingManagedConversationActionResult, MessagingPendingIntentRecord, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { defaultAgentBackendSupport } from "./messaging-default-agent.js";
 import { buildConfirmationIntent, buildErrorIntent } from "./messaging-renderer.js";
@@ -1109,7 +1110,7 @@ export class MessagingCallbackHandlers {
         backend,
       );
       const models = backend.launchpadOptions?.models ?? [];
-      const model = models.find((option) => option.id === options.model);
+      const model = findModelOption(models, options.model);
       const speedPatch = codexSpeedSettings(nextCodexSpeed(
         codexSpeedOptions(model, backend.codexFastAllowed !== false, backend.launchpadOptions?.supportsFastMode),
         options,
@@ -1265,7 +1266,7 @@ export class MessagingCallbackHandlers {
       const backend = nextSession.backend ?? navigation.launchpadDefaults.backend;
       const summary = await this.context.host().getBackendSummary(backend);
       const models = summary?.launchpadOptions?.models ?? [];
-      const modelOption = models.find((candidate) => candidate.id === model);
+      const modelOption = findOfferedModelOption(models, model);
       if (summary && !modelOption) {
         await this.context.host().deliverInvalidBrowseSelection(event);
         return;

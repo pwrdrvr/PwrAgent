@@ -21,7 +21,7 @@ import {
   isAcpBackendId,
   navigationLaunchpadProviderKey,
 } from "@pwragent/shared/contracts/navigation";
-import { modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
+import { findOfferedModelOption, modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
 import {
   DEFAULT_REASONING_EFFORT,
   defaultModelOption,
@@ -786,7 +786,7 @@ export function resolveModelSettingsFromOptions(
   if (
     (backend === "claude" || isAcpBackendId(backend))
     && settings.model
-    && !models.some((model) => model.id === settings.model)
+    && !findOfferedModelOption(models, settings.model)
   ) {
     // A saved explicit model can outlive this process's catalog or belong to
     // the user's CLI configuration. Never silently replace an existing
@@ -805,9 +805,8 @@ export function resolveModelSettingsFromOptions(
       fastMode: undefined,
     };
   }
-  const selectedModel =
-    models.find((model) => model.id === settings.model) ??
-    defaultModelOption(backend, { ...options, models });
+  const namedModel = findOfferedModelOption(models, settings.model);
+  const selectedModel = namedModel ?? defaultModelOption(backend, { ...options, models });
   const supportsReasoning = Boolean(selectedModel?.supportsReasoning);
   const rememberedReasoningEffort = selectedModel
     ? settings.reasoningEffortsByModel?.[selectedModel.id] ??
@@ -831,7 +830,8 @@ export function resolveModelSettingsFromOptions(
       settings.fastMode === false);
 
   return {
-    model: selectedModel?.id,
+    // A bare Claude id keeps running the Default context window.
+    model: namedModel ? settings.model : selectedModel?.id,
     reasoningEffort,
     serviceTier: resolveCodexFastModeServiceTier({
       backend,

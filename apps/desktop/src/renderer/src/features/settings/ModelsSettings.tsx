@@ -91,6 +91,7 @@ import type {
   ProviderAutomationGlobalDefaultMode,
   ProviderAutomationPolicyTable,
 } from "@pwragent/shared/provider-automation-policy";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import {
   AgentDispatchDefaultsSettings,
   ProviderAutomationPolicySettings,
@@ -1395,8 +1396,7 @@ function ProviderDefaultsStrip(props: {
     : undefined;
   const model = providerDefaults?.model;
   const modelLabel = model
-    ? backend?.launchpadOptions?.models?.find((option) => option.id === model)
-      ?.label ?? model
+    ? findModelOption(backend?.launchpadOptions?.models ?? [], model)?.label ?? model
     : "Catalog default model";
   const effort = model
     ? providerDefaults?.reasoningEffortsByModel?.[model]
@@ -2045,7 +2045,7 @@ function ProviderModelDefaultField(props: {
     useSettingsFieldPending();
   const models = props.backend.launchpadOptions?.models ?? [];
   const selectedModel = props.defaults?.model ?? "";
-  const modelOption = models.find((model) => model.id === selectedModel);
+  const modelOption = findOfferedModelOption(models, selectedModel);
   const reasoningOptions = reasoningOptionsFor(
     modelOption,
     props.backend.launchpadOptions?.reasoningEfforts,

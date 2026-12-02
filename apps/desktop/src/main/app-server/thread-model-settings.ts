@@ -16,6 +16,7 @@ import {
   type DesktopProviderModelDefaults,
   type DesktopProviderThreadModelMigration,
 } from "@pwragent/shared/contracts/settings";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { findAcpModelConfigOption, findAcpThoughtLevelConfigOption, type AcpBackendAdapter } from "./acp-backend-adapter";
 import type { BackendClient, ModelSettings } from "./backend-registry-types";
@@ -427,7 +428,7 @@ export class ThreadModelSettings {
     const catalogModels = catalogOptions?.models ?? [];
     if (
       catalogModels.length > 0
-      && !catalogModels.some((candidate) => candidate.id === migration.model)
+      && !findOfferedModelOption(catalogModels, migration.model)
     ) {
       return {
         backend: params.backend,

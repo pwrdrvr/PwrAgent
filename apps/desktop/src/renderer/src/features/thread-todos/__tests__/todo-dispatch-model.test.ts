@@ -5,7 +5,14 @@ import {
   type ThreadTodoAction,
 } from "@pwragent/shared/contracts/thread-todos";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
-import { fitTodoDispatchSettings, formatTodoDispatchSettings, todoDispatchMachines, todoDispatchSpeed } from "../todo-dispatch-model";
+import {
+  customTodoDispatchSettings,
+  fitTodoDispatchSettings,
+  formatTodoDispatchSettings,
+  todoDispatchMachines,
+  todoDispatchRecentResolves,
+  todoDispatchSpeed,
+} from "../todo-dispatch-model";
 
 const thread = { backend: "claude" as const, model: "opus", reasoningEffort: "high" };
 const lastDispatch = { backend: "codex" as const, model: "sol", reasoningEffort: "high" };
@@ -143,5 +150,34 @@ describe("formatTodoDispatchSettings with Codex model providers", () => {
       .toBe("MathOS · gpt-oss-120b");
     expect(formatTodoDispatchSettings({ backend: "codex", model: "sol" }, codexBackends))
       .toBe("OpenAI · GPT-6.1-Sol");
+  });
+});
+
+// A card saved before the catalog listed each Claude model as a 200k / 1M pair
+// names the bare id, which runs the Default context window.
+describe("a to-do card that names a bare Claude id", () => {
+  const paired = {
+    kind: "claude",
+    available: true,
+    capabilities: { createThread: true },
+    launchpadOptions: {
+      models: [
+        { id: "opus[200k]", label: "Opus", supportsReasoning: true, reasoningEfforts: ["low", "high"] },
+        { id: "opus[1m]", label: "Opus (1M context)", supportsReasoning: true, reasoningEfforts: ["low", "high", "max"],
+          defaultContextVariant: true },
+      ],
+    },
+  } as unknown as BackendSummary;
+  const card = { backend: "claude" as const, model: "opus", reasoningEffort: "max" };
+
+  // Counterexample: the exact-id lookups refused the bare id, so the card's
+  // recent was dropped, its fit swapped the model and the label showed the id.
+  it("still runs on the Default-window row and keeps the id bare", () => {
+    expect(todoDispatchRecentResolves(card, [paired])).toBe(true);
+    expect(fitTodoDispatchSettings(card, [paired])).toEqual({ settings: card, fit: "kept" });
+    expect(fitTodoDispatchSettings({ ...card, reasoningEffort: "xhigh" }, [paired]))
+      .toEqual({ settings: { ...card, reasoningEffort: "high" }, fit: "effort" });
+    expect(customTodoDispatchSettings(paired, "opus", "max")).toEqual(card);
+    expect(formatTodoDispatchSettings(card, [paired])).toBe("Claude · Opus (1M context) · max");
   });
 });

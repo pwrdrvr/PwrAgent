@@ -21,6 +21,7 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { findModelOption } from "@pwragent/shared/model-context-variant";
 import type { MessagingBindingRecord, MessagingInboundCallbackEvent, MessagingInboundEvent, MessagingInboundTextEvent, MessagingJsonValue, MessagingPendingIntentRecord, MessagingReviewIntent, MessagingSurfaceAction, MessagingSurfaceRef } from "@pwragent/messaging-interface";
 import { applyActionCapabilityLimits } from "@pwragent/messaging-interface";
 import { buildConfirmationIntent, buildErrorIntent, buildReviewStartConfirmationIntent, messagingReviewStartTarget } from "./messaging-renderer.js";
@@ -176,9 +177,7 @@ export class MessagingReviewWorkflow {
     const reviewerModelId = params.reviewer?.model ?? inheritedSettings?.model;
     const reviewerEffort =
       params.reviewer?.reasoningEffort ?? inheritedSettings?.reasoningEffort;
-    const reviewerModelEntry = reviewerEntry?.models.find(
-      (model) => model.id === reviewerModelId,
-    );
+    const reviewerModelEntry = findModelOption(reviewerEntry?.models ?? [], reviewerModelId);
     const reviewerSummaryLabel = [
       reviewerEntry?.label ?? reviewerBackendKind,
       reviewerModelId ?? "provider default",
@@ -1004,8 +1003,7 @@ export class MessagingReviewWorkflow {
           (candidate) => candidate.backend === current.backend,
         );
         const efforts = model
-          ? entry?.models.find((candidate) => candidate.id === model)
-              ?.reasoningEfforts ?? []
+          ? findModelOption(entry?.models ?? [], model)?.reasoningEfforts ?? []
           : [];
         await this.updateReviewPendingIntent(pendingIntent, event, {
           phase: efforts.length > 0 ? "reviewer_effort" : "summary",

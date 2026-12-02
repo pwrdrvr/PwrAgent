@@ -1,6 +1,7 @@
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import { type BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { ClaudeContextWindowSetting } from "@pwragent/shared/contracts/settings";
+import { isOneMillionModelId, modelContextBaseId } from "@pwragent/shared/model-menu";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 
 const CLAUDE_TOKEN_GUIDE_URL = "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token";
@@ -98,13 +99,12 @@ export function ClaudeSettings(props: {
   );
 }
 
-const ONE_MILLION_SUFFIX = /\[1m\]$/i;
-
 /** "Opus 5.5, Sonnet 5.5, Haiku 5.5 and 9 older models" — the picker's own split. */
 export function claudeModelSummary(models: readonly { id: string; label?: string; other?: boolean }[]): string {
-  const baseIds = new Set(models.filter((model) => !ONE_MILLION_SUFFIX.test(model.id)).map((model) => model.id.toLowerCase()));
-  const deduped = models.filter((model) => !ONE_MILLION_SUFFIX.test(model.id)
-    || !baseIds.has(model.id.replace(ONE_MILLION_SUFFIX, "").toLowerCase()));
+  const baseIds = new Set(models.filter((model) => !isOneMillionModelId(model.id))
+    .map((model) => modelContextBaseId(model.id).toLowerCase()));
+  const deduped = models.filter((model) => !isOneMillionModelId(model.id)
+    || !baseIds.has(modelContextBaseId(model.id).toLowerCase()));
   const main = deduped.filter((model) => !model.other && model.id !== "default").map((model) => model.label ?? model.id);
   const older = deduped.filter((model) => model.other).length;
   const names = main.length > 0 ? main.join(", ") : `${deduped.length} models`;

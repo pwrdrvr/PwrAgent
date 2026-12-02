@@ -205,6 +205,7 @@ import {
 import { logUnpricedThreadUsageLine } from "./unpriced-usage-line-log";
 import { combinedDeliveryInput, splitCombinedDelivery } from "@pwragent/shared/combined-delivery";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 const TASK_MONITOR_WAKE_ENTRY_PREFIX = "task-monitor:wake:";
@@ -3700,7 +3701,7 @@ export class SubAgentMonitorService {
     // may ask for a Codex model it read about.
     const offered = (id: string | undefined): string | undefined =>
       id && (models.length > 0
-        ? models.some((candidate) => candidate.id === id)
+        ? findOfferedModelOption(models, id) !== undefined
         : /(?:^|[^a-z])(?:claude|haiku|sonnet|opus)(?:$|[^a-z])/iu.test(id))
         ? id
         : undefined;
@@ -3713,7 +3714,7 @@ export class SubAgentMonitorService {
       ?? requestedModel
       ?? automaticProviderMonitorModel(models)
       ?? "haiku";
-    const entry = models.find((candidate) => candidate.id === model);
+    const entry = findOfferedModelOption(models, model);
     const requestedEffort = (chosenModel ? params.choice?.reasoningEffort : undefined)
       ?? (params.preferredReasoningEffort
         && isLightweightMonitorReasoningEffort(params.preferredReasoningEffort)

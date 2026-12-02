@@ -16,6 +16,7 @@ import {
   OPENAI_DECISIONS_MODEL,
   OPENAI_DECISIONS_RATES_MICROS_PER_MILLION,
 } from "@pwragent/shared/openai-decisions";
+import { findModelOption, findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { useRef, useState, type ReactNode } from "react";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -72,7 +73,7 @@ function Line(props: { warn?: boolean; children: ReactNode }) {
 }
 
 function modelLabel(id: string, models: readonly { id: string; label?: string }[]): string {
-  return models.find((model) => model.id === id)?.label ?? id;
+  return findModelOption(models, id)?.label ?? id;
 }
 
 function openAIInputRate(): string {
@@ -181,7 +182,7 @@ function CaptureOriginRow(props: {
   const saved = state.saved;
   const backendSummary = props.backends.find((backend) => backend.kind === state.backend);
   const models = state.models;
-  const efforts = (models.find((model) => model.id === state.model)?.reasoningEfforts
+  const efforts = (findOfferedModelOption(models, state.model)?.reasoningEfforts
     ?? backendSummary?.launchpadOptions?.reasoningEfforts) ?? [];
   const runnerLabel = captureRunnerLabel(state.backend, props.backends);
   const defaultEffort = resolveHelperModel({
@@ -199,7 +200,7 @@ function CaptureOriginRow(props: {
     ? `Helper model (${modelLabel(helperDefaultName(props.helperModels, props.backends), models)})`
     : "Choose a model";
   const pillLabel = savedModel
-      ? models.length > 0 && !models.some((model) => model.id === savedModel)
+      ? models.length > 0 && !findOfferedModelOption(models, savedModel)
         ? `${savedModel} (not offered)`
         : modelLabel(savedModel, models)
       : inheritLabel;
@@ -253,7 +254,7 @@ function CaptureOriginRow(props: {
                   ? { description: "Uses the Helper model from AI Providers → Helpers." }
                   : { description: "No model chosen yet." }),
               },
-              ...(savedModel && !models.some((model) => model.id === savedModel)
+              ...(savedModel && !findOfferedModelOption(models, savedModel)
                 ? [{ value: savedModel, label: `${savedModel} (not offered)` }]
                 : []),
             ],

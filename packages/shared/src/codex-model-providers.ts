@@ -19,6 +19,7 @@ import type { ThreadPricingSnapshot, ThreadUsageLineRecord } from "./token-usage
 import { estimateTokenUsageCost } from "./token-usage-pricing";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
 import { isValidApiKeyId } from "./api-keys";
+import { findOfferedModelOption } from "./model-context-variant";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -639,7 +640,8 @@ function normalizeModelReference(value: string): string {
 
 /**
  * Resolve a model an Agent or person named to one option id. The exact id
- * always wins. Otherwise a name such as `Refuseless / GLM-5.3 abliterated`
+ * always wins, and a bare Claude id stays itself when it names a 200k / 1M
+ * pair. Otherwise a name such as `Refuseless / GLM-5.3 abliterated`
  * matches when it equals one option's provider plus model, or its model
  * alone, compared without case, spaces or punctuation. A name that fits
  * several options matches none.
@@ -652,6 +654,9 @@ export function resolveModelOptionReference<T extends {
 }>(options: readonly T[], reference: string): { id?: string; candidates: T[] } {
   const exact = options.find((option) => option.id === reference);
   if (exact) return { id: exact.id, candidates: [exact] };
+  // A bare Claude id names its 200k / 1M pair and runs the Default window.
+  const offered = findOfferedModelOption(options, reference);
+  if (offered) return { id: reference, candidates: [offered] };
   const wanted = normalizeModelReference(reference);
   if (!wanted) return { candidates: [] };
   const matches = options.filter((option) => {

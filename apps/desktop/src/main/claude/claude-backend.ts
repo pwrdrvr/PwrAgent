@@ -829,7 +829,6 @@ export class ClaudeBackend {
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
   private models?: BackendModelOption[];
-  private pickerModelIds?: ReadonlySet<string>;
   private sdkCatalogResolutions?: ReadonlyMap<string, string | undefined>;
   private verifiedModelEpoch?: number;
   // Account-wide, so one thread's turn must never clear another's view. The
@@ -1162,7 +1161,6 @@ export class ClaudeBackend {
     claudeBackendLog.info("Claude sign-in changed; reading the model catalog again", { reason });
     this.launchEpoch += 1;
     this.models = undefined;
-    this.pickerModelIds = undefined;
     this.sdkCatalogResolutions = undefined;
     this.nextModelRefreshAt = 0;
     try {
@@ -1204,12 +1202,14 @@ export class ClaudeBackend {
 
   private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
     const model = params.model ?? session.thread.model;
-    const resolution = resolveClaudeWireModel(model, {
+    return claudeSessionConfig(params, session, this.resolveWireModel(model));
+  }
+
+  private resolveWireModel(model: string | undefined): ReturnType<typeof resolveClaudeWireModel> {
+    return resolveClaudeWireModel(model, {
       sdkCatalogResolutions: this.sdkCatalogResolutions,
-      pickerModelIds: this.pickerModelIds,
       defaultContextWindow: this.options.readContextWindow?.() ?? "1m",
     });
-    return claudeSessionConfig(params, session, resolution);
   }
 
   /** The environment every Claude Code launch outside a thread's turn uses. */
@@ -2221,7 +2221,6 @@ export class ClaudeBackend {
     const projected = applyClaudeDefaultContextWindow(models, this.options.readContextWindow?.() ?? "1m");
     const changed = JSON.stringify(this.models) !== JSON.stringify(projected);
     this.models = projected;
-    this.pickerModelIds = new Set(projected.flatMap((option) => [option.id, option.id.toLowerCase()]));
     if (changed) await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
   }
 
@@ -4267,9 +4266,13 @@ export class ClaudeBackend {
   async summarizeCapture(params: ClaudeExcerptRequest, cwd: string) {
     const { executable } = await this.requireInstallation();
     const startQuery = this.options.query ?? (await loadClaudeAgentSdk()).query;
-    const env = await this.launchEnvironment();
+    // A helper model chosen from the picker may carry PwrAgent's `[200k]`.
+    const resolution = this.resolveWireModel(params.model);
+    const env = await this.launchEnvironment({ contextWindow: resolution.contextWindow });
     this.options.assertOwnerAdmission?.();
-    return await runClaudeExcerptQuery(startQuery, params, claudeHarnessOptions(executable, env), cwd);
+    return await runClaudeExcerptQuery(
+      startQuery, { ...params, model: resolution.wireModel }, claudeHarnessOptions(executable, env), cwd,
+    );
   }
 
   private async runRewindQuery<T>(session: ClaudeSession, run: (control: Query) => Promise<T>): Promise<T> {

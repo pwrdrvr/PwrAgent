@@ -125,15 +125,21 @@ never calls the gateway itself.
   every 1M-capable model is discovered regardless of Settings → Claude →
   Default context window. For every 1M-capable model (both opt-in `[1m]`
   models like Opus 4.6 / Sonnet 4.6 and native-1M models like Opus 4.7+,
-  Fable 5+, and Sonnet 5+), PwrAgent exposes paired standard (`X`, 200k) and
-  1M (`X[1m]`, `… 1M`) catalog entries. In the desktop picker, each pair
-  renders on one line with inline `200k` and `1M` choices; messaging and agent
-  tools see both entries as distinct models. On a turn, `X[1m]` runs with 1M
-  enabled (sending `X` on the wire for native-1M models unless the SDK
-  advertised `X[1m]`), `X` runs with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (200k),
-  and `default` / unspecified models inherit the Default context window
-  setting. Switching a live thread between 200k and 1M relaunches the session
-  with `--resume` so the new environment takes effect.
+  Fable 5+, and Sonnet 5+), PwrAgent exposes paired standard (`X[200k]`,
+  200k) and 1M (`X[1m]`, `… 1M`) catalog entries; gateway catalogs kept in
+  SDK order get the same ids for every SDK `X` / `X[1m]` pair. In the desktop
+  picker, each pair renders on one line with inline `200k` and `1M` choices;
+  messaging and agent tools see both entries as distinct models. On a turn,
+  `X[1m]` runs with 1M enabled (sending `X` on the wire for native-1M models
+  unless the SDK advertised `X[1m]`), `X[200k]` sends `X` with
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (200k), and a bare `X`, `default`, or an
+  unspecified model inherits the Default context window setting. `[200k]` is
+  PwrAgent's suffix and never reaches Claude Code. A bare `X` is how every
+  thread saved before the paired entries existed names its model, so those
+  threads keep the window they ran; the picker shows a bare `X` on the pair
+  entry marked `defaultContextVariant`. Switching a live thread between 200k
+  and 1M relaunches the session with `--resume` so the new environment takes
+  effect.
 - A model discovery serves the sign-in it started under. A sign-in change
   starts a new discovery epoch and never reuses or publishes an older answer.
   Changing Default context window re-projects the already-verified catalog

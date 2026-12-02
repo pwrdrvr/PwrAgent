@@ -34,6 +34,7 @@ import {
   applyProviderAccessAcpOptionToRuntime,
   resolveProviderAccessControl,
 } from "@pwragent/shared/provider-access-mode";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 import { acpBackendDeclaresExecutionMode, buildMessagingAcpRuntimeModeSummary } from "./messaging-acp-runtime.js";
 import type { MessagingBackendBridge } from "./messaging-adapter";
 import { federationTargetForBinding, type MessagingDeliveryGuard } from "./messaging-backend-event-helpers";
@@ -226,7 +227,7 @@ export class MessagingThreadSettings {
       federationTargetForBinding(binding),
     );
     const models = summary?.launchpadOptions?.models ?? [];
-    const modelOption = models.find((candidate) => candidate.id === model);
+    const modelOption = findOfferedModelOption(models, model);
     if (summary && !modelOption) {
       await this.presentUnavailableModelPicker(binding, event, model, {
         targetSurface: event.sourceSurface,
@@ -494,7 +495,7 @@ export class MessagingThreadSettings {
     );
     const navigation = await this.context.readBoundThreadConfiguration(binding);
     const models = summary?.launchpadOptions?.models ?? [];
-    const modelOption = models.find((candidate) => candidate.id === model);
+    const modelOption = findOfferedModelOption(models, model);
     if (summary && !modelOption) {
       await this.context.bindingService.renderBindingStatus(binding, event);
       return;

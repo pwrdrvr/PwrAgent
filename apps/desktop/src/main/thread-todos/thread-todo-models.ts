@@ -1,5 +1,6 @@
 import type { BackendLaunchpadOptions, BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { modelOptionFor, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import { findOfferedModelOption } from "@pwragent/shared/model-context-variant";
 
 export type ThreadTodoModelResolution =
   | { ok: true; model?: string; reasoningEffort?: string }
@@ -44,7 +45,10 @@ export function resolveThreadTodoModel(
       };
     }
   }
-  const model = selected?.id;
+  // A bare Claude id names its pair's Default-window row; the card keeps the
+  // bare id so it runs whichever window the Default context window is.
+  const named = requested.model?.trim();
+  const model = selected && findOfferedModelOption(models, named) === selected ? named : selected?.id;
   if (!requested.reasoningEffort) {
     return { ok: true, ...(model ? { model } : {}) };
   }
@@ -81,7 +85,7 @@ function findModel(
 ): BackendModelOption | undefined {
   const needle = query.trim().toLowerCase();
   const loose = looseName(query);
-  return models.find((model) => model.id === query.trim())
+  return findOfferedModelOption(models, query.trim())
     ?? models.find((model) => model.id.toLowerCase() === needle)
     ?? models.find((model) => model.label?.toLowerCase() === needle)
     ?? models.find((model) =>
