@@ -1,3 +1,4 @@
+import { partialReviewText } from "../../shared/__tests__/fixtures/partial-review";
 import { describe, expect, it } from "vitest";
 import type { MessagingCapabilityProfile } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
@@ -64,6 +65,40 @@ describe("messaging artifact renderer", () => {
     expect(text).toContain("Code review completed");
     expect(text).toContain("- Correctness: patch is correct");
     expect(text.split(explanation)).toHaveLength(2);
+  });
+
+  it("delivers verified findings and damaged evidence with an inconclusive verdict", () => {
+    const intent = buildReviewArtifactIntent({
+      capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, createdAt: 1, id: "review",
+      review: { type: "review", id: "exit", review: partialReviewText(["First", "Broken", "Last"], 1) },
+    });
+    const part = intent.parts[0];
+    expect(part?.type).toBe("text");
+    if (part?.type !== "text") throw new Error("expected review text");
+    for (const text of ["Partial review", "Overall verdict inconclusive", "First", "Broken", "Invalid line location", "Last"]) {
+      expect(part.text).toContain(text);
+    }
+    expect(part.text).not.toContain("patch is correct");
+  });
+
+  it.each([false, true])("formats a valid JSON exit report as readable messaging output (structured output supplied: %s)", (supplied) => {
+    const output = { findings: [], overall_correctness: "patch is correct" as const, overall_explanation: "Checked the queue." };
+    const review = JSON.stringify(output);
+    const intent = buildReviewArtifactIntent({ capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, createdAt: 1, id: "report",
+      review: { type: "review", id: "exit", review, displayText: "Code review completed", ...(supplied ? { output } : {}) } });
+    expect(intent.parts[0]).toMatchObject({ type: "text", text: expect.stringContaining("Checked the queue.") });
+    expect(intent.parts[0]).not.toMatchObject({ text: expect.stringContaining('"findings"') });
+  });
+
+  it("delivers a failed review when the native artifact contains invalid JSON", () => {
+    const intent = buildReviewArtifactIntent({
+      capabilityProfile: PERMISSIVE_CAPABILITY_PROFILE, createdAt: 1000, id: "review",
+      review: { type: "review", id: "exit", review: '{"findings":[{"start":482 + 12000}]}',
+        displayText: "Code review completed" },
+    });
+    expect(intent.parts).toEqual([expect.objectContaining({
+      type: "text", text: expect.stringContaining("Review failed"),
+    })]);
   });
 
   it("adds a markdown attachment and bounded preview for long artifacts when upload is supported", () => {

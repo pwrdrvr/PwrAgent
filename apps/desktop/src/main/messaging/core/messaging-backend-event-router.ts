@@ -1,4 +1,5 @@
 import { correspondenceNotice } from "./messaging-thread-notifications";
+import { looksLikeReviewJson } from "@pwragent/shared/review-output";
 import { rememberBoundedMap } from "../../bounded-map";
 import {
   readCodexAsyncQuestionRepliesFromNotification,
@@ -329,7 +330,7 @@ export class MessagingBackendEventRouter {
       : reviewCompletionReady && pendingReviewArtifact
         ? {
             ...pendingReviewArtifact,
-            ...(pendingReviewAssistantText
+            ...(pendingReviewAssistantText && !looksLikeReviewJson(pendingReviewArtifact.review)
               ? { review: pendingReviewAssistantText }
               : {}),
           }
@@ -635,6 +636,7 @@ export class MessagingBackendEventRouter {
     const completedPlan = lifecycle && isTerminalTurnLifecycle(lifecycle)
       ? this.planArtifactsByTurnKey.get(artifactTurnKey(event.backend, threadId, lifecycle.turnId))
       : undefined;
+    const reviewArtifactToDeliver = completedReviewArtifact ? artifactFromReviewEntry(completedReviewArtifact) : undefined;
     for (const binding of bindings) {
       let activeTurn = this.context.host().getActiveTurn(binding);
       let turnStateChanged = false;
@@ -970,12 +972,12 @@ export class MessagingBackendEventRouter {
       }
 
       if (
-        completedReviewArtifact
+        completedReviewArtifact && reviewArtifactToDeliver
         && !automationTurnEvent
         && !suppressSourceResponse
       ) {
         await this.context.host().deliverArtifactForBinding({
-          artifact: artifactFromReviewEntry(completedReviewArtifact),
+          artifact: reviewArtifactToDeliver,
           binding,
           intentId: `artifact:review:${completedReviewArtifact.id}:${binding.id}`,
         });

@@ -35,6 +35,11 @@ export async function buildHeadless({ outputDirectory = path.join(desktop, "out/
       : 'const __pwragentModuleUrl = require("node:url").pathToFileURL(__filename).href;' },
     plugins: [...plugins, { name: "headless-host-dependencies", setup(builder) {
       builder.onResolve({ filter: /^electron(?:\/|$)/ }, () => { throw new Error("The headless runtime cannot import Electron."); });
+      // The UMD entry loads ./impl modules through a factory-supplied require.
+      // Bundle the package's ESM entry so its scanner imports resolve at build time.
+      builder.onResolve({ filter: /^jsonc-parser$/ }, (args) => ({
+        path: require.resolve("jsonc-parser/lib/esm/main.js", { paths: [args.resolveDir] }),
+      }));
       builder.onResolve({ filter: /^[^./]/ }, (args) => {
         if (args.kind === "entry-point" || path.isAbsolute(args.path) || path.win32.isAbsolute(args.path)
           || args.path.startsWith("node:") || args.path.startsWith("@pwragent/") || args.path.startsWith("@pwrdrvr/codex-app-server-protocol")) return;

@@ -1,5 +1,7 @@
 {
   "thread-dependency-held-report": {"commits": 1, "note": "Save one report received before admission; replaying the same note writes nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "thread-review-clipped-failure": {"commits": 1, "note": "Classify one clipped legacy failure followed by 99 duplicate replays.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "thread-review-partial-recovery": {"commits": 1, "note": "One legacy empty review recovered from its full artifact plus 99 replays. One repair per affected review.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "antigravity-quota-repeat-rejection": {"commits": 1, "note": "One later rejection persists new evidence. A stale clear commits nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "antigravity-catalog-reprobe": {"commits": 1, "note": "One catalog publication after overlapping drift signals. Session setup excluded.", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
   "antigravity-quota-reset": {"commits": 1, "note": "One commit clears two recovered pools. A repeated clear writes nothing.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

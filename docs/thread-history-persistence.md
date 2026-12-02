@@ -183,16 +183,17 @@ way.
 - **Excerpts only.** Each record keeps the review title, a summary, and each
   finding's title, body, priority, and code location, capped by
   `THREAD_REVIEW_TEXT_LIMITS` in
-  `apps/desktop/src/main/thread-reviews/thread-review-service.ts`: 300
+  `packages/shared/src/contracts/thread-reviews.ts`: 300
   characters per title, 1,000 for the summary, and 4,000 per finding body.
   No other transcript content is stored: no prompts, no surrounding
   messages, and no tool output.
 - **The transcript never renders from it.** The transcript's review card
-  draws every finding's text from the transcript entry. It reads only state
-  from the record: status, the resolution note, the actor, the evidence link,
-  and the time. The To-do card, the finding titles in the "Fix N findings"
-  reply, and the agent's `list_reviews` tool are the only consumers of the
-  stored text.
+  draws every finding's text from the transcript entry. It compares the
+  stored excerpts and available location to identify the finding. A unique
+  match supplies the ID for actions and the stored resolution details.
+  Ambiguous rows display their transcript text without item controls.
+  The To-do card, the "Fix N findings" reply, and `list_reviews` can display
+  the stored excerpts.
 
 Extend this exception only by updating this section. Any other table that
 stores history text needs its own documented exception.

@@ -4,7 +4,7 @@ import type {
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReviewIdentity } from "@pwragent/shared/contracts/thread-reviews";
-import { normalizeReviewOutputRecord } from "../../shared/review-command";
+import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 
 /** Only final review artifacts are persisted; deltas and started items are ignored. */
 export function completedThreadReview(event: AgentEvent): {
@@ -29,9 +29,8 @@ export function completedThreadReview(event: AgentEvent): {
     entry: {
       type: "review",
       id: item.id,
-      review: typeof item.review === "string" ? item.review : typeof item.text === "string" ? item.text : "",
+      ...reviewFieldsFromItem(item, typeof item.review === "string" ? item.review : typeof item.text === "string" ? item.text : ""),
       createdAt,
-      output: normalizeReviewOutputRecord(data?.reviewOutput ?? data?.review_output ?? item.reviewOutput ?? item.review_output),
       context: data?.context as AppServerThreadReviewEntry["context"],
     },
   };

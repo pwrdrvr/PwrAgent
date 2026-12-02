@@ -10,5 +10,8 @@
   "scripts": {
     "typecheck": "node ../../scripts/typecheck.mjs --package"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  }
 }
