@@ -122,7 +122,7 @@
 }
 
 .factory-icon-button:hover:not(:disabled) {
-  background: var(--bg-panel-hover);
+  background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
@@ -1564,7 +1564,7 @@
   height: 26px;
   padding: 0 10px;
   border: 1px solid var(--border-subtle);
-  border-radius: 999px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;

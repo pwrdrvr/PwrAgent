@@ -850,7 +850,9 @@ function FactoryBoard(props: {
             onKeyDown={(event) => moveRowFocus(event, viewMode)}
           >
             <div className="factory-task-bar">
-              {project && api && taskTabs.length ? (
+              {/* An open task keeps Board even after its own tab goes away
+                  (a refresh can empty Prepare), or nothing leads back. */}
+              {project && api && (taskTabs.length || task) ? (
                 <div className="factory-view-switch" role="group" aria-label="Project view">
                   <button
                     type="button"

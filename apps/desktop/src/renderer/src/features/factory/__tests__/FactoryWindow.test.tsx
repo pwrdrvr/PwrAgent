@@ -1523,6 +1523,28 @@ it("skips drafts, merge-queued, snoozed, and active-agent PRs on Select eligible
   expect(screen.getByRole("button", { name: "Retry 1 failed" })).toBeVisible();
 });
 
+it("keeps Board reachable from a task view whose own tab has gone away", async () => {
+  // Prepare is the only task tab here: no to-dos API and no launchpad.
+  let inventory = list(1);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async () => inventory),
+    submitThreadReply: vi.fn(async () => ({ queueStatus: "started" })),
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(screen.getByRole("button", { name: "Prepare" }));
+  expect(screen.queryByRole("group", { name: "Board view" })).toBeNull();
+  // The only open pull request merges, which takes the Prepare tab with it.
+  inventory = list(0);
+  await click(screen.getByRole("button", { name: "Refresh pull requests" }));
+  expect(screen.queryByRole("button", { name: "Prepare" })).toBeNull();
+  await click(screen.getByRole("button", { name: "Board" }));
+  expect(screen.getByRole("group", { name: "Board view" })).toBeVisible();
+  expect(screen.getByText("No open pull requests")).toBeVisible();
+});
+
 it("separates Ready for final merge from Decisions & blockers and requires inline confirmation before running merge", async () => {
   const runAction = vi.fn(async () => ({ todo: { id: "m1", result: "Squash-merged PR #7" } }));
   const resolveTodo = vi.fn(async () => ({ todo: { id: "b1", status: "done" } }));
