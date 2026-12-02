@@ -847,7 +847,10 @@ async function replayScenario(scenario: Scenario): Promise<void> {
           break;
         }
         case "compactOrRewind": {
-          loadedHistoryActive = false;
+          // Compaction keeps the loaded history; a rewind discards it.
+          if (op.method === "thread/rewound") {
+            loadedHistoryActive = false;
+          }
           emitBoth(
             op.method === "thread/compacted"
               ? {

@@ -2345,7 +2345,7 @@ describe("useThreadSessionState", () => {
     ]);
   });
 
-  it("drops retained review indexes when compaction resets loaded history", async () => {
+  it("drops retained review indexes when a rewind resets loaded history", async () => {
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
       | undefined;
@@ -2354,7 +2354,7 @@ describe("useThreadSessionState", () => {
       .fn()
       .mockResolvedValueOnce(readThreadResponse({
         entries: [
-          messageEntry({ id: "before-compact", text: duplicateText, createdAt: 300 }),
+          messageEntry({ id: "before-rewind", text: duplicateText, createdAt: 300 }),
         ],
         hasPreviousPage: true,
         previousCursor: "older",
@@ -2367,9 +2367,12 @@ describe("useThreadSessionState", () => {
       }))
       .mockResolvedValue(readThreadResponse({
         entries: [
-          messageEntry({ id: "after-compact", text: duplicateText, createdAt: 500 }),
+          messageEntry({ id: "after-rewind", text: duplicateText, createdAt: 500 }),
         ],
-        hasPreviousPage: false,
+        // The rewound history still has an older page, so only the reset
+        // keeps the discarded page off screen.
+        hasPreviousPage: true,
+        previousCursor: "after-rewind",
       }));
     const desktopApi: DesktopApi = {
       onAgentEvent: (listener) => {
@@ -2400,8 +2403,8 @@ describe("useThreadSessionState", () => {
       agentEventHandler?.({
         backend: "codex",
         notification: {
-          method: "thread/compacted",
-          params: { threadId: "thread-1" },
+          method: "thread/rewound",
+          params: { threadId: "thread-1", targetPromptIndex: 0, updatedAt: 2_000 },
         },
       });
     });
@@ -2409,7 +2412,7 @@ describe("useThreadSessionState", () => {
 
     await waitFor(() => {
       expect(result.current.entries.map((entry) => entry.id)).toEqual([
-        "after-compact",
+        "after-rewind",
       ]);
     });
   });
@@ -3225,7 +3228,10 @@ describe("useThreadSessionState", () => {
       });
     });
 
+    // Compaction keeps the loaded history, so the live turn follows it.
     expect(transcriptLabels(result.current.entries)).toEqual([
+      "message:Older history",
+      "message:Recent history",
       "message:Auto-fix started",
     ]);
 
@@ -3236,6 +3242,7 @@ describe("useThreadSessionState", () => {
     });
     await waitFor(() => {
       expect(transcriptLabels(result.current.entries)).toEqual([
+        "message:Older history",
         "message:Recent history",
         "message:Auto-fix started",
         "message:Auto-fix finished",
@@ -6848,7 +6855,10 @@ describe("useThreadSessionState", () => {
     expect(result.current.transientMessages[49]?.text).toBe(
       "Ephemeral segment 51.",
     );
-    expect(result.current.messages).toEqual([]);
+    // Compaction keeps the transcript; no transient segment joins it.
+    expect(
+      result.current.messages.map((message) => message.text)
+    ).toEqual(["The image flag is disabled."]);
     await flushReactUpdates();
   });
 
@@ -13301,7 +13311,7 @@ describe("useThreadSessionState", () => {
     ]);
   });
 
-  it("keeps non-focused compaction invalidations for cached threads", async () => {
+  it("keeps non-focused rewind invalidations for cached threads", async () => {
     const agentEventListeners = new Set<
       Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
     >();
@@ -13376,10 +13386,11 @@ describe("useThreadSessionState", () => {
         listener({
           backend: "codex",
           notification: {
-            method: "thread/compacted",
+            method: "thread/rewound",
             params: {
               threadId: "thread-2",
-              itemId: "compact-item-2",
+              targetPromptIndex: 0,
+              updatedAt: 1_000,
             },
           },
         });

@@ -742,3 +742,40 @@ The worker went `idle` with its `turn/completed`.
 PwrAgent's sub-agent activity line uses the worker's latest started step and
 clears it when the worker's turn ends or it goes idle. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/codex-subagent-activity/frames.jsonl`.
+
+### Compaction and history
+
+The December 2, 2026 macOS captures asked whether compaction changes the
+history a client reads back. The Codex captures used Codex CLI 0.173.0, an
+isolated Codex home and a disposable cwd. The first ran three turns, sent
+`thread/compact/start`, ran one more turn, then resumed the thread in a fresh
+process. The second ran one long tool-heavy turn until Codex compacted on its
+own, then resumed in a fresh process. A `thread/read` and `thread/turns/list`
+followed each step.
+
+- Every read after compaction began with the earlier read's turns and items,
+  with the same ids in the same order. This held for the manual and the
+  automatic compaction, and after the fresh-process resume.
+- Compaction added one `contextCompaction` item (in its own turn when manual,
+  inside the running turn when automatic). The renderer shows it as the
+  "Compacted context" row, with id `context-compaction-<raw id>`.
+- Neither capture contained a `thread/compacted` notification. The live
+  `contextCompaction` item's `item/started` and `item/completed` were the only
+  signal.
+
+The Grok capture used Grok CLI 1.0.98 (ACP protocol version 1). It ran three
+prompts, sent `/compact` as a prompt, ran one more prompt, then loaded the
+session in a fresh process. Grok reported the compaction only as
+`_x.ai/session_notification` with `auto_compact_completed`; it sent no
+standard compaction update, so PwrAgent emitted no `thread/compacted`. The
+`session/load` replay still carried all five user prompts in order. Kimi Code
+refused the capture account with 403. No captured CLI negotiated ACP v2, so
+`compaction_update`, the one ACP source of `thread/compacted`, has only been
+exercised by fakes; its normalizer appends a row and drops no entries.
+
+Compaction therefore limits what reaches the model without rewriting the
+thread, and `useThreadSessionState` resets the transcript only for
+`thread/rewound`. Raw captures (ignored):
+`apps/desktop/.local/protocol-captures/codex-compaction-history/` (manual
+compaction at the top level, automatic under `auto/`) and
+`apps/desktop/.local/protocol-captures/acp-compaction-history/grok/frames.jsonl`.
