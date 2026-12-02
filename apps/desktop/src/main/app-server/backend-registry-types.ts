@@ -1129,6 +1129,8 @@ export type RegistryThreadListParams = {
   limit?: number;
   maxPages?: number;
   skipArchivedMetadataRefresh?: boolean;
+  /** Use archived metadata already in memory and leave refresh scheduling to display readers. */
+  cacheOnlyArchivedMetadata?: boolean;
 };
 
 export type StartupProviderThreadRefresh = Readonly<{
@@ -1143,11 +1145,18 @@ export type McpGatewayConversationConsent = {
   approved: boolean;
 };
 
+export type ArchivedMetadataObservation = {
+  cleanupGeneration: number;
+  scheduledGeneration?: number;
+};
+
 export type ThreadListCacheState = {
   archived: boolean;
   backend?: AppServerBackendKind;
   /** Display readers can request a refresh separately when reusing this observation. */
   cacheOnlyArchivedMetadata?: boolean;
+  /** Settles at the active provider read, ahead of worker and overlay discovery. */
+  archivedMetadataObservation?: PromiseWithResolvers<ArchivedMetadataObservation | undefined>;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;
