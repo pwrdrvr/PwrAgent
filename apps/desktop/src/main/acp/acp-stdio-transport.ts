@@ -1,6 +1,6 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { ChildProcess, execFile, spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -22,6 +22,7 @@ import {
 } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
+import { customGitEnvironment } from "../git-runtime.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
@@ -80,6 +81,43 @@ export type AcpStdioJsonRpcTransportOptions = {
   /** Test seam for the packaged or development bundled-tools directory. */
   bundledToolsDirectory?: string;
 };
+
+/**
+ * Root of a Git distribution an app ships (a PwrDrvr Git build, packaged or
+ * downloaded, or a Dugite bundle) whose `bin` or `libexec/git-core` this PATH
+ * entry is. A PwrDrvr build carries `pwrgit-build.json`; a Dugite bundle is a
+ * `git` directory with its system config at `etc/gitconfig`. An installed
+ * Git's prefix, such as `/usr/local` for one built from source, is neither,
+ * and its `bin` holds the operator's other tools too.
+ */
+function relocatableGitRoot(entry: string): string | undefined {
+  const resolved = path.resolve(entry);
+  const root = path.basename(resolved) === "bin"
+    ? path.dirname(resolved)
+    : path.basename(resolved) === "git-core" && path.basename(path.dirname(resolved)) === "libexec"
+      ? path.dirname(path.dirname(resolved))
+      : undefined;
+  if (!root || !existsSync(path.join(root, "libexec", "git-core"))) return undefined;
+  return existsSync(path.join(root, "pwrgit-build.json"))
+    || (path.basename(root) === "git" && existsSync(path.join(root, "etc", "gitconfig")))
+    ? root
+    : undefined;
+}
+
+/**
+ * The operator's Git for agy's sandbox. `customGitEnvironment` drops this
+ * build's Git; an inherited PATH can also carry another build's, such as the
+ * installed app's when a dev build starts from its terminal, or a release
+ * under another PwrAgent root.
+ */
+function antigravityGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = customGitEnvironment(source, "git");
+  env.PATH = (env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => !relocatableGitRoot(entry))
+    .join(path.delimiter);
+  return env;
+}
 
 function appendExecutableSearchPaths(env: NodeJS.ProcessEnv, home: string | undefined): NodeJS.ProcessEnv {
   if (process.platform === "win32") {
@@ -508,7 +546,13 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     }
     this.assertOpen();
     const effectivePlatform = this.options.platform ?? process.platform;
-    let antigravityEnv = env;
+    // Auto mode runs agy's commands in a sandbox that inherits this
+    // environment but cannot read the PwrAgent root. A PwrAgent shell or dev
+    // profile hands down the bundled Git, whose generated system config lives
+    // there, so every sandboxed git command would fail and ask to leave the
+    // sandbox. agy uses the operator's Git; their own system config survives.
+    // Windows has no such sandbox, and the bundled Git may be its only Git.
+    let antigravityEnv = effectivePlatform === "win32" ? env : antigravityGitEnvironment(env);
     if (
       effectivePlatform !== "win32"
       && !this.options.isolatedLaunchDirectory
@@ -516,7 +560,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     ) {
       const configuredEnv = await prepareAntigravityTokenMiserHook(
         cwd,
-        env,
+        antigravityEnv,
         this.options.antigravityTokenMiserHook,
       );
       if (configuredEnv) {
