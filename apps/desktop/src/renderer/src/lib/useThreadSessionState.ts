@@ -5864,6 +5864,49 @@ function appendPendingAssistantMessage(
   ]);
 }
 
+const LIVE_COMPACTION_IN_PROGRESS_LABEL = "Summarizing conversation history";
+
+function readItemText(item: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = item?.[key];
+  return typeof value === "string" && value ? value : undefined;
+}
+
+/** Spellings match the Codex owner's `normalizeContextCompactionStatus`. */
+function liveCompactionStatus(
+  value: string | undefined,
+): NonNullable<AppServerThreadActivityEntry["status"]> {
+  const normalized = value?.trim().replace(/[-_\s]/g, "").toLowerCase();
+  if (normalized === "inprogress" || normalized === "running" || normalized === "started") {
+    return "in_progress";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "failed";
+  }
+  if (
+    normalized === "cancelled"
+    || normalized === "canceled"
+    || normalized === "interrupted"
+    || normalized === "aborted"
+  ) {
+    return "cancelled";
+  }
+  return "completed";
+}
+
+/** The detail text a compaction item carries itself, without a fallback. */
+function liveCompactionDetailText(
+  backend: string,
+  item: Record<string, unknown> | undefined,
+): string | undefined {
+  if (backend === "claude") {
+    return readItemText(item, "text");
+  }
+  return readItemText(item, "error")
+    ?? readItemText(item, "summary")
+    ?? readItemText(item, "message")
+    ?? readItemText(item, "text");
+}
+
 /**
  * Build the compaction row each owner's read returns for this live item, so
  * the row shows now and a later read replaces it by id:
@@ -5883,18 +5926,10 @@ function liveCompactionEntry(
   if (!itemId) {
     return undefined;
   }
-  const text = (key: string) =>
-    typeof item?.[key] === "string" && item[key] ? item[key] as string : undefined;
-  const itemStatus = text("status");
-  const status: NonNullable<AppServerThreadActivityEntry["status"]> =
-    itemStatus === "failed" || itemStatus === "cancelled" || itemStatus === "completed"
-      ? itemStatus
-      : itemStatus === "in_progress"
-        ? "in_progress"
-        : "completed";
+  const status = liveCompactionStatus(readItemText(item, "status"));
   const summary = backend === "claude"
     ? "Compacted context"
-    : text("title")
+    : readItemText(item, "title")
       ?? (status === "completed"
         ? "Compacted context"
         : status === "failed"
@@ -5902,13 +5937,13 @@ function liveCompactionEntry(
           : status === "cancelled"
             ? "Context compaction stopped"
             : "Compacting context");
-  const label = (backend === "claude" ? text("text") : text("error") ?? text("summary"))
+  const label = liveCompactionDetailText(backend, item)
     ?? (backend === "claude"
       ? "Compacted context"
       : status === "completed"
         ? "Older context was summarized"
         : status === "in_progress"
-          ? "Summarizing conversation history"
+          ? LIVE_COMPACTION_IN_PROGRESS_LABEL
           : summary);
   const id = backend === "codex" ? `context-compaction-${itemId}` : itemId;
   return {
@@ -6816,10 +6851,9 @@ function transitionTransientMessagesAtBoundary(
   current: ThreadSessionEntry,
   notification: AppServerNotification
 ): ThreadSessionEntry {
-  if (
-    notification.method === "thread/compacted"
-    || notification.method === "thread/rewound"
-  ) {
+  // A rewind discards the transcript these messages sat in. Compaction keeps
+  // it, so compaction only settles the current message, like a boundary.
+  if (notification.method === "thread/rewound") {
     if (
       !current.transientMessage &&
       current.settledTransientMessages.length === 0
@@ -9495,12 +9529,24 @@ export function useThreadSessionState(params: {
             if (compactionEntry
               && readEntry?.type === "activity"
               && readEntry.status !== compactionEntry.status) {
+              // Like the ACP normalizer, keep a summary the read already
+              // streamed when the item that ends compaction carries none.
+              const readDetail = readEntry.details[0];
+              const keepsReadLabel = !liveCompactionDetailText(event.backend, item)
+                && readDetail !== undefined
+                && readDetail.label !== LIVE_COMPACTION_IN_PROGRESS_LABEL;
               return {
                 ...current,
                 activeTurnId: current.activeTurnId ?? event.notification.params.turnId,
                 expectOwnUpdate: true,
                 interacted: true,
                 lastTouchedAt: nextLastTouchedAt,
+                // A failed or stopped compaction sends no `thread/compacted`
+                // to clear the status this item's start set.
+                pendingStatusText:
+                  current.activeTurnId || event.notification.params.turnId
+                    ? "Thinking"
+                    : undefined,
                 response: appendThreadEntries(
                   current.response,
                   { backend: event.backend, threadId: notificationThreadId },
@@ -9509,15 +9555,18 @@ export function useThreadSessionState(params: {
                     summary: compactionEntry.summary,
                     status: compactionEntry.status,
                     ...(compactionEntry.tone ? { tone: compactionEntry.tone } : {}),
-                    details: compactionEntry.details,
+                    details: keepsReadLabel
+                      ? [{ ...readDetail, status: compactionEntry.status }]
+                      : compactionEntry.details,
                   }],
                 ),
               };
             }
             if (compactionEntry && !readEntry) {
               const flushed = flushPendingAssistantToOptimistic(current);
-              const startedEntry = flushed.optimisticEntries.find((entry) => entry.id === compactionEntry.id);
-              const sequence = readRendererSequence(startedEntry) ?? flushed.nextLiveEntrySequence;
+              // A compaction's `item/started` only sets the status text, so
+              // its row first appears here.
+              const sequence = flushed.nextLiveEntrySequence;
               // A read issued before this row cannot carry it, so keep the row
               // after its turn ends until a read does.
               for (const detail of compactionEntry.details) {
@@ -9529,7 +9578,7 @@ export function useThreadSessionState(params: {
                 expectOwnUpdate: true,
                 interacted: true,
                 lastTouchedAt: nextLastTouchedAt,
-                nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+                nextLiveEntrySequence: sequence + 1,
                 optimisticEntries: mergeItems(flushed.optimisticEntries, [
                   withRendererSequence(compactionEntry, sequence),
                 ]),
