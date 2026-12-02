@@ -320,7 +320,7 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
         />
         <button
           ref={resetAllRef}
-          className="button button--secondary"
+          className="button button--secondary settings-section-controls__button"
           disabled={changedCount === 0}
           type="button"
           onClick={() => {
