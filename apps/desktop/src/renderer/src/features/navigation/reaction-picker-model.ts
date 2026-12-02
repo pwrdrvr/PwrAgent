@@ -565,6 +565,62 @@ export function computeReactionPickerPosition(
   return { top, left, side };
 }
 
+/**
+ * What prompted a placement pass while the picker is open.
+ *
+ * - `content`: the picker's own size may have changed (portal mount, category
+ *   switch, search, async catalog load). It never re-reads the anchor.
+ * - `viewport`: the window resized, so layout under the picker reflowed and
+ *   the pointer is not resting on the picker. It re-pins to the anchor.
+ */
+export type ReactionPickerPlacementTrigger = "content" | "viewport";
+
+export type ReactionPickerPlacementInput = {
+  trigger: ReactionPickerPlacementTrigger;
+  /** The anchor button's rect at the time of this pass. */
+  anchor: ReactionPickerAnchorRect;
+  picker: ReactionPickerSize;
+  viewport: ReactionPickerViewport;
+};
+
+export type ReactionPickerPlacementState = {
+  /** The anchor rect the open picker is pinned to. */
+  pinnedAnchor: ReactionPickerAnchorRect;
+  placement: ReactionPickerPlacement;
+};
+
+/**
+ * Places the open picker against the anchor rect it pinned when it opened.
+ *
+ * The sidebar row under the add-reaction button keeps changing while the
+ * picker is open: a chip line appears on a row above, Attention re-ranks,
+ * scroll anchoring shifts the list. The pointer is on the picker by then, so
+ * following the button would yank the picker out from under it. Only a
+ * window resize re-pins; content passes keep the pinned anchor and only
+ * account for the picker's own size.
+ */
+export function placeReactionPicker(
+  state: ReactionPickerPlacementState | undefined,
+  input: ReactionPickerPlacementInput,
+): ReactionPickerPlacementState {
+  const pinnedAnchor = state === undefined || input.trigger === "viewport"
+    ? input.anchor
+    : state.pinnedAnchor;
+  const next = computeReactionPickerPosition(
+    pinnedAnchor,
+    input.picker,
+    input.viewport,
+  );
+  const previous = state?.placement;
+  const placement = previous
+    && previous.top === next.top
+    && previous.left === next.left
+    && previous.side === next.side
+    ? previous
+    : next;
+  return { pinnedAnchor, placement };
+}
+
 export function moveReactionGridIndex(
   currentIndex: number,
   key: string,
