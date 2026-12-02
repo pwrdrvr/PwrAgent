@@ -563,6 +563,9 @@ export async function loadLocalNavigationQueryIndex(params: {
 }): Promise<NavigationQueryIndex> {
   params.signal?.throwIfAborted();
   const registry = params.registry ?? getDesktopBackendRegistry();
+  if (!params.refreshProviders && !params.requireVerifiedDirectories) {
+    registry.requestStartupNavigationArchiveMetadata?.(params.backend, params.callerReason);
+  }
   const overlayStore = getDesktopOverlayStore();
   const backend = params.backend ?? "all";
   const reads = params.requireVerifiedDirectories ? actionIndexReads : indexReads;
@@ -776,6 +779,7 @@ export async function loadSidebarNavigationQueryIndex(
   params.signal?.throwIfAborted();
   if (params.requireVerifiedDirectories || params.refreshProviders) return loadLocalNavigationQueryIndex(params);
   const registry = params.registry ?? getDesktopBackendRegistry();
+  registry.requestStartupNavigationArchiveMetadata?.(params.backend, params.callerReason);
   const backend = params.backend ?? "all";
   const overlay = getDesktopOverlayStore();
   const live = liveOwnerIndex(registry, backend, params.callerReason, overlay, !params.registry);
