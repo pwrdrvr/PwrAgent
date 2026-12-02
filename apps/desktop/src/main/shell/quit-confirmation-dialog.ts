@@ -538,13 +538,17 @@ export async function showQuitConfirmationDialog(
     const finish = (result: QuitConfirmationDialogResult): void => {
       if (settled) return;
       settled = true;
-      quitDialogLog.info("quit dialog resolved", {
-        result,
-        ...(shownAt !== undefined ? {
-          timeToShowMs: Math.round(shownAt - startedAt),
-          visibleMs: Math.round(performance.now() - shownAt),
-        } : { shown: false }),
-      });
+      try {
+        quitDialogLog.info("quit dialog resolved", {
+          result,
+          ...(shownAt !== undefined ? {
+            timeToShowMs: Math.round(shownAt - startedAt),
+            visibleMs: Math.round(performance.now() - shownAt),
+          } : { shown: false }),
+        });
+      } catch {
+        // A diagnostic failure must not strand a settled quit decision.
+      }
       if (hardCeiling) clearTimeout(hardCeiling);
       if (refreshTimer) clearInterval(refreshTimer);
       if (completionTimer) clearTimeout(completionTimer);

@@ -502,13 +502,16 @@ export class FederationGatewayWebSocketServer {
       perMessageDeflate: false,
     });
     this.httpServer.on("upgrade", (request, socket, head) => {
+      // These HTTP responses bypass ws. Release the socket after the write
+      // flushes, even when the remote end remains open.
+      const closeAfterFlush = () => socket.destroy();
       if (this.cloudflareDisabled(request)) {
-        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
       const proof = this.securityProbes.observe(request);
       if (proof) {
-        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`);
+        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
         return;
       }
       this.wsServer?.handleUpgrade(request, socket, head, (client) => {

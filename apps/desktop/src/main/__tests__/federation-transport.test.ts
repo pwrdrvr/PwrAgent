@@ -68,7 +68,7 @@ function requestGateway(
   });
 }
 
-it("waits for both server close callbacks before completing stop", async () => {
+it.each(["http", "websocket"])("waits for both server close callbacks when %s closes first", async (first) => {
   server = new FederationGatewayWebSocketServer({
     gatewayInstanceId: "gateway_one",
     gatewayPrivateKeyPem: gatewayKeyPair.privateKeyPem,
@@ -96,10 +96,13 @@ it("waits for both server close callbacks before completing stop", async () => {
     expect(client.terminate).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(500);
     expect(client.terminate).toHaveBeenCalledOnce();
-    finishWebSocketClose();
+    const [finishFirst, finishLast] = first === "http"
+      ? [finishHttpClose, finishWebSocketClose]
+      : [finishWebSocketClose, finishHttpClose];
+    finishFirst();
     await vi.advanceTimersByTimeAsync(0);
     expect(stopped).toBe(false);
-    finishHttpClose();
+    finishLast();
     await pending;
     expect(stopped).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
@@ -190,6 +193,17 @@ describe("federation transport", () => {
     const response = await requestGateway(port, headers);
     expect(response.status).toBe(403);
     expect(probe.observed()).toBe(false);
+    // Model the server-owned socket through its write completion. Both paths
+    // bypass ws, so the gateway must release it once the response is flushed.
+    const listener = (server as unknown as { httpServer: http.Server }).httpServer;
+    for (const upgradeHeaders of [headers, { "x-pwragent-security-probe": probe.id }]) {
+      const socket = { end: vi.fn(), destroy: vi.fn() };
+      listener.emit("upgrade", { headers: upgradeHeaders }, socket, Buffer.alloc(0));
+      expect(socket.destroy).not.toHaveBeenCalled();
+      const [, flushed] = socket.end.mock.calls[0];
+      flushed();
+      expect(socket.destroy).toHaveBeenCalledOnce();
+    }
     const rejected = new WebSocket(url, { headers });
     const status = await new Promise<number>((resolve, reject) => {
       rejected.on("unexpected-response", (_request, incoming) => { incoming.resume(); resolve(incoming.statusCode ?? 0); rejected.terminate(); });
