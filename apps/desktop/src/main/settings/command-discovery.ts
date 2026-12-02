@@ -11,6 +11,11 @@ const execFile = promisify(execFileCallback);
 // Own admitted probes here so every caller participates in application quit.
 let sharedProbeLifetime = new CommandDiscoveryLifetime();
 
+export function runSharedCommandDiscovery<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  const lifetime = sharedProbeLifetime;
+  return lifetime.run(() => operation(lifetime.signal), undefined);
+}
+
 export function closeSharedCommandDiscovery(): Promise<void> {
   return sharedProbeLifetime.close();
 }
@@ -247,12 +252,12 @@ export function buildCommandDiscoveryCandidate<Source extends string>(
   candidate: CommandDiscoveryInput<Source>,
   options: CommandCandidateOptions<Source>,
 ): Promise<CommandDiscoveryCandidate<Source> | undefined> {
-  return sharedProbeLifetime.run(() => probeCommandDiscoveryCandidate(candidate, {
+  return runSharedCommandDiscovery((signal) => probeCommandDiscoveryCandidate(candidate, {
     ...options,
     signal: options.signal
-      ? AbortSignal.any([options.signal, sharedProbeLifetime.signal])
-      : sharedProbeLifetime.signal,
-  }), undefined);
+      ? AbortSignal.any([options.signal, signal])
+      : signal,
+  }));
 }
 
 async function probeCommandDiscoveryCandidate<Source extends string>(

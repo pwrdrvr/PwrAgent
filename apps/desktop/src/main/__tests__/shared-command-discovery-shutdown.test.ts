@@ -18,6 +18,70 @@ function deferred() {
 }
 
 describe("shared command discovery shutdown", () => {
+  it.skipIf(process.platform === "win32").each([
+    { name: "force-kills a forge auth probe that ignores SIGTERM", ignoresSigterm: true, output: "auth probe ready" },
+    {
+      name: "discards valid partial forge hosts when shutting down",
+      ignoresSigterm: false,
+      output: "gitlab.example.test\n  Logged in to gitlab.example.test as fixture\n",
+    },
+  ])("$name", async ({ ignoresSigterm, output }) => {
+    const { closeSharedCommandDiscovery } = await import("../settings/command-discovery");
+    const root = await mkdtemp(path.join(os.tmpdir(), "shared-forge-probe-"));
+    roots.push(root);
+    const command = path.join(root, "fixture-glab");
+    await writeFile(command, `#!/usr/bin/env node
+${ignoresSigterm ? 'process.on("SIGTERM", () => {});' : ""}
+process.stdout.write(${JSON.stringify(output)});
+setInterval(() => {}, 60_000);
+`, { mode: 0o700 });
+    vi.doMock("../settings/glab-discovery", () => ({
+      discoverGlabCommands: async () => ({ selectedCommand: command }),
+    }));
+    const { discoverGlabHosts } = await import("../pr-status/forge-host-registry");
+    const ready = deferred();
+    let child: ChildProcess | undefined;
+    let childClosed = false;
+    let launches = 0;
+    const spawned = channel("child_process");
+    const onSpawn = (message: unknown) => {
+      const candidate = (message as { process?: unknown })?.process;
+      if (!(candidate instanceof ChildProcess)) return;
+      candidate.once("spawn", () => {
+        if (candidate.spawnfile !== command) return;
+        launches += 1;
+        child = candidate;
+        let stdout = "";
+        candidate.stdout!.on("data", (chunk) => {
+          stdout += String(chunk);
+          if (stdout.includes(output)) ready.resolve();
+        });
+        candidate.once("close", () => { childClosed = true; });
+      });
+    };
+    spawned.subscribe(onSpawn);
+    const running = discoverGlabHosts();
+    try {
+      await Promise.race([ready.promise, running.then(() => { throw new Error("Forge auth probe completed before readiness"); })]);
+      const kill = vi.spyOn(child!, "kill");
+      const closing = closeSharedCommandDiscovery();
+      // Check signal delivery before awaiting close so a broken stop still reaches cleanup.
+      if (ignoresSigterm) expect(kill).toHaveBeenCalledWith("SIGKILL");
+      await closing;
+      expect(childClosed).toBe(true);
+      if (ignoresSigterm) expect(child?.signalCode).toBe("SIGKILL");
+      expect(await running).toEqual({ state: "unavailable", hosts: [] });
+      expect(await discoverGlabHosts()).toEqual({ state: "unavailable", hosts: [] });
+      expect(launches).toBe(1);
+    } finally {
+      child?.kill("SIGKILL");
+      await running;
+      await closeSharedCommandDiscovery();
+      spawned.unsubscribe(onSpawn);
+      vi.doUnmock("../settings/glab-discovery");
+    }
+  });
+
   it("drains a real probe started outside Settings through actual child and stdio close", async () => {
     const { buildCommandDiscoveryCandidate, closeSharedCommandDiscovery } =
       await import("../settings/command-discovery");

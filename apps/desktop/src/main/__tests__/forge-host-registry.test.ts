@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import type { ForgeHostDiscoverySnapshot } from "@pwragent/shared/forge-hosts";
+import type { ForgeKind } from "@pwragent/shared/forge-product";
+import { describe, expect, it, vi } from "vitest";
 import {
   cleanGhAuthEnv,
   discoverGhHosts,
@@ -6,6 +8,103 @@ import {
   parseGhAllHostsStatus,
   parseGlabAllHostsStatus,
 } from "../pr-status/forge-host-registry";
+
+describe("forge host discovery refreshes", () => {
+  function snapshot(kind: ForgeKind, host: string): ForgeHostDiscoverySnapshot {
+    return { state: "ready", hosts: [{ kind, host, accounts: ["fixture"] }] };
+  }
+
+  function controlledDiscovery() {
+    const scans: PromiseWithResolvers<ForgeHostDiscoverySnapshot>[] = [];
+    const onHostsChanged = vi.fn();
+    const registry = new ForgeHostRegistry({
+      discover: () => {
+        const scan = Promise.withResolvers<ForgeHostDiscoverySnapshot>();
+        scans.push(scan);
+        return scan.promise;
+      },
+      onHostsChanged,
+    });
+    return { registry, scans, onHostsChanged };
+  }
+
+  it("shares concurrent rechecks for the same forge", async () => {
+    const { registry, scans } = controlledDiscovery();
+    const first = registry.discover("gitlab", { force: true });
+    const second = registry.discover("gitlab", { force: true });
+    const value = snapshot("gitlab", "forge.example.test");
+    scans.forEach((scan) => scan.resolve(value));
+    expect(await Promise.all([first, second])).toEqual([value, value]);
+    expect(scans).toHaveLength(1);
+  });
+
+  it("keeps the newer recheck when a background scan finishes last", async () => {
+    const { registry, scans } = controlledDiscovery();
+    const earlier = registry.discover("gitlab");
+    const recheck = registry.discover("gitlab", { force: true });
+    const fresh = snapshot("gitlab", "fresh.example.test");
+    scans[1]!.resolve(fresh);
+    expect(await recheck).toEqual(fresh);
+    scans[0]!.resolve(snapshot("gitlab", "stale.example.test"));
+    await earlier;
+    expect(await registry.discover("gitlab")).toEqual(fresh);
+    expect(registry.getDiscoveredHosts("gitlab")).toEqual(fresh.hosts);
+  });
+
+  it("ignores a background result while its superseding recheck is in flight", async () => {
+    const { registry, scans } = controlledDiscovery();
+    const earlier = registry.discover("github");
+    const recheck = registry.discover("github", { force: true });
+    const stale = snapshot("github", "stale.example.test");
+    const fresh = snapshot("github", "fresh.example.test");
+    scans[0]!.resolve(stale);
+    await earlier;
+    expect(registry.getDiscoveredHosts("github")).toEqual([]);
+    const reader = registry.discover("github");
+    scans[1]!.resolve(fresh);
+    expect(await Promise.all([reader, recheck])).toEqual([fresh, fresh]);
+    expect(scans).toHaveLength(2);
+  });
+
+  it("keeps a cleared cache empty when a superseded scan finishes", async () => {
+    const { registry, scans, onHostsChanged } = controlledDiscovery();
+    const earlier = registry.discover("gitlab");
+    registry.clear();
+    scans[0]!.resolve(snapshot("gitlab", "stale.example.test"));
+    await earlier;
+    expect(registry.getDiscoveredHosts("gitlab")).toEqual([]);
+    expect(onHostsChanged).not.toHaveBeenCalled();
+  });
+
+  it("publishes host changes only for the forge whose discovery changed", async () => {
+    const { registry, scans, onHostsChanged } = controlledDiscovery();
+    const github = snapshot("github", "github.example.test");
+    registry.setDiscoveredHosts("github", github.hosts);
+    onHostsChanged.mockClear();
+    const githubCheck = registry.discover("github", { force: true });
+    const gitlabCheck = registry.discover("gitlab");
+    scans[1]!.resolve(snapshot("gitlab", "gitlab.example.test"));
+    await gitlabCheck;
+    scans[0]!.resolve(github);
+    await githubCheck;
+    expect(onHostsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not visit cached GitHub hosts on a GitLab refresh", async () => {
+    let githubVisits = 0;
+    const registry = new ForgeHostRegistry({
+      discover: async () => snapshot("gitlab", "gitlab.example.test"),
+    });
+    registry.setDiscoveredHosts("github", [{
+      kind: "github",
+      get host() { githubVisits++; return "github.example.test"; },
+      accounts: ["fixture"],
+    }]);
+    githubVisits = 0;
+    await registry.discover("gitlab", { force: true });
+    expect(githubVisits).toBe(0);
+  });
+});
 
 describe("forge-host-registry discovery parsers and host classification", () => {
   it("parses github.com, *.ghe.com, and self-hosted GHE hosts from gh auth status --json hosts", () => {

@@ -18,8 +18,8 @@ export class CommandDiscoveryLifetime {
   }
 
   close(): Promise<void> {
-    // Cancel admission before taking the snapshot. Already-running probes
-    // finish gracefully; their promises include the child's stdio close.
+    // Cancel admission before taking the snapshot. Each active probe owns its
+    // child's stdio close, whether the probe drains normally or aborts.
     this.controller.abort();
     return this.closing ??= Promise.allSettled([...this.pending]).then(() => undefined);
   }
