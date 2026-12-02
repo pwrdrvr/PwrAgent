@@ -5,7 +5,7 @@ import { getMainLogger } from "../log.js";
 import { StateDb } from "./state-db.js";
 import {
   claimStorageMaintenance, compactStorage, createStorageArchiveGraceReader, eligibleStorageThreads, fenceStorageRetention,
-  observeStorageArchive, readStorageMaintenance, storageDetailSlices, storageProcessAlive, writeStorageMaintenance,
+  observeStorageArchive, planStorageCompaction, readStorageMaintenance, storageDetailSlices, storageProcessAlive, writeStorageMaintenance,
   type StorageThreadIdentity,
 } from "./storage-maintenance.js";
 import type { StorageMaintenanceStatus } from "../../shared/storage-maintenance.js";
@@ -135,15 +135,20 @@ async function run(request: Request): Promise<void> {
       await sleep();
     }
     state.cleanupExpired(Date.now(), 0);
-    const available = fs.statfsSync(request.dbPath);
-    const required = databaseBeforeBytes * 3;
-    if (available.bavail * available.bsize < required) {
-      send({ phase: "deferred", message: "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later." });
-      return;
+    const strategy = planStorageCompaction(db);
+    if (strategy === "legacy-rebuild") {
+      const available = fs.statfsSync(request.dbPath);
+      const required = databaseBeforeBytes * 3;
+      if (available.bavail * available.bsize < required) {
+        send({ phase: "deferred", message: "Cleanup finished, but there is not enough free disk space to compact safely. PwrAgent will try again later." });
+        return;
+      }
     }
-    send({ phase: "vacuum" });
-    await sleep();
-    const afterBytes = compactStorage(db) + rolloutAfterBytes;
+    if (strategy !== "skip") {
+      send({ phase: "vacuum" });
+      await sleep();
+    }
+    const afterBytes = await compactStorage(db, strategy) + rolloutAfterBytes;
     updateRecord({ completedAt: Date.now(), ownerPid: undefined });
     send({ phase: "complete", afterBytes });
   } finally {
