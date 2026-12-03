@@ -3238,6 +3238,8 @@ export type NavigationLaunchpadConfigResponse = {
 };
 
 export type NavigationSelectedDetailRequest = {
+  /** Federation viewers advertise that they can load retained action logs separately. */
+  supportsPagedEnvironmentActionRuns?: boolean;
   protocol: typeof NAVIGATION_QUERY_PROTOCOL_VERSION;
   /** Explicit hover-card demand. Reads only bounded, read-only display facts. */
   lookup?: "thread-link";

@@ -216,6 +216,16 @@ describe("NavigationDetailService", () => {
     return { service, detail, request };
   }
 
+  it("preserves inline output for legacy viewers and explains when an upgrade is required", async () => {
+    const run = { runId: "run", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1, status: "exited" as const, output: "done" };
+    const runtime = { executionTarget: "local" as const, actionRuns: [run] };
+    const { service, request } = await selectedWithSubAgents({ codexEnvironmentRuntime: runtime });
+    const legacy = { inlineEnvironmentActionRuns: true };
+    expect((await service.readSelectedDetail(request, legacy)).thread?.codexEnvironmentRuntime).toEqual(runtime);
+    runtime.actionRuns = Array.from({ length: 9 }, (_, i) => ({ ...run, runId: String(i), output: "x".repeat(32_000) }));
+    await expect(service.readSelectedDetail(request, legacy)).rejects.toThrow(/Upgrade.*viewer/i);
+  });
+
   it("keeps selection ready and returns every environment action run in bounded pages", async () => {
     const actionRuns = Array.from({ length: 7 }, (_, index) => ({
       runId: String(index), actionId: "dev", actionName: "Dev", command: "pnpm dev",

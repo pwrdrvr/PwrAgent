@@ -365,6 +365,52 @@ it("revalidates a canonical baseline without trusting event-patched configuratio
   unmount();
 });
 
+it("reuses live environment output across unchanged configuration while a history page is pending", async () => {
+  vi.stubGlobal("crypto", webcrypto);
+  const run = { runId: "1", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1, status: "started" as const };
+  const runs = [{ ...run, output: "live log" }];
+  const revision = createHash("sha256").update(JSON.stringify({ ref, name: "environmentActionRuns", values: runs })).digest("base64url");
+  const pending = deferred<NavigationSelectedDetailResponse>();
+  const initial = detail("config");
+  initial.thread!.codexEnvironmentRuntime = { executionTarget: "local", actionRuns: [run] };
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()
+    .mockResolvedValueOnce(initial).mockResolvedValueOnce({ ...initial, thread: undefined, unchanged: true, collections: [
+      { name: "turnFailureLog", count: 1, revision: "history" }, { name: "environmentActionRuns", count: 1, revision },
+    ] }).mockReturnValue(pending.promise);
+  let listener!: (event: AgentEvent) => void;
+  const api: DesktopApi = { getNavigationSelectedDetail: read, onAgentEvent: (callback) => { listener = callback; return () => {}; } };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  try {
+    await waitFor(() => expect(result.current.state?.readiness).toBe("ready"));
+    act(() => listener({ backend: ref.backend, notification: { method: "thread/codexEnvironment/updated",
+      params: { threadId: ref.threadId, codexEnvironmentRuntime: { executionTarget: "local", actionRuns: runs } } } }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    expect(result.current.state?.detail?.thread?.codexEnvironmentRuntime?.actionRuns).toEqual(runs);
+    await act(async () => pending.resolve({ ...initial, collectionPage: {
+      name: "turnFailureLog", revision: "history", complete: true, values: { turnFailureLog: [] },
+    } }));
+    await waitFor(() => expect(result.current.state?.collectionReadiness).toBe("ready"));
+    expect(read).toHaveBeenCalledTimes(3);
+  } finally { unmount(); vi.unstubAllGlobals(); }
+});
+
+it("loads action output even if an earlier history collection fails", async () => {
+  const initial = detail("config");
+  initial.thread!.codexEnvironmentRuntime = { executionTarget: "local" };
+  const runs = [{ runId: "1", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1, status: "exited" as const, output: "done" }];
+  initial.collections = [{ name: "turnFailureLog", count: 1, revision: "history" }, { name: "environmentActionRuns", count: 1, revision: "logs" }];
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>().mockResolvedValueOnce(initial)
+    .mockRejectedValueOnce(new Error("oversized failure record")).mockResolvedValueOnce({ ...initial, collectionPage: {
+      name: "environmentActionRuns", revision: "logs", complete: true, values: { environmentActionRuns: runs },
+    } });
+  const api: DesktopApi = { getNavigationSelectedDetail: read };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  await waitFor(() => expect(result.current.state?.collectionError).toContain("oversized failure record"));
+  expect(result.current.state?.readiness).toBe("ready");
+  expect(result.current.state?.detail?.thread?.codexEnvironmentRuntime?.actionRuns).toEqual(runs);
+  unmount();
+});
+
 it("uses a streamed remote collection when it matches the owner's content revision", async () => {
   vi.stubGlobal("crypto", webcrypto);
   let listener!: (event: AgentEvent) => void;

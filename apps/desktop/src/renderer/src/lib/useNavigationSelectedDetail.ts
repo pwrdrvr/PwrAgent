@@ -1,3 +1,4 @@
+import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FederationTarget, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import type {
@@ -116,8 +117,16 @@ export function useNavigationSelectedDetail(params: {
       // Never restore stale run status or output over fresh composer controls.
       const runsRevision = detail.collections?.find(({ name }) => name === "environmentActionRuns")?.revision;
       if (!runsRevision || collectionsRef.current.revisions.get("environmentActionRuns") !== runsRevision) {
-        delete collectionsRef.current.values.environmentActionRuns;
-        collectionsRef.current.revisions.delete("environmentActionRuns");
+        const runs = collectionsRef.current.values.environmentActionRuns;
+        const matches = runsRevision && runs && !collectionsRef.current.revisions.has("environmentActionRuns")
+          && await collectionRevision(detail.ref, "environmentActionRuns", runs) === runsRevision;
+        if (sequenceRef.current !== sequence) return;
+        if (matches) {
+          collectionsRef.current.revisions.set("environmentActionRuns", runsRevision);
+        } else {
+          delete collectionsRef.current.values.environmentActionRuns;
+          collectionsRef.current.revisions.delete("environmentActionRuns");
+        }
       }
       if (next.detail?.thread) next.detail = { ...next.detail, thread: hydrateSelectedCollections(next.detail.thread, collectionsRef.current.values) };
       pullRequestKeysRef.current = new Set(next.detail?.thread?.prs?.map(buildPullRequestStatusKey));
@@ -145,54 +154,59 @@ export function useNavigationSelectedDetail(params: {
         };
         publish({ collectionReadiness: "loading", collectionError: undefined });
         try {
+          let firstError: string | undefined;
           for (const manifest of pendingManifests) {
-            const cached = collectionsRef.current.values[manifest.name];
-            if (cached && await collectionRevision(detail.ref, manifest.name, cached) === manifest.revision) {
-              if (sequenceRef.current !== sequence) return;
-              collectionsRef.current.revisions.set(manifest.name, manifest.revision);
-              continue;
-            }
             if (sequenceRef.current !== sequence) return;
-            let pages = collectionPagesRef.current.get(manifest.name);
-            if (!pages || pages.revision !== manifest.revision) {
-              pages = { revision: manifest.revision, values: [], complete: !manifest.count };
-              collectionPagesRef.current.set(manifest.name, pages);
-            }
-            const retainedPages = pages;
-            while (!retainedPages.complete) {
-              // Collection revisions, not configuration invalidations, own
-              // these pages. Share in-flight work and retain completed pages.
-              if (!retainedPages.pending) {
-                const cursor = retainedPages.cursor;
-                retainedPages.pending = desktopApi.getNavigationSelectedDetail({ protocol: 2, ref: selectedRef,
-                  federationTarget: currentParams.federationTarget, collection: { name: manifest.name, cursor } }, token).then((response) => {
-                  const page = response.collectionPage;
-                  if (!page || page.name !== manifest.name || page.revision !== manifest.revision
-                    || page.complete === Boolean(page.nextCursor) || (cursor && cursor === page.nextCursor)) {
-                    throw new Error("Selected history collection changed while loading. Refresh this thread to reload its history metadata.");
-                  }
-                  const values = [...retainedPages.values, ...(page.values[manifest.name] ?? [])];
-                  if (new TextEncoder().encode(JSON.stringify({ ...collectionsRef.current.values, [manifest.name]: values })).byteLength > 8 * 1024 * 1024) {
-                    throw new Error("Selected history metadata exceeds its retained budget.");
-                  }
-                  retainedPages.values = values;
-                  retainedPages.cursor = page.nextCursor;
-                  retainedPages.complete = page.complete;
-                }).finally(() => { retainedPages.pending = undefined; });
+            try {
+              const cached = collectionsRef.current.values[manifest.name];
+              if (cached && await collectionRevision(detail.ref, manifest.name, cached) === manifest.revision) {
+                if (sequenceRef.current !== sequence) return;
+                collectionsRef.current.revisions.set(manifest.name, manifest.revision);
+                continue;
               }
-              await retainedPages.pending;
               if (sequenceRef.current !== sequence) return;
+              let pages = collectionPagesRef.current.get(manifest.name);
+              if (!pages || pages.revision !== manifest.revision) {
+                pages = { revision: manifest.revision, values: [], complete: !manifest.count };
+                collectionPagesRef.current.set(manifest.name, pages);
+              }
+              const retainedPages = pages;
+              while (!retainedPages.complete) {
+                // Collection revisions, not configuration invalidations, own
+                // these pages. Share in-flight work and retain completed pages.
+                if (!retainedPages.pending) {
+                  const cursor = retainedPages.cursor;
+                  retainedPages.pending = desktopApi.getNavigationSelectedDetail({ protocol: 2, ref: selectedRef,
+                    federationTarget: currentParams.federationTarget, collection: { name: manifest.name, cursor } }, token).then((response) => {
+                    const page = response.collectionPage;
+                    if (!page || page.name !== manifest.name || page.revision !== manifest.revision
+                      || page.complete === Boolean(page.nextCursor) || (cursor && cursor === page.nextCursor)) {
+                      throw new Error("Selected history collection changed while loading. Refresh this thread to reload its history metadata.");
+                    }
+                    const values = [...retainedPages.values, ...(page.values[manifest.name] ?? [])];
+                    if (new TextEncoder().encode(JSON.stringify({ ...collectionsRef.current.values, [manifest.name]: values })).byteLength > 8 * 1024 * 1024) {
+                      throw new Error("Selected history metadata exceeds its retained budget.");
+                    }
+                    retainedPages.values = values;
+                    retainedPages.cursor = page.nextCursor;
+                    retainedPages.complete = page.complete;
+                  }).finally(() => { retainedPages.pending = undefined; });
+                }
+                await retainedPages.pending;
+                if (sequenceRef.current !== sequence) return;
+              }
+              if (sequenceRef.current !== sequence) return;
+              collectionsRef.current.values = { ...collectionsRef.current.values, [manifest.name]: retainedPages.values };
+              collectionsRef.current.revisions.set(manifest.name, manifest.revision);
+              collectionPagesRef.current.delete(manifest.name);
+              const current = currentRef.current!;
+              publish({ detail: { ...current.detail!, thread: hydrateSelectedCollections(current.detail!.thread!, collectionsRef.current.values) } });
+            } catch (error) {
+              firstError ??= error instanceof Error ? error.message : String(error);
             }
-            if (sequenceRef.current !== sequence) return;
-            collectionsRef.current.values = { ...collectionsRef.current.values, [manifest.name]: retainedPages.values };
-            collectionsRef.current.revisions.set(manifest.name, manifest.revision);
-            collectionPagesRef.current.delete(manifest.name);
-            const current = currentRef.current!;
-            publish({ detail: { ...current.detail!, thread: hydrateSelectedCollections(current.detail!.thread!, collectionsRef.current.values) } });
           }
-          publish({ collectionReadiness: "ready" });
-        } catch (error) {
-          publish({ collectionReadiness: "failed", collectionError: error instanceof Error ? error.message : String(error) });
+          publish(firstError === undefined ? { collectionReadiness: "ready" }
+            : { collectionReadiness: "failed", collectionError: firstError });
         } finally {
           collectionConsumersRef.current.delete(token);
           void desktopApi.releaseNavigationQuery?.(token).catch(() => undefined);
@@ -310,6 +324,13 @@ export function useNavigationSelectedDetail(params: {
       // the configuration read overlays its older cache and briefly erases
       // live accounting while replacement history pages are still loading.
       if (patchedThread && currentThread) {
+        if (notification.method === "thread/codexEnvironment/updated"
+          && patchedThread !== currentThread
+          && (!paramsRef.current.collections || paramsRef.current.collections.includes("environmentActionRuns"))) {
+          collectionsRef.current.values.environmentActionRuns = readCodexEnvironmentActionRuns(patchedThread.codexEnvironmentRuntime);
+          collectionsRef.current.revisions.delete("environmentActionRuns");
+          collectionPagesRef.current.delete("environmentActionRuns");
+        }
         for (const name of NAVIGATION_DETAIL_COLLECTION_NAMES) {
           if (patchedThread[name] === currentThread[name]) continue;
           collectionsRef.current.values = { ...collectionsRef.current.values, [name]: patchedThread[name] };

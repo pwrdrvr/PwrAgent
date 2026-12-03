@@ -285,7 +285,7 @@ export class NavigationDetailService {
 
   async readSelectedDetail(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; signal?: AbortSignal } = {},
+    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal } = {},
   ): Promise<NavigationSelectedDetailResponse> {
     return await listingDiagnostics.trace("workflow", { query: "selected-detail" }, () => this.readSelectedDetailData(request, options));
   }
@@ -309,7 +309,7 @@ export class NavigationDetailService {
 
   private async readSelectedDetailData(
     request: NavigationSelectedDetailRequest,
-    options: { includePendingWakes?: boolean; signal?: AbortSignal },
+    options: { includePendingWakes?: boolean; inlineEnvironmentActionRuns?: boolean; signal?: AbortSignal },
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== NAVIGATION_QUERY_PROTOCOL_VERSION) {
       throw new NavigationQueryError(
@@ -512,7 +512,7 @@ export class NavigationDetailService {
     };
     for (const name of NAVIGATION_DETAIL_COLLECTION_NAMES) delete configuration[name];
     const runtime = configuration.codexEnvironmentRuntime;
-    if (runtime) {
+    if (runtime && !options.inlineEnvironmentActionRuns) {
       const runs = readCodexEnvironmentActionRuns(runtime);
       if (runs.some((run) => run.output !== undefined) || runtime.actionOutput !== undefined) {
         const name = "environmentActionRuns";
@@ -585,7 +585,9 @@ export class NavigationDetailService {
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError(
         "navigation_item_too_large",
-        `Selected thread detail exceeds the result budget (${bytes} bytes, limit ${NAVIGATION_QUERY_MAX_RESULT_BYTES} bytes).`,
+        options.inlineEnvironmentActionRuns && (runtime?.actionOutput || runtime?.actionRuns?.some((run) => run.output))
+          ? "Upgrade the viewer to load environment action output in pages. Inline thread detail exceeds the result budget."
+          : `Selected thread detail exceeds the result budget (${bytes} bytes, limit ${NAVIGATION_QUERY_MAX_RESULT_BYTES} bytes).`,
       );
     }
     return response;

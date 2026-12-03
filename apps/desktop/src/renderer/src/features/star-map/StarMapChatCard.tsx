@@ -224,7 +224,7 @@ const MemoizedActiveDecisionBatchesStrip = memo(ActiveDecisionBatchesStrip);
 let starMapCardMounts = 0;
 
 /** The card reads the thread's configuration plus launched-thread markers. */
-const STAR_MAP_CHAT_COLLECTIONS = ["environmentActionRuns", "launchedThreadLog"] as const;
+const STAR_MAP_CHAT_COLLECTIONS = ["launchedThreadLog"] as const;
 
 /**
  * One chat card, anchored in the star map.
