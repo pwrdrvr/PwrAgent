@@ -221,3 +221,61 @@ it("scopes live-tick SQLite diff reads and writes strictly to mutated issues (O(
   expect(passedToSave).toBe(1);
   expect(rowsScannedDuringSave).toBe(1);
 });
+
+it("makes zero SQLite commits across scheduled synced dry-run and idle live timer sweeps", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-scheduler-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const projectKey = "directory:/example/aster";
+  const idlePersisted: FactoryDeliveryLoopIssueInput[] = [
+    makeIssue({ id: "iss-1", key: "AST-237", state: "backlog", preflightStatus: "posted" }),
+    makeIssue({ id: "iss-2", key: "AST-238", state: "requires_human", preflightStatus: "posted" }),
+  ];
+
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    syncProjectIssues: async ({ persistedIssues }) => ({
+      issues: persistedIssues.length > 0 ? [...persistedIssues] : idlePersisted,
+    }),
+    ports: {
+      dispatchTask: async () => undefined,
+      transitionIssueState: async () => undefined,
+    },
+    now: () => clock,
+  });
+
+  // Setup outside measurement: enroll, seed idle issues, and enroll a second live project.
+  const liveProjectKey = "directory:/example/aster-live";
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "enroll", projectKey: liveProjectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_mode", projectKey: liveProjectKey, mode: "live" });
+  store.saveIssuesBatch(liveProjectKey, idlePersisted);
+
+  const { writes } = await measureSqliteWrites(async () => {
+    for (let i = 0; i < 10; i += 1) {
+      clock += 3 * 60_000 + 1;
+      const evaluated = await runtime.runScheduledSweep();
+      expect(evaluated).toBe(2);
+    }
+  });
+
+  runtime.stop();
+  expect(writes.commits).toBe(0);
+  expect(writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-scheduler-idle",
+    note: "Zero SQLite commits across 10 periodic synced dry-run and idle live scheduler sweeps.",
+    writes,
+  });
+});

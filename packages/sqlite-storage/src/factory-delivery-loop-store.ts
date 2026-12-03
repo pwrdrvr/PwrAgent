@@ -43,6 +43,15 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     return row ? JSON.parse(row.config_json) as FactoryDeliveryLoopConfig : undefined;
   }
 
+  listEnrolledConfigs(): FactoryDeliveryLoopConfig[] {
+    const rows = this.state.raw.prepare(`
+      SELECT config_json FROM factory_delivery_loop_projects
+      WHERE enrolled = 1
+      ORDER BY project_key ASC
+    `).all() as Array<{ config_json: string }>;
+    return rows.map((row) => JSON.parse(row.config_json) as FactoryDeliveryLoopConfig);
+  }
+
   saveConfig(config: FactoryDeliveryLoopConfig): boolean {
     const existing = this.readConfig(config.projectKey);
     if (existing && canonicalConfigWithoutTimestamp(existing) === canonicalConfigWithoutTimestamp(config)) {

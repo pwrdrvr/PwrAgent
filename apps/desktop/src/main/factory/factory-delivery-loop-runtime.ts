@@ -67,6 +67,12 @@ const VALID_TASK_CATEGORIES = new Set<string>([
 ]);
 const VALID_TASK_STATUSES = new Set<string>(["running", "completed", "failed", "cancelled", "superseded"]);
 const MAX_TICK_ISSUES = 500;
+const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
+
+export interface FactoryDeliveryLoopSyncResult {
+  issues: FactoryDeliveryLoopIssueInput[];
+  warnings?: string[];
+}
 
 export interface FactoryDeliveryLoopDispatchResult {
   taskId?: string;
@@ -94,6 +100,7 @@ export interface FactoryDeliveryLoopLivePorts {
     projectKey: string;
     issueId: string;
     issueKey: string;
+    teamKey?: string;
     nextState: FactoryDeliveryLoopState;
     reason: string;
   }) => Promise<void>;
@@ -109,7 +116,15 @@ export interface FactoryDeliveryLoopRuntimeOptions {
   store?: FactoryDeliveryLoopStore;
   leaseHeld(): boolean;
   readLinearTeamKey?: (projectKey: string) => Promise<string | undefined>;
+  syncProjectIssues?: (input: {
+    projectKey: string;
+    config: FactoryDeliveryLoopConfig;
+    persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+    signal: AbortSignal;
+  }) => Promise<FactoryDeliveryLoopSyncResult>;
   ports?: FactoryDeliveryLoopLivePorts;
+  schedulerPollIntervalMs?: number;
+  onSchedulerError?: (projectKey: string, error: unknown) => void;
   now?: () => number;
 }
 
@@ -120,6 +135,9 @@ export interface FactoryDeliveryLoopRuntime {
     issues?: readonly FactoryDeliveryLoopIssueInput[];
     dryRunOverride?: boolean;
   }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }>;
+  start(): void;
+  stop(): void;
+  runScheduledSweep(): Promise<number>;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -582,9 +600,11 @@ function parseCommand(rawRequest: unknown): FactoryDeliveryLoopCommand {
 
 function liveTaskSpecForAction(action: FactoryDeliveryLoopActionKind): {
   role: FactoryDeliveryLoopTaskRole;
-  category: FactoryDeliveryLoopAttemptCategory;
+  category: FactoryDeliveryLoopAttemptCategory | "preflight";
 } | undefined {
   switch (action) {
+    case "dispatch_preflight":
+      return { role: "researcher", category: "preflight" };
     case "dispatch_implement":
       return { role: "builder", category: "implement" };
     case "dispatch_ci_fix":
@@ -647,9 +667,7 @@ function applyPlannedActionToIssue(
     ? {
       taskId: dispatchMeta?.taskId ?? `dl-${issue.id}-${planned.action}-${now}`,
       role: liveTaskSpec.role,
-      category: planned.dispatchCategory && planned.dispatchCategory !== "preflight"
-        ? planned.dispatchCategory
-        : liveTaskSpec.category,
+      category: planned.dispatchCategory ?? liveTaskSpec.category,
       startedAt: now,
       lastUpdatedAt: now,
       status: "running",
@@ -670,23 +688,27 @@ function applyPlannedActionToIssue(
 
   if (!changed) return issue;
 
-  const {
-    liveTask: _prevLiveTask,
-    autoMergeDisarmed: _prevDisarmed,
-    previousStateBeforeEscalation: _prevBeforeEscalation,
-    ...restIssue
-  } = issue;
-
   return {
-    ...restIssue,
+    id: issue.id,
+    key: issue.key,
+    title: issue.title,
+    ...(issue.description !== undefined ? { description: issue.description } : {}),
     state: planned.nextState,
+    labels: issue.labels,
+    ...(issue.branchName !== undefined ? { branchName: issue.branchName } : {}),
+    ...(issue.releasedAt !== undefined ? { releasedAt: issue.releasedAt } : {}),
+    updatedAt: now,
+    blockedBy: issue.blockedBy,
     preflightStatus,
     ...(nextPr ? { pr: nextPr } : {}),
     ...(nextLiveTask ? { liveTask: nextLiveTask } : {}),
+    ...(issue.lastCompletedTask ? { lastCompletedTask: issue.lastCompletedTask } : {}),
+    ...(issue.agentReviewedHeadOid ? { agentReviewedHeadOid: issue.agentReviewedHeadOid } : {}),
+    ...(issue.agentReviewVerdict ? { agentReviewVerdict: issue.agentReviewVerdict } : {}),
     ...(autoMergeDisarmed ? { autoMergeDisarmed } : {}),
     attempts: planned.nextAttempts,
     ...(previousStateBeforeEscalation ? { previousStateBeforeEscalation } : {}),
-    updatedAt: now,
+    ...(issue.untrustedComments ? { untrustedComments: issue.untrustedComments } : {}),
   };
 }
 
@@ -696,7 +718,14 @@ export function createFactoryDeliveryLoopRuntime(
   const store = options.store ?? createFactoryDeliveryLoopStorage();
   const now = options.now ?? Date.now;
   const liveExecutionAvailable = hasLiveExecutionPorts(options.ports);
+  const pollIntervalMs = Math.max(100, options.schedulerPollIntervalMs ?? DEFAULT_SCHEDULER_POLL_INTERVAL_MS);
   const lastTickByProject = new Map<string, FactoryDeliveryLoopTickResult>();
+  const lastSyncedIssuesByProject = new Map<string, FactoryDeliveryLoopIssueInput[]>();
+  const lastScheduledAtByProject = new Map<string, number>();
+  const inFlightByProject = new Set<string>();
+  let schedulerTimer: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+  let abortController = new AbortController();
 
   async function resolveConfig(projectKey: string, linearTeamKeyHint?: string): Promise<{
     config: FactoryDeliveryLoopConfig;
@@ -749,17 +778,57 @@ export function createFactoryDeliveryLoopRuntime(
     dryRunOverride?: boolean;
   }): Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
     const { config, linearConnected } = await resolveConfig(input.projectKey);
-    const currentIssues = input.issues ? [...input.issues] : store.listIssues(input.projectKey);
+    const persistedIssues = input.issues ? undefined : store.listIssues(input.projectKey);
+    const persistedById = new Map<string, string>();
+    if (persistedIssues) {
+      for (const item of persistedIssues) {
+        persistedById.set(item.id, JSON.stringify(item));
+      }
+    }
+
+    let currentIssues: FactoryDeliveryLoopIssueInput[];
+    let syncWarnings: string[] = [];
+    let hydratedFromSync = false;
+    if (input.issues) {
+      currentIssues = [...input.issues];
+    } else if (options.syncProjectIssues) {
+      const synced = await options.syncProjectIssues({
+        projectKey: input.projectKey,
+        config,
+        persistedIssues: persistedIssues ?? [],
+        signal: abortController.signal,
+      });
+      currentIssues = [...synced.issues];
+      syncWarnings = synced.warnings ? [...synced.warnings] : [];
+      hydratedFromSync = true;
+    } else {
+      currentIssues = persistedIssues ?? [];
+    }
+
     const evaluatedAt = now();
-    const tick = evaluateDeliveryLoopTick({
+    const rawTick = evaluateDeliveryLoopTick({
       config,
       issues: currentIssues,
       now: evaluatedAt,
       dryRunOverride: input.dryRunOverride,
     });
+    const tick: FactoryDeliveryLoopTickResult = syncWarnings.length > 0
+      ? {
+        ...rawTick,
+        controls: {
+          ...rawTick.controls,
+          ok: rawTick.controls.ok && syncWarnings.length === 0,
+          errors: [...rawTick.controls.errors, ...syncWarnings],
+        },
+      }
+      : rawTick;
+
     // Dry run: zero side effects and zero SQLite commits.
     if (tick.dryRun) {
       lastTickByProject.set(input.projectKey, tick);
+      if (hydratedFromSync) {
+        lastSyncedIssuesByProject.set(input.projectKey, currentIssues);
+      }
       return {
         snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
         tick,
@@ -785,6 +854,9 @@ export function createFactoryDeliveryLoopRuntime(
       for (const issue of currentIssues) {
         const planned = actionByIssueId.get(issue.id);
         if (!planned) {
+          if (hydratedFromSync && persistedById.get(issue.id) !== JSON.stringify(issue)) {
+            mutatedIssues.push(issue);
+          }
           appliedByIssueId.set(issue.id, issue);
           continue;
         }
@@ -805,6 +877,7 @@ export function createFactoryDeliveryLoopRuntime(
               projectKey: input.projectKey,
               issueId: issue.id,
               issueKey: issue.key,
+              ...(config.linearTeamKey ? { teamKey: config.linearTeamKey } : {}),
               nextState: planned.nextState,
               reason: planned.reason,
             });
@@ -838,7 +911,9 @@ export function createFactoryDeliveryLoopRuntime(
           }
         }
         const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta);
-        if (applied !== issue) mutatedIssues.push(applied);
+        const changed = applied !== issue
+          || (hydratedFromSync && persistedById.get(applied.id) !== JSON.stringify(applied));
+        if (changed) mutatedIssues.push(applied);
         appliedByIssueId.set(issue.id, applied);
       }
     } finally {
@@ -850,6 +925,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     const updatedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
     lastTickByProject.set(input.projectKey, tick);
+    lastSyncedIssuesByProject.delete(input.projectKey);
 
     return {
       snapshot: buildSnapshot(input.projectKey, config, linearConnected, updatedIssues, tick),
@@ -857,12 +933,88 @@ export function createFactoryDeliveryLoopRuntime(
     };
   }
 
+  async function runScheduledSweep(): Promise<number> {
+    if (stopped) return 0;
+    let held: boolean;
+    try {
+      held = Boolean(options.leaseHeld());
+    } catch (error) {
+      options.onSchedulerError?.("*", error);
+      return 0;
+    }
+    if (!held) return 0;
+    let enrolledConfigs: FactoryDeliveryLoopConfig[];
+    try {
+      enrolledConfigs = store.listEnrolledConfigs?.() ?? [];
+    } catch (error) {
+      options.onSchedulerError?.("*", error);
+      return 0;
+    }
+    if (enrolledConfigs.length === 0) return 0;
+
+    let evaluatedCount = 0;
+    for (const cfg of enrolledConfigs) {
+      if (stopped) break;
+      try {
+        if (!options.leaseHeld()) break;
+      } catch (error) {
+        options.onSchedulerError?.(cfg.projectKey, error);
+        break;
+      }
+      if (!cfg.enrolled) continue;
+      if (inFlightByProject.has(cfg.projectKey)) continue;
+      const lastRunAt = lastScheduledAtByProject.get(cfg.projectKey);
+      const currentNow = now();
+      if (lastRunAt !== undefined && currentNow - lastRunAt < cfg.tickIntervalMs) {
+        continue;
+      }
+
+      inFlightByProject.add(cfg.projectKey);
+      lastScheduledAtByProject.set(cfg.projectKey, currentNow);
+      try {
+        await evaluateTickInternal({ projectKey: cfg.projectKey });
+        evaluatedCount += 1;
+      } catch (error) {
+        options.onSchedulerError?.(cfg.projectKey, error);
+      } finally {
+        inFlightByProject.delete(cfg.projectKey);
+      }
+    }
+    return evaluatedCount;
+  }
+
+  function start(): void {
+    if (schedulerTimer) return;
+    stopped = false;
+    if (abortController.signal.aborted) {
+      abortController = new AbortController();
+    }
+    schedulerTimer = setInterval(() => {
+      void runScheduledSweep().catch((error) => {
+        options.onSchedulerError?.("*", error);
+      });
+    }, pollIntervalMs);
+    schedulerTimer.unref?.();
+  }
+
+  function stop(): void {
+    stopped = true;
+    if (schedulerTimer) {
+      clearInterval(schedulerTimer);
+      schedulerTimer = undefined;
+    }
+    abortController.abort();
+  }
+
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
     const cmd = parseCommand(rawRequest);
 
     if (cmd.action === "snapshot") {
       const { config, linearConnected } = await resolveConfig(cmd.projectKey, cmd.linearTeamKey);
-      const issues = store.listIssues(cmd.projectKey);
+      const storedIssues = store.listIssues(cmd.projectKey);
+      const issues = config.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
+        ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
+        : storedIssues;
       const cachedTick = lastTickByProject.get(cmd.projectKey) ?? (
         config.enrolled && issues.length > 0
           ? evaluateDeliveryLoopTick({ config, issues, now: now(), dryRunOverride: true })
@@ -872,12 +1024,20 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     if (cmd.action === "evaluate_tick") {
-      const result = await evaluateTickInternal({
-        projectKey: cmd.projectKey,
-        issues: cmd.issues,
-        dryRunOverride: cmd.dryRunOverride,
-      });
-      return result.snapshot;
+      if (inFlightByProject.has(cmd.projectKey)) {
+        throw new Error(`A delivery loop tick is already running for project '${cmd.projectKey}'.`);
+      }
+      inFlightByProject.add(cmd.projectKey);
+      try {
+        const result = await evaluateTickInternal({
+          projectKey: cmd.projectKey,
+          issues: cmd.issues,
+          dryRunOverride: cmd.dryRunOverride,
+        });
+        return result.snapshot;
+      } finally {
+        inFlightByProject.delete(cmd.projectKey);
+      }
     }
 
     requireLease();
@@ -961,7 +1121,18 @@ export function createFactoryDeliveryLoopRuntime(
     }
 
     store.saveConfig(nextConfig);
-    const issues = store.listIssues(cmd.projectKey);
+    if (cmd.action === "enroll" || cmd.action === "set_enrolled" || cmd.action === "set_mode") {
+      lastScheduledAtByProject.delete(cmd.projectKey);
+      if (schedulerTimer && nextConfig.enrolled) {
+        void runScheduledSweep().catch((error) => {
+          options.onSchedulerError?.(cmd.projectKey, error);
+        });
+      }
+    }
+    const storedIssues = store.listIssues(cmd.projectKey);
+    const issues = nextConfig.mode === "dry_run" && lastSyncedIssuesByProject.has(cmd.projectKey)
+      ? lastSyncedIssuesByProject.get(cmd.projectKey) ?? storedIssues
+      : storedIssues;
     const tick = nextConfig.enrolled && issues.length > 0
       ? evaluateDeliveryLoopTick({ config: nextConfig, issues, now: updatedAt, dryRunOverride: true })
       : undefined;
@@ -980,5 +1151,8 @@ export function createFactoryDeliveryLoopRuntime(
   return {
     command,
     evaluateTick: evaluateTickInternal,
+    start,
+    stop,
+    runScheduledSweep,
   };
 }

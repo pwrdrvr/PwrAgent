@@ -739,6 +739,8 @@ export interface EvaluateDeliveryLoopTickInput {
 
 export interface FactoryDeliveryLoopStore {
   readConfig(projectKey: string): FactoryDeliveryLoopConfig | undefined;
+  /** Lists all enrolled project configurations for periodic scheduling. */
+  listEnrolledConfigs?(): FactoryDeliveryLoopConfig[];
   /** Saves config only when semantic fields differ from persisted state. Returns true when a commit occurred. */
   saveConfig(config: FactoryDeliveryLoopConfig): boolean;
   listIssues(projectKey: string): FactoryDeliveryLoopIssueInput[];
