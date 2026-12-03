@@ -1104,6 +1104,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return `${external}:${changes}`;
   }
 
+  readEnvironmentActionRunsVersion(params: OwnerThreadIdentity): string | undefined {
+    if (this.stateDb.raw.inTransaction) return undefined;
+    const external = this.stateDb.raw.pragma("data_version", { simple: true });
+    const local = sqliteThreadChangeVersion(this.stateDb.raw);
+    const live = this.codexEnvironmentLiveOutput.revisionFor(buildThreadIdentityKey(params.backend, params.threadId));
+    return `${external}:${local}:${live}`;
+  }
+
   readViewerNavigationSourceVersion(): string {
     const external = this.stateDb.raw.pragma("data_version", { simple: true });
     return `${external}:${sqliteViewerNavigationChangeVersion(this.stateDb.raw)}`;

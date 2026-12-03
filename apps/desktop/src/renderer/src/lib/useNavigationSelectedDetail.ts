@@ -36,6 +36,26 @@ async function collectionRevision(ref: NavigationIdentity, name: NavigationDetai
   return btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
+// Published collection arrays are immutable. Count each array once, including
+// streamed replacements, without retaining it after the selection is released.
+const collectionBytes = new WeakMap<unknown[], number>();
+const encoder = new TextEncoder();
+
+function retainedCollectionBytes(values: NavigationDetailCollections, name: NavigationDetailCollectionName, nextBytes: number): number {
+  // Object braces, quoted ASCII key, colon, and the replacement array.
+  let total = 2 + name.length + 3 + nextBytes;
+  for (const [key, rows] of Object.entries(values)) {
+    if (key === name || !rows) continue;
+    let bytes = collectionBytes.get(rows);
+    if (bytes === undefined) {
+      bytes = encoder.encode(JSON.stringify(rows)).byteLength;
+      collectionBytes.set(rows, bytes);
+    }
+    total += 1 + key.length + 3 + bytes;
+  }
+  return total;
+}
+
 /** A row can select a thread; only this exact read can authorize its composer. */
 export function useNavigationSelectedDetail(params: {
   desktopApi?: DesktopApi;
@@ -73,7 +93,7 @@ export function useNavigationSelectedDetail(params: {
   const collectionsRef = useRef<{ identity?: string; values: NavigationDetailCollections; revisions: Map<NavigationDetailCollectionName, string> }>({ values: {}, revisions: new Map() });
   const collectionConsumersRef = useRef(new Set<string>());
   const collectionPagesRef = useRef(new Map<NavigationDetailCollectionName, {
-    revision: string; values: unknown[]; cursor?: string; complete: boolean; pending?: Promise<void>;
+    revision: string; values: unknown[]; bytes: number; cursor?: string; complete: boolean; pending?: Promise<void>;
   }>());
   const [state, setState] = useState<NavigationSelectionState>();
   const refresh = useCallback(async () => {
@@ -167,7 +187,7 @@ export function useNavigationSelectedDetail(params: {
               if (sequenceRef.current !== sequence) return;
               let pages = collectionPagesRef.current.get(manifest.name);
               if (!pages || pages.revision !== manifest.revision) {
-                pages = { revision: manifest.revision, values: [], complete: !manifest.count };
+                pages = { revision: manifest.revision, values: [], bytes: 2, complete: !manifest.count };
                 collectionPagesRef.current.set(manifest.name, pages);
               }
               const retainedPages = pages;
@@ -183,11 +203,14 @@ export function useNavigationSelectedDetail(params: {
                       || page.complete === Boolean(page.nextCursor) || (cursor && cursor === page.nextCursor)) {
                       throw new Error("Selected history collection changed while loading. Refresh this thread to reload its history metadata.");
                     }
-                    const values = [...retainedPages.values, ...(page.values[manifest.name] ?? [])];
-                    if (new TextEncoder().encode(JSON.stringify({ ...collectionsRef.current.values, [manifest.name]: values })).byteLength > 8 * 1024 * 1024) {
+                    const batch = page.values[manifest.name] ?? [];
+                    const added = batch.length ? encoder.encode(JSON.stringify(batch)).byteLength - 2 : 0;
+                    const bytes = retainedPages.bytes + added + (batch.length && retainedPages.values.length ? 1 : 0);
+                    if (retainedCollectionBytes(collectionsRef.current.values, manifest.name, bytes) > 8 * 1024 * 1024) {
                       throw new Error("Selected history metadata exceeds its retained budget.");
                     }
-                    retainedPages.values = values;
+                    for (const row of batch) retainedPages.values.push(row);
+                    retainedPages.bytes = bytes;
                     retainedPages.cursor = page.nextCursor;
                     retainedPages.complete = page.complete;
                   }).finally(() => { retainedPages.pending = undefined; });
@@ -196,6 +219,7 @@ export function useNavigationSelectedDetail(params: {
                 if (sequenceRef.current !== sequence) return;
               }
               if (sequenceRef.current !== sequence) return;
+              collectionBytes.set(retainedPages.values, retainedPages.bytes);
               collectionsRef.current.values = { ...collectionsRef.current.values, [manifest.name]: retainedPages.values };
               collectionsRef.current.revisions.set(manifest.name, manifest.revision);
               collectionPagesRef.current.delete(manifest.name);

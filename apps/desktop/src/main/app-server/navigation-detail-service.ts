@@ -1,8 +1,9 @@
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
 import { createHash } from "node:crypto";
-import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadPendingWakesList } from "@pwragent/shared/contracts/thread-pending-wakes";
 import type {
+  NavigationIdentity,
   NavigationQueueProjection,
   NavigationQueueProjectionRequest,
   NavigationLaunchpadConfiguration,
@@ -200,11 +201,56 @@ export type NavigationDetailRegistry = Pick<
   | "resolveThread"
 >;
 
+type ActionHistorySnapshot = {
+  version: string;
+  values: ReturnType<typeof readCodexEnvironmentActionRuns>;
+  revision: string;
+  bytes: number;
+};
+
+const ACTION_HISTORY_CACHE_BYTES = 8 * 1024 * 1024;
+const ACTION_HISTORY_CACHE_THREADS = 32;
+
 export class NavigationDetailService {
+  private readonly actionHistories = new WeakMap<ReturnType<typeof getDesktopOverlayStore>, Map<string, ActionHistorySnapshot>>();
+
   constructor(
     private readonly registry: NavigationDetailRegistry = getDesktopBackendRegistry(),
     private readonly readStackLayers = readNavigationStackLayers,
   ) {}
+
+  private async readActionHistory(ref: NavigationIdentity, summary: Pick<AppServerThreadSummary, "source" | "id" | "codexEnvironmentRuntime">) {
+    const store = getDesktopOverlayStore();
+    const version = store.readEnvironmentActionRunsVersion(ref);
+    const key = JSON.stringify(ref);
+    const histories = this.actionHistories.get(store) ?? new Map<string, ActionHistorySnapshot>();
+    this.actionHistories.set(store, histories);
+    const cached = histories.get(key);
+    if (cached && cached.version === version) {
+      histories.delete(key);
+      histories.set(key, cached);
+      return cached;
+    }
+    const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
+    const runtime = overlay?.codexEnvironmentRuntime;
+    const values = readCodexEnvironmentActionRuns(runtime ?? summary.codexEnvironmentRuntime);
+    const serialized = JSON.stringify({ ref, name: "environmentActionRuns", values });
+    const result = { values, revision: createHash("sha256").update(serialized).digest("base64url") };
+    // Provider fallback has independent freshness. Transactions have no reusable stamp.
+    const bytes = Buffer.byteLength(serialized);
+    if (runtime && version !== undefined && bytes <= ACTION_HISTORY_CACHE_BYTES) {
+      histories.delete(key);
+      let total = bytes;
+      for (const entry of histories.values()) total += entry.bytes;
+      for (const [oldKey, entry] of histories) {
+        if (total <= ACTION_HISTORY_CACHE_BYTES && histories.size < ACTION_HISTORY_CACHE_THREADS) break;
+        histories.delete(oldKey);
+        total -= entry.bytes;
+      }
+      histories.set(key, { version, bytes, ...result });
+    }
+    return result;
+  }
 
   async readLaunchpadConfig(
     request: NavigationLaunchpadConfigRequest,
@@ -363,11 +409,14 @@ export class NavigationDetailService {
         stackCollection = await this.readStackLayers(request.ref, options.signal);
         count = stackCollection.count;
         manifestRevision = stackCollection.revision;
+      } else if (name === "environmentActionRuns") {
+        const history = await this.readActionHistory(request.ref, summary);
+        all = history.values;
+        count = all.length;
+        manifestRevision = history.revision;
       } else {
         const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
-        if (name === "environmentActionRuns") {
-          all = readCodexEnvironmentActionRuns(overlay?.codexEnvironmentRuntime ?? summary.codexEnvironmentRuntime);
-        } else if (name === "prs") {
+        if (name === "prs") {
           // Membership comes from the owner's overlay. Resolve status from
           // the registry just as for a compact row or exact configuration.
           const [thread] = await this.registry.canonicalizeNavigationThreadPullRequests([

@@ -36,17 +36,19 @@ const mocks = vi.hoisted(() => ({
   reconcileNavigationSnapshot: vi.fn(),
   projectNavigationThreadDetail: vi.fn(),
   getThreadOverlayState: vi.fn(),
+  readEnvironmentActionRunsVersion: vi.fn(),
   getLaunchpadDefaults: vi.fn(),
   getDirectoryLaunchpad: vi.fn(),
   listCodexEnvironmentOptions: vi.fn(),
   listActiveThreadPrStatusWatches: vi.fn(),
 }));
 
-vi.mock("../storage/desktop-overlay-store", () => ({
-  getDesktopOverlayStore: () => ({
+vi.mock("../storage/desktop-overlay-store", () => {
+  const store = {
     reconcileNavigationSnapshot: mocks.reconcileNavigationSnapshot,
     projectNavigationThreadDetail: mocks.projectNavigationThreadDetail,
     getThreadOverlayState: mocks.getThreadOverlayState,
+    readEnvironmentActionRunsVersion: mocks.readEnvironmentActionRunsVersion,
     getLaunchpadDefaults: mocks.getLaunchpadDefaults,
     getDirectoryLaunchpad: mocks.getDirectoryLaunchpad,
     listThreadSubAgentPage: async (params: { excludeMonitorIds?: readonly string[]; offset: number; limit: number }) =>
@@ -66,8 +68,9 @@ vi.mock("../storage/desktop-overlay-store", () => ({
       for (const char of JSON.stringify(mocks.cards)) revision = (revision * 31 + char.charCodeAt(0)) >>> 0;
       return { count: mocks.cards.length, revision };
     },
-  }),
-}));
+  };
+  return { getDesktopOverlayStore: () => store };
+});
 
 vi.mock("../app-server/codex-environment-config", () => ({ listCodexEnvironmentOptions: mocks.listCodexEnvironmentOptions }));
 
@@ -171,6 +174,7 @@ describe("NavigationDetailService", () => {
     mocks.reconcileNavigationSnapshot.mockReset();
     mocks.projectNavigationThreadDetail.mockReset();
     mocks.getThreadOverlayState.mockReset();
+    mocks.readEnvironmentActionRunsVersion.mockReset();
     mocks.cards = [];
     mocks.prWatches = [];
     mocks.listActiveThreadPrStatusWatches.mockReset().mockImplementation(async () => mocks.prWatches);
@@ -224,6 +228,48 @@ describe("NavigationDetailService", () => {
     expect((await service.readSelectedDetail(request, legacy)).thread?.codexEnvironmentRuntime).toEqual(runtime);
     runtime.actionRuns = Array.from({ length: 9 }, (_, i) => ({ ...run, runId: String(i), output: "x".repeat(32_000) }));
     await expect(service.readSelectedDetail(request, legacy)).rejects.toThrow(/Upgrade.*viewer/i);
+  });
+
+  it("reads unchanged action history once across pages and expires cursors after an output change", async () => {
+    const service = selectedCollectionService();
+    const actionRuns = Array.from({ length: 8 }, (_, i) => ({ runId: String(i), actionId: "dev", actionName: "Dev",
+      command: "dev", status: "started" as const, startedAt: i, output: "\u0001".repeat(32_000) }));
+    const runtime = { executionTarget: "local" as const, actionRuns };
+    mocks.readEnvironmentActionRunsVersion.mockReturnValue("first");
+    mocks.getThreadOverlayState.mockResolvedValue({ codexEnvironmentRuntime: runtime });
+    const read = (cursor?: string) => service.readSelectedDetail({ ...selectedCollectionRequest,
+      collection: { name: "environmentActionRuns", cursor } });
+    const first = await read();
+    let cursor = first.collectionPage!.nextCursor!;
+    for (let i = 1; i < actionRuns.length; i++) {
+      const page = await read(cursor);
+      expect(page.collectionPage!.values.environmentActionRuns?.map((run) => run.runId)).toEqual([String(i)]);
+      cursor = page.collectionPage!.nextCursor!;
+      if ([2, 4, 8].includes(i + 1)) expect.soft(mocks.getThreadOverlayState, `${i + 1} pages`).toHaveBeenCalledTimes(1);
+    }
+    mocks.readEnvironmentActionRunsVersion.mockReturnValue("second");
+    mocks.getThreadOverlayState.mockResolvedValue({ codexEnvironmentRuntime: { ...runtime, actionRuns: actionRuns.slice(1) } });
+    await expect(read(first.collectionPage!.nextCursor)).rejects.toMatchObject({ code: "navigation_cursor_expired" });
+  });
+
+  it("shares stable history reads across interleaved selected windows", async () => {
+    const service = new NavigationDetailService({
+      getThreadInfo: () => undefined, getCachedThreadSummary: ({ threadId }: { threadId: string }) => thread(threadId),
+    } as unknown as DesktopBackendRegistry);
+    mocks.readEnvironmentActionRunsVersion.mockReturnValue("stable");
+    mocks.getThreadOverlayState.mockImplementation(async ({ threadId }) => ({ codexEnvironmentRuntime: { executionTarget: "local",
+      actionRuns: [0, 1].map((i) => ({ runId: String(i), actionId: "dev", actionName: "Dev", command: "dev",
+        startedAt: i, status: "exited", output: threadId + "\u0001".repeat(32_000) })) } }));
+    const cursors = new Map<string, string | undefined>();
+    for (const run of [0, 1]) {
+      for (const threadId of ["a", "b", "c", "d"]) {
+        const { collectionPage } = await service.readSelectedDetail({ protocol: 2, ref: { backend: "codex", threadId },
+          collection: { name: "environmentActionRuns", cursor: cursors.get(threadId) } });
+        expect(collectionPage?.values.environmentActionRuns?.map((row) => [row.runId, row.output?.[0]])).toEqual([[String(run), threadId]]);
+        cursors.set(threadId, collectionPage?.nextCursor);
+      }
+    }
+    expect(mocks.getThreadOverlayState).toHaveBeenCalledTimes(cursors.size);
   });
 
   it("keeps selection ready and returns every environment action run in bounded pages", async () => {

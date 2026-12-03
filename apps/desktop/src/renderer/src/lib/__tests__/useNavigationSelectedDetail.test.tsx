@@ -394,6 +394,60 @@ it("reuses live environment output across unchanged configuration while a histor
   } finally { unmount(); vi.unstubAllGlobals(); }
 });
 
+it("sizes each newly paged action log once regardless of the number of earlier pages", async () => {
+  for (const count of [2, 4, 8]) {
+    let visits = 0;
+    const ids = Array.from({ length: count }, (_, i) => String(i));
+    const configured = detail("config");
+    configured.thread!.codexEnvironmentRuntime = { executionTarget: "local" };
+    configured.collections = [{ name: "environmentActionRuns", count, revision: "history" }];
+    const read: NonNullable<DesktopApi["getNavigationSelectedDetail"]> = async ({ collection }) => {
+      if (!collection) return configured;
+      const i = Number(collection.cursor ?? 0);
+      const run = { runId: ids[i]!, actionId: "dev", actionName: "Dev", command: "dev", startedAt: i, status: "exited" as const,
+        get output() { visits++; return "log"; } };
+      return { ...configured, collectionPage: { name: "environmentActionRuns", revision: "history", complete: i + 1 === count,
+        nextCursor: i + 1 < count ? String(i + 1) : undefined, values: { environmentActionRuns: [run] } } };
+    };
+    const api: DesktopApi = { getNavigationSelectedDetail: read };
+    const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+    await waitFor(() => expect(result.current.state?.collectionReadiness).toBe("ready"));
+    expect(result.current.state?.detail?.thread?.codexEnvironmentRuntime?.actionRuns?.map((run) => run.runId)).toEqual(ids);
+    expect.soft(visits, `${count} pages`).toBe(count);
+    unmount();
+  }
+});
+
+it.each([0, 1])("matches the JSON retention budget with other collections and %i extra bytes", async (extra) => {
+  const runs = [{ runId: "1", actionId: "dev", actionName: "Dev", command: "dev", startedAt: 1,
+    status: "exited" as const, output: "🌱\n" }];
+  const rows = Array<string>(256).fill("x".repeat(32_000));
+  rows.push("");
+  const remaining = 8 * 1024 * 1024 - Buffer.byteLength(JSON.stringify({ environmentActionRuns: runs, subthreadOrder: rows }));
+  rows[rows.length - 1] = "x".repeat(remaining + extra);
+  const configured = detail("config");
+  configured.thread!.codexEnvironmentRuntime = { executionTarget: "local" };
+  configured.collections = [{ name: "environmentActionRuns", count: 1, revision: "logs" },
+    { name: "subthreadOrder", count: rows.length, revision: "rows" }];
+  const read: NonNullable<DesktopApi["getNavigationSelectedDetail"]> = async ({ collection }) => {
+    if (!collection) return configured;
+    if (collection.name === "environmentActionRuns") return { ...configured, collectionPage: {
+      name: collection.name, revision: "logs", complete: true, values: { environmentActionRuns: runs },
+    } };
+    const offset = Number(collection.cursor ?? 0);
+    const batch = rows.slice(offset, offset + 8);
+    const next = offset + batch.length;
+    return { ...configured, collectionPage: { name: "subthreadOrder", revision: "rows", complete: next === rows.length,
+      nextCursor: next < rows.length ? String(next) : undefined, values: { subthreadOrder: batch } } };
+  };
+  const api: DesktopApi = { getNavigationSelectedDetail: read };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  await waitFor(() => expect(result.current.state?.collectionReadiness).toBe(extra ? "failed" : "ready"));
+  expect(result.current.state?.detail?.thread?.subthreadOrder?.length).toBe(extra ? undefined : rows.length);
+  expect(result.current.state?.detail?.thread?.codexEnvironmentRuntime?.actionRuns).toEqual(runs);
+  unmount();
+});
+
 it("loads action output even if an earlier history collection fails", async () => {
   const initial = detail("config");
   initial.thread!.codexEnvironmentRuntime = { executionTarget: "local" };
