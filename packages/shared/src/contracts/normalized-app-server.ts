@@ -1004,6 +1004,12 @@ export type AppServerThreadFilePart = {
   name: string;
   mimeType?: string;
   sizeBytes?: number;
+  /**
+   * The owner's retained copy of a sent attachment, under the thread's
+   * immutable asset store. Absolute and owner-local: only the owning
+   * instance can read it, and it is absent for parts the owner never kept.
+   */
+  path?: string;
 };
 
 export type AppServerThreadMessagePart =

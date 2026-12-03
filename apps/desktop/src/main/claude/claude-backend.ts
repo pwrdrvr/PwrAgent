@@ -4572,7 +4572,8 @@ function filterClaudeTurnShellEnvironment(
   return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
-function claudeUserMessageParts(input: AppServerTurnInputItem[]): AppServerThreadMessagePart[] {
+/** Transcript parts for the operator's message; exported for its property test. */
+export function claudeUserMessageParts(input: AppServerTurnInputItem[]): AppServerThreadMessagePart[] {
   return input.flatMap((item): AppServerThreadMessagePart[] => {
     if (item.type === "text") return [{ type: "text", text: item.text }];
     if (item.type === "image") return [{ type: "image", url: item.url, alt: item.name }];
@@ -4583,7 +4584,7 @@ function claudeUserMessageParts(input: AppServerTurnInputItem[]): AppServerThrea
     }];
     if (item.type === "localFile") return [{
       type: "file", name: item.name ?? path.basename(item.path),
-      mimeType: item.mimeType, sizeBytes: item.sizeBytes,
+      mimeType: item.mimeType, sizeBytes: item.sizeBytes, path: item.path,
     }];
     return [];
   });

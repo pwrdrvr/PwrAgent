@@ -2168,7 +2168,7 @@ describe("Claude SDK backend", () => {
       { type: "text", text: "Read these" },
       { type: "image", url: expect.stringMatching(/^pwragent-image:/), alt: "local.png" },
       { type: "image", url: expect.stringMatching(/^pwragent-image:/), alt: "inline.png" },
-      { type: "file", name: "Report.txt", mimeType: "text/plain", sizeBytes: 12 },
+      { type: "file", name: "Report.txt", mimeType: "text/plain", sizeBytes: 12, path: path.join(f.root, "report.txt") },
     ];
     expect(replay.messages[0]).toMatchObject({ text: "Read these", parts });
     expect(replay.entries[0]).toMatchObject({ text: "Read these", parts });

@@ -35034,7 +35034,8 @@ a.transcript-message__messaging-origin:focus-visible {
 
 .transcript-message__file-list {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 8px;
 }
 
@@ -35085,6 +35086,91 @@ a.transcript-message__messaging-origin:focus-visible {
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.25;
+}
+
+.transcript-message__file-chip--action,
+.transcript-file-card--action {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.transcript-message__file-chip--action:hover,
+.transcript-file-card--action:hover {
+  border-color: var(--border-strong);
+}
+
+.transcript-message__file-chip--action:focus-visible,
+.transcript-file-card--action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* A sent PDF: page one over its name, sized like a thumbnail so a pair of
+   attachments still sits beside each other in the message. */
+.transcript-file-card {
+  display: flex;
+  width: 148px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  color: inherit;
+}
+
+.transcript-file-card__cover {
+  display: flex;
+  height: 176px;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--bg-panel-hover);
+}
+
+.transcript-file-card__image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.transcript-file-card__placeholder {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.transcript-file-card__copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 2px 2px;
+}
+
+.transcript-file-card__name {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.transcript-file-card__meta {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Text pasted from Linear (LinearPasteMessage): the issue's header over

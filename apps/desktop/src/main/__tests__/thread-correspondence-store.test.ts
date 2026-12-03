@@ -116,6 +116,27 @@ describe("PwrAgent correspondence persistence", () => {
     expect(bounded.entries.map((entry) => entry.id)).toEqual(["older-prompt", "older-response", "older-send"]);
   });
 
+  it("keeps a forwarded local file's retained path and metadata on its transcript part", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-correspondence-"));
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    const store = new ThreadCorrespondenceStore(directory);
+    const retained = "/profiles/test/state/thread-assets/claude/sender/abc/brief.pdf";
+    store.record({
+      ...record(),
+      input: [
+        { type: "text", text: "See attached" },
+        { type: "localFile", path: retained, name: "brief.pdf", mimeType: "application/pdf", sizeBytes: 2048 },
+        { type: "file", name: "notes.txt", mimeType: "text/plain", data: "AQID" },
+      ],
+    });
+
+    const files = store.message(record().source, record().id)?.parts?.filter((part) => part.type === "file");
+    expect(files).toEqual([
+      { type: "file", name: "brief.pdf", mimeType: "application/pdf", sizeBytes: 2048, path: retained },
+      { type: "file", name: "notes.txt" },
+    ]);
+  });
+
   it("restores stored sends made while the source thread was idle", () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-correspondence-"));
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));

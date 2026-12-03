@@ -58,6 +58,7 @@ import { AsyncQuestionCard } from "./AsyncQuestionCard";
 import { LinearPasteMessage } from "./LinearPasteMessage";
 import { ThreadChip } from "./ThreadChip";
 import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile";
+import { TranscriptFileAttachment } from "./TranscriptFileAttachment";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptActivity } from "./TranscriptActivity";
@@ -86,6 +87,7 @@ type TranscriptMessageProps = {
     | "openPath"
     | "readMarkdownFile"
     | "readThread"
+    | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
   message: AppServerThreadMessageEntry;
@@ -1356,7 +1358,12 @@ function renderMessageSegment(params: {
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
     DesktopApi,
-    "copyText" | "openApplication" | "openMarkdownFileViewer" | "openPath" | "readMarkdownFile"
+    | "copyText"
+    | "openApplication"
+    | "openMarkdownFileViewer"
+    | "openPath"
+    | "readMarkdownFile"
+    | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
   imageAlign?: "start" | "end";
@@ -1387,18 +1394,11 @@ function renderMessageSegment(params: {
     return (
       <div key={`files:${params.index}`} className="transcript-message__file-list">
         {fileSegment.parts.map((filePart, fileIndex) => (
-          <div
+          <TranscriptFileAttachment
             key={`file:${fileSegment.startIndex + fileIndex}`}
-            className="transcript-message__file-chip"
-          >
-            <span className="transcript-message__file-badge" aria-hidden="true">
-              {fileBadge(filePart)}
-            </span>
-            <span className="transcript-message__file-copy">
-              <span className="transcript-message__file-name">{filePart.name}</span>
-              <span className="transcript-message__file-meta">{fileMeta(filePart)}</span>
-            </span>
-          </div>
+            desktopApi={params.desktopApi}
+            filePart={filePart}
+          />
         ))}
       </div>
     );
@@ -1431,31 +1431,6 @@ function renderMessageSegment(params: {
     params.segment.type === "table" ? params.segment.text : params.segment.part.text,
     `text:${params.index}`,
   );
-}
-
-function fileBadge(filePart: AppServerThreadFilePart): string {
-  return filePart.mimeType === "application/pdf" || filePart.name.toLowerCase().endsWith(".pdf")
-    ? "PDF"
-    : "FILE";
-}
-
-function fileMeta(filePart: AppServerThreadFilePart): string {
-  return [filePart.mimeType, formatByteSize(filePart.sizeBytes)].filter(Boolean).join(" | ");
-}
-
-function formatByteSize(bytes: number | undefined): string | undefined {
-  if (bytes === undefined) {
-    return undefined;
-  }
-  if (bytes < 1024) {
-    return `${bytes} bytes`;
-  }
-  const kib = bytes / 1024;
-  if (kib < 1024) {
-    return `${kib.toFixed(kib >= 10 ? 0 : 1)} KB`;
-  }
-  const mib = kib / 1024;
-  return `${mib.toFixed(mib >= 10 ? 0 : 1)} MB`;
 }
 
 function renderMessageHeader(params: {
