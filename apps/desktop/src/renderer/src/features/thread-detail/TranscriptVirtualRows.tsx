@@ -7,7 +7,7 @@ import { isSidebarResizing, subscribeSidebarResizing } from "../../lib/sidebar-r
 import { TranscriptDisclosures } from "./transcript-disclosure-state";
 import { TranscriptHeightIndex } from "./transcript-height-index";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
-import { registerTranscriptWindow, type TranscriptWindowRow, type TranscriptWindowSearch } from "./transcript-window-navigation";
+import { registerTranscriptWindow, type TranscriptSearchPresentation, type TranscriptWindowRow, type TranscriptWindowSearch } from "./transcript-window-navigation";
 import { TranscriptSearchIndex } from "./TranscriptSearchIndex";
 
 const TRANSCRIPT_WINDOW_THRESHOLD = 24;
@@ -18,6 +18,8 @@ const GAP = 8;
 type Props = {
   contentRef: RefObject<HTMLDivElement | null>;
   rows: readonly TranscriptWindowRow[];
+  pendingRowIndex?: number;
+  searchPresentation?: TranscriptSearchPresentation;
   renderRow: (index: number) => ReactElement;
   mountedIds: RefObject<readonly string[]>;
   glued: RefObject<boolean>;
@@ -25,7 +27,7 @@ type Props = {
   children: ReactNode;
 };
 
-export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds, glued, onWindowCommit, children }: Props) {
+export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searchPresentation, renderRow, mountedIds, glued, onWindowCommit, children }: Props) {
   const enabled = rows.length > TRANSCRIPT_WINDOW_THRESHOLD;
   const disclosures = useRef(new Map<string, Set<string>>());
   const heights = useRef(new Map<string, number>());
@@ -56,15 +58,19 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     ? Math.max(0, model.index.offset(rows.length) - viewport.height)
     : model.index.offset(position) + viewport.within;
   const [first, last] = enabled ? model.index.window(top, viewport.height) : [0, rows.length - 1];
+  // Find observes live DOM mutations. Keep the single streaming row in its
+  // index while reading elsewhere, so each delta updates just that row.
+  const searchPin = search && pendingRowIndex;
   const visible = useMemo(() => {
     const indices = new Set<number>();
     for (let i = first; i <= last && i >= 0; i++) indices.add(i);
+    if (searchPin !== undefined && searchPin >= 0) indices.add(searchPin);
     for (const id of pins) {
       const index = model.positions.get(id);
       if (index !== undefined) indices.add(index);
     }
     return [...indices].sort((a, b) => a - b);
-  }, [first, last, model, pins]);
+  }, [first, last, model, pins, searchPin]);
   const mounted = useMemo(() => visible.map(i => rows[i]!.id), [rows, visible]);
   const renderRememberedRow = useCallback((i: number) => {
     const { id } = rows[i]!;
@@ -291,7 +297,7 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
       {spacer((visible.at(-1) ?? -1) + 1, rows.length)}
       {children}
       {enabled && search ? (
-        <TranscriptSearchIndex rows={rows} renderRow={renderRememberedRow} request={search} contentRef={contentRef} />
+        <TranscriptSearchIndex rows={rows} presentation={searchPresentation} renderRow={renderRememberedRow} request={search} contentRef={contentRef} />
       ) : null}
     </div>
   );

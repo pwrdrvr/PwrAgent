@@ -73,6 +73,7 @@ import {
   isWorkPhaseGroupExpanded,
   toggleWorkPhaseGroupKey,
   workPhaseGroupToggleKey,
+  workPhaseGroupLegacyToggleKey,
   type WorkPhaseGroupToggleDescriptor,
 } from "./work-phase-group-expansion";
 import { capAtTurnAnswer } from "./turn-answer-placement";
@@ -116,7 +117,7 @@ import {
   type TranscriptRenderItem,
 } from "./transcript-render-items";
 import { readRendererSequence } from "./live-transcript-activity";
-import { usePendingMarkdownPreview } from "./usePendingMarkdownPreview";
+import { PendingMessageBody, usePendingMarkdownPreview, usePendingMessagePosition } from "./usePendingMarkdownPreview";
 
 type TranscriptListProps = {
   prContextThread?: NavigationThreadSummary;
@@ -466,6 +467,7 @@ export function TranscriptList(props: TranscriptListProps) {
     [localInstanceId, props.threadLinkSource],
   );
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
+  const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;
   const agentCommandsStatus = props.pendingStatusText
     ? undefined
@@ -669,7 +671,7 @@ export function TranscriptList(props: TranscriptListProps) {
       props.pendingActivityEntry,
       ...(props.pendingProtocolActivityEntries ?? []),
       props.pendingUsageActivityEntry,
-      pendingAssistantPreview,
+      pendingPosition,
       ...transientMessageEntries,
     ])) {
       insertPendingEntry(entries, pendingEntry);
@@ -708,7 +710,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.pendingActivityEntry,
     props.pendingProtocolActivityEntries,
     props.pendingUsageActivityEntry,
-    pendingAssistantPreview,
+    pendingPosition,
     props.prependAnchorId,
     props.transientMessage,
     props.transientMessages,
@@ -828,6 +830,9 @@ export function TranscriptList(props: TranscriptListProps) {
     previousWorkPhaseRows.current = projectedRows;
   }, [projectedRows]);
   const transcriptRenderItems = projectedRows.items;
+  const pendingRowIndex = useMemo(() => pendingPosition && transcriptRenderItems.findIndex(item =>
+    item.type === "entry" ? item.entry === pendingPosition : item.entries.includes(pendingPosition)),
+  [pendingPosition, transcriptRenderItems]);
   const visibleItemCount =
     transcriptEntries.length +
     (props.pendingStatusText || props.runningTurnUsageText ? 1 : 0) +
@@ -948,8 +953,18 @@ export function TranscriptList(props: TranscriptListProps) {
   const rewindUndo = undoableRewind ? props.rewindUndo : undefined;
   // A sidebar update or a pending request can change the surrounding view while
   // every history row stays the same. Keep its DOM anchor ids with the same rows.
-  const presentation = useMemo(() => ({ expandedCommentaryGroupIds, controlledExpandedActivityIds, stableDirectoryPaths, skills }),
-    [expandedCommentaryGroupIds, controlledExpandedActivityIds, stableDirectoryPaths, skills]);
+  const activityControlled = controlledExpandedActivityIds !== undefined;
+  const searchContext = useMemo(() => ({ stableDirectoryPaths, skills, activityControlled }),
+    [stableDirectoryPaths, skills, activityControlled]);
+  const disclosureKeys = useCallback((index: number) => {
+    const item = transcriptRenderItems[index]!;
+    if (item.type === "entry") return [item.entry.id];
+    const group = workPhaseGroupDescriptors.get(item.id) ?? item;
+    return [workPhaseGroupToggleKey(group), workPhaseGroupLegacyToggleKey(group), ...item.entries.map(entry => entry.id)];
+  }, [transcriptRenderItems, workPhaseGroupDescriptors]);
+  const searchPresentation = useMemo(() => ({
+    context: searchContext, keys: disclosureKeys, groups: expandedCommentaryGroupIds, activities: controlledExpandedActivityIds,
+  }), [searchContext, disclosureKeys, expandedCommentaryGroupIds, controlledExpandedActivityIds]);
   const rows = useMemo(() => {
     const occurrences = new Map<string | number, number>();
     const groupOccurrences = new Map<string, number>();
@@ -964,14 +979,13 @@ export function TranscriptList(props: TranscriptListProps) {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
         key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
           : JSON.stringify(["group", item.id, groupOccurrence]),
-        presentation,
         searchIdentity: item.type === "entry" ? item.entry : item.entries,
         entryId: item.type === "entry" ? item.entry.id : undefined,
         turnId: turn?.id,
         turnTime: turn?.completedAt ?? turn?.startedAt,
       };
     });
-  }, [presentation, props.threadId, readingRowPrefix, transcriptRenderItems]);
+  }, [props.threadId, readingRowPrefix, transcriptRenderItems]);
   const renderRow = useCallback((index: number) => {
     const item = transcriptRenderItems[index]!;
     const { id: readingRowId, turnId, turnTime } = rows[index]!;
@@ -1474,6 +1488,7 @@ export function TranscriptList(props: TranscriptListProps) {
     readingAnchor,
     scrollToBottom,
     syncScrollState,
+    pendingAssistantPreview,
     transcriptEntries,
     visibleItemCount,
   ]);
@@ -1726,6 +1741,8 @@ export function TranscriptList(props: TranscriptListProps) {
         <TranscriptVirtualRows
           contentRef={scrollContentRef}
           rows={rows}
+          pendingRowIndex={pendingRowIndex}
+          searchPresentation={searchPresentation}
           renderRow={renderRow}
           mountedIds={committedReadingRowIds}
           glued={isGluedToBottomRef}
@@ -1869,5 +1886,9 @@ export function TranscriptList(props: TranscriptListProps) {
       ) : null}
     </div>
   );
-  return <TranscriptPrContextProvider thread={props.prContextThread}>{content}</TranscriptPrContextProvider>;
+  return (
+    <TranscriptPrContextProvider thread={props.prContextThread}>
+      <PendingMessageBody.Provider value={pendingAssistantPreview}>{content}</PendingMessageBody.Provider>
+    </TranscriptPrContextProvider>
+  );
 }

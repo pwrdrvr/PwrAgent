@@ -3,16 +3,32 @@ import type { TranscriptRowPosition } from "../../lib/useThreadSessionState";
 export type TranscriptWindowRow = {
   id: string;
   key: string;
-  presentation: object;
   searchIdentity: unknown;
   entryId?: string;
   turnId?: string;
   turnTime?: number;
 };
 
+// Controlled disclosure keys can affect a row while it is outside the DOM.
+export type TranscriptSearchPresentation = {
+  context: object;
+  groups: ReadonlySet<string>;
+  activities?: ReadonlySet<string>;
+  keys: (index: number) => readonly string[];
+};
+
+export type TranscriptIndexedMatch = { rowId: string; occurrence: number };
+
+export type TranscriptSearchResults = {
+  length: number;
+  at: (ordinal: number) => TranscriptIndexedMatch | undefined;
+  hasTurn: (turnId: string) => boolean;
+  firstInTurn: (turnId: string) => TranscriptIndexedMatch | undefined;
+};
+
 export type TranscriptWindowSearch = {
   query: string;
-  report: (counts: ReadonlyMap<string, number>) => void;
+  report: (results: TranscriptSearchResults) => void;
 };
 
 // Scoped to a mounted transcript, including when several viewers are open.

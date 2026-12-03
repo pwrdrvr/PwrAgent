@@ -1,6 +1,5 @@
-// Heights include the following flex gap. Prefix sums locate a viewport or
-// message in logarithmic time, including after an expanded row changes size.
-export class TranscriptHeightIndex {
+// Prefix sums locate either a pixel or a match ordinal in logarithmic time.
+export class TranscriptPrefixIndex {
   private readonly tree: Float64Array;
   private readonly sizes: number[];
 
@@ -39,7 +38,10 @@ export class TranscriptHeightIndex {
     }
     return Math.min(end, this.sizes.length - 1);
   }
+}
 
+// Heights include the following flex gap.
+export class TranscriptHeightIndex extends TranscriptPrefixIndex {
   window(top: number, height: number) {
     const overscan = Math.max(320, height / 2);
     return [this.rowAt(Math.max(0, top - overscan)), this.rowAt(top + height + overscan)] as const;

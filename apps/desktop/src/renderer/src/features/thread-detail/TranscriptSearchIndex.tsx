@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactElement, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import type { TranscriptWindowRow, TranscriptWindowSearch } from "./transcript-window-navigation";
+import { TranscriptPrefixIndex } from "./transcript-height-index";
+import type { TranscriptSearchPresentation, TranscriptWindowRow, TranscriptWindowSearch } from "./transcript-window-navigation";
 
 export function transcriptMatchRanges(container: Element, query: string): Range[] {
   const needle = literalPattern(query);
@@ -42,41 +43,116 @@ export function TranscriptSearchIndex(props: {
   rows: readonly TranscriptWindowRow[];
   renderRow: (index: number) => ReactElement;
   request: TranscriptWindowSearch;
+  presentation?: TranscriptSearchPresentation;
   contentRef: RefObject<HTMLElement | null>;
 }) {
   const [host] = useState(() => document.createElement("div"));
   const [batch, setBatch] = useState<readonly number[]>([]);
-  const cache = useRef(new Map<string, { identity: unknown; presentation: object; text: string[] }>());
+  const cache = useRef(new Map<string, { identity: unknown; context?: object; text: string[] }>());
   const collect = useRef<((indices: readonly number[]) => void) | undefined>(undefined);
 
+  const keys = props.presentation?.keys;
+  const context = props.presentation?.context;
+  const affectedRows = useMemo(() => {
+    const byKey = new Map<string, number[]>();
+    if (keys) {
+      for (let i = 0; i < props.rows.length; i++) {
+        for (const key of keys(i)) {
+          const indices = byKey.get(key);
+          if (indices) indices.push(i);
+          else byKey.set(key, [i]);
+        }
+      }
+    }
+    return byKey;
+  }, [props.rows, keys]);
+  const changedRows = useRef<(indices: Set<number>) => void>(undefined);
+  const previousPresentation = useRef(props.presentation);
   useEffect(() => {
-    const counts = new Map<string, number>();
+    const previous = previousPresentation.current;
+    previousPresentation.current = props.presentation;
+    const changed = new Set<number>();
+    const diff = (before?: ReadonlySet<string>, after?: ReadonlySet<string>) => {
+      if (before === after) return;
+      for (const key of before ?? []) {
+        if (!after?.has(key)) for (const i of affectedRows.get(key) ?? []) changed.add(i);
+      }
+      for (const key of after ?? []) {
+        if (!before?.has(key)) for (const i of affectedRows.get(key) ?? []) changed.add(i);
+      }
+    };
+    diff(previous?.groups, props.presentation?.groups);
+    diff(previous?.activities, props.presentation?.activities);
+    for (const i of changed) cache.current.delete(props.rows[i]!.id);
+    if (changed.size) changedRows.current?.(changed);
+  }, [affectedRows, props.presentation, props.rows]);
+
+  useEffect(() => {
+    const rows = props.rows;
+    const counts = new Array<number>(rows.length).fill(0);
+    const positions = new Map(rows.map((row, index) => [row.id, index]));
+    const turns = new Set(rows.map(row => row.turnId));
+    let prefix: TranscriptPrefixIndex | undefined;
+    const report = () => {
+      const index = prefix ??= new TranscriptPrefixIndex(counts);
+      const length = index.offset(rows.length);
+      props.request.report({
+        length,
+        at(ordinal) {
+          if (ordinal < 0 || ordinal >= length) return undefined;
+          const i = index.rowAt(ordinal);
+          return { rowId: rows[i]!.id, occurrence: ordinal - index.offset(i) };
+        },
+        hasTurn: turnId => turns.has(turnId),
+        firstInTurn(turnId) {
+          const row = rows.find((row, i) => row.turnId === turnId && counts[i]! > 0);
+          return row && { rowId: row.id, occurrence: 0 };
+        },
+      });
+    };
     const missing: number[] = [];
+    const queued = new Set<number>();
+    let next = 0;
+    const enqueue = (i: number) => {
+      if (!queued.has(i)) {
+        queued.add(i);
+        missing.push(i);
+      }
+    };
     const needle = literalPattern(props.request.query);
-    const record = (row: TranscriptWindowRow, element?: Element) => {
+    const record = (i: number, element?: Element) => {
+      const row = rows[i]!;
       let indexed = cache.current.get(row.id);
       if (element) {
         const text: string[] = [];
         visitText(element, value => text.push(value));
-        indexed = { identity: row.searchIdentity, presentation: row.presentation, text };
+        indexed = { identity: row.searchIdentity, context, text };
         cache.current.set(row.id, indexed);
       }
-      if (!indexed || indexed.identity !== row.searchIdentity || indexed.presentation !== row.presentation) return false;
+      if (!indexed || indexed.identity !== row.searchIdentity || indexed.context !== context) return false;
       let count = 0;
       for (const text of indexed.text) forEachMatch(text, needle, () => count++);
-      counts.set(row.id, count);
+      counts[i] = count;
+      prefix?.measure(i, count);
       return true;
     };
     props.rows.forEach((row, i) => {
       const live = props.contentRef.current?.ownerDocument.getElementById(row.id);
-      if (!record(row, live ?? undefined)) missing.push(i);
+      if (!record(i, live ?? undefined)) enqueue(i);
     });
-    const byId = new Map(props.rows.map(row => [row.id, row]));
     for (const id of cache.current.keys()) {
-      if (!byId.has(id)) cache.current.delete(id);
+      if (!positions.has(id)) cache.current.delete(id);
     }
     const content = props.contentRef.current;
     let frame: number | undefined;
+    let finished = false;
+    const scheduleReport = () => {
+      if (!finished || frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (finished) report();
+      });
+    };
     const observer = new MutationObserver(records => {
       const changed = new Set<Element>();
       for (const mutation of records) {
@@ -85,41 +161,50 @@ export function TranscriptSearchIndex(props: {
         if (row) changed.add(row);
         if (target === content) {
           for (const node of mutation.addedNodes) {
-            if (node instanceof Element && byId.has(node.id)) changed.add(node);
+            if (node instanceof Element && positions.has(node.id)) changed.add(node);
           }
         }
       }
       for (const element of changed) {
-        const row = byId.get(element.id);
-        if (row) record(row, element);
+        const i = positions.get(element.id);
+        if (i !== undefined) record(i, element);
       }
-      if (finished && frame === undefined) {
-        frame = requestAnimationFrame(() => {
-          frame = undefined;
-          props.request.report(counts);
-        });
-      }
+      scheduleReport();
     });
     if (content) observer.observe(content, { childList: true, characterData: true, subtree: true });
-    let finished = false;
-    let next = 0;
     let timer: ReturnType<typeof setTimeout>;
     const advance = () => {
       if (next === missing.length) {
+        next = 0;
+        missing.length = 0;
         finished = true;
         setBatch([]);
-        props.request.report(counts);
+        report();
         return;
       }
       const slice = missing.slice(next, next + 16);
       next += slice.length;
+      for (const i of slice) queued.delete(i);
       setBatch(slice);
+    };
+    changedRows.current = indices => {
+      for (const i of indices) {
+        const live = content?.ownerDocument.getElementById(rows[i]!.id);
+        if (live) record(i, live);
+        else enqueue(i);
+      }
+      if (finished && next < missing.length) {
+        finished = false;
+        advance();
+      } else {
+        scheduleReport();
+      }
     };
     collect.current = (indices) => {
       for (const [i, element] of Array.from(host.children).entries()) {
         const row = props.rows[indices[i]!];
         if (!row || row.id !== element.id) continue;
-        record(row, element);
+        record(indices[i]!, content?.ownerDocument.getElementById(row.id) ?? element);
       }
       timer = setTimeout(advance, 0);
     };
@@ -129,8 +214,9 @@ export function TranscriptSearchIndex(props: {
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
       collect.current = undefined;
+      changedRows.current = undefined;
     };
-  }, [host, props.contentRef, props.rows, props.request]);
+  }, [context, host, props.contentRef, props.rows, props.request]);
 
   useLayoutEffect(() => {
     if (batch.length) collect.current?.(batch);

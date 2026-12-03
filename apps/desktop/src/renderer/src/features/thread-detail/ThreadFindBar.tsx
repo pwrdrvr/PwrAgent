@@ -9,7 +9,7 @@ import {
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
 import { transcriptMatchRanges as collectMatchRanges } from "./TranscriptSearchIndex";
-import { transcriptWindowIn } from "./transcript-window-navigation";
+import { transcriptWindowIn, type TranscriptSearchResults } from "./transcript-window-navigation";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 const HIGHLIGHT_ALL = "thread-find";
@@ -84,10 +84,21 @@ function clearHighlights(): void {
 
 type FindMatch = { range?: Range; rowId?: string; occurrence?: number };
 
+type FindResults = {
+  length: number;
+  ranges: Range[];
+  at: (ordinal: number) => FindMatch | undefined;
+  firstInTurn?: TranscriptSearchResults["firstInTurn"];
+};
+
+function visibleResults(ranges: Range[]): FindResults {
+  return { length: ranges.length, ranges, at: i => ranges[i] && { range: ranges[i] } };
+}
+
 export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   const [query, setQuery] = useState("");
-  const [{ matches, matchedQuery }, setMatches] = useState<{ matches: FindMatch[]; matchedQuery: string }>({
-    matches: [], matchedQuery: "",
+  const [{ matches, matchedQuery }, setMatches] = useState<{ matches: FindResults; matchedQuery: string }>({
+    matches: visibleResults([]), matchedQuery: "",
   });
   // Whether the deep-link target is on screen yet: the matched turn's
   // `data-turn-id` anchor has rendered, or a text match was found. Drives the
@@ -170,19 +181,20 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   useEffect(() => {
     const container = props.containerRef.current;
     if (!container || !highlightsSupported()) {
-      setMatches({ matches: [], matchedQuery: query });
+      setMatches({ matches: visibleResults([]), matchedQuery: query });
       setTargetFound(false);
       targetFoundRef.current = false;
       return;
     }
     const navigation = transcriptWindowIn(container);
-    let indexed: ReadonlyMap<string, number> | undefined;
+    let indexed: TranscriptSearchResults | undefined;
     let live = true;
     const refresh = () => {
       if (!live) return;
       const ranges = collectMatchRanges(container, query);
-      const result: FindMatch[] = [];
-      if (navigation && query) {
+      let result = visibleResults(ranges);
+      if (indexed) {
+        const index = indexed;
         const byRow = new Map<string, Range[]>();
         const tail: Range[] = [];
         for (const range of ranges) {
@@ -195,14 +207,17 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
             tail.push(range);
           }
         }
-        for (const row of (transcriptWindowIn(container) ?? navigation).rows) {
-          const hits = byRow.get(row.id);
-          const count = hits?.length ?? indexed?.get(row.id) ?? 0;
-          for (let i = 0; i < count; i++) result.push({ rowId: row.id, occurrence: i, range: hits?.[i] });
-        }
-        result.push(...tail.map(range => ({ range })));
-      } else {
-        for (const range of ranges) result.push({ range });
+        result = {
+          length: index.length + tail.length,
+          ranges,
+          firstInTurn: index.firstInTurn,
+          at(ordinal) {
+            const hit = index.at(ordinal);
+            if (hit) return { ...hit, range: byRow.get(hit.rowId)?.[hit.occurrence] };
+            const range = tail[ordinal - index.length];
+            return range && { range };
+          },
+        };
       }
       setMatches({ matches: result, matchedQuery: query });
       if (collectedQueryRef.current !== query) {
@@ -212,7 +227,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
         setActiveIndex(current => current < result.length ? current : 0);
       }
       const anchorPresent = props.turnId && query === seededRef.current && (
-        navigation?.rows.some(row => row.turnId === props.turnId)
+        indexed?.hasTurn(props.turnId)
         || container.querySelector(`[data-turn-id="${CSS.escape(props.turnId)}"]`)
       );
       const found = Boolean(anchorPresent || result.length);
@@ -252,8 +267,8 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     }
     const scrollRequested = scrollIntent && scrollIntent !== handledIntent.current
       && scrollIntent.query === matchedQuery && scrollIntent.index === activeIndex;
-    CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches.flatMap(match => match.range ? [match.range] : [])));
-    const active = matches[activeIndex];
+    CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches.ranges));
+    const active = matches.at(activeIndex);
     if (!active) {
       CSS.highlights.delete(HIGHLIGHT_ACTIVE);
       return;
@@ -343,17 +358,14 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     // connected, re-resolving only if a re-render detaches the node.
     const turnId = props.turnId;
     const fallbackAnchor = ((): Element | null => {
-      const active = matches[activeIndex]?.range;
+      const active = matches.at(activeIndex)?.range;
       if (active?.startContainer instanceof Element) {
         return active.startContainer;
       }
       return active?.startContainer.parentElement ?? null;
     })();
     const navigation = transcriptWindowIn(container);
-    const turnRows = turnId && navigation ? new Set(navigation.rows.filter(row => row.turnId === turnId).map(row => row.id)) : undefined;
-    const seedMatch = turnRows
-      ? matches.find(match => match.rowId && turnRows.has(match.rowId))
-      : matches[activeIndex];
+    const seedMatch = turnId && navigation ? matches.firstInTurn?.(turnId) : matches.at(activeIndex);
     const seedRowId = seedMatch?.rowId
       ?? navigation?.rows.findLast(row => row.turnId === turnId)?.id;
     let virtualAnchor: Element | null = null;

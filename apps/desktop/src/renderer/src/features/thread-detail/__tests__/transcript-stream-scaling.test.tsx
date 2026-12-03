@@ -166,3 +166,63 @@ it("cancels the old thread frame before scheduling a follow-up for the new threa
   });
   expect(screen.getByRole("list").scrollTop).toBe(960);
 });
+
+it("does not traverse settled history when each streaming preview is admitted", () => {
+  vi.useFakeTimers();
+  const length = 100;
+  const chunks = 4;
+  let visits = 0;
+  const entries: AppServerThreadEntry[] = Array.from({ length }, (_, i) => ({
+    type: "message", role: "user", text: "Earlier",
+    get id() { if (i < length / 2) visits++; return String(i); },
+  }));
+  const view = (chunk: number) => (
+    <TranscriptList entries={entries} loading={false} loadingMore={false} onLoadOlder={onLoadOlder}
+      pendingAssistantMessage={{ type: "message", id: "answer", role: "assistant", text: `Preview ${chunk}`,
+        turn: { id: "turn", status: "in_progress" } }} />
+  );
+  const result = render(view(0));
+  try {
+    visits = 0;
+    for (let chunk = 1; chunk <= chunks; chunk++) {
+      result.rerender(view(chunk));
+      act(() => vi.advanceTimersByTime(100));
+      expect(screen.getByText(`Preview ${chunk}`)).toBeInTheDocument();
+    }
+    // Saving scroll snapshots can read the first entry once per admitted body.
+    expect(visits).toBeLessThanOrEqual(chunks * 2);
+
+    const text = `Preview ${chunks}`;
+    const node = screen.getByText(text).firstChild!;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    result.rerender(<TranscriptList entries={[...entries, { type: "message", role: "assistant", id: "answer", text }]}
+      loading={false} loadingMore={false} onLoadOlder={onLoadOlder} />);
+    expect(screen.getByText(text).firstChild).toBe(node);
+    expect(selection.toString()).toBe(text);
+  } finally {
+    result.unmount();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps virtual row geometry when a controlled activity disclosure changes", () => {
+  const length = 100;
+  let visits = 0;
+  const entries: AppServerThreadEntry[] = Array.from({ length }, (_, i) => ({
+    type: "activity", summary: `Read ${i}`, details: [{ id: "detail", kind: "read", label: "File" }],
+    get id() { if (i < length / 2) visits++; return String(i); },
+  }));
+  const view = (expandedActivityIds: string[]) => (
+    <TranscriptList entries={entries} expandedActivityIds={expandedActivityIds}
+      loading={false} loadingMore={false} onLoadOlder={onLoadOlder} />
+  );
+  const result = render(view([]));
+  visits = 0;
+  result.rerender(view([String(length - 1)]));
+  expect(screen.getByRole("button", { name: `Read ${length - 1}` })).toHaveAttribute("aria-expanded", "true");
+  expect(visits).toBe(0);
+});
