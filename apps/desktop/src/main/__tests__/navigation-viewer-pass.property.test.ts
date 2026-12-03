@@ -11,7 +11,7 @@ import {
   type NavigationThreadSummary,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
-import type { AppServerListThreadsResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { type AgentEvent } from "@pwragent/shared/contracts/agent";
 import { type ProjectForgeAutomation } from "@pwragent/shared/project-forge-automation";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
@@ -686,8 +686,8 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
   const db = openInMemoryStateDb();
   const restoreGitEnvironment = isolateProcessGitEnvironment();
   const entered = Promise.withResolvers<void>();
-  const listing = Promise.withResolvers<AppServerListThreadsResponse>();
-  const finish = () => listing.resolve({ backend: "all", fetchedAt: 0, threads: [] });
+  const listing = Promise.withResolvers<AppServerThreadSummary[]>();
+  const finish = () => listing.resolve([]);
   const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
   try {
     git("init", "-b", "upper");
@@ -709,10 +709,11 @@ it.each(["changed catalog", "failed checkout lookup", "failed preflight lookup",
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    const list = vi.spyOn(service, "listThreads").mockImplementation(async () => {
+    const list = vi.fn(async () => {
       entered.resolve();
       return await listing.promise;
     });
+    current.registry = { listThreads: list } as unknown as DesktopBackendRegistry;
     const pr: PrSummary = {
       number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
       lifecycleState: "open", url: "https://github.com/fixture/stack/pull/2", headRefName: "upper",
@@ -771,7 +772,7 @@ it("keys stack automation hold evidence to the blocking PR in the catalog", asyn
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    vi.spyOn(service, "listThreads").mockResolvedValue({ backend: "all", fetchedAt: 0, threads: [] });
+    current.registry = { listThreads: async () => [] } as unknown as DesktopBackendRegistry;
 
     // The numeric values are labels. Change the catalog once to also check
     // that a prior blocking PR key is not reused.
@@ -818,7 +819,8 @@ it.each(["absent", "unrelated"])("skips listing threads for a standalone PR with
     resetAppServerServiceForTests();
     const service = initializeDesktopAppServerService();
     vi.spyOn(service as unknown as { prStackDirectories: () => string[] }, "prStackDirectories").mockReturnValue([cwd]);
-    const list = vi.spyOn(service, "listThreads").mockRejectedValue(new Error("Thread listing is unavailable"));
+    const list = vi.fn().mockRejectedValue(new Error("Thread listing is unavailable"));
+    current.registry = { listThreads: list } as unknown as DesktopBackendRegistry;
     const pr: PrSummary = {
       number: 2, provider: "github.com", org: "fixture", repo: "stack", state: "passing",
       lifecycleState: "open", url: "https://github.com/fixture/stack/pull/2", headRefName: "standalone",

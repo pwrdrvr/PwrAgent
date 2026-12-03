@@ -12840,12 +12840,11 @@ describe("app server ipc", () => {
     const attach = (rows: PrSummary[]) => service.setThreadPrAttachment(`codex:${thread.threadId}`, {
       backend: thread.backend, primaryRepoKey: "github.com/fixture/review-stack-read", prs: rows,
     });
-    const listing = vi.spyOn(appServerService, "listThreads").mockResolvedValue({
-      backend: thread.backend, fetchedAt: 1, threads: [{
-        id: thread.threadId, source: thread.backend, title: "Stacked review", titleSource: "explicit",
-        linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Review stack" }],
-      }],
-    });
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const listing = vi.spyOn(getDesktopBackendRegistry(), "listThreads").mockResolvedValue([{
+      id: thread.threadId, source: thread.backend, title: "Stacked review", titleSource: "explicit",
+      linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Review stack" }],
+    }]);
     const project = vi.spyOn(getDesktopStackReader(), "read");
     onTestFinished(() => { listing.mockRestore(); project.mockRestore(); });
     const review = { ...thread, context: { workspacePath: cwd, pullRequest: prs[0], pullRequests: prs } };
@@ -12881,15 +12880,13 @@ describe("app server ipc", () => {
       backend: "claude", primaryRepoKey: "github.com/fixture/review-stack-read", prs: [prs[0]!],
     });
     attach([{ ...prs[1]!, linkedDirectoryPaths: [linked] }]);
-    listing.mockResolvedValue({
-      backend: thread.backend, fetchedAt: 1, threads: [{
-        id: thread.threadId, source: thread.backend, title: "Upper review", titleSource: "explicit",
-        linkedDirectories: [{ id: linked, path: linked, kind: "local", label: "Upper" }],
-      }, {
-        id: "review-stack-lower", source: "claude", title: "Lower repair", titleSource: "explicit",
-        linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Lower" }],
-      }],
-    });
+    listing.mockResolvedValue([{
+      id: thread.threadId, source: thread.backend, title: "Upper review", titleSource: "explicit",
+      linkedDirectories: [{ id: linked, path: linked, kind: "local", label: "Upper" }],
+    }, {
+      id: "review-stack-lower", source: "claude", title: "Lower repair", titleSource: "explicit",
+      linkedDirectories: [{ id: cwd, path: cwd, kind: "local", label: "Lower" }],
+    }]);
     const observation = { readActivity: vi.fn(), heldBy: vi.fn(), observeOperation: vi.fn(), unavailable: vi.fn() };
     let repairing = true;
     const activity = vi.spyOn(appServerService, "stackThreadActivity").mockImplementation(async (key) => {

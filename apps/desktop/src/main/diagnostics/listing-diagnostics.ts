@@ -48,7 +48,7 @@ const LABELS = new Set([
   "demand", "refresh", "continuation", "rebaseline", "pins", "turn", "thread", "metadata", "federation", "messaging-bindings", "timer", "visibility", "event", "cursor-expired", "page-budget", "owner-invalidated", "provider-fallback",
   "turn-cwd", "branch-drift", "transcript-image-roots", "workspace-handoff", "thread-dependency-titles", "retained-owner-membership",
   "durable-turn-ownership",
-  "thread-todo-owners",
+  "thread-todo-owners", "stack-inventory", "forge-thread-scope", "selected-stack-detail", "ipc-list-threads",
   "thread-list", "renderer-navigation-query", "federation-navigation-query", "owner-navigation-metadata", "navigation-snapshot", "startup-prewarm", "startup-provider-refresh", "authentication-recovery", "archive-cleanup", "thread-id-lookup", "agent-thread-inspection", "notification-context", "title-generation", "federation-thread-search",
 ]);
 /** Caller suffixes are fixed code vocabulary, not arbitrary request text. */
