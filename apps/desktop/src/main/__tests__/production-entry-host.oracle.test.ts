@@ -31,7 +31,10 @@ const entries = [
   "src/renderer/index.html",
   "src/renderer/storage-maintenance.html",
 ];
-const worker = "src/renderer/src/features/thread-detail/image-diff/pixel-diff.worker.ts";
+const inlineWorkers = [
+  "src/renderer/src/features/thread-detail/image-diff/pixel-diff.worker.ts",
+  "src/renderer/src/features/thread-detail/pdf/pdf.worker.ts",
+];
 const audioWorklet = "src/renderer/src/features/composer/dictation-capture.worklet.js";
 // The Outpost daemon loads this before the owner starts (sandbox preflight).
 const outpostSandboxEntry = "src/main/headless/outpost-codex-sandbox.ts";
@@ -150,7 +153,7 @@ it("covers every configured production entry, inline worker, and audio worklet",
       workers.push(path.relative(desktop, fs.existsSync(candidate) ? candidate : `${candidate}.ts`).replaceAll(path.sep, "/"));
     }
   }
-  expect(workers).toEqual([worker]);
+  expect(workers.sort()).toEqual([...inlineWorkers].sort());
   expect(worklets).toEqual([audioWorklet]);
   expect(nodeWorkerLaunchers).toEqual([path.join(desktop, chromiumTraceUtility)]);
   expect(otherWorkerDeclarations).toEqual([]);
@@ -169,7 +172,7 @@ it("covers every configured production entry, inline worker, and audio worklet",
   console.info("production-entry-oracle inventory", JSON.stringify({ wallMs: performance.now() - started }));
 });
 
-for (const entry of [...entries.filter((entry) => entry !== "src/main/index.ts"), worker, audioWorklet, outpostSandboxEntry]) {
+for (const entry of [...entries.filter((entry) => entry !== "src/main/index.ts"), ...inlineWorkers, audioWorklet, outpostSandboxEntry]) {
   it(`${entry} retains no owner getter in its executable bundle`, async (owner) => {
     const script = entry.endsWith(".html")
       ? fs.readFileSync(path.join(desktop, entry), "utf8").match(/<script\s+type="module"\s+src="([^"]+)"/)?.[1]
