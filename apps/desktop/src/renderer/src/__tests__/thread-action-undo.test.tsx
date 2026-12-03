@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { NavigationSnapshot, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationSnapshot, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { App } from "../App";
 import type { DesktopApi } from "../lib/desktop-api";
 import { navigationOwnerApiFixture } from "../test/navigation-owner-api-fixture";
@@ -18,9 +18,10 @@ type Command = "Archive Thread" | "Settle" | "Unsettle" | "Snooze";
 
 async function replay(command: Command) {
   const backend = "codex" as const;
+  const directory = { id: "audit", label: "Undo project", kind: "local" as const, path: "/fixture/undo" };
   const target: NavigationThreadSummary = {
     id: "thread-undo-target", title: "Undo audit target", titleSource: "explicit",
-    source: backend, updatedAt: 30, linkedDirectories: [],
+    source: backend, updatedAt: 30, linkedDirectories: [directory],
     inbox: { inInbox: false },
     ...(command === "Unsettle" ? { settledAt: 50 } : {}),
   };
@@ -68,7 +69,9 @@ async function replay(command: Command) {
       platform: "darwin",
       readPopulation: async (): Promise<NavigationSnapshot> => ({
         backend: "all", fetchedAt: 100, unchanged: false,
-        inboxThreadKeys: [], directories: [],
+        inboxThreadKeys: [],
+        directories: [{ key: "directory:/fixture/undo", kind: "directory", label: directory.label, path: directory.path,
+          threadKeys: isArchived ? [] : [buildThreadIdentityKey(backend, thread.id)], needsAttentionCount: 0, settledCollapsed: false }],
         launchpadDefaults: { backend, executionMode: "default" },
         threads: isArchived ? [] : [thread],
       }),
@@ -97,6 +100,11 @@ async function replay(command: Command) {
   });
   await act(async () => { render(<App />); });
   const sidebar = screen.getByRole("complementary", { name: "Threads" });
+  if (command === "Unsettle") {
+    fireEvent.click(await within(sidebar).findByRole("tab", { name: /^Directories/ }));
+    const project = await within(sidebar).findByRole("button", { name: /^Undo project/ });
+    if (project.getAttribute("aria-expanded") === "false") fireEvent.click(project);
+  }
   const row = await within(sidebar).findByRole("button", { name: target.title });
   fireEvent.contextMenu(row);
   const menu = screen.getByRole("menu");

@@ -19,6 +19,7 @@ import {
   navigationAttentionDelta,
   navigationQuerySnapshotToken,
   navigationSettledThreadKeys,
+  sidebarThreadIsFiled,
   type NavigationEntrySources,
   type NavigationQueryIndex,
   type NavigationQueryMaterialization,
@@ -320,7 +321,7 @@ function validateRequest(request: NavigationQueryRequest): void {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid directory Settled split.");
   }
   if (request.query.kind === "children" && request.query.settled !== undefined
-    && (request.query.settled !== "exclude" || request.query.directoryKey === undefined)) {
+    && request.query.settled !== "exclude") {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid children Settled split.");
   }
   if (request.query.kind === "directory" && request.query.snoozed !== undefined
@@ -934,7 +935,7 @@ export class NavigationQueryStore {
       this.options.onAttentionWork?.("rank", delta.rows.size);
       const patch = reconcileNavigationAttentionDelta({
         order: previous.order, rows: delta.rows, promoteOnTurnEnd, observedAt,
-        now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+        isFiled: sidebarThreadIsFiled(index), now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
         approvalRequestThreadKeys: index.approvalRequestThreadKeys,
         userInputRequestThreadKeys: index.userInputRequestThreadKeys,
         openQuestionThreadKeys: index.openQuestionThreadKeys,
@@ -981,7 +982,7 @@ export class NavigationQueryStore {
     this.options.onAttentionWork?.("rank", index.threads.length);
     const order = reconcileNavigationAttentionOrder({
       previous: previous?.order, threads: index.threads, complete, promoteOnTurnEnd, observedAt,
-      now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+      isFiled: sidebarThreadIsFiled(index), now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
       approvalRequestThreadKeys: index.approvalRequestThreadKeys,
       userInputRequestThreadKeys: index.userInputRequestThreadKeys,
       openQuestionThreadKeys: index.openQuestionThreadKeys,

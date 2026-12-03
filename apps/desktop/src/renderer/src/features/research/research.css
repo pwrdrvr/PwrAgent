@@ -11,11 +11,13 @@
 .research-group { margin: 4px 0 0; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* Buttons and links */
-.research-button { border: 1px solid var(--border-strong); border-radius: 6px; padding: 5px 9px; background: var(--bg-panel-elevated); color: var(--text-primary); font: inherit; font-size: 11px; cursor: pointer; }
-.research-button:hover:not(:disabled) { background: var(--bg-panel-hover); }
+/* The neutral tone is under `:where` so a modifier always outranks it, including the shared
+   `.button--danger` in app.css, whose load order against this file is not fixed. */
+.research-button { border-width: 1px; border-style: solid; border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11px; cursor: pointer; }
+:where(.research-button) { border-color: var(--border-strong); background: var(--bg-panel-elevated); color: var(--text-primary); }
+:where(.research-button):hover:not(:disabled) { background: var(--bg-panel-hover); }
 .research-button--primary { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-bright); }
 .research-button--ghost { border-color: transparent; background: transparent; color: var(--text-secondary); }
-.research-button--danger { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger-text); }
 .research-panel button:disabled { opacity: 0.5; cursor: default; }
 .research-panel button:focus-visible, .research-panel input:focus-visible, .research-panel textarea:focus-visible, .research-panel .select-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .research-link, .research-evidence { border: 0; padding: 0; background: transparent; color: var(--accent); font: inherit; font-size: 11px; line-height: 1.5; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
@@ -57,7 +59,7 @@
 .research-meter i { flex: 1; height: 4px; border-radius: 2px; background: var(--border-strong); }
 .research-meter i.is-on { background: var(--accent); }
 .research-bounds { gap: 10px; padding: 10px; border: 1px solid var(--accent-border); border-radius: 6px; background: var(--bg-panel); }
-.research-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--danger-border); border-radius: 6px; background: var(--bg-panel); }
+.research-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-panel); }
 .research-confirm p { color: var(--text-primary); font-size: 12px; line-height: 1.5; }
 
 /* Tabs */

@@ -184,8 +184,10 @@ export async function chooseComposerWorkspaceAction(page: Page, action: string):
  * Starts dictation: the row's button, or ⋮'s item when dictation has folded.
  * A listening dictation never folds, so its Stop button is always in the row.
  */
-export async function startComposerDictation(page: Page): Promise<void> {
-  const name = "Dictate with OpenAI";
+export async function startComposerDictation(
+  page: Page,
+  name: string = "Dictate with OpenAI",
+): Promise<void> {
   if (await isComposerTierFolded(page, "dictation", composerRowButton(page, name))) {
     const menu = await openComposerThreadOptions(page);
     await menu.getByRole("menuitem", { name, exact: true }).click();

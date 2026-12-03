@@ -1572,6 +1572,21 @@ export type ManagedCodexTrackLookup = ManagedCodexTrackTags & {
 /** Which context window PwrAgent launches Claude models with. */
 export type ClaudeContextWindowSetting = "1m" | "standard";
 
+export type DesktopAudioTranscriptionProvider = "auto" | "apple" | "openai";
+
+export type DesktopAppleSpeechAvailability =
+  | "ready"
+  | "assets-missing"
+  | "needs-macos-26"
+  | "unsupported"
+  | "unavailable";
+
+export type DesktopAppleSpeechStatus = {
+  availability: DesktopAppleSpeechAvailability;
+  locales: string[];
+  supportedLocales: string[];
+};
+
 export type DesktopSettingsSnapshot = {
   fetchedAt: number;
   configPath: string;
@@ -1881,6 +1896,10 @@ export type DesktopSettingsSnapshot = {
      */
     openaiDecisions?: DesktopOpenAIDecisionsSettingsSnapshot;
     audioTranscriptionEnabled?: DesktopSettingsValue<boolean>;
+    /** Dictation backend selection (`[models] audio_transcription_provider`). */
+    audioTranscriptionProvider?: DesktopSettingsValue<DesktopAudioTranscriptionProvider>;
+    /** Local macOS on-device Speech availability (non-persistent host capability). */
+    audioTranscriptionAppleStatus?: DesktopAppleSpeechStatus;
     /**
      * `[models.claude] context_window`: `1m` keeps Claude Code's default
      * (each model's 1M window when it has one); `standard` launches Claude
@@ -2309,6 +2328,8 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    /** Dictation backend selection (`[models] audio_transcription_provider`). */
+    audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
     /** Named API key id bound to audio transcription (`null` clears). */
     audioTranscriptionApiKeyId?: string | null;
     claudeContextWindow?: ClaudeContextWindowSetting;

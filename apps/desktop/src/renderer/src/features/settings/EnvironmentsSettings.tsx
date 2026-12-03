@@ -1287,7 +1287,7 @@ function ActionRow(props: {
           <div className="env-action__foot">
             <span className="spacer" />
             <button
-              className="button button--secondary env-button--danger env-button--small"
+              className="button button--danger env-button--small"
               type="button"
               onClick={props.onDelete}
             >

@@ -111,7 +111,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
                     </p>
                   </div>
                   <button
-                    className="button button--ghost settings-danger-button"
+                    className="button button--danger"
                     type="button"
                     aria-label={`Delete ${decision.name}`}
                     onClick={() => setCandidate(decision)}
@@ -145,7 +145,7 @@ export function ProfileDecisionsSettings(props: { desktopApi?: ProfileDecisionsA
                 Cancel
               </button>
               <button
-                className="button button--ghost settings-danger-button"
+                className="button button--danger"
                 disabled={deleting}
                 type="button"
                 onClick={() => void remove()}

@@ -46,7 +46,7 @@ function requireFactoryWindow(event: IpcMainInvokeEvent): void {
 export function registerFactoryIpcHandlers(
   owner: {
     readFactoryProject(request: unknown): Promise<FactoryProjectProjection>;
-    listFactoryProjects(): Promise<FactoryProjectOption[]>;
+    listFactoryProjects(includePinned?: boolean): Promise<FactoryProjectOption[]>;
   },
   admission?: Pick<FactoryAdmission, "command">,
   landing?: false | ((request: unknown) => Promise<unknown>),
@@ -101,7 +101,7 @@ export function registerFactoryIpcHandlers(
   });
   ipcMain.handle(FACTORY_PROJECTS_CHANNEL, (event) => {
     requireFactoryWindow(event);
-    return owner.listFactoryProjects();
+    return owner.listFactoryProjects(true);
   });
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);
