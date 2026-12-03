@@ -1393,8 +1393,18 @@ export class NavigationWindowQueries {
   async rebaseline(id: string, anchor: NavigationQueryAnchor): Promise<void> {
     const resource = this.resources.get(id);
     if (!resource) return;
+    const { request, stale, error } = resource.value.state;
+    const directoryReveal = request.consumer === "main-sidebar" && request.query.kind === "directory" && anchor.kind === "thread";
+    // A start may already have invalidated this page. Give the current range
+    // its refresh before deciding whether the selected root needs a seek.
+    if (directoryReveal && stale && !error && !resource.pending) void this.read(resource, false);
     while (this.isCurrent(resource) && resource.pending) await resource.pending;
     if (!this.isCurrent(resource)) return;
+    const state = resource.value.state;
+    // A directory reveal can scroll to a loaded root in place. Seeking it
+    // again would discard the preceding rows and the operator's loaded depth.
+    if (directoryReveal && !state.stale && !state.error
+      && state.page?.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, anchor.ref))) return;
     resource.anchor = anchor;
     resource.membershipUncertain = true;
     return this.read(resource, false, anchor);
@@ -1629,6 +1639,12 @@ export class NavigationWindowQueries {
         const before = resource.value.state.page;
         this.acceptState(resource, next, Boolean(cursor));
         const page = resource.value.state.page;
+        // A reveal can find a newly started root at offset zero. Keep that
+        // page following the head when later starts move the revealed row down.
+        if (started.request.consumer === "main-sidebar" && started.request.query.kind === "directory"
+          && anchor && navigationAnchorsEqual(resource.anchor, anchor) && page && !page.rangeStart) {
+          resource.anchor = undefined;
+        }
         if (page && page !== before && (started.request.query.kind === "children" || started.request.query.kind === "exact")) {
           const epoch = cursor && before ? this.placementEpochs.get(before) : placementEpoch;
           if (epoch !== undefined) this.placementEpochs.set(page, epoch);

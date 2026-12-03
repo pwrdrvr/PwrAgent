@@ -865,6 +865,37 @@ const unpinnedDirectory = () => new Map([["directory:project", { ...request(),
 const loadedThreads = (queries: NavigationWindowQueries) =>
   queries.getSnapshot().resources.get("directory:project")?.state.page?.entries.map(({ row }) => row.ref.threadId);
 
+it.each(["already visible", "visible during invalidation", "newly started"] as const)("keeps new starts visible when the revealed directory root is %s", async (scenario) => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const read = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await vi.waitFor(() => expect(loadedThreads(queries)).toHaveLength(10));
+    const target = scenario === "newly started" ? "started-first" : "thread-4";
+    if (scenario === "visible during invalidation") {
+      owned.threads.unshift("concurrent-start");
+      owned.revision = "concurrent-start";
+      queries.invalidate();
+    }
+    if (scenario === "newly started") {
+      // Exact selection can know about a new thread before the directory refreshes.
+      owned.threads.unshift(target);
+      owned.revision = "first-start";
+    }
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: target } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+
+    owned.threads.unshift("next-start");
+    owned.revision = "next-start";
+    queries.invalidate();
+    await queries.refresh();
+    // At the beginning of the section, the first page tracks the owner's newest roots.
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.rangeStart ?? 0).toBe(0);
+  } finally { queries.dispose(); }
+});
+
 it("keeps a directory list working after the selected root it was revealed at leaves the directory", async () => {
   // Twelve threads: the selected thread's root is on the second page, so
   // selection reveals it with an anchored rebaseline. That anchor is then
@@ -923,25 +954,25 @@ it("re-anchors a mid-list window on the nearest surviving row when its anchor le
 });
 
 it("loads more after an idle cursor expires even when the remembered anchor has left", async () => {
-  const owned = { threads: threadNames(12), revision: "initial", expiredCursors: new Set<string>() };
+  const owned = { threads: threadNames(24), revision: "initial", expiredCursors: new Set<string>() };
   const read = directoryOwner(owned);
   const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
   queries.setDemand(unpinnedDirectory());
   await vi.waitFor(() => expect(loadedThreads(queries)).toHaveLength(10));
-  await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-0" } });
-  expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.nextCursor).toBe("initial:10");
+  await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-11" } });
+  expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.nextCursor).toBe("initial:21");
 
   // Owners keep a cursor for 60 seconds. The remembered anchor also left
   // while the operator read the page.
-  owned.threads = owned.threads.filter((threadId) => threadId !== "thread-0");
+  owned.threads = owned.threads.filter((threadId) => threadId !== "thread-11");
   owned.revision = "archived";
-  owned.expiredCursors.add("initial:10");
+  owned.expiredCursors.add("initial:21");
   await queries.loadMore("directory:project");
 
   const state = queries.getSnapshot().resources.get("directory:project")!.state;
   expect(state.error).toBeUndefined();
   expect(state.rebaselineRequired).toBeFalsy();
-  expect(loadedThreads(queries)).toEqual(threadNames(12).slice(1));
+  expect(loadedThreads(queries)).toEqual(threadNames(24).slice(12));
   queries.dispose();
 });
 
