@@ -4419,6 +4419,14 @@ class DesktopAppServerService {
     }))];
   }
 
+  private async listScopedStackThreads(): Promise<AppServerThreadSummary[]> {
+    const threads = await getDesktopBackendRegistry().listThreads({
+      callerReason: "stack-inventory",
+      cacheOnlyArchivedMetadata: true,
+    });
+    return await hydrateRetainedThreadOverlayData(this.getOverlayStore(), threads);
+  }
+
   private createPrStackScopeReader(
     source: StackCheckoutSource = "review-hold",
     demand: PrMetadataDemand = {},
@@ -4428,7 +4436,7 @@ class DesktopAppServerService {
       catalogs: ReturnType<StackReader["preflightCatalogs"]>;
       project: () => ReturnType<StackReader["read"]>;
     }>();
-    let listing: Promise<AppServerListThreadsResponse> | undefined;
+    let listing: Promise<AppServerThreadSummary[]> | undefined;
     let inventory: ReturnType<DesktopAppServerService["readScopedStackInventory"]> | undefined;
     return (directories: readonly string[]) => {
       demand.signal?.throwIfAborted();
@@ -4439,7 +4447,7 @@ class DesktopAppServerService {
       const observation = new StackReadObservation(demand, { source });
       let projection: ReturnType<StackReader["read"]> | undefined;
       const project = async () => {
-        const { threads } = await (listing ??= this.listThreads({}));
+        const threads = await (listing ??= this.listScopedStackThreads());
         await observation.revalidateAfterListing();
         return await this.projectScopedStackInventory(
           directories, observation, inventory ??= this.readScopedStackInventory(threads), undefined, observeActivity,
@@ -4705,7 +4713,7 @@ class DesktopAppServerService {
   ) {
     observation.demand.signal?.throwIfAborted();
     if (!directories.length) return { stacks: [], catalogs: [] };
-    const { threads } = await this.listThreads({});
+    const threads = await this.listScopedStackThreads();
     await observation.revalidateAfterListing();
     return await this.projectScopedStackInventory(
       directories, observation, this.readScopedStackInventory(threads, scope), publishingPrs,

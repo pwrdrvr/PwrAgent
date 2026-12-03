@@ -122,6 +122,19 @@ describe("bounded listing diagnostics", () => {
     },
   );
 
+  it.each(["stack-inventory", "selected-stack-detail", "ipc-list-threads"])(
+    "retains only the fixed archive metadata suffix for %s", (base) => {
+      const diagnostics = new ListingDiagnostics();
+      diagnostics.setEnabled(true);
+      const archived = `${base}:archived-metadata`;
+      const callers = [base, archived, `${base}:/fixture/request`, `${archived}:archived-metadata`,
+        "private-label:archived-metadata", base.repeat(20)];
+      for (const caller of callers) diagnostics.record("provider-rpc", "start", { caller });
+      expect(diagnostics.snapshot().events.map(event => event.caller))
+        .toEqual([base, archived, "unknown", "unknown", "unknown", "unknown"]);
+    },
+  );
+
   it("keeps async causes isolated and links reused promises without retaining them", async () => {
     const diagnostics = new ListingDiagnostics();
     diagnostics.setEnabled(true);
