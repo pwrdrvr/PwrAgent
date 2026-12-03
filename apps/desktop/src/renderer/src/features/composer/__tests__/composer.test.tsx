@@ -10507,7 +10507,10 @@ describe("Composer", () => {
     await openReviewComposer();
     fireEvent.click(screen.getByRole("button", { name: /Attached PR/ }));
     expect(pullRequestChoices()).toEqual(["#11 Change 11", "#10 Change 10", "#9 Change 9"]);
-    expect(within(pullRequestPicker()).getByText("merged 30m ago")).toBeInTheDocument();
+    // The date phrase sits in its own nowrap span, so match the whole age label.
+    expect(
+      [...pullRequestPicker().querySelectorAll(".review-pr-picker__age")].map((age) => age.textContent),
+    ).toContain("merged 30m ago");
     choosePullRequest(prs[0].url);
     choosePullRequest(prs[2].url);
     expect(checkedPullRequestUrls()).toEqual([prs[2].url, prs[0].url]);

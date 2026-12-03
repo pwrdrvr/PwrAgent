@@ -59484,6 +59484,15 @@ select.composer__review-input {
   margin: 0;
 }
 
+/* The `org/repo` prefix sits in a track that collapses under a min-content
+   constraint, so the chip's min-content is its dot, number and badges. The
+   row's chip track can then hold the number whole while the prefix still
+   fills whatever room is left. */
+.review-pr-picker__row .pr-chip__label:has(> .pr-chip__repo) {
+  display: inline-grid;
+  grid-template-columns: minmax(0, max-content) max-content;
+}
+
 .review-pr-picker__text {
   display: flex;
   min-width: 0;
@@ -59520,6 +59529,10 @@ select.composer__review-input {
   cursor: pointer;
   font-size: 11px;
   line-height: 18px;
+  white-space: nowrap;
+}
+
+.review-pr-picker__age-when {
   white-space: nowrap;
 }
 
@@ -59969,8 +59982,11 @@ select.composer__review-input {
     max-height: min(192px, 24dvh);
   }
 
+  /* The chip track never drops below the chip's number and badges; at the
+     narrow floor the age wraps (`opened` / `Nov 26`) before a 7-digit
+     number clips. */
   .review-pr-picker__row {
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(min-content, 1fr) auto;
     row-gap: 2px;
     padding: 5px 6px;
   }
@@ -59991,11 +60007,16 @@ select.composer__review-input {
     grid-column: 3;
     grid-row: 1;
     justify-self: end;
+    text-align: end;
+    white-space: normal;
   }
 
+  /* Inline-size containment keeps the nowrap title and branch out of the
+     chip track's min-content; the text still stretches across the row. */
   .review-pr-picker__text {
     grid-column: 2 / -1;
     grid-row: 2;
+    contain: inline-size;
   }
 }
 
