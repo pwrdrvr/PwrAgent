@@ -49,9 +49,12 @@ export async function startDictationCapture(
     await context.resume();
     checkMicrophone();
 
-    const audio = context;
     return { playReadyTone: () => {
-      if (audio.state !== "running") return;
+      if (signal.aborted) return;
+      // The capture context opened its output before a Bluetooth headset
+      // switched to its call profile, and that output can stay silent after
+      // the switch. A context opened now plays on the current route.
+      const audio = new AudioContext();
       // Two short rising notes, quiet enough to sit under speech.
       const gain = audio.createGain();
       gain.connect(audio.destination);
@@ -66,6 +69,7 @@ export async function startDictationCapture(
         gain.gain.linearRampToValueAtTime(0, at + 0.08);
         note.start(at);
         note.stop(at + 0.09);
+        if (index === 1) note.onended = () => void audio.close().catch(() => undefined);
       }
     }, finish: async () => {
       stopTracks();
