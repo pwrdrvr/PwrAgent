@@ -1870,7 +1870,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       launchpads: {
         getDirectoryLaunchpad: (...args) => overlayStore.getDirectoryLaunchpad(...args),
         getLaunchpadDefaults: (...args) => overlayStore.getLaunchpadDefaults(...args),
-        upsertDirectoryLaunchpad: (...args) => overlayStore.upsertDirectoryLaunchpad(...args),
+        mutateDirectoryLaunchpad: (...args) => overlayStore.mutateDirectoryLaunchpad(...args),
         resetDirectoryLaunchpad: (...args) => overlayStore.resetDirectoryLaunchpad(...args),
         setLaunchpadDefaults: (...args) => overlayStore.setLaunchpadDefaults(...args),
         // The directory service tests for it before calling it, as the
