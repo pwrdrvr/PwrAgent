@@ -102,24 +102,32 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     recordObservedCiDurations(ciTrackerRef.current, rows, incomingAnchorMs);
     return { rows, anchorNowMs: incomingAnchorMs };
   });
+  const snapshotRef = useRef<TimelineSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
 
-  const hoveredKeyRef = useRef<string | null>(null);
+  const pointerHoveredKeyRef = useRef<string | null>(null);
   const pendingSnapshotRef = useRef<TimelineSnapshot | null>(null);
-  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [pointerHoveredKey, setPointerHoveredKey] = useState<string | null>(null);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
 
   // Stale-while-revalidate: record observed transitions in memory immediately,
-  // and never reorder a PR across groups mid-hover.
+  // and defer cross-group reorders only during active pointer hover (never
+  // while keyboard focus rests on a row).
   useEffect(() => {
+    if (snapshotRef.current.rows === rows && snapshotRef.current.anchorNowMs === incomingAnchorMs) {
+      return;
+    }
     recordObservedDwellTransitions(dwellHistoryRef.current, rows, incomingAnchorMs);
     recordObservedCiDurations(ciTrackerRef.current, rows, incomingAnchorMs);
     const nextSnapshot: TimelineSnapshot = { rows, anchorNowMs: incomingAnchorMs };
-    if (hoveredKeyRef.current !== null && groupAssignmentChanged(snapshot.rows, rows)) {
+    if (pointerHoveredKeyRef.current !== null && groupAssignmentChanged(snapshotRef.current.rows, rows)) {
       pendingSnapshotRef.current = nextSnapshot;
       return;
     }
     pendingSnapshotRef.current = null;
+    snapshotRef.current = nextSnapshot;
     setSnapshot(nextSnapshot);
-  }, [incomingAnchorMs, rows, snapshot.rows]);
+  }, [incomingAnchorMs, rows]);
 
   const projection = useMemo(
     () => projectFactoryTimeline({
@@ -140,6 +148,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const leftRailRef = useRef<HTMLDivElement>(null);
   const zoomIndexRef = useRef<number>(1);
   const pphRef = useRef<number>(FACTORY_TIMELINE_ZOOMS[1]);
 
@@ -153,13 +162,15 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     const oldPph = pphRef.current;
     const nextPph = FACTORY_TIMELINE_ZOOMS[clamped]!;
     pphRef.current = nextPph;
-    const centreX = scroller.scrollLeft + scroller.clientWidth / 2;
+    const railWidth = leftRailRef.current?.offsetWidth ?? 320;
+    const visibleWidth = Math.max(0, scroller.clientWidth - railWidth);
+    const centreX = scroller.scrollLeft + visibleWidth / 2;
     const hourAtCentre = oldPph > 0 ? centreX / oldPph : FACTORY_TIMELINE_SPAN_HOURS;
     canvas.style.setProperty("--pph", `${nextPph}px`);
     canvas.dataset.zoom = nextPph >= FACTORY_TIMELINE_WIDE_PPH ? "wide" : "narrow";
     const targetScroll = anchorNow
-      ? FACTORY_TIMELINE_SPAN_HOURS * nextPph - scroller.clientWidth + 160
-      : hourAtCentre * nextPph - scroller.clientWidth / 2;
+      ? FACTORY_TIMELINE_SPAN_HOURS * nextPph - visibleWidth + 160
+      : hourAtCentre * nextPph - visibleWidth / 2;
     scroller.scrollLeft = Math.max(0, targetScroll);
   }, []);
 
@@ -173,22 +184,35 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
   });
   const { show: showTooltip, hide: hideTooltip } = tooltip;
 
-  const handleRowEnter = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
-    hoveredKeyRef.current = item.row.key;
-    setHoveredKey(item.row.key);
+  const handleRowPointerEnter = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
+    pointerHoveredKeyRef.current = item.row.key;
+    setPointerHoveredKey(item.row.key);
     showTooltip(target, <TimelineHoverCard item={item} />);
   }, [showTooltip]);
 
-  const handleRowLeave = useCallback((rowKey: string) => {
-    if (hoveredKeyRef.current === rowKey) {
-      hoveredKeyRef.current = null;
-      setHoveredKey(null);
+  const handleRowPointerLeave = useCallback((rowKey: string) => {
+    if (pointerHoveredKeyRef.current === rowKey) {
+      pointerHoveredKeyRef.current = null;
+      setPointerHoveredKey(null);
       hideTooltip();
       if (pendingSnapshotRef.current) {
         const queued = pendingSnapshotRef.current;
         pendingSnapshotRef.current = null;
+        snapshotRef.current = queued;
         setSnapshot(queued);
       }
+    }
+  }, [hideTooltip]);
+
+  const handleRowFocus = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
+    setFocusedKey(item.row.key);
+    showTooltip(target, <TimelineHoverCard item={item} />);
+  }, [showTooltip]);
+
+  const handleRowBlur = useCallback((rowKey: string) => {
+    setFocusedKey((prev) => (prev === rowKey ? null : prev));
+    if (pointerHoveredKeyRef.current !== rowKey) {
+      hideTooltip();
     }
   }, [hideTooltip]);
 
@@ -221,8 +245,15 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
       />
       <DwellSummaryBand projection={projection} />
 
-      <div className="factory-timeline__grid">
-        <div className="factory-timeline__left">
+      <div
+        className="factory-timeline__grid"
+        ref={scrollRef}
+        tabIndex={0}
+        role="region"
+        aria-label="Timeline canvas"
+        data-testid="factory-timeline-scroll"
+      >
+        <div className="factory-timeline__left" ref={leftRailRef}>
           <div className="factory-timeline__axis-left">
             <span className="factory-timeline__legend-inline">
               <span><i className="factory-timeline__swatch-bar" data-bucket="agent" aria-hidden="true" />agent</span>
@@ -251,31 +282,29 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                     <>{" "}<span className="factory-timeline__group-aside">{group.aside}</span></>
                   ) : null}
                 </button>
-                {isExpanded ? group.rows.map((item) => (
-                  <TimelineRowLeft
-                    key={item.row.key}
-                    item={item}
-                    selected={selectedKey === item.row.key}
-                    hovered={hoveredKey === item.row.key}
-                    tooltipId={hoveredKey === item.row.key && tooltip.visible ? tooltip.tooltipId : undefined}
-                    onSelect={onSelect}
-                    onEnter={handleRowEnter}
-                    onLeave={handleRowLeave}
-                  />
-                )) : null}
+                {isExpanded ? group.rows.map((item) => {
+                  const isActive = pointerHoveredKey === item.row.key || focusedKey === item.row.key;
+                  return (
+                    <TimelineRowLeft
+                      key={item.row.key}
+                      item={item}
+                      selected={selectedKey === item.row.key}
+                      hovered={isActive}
+                      tooltipId={isActive && tooltip.visible ? tooltip.tooltipId : undefined}
+                      onSelect={onSelect}
+                      onPointerEnter={handleRowPointerEnter}
+                      onPointerLeave={handleRowPointerLeave}
+                      onFocusRow={handleRowFocus}
+                      onBlurRow={handleRowBlur}
+                    />
+                  );
+                }) : null}
               </Fragment>
             );
           })}
         </div>
 
-        <div
-          className="factory-timeline__right"
-          ref={scrollRef}
-          tabIndex={0}
-          role="region"
-          aria-label="Timeline canvas"
-          data-testid="factory-timeline-scroll"
-        >
+        <div className="factory-timeline__right">
           <div
             className="factory-timeline__canvas"
             ref={canvasRef}
@@ -321,10 +350,10 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                       key={item.row.key}
                       item={item}
                       selected={selectedKey === item.row.key}
-                      hovered={hoveredKey === item.row.key}
+                      hovered={pointerHoveredKey === item.row.key || focusedKey === item.row.key}
                       onSelect={onSelect}
-                      onEnter={handleRowEnter}
-                      onLeave={handleRowLeave}
+                      onEnter={handleRowPointerEnter}
+                      onLeave={handleRowPointerLeave}
                     />
                   )) : null}
                 </Fragment>
@@ -509,10 +538,22 @@ function TimelineRowLeft(props: {
   hovered: boolean;
   tooltipId?: string;
   onSelect: (row: FactoryRow) => void;
-  onEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
-  onLeave: (rowKey: string) => void;
+  onPointerEnter: (item: FactoryTimelineRow, target: HTMLElement) => void;
+  onPointerLeave: (rowKey: string) => void;
+  onFocusRow: (item: FactoryTimelineRow, target: HTMLElement) => void;
+  onBlurRow: (rowKey: string) => void;
 }) {
-  const { item, selected, hovered, tooltipId, onSelect, onEnter, onLeave } = props;
+  const {
+    item,
+    selected,
+    hovered,
+    tooltipId,
+    onSelect,
+    onPointerEnter,
+    onPointerLeave,
+    onFocusRow,
+    onBlurRow,
+  } = props;
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
   const trailingMeta = item.runningChecksCount > 0
     ? `${item.runningChecksCount} running`
@@ -530,10 +571,10 @@ function TimelineRowLeft(props: {
       aria-current={selected ? "true" : undefined}
       aria-describedby={tooltipId}
       onClick={() => onSelect(item.row)}
-      onMouseEnter={(event) => onEnter(item, event.currentTarget)}
-      onMouseLeave={() => onLeave(item.row.key)}
-      onFocus={(event) => onEnter(item, event.currentTarget)}
-      onBlur={() => onLeave(item.row.key)}
+      onMouseEnter={(event) => onPointerEnter(item, event.currentTarget)}
+      onMouseLeave={() => onPointerLeave(item.row.key)}
+      onFocus={(event) => onFocusRow(item, event.currentTarget)}
+      onBlur={() => onBlurRow(item.row.key)}
     >
       <PullRequestIcon size={14} className="factory-timeline__row-icon" />
       <span className="factory-timeline__row-title" title={item.row.title}>
@@ -659,7 +700,9 @@ function TimelineLaneRight(props: {
 
 function TimelineHoverCard({ item }: { item: FactoryTimelineRow }) {
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
-  const runningBar = item.ciBars.find((bar) => bar.state === "run");
+  const runningBar = (item.activeEstimate
+    ? item.ciBars.find((bar) => bar.state === "run" && bar.estimate === item.activeEstimate)
+    : undefined) ?? item.ciBars.find((bar) => bar.state === "run");
   const titlePrefix = prNumber !== undefined ? `#${prNumber} · ` : "";
 
   return (

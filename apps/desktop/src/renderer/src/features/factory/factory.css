@@ -3842,14 +3842,22 @@
 
 /* ---------- Timeline view (PWR-280) ---------- */
 
-.factory-queue[data-view="timeline"] {
+.factory-queue[data-view="timeline"]:has(> .factory-timeline):not(:has(> .factory-scope[open])) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 8px 24px 12px;
 }
 
-.factory-queue[data-view="timeline"] > .factory-scope {
+.factory-queue[data-view="timeline"]:has(> .factory-timeline):has(> .factory-scope[open]) {
+  padding: 8px 24px 12px;
+}
+
+.factory-queue[data-view="timeline"]:has(> .factory-timeline):has(> .factory-scope[open]) > .factory-timeline {
+  min-height: 420px;
+}
+
+.factory-queue[data-view="timeline"]:has(> .factory-timeline) > .factory-scope {
   flex: none;
   margin-top: 8px;
 }
@@ -4115,31 +4123,31 @@
 .factory-timeline__grid {
   position: relative;
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-columns: 320px max-content;
   min-height: 0;
   flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: auto;
+}
+
+.factory-timeline__grid:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .factory-timeline__left {
+  position: sticky;
+  left: 0;
+  width: 320px;
   border-inline-end: 1px solid var(--border-subtle);
   min-width: 0;
   background: var(--bg-app);
-  z-index: 2;
+  z-index: 3;
 }
 
 .factory-timeline__right {
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
   position: relative;
   background: var(--bg-app);
-}
-
-.factory-timeline__right:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
 }
 
 .factory-timeline__canvas {
@@ -4168,7 +4176,7 @@
   font-size: 11px;
   color: var(--text-muted);
   background: var(--bg-app);
-  z-index: 3;
+  z-index: 4;
 }
 
 .factory-timeline__tick {
@@ -4695,7 +4703,11 @@
 
 @container (max-width: 720px) {
   .factory-timeline__grid {
-    grid-template-columns: 220px minmax(0, 1fr);
+    grid-template-columns: 220px max-content;
+  }
+
+  .factory-timeline__left {
+    width: 220px;
   }
 }
 

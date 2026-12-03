@@ -394,6 +394,8 @@ describe("FactoryTimelineView", () => {
     );
 
     const commitsAfterMount = commitCount;
+    // Mount should not trigger a redundant snapshot-replacement effect commit.
+    expect(commitsAfterMount).toBe(1);
     const canvas = screen.getByTestId("factory-timeline-canvas");
     expect(canvas.style.getPropertyValue("--pph")).toBe("40px");
     expect(canvas.dataset.zoom).toBe("narrow");
@@ -469,6 +471,112 @@ describe("FactoryTimelineView", () => {
     // Leaving hover flushes the pending group change
     fireEvent.mouseLeave(readyRow);
     expect(screen.queryByRole("button", { name: /^Ready, not queued\b/ })).toBeNull();
+  });
+
+  it("does not freeze background board updates while keyboard focus rests on a row", async () => {
+    const initialRows = makeRichBoardRows();
+    const { rerender } = render(
+      <FactoryTimelineView
+        rows={initialRows}
+        observedAt={ANCHOR_MS}
+        onSelect={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    const readyRow = screen.getByRole("button", { name: /Cache resolved feature flags per request/ });
+    fireEvent.focus(readyRow);
+    expect(document.body.querySelector(".factory-timeline__hovercard")).not.toBeNull();
+
+    // Background refresh moving #431 out of Ready must apply immediately even while #431 remains focused.
+    const updatedRows = initialRows.map((r) =>
+      r.pr?.number === 431
+        ? {
+            ...r,
+            lane: "Needs you" as const,
+            reason: "Checks failed",
+            pr: { ...r.pr, activity: { ...r.pr.activity, checks: "failed" as const } },
+          }
+        : r,
+    );
+    await act(async () => {
+      rerender(
+        <FactoryTimelineView
+          rows={updatedRows}
+          observedAt={ANCHOR_MS + 30_000}
+          onSelect={vi.fn()}
+          onOpenThread={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("button", { name: /^Ready, not queued\b/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Failing \/ Conflicts\b/ })).toBeInTheDocument();
+  });
+
+  it("displays the active estimate CI bar in the hover card when an earlier running check lacks 5 runs", () => {
+    const row = makeRow(428, {
+      title: "Multi-check PR",
+      lane: "Waiting",
+      pr: {
+        number: 428,
+        title: "Multi-check PR",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/428",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "devon", updatedAt: ANCHOR_MS - 14 * MINUTE_MS, checks: "pending" },
+      },
+      evidence: {
+        pullRequest: {
+          number: 428,
+          title: "Multi-check PR",
+          url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/428",
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+        },
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        revisionState: "current",
+        ci: "pending",
+        review: "inconclusive",
+        reviewCoverage: "complete",
+        candidate: { kind: "none" },
+        digest: "d-428-multi",
+        receipts: [
+          { kind: "test", name: "new-smoke-job", source: "github", status: "pending" },
+          { kind: "integration", name: "desktop-e2e (macos-26)", source: "github", status: "pending" },
+        ],
+      },
+    });
+
+    render(
+      <FactoryTimelineView
+        rows={[row]}
+        observedAt={ANCHOR_MS}
+        ciDurationsByJob={{
+          "new-smoke-job": [5 * MINUTE_MS, 6 * MINUTE_MS],
+          "desktop-e2e (macos-26)": [
+            20 * MINUTE_MS,
+            22 * MINUTE_MS,
+            24 * MINUTE_MS,
+            21 * MINUTE_MS,
+            23 * MINUTE_MS,
+          ],
+        }}
+        onSelect={vi.fn()}
+        onOpenThread={vi.fn()}
+      />,
+    );
+
+    const prRow = screen.getByRole("button", { name: /Multi-check PR/ });
+    fireEvent.mouseEnter(prRow);
+    const hoverCard = document.body.querySelector(".factory-timeline__hovercard");
+    expect(hoverCard).not.toBeNull();
+    expect(hoverCard).toHaveTextContent("~8m left · est.");
+    expect(hoverCard).toHaveTextContent("median 22m of last 5 runs");
   });
 
   it("integrates Timeline into FactoryWindow view switch and opens the Decision Drawer on row activation", async () => {

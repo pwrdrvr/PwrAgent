@@ -205,6 +205,8 @@ export interface FactoryTimelineProjection {
 export interface FactoryTimelineCiTracker {
   /** Running check start timestamps keyed by `<rowKey>\0<checkName>`. */
   startedAtByKey: Map<string, number>;
+  /** Head commit OID observed when a running check started, keyed by `<rowKey>\0<checkName>`. */
+  headOidByKey?: Map<string, string | undefined>;
   /** Completed run durations in ms keyed by check name (bounded to last 25). */
   durationsByJob: Map<string, number[]>;
 }
@@ -486,6 +488,15 @@ export function classifyTimelineGroup(row: FactoryRow): FactoryTimelineGroupKey 
   return "review";
 }
 
+function isRowMergeQueued(row: FactoryRow): boolean {
+  return Boolean(
+    row.run?.queuedInMergeQueue
+    || row.pr?.localState?.mergeQueueState === "queued"
+    || row.pr?.localState?.mergeQueueState === "group_checks_running"
+    || row.pr?.localState?.mergeQueueState === "merging",
+  );
+}
+
 /** Maps a row's current observed state to exactly one dwell bucket. */
 export function currentRowDwellBucket(row: FactoryRow, group: FactoryTimelineGroupKey): FactoryDwellBucket {
   const { pr, run } = row;
@@ -502,12 +513,7 @@ export function currentRowDwellBucket(row: FactoryRow, group: FactoryTimelineGro
     return "blocked";
   }
   if (group === "ready") {
-    const queued = Boolean(
-      run?.queuedInMergeQueue
-      || pr?.localState?.mergeQueueState === "queued"
-      || pr?.localState?.mergeQueueState === "merging",
-    );
-    return queued ? "ci" : "you";
+    return isRowMergeQueued(row) ? "ci" : "you";
   }
   if (group === "checks") return "ci";
   if (group === "agent") return "agent";
@@ -516,7 +522,15 @@ export function currentRowDwellBucket(row: FactoryRow, group: FactoryTimelineGro
     if (pr?.localState?.agentRunning || run?.status === "active") return "agent";
     return "you";
   }
-  // In review: operator-blocking review states map to `you` or `review`.
+  // In review: active AI review or fix agent work counts as agent time, not human waiting.
+  if (
+    pr?.localState?.agentRunning
+    || pr?.localState?.managedReview === "running"
+    || run?.status === "active"
+    || (run?.activeRole === "Reviewer" && run.steps.some((step) => step.status === "running"))
+  ) {
+    return "agent";
+  }
   if (row.lane === "Needs you") return "you";
   return "review";
 }
@@ -608,6 +622,7 @@ export function recordObservedDwellTransitions(
 export function createCiDurationTracker(): FactoryTimelineCiTracker {
   return {
     startedAtByKey: new Map(),
+    headOidByKey: new Map(),
     durationsByJob: new Map(),
   };
 }
@@ -622,24 +637,43 @@ export function recordObservedCiDurations(
   observedAtMs: number,
 ): void {
   if (!Number.isFinite(observedAtMs)) return;
+  if (!tracker.headOidByKey) {
+    tracker.headOidByKey = new Map();
+  }
+  const activePendingKeys = new Set<string>();
   for (const row of rows) {
     const receipts = row.evidence?.receipts;
     if (receipts && receipts.length > 0) {
       for (const receipt of receipts) {
         if (receipt.kind !== "test" && receipt.kind !== "integration") continue;
         const trackKey = `${row.key}\0${receipt.name}`;
+        const headOid = receipt.headOid ?? row.pr?.revision?.headOid ?? row.run?.headOid;
         if (receipt.status === "pending") {
-          if (!tracker.startedAtByKey.has(trackKey)) {
-            const candidateStart = row.run?.verification?.verifiedAt ?? row.pr?.activity?.updatedAt;
+          activePendingKeys.add(trackKey);
+          const prevStart = tracker.startedAtByKey.get(trackKey);
+          const prevHead = tracker.headOidByKey.get(trackKey);
+          const headChanged = headOid !== undefined && prevHead !== undefined && prevHead !== headOid;
+          if (prevStart === undefined || headChanged) {
+            const candidateStart = headChanged
+              ? (row.pr?.activity?.updatedAt !== undefined && row.pr.activity.updatedAt > (prevStart ?? -Infinity)
+                  ? row.pr.activity.updatedAt
+                  : observedAtMs)
+              : (row.run?.verification?.verifiedAt ?? row.pr?.activity?.updatedAt);
             const startedAt = candidateStart !== undefined && Number.isFinite(candidateStart) && candidateStart < observedAtMs
               ? candidateStart
               : observedAtMs;
             tracker.startedAtByKey.set(trackKey, startedAt);
+            tracker.headOidByKey.set(trackKey, headOid);
+          } else if (prevHead === undefined && headOid !== undefined) {
+            tracker.headOidByKey.set(trackKey, headOid);
           }
-        } else if (receipt.status === "current" || receipt.status === "failed") {
+        } else {
           const startedAt = tracker.startedAtByKey.get(trackKey);
-          if (startedAt !== undefined) {
-            tracker.startedAtByKey.delete(trackKey);
+          const prevHead = tracker.headOidByKey.get(trackKey);
+          tracker.startedAtByKey.delete(trackKey);
+          tracker.headOidByKey.delete(trackKey);
+          const sameHead = headOid === undefined || prevHead === undefined || prevHead === headOid;
+          if ((receipt.status === "current" || receipt.status === "failed") && startedAt !== undefined && sameHead) {
             const elapsed = observedAtMs - startedAt;
             if (elapsed > 0) {
               pushCiSample(tracker.durationsByJob, receipt.name, elapsed);
@@ -661,6 +695,13 @@ export function recordObservedCiDurations(
           }
         }
       }
+    }
+  }
+  // Drop tracked pending keys whose receipt disappeared from the current snapshot.
+  for (const key of tracker.startedAtByKey.keys()) {
+    if (!key.startsWith("step:") && !activePendingKeys.has(key)) {
+      tracker.startedAtByKey.delete(key);
+      tracker.headOidByKey.delete(key);
     }
   }
 }
@@ -988,13 +1029,8 @@ function buildRowStatusDisplay(
   const durMs = lastSegment ? Math.max(0, lastSegment.endMs - lastSegment.startMs) : 0;
   const dur = formatDwellDurationMs(durMs);
   if (group === "ready") {
-    const queued = Boolean(
-      row.run?.queuedInMergeQueue
-      || row.pr?.localState?.mergeQueueState === "queued"
-      || row.pr?.localState?.mergeQueueState === "merging",
-    );
     return {
-      label: queued ? "in merge queue" : `ready for ${dur}`,
+      label: isRowMergeQueued(row) ? "in merge queue" : `ready for ${dur}`,
       tone: "success",
     };
   }
@@ -1016,6 +1052,13 @@ function buildRowStatusDisplay(
       return {
         label: round ? `agent review · round ${round}` : "agent review running",
         tone: "warning",
+      };
+    }
+    if (row.pr?.localState?.agentRunning || row.run?.status === "active") {
+      const role = row.run?.activeRole?.toLowerCase() ?? "agent";
+      return {
+        label: `${role} working ${dur}`,
+        tone: "neutral",
       };
     }
     return {
@@ -1049,11 +1092,17 @@ function buildGroupAside(groupKey: FactoryTimelineGroupKey, rows: readonly Facto
   switch (groupKey) {
     case "ready": {
       let longestMs = 0;
+      let queuedCount = 0;
       for (const item of rows) {
+        if (isRowMergeQueued(item.row)) {
+          queuedCount += 1;
+          continue;
+        }
         const last = item.segments[item.segments.length - 1];
         if (last) longestMs = Math.max(longestMs, last.endMs - last.startMs);
       }
-      return longestMs > 0 ? `longest ready ${formatDwellDurationMs(longestMs)}` : "";
+      if (longestMs > 0) return `longest ready ${formatDwellDurationMs(longestMs)}`;
+      return queuedCount > 0 ? `${queuedCount} in merge queue` : "";
     }
     case "checks": {
       let soonestMs: number | undefined;
@@ -1077,7 +1126,9 @@ function buildGroupAside(groupKey: FactoryTimelineGroupKey, rows: readonly Facto
       let longestMs = 0;
       for (const item of rows) {
         const last = item.segments[item.segments.length - 1];
-        if (last) longestMs = Math.max(longestMs, last.endMs - last.startMs);
+        if (last && last.bucket === "review") {
+          longestMs = Math.max(longestMs, last.endMs - last.startMs);
+        }
       }
       return longestMs > 0 ? `owner review ${formatDwellDurationMs(longestMs)}` : "";
     }
@@ -1090,6 +1141,24 @@ function buildGroupAside(groupKey: FactoryTimelineGroupKey, rows: readonly Facto
       return deploying > 0 ? `${rows.length} merged · ${deploying} deploying` : `${rows.length} merged`;
     }
   }
+}
+
+function resolveActiveRunThreadRef(row: FactoryRow): string | undefined {
+  const run = row.run;
+  if (!run) return undefined;
+  const roleThreadMap: Record<string, string | undefined> = {
+    Steward: run.threads.steward,
+    Reviewer: run.threads.reviewer,
+    Verifier: run.threads.verifier,
+    Builder: run.threads.builder,
+    Spec: run.threads.spec,
+  };
+  if (run.activeRole && roleThreadMap[run.activeRole]) {
+    return roleThreadMap[run.activeRole];
+  }
+  const runningStepRef = run.steps.find((step) => step.status === "running" && step.threadRef)?.threadRef;
+  if (runningStepRef) return runningStepRef;
+  return row.linkedThread?.threadRef;
 }
 
 /**
@@ -1111,8 +1180,10 @@ export function collectActiveAgents(
       ?? row.run?.updatedAt
       ?? row.pr?.activity?.updatedAt;
 
+    let rowContributed = false;
     for (const thread of threads) {
       if (!thread.running || thread.offline) continue;
+      rowContributed = true;
       if (byRef.has(thread.threadRef)) continue;
       const remote = Boolean(thread.instanceId);
       const instanceLabel = remote
@@ -1139,31 +1210,34 @@ export function collectActiveAgents(
     }
 
     // Include an active run with no explicit running thread summary yet (e.g. a
-    // pre-flight / issue run without a PR yet).
-    if (row.run?.status === "active") {
-      const ref = row.linkedThread?.threadRef
-        ?? row.run.threads.steward
-        ?? row.run.threads.reviewer
-        ?? row.run.threads.verifier
-        ?? row.run.threads.builder
-        ?? row.run.threads.spec;
+    // pre-flight / issue run without a PR yet), only when this row has no
+    // running thread already, the run has an active role or running step, and
+    // the exact matching thread is not offline.
+    const hasActiveRunWork = Boolean(
+      row.run?.status === "active"
+      && (row.run.activeRole || row.run.steps.some((step) => step.status === "running")),
+    );
+    if (!rowContributed && hasActiveRunWork && row.run) {
+      const ref = resolveActiveRunThreadRef(row);
       if (ref && !byRef.has(ref)) {
+        const exactThread = threads.find((candidate) => candidate.threadRef === ref);
+        if (exactThread?.offline) continue;
         const parsed = parseThreadUrl(ref);
         const remote = Boolean(parsed?.instanceId);
-        const matchedThread = threads.find(
-          (candidate) => candidate.threadRef === ref
-            || (parsed?.instanceId !== undefined && candidate.instanceId === parsed.instanceId),
-        );
+        const hostThread = exactThread
+          ?? (parsed?.instanceId !== undefined
+            ? threads.find((candidate) => candidate.instanceId === parsed.instanceId)
+            : undefined);
         const instanceLabel = remote
-          ? matchedThread?.instanceLabel
-          : (matchedThread?.instanceLabel ?? localMachineLabel);
+          ? hostThread?.instanceLabel
+          : (hostThread?.instanceLabel ?? localMachineLabel);
         const title = formatFactoryThreadTitle({
-          title: row.linkedThread?.title ?? row.title ?? matchedThread?.displayTitle,
+          title: row.linkedThread?.title ?? row.title ?? exactThread?.displayTitle,
           threadRef: ref,
           prNumber,
           contextLabel: row.run.referenceLabel,
         });
-        const harnessLabel = matchedThread?.harnessLabel ?? formatFactoryBackendName(parsed?.backend);
+        const harnessLabel = exactThread?.harnessLabel ?? formatFactoryBackendName(parsed?.backend);
         byRef.set(ref, {
           key: ref,
           threadRef: ref,
@@ -1171,7 +1245,7 @@ export function collectActiveAgents(
           role: row.run.activeRole ?? "Agent",
           ...(parsed?.instanceId ? { instanceId: parsed.instanceId } : {}),
           ...(instanceLabel ? { instanceLabel } : {}),
-          ...(matchedThread?.peerStatus ? { peerStatus: matchedThread.peerStatus } : {}),
+          ...(hostThread?.peerStatus ? { peerStatus: hostThread.peerStatus } : {}),
           remote,
           ...(harnessLabel ? { harnessLabel } : {}),
           ...(prNumber !== undefined ? { prNumber } : {}),
@@ -1225,6 +1299,7 @@ function buildDwellCallouts(
     let bestRow: FactoryTimelineRow | undefined;
     let bestMs = 0;
     for (const item of readyGroup.rows) {
+      if (isRowMergeQueued(item.row)) continue;
       const last = item.segments[item.segments.length - 1];
       const durMs = last ? last.endMs - last.startMs : 0;
       if (durMs > bestMs) {
@@ -1395,12 +1470,7 @@ export function projectFactoryTimeline(input: ProjectFactoryTimelineInput): Fact
     let tailLabel: string | undefined;
     let tailTone: "success" | "info" | undefined;
     if (group === "ready") {
-      const queued = Boolean(
-        row.run?.queuedInMergeQueue
-        || row.pr?.localState?.mergeQueueState === "queued"
-        || row.pr?.localState?.mergeQueueState === "merging",
-      );
-      if (!queued) {
+      if (!isRowMergeQueued(row)) {
         tailLabel = "Add to merge queue";
         tailTone = "success";
       }

@@ -4,8 +4,10 @@ import type { FactoryRow } from "../factory-board";
 import {
   buildDwellSegments,
   classifyTimelineGroup,
+  collectActiveAgents,
   computeCiJobEstimate,
   createCiDurationTracker,
+  currentRowDwellBucket,
   FACTORY_DWELL_BUCKETS,
   FACTORY_TIMELINE_GROUPS,
   FACTORY_TIMELINE_SPAN_HOURS,
@@ -21,6 +23,7 @@ import {
 const BUCKET_KEYS: readonly FactoryDwellBucket[] = FACTORY_DWELL_BUCKETS.map((b) => b.key);
 const BUCKET_SET = new Set<string>(BUCKET_KEYS);
 const GROUP_SET = new Set<string>(FACTORY_TIMELINE_GROUPS.map((g) => g.key));
+const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const ANCHOR_MS = 1_790_000_000_000;
 const WINDOW_START_MS = ANCHOR_MS - FACTORY_TIMELINE_SPAN_HOURS * HOUR_MS;
@@ -335,5 +338,283 @@ describe("factory-dwell property invariants", () => {
     expect(projection.totals.byBucketHours.you).toBeCloseTo(4.2, 2);
     expect(projection.totals.totalHours).toBeCloseTo(4.2, 2);
     expect(projection.callouts.some((c) => c.text.includes("4h 12m"))).toBe(true);
+  });
+
+  it("excludes offline peers, idle sibling threads, and idle active runs from active agents fallback", () => {
+    const offlinePeerRow = syntheticRow(10, {
+      pr: {
+        number: 601,
+        title: "Offline peer run",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/601",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "mira", updatedAt: ANCHOR_MS - 10 * MINUTE_MS, checks: "pending" },
+        localState: {
+          threads: [{
+            threadRef: "pwragent://thread/t-off?backend=codex&instanceId=peer-studio",
+            running: true,
+            snoozed: false,
+            settled: false,
+            instanceId: "peer-studio",
+            instanceLabel: "Mac Studio",
+            peerStatus: "disconnected",
+            harnessLabel: "Codex · gpt-5.5-codex",
+          }],
+          agentRunning: true,
+          snoozed: false,
+          settled: false,
+        },
+      },
+      run: {
+        id: "run-601",
+        projectKey: "directory:/example",
+        repository: "northwind-labs/Aster-Factory-Fixture",
+        sourceKey: "linear:AST-601",
+        source: { kind: "issue", workItem: { provider: "linear", id: "AST-601" }, referenceLabel: "AST-601" },
+        title: "Offline peer run",
+        referenceLabel: "AST-601",
+        policy: {} as NonNullable<FactoryRow["run"]>["policy"],
+        stage: "build",
+        status: "active",
+        activeRole: "Builder",
+        prNumber: 601,
+        headOid: "a".repeat(40),
+        baseOid: "b".repeat(40),
+        changedFiles: [],
+        spec: { required: false, approved: true },
+        review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: { builder: "pwragent://thread/t-off?backend=codex&instanceId=peer-studio" },
+        steps: [{ id: "s1", stage: "build", kind: "builder_started", status: "running", title: "build", detail: "build", startedAt: ANCHOR_MS - 10 * MINUTE_MS }],
+        spendUsd: 0.5,
+        revision: 1,
+        createdAt: ANCHOR_MS - 10 * MINUTE_MS,
+        updatedAt: ANCHOR_MS - 5 * MINUTE_MS,
+      },
+    });
+
+    const runningBuilderWithIdleSteward = syntheticRow(11, {
+      pr: {
+        number: 602,
+        title: "Builder running with idle steward",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/602",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "mira", updatedAt: ANCHOR_MS - 5 * MINUTE_MS, checks: "absent" },
+        localState: {
+          threads: [{
+            threadRef: "pwragent://thread/t-builder?backend=claude",
+            running: true,
+            snoozed: false,
+            settled: false,
+            title: "Active builder",
+            harnessLabel: "Claude · opus-5.5",
+          }],
+          agentRunning: true,
+          snoozed: false,
+          settled: false,
+        },
+      },
+      run: {
+        ...offlinePeerRow.run!,
+        id: "run-602",
+        prNumber: 602,
+        activeRole: "Builder",
+        threads: {
+          steward: "pwragent://thread/t-idle-steward?backend=codex",
+          builder: "pwragent://thread/t-builder?backend=claude",
+        },
+      },
+    });
+
+    const idleActiveRun = syntheticRow(12, {
+      pr: {
+        number: 603,
+        title: "Waiting on CI with no active role",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/603",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "mira", updatedAt: ANCHOR_MS - 5 * MINUTE_MS, checks: "pending" },
+        localState: { threads: [], agentRunning: false, snoozed: false, settled: false },
+      },
+      run: {
+        ...offlinePeerRow.run!,
+        id: "run-603",
+        prNumber: 603,
+        activeRole: undefined,
+        threads: { builder: "pwragent://thread/t-done-builder?backend=codex" },
+        steps: [{ id: "s1", stage: "build", kind: "builder_started", status: "done", title: "build", detail: "build", startedAt: ANCHOR_MS - HOUR_MS, completedAt: ANCHOR_MS - 10 * MINUTE_MS }],
+      },
+    });
+
+    const agents = collectActiveAgents(
+      [offlinePeerRow, runningBuilderWithIdleSteward, idleActiveRun],
+      ANCHOR_MS,
+      "MacBook Pro",
+    );
+    expect(agents.map((a) => a.threadRef)).toEqual(["pwragent://thread/t-builder?backend=claude"]);
+  });
+
+  it("counts active AI review and fix agent work in review group as agent dwell, not human waiting", () => {
+    const aiReviewRow = syntheticRow(20, {
+      lane: "Waiting",
+      pr: {
+        number: 610,
+        title: "Explain plan output",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/610",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "lee", updatedAt: ANCHOR_MS - 2 * HOUR_MS, checks: "passed", review: "review_required" },
+        localState: { threads: [], agentRunning: false, snoozed: false, settled: false, managedReview: "running" },
+      },
+    });
+    const fixAgentRow = syntheticRow(21, {
+      lane: "Needs you",
+      pr: {
+        number: 611,
+        title: "Fix review findings",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/611",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "lee", updatedAt: ANCHOR_MS - HOUR_MS, checks: "passed", review: "changes_requested" },
+        localState: { threads: [], agentRunning: true, snoozed: false, settled: false, managedReview: "open_findings" },
+      },
+    });
+
+    expect(classifyTimelineGroup(aiReviewRow)).toBe("review");
+    expect(classifyTimelineGroup(fixAgentRow)).toBe("review");
+    expect(currentRowDwellBucket(aiReviewRow, "review")).toBe("agent");
+    expect(currentRowDwellBucket(fixAgentRow, "review")).toBe("agent");
+
+    const history = new Map<string, FactoryDwellTransition[]>();
+    recordObservedDwellTransitions(history, [aiReviewRow, fixAgentRow], ANCHOR_MS);
+    const projection = projectFactoryTimeline({
+      rows: [aiReviewRow, fixAgentRow],
+      anchorNowMs: ANCHOR_MS,
+      observedTransitionsByKey: history,
+    });
+    expect(projection.totals.byBucketMs.agent).toBeGreaterThan(0);
+    expect(projection.totals.byBucketMs.review).toBe(0);
+    expect(projection.totals.waitingPercent).toBe(0);
+    const reviewGroup = projection.groups.find((g) => g.key === "review");
+    expect(reviewGroup?.aside).toBe("");
+    expect(reviewGroup?.rows.find((r) => r.row.pr?.number === 611)?.statusLabel).toContain("working");
+  });
+
+  it("never emits 'Ready, not queued' callouts or 'longest ready' metrics for merge-queued PRs", () => {
+    const queuedRow = syntheticRow(30, {
+      lane: "Waiting",
+      pr: {
+        number: 620,
+        title: "Already queued PR",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/620",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid: "a".repeat(40), baseOid: "b".repeat(40) },
+        activity: { author: "mira", updatedAt: ANCHOR_MS - 3 * HOUR_MS, checks: "passed", review: "approved" },
+        localState: {
+          threads: [],
+          agentRunning: false,
+          snoozed: false,
+          settled: false,
+          managedReview: "settled",
+          mergeable: "mergeable",
+          mergeQueueState: "queued",
+        },
+      },
+    });
+
+    const history = new Map<string, FactoryDwellTransition[]>();
+    recordObservedDwellTransitions(history, [queuedRow], ANCHOR_MS);
+    const projection = projectFactoryTimeline({
+      rows: [queuedRow],
+      anchorNowMs: ANCHOR_MS,
+      observedTransitionsByKey: history,
+    });
+
+    const readyGroup = projection.groups.find((g) => g.key === "ready");
+    expect(readyGroup?.aside).toBe("1 in merge queue");
+    expect(projection.callouts.some((c) => c.text.includes("Ready, not queued"))).toBe(false);
+  });
+
+  it("clears stale CI start times across non-terminal states and new head pushes", () => {
+    const tracker = createCiDurationTracker();
+    const makeReceiptRow = (status: "pending" | "stale_head" | "current", headOid: string, updatedAt: number): FactoryRow =>
+      syntheticRow(40, {
+        key: "pr:630",
+        pr: {
+          number: 630,
+          title: "CI tracker push test",
+          url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/630",
+          lifecycle: "open",
+          draft: false,
+          firstParty: true,
+          revision: { headOid, baseOid: "b".repeat(40) },
+          activity: { author: "devon", updatedAt, checks: status === "pending" ? "pending" : "passed" },
+        },
+        evidence: {
+          pullRequest: {
+            number: 630,
+            title: "CI tracker push test",
+            url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/630",
+            lifecycle: "open",
+            draft: false,
+            firstParty: true,
+          },
+          revision: { headOid, baseOid: "b".repeat(40) },
+          revisionState: status === "stale_head" ? "head_changed" : "current",
+          ci: status === "pending" ? "pending" : "passed",
+          review: "inconclusive",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          digest: `d-630-${headOid.slice(0, 6)}`,
+          receipts: [{
+            kind: "test",
+            name: "unit-tests",
+            source: "github",
+            status,
+            headOid,
+          }],
+        },
+      });
+
+    const t0 = ANCHOR_MS - 3 * HOUR_MS;
+    const head1 = "1".repeat(40);
+    const head2 = "2".repeat(40);
+
+    // 1. Check starts pending on head1
+    recordObservedCiDurations(tracker, [makeReceiptRow("pending", head1, t0)], t0 + MINUTE_MS);
+    expect(tracker.startedAtByKey.get("pr:630\0unit-tests")).toBe(t0);
+
+    // 2. Check becomes stale_head (non-terminal) -> must clear tracked start
+    recordObservedCiDurations(tracker, [makeReceiptRow("stale_head", head1, t0 + 10 * MINUTE_MS)], t0 + 10 * MINUTE_MS);
+    expect(tracker.startedAtByKey.has("pr:630\0unit-tests")).toBe(false);
+    expect(tracker.durationsByJob.get("unit-tests")).toBeUndefined();
+
+    // 3. New push head2 starts pending 2 hours later, then finishes in 5m -> records 5m, NOT 2h+
+    const t2 = t0 + 2 * HOUR_MS;
+    recordObservedCiDurations(tracker, [makeReceiptRow("pending", head2, t2)], t2);
+    recordObservedCiDurations(tracker, [makeReceiptRow("current", head2, t2 + 5 * MINUTE_MS)], t2 + 5 * MINUTE_MS);
+    expect(tracker.durationsByJob.get("unit-tests")).toEqual([5 * MINUTE_MS]);
+
+    // 4. Pending directly superseded by a new head3 while still pending resets start timestamp
+    const head3 = "3".repeat(40);
+    const t3 = t2 + 10 * MINUTE_MS;
+    const t4 = t3 + HOUR_MS;
+    recordObservedCiDurations(tracker, [makeReceiptRow("pending", head2, t3)], t3);
+    recordObservedCiDurations(tracker, [makeReceiptRow("pending", head3, t4)], t4 + 2 * MINUTE_MS);
+    expect(tracker.startedAtByKey.get("pr:630\0unit-tests")).toBe(t4);
+    recordObservedCiDurations(tracker, [makeReceiptRow("current", head3, t4 + 6 * MINUTE_MS)], t4 + 6 * MINUTE_MS);
+    expect(tracker.durationsByJob.get("unit-tests")).toEqual([5 * MINUTE_MS, 6 * MINUTE_MS]);
   });
 });

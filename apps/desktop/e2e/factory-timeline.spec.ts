@@ -109,6 +109,31 @@ test("switches to Timeline, supports keyboard/hover-card/collapse, zooms 55+ PRs
     expect(await canvas.evaluate((el) => el.style.getPropertyValue("--pph"))).toBe("40px");
     await nowBtn.click();
 
+    // Sticky time axis & now pill stay pinned at the top when scrolling vertically through 55+ PRs
+    const stickyCheck = await factory.evaluate(() => {
+      const grid = document.querySelector<HTMLElement>(".factory-timeline__grid");
+      const axis = document.querySelector<HTMLElement>(".factory-timeline__axis");
+      const nowPill = document.querySelector<HTMLElement>(".factory-timeline__now-pill");
+      if (!grid || !axis || !nowPill) throw new Error("Timeline grid/axis missing");
+      grid.scrollTop = 420;
+      const gridTop = grid.getBoundingClientRect().top;
+      const axisTop = axis.getBoundingClientRect().top;
+      const nowTop = nowPill.getBoundingClientRect().top;
+      return { scrollTop: grid.scrollTop, gridTop, axisTop, nowTop };
+    });
+    expect(stickyCheck.scrollTop).toBeGreaterThan(200);
+    expect(Math.abs(stickyCheck.axisTop - stickyCheck.gridTop)).toBeLessThanOrEqual(2);
+    expect(stickyCheck.nowTop).toBeGreaterThanOrEqual(stickyCheck.gridTop);
+
+    // Task tabs (e.g. Prepare) keep vertical scrolling even while Timeline is the selected viewMode
+    await factory.getByRole("button", { name: "Prepare", exact: true }).click();
+    const prepareOverflowY = await factory.locator(".factory-queue").evaluate(
+      (el) => getComputedStyle(el).overflowY,
+    );
+    expect(prepareOverflowY).toBe("auto");
+    await factory.getByRole("group", { name: "Project view" }).getByRole("button", { name: "Board", exact: true }).click();
+    await expect(timeline).toBeVisible();
+
     // Hover/focus portal card renders directly inside document.body and links aria-describedby
     await timeline.locator(".factory-timeline__grid").evaluate((el) => {
       if (el.scrollTop === 0) return;
