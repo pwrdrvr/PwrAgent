@@ -50,7 +50,7 @@ it.each([10, 40])("does not revisit %i unchanged activity rows for each answer c
   // A changed row and local disclosure still render; memoization must not
   // freeze live tool status or interactions.
   const changed = [...entries];
-  changed[0] = { ...entries[0], summary: "Updated fixture" } as AppServerThreadEntry;
+  changed[count - 1] = { ...entries[count - 1], summary: "Updated fixture" } as AppServerThreadEntry;
   rerender(view(9, changed));
   expect(screen.getByRole("button", { name: "Updated fixture" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Updated fixture" }));

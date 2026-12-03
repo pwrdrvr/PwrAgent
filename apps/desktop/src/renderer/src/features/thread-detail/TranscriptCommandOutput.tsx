@@ -55,6 +55,10 @@ const MIN_OMITTED_LINES = 4;
 const PREVIEW_CHARACTER_LIMIT = 3_000;
 const PANE_MIN_LINES = 6;
 
+export function commandOutputDisclosureKey(detailId: string) {
+  return `command:${detailId}`;
+}
+
 export function TranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   if (props.detail.command?.subAgent) {
     return (
@@ -521,7 +525,7 @@ function formatThreadToolMessageRole(role: string | undefined): string {
 }
 
 function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
-  const [isExpanded, setIsExpanded] = useTranscriptDisclosure(`command:${props.detail.id}`);
+  const [isExpanded, setIsExpanded] = useTranscriptDisclosure(commandOutputDisclosureKey(props.detail.id));
   const runInTerminal = useTranscriptRunInTerminal();
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);

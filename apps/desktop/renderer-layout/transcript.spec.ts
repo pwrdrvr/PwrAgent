@@ -816,6 +816,12 @@ test("a measured transcript keeps the reading line and bottom-follow through dis
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2);
+  const showMore = list.getByRole("button", { name: /Show \d+ more lines/ });
+  await showMore.click();
+  await expect(list.getByRole("button", { name: "Show less" })).toBeVisible();
+  await toggle.click();
+  await toggle.click();
+  await expect(showMore).toBeVisible();
   await toggle.click();
   await expect.poll(async () => Math.abs(await top() - before)).toBeLessThan(2);
   await page.evaluate(() => window.transcriptLayout.update("prepend"));

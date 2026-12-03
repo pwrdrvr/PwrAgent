@@ -3,6 +3,14 @@ import { createContext, useCallback, useContext, useState } from "react";
 export const TranscriptDisclosureEntry = createContext("");
 export const TranscriptDisclosures = createContext<Set<string> | undefined>(undefined);
 
+// Explicitly closing a parent ends its child's disclosure session. A virtual
+// unmount leaves the remembered control in place for its return to the viewport.
+export function useForgetTranscriptDisclosure() {
+  const entryId = useContext(TranscriptDisclosureEntry);
+  const remembered = useContext(TranscriptDisclosures);
+  return (control: string) => remembered?.delete(JSON.stringify([entryId, control]));
+}
+
 // Standalone cards own their disclosure. In a transcript the mounted row also
 // remembers opened controls for its next trip through the virtual window.
 export function useTranscriptDisclosure(control: string) {

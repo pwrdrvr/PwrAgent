@@ -1,4 +1,4 @@
-import { TranscriptDisclosureEntry, useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { TranscriptDisclosureEntry, useForgetTranscriptDisclosure, useTranscriptDisclosure } from "./transcript-disclosure-state";
 import { Fragment, memo, useId } from "react";
 import { useDiffIntent } from "./transcript-diff-reads";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
@@ -30,6 +30,7 @@ import {
   TranscriptBrowserUseActivity,
 } from "./TranscriptBrowserUseActivity";
 import {
+  commandOutputDisclosureKey,
   describePullRequestWatchTool,
   isThreadReferenceToolDetail,
   TranscriptCommandOutput,
@@ -63,6 +64,7 @@ type TranscriptActivityProps = {
 
 export const TranscriptActivity = memo(function TranscriptActivity(props: TranscriptActivityProps) {
   const detailsId = useId();
+  const forgetDisclosure = useForgetTranscriptDisclosure();
   const [uncontrolledExpanded, setUncontrolledExpanded] = useTranscriptDisclosure(`activity:${props.entry.id}`);
   const isExpanded = props.expanded ?? uncontrolledExpanded;
   const details = useTranscriptActivityDetails({ entry: props.entry, expanded: isExpanded, desktopApi: props.desktopApi, instanceId: props.threadLinkSource?.instanceId });
@@ -151,6 +153,11 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
 
   const toggleExpanded = (): void => {
     const nextExpanded = !isExpanded;
+    if (!nextExpanded) {
+      for (const detail of entry.details) {
+        if (detail.command) forgetDisclosure(commandOutputDisclosureKey(detail.id));
+      }
+    }
     if (props.expanded !== undefined) {
       props.onExpandedChange?.(entry.id, nextExpanded);
       return;
@@ -519,6 +526,7 @@ function TranscriptActivityDetailRow(props: {
   threadLinkSource?: ThreadLinkSource;
 }) {
   const nestedId = useId();
+  const forgetDisclosure = useForgetTranscriptDisclosure();
   const [isDetailExpanded, setDetailExpanded] = useTranscriptDisclosure(`detail:${props.detail.id}`);
   const detail = props.detail;
   const intent = useDiffIntent(detail.fileDiff);
@@ -580,7 +588,8 @@ function TranscriptActivityDetailRow(props: {
               {...intent}
               aria-expanded={isDetailExpanded}
               onClick={() => {
-                setDetailExpanded((current) => !current);
+                if (isDetailExpanded && detail.command) forgetDisclosure(commandOutputDisclosureKey(detail.id));
+                setDetailExpanded(!isDetailExpanded);
               }}
             >
               <span className="transcript-activity__chevron" aria-hidden="true" />

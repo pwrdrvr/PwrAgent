@@ -22,6 +22,7 @@ import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing
 import { SANDBOXER_MCP_CONNECTION_ID } from "@pwragent/shared/contracts/mcp-connections";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
+import { transcriptWindowIn } from "../transcript-window-navigation";
 import { combineTranscriptEntries, createTranscriptHistoryIndex, prependTranscriptHistoryPage } from "../../../lib/segmented-transcript";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import type { PendingMcpInteractionState } from "../mcp-elicitation";
@@ -1680,7 +1681,7 @@ describe("ThreadView", () => {
 
     const { container } = render(<Harness />);
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(40);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(40);
 
     // The rail's Details rows are lists too; the transcript is the unnamed one.
     const transcriptList = screen.getAllByRole("list")
@@ -1690,7 +1691,8 @@ describe("ThreadView", () => {
       fireEvent.scroll(transcriptList);
     });
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(90);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(90);
+    expect(container.querySelectorAll(".transcript-message").length).toBeLessThan(40);
     expect(loadOlder).not.toHaveBeenCalled();
   });
 
@@ -1740,7 +1742,7 @@ describe("ThreadView", () => {
       />,
     );
 
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(40);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(40);
 
     fireEvent.click(
       screen.getByRole("button", {
@@ -1749,9 +1751,9 @@ describe("ThreadView", () => {
     );
 
     await waitFor(() => {
-      expect(container.querySelectorAll(".transcript-message")).toHaveLength(95);
+      expect(transcriptWindowIn(container)?.rows).toHaveLength(95);
     });
-    expect(screen.getByText("Exact hidden target")).toBeInTheDocument();
+    expect(await screen.findByText("Exact hidden target")).toBeInTheDocument();
     await waitFor(() => {
       expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
     });
@@ -2004,7 +2006,8 @@ describe("ThreadView", () => {
     await waitFor(() => {
       expect(screen.getByText("1 of 1")).toBeInTheDocument();
     });
-    expect(container.querySelectorAll(".transcript-message")).toHaveLength(95);
+    expect(transcriptWindowIn(container)?.rows).toHaveLength(95);
+    expect(await screen.findByText("old hidden needle")).toBeInTheDocument();
     expect(loadOlder).not.toHaveBeenCalled();
   });
 
@@ -2049,7 +2052,7 @@ describe("ThreadView", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Find in thread" }), {
       target: { value: "needle" },
     });
-    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
 
     rerender(
       <ThreadView

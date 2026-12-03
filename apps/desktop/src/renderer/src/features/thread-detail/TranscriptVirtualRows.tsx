@@ -80,7 +80,11 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     const first = model.index.rowAt(scroller.scrollTop);
     const id = rows[first]?.id;
     const within = scroller.scrollTop - model.index.offset(first);
-    setViewport(previous => previous.id === id && previous.within === within && previous.height === height
+    // Releasing bottom-follow changes which window is rendered even when a
+    // jump lands at the previously recorded scroll offset. Commit the reveal
+    // so its target mounts and receives the pending navigation callback.
+    const revealing = pending.current !== undefined;
+    setViewport(previous => !revealing && previous.id === id && previous.within === within && previous.height === height
       ? previous : { id, within, height });
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();

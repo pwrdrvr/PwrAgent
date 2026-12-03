@@ -48,6 +48,7 @@ import {
   openAccessPicker,
   queryAccessTriggers,
 } from "../../../test/access-picker";
+import { transcriptWindowIn } from "../../thread-detail/transcript-window-navigation";
 import { StarMapChatCard } from "../StarMapChatCard";
 import {
   useComposerDraftStore,
@@ -757,7 +758,7 @@ describe("StarMapChatCard transcript loading", () => {
         },
       })),
     } as unknown as Partial<DesktopApi>);
-    renderCard({ desktopApi, thread: remoteThread() });
+    const { container } = renderCard({ desktopApi, thread: remoteThread() });
 
     // The tail is mounted; the head is held back until the operator scrolls
     // for it. Rendering all 200 is what makes a big thread unresponsive.
@@ -765,9 +766,10 @@ describe("StarMapChatCard transcript loading", () => {
       expect(screen.getByText("entry 199")).toBeTruthy();
     });
     expect(screen.queryByText("entry 0")).toBeNull();
-    expect(
-      screen.queryByText(`entry ${200 - DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT}`),
-    ).toBeTruthy();
+    const rows = transcriptWindowIn(container)?.rows;
+    expect(rows).toHaveLength(DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT);
+    expect(rows?.[0]?.entryId).toBe(`m-${200 - DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT}`);
+    expect(container.querySelectorAll(".transcript-message").length).toBeLessThan(DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT);
   });
 });
 
