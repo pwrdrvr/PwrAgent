@@ -278,6 +278,7 @@ export interface FactoryDeliveryLoopLiveTask {
   lastUpdatedAt: number;
   status: "running" | "completed" | "failed" | "cancelled" | "superseded";
   hostLabel?: string;
+  targetHeadOid?: string;
   failureReason?: string;
   madeProgress?: boolean;
   output?: unknown;

@@ -43,6 +43,15 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     return row ? JSON.parse(row.config_json) as FactoryDeliveryLoopConfig : undefined;
   }
 
+  listEnrolledConfigs(): FactoryDeliveryLoopConfig[] {
+    const rows = this.state.raw.prepare(`
+      SELECT config_json FROM factory_delivery_loop_projects
+      WHERE enrolled = 1
+      ORDER BY project_key ASC
+    `).all() as Array<{ config_json: string }>;
+    return rows.map((row) => JSON.parse(row.config_json) as FactoryDeliveryLoopConfig);
+  }
+
   saveConfig(config: FactoryDeliveryLoopConfig): boolean {
     const existing = this.readConfig(config.projectKey);
     if (existing && canonicalConfigWithoutTimestamp(existing) === canonicalConfigWithoutTimestamp(config)) {
@@ -130,5 +139,28 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
     });
     write.immediate();
     return toWrite.length;
+  }
+
+  pruneIssuesNotIn(projectKey: string, keepIssueIds: readonly string[]): number {
+    const keepSet = new Set(keepIssueIds);
+    const existingRows = this.state.raw.prepare(`
+      SELECT issue_id FROM factory_delivery_loop_issues
+      WHERE project_key = ?
+    `).all(projectKey) as Array<{ issue_id: string }>;
+    const toDelete = existingRows
+      .map((row) => row.issue_id)
+      .filter((issueId) => !keepSet.has(issueId));
+    if (toDelete.length === 0) return 0;
+
+    const deleteIdsJson = JSON.stringify(toDelete);
+    const db = this.state.raw;
+    const write = db.transaction(() => {
+      db.prepare(`
+        DELETE FROM factory_delivery_loop_issues
+        WHERE project_key = ? AND issue_id IN (SELECT value FROM json_each(?))
+      `).run(projectKey, deleteIdsJson);
+    });
+    write.immediate();
+    return toDelete.length;
   }
 }

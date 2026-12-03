@@ -1,0 +1,666 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type {
+  FactoryDeliveryLoopBlockingIssueRef,
+  FactoryDeliveryLoopState,
+} from "@pwragent/shared/factory-delivery-loop";
+import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
+import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
+import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-cleanup";
+
+const LINEAR_SCOPE_KEY = JSON.stringify(["pwragent-factory-delivery-loop"]);
+const STATUS_CACHE_TTL_MS = 5 * 60_000;
+export const MAX_LINEAR_ISSUES_PER_TEAM = 100;
+
+export interface LinearWorkflowStatus {
+  id?: string;
+  name: string;
+  type?: string;
+}
+
+export interface HydratedLinearIssue {
+  id: string;
+  key: string;
+  title: string;
+  description?: string;
+  state: FactoryDeliveryLoopState;
+  labels: string[];
+  branchName?: string;
+  updatedAt: number;
+  blockedBy: FactoryDeliveryLoopBlockingIssueRef[];
+}
+
+export interface FactoryDeliveryLoopLinearSessionProvider {
+  listConnections(): Promise<readonly McpConnectionStatus[]>;
+  openSession(params: {
+    connectionId: string;
+    scopeKey: string;
+    signal: AbortSignal;
+  }): Promise<SandboxerCleanupTransport>;
+}
+
+export interface FactoryDeliveryLoopLinearClient {
+  hasLinearConnection(): Promise<boolean>;
+  fetchTeamIssues(input: {
+    teamKey: string;
+    projectId?: string;
+    signal: AbortSignal;
+  }): Promise<HydratedLinearIssue[]>;
+  /**
+   * Fetches team issues and workflow statuses in a single MCP session so cold
+   * syncs do not open two bridges or run tools/list twice.
+   */
+  fetchTeamSyncData?(input: {
+    teamKey: string;
+    projectId?: string;
+    signal: AbortSignal;
+  }): Promise<{
+    issues: HydratedLinearIssue[];
+    teamStatuses: LinearWorkflowStatus[];
+  }>;
+  fetchTeamStatuses?(input: {
+    teamKey: string;
+    signal: AbortSignal;
+  }): Promise<LinearWorkflowStatus[]>;
+  transitionIssueState(input: {
+    issueId: string;
+    issueKey: string;
+    teamKey?: string;
+    previousState?: FactoryDeliveryLoopState;
+    nextState: FactoryDeliveryLoopState;
+    signal: AbortSignal;
+  }): Promise<void>;
+  postIssueComment(input: {
+    issueId: string;
+    issueKey: string;
+    body: string;
+    signal: AbortSignal;
+  }): Promise<void>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeStateToken(value: string): string {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+export function mapLinearStateToDeliveryLoopState(
+  stateName?: string,
+  stateType?: string,
+): FactoryDeliveryLoopState {
+  const token = stateName ? normalizeStateToken(stateName) : "";
+  switch (token) {
+    case "backlog":
+    case "triage":
+      return "backlog";
+    case "todo":
+    case "to do":
+    case "ready":
+      return "todo";
+    case "in progress":
+    case "in development":
+    case "building":
+    case "implementing":
+      return "in_progress";
+    case "pending ci":
+    case "ci":
+    case "awaiting ci":
+    case "in agent review":
+    case "agent review":
+      return "pending_ci";
+    case "ready for owner review":
+    case "owner review":
+    case "in review":
+    case "ready for review":
+      return "ready_for_owner_review";
+    case "external review required":
+    case "external review":
+      return "external_review_required";
+    case "applying feedback":
+    case "addressing feedback":
+    case "changes requested":
+      return "applying_feedback";
+    case "approved":
+    case "ready to merge":
+      return "approved";
+    case "done":
+    case "completed":
+    case "merged":
+      return "done";
+    case "requires human":
+    case "needs human":
+    case "blocked":
+    case "escalated":
+      return "requires_human";
+    case "duplicate":
+      return "duplicate";
+    case "canceled":
+    case "cancelled":
+    case "wontfix":
+    case "won t fix":
+      return "canceled";
+    default:
+      break;
+  }
+
+  const normalizedType = stateType ? normalizeStateToken(stateType) : "";
+  switch (normalizedType) {
+    case "backlog":
+    case "triage":
+      return "backlog";
+    case "unstarted":
+      return "todo";
+    case "started":
+      return "in_progress";
+    case "completed":
+      return "done";
+    case "canceled":
+    case "cancelled":
+      return "canceled";
+    default:
+      return "backlog";
+  }
+}
+
+export function mapDeliveryLoopStateToLinearName(state: FactoryDeliveryLoopState): string {
+  switch (state) {
+    case "backlog":
+      return "Backlog";
+    case "todo":
+      return "Todo";
+    case "in_progress":
+      return "In Progress";
+    case "pending_ci":
+      return "Pending CI";
+    case "ready_for_owner_review":
+      return "Ready for Owner Review";
+    case "external_review_required":
+      return "External Review Required";
+    case "applying_feedback":
+      return "Applying Feedback";
+    case "approved":
+      return "Approved";
+    case "done":
+      return "Done";
+    case "requires_human":
+      return "Requires Human";
+    case "canceled":
+      return "Canceled";
+    case "duplicate":
+      return "Duplicate";
+  }
+}
+
+const STATE_FALLBACK_ALIASES: Record<FactoryDeliveryLoopState, readonly string[]> = {
+  backlog: ["backlog", "triage"],
+  todo: ["todo", "to do", "ready"],
+  in_progress: ["in progress", "in development"],
+  pending_ci: ["pending ci", "in progress"],
+  ready_for_owner_review: ["ready for owner review", "in review", "owner review"],
+  external_review_required: ["external review required", "external review", "in review"],
+  applying_feedback: ["applying feedback", "in progress"],
+  approved: ["approved", "ready to merge", "in review"],
+  done: ["done", "completed"],
+  requires_human: ["requires human", "needs human", "blocked"],
+  canceled: ["canceled", "cancelled"],
+  duplicate: ["duplicate", "canceled", "cancelled"],
+};
+
+const LINEAR_FALLBACK_COARSE_BUCKETS: Partial<Record<FactoryDeliveryLoopState, FactoryDeliveryLoopState>> = {
+  pending_ci: "in_progress",
+  applying_feedback: "in_progress",
+  external_review_required: "ready_for_owner_review",
+  approved: "ready_for_owner_review",
+  duplicate: "canceled",
+};
+
+/**
+ * Returns true when `linearState` is the coarse Linear workflow fallback bucket
+ * that `localState` maps to on teams without dedicated delivery-loop sub-states.
+ */
+export function isLinearFallbackCoarseState(
+  localState: FactoryDeliveryLoopState,
+  linearState: FactoryDeliveryLoopState,
+): boolean {
+  return LINEAR_FALLBACK_COARSE_BUCKETS[localState] === linearState;
+}
+
+/**
+ * Returns true when a Linear team defines a dedicated workflow status matching
+ * `state` directly (rather than relying on a coarse fallback like "In Progress").
+ */
+export function hasDedicatedLinearState(
+  state: FactoryDeliveryLoopState,
+  teamStatuses: readonly LinearWorkflowStatus[],
+): boolean {
+  const dedicatedToken = normalizeStateToken(mapDeliveryLoopStateToLinearName(state));
+  return teamStatuses.some((entry) => normalizeStateToken(entry.name) === dedicatedToken);
+}
+
+export function resolveLinearTargetState(
+  state: FactoryDeliveryLoopState,
+  teamStatuses: readonly LinearWorkflowStatus[],
+): { name: string; id?: string } {
+  const aliases = STATE_FALLBACK_ALIASES[state];
+  for (const alias of aliases) {
+    const matched = teamStatuses.find((entry) => normalizeStateToken(entry.name) === alias);
+    if (matched) {
+      return { name: matched.name, ...(matched.id ? { id: matched.id } : {}) };
+    }
+  }
+  return { name: mapDeliveryLoopStateToLinearName(state) };
+}
+
+export function extractMcpToolJson(result: CallToolResult): unknown {
+  if (result.isError) {
+    const message = (result.content ?? [])
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+    throw new Error(message || "Linear MCP tool call failed.");
+  }
+  const structured = (result as { structuredContent?: unknown }).structuredContent;
+  if (structured !== undefined) return structured;
+
+  const textBlocks = (result.content ?? [])
+    .filter((block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text.trim())
+    .filter(Boolean);
+
+  for (const text of textBlocks) {
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      if (fenced?.[1]) {
+        try {
+          return JSON.parse(fenced[1].trim()) as unknown;
+        } catch {
+          // Try next block.
+        }
+      }
+    }
+  }
+  return textBlocks.length === 1 ? textBlocks[0] : textBlocks;
+}
+
+function unwrapArray(raw: unknown, keys: readonly string[]): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  const rec = asRecord(raw);
+  if (!rec) return [];
+  for (const key of keys) {
+    const nested = rec[key];
+    if (Array.isArray(nested)) return nested;
+    const nestedRec = asRecord(nested);
+    if (nestedRec && Array.isArray(nestedRec.nodes)) return nestedRec.nodes;
+  }
+  return [];
+}
+
+export function parseLinearWorkflowStatuses(raw: unknown): LinearWorkflowStatus[] {
+  const entries = unwrapArray(raw, ["statuses", "states", "workflowStates", "nodes", "data", "items"]);
+  const statuses: LinearWorkflowStatus[] = [];
+  for (const entry of entries) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const name = nonEmptyString(rec.name);
+    if (!name) continue;
+    statuses.push({
+      ...(nonEmptyString(rec.id) ? { id: nonEmptyString(rec.id) } : {}),
+      name,
+      ...(nonEmptyString(rec.type) ? { type: nonEmptyString(rec.type) } : {}),
+    });
+  }
+  return statuses;
+}
+
+function extractLabels(raw: unknown): string[] {
+  const list = unwrapArray(raw, ["nodes", "items", "labels"]);
+  const labels: string[] = [];
+  for (const entry of list) {
+    if (typeof entry === "string" && entry.trim()) {
+      labels.push(entry.trim());
+      continue;
+    }
+    const rec = asRecord(entry);
+    const name = nonEmptyString(rec?.name);
+    if (name) labels.push(name);
+  }
+  return labels;
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 1_000_000_000_000 ? raw : raw * 1000;
+  }
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function extractStateInfo(raw: unknown): { name?: string; type?: string } {
+  if (typeof raw === "string") return { name: raw };
+  const rec = asRecord(raw);
+  if (!rec) return {};
+  return {
+    name: nonEmptyString(rec.name) ?? nonEmptyString(rec.status),
+    type: nonEmptyString(rec.type),
+  };
+}
+
+function extractBlockedByRefs(rec: Record<string, unknown>): FactoryDeliveryLoopBlockingIssueRef[] {
+  const refs: FactoryDeliveryLoopBlockingIssueRef[] = [];
+  const seen = new Set<string>();
+
+  const pushRef = (candidate: unknown) => {
+    const node = asRecord(candidate);
+    if (!node) return;
+    const id = nonEmptyString(node.id) ?? nonEmptyString(node.issueId);
+    const key = nonEmptyString(node.identifier) ?? nonEmptyString(node.key) ?? id;
+    if (!id || !key || seen.has(id)) return;
+    seen.add(id);
+    const stateInfo = extractStateInfo(node.state ?? node.status);
+    refs.push({
+      id,
+      key,
+      state: mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type),
+    });
+  };
+
+  for (const entry of unwrapArray(rec.blockedBy, ["nodes", "items"])) {
+    pushRef(entry);
+  }
+
+  for (const rel of unwrapArray(rec.relations, ["nodes", "items"])) {
+    const relRec = asRecord(rel);
+    if (!relRec) continue;
+    const type = normalizeStateToken(nonEmptyString(relRec.type) ?? "");
+    if (type === "blocked by" || type === "is blocked by") {
+      pushRef(relRec.relatedIssue ?? relRec.issue);
+    }
+  }
+
+  for (const rel of unwrapArray(rec.inverseRelations, ["nodes", "items"])) {
+    const relRec = asRecord(rel);
+    if (!relRec) continue;
+    const type = normalizeStateToken(nonEmptyString(relRec.type) ?? "");
+    if (type === "blocks") {
+      pushRef(relRec.issue ?? relRec.relatedIssue);
+    }
+  }
+
+  return refs;
+}
+
+export function parseLinearIssuesPayload(raw: unknown): HydratedLinearIssue[] {
+  const entries = unwrapArray(raw, ["issues", "nodes", "data", "items", "results"]);
+  const parsed: HydratedLinearIssue[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const id = nonEmptyString(rec.id);
+    const key = nonEmptyString(rec.identifier) ?? nonEmptyString(rec.key);
+    const title = nonEmptyString(rec.title);
+    if (!id || !key || !title || seen.has(id)) continue;
+    seen.add(id);
+
+    const stateInfo = extractStateInfo(rec.state ?? rec.status);
+    const description = typeof rec.description === "string" && rec.description.trim().length > 0
+      ? rec.description.slice(0, 16_384)
+      : undefined;
+    const branchName = nonEmptyString(rec.gitBranchName) ?? nonEmptyString(rec.branchName);
+    const updatedAt = parseTimestampMs(rec.updatedAt ?? rec.createdAt);
+
+    parsed.push({
+      id,
+      key,
+      title: title.slice(0, 512),
+      ...(description ? { description } : {}),
+      state: mapLinearStateToDeliveryLoopState(stateInfo.name, stateInfo.type),
+      labels: extractLabels(rec.labels),
+      ...(branchName ? { branchName } : {}),
+      updatedAt,
+      blockedBy: extractBlockedByRefs(rec),
+    });
+  }
+
+  return parsed;
+}
+
+export function selectLinearMcpConnectionIds(connections: readonly McpConnectionStatus[]): string[] {
+  const candidates = connections.filter((connection) => (
+    connection.enabled
+    && (
+      connection.linearPasteImages !== undefined
+      || (typeof connection.serverUrl === "string" && isLinearMcpServerUrl(connection.serverUrl))
+      || /\blinear\b/i.test(connection.displayName ?? "")
+    )
+  ));
+  candidates.sort((left, right) => {
+    const leftReady = left.state === "ready" ? 0 : 1;
+    const rightReady = right.state === "ready" ? 0 : 1;
+    if (leftReady !== rightReady) return leftReady - rightReady;
+    return left.id.localeCompare(right.id);
+  });
+  return candidates.map((connection) => connection.id);
+}
+
+function findMatchingTool(
+  available: readonly string[],
+  preferred: readonly string[],
+): string | undefined {
+  const lowerMap = new Map<string, string>();
+  for (const name of available) {
+    lowerMap.set(name.toLowerCase(), name);
+  }
+  for (const candidate of preferred) {
+    const exact = lowerMap.get(candidate.toLowerCase());
+    if (exact) return exact;
+  }
+  for (const candidate of preferred) {
+    const suffix = `_${candidate.toLowerCase()}`;
+    const match = available.find((name) => name.toLowerCase().endsWith(suffix));
+    if (match) return match;
+  }
+  return undefined;
+}
+
+export function createFactoryDeliveryLoopLinearClient(
+  provider: FactoryDeliveryLoopLinearSessionProvider,
+  options: { now?: () => number } = {},
+): FactoryDeliveryLoopLinearClient {
+  const now = options.now ?? Date.now;
+  const statusCache = new Map<string, { fetchedAt: number; statuses: LinearWorkflowStatus[] }>();
+
+  async function withLinearSession<T>(
+    signal: AbortSignal,
+    fn: (session: SandboxerCleanupTransport, toolNames: string[]) => Promise<T>,
+  ): Promise<T> {
+    const connections = await provider.listConnections();
+    const connectionIds = selectLinearMcpConnectionIds(connections);
+    if (connectionIds.length === 0) {
+      throw new Error("No enabled Linear MCP connection is available in this PwrAgent profile.");
+    }
+    let lastError: unknown;
+    for (const connectionId of connectionIds) {
+      let session: SandboxerCleanupTransport | undefined;
+      try {
+        session = await provider.openSession({
+          connectionId,
+          scopeKey: LINEAR_SCOPE_KEY,
+          signal,
+        });
+        const toolNames = await session.listToolNames();
+        return await fn(session, toolNames);
+      } catch (error) {
+        lastError = error;
+      } finally {
+        session?.close();
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("Failed to open a Linear MCP session.");
+  }
+
+  async function loadTeamStatuses(
+    session: SandboxerCleanupTransport,
+    toolNames: readonly string[],
+    teamKey: string | undefined,
+  ): Promise<LinearWorkflowStatus[]> {
+    if (!teamKey) return [];
+    const cached = statusCache.get(teamKey);
+    if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+      return cached.statuses;
+    }
+    const statusTool = findMatchingTool(toolNames, [
+      "list_issue_statuses",
+      "list_workflow_states",
+      "get_issue_statuses",
+    ]);
+    if (!statusTool) return [];
+    try {
+      const raw = extractMcpToolJson(await session.callTool(statusTool, { team: teamKey }));
+      const statuses = parseLinearWorkflowStatuses(raw);
+      statusCache.set(teamKey, { fetchedAt: now(), statuses });
+      return statuses;
+    } catch {
+      return [];
+    }
+  }
+
+  return {
+    async hasLinearConnection(): Promise<boolean> {
+      try {
+        const connections = await provider.listConnections();
+        return selectLinearMcpConnectionIds(connections).length > 0;
+      } catch {
+        return false;
+      }
+    },
+
+    async fetchTeamIssues({ teamKey, projectId, signal }): Promise<HydratedLinearIssue[]> {
+      return await withLinearSession(signal, async (session, toolNames) => {
+        const listTool = findMatchingTool(toolNames, [
+          "list_issues",
+          "search_issues",
+          "get_issues",
+        ]);
+        if (!listTool) {
+          throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
+        }
+        const args: Record<string, unknown> = {
+          team: teamKey,
+          limit: MAX_LINEAR_ISSUES_PER_TEAM,
+          includeArchived: false,
+          ...(projectId ? { project: projectId } : {}),
+        };
+        const raw = extractMcpToolJson(await session.callTool(listTool, args));
+        return parseLinearIssuesPayload(raw);
+      });
+    },
+
+    async fetchTeamSyncData({ teamKey, projectId, signal }): Promise<{
+      issues: HydratedLinearIssue[];
+      teamStatuses: LinearWorkflowStatus[];
+    }> {
+      return await withLinearSession(signal, async (session, toolNames) => {
+        const listTool = findMatchingTool(toolNames, [
+          "list_issues",
+          "search_issues",
+          "get_issues",
+        ]);
+        if (!listTool) {
+          throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
+        }
+        const args: Record<string, unknown> = {
+          team: teamKey,
+          limit: MAX_LINEAR_ISSUES_PER_TEAM,
+          includeArchived: false,
+          ...(projectId ? { project: projectId } : {}),
+        };
+        const raw = extractMcpToolJson(await session.callTool(listTool, args));
+        const issues = parseLinearIssuesPayload(raw);
+        const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
+        return { issues, teamStatuses };
+      });
+    },
+
+    async fetchTeamStatuses({ teamKey, signal }): Promise<LinearWorkflowStatus[]> {
+      const cached = statusCache.get(teamKey);
+      if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+        return cached.statuses;
+      }
+      return await withLinearSession(signal, async (session, toolNames) => (
+        await loadTeamStatuses(session, toolNames, teamKey)
+      ));
+    },
+
+    async transitionIssueState({ issueId, issueKey, teamKey, previousState, nextState, signal }): Promise<void> {
+      // Short-circuit before opening an MCP session when cached team statuses already
+      // show that previousState and nextState map to the exact same Linear workflow state.
+      if (previousState && teamKey) {
+        const cached = statusCache.get(teamKey);
+        if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+          const resolvedPrev = resolveLinearTargetState(previousState, cached.statuses);
+          const resolvedNext = resolveLinearTargetState(nextState, cached.statuses);
+          if ((resolvedPrev.id ?? resolvedPrev.name) === (resolvedNext.id ?? resolvedNext.name)) {
+            return;
+          }
+        }
+      }
+      await withLinearSession(signal, async (session, toolNames) => {
+        const updateTool = findMatchingTool(toolNames, [
+          "save_issue",
+          "update_issue",
+        ]);
+        if (!updateTool) {
+          throw new Error("Connected Linear MCP server does not expose an issue update tool.");
+        }
+        const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
+        const resolvedNext = resolveLinearTargetState(nextState, teamStatuses);
+        if (previousState) {
+          const resolvedPrev = resolveLinearTargetState(previousState, teamStatuses);
+          if ((resolvedPrev.id ?? resolvedPrev.name) === (resolvedNext.id ?? resolvedNext.name)) {
+            return;
+          }
+        }
+        const result = await session.callTool(updateTool, {
+          id: issueId || issueKey,
+          state: resolvedNext.id ?? resolvedNext.name,
+        });
+        extractMcpToolJson(result);
+      });
+    },
+
+    async postIssueComment({ issueId, issueKey, body, signal }): Promise<void> {
+      await withLinearSession(signal, async (session, toolNames) => {
+        const commentTool = findMatchingTool(toolNames, [
+          "save_comment",
+          "create_comment",
+          "add_comment",
+        ]);
+        if (!commentTool) {
+          throw new Error("Connected Linear MCP server does not expose a comment creation tool.");
+        }
+        const result = await session.callTool(commentTool, {
+          issueId: issueId || issueKey,
+          body,
+        });
+        extractMcpToolJson(result);
+      });
+    },
+  };
+}

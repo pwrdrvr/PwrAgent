@@ -1,0 +1,728 @@
+import { createPullRequestMatcher } from "@pwragent/owner-core/factory-delivery-loop";
+import {
+  createEmptyDeliveryLoopAttempts,
+  type FactoryDeliveryLoopCheckRun,
+  type FactoryDeliveryLoopIssueInput,
+  type FactoryDeliveryLoopLiveTask,
+  type FactoryDeliveryLoopPullRequest,
+  type FactoryDeliveryLoopReview,
+  type FactoryDeliveryLoopReviewThread,
+  type FactoryGitHubAuthorAssociation,
+} from "@pwragent/shared/factory-delivery-loop";
+import type { ForgeCiClient } from "../pr-status/forge-ci-client";
+import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+import {
+  hasDedicatedLinearState,
+  isLinearFallbackCoarseState,
+  type HydratedLinearIssue,
+  type LinearWorkflowStatus,
+} from "./factory-delivery-loop-linear";
+
+const DELIVERY_LOOP_PR_FIELDS = `
+  id
+  number
+  url
+  title
+  state
+  isDraft
+  headRefName
+  headRefOid
+  mergeable
+  mergeStateStatus
+  autoMergeRequest {
+    enabledAt
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        committedDate
+        statusCheckRollup {
+          contexts(first: 64) {
+            nodes {
+              __typename
+              ... on CheckRun {
+                name
+                status
+                conclusion
+              }
+              ... on StatusContext {
+                context
+                state
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  reviews(last: 50) {
+    nodes {
+      id
+      author {
+        __typename
+        login
+      }
+      authorAssociation
+      state
+      commit {
+        oid
+      }
+      body
+      submittedAt
+    }
+  }
+  reviewThreads(first: 50) {
+    nodes {
+      id
+      isResolved
+      comments(first: 30) {
+        totalCount
+        nodes {
+          id
+          author {
+            __typename
+            login
+          }
+          authorAssociation
+          body
+          createdAt
+        }
+      }
+    }
+  }
+  reviewRequests(first: 20) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on Team {
+          slug
+        }
+      }
+    }
+  }
+`;
+
+const FETCH_DELIVERY_LOOP_PRS_QUERY = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    openPullRequests: pullRequests(first: 40, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {${DELIVERY_LOOP_PR_FIELDS}}
+    }
+    mergedPullRequests: pullRequests(first: 20, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {${DELIVERY_LOOP_PR_FIELDS}}
+    }
+  }
+}`;
+
+const FETCH_PR_NODE_ID_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+    }
+  }
+}`;
+
+const DISABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!) {
+  disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) {
+    pullRequest {
+      number
+    }
+  }
+}`;
+
+const ENABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+  enablePullRequestAutoMerge(input: {
+    pullRequestId: $pullRequestId,
+    mergeMethod: SQUASH,
+    expectedHeadOid: $expectedHeadOid
+  }) {
+    pullRequest {
+      number
+    }
+  }
+}`;
+
+const VALID_ASSOCIATIONS = new Set<string>([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+  "CONTRIBUTOR",
+  "FIRST_TIME_CONTRIBUTOR",
+  "FIRST_TIMER",
+  "MANNEQUIN",
+  "NONE",
+]);
+
+export interface ObservedDeliveryLoopTaskStatus {
+  taskId: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  lastUpdatedAt?: number;
+  failureReason?: string;
+  madeProgress?: boolean;
+  output?: unknown;
+}
+
+export interface FactoryDeliveryLoopGithubClientOptions {
+  requestGithub: ForgeCiClient["requestGithub"];
+  resolveRepository: (projectKey: string) => Promise<ForgeRepository | undefined>;
+  isGithubEnabled?: () => boolean;
+}
+
+export interface FactoryDeliveryLoopGithubClient {
+  fetchPullRequests(input: {
+    projectKey: string;
+    signal?: AbortSignal;
+  }): Promise<FactoryDeliveryLoopPullRequest[]>;
+  disarmAutoMerge(input: {
+    projectKey: string;
+    prNumber: number;
+    headOid: string;
+    reason: string;
+    signal?: AbortSignal;
+  }): Promise<void>;
+  armAutoMerge(input: {
+    projectKey: string;
+    prNumber: number;
+    headOid: string;
+    signal?: AbortSignal;
+  }): Promise<void>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseIsoMs(raw: unknown): number | undefined {
+  if (typeof raw !== "string") return undefined;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function parseAuthorAssociation(raw: unknown): FactoryGitHubAuthorAssociation {
+  const upper = typeof raw === "string" ? raw.toUpperCase() : "NONE";
+  return VALID_ASSOCIATIONS.has(upper) ? upper as FactoryGitHubAuthorAssociation : "NONE";
+}
+
+function isBotAuthor(author: Record<string, unknown> | undefined, login: string): boolean {
+  return author?.__typename === "Bot" || login.endsWith("[bot]");
+}
+
+export function normalizeDeliveryLoopMergeableState(
+  mergeable?: string | null,
+  mergeStateStatus?: string | null,
+): FactoryDeliveryLoopPullRequest["mergeableState"] {
+  const m = (mergeable ?? "").toUpperCase();
+  const s = (mergeStateStatus ?? "").toUpperCase();
+  if (m === "CONFLICTING") return "conflicting";
+  if (s === "DIRTY") return "dirty";
+  if (s === "CLEAN") return "clean";
+  if (s === "BLOCKED") return "blocked";
+  return "unknown";
+}
+
+function parseCheckRun(node: Record<string, unknown>): FactoryDeliveryLoopCheckRun | undefined {
+  if (node.__typename === "StatusContext") {
+    const name = nonEmptyString(node.context);
+    if (!name) return undefined;
+    const state = (nonEmptyString(node.state) ?? "").toUpperCase();
+    if (state === "SUCCESS") {
+      return { name, status: "completed", conclusion: "success" };
+    }
+    if (state === "FAILURE" || state === "ERROR") {
+      return { name, status: "completed", conclusion: "failure" };
+    }
+    return { name, status: "in_progress" };
+  }
+
+  const name = nonEmptyString(node.name);
+  if (!name) return undefined;
+  const statusRaw = (nonEmptyString(node.status) ?? "").toUpperCase();
+  const status: FactoryDeliveryLoopCheckRun["status"] = statusRaw === "COMPLETED"
+    ? "completed"
+    : statusRaw === "QUEUED" || statusRaw === "WAITING" || statusRaw === "PENDING" || statusRaw === "REQUESTED"
+      ? "queued"
+      : "in_progress";
+  const conclusionRaw = (nonEmptyString(node.conclusion) ?? "").toLowerCase();
+  const conclusionMap: Record<string, FactoryDeliveryLoopCheckRun["conclusion"]> = {
+    success: "success",
+    failure: "failure",
+    neutral: "neutral",
+    cancelled: "cancelled",
+    skipped: "skipped",
+    timed_out: "timed_out",
+    action_required: "action_required",
+    startup_failure: "failure",
+    stale: "neutral",
+  };
+  const conclusion = conclusionMap[conclusionRaw];
+  return {
+    name,
+    status,
+    ...(conclusion ? { conclusion } : {}),
+  };
+}
+
+function parsePrNode(raw: unknown): { pr: FactoryDeliveryLoopPullRequest; nodeId?: string } | undefined {
+  const node = asRecord(raw);
+  if (!node) return undefined;
+  const number = typeof node.number === "number" && Number.isInteger(node.number) && node.number > 0
+    ? node.number
+    : undefined;
+  const url = nonEmptyString(node.url);
+  const title = nonEmptyString(node.title);
+  const headBranch = nonEmptyString(node.headRefName);
+  const headOid = nonEmptyString(node.headRefOid);
+  if (!number || !url || !title || !headBranch || !headOid) return undefined;
+
+  const stateRaw = (nonEmptyString(node.state) ?? "OPEN").toUpperCase();
+  const state: FactoryDeliveryLoopPullRequest["state"] = stateRaw === "MERGED"
+    ? "merged"
+    : stateRaw === "CLOSED"
+      ? "closed"
+      : "open";
+
+  const commitNodes = (asRecord(node.commits)?.nodes as unknown[] | undefined) ?? [];
+  const headCommit = asRecord(asRecord(commitNodes[0])?.commit);
+  const headCommittedAt = parseIsoMs(headCommit?.committedDate);
+  const contextNodes = (
+    asRecord(asRecord(headCommit?.statusCheckRollup)?.contexts)?.nodes as unknown[] | undefined
+  ) ?? [];
+  const checks: FactoryDeliveryLoopCheckRun[] = [];
+  for (const ctx of contextNodes) {
+    const rec = asRecord(ctx);
+    if (!rec) continue;
+    const parsed = parseCheckRun(rec);
+    if (parsed) checks.push(parsed);
+  }
+
+  const reviewNodes = (asRecord(node.reviews)?.nodes as unknown[] | undefined) ?? [];
+  const reviews: FactoryDeliveryLoopReview[] = [];
+  for (const rawReview of reviewNodes) {
+    const rev = asRecord(rawReview);
+    if (!rev) continue;
+    const id = nonEmptyString(rev.id);
+    const author = asRecord(rev.author);
+    const authorLogin = nonEmptyString(author?.login);
+    const reviewState = (nonEmptyString(rev.state) ?? "").toUpperCase();
+    if (!id || !authorLogin) continue;
+    if (
+      reviewState !== "APPROVED"
+      && reviewState !== "CHANGES_REQUESTED"
+      && reviewState !== "COMMENTED"
+      && reviewState !== "DISMISSED"
+    ) {
+      continue;
+    }
+    const commitOid = nonEmptyString(asRecord(rev.commit)?.oid);
+    reviews.push({
+      id,
+      authorLogin,
+      authorAssociation: parseAuthorAssociation(rev.authorAssociation),
+      state: reviewState,
+      ...(commitOid ? { commitOid } : {}),
+      body: typeof rev.body === "string" ? rev.body : "",
+      submittedAt: parseIsoMs(rev.submittedAt) ?? 0,
+      isBot: isBotAuthor(author, authorLogin),
+    });
+  }
+
+  const threadNodes = (asRecord(node.reviewThreads)?.nodes as unknown[] | undefined) ?? [];
+  const reviewThreads: FactoryDeliveryLoopReviewThread[] = [];
+  for (const rawThread of threadNodes) {
+    const thread = asRecord(rawThread);
+    if (!thread) continue;
+    const id = nonEmptyString(thread.id);
+    if (!id) continue;
+    const commentsConn = asRecord(thread.comments);
+    const rawComments = (commentsConn?.nodes as unknown[] | undefined) ?? [];
+    const comments: FactoryDeliveryLoopReviewThread["comments"] = [];
+    for (const rawComment of rawComments) {
+      const comment = asRecord(rawComment);
+      if (!comment) continue;
+      const commentId = nonEmptyString(comment.id);
+      const author = asRecord(comment.author);
+      const authorLogin = nonEmptyString(author?.login);
+      if (!commentId || !authorLogin) continue;
+      comments.push({
+        id: commentId,
+        authorLogin,
+        authorAssociation: parseAuthorAssociation(comment.authorAssociation),
+        isBot: isBotAuthor(author, authorLogin),
+        body: typeof comment.body === "string" ? comment.body : "",
+        createdAt: parseIsoMs(comment.createdAt) ?? 0,
+      });
+    }
+    const totalCount = typeof commentsConn?.totalCount === "number" && Number.isInteger(commentsConn.totalCount)
+      ? Math.max(commentsConn.totalCount, comments.length)
+      : comments.length;
+    reviewThreads.push({
+      id,
+      isResolved: thread.isResolved === true,
+      commentCount: totalCount,
+      comments,
+    });
+  }
+
+  const requestNodes = (asRecord(node.reviewRequests)?.nodes as unknown[] | undefined) ?? [];
+  const externalTeamsPending: string[] = [];
+  for (const rawReq of requestNodes) {
+    const reviewer = asRecord(asRecord(rawReq)?.requestedReviewer);
+    if (reviewer?.__typename !== "Team") continue;
+    const slug = nonEmptyString(reviewer.slug);
+    if (slug && !externalTeamsPending.includes(slug)) {
+      externalTeamsPending.push(slug);
+    }
+  }
+
+  return {
+    nodeId: nonEmptyString(node.id),
+    pr: {
+      number,
+      url,
+      title,
+      state,
+      headBranch,
+      headOid,
+      ...(headCommittedAt !== undefined ? { headCommittedAt } : {}),
+      mergeableState: normalizeDeliveryLoopMergeableState(
+        typeof node.mergeable === "string" ? node.mergeable : undefined,
+        typeof node.mergeStateStatus === "string" ? node.mergeStateStatus : undefined,
+      ),
+      autoMergeArmed: Boolean(asRecord(node.autoMergeRequest)),
+      checks,
+      reviews,
+      reviewThreads,
+      ...(externalTeamsPending.length > 0 ? { externalTeamsPending } : {}),
+    },
+  };
+}
+
+export function parseDeliveryLoopPullRequests(raw: unknown): {
+  pullRequests: FactoryDeliveryLoopPullRequest[];
+  nodeIdsByNumber: Map<number, string>;
+} {
+  const data = asRecord(asRecord(raw)?.data);
+  const repository = asRecord(data?.repository);
+  const openNodes = (asRecord(repository?.openPullRequests)?.nodes as unknown[] | undefined) ?? [];
+  const mergedNodes = (asRecord(repository?.mergedPullRequests)?.nodes as unknown[] | undefined) ?? [];
+
+  const pullRequests: FactoryDeliveryLoopPullRequest[] = [];
+  const nodeIdsByNumber = new Map<number, string>();
+  const seenNumbers = new Set<number>();
+
+  for (const rawNode of [...openNodes, ...mergedNodes]) {
+    const parsed = parsePrNode(rawNode);
+    if (!parsed || seenNumbers.has(parsed.pr.number)) continue;
+    seenNumbers.add(parsed.pr.number);
+    pullRequests.push(parsed.pr);
+    if (parsed.nodeId) {
+      nodeIdsByNumber.set(parsed.pr.number, parsed.nodeId);
+    }
+  }
+
+  return { pullRequests, nodeIdsByNumber };
+}
+
+function assertGraphqlSuccess(raw: unknown, operation: string): void {
+  const errors = asRecord(raw)?.errors;
+  if (!Array.isArray(errors) || errors.length === 0) return;
+  const messages = errors
+    .map((entry) => nonEmptyString(asRecord(entry)?.message))
+    .filter((msg): msg is string => Boolean(msg));
+  throw new Error(messages.join("; ") || `GitHub GraphQL ${operation} failed.`);
+}
+
+export function extractReviewerVerdictFromOutput(output: unknown): "approve" | "request_changes" | undefined {
+  const rec = asRecord(output);
+  if (!rec) return undefined;
+  const raw = nonEmptyString(rec.verdict) ?? nonEmptyString(rec.decision);
+  if (raw === "approve" || raw === "approved") return "approve";
+  if (raw === "request_changes" || raw === "changes_requested") return "request_changes";
+  return undefined;
+}
+
+export function mergeHydratedDeliveryLoopIssues(input: {
+  linearIssues: readonly HydratedLinearIssue[];
+  pullRequests: readonly FactoryDeliveryLoopPullRequest[];
+  persistedIssues: readonly FactoryDeliveryLoopIssueInput[];
+  taskStatuses?: ReadonlyMap<string, ObservedDeliveryLoopTaskStatus>;
+  teamStatuses?: readonly LinearWorkflowStatus[];
+  now: number;
+}): FactoryDeliveryLoopIssueInput[] {
+  const persistedById = new Map<string, FactoryDeliveryLoopIssueInput>();
+  for (const issue of input.persistedIssues) {
+    persistedById.set(issue.id, issue);
+  }
+  const matchPr = createPullRequestMatcher(input.pullRequests);
+
+  return input.linearIssues.map((linear) => {
+    const prev = persistedById.get(linear.id);
+    const matchedPr = matchPr({
+      key: linear.key,
+      branchName: linear.branchName ?? prev?.branchName,
+    });
+
+    let liveTask: FactoryDeliveryLoopLiveTask | undefined = prev?.liveTask;
+    let lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = prev?.lastCompletedTask;
+    let preflightStatus = prev?.preflightStatus ?? "none";
+    let agentReviewedHeadOid = prev?.agentReviewedHeadOid;
+    let agentReviewVerdict = prev?.agentReviewVerdict;
+
+    if (liveTask && liveTask.status === "running") {
+      const observed = input.taskStatuses?.get(liveTask.taskId);
+      if (observed) {
+        if (observed.status === "running") {
+          if (observed.lastUpdatedAt !== undefined && observed.lastUpdatedAt > liveTask.lastUpdatedAt) {
+            liveTask = { ...liveTask, lastUpdatedAt: observed.lastUpdatedAt };
+          }
+        } else {
+          const prProgressed = Boolean(
+            matchedPr
+            && (
+              !prev?.pr
+              || prev.pr.headOid !== matchedPr.headOid
+              || (matchedPr.headCommittedAt !== undefined && matchedPr.headCommittedAt >= liveTask.startedAt)
+            ),
+          );
+          let finished: FactoryDeliveryLoopLiveTask = {
+            ...liveTask,
+            status: observed.status,
+            lastUpdatedAt: observed.lastUpdatedAt ?? Math.max(liveTask.lastUpdatedAt, input.now),
+            ...(observed.failureReason ? { failureReason: observed.failureReason } : {}),
+            madeProgress: observed.madeProgress ?? (observed.status === "completed" ? prProgressed : false),
+            ...(observed.output !== undefined ? { output: observed.output } : {}),
+          };
+
+          if (finished.category === "preflight") {
+            preflightStatus = finished.status === "completed" ? "posted" : "skipped";
+          }
+          if (finished.role === "reviewer" && finished.status === "completed") {
+            const verdict = extractReviewerVerdictFromOutput(finished.output);
+            if (!verdict) {
+              // Fail closed: a reviewer thread that omits or malforms its JSON verdict
+              // counts against reviewerBootRetries instead of spinning up to totalAttempts.
+              finished = {
+                ...finished,
+                status: "failed",
+                failureReason: "Reviewer completed without a parseable JSON verdict.",
+                madeProgress: false,
+              };
+            } else {
+              // Exact-head safety: stamp ONLY the headOid the reviewer was dispatched for,
+              // never a newer commit pushed while the reviewer was running.
+              const reviewedHeadOid = finished.targetHeadOid ?? prev?.pr?.headOid;
+              if (reviewedHeadOid) {
+                agentReviewedHeadOid = reviewedHeadOid;
+                agentReviewVerdict = verdict;
+              }
+            }
+          }
+
+          lastCompletedTask = finished;
+          liveTask = undefined;
+        }
+      }
+    }
+
+    // Preserve local delivery-loop sub-states (e.g. pending_ci, applying_feedback,
+    // external_review_required, approved) when Linear only has coarse fallback
+    // workflow buckets (In Progress / In Review) and lacks a dedicated status.
+    const preserveFallbackSubstate = Boolean(
+      prev
+      && isLinearFallbackCoarseState(prev.state, linear.state)
+      && (
+        !input.teamStatuses
+        || input.teamStatuses.length === 0
+        || !hasDedicatedLinearState(prev.state, input.teamStatuses)
+      ),
+    );
+    const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
+
+    // Keep updatedAt deterministic for zero-commit idle ticks without redundant
+    // JSON serialization on new issues or when timestamps already advanced.
+    const linearUpdatedAt = linear.updatedAt || prev?.updatedAt || input.now;
+    const updatedAt = prev
+      ? (linearUpdatedAt > prev.updatedAt
+        || (liveTask !== prev.liveTask && JSON.stringify(liveTask) !== JSON.stringify(prev.liveTask))
+        || (lastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
+        ? Math.max(linearUpdatedAt, prev.updatedAt)
+        : prev.updatedAt)
+      : linearUpdatedAt;
+
+    return {
+      id: linear.id,
+      key: linear.key,
+      title: linear.title,
+      ...(linear.description ? { description: linear.description } : {}),
+      state: resolvedState,
+      labels: linear.labels,
+      ...(linear.branchName ? { branchName: linear.branchName } : prev?.branchName ? { branchName: prev.branchName } : {}),
+      ...(prev?.releasedAt !== undefined ? { releasedAt: prev.releasedAt } : {}),
+      updatedAt,
+      blockedBy: linear.blockedBy,
+      preflightStatus,
+      ...(matchedPr ? { pr: matchedPr } : {}),
+      ...(liveTask ? { liveTask } : {}),
+      ...(lastCompletedTask ? { lastCompletedTask } : {}),
+      ...(agentReviewedHeadOid ? { agentReviewedHeadOid } : {}),
+      ...(agentReviewVerdict ? { agentReviewVerdict } : {}),
+      ...(prev?.autoMergeDisarmed ? { autoMergeDisarmed: prev.autoMergeDisarmed } : {}),
+      attempts: prev?.attempts ?? createEmptyDeliveryLoopAttempts(),
+      ...(prev?.previousStateBeforeEscalation ? { previousStateBeforeEscalation: prev.previousStateBeforeEscalation } : {}),
+      ...(prev?.untrustedComments ? { untrustedComments: prev.untrustedComments } : {}),
+    };
+  });
+}
+
+const MAX_PR_NODE_ID_CACHE_ENTRIES = 500;
+
+export function createFactoryDeliveryLoopGithubClient(
+  options: FactoryDeliveryLoopGithubClientOptions,
+): FactoryDeliveryLoopGithubClient {
+  const prNodeIdCache = new Map<string, string>();
+
+  function cacheKey(projectKey: string, prNumber: number): string {
+    return `${projectKey}#${prNumber}`;
+  }
+
+  function rememberPrNodeId(projectKey: string, prNumber: number, nodeId: string): void {
+    const key = cacheKey(projectKey, prNumber);
+    prNodeIdCache.delete(key);
+    prNodeIdCache.set(key, nodeId);
+    while (prNodeIdCache.size > MAX_PR_NODE_ID_CACHE_ENTRIES) {
+      const oldest = prNodeIdCache.keys().next().value;
+      if (oldest === undefined) break;
+      prNodeIdCache.delete(oldest);
+    }
+  }
+
+  async function requireRepo(projectKey: string): Promise<ForgeRepository> {
+    if (options.isGithubEnabled && !options.isGithubEnabled()) {
+      throw new Error("GitHub integration is disabled in Settings.");
+    }
+    const repo = await options.resolveRepository(projectKey);
+    if (!repo) {
+      throw new Error(`Unable to resolve a GitHub origin repository for project '${projectKey}'.`);
+    }
+    return repo;
+  }
+
+  async function resolvePullRequestNodeId(
+    projectKey: string,
+    repo: ForgeRepository,
+    prNumber: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const cached = prNodeIdCache.get(cacheKey(projectKey, prNumber));
+    if (cached) return cached;
+    const raw = await options.requestGithub(
+      repo,
+      {
+        graphql: true,
+        path: "",
+        body: {
+          query: FETCH_PR_NODE_ID_QUERY,
+          variables: { owner: repo.owner, name: repo.repo, number: prNumber },
+        },
+      },
+      signal,
+    );
+    assertGraphqlSuccess(raw, "pullRequest node lookup");
+    const pr = asRecord(asRecord(asRecord(asRecord(raw)?.data)?.repository)?.pullRequest);
+    const id = nonEmptyString(pr?.id);
+    if (!id) {
+      throw new Error(`GitHub pull request #${prNumber} was not found in ${repo.owner}/${repo.repo}.`);
+    }
+    rememberPrNodeId(projectKey, prNumber, id);
+    return id;
+  }
+
+  return {
+    async fetchPullRequests({ projectKey, signal }): Promise<FactoryDeliveryLoopPullRequest[]> {
+      const repo = await options.resolveRepository(projectKey);
+      if (!repo) return [];
+      const raw = await options.requestGithub(
+        repo,
+        {
+          graphql: true,
+          path: "",
+          body: {
+            query: FETCH_DELIVERY_LOOP_PRS_QUERY,
+            variables: { owner: repo.owner, name: repo.repo },
+          },
+        },
+        signal,
+      );
+      assertGraphqlSuccess(raw, "pullRequests hydration");
+      const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
+      for (const [prNumber, nodeId] of nodeIdsByNumber) {
+        rememberPrNodeId(projectKey, prNumber, nodeId);
+      }
+      return pullRequests;
+    },
+
+    async disarmAutoMerge({ projectKey, prNumber, signal }): Promise<void> {
+      const repo = await requireRepo(projectKey);
+      const pullRequestId = await resolvePullRequestNodeId(projectKey, repo, prNumber, signal);
+      let raw: unknown;
+      try {
+        raw = await options.requestGithub(
+          repo,
+          {
+            graphql: true,
+            path: "",
+            body: {
+              query: DISABLE_AUTO_MERGE_MUTATION,
+              variables: { pullRequestId },
+            },
+          },
+          signal,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/auto.?merge.*not enabled/i.test(message)) {
+          return;
+        }
+        throw error;
+      }
+      const errors = asRecord(raw)?.errors;
+      if (Array.isArray(errors) && errors.length > 0) {
+        const messages = errors
+          .map((entry) => nonEmptyString(asRecord(entry)?.message) ?? "")
+          .filter(Boolean);
+        // Treat already-disabled auto-merge as idempotent success.
+        const alreadyDisabled = messages.length > 0 && messages.every((msg) => /auto.?merge.*not enabled/i.test(msg));
+        if (!alreadyDisabled) {
+          throw new Error(messages.join("; ") || `Failed to disarm auto-merge on PR #${prNumber}.`);
+        }
+      }
+    },
+
+    async armAutoMerge({ projectKey, prNumber, headOid, signal }): Promise<void> {
+      const repo = await requireRepo(projectKey);
+      const pullRequestId = await resolvePullRequestNodeId(projectKey, repo, prNumber, signal);
+      const raw = await options.requestGithub(
+        repo,
+        {
+          graphql: true,
+          path: "",
+          body: {
+            query: ENABLE_AUTO_MERGE_MUTATION,
+            variables: { pullRequestId, expectedHeadOid: headOid },
+          },
+        },
+        signal,
+      );
+      assertGraphqlSuccess(raw, `enablePullRequestAutoMerge(#${prNumber})`);
+    },
+  };
+}

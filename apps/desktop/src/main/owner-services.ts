@@ -2,7 +2,18 @@ import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission"
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
-import { createFactoryDeliveryLoopRuntime } from "./factory/factory-delivery-loop-runtime";
+import {
+  createFactoryDeliveryLoopRuntime,
+  type FactoryDeliveryLoopRuntime,
+} from "./factory/factory-delivery-loop-runtime";
+import { createFactoryDeliveryLoopLinearClient } from "./factory/factory-delivery-loop-linear";
+import { createFactoryDeliveryLoopGithubClient } from "./factory/factory-delivery-loop-github";
+import {
+  createFactoryDeliveryLoopOwnerWiring,
+  observeThreadAsDeliveryLoopTaskStatus,
+  projectDirFromKey,
+} from "./factory/factory-delivery-loop-wiring";
+import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
   createFactoryAutopilotLanding,
@@ -62,7 +73,7 @@ import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
 import { resetSharedCommandDiscovery } from "./settings/command-discovery";
-import { closeForgeHostDiscovery, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
+import { closeForgeHostDiscovery, getForgeHostRegistry, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
 import { disposeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { disposeDesktopFederationRuntime, getExistingDesktopFederationRuntime } from "./federation/federation-runtime";
 import { disposeRuntimeMessagingLeaseCoordinator, getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
@@ -162,6 +173,7 @@ const APP_SERVER_SHUTDOWN_TIMEOUT_MS = 7_500;
 const MCP_CONNECTION_SHUTDOWN_TIMEOUT_MS = 2_000;
 let federationLeaseReleasedSync = false;
 let shutdownOwner: ReturnType<typeof createShutdownBarrier> | undefined;
+let activeFactoryDeliveryLoop: FactoryDeliveryLoopRuntime | undefined;
 const ownerSubscriptions = new Set<() => void>();
 
 export interface OwnerStartOptions {
@@ -410,6 +422,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         name: "running-turns",
         timeoutMs: RUNNING_TURNS_SHUTDOWN_TIMEOUT_MS,
         run: async () => {
+          activeFactoryDeliveryLoop?.stop();
+          activeFactoryDeliveryLoop = undefined;
           await closeResearchOwner();
           await getExistingDesktopBackendRegistry()?.stopRunningTurnsForShutdown({
             timeoutMs: RUNNING_TURNS_STOP_TIMEOUT_MS,
@@ -1900,12 +1914,105 @@ wireOwnerRendererEvents();
 
   if (bootMode === "active-profile") registry.scheduleTokenMiserLegacyCleanup();
 
-  const factoryDeliveryLoop = factoryOperator ? createFactoryDeliveryLoopRuntime({
-    leaseHeld: () => federationLease.snapshot().leaseHeld,
-    readLinearTeamKey: factoryAutopilot
-      ? async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy.intake.linearTeam
-      : undefined,
-  }) : undefined;
+  const factoryDeliveryLoop = factoryOperator ? (() => {
+    const linearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => await mcpGateway.listConnections({ cachedLocalStatus: true }),
+      openSession: async (params) => await mcpGateway.openPwrAgentToolSession(params),
+    });
+    const githubClient = createFactoryDeliveryLoopGithubClient({
+      requestGithub: (...args) => service.getForgeCiClient().requestGithub(...args),
+      isGithubEnabled: () => settings.isForgeEnabled("github"),
+      resolveRepository: async (projectKey) => {
+        const projectDir = projectDirFromKey(projectKey);
+        if (!projectDir) return undefined;
+        const origin = await resolveGitHubRepoForDirectory(projectDir);
+        if (!origin) return undefined;
+        const forgeHosts = getForgeHostRegistry();
+        if (
+          forgeHosts.resolveHostKind(origin.host) !== "github"
+          || !forgeHosts.isHostEnabled("github", origin.host)
+        ) {
+          return undefined;
+        }
+        return {
+          provider: "github",
+          host: origin.host,
+          owner: origin.owner,
+          repo: origin.repo,
+        };
+      },
+    });
+    const deliveryLoopWiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient,
+      githubClient,
+      dispatchThread: async ({ projectKey, projectDir, workMode, prompt }) => {
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: projectKey,
+          workMode,
+          ...(workMode === "worktree" ? { requiredWorkMode: "worktree" as const } : {}),
+        });
+        await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId: started.threadId,
+          input: [{ type: "text", text: prompt }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        const hostLabel = (owner ? federationRuntime.factoryExecutorHost(owner.instanceId)?.hostname?.trim() : undefined)
+          || owner?.machineId;
+        return {
+          threadId: started.threadId,
+          ...(hostLabel ? { hostLabel } : {}),
+        };
+      },
+      readTaskStatus: async (taskId) => {
+        // O(1) in-memory active-turn check avoids replaying full thread transcripts
+        // on every tick while a builder, fixer, reviewer, or pre-flight turn is running.
+        if (registry.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: taskId })) {
+          return { taskId, status: "running" };
+        }
+        const response = await registry.readThread({
+          backend: "codex",
+          threadId: taskId,
+          countsAsActivity: false,
+          preserveAutomaticArchive: true,
+        });
+        return observeThreadAsDeliveryLoopTaskStatus(taskId, response);
+      },
+    });
+    const runtime = createFactoryDeliveryLoopRuntime({
+      leaseHeld: () => Boolean(federationLease?.snapshot?.().leaseHeld),
+      readLinearTeamKey: factoryAutopilot
+        ? async (projectKey) => (await factoryAutopilot.readPolicy(projectKey)).policy.intake.linearTeam
+        : undefined,
+      syncProjectIssues: deliveryLoopWiring.syncProjectIssues,
+      ports: deliveryLoopWiring.ports,
+      onSchedulerError: (projectKey, error) => {
+        mainLog.warn("Factory delivery loop scheduled tick failed", {
+          projectKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+    activeFactoryDeliveryLoop = runtime;
+    ownerSubscriptions.add(() => {
+      runtime.stop();
+      if (activeFactoryDeliveryLoop === runtime) {
+        activeFactoryDeliveryLoop = undefined;
+      }
+    });
+    if (bootMode === "active-profile") {
+      runtime.start();
+    }
+    return runtime;
+  })() : undefined;
   return {
     registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
