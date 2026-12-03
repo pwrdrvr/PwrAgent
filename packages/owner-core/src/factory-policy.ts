@@ -9,6 +9,13 @@ import {
   type FactorySeatCount,
   type FactorySeatEvaluation,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD,
+  FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD,
+  FACTORY_REVIEW_DEFAULT_MAX_AGENT_BATCHES,
+  FACTORY_REVIEW_DEFAULT_THRESHOLD,
+  FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
+} from "@pwragent/shared/factory-review-triage";
 
 type TomlTable = { [key: string]: TomlValue };
 type TomlValue = string | number | boolean | TomlValue[] | TomlTable;
@@ -47,6 +54,12 @@ export function defaultFactoryPolicy(source: Omit<FactoryPolicySource, "path">):
     review: {
       maxRounds: DEFAULT_REVIEW_MAX_ROUNDS,
       laterRounds: "new_diff",
+      twoTierEnabled: true,
+      maxAgentBatches: FACTORY_REVIEW_DEFAULT_MAX_AGENT_BATCHES,
+      threshold: FACTORY_REVIEW_DEFAULT_THRESHOLD,
+      concernThreshold: FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD,
+      driftThreshold: FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD,
+      tier1Provider: "auto",
     },
     seats: {
       byBand: { low: 0, medium: 1, high: 2 },
@@ -152,6 +165,63 @@ export function parseFactoryPolicy(
       base.review.laterRounds = review.later_rounds;
     } else if (review.later_rounds !== undefined) {
       warnings.push('review.later_rounds must be "new_diff" or "full_diff"; using "new_diff".');
+    }
+    if (typeof review.two_tier_enabled === "boolean") {
+      base.review.twoTierEnabled = review.two_tier_enabled;
+    } else if (review.two_tier_enabled !== undefined) {
+      warnings.push("review.two_tier_enabled must be a boolean; using default true.");
+    }
+    if (
+      typeof review.max_agent_batches === "number"
+      && Number.isInteger(review.max_agent_batches)
+      && review.max_agent_batches >= 1
+    ) {
+      if (review.max_agent_batches > FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT) {
+        warnings.push(`review.max_agent_batches is capped at ${FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT}.`);
+      }
+      base.review.maxAgentBatches = Math.min(FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT, review.max_agent_batches);
+    } else if (review.max_agent_batches !== undefined) {
+      warnings.push(`review.max_agent_batches must be a positive integer; using default ${FACTORY_REVIEW_DEFAULT_MAX_AGENT_BATCHES}.`);
+    }
+    if (
+      typeof review.threshold === "number"
+      && Number.isFinite(review.threshold)
+      && review.threshold >= 0
+      && review.threshold <= 1
+    ) {
+      base.review.threshold = Math.round(review.threshold * 100) / 100;
+    } else if (review.threshold !== undefined) {
+      warnings.push(`review.threshold must be between 0 and 1; using default ${FACTORY_REVIEW_DEFAULT_THRESHOLD.toFixed(2)}.`);
+    }
+    if (
+      typeof review.concern_threshold === "number"
+      && Number.isFinite(review.concern_threshold)
+      && review.concern_threshold >= 0
+      && review.concern_threshold <= 1
+    ) {
+      base.review.concernThreshold = Math.round(review.concern_threshold * 100) / 100;
+    } else if (review.concern_threshold !== undefined) {
+      warnings.push(`review.concern_threshold must be between 0 and 1; using default ${FACTORY_REVIEW_DEFAULT_CONCERN_THRESHOLD.toFixed(2)}.`);
+    }
+    if (
+      typeof review.drift_threshold === "number"
+      && Number.isFinite(review.drift_threshold)
+      && review.drift_threshold >= 0
+      && review.drift_threshold <= 1
+    ) {
+      base.review.driftThreshold = Math.round(review.drift_threshold * 100) / 100;
+    } else if (review.drift_threshold !== undefined) {
+      warnings.push(`review.drift_threshold must be between 0 and 1; using default ${FACTORY_REVIEW_DEFAULT_DRIFT_THRESHOLD.toFixed(2)}.`);
+    }
+    if (
+      review.tier1_provider === "auto"
+      || review.tier1_provider === "local_clef"
+      || review.tier1_provider === "typesafe_jev"
+      || review.tier1_provider === "openai_decisions"
+    ) {
+      base.review.tier1Provider = review.tier1_provider;
+    } else if (review.tier1_provider !== undefined) {
+      warnings.push('review.tier1_provider must be "auto", "local_clef", "typesafe_jev", or "openai_decisions"; using "auto".');
     }
   }
 

@@ -17,12 +17,14 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import type { FactoryReviewTriageSnapshot } from "@pwragent/shared/factory-review-triage";
 import {
   buildStewardUndoNote,
   deduplicateReviewFindings,
   type FactoryReviewFindingInput,
 } from "./factory-autopilot-review";
-import { evaluateSeats } from "./factory-policy";
+import { evaluateSeats, matchAlwaysHumanPaths } from "./factory-policy";
+import { invalidateReviewTriageOnHeadAdvance } from "./factory-review-triage";
 
 export type FactoryAutopilotSideEffect =
   | { kind: "start_spec"; runId: string }
@@ -143,6 +145,12 @@ export type FactoryRunEvent =
     findings: FactoryReviewFindingInput[];
     threadRef?: string;
     spendUsd?: number;
+    at: number;
+  }
+  | {
+    kind: "review_triage_completed";
+    headOid: string;
+    triage: FactoryReviewTriageSnapshot;
     at: number;
   }
   | {
@@ -417,6 +425,112 @@ export function createIssueRun(input: {
  *   already posted are NEVER posted a second time.
  * - Spend and concurrency caps pause the run in `Needs you`.
  */
+function applyReviewTriageCompleted(input: {
+  current: FactoryRun;
+  next: FactoryRun;
+  event: Extract<FactoryRunEvent, { kind: "review_triage_completed" }>;
+  isStopped: boolean;
+  pushStep: (step: FactoryRunStep) => void;
+  onCleanTier1Settled: () => void;
+}): boolean {
+  const { next, event, isStopped, pushStep, onCleanTier1Settled } = input;
+  if (isStopped || next.prLifecycle !== "open" || !next.headOid) {
+    return false;
+  }
+  const normalizedHead = next.headOid.toLowerCase();
+  if (
+    event.headOid.toLowerCase() !== normalizedHead
+    || event.triage.headOid.toLowerCase() !== normalizedHead
+  ) {
+    return false;
+  }
+
+  const policyProtected = matchAlwaysHumanPaths(next.changedFiles, next.policy);
+  const hasProtected =
+    policyProtected.length > 0
+    || event.triage.protectedPaths.length > 0
+    || event.triage.batches.some((batch) => batch.route === "human" || batch.alwaysHumanMatches.length > 0);
+  const cleanTier1Skip =
+    !hasProtected
+    && event.triage.tier2SkippedClean
+    && event.triage.verdict === "clean"
+    && event.triage.findings.length === 0
+    && !event.triage.batches.some((batch) => batch.route === "agent");
+
+  const sanitizedTriage: FactoryReviewTriageSnapshot = {
+    ...structuredClone(event.triage),
+    headOid: normalizedHead,
+    protectedPaths: [...new Set([...event.triage.protectedPaths, ...policyProtected])],
+    tier2SkippedClean: cleanTier1Skip,
+    verdict: hasProtected && event.triage.verdict === "clean" ? "human_required" : event.triage.verdict,
+  };
+
+  if (JSON.stringify(next.review.triage) === JSON.stringify(sanitizedTriage)) {
+    return false;
+  }
+
+  const triageTotalUsd = sanitizedTriage.commitsTable.reduce(
+    (sum, entry) => sum + Math.max(0, entry.tier1Usd) + Math.max(0, entry.tier2Usd),
+    0,
+  );
+  if (triageTotalUsd > next.spendUsd) {
+    next.spendUsd = roundUsd(triageTotalUsd);
+  }
+
+  const diffScope: "full_diff" | "new_diff" = sanitizedTriage.scope === "delta" ? "new_diff" : "full_diff";
+  const remainingComments = next.review.pendingComments?.length ?? 0;
+  const blockerFindingsCount = sanitizedTriage.findings.filter((finding) => finding.severity === "block").length;
+  const requiresReviewHold = hasProtected || blockerFindingsCount > 0;
+
+  next.review = {
+    ...next.review,
+    triage: sanitizedTriage,
+    ...(cleanTier1Skip && remainingComments === 0
+      ? {
+        round: Math.min(next.review.maxRounds, Math.max(1, next.review.round + 1)),
+        lastReviewedHeadOid: normalizedHead,
+        lastReviewDiffScope: diffScope,
+        openBlockers: 0,
+        settled: true,
+      }
+      : requiresReviewHold
+        ? {
+          openBlockers: Math.max(next.review.openBlockers, blockerFindingsCount),
+          settled: false,
+        }
+        : {}),
+  };
+
+  const flaggedCount = sanitizedTriage.batches.filter((batch) => batch.route === "agent").length;
+  pushStep({
+    id: `review-triage:${normalizedHead}`,
+    stage: "review",
+    kind: cleanTier1Skip ? "review_settled" : "review_round",
+    status: cleanTier1Skip ? "done" : sanitizedTriage.verdict === "running" ? "running" : "done",
+    title: cleanTier1Skip
+      ? "Review triage cleared at Tier 1"
+      : hasProtected
+        ? "Review triage: protected path requires full review"
+        : `Review triage flagged ${flaggedCount} of ${sanitizedTriage.batches.length} ${sanitizedTriage.batches.length === 1 ? "batch" : "batches"}`,
+    detail: `${sanitizedTriage.tier1.modelLabel} · ${sanitizedTriage.scope === "delta" ? "delta" : "full diff"} at ${normalizedHead.slice(0, 7)}`,
+    evidenceRef: normalizedHead,
+    startedAt: event.at,
+    completedAt: sanitizedTriage.verdict === "running" ? undefined : event.at,
+  });
+
+  if (cleanTier1Skip && remainingComments === 0) {
+    next.stage = "land";
+    next.blockerKind = undefined;
+    next.blockerReason = undefined;
+    onCleanTier1Settled();
+  } else if (requiresReviewHold && next.stage === "land") {
+    // Hard invariant: protected paths or blocking findings can never remain settled in Land.
+    next.stage = "review";
+    next.queuedInMergeQueue = false;
+  }
+  return true;
+}
+
 export function reduceFactoryRun(
   current: FactoryRun,
   event: FactoryRunEvent,
@@ -911,6 +1025,9 @@ export function reduceFactoryRun(
           ...next.review,
           settled: false,
           openBlockers: 0,
+          ...(next.review.triage
+            ? { triage: invalidateReviewTriageOnHeadAdvance(next.review.triage, event.headOid) }
+            : {}),
         };
         if (next.stage === "land" || next.stage === "review") {
           next.stage = "verify";
@@ -1257,6 +1374,21 @@ export function reduceFactoryRun(
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
+    case "review_triage_completed": {
+      const updated = applyReviewTriageCompleted({
+        current,
+        next,
+        event,
+        isStopped: isStopped(),
+        pushStep,
+        onCleanTier1Settled: () =>
+          evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at),
+      });
+      return updated
+        ? finalize(current, next, effects, observeEntries, event.at)
+        : { run: current, changed: false, effects: [], observeEntries: [] };
+    }
+
     case "review_comments_observed": {
       if (isStopped() || next.prLifecycle !== "open" || !next.headOid || event.headOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
@@ -1369,6 +1501,9 @@ export function reduceFactoryRun(
         pendingComments: [],
         addressedCommentIds: [...addressed],
         stewardPushes: next.review.stewardPushes + 1,
+        ...(next.review.triage
+          ? { triage: invalidateReviewTriageOnHeadAdvance(next.review.triage, event.headOid) }
+          : {}),
       };
       next.verification = undefined;
       // An agent push invalidates prior risk assessment and clears earlier commit approvals.

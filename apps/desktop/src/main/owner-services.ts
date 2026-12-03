@@ -15,6 +15,7 @@ import {
   writeRevertEvalCaseToCohortFile,
 } from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import { createGitReviewTriagePort } from "./factory/factory-review-triage-runtime";
 import { wireOwnerFactoryTools } from "./factory/factory-owner-tools-wiring";
 import {
   closeGithubPullRequest,
@@ -1183,7 +1184,15 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         }),
       onError: (message, details) => mainLog.warn(message, details),
     });
+    const reviewTriageGit = createGitReviewTriagePort();
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
+      checkCommitAncestor: async ({ run, ancestorOid, descendantOid }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return false;
+        return await reviewTriageGit.isAncestor(projectDir, ancestorOid, descendantOid);
+      },
       startPinnedReview: async ({ run, scope }) => {
         if (!scope.baseCommitOid) return undefined;
         assertDesktopProviderAutomationAllowed({

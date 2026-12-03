@@ -597,3 +597,173 @@ it("keeps Factory Autopilot semi-auto walkthrough actions bounded with zero writ
     writes,
   });
 });
+
+it("keeps Factory Autopilot two-tier review triage writes bounded with zero writes on duplicate or stale-head triage", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-review-triage-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "enforce" as const } };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const head2 = "2".repeat(40);
+  const baseOid = "9".repeat(40);
+
+  const attached = engine.attachOrUpdateManualPr({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    repositoryId: "repo-A",
+    prNumber: 710,
+    title: "Two-tier review triage budget",
+    url: "https://github.com/northwind-labs/Aster/pull/710",
+    policy,
+    headOid: head1,
+    baseOid,
+    draft: false,
+    firstParty: true,
+    lifecycle: "open",
+    checksState: "passed",
+  });
+
+  const triage1 = {
+    headOid: head1,
+    baseOid,
+    scope: "first_review" as const,
+    commitCount: 1,
+    unitMode: "hunks" as const,
+    totalUnits: 6,
+    threshold: 0.5,
+    protectedPaths: [],
+    tier2SkippedClean: false,
+    claims: { intent: "Retry policy", statedRisk: "Low", touchedAreas: ["API"] },
+    tier1: { provider: "typesafe_jev" as const, modelLabel: "Jev", calls: 3, estimatedUsd: 0.003, durationMs: 1_200 },
+    tier2: { batchesDispatched: 1, maxAgentBatches: 2, estimatedUsd: 0.12, statusLabel: "done" },
+    batches: [{
+      category: "API" as const,
+      hunks: 6,
+      files: ["webhooks/retry.ts"],
+      score: 0.78,
+      note: "Retry cap widened.",
+      route: "agent" as const,
+      alwaysHumanMatches: [],
+    }],
+    findings: [{
+      id: "f-1",
+      batchCategory: "API" as const,
+      severity: "block" as const,
+      title: "Add circuit breaker",
+      location: "webhooks/retry.ts:44",
+      body: "Guard burst retries.",
+      status: "final" as const,
+    }],
+    verdict: "request_changes" as const,
+    commitsTable: [{
+      oid: head1,
+      message: "Initial retry policy",
+      scope: "full" as const,
+      tier1Usd: 0.003,
+      tier2Usd: 0.12,
+      verdict: "1 blocker",
+      isHead: true,
+      superseded: false,
+      reviewedAt: clock + 1,
+    }],
+    triagedAt: clock + 1,
+  };
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Persist Tier-1/Tier-2 triage for head1 -> 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_triage_completed",
+      headOid: head1,
+      triage: triage1,
+      at: ++clock,
+    });
+    // 2. Duplicate triage replay -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_triage_completed",
+      headOid: head1,
+      triage: triage1,
+      at: ++clock,
+    });
+    // 3. Stale-head triage -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_triage_completed",
+      headOid: head2,
+      triage: { ...triage1, headOid: head2 },
+      at: ++clock,
+    });
+    // 4. Advance head to head2 (invalidates head1 clearance -> 1 commit).
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 710,
+      prUrl: "https://github.com/northwind-labs/Aster/pull/710",
+      headOid: head2,
+      baseOid,
+      checksState: "passed",
+      at: ++clock,
+    });
+    // 5. Persist clean delta triage on head2 -> 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_triage_completed",
+      headOid: head2,
+      triage: {
+        ...triage1,
+        headOid: head2,
+        lastReviewedHeadOid: head1,
+        scope: "delta",
+        tier2SkippedClean: true,
+        tier2: { batchesDispatched: 0, maxAgentBatches: 2, estimatedUsd: 0, statusLabel: "skipped" },
+        batches: [{
+          category: "API",
+          hunks: 2,
+          files: ["webhooks/retry.ts"],
+          score: 0.14,
+          note: "Circuit breaker added.",
+          route: "clear",
+          alwaysHumanMatches: [],
+        }],
+        findings: [],
+        verdict: "clean",
+        commitsTable: [
+          { ...triage1.commitsTable[0]!, isHead: false, superseded: true, verdict: "superseded" },
+          {
+            oid: head2,
+            message: "Add circuit breaker",
+            scope: "delta",
+            tier1Usd: 0.002,
+            tier2Usd: 0,
+            verdict: "clean",
+            isHead: true,
+            superseded: false,
+            reviewedAt: clock + 1,
+          },
+        ],
+        triagedAt: clock + 1,
+      },
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(3);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-review-triage",
+    note: "One commit per head triage snapshot and one commit on head advance supersession; zero commits on duplicate or stale-head triage.",
+    writes,
+  });
+});

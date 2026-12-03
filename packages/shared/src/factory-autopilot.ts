@@ -1,3 +1,7 @@
+import type {
+  FactoryReviewTier1ProviderPreference,
+  FactoryReviewTriageSnapshot,
+} from "./factory-review-triage";
 import type { FactoryWorkItem } from "./factory-work-item";
 
 export const FACTORY_AUTOPILOT_LANES = ["Needs you", "Agents working", "Waiting", "Intake"] as const;
@@ -102,6 +106,12 @@ export interface FactoryPolicy {
   review: {
     maxRounds: number;
     laterRounds: "new_diff" | "full_diff";
+    twoTierEnabled?: boolean;
+    maxAgentBatches?: number;
+    threshold?: number;
+    concernThreshold?: number;
+    driftThreshold?: number;
+    tier1Provider?: FactoryReviewTier1ProviderPreference;
   };
   seats: {
     byBand: Record<FactoryRiskBand, FactorySeatCount>;
@@ -277,6 +287,8 @@ export interface FactoryReviewState {
   openBlockers: number;
   roundCapHit: boolean;
   stewardPushes: number;
+  /** Latest two-tier review triage snapshot, strictly bound to its exact headOid. */
+  triage?: FactoryReviewTriageSnapshot;
 }
 
 export interface FactoryVerificationEvidence {
@@ -706,6 +718,13 @@ export type FactoryAutopilotCommand =
     action: "cancel_client_auto_merge";
     projectKey: string;
     runId: string;
+  }
+  | {
+    action: "review_triage_completed";
+    projectKey: string;
+    runId: string;
+    headOid: string;
+    triage: FactoryReviewTriageSnapshot;
   }
   | {
     action: "refresh_pr_details";

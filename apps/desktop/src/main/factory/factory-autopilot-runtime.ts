@@ -20,6 +20,14 @@ import type {
   FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
+import {
+  FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
+  FACTORY_REVIEW_HUNK_CATEGORIES,
+  type FactoryReviewHunkCategory,
+  type FactoryReviewTriageBatch,
+  type FactoryReviewTriageFinding,
+  type FactoryReviewTriageSnapshot,
+} from "@pwragent/shared/factory-review-triage";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
@@ -661,6 +669,147 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         projectKey,
         runId: requireText(input.runId, "runId", 128),
       };
+    case "review_triage_completed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Review triage requires a valid head SHA.");
+      const rawTriage = asRecord(input.triage);
+      const triageHeadOid = optionalOid(rawTriage.headOid) ?? headOid;
+      const scope = rawTriage.scope === "delta" || rawTriage.scope === "full_fallback" || rawTriage.scope === "first_review"
+        ? rawTriage.scope
+        : "first_review";
+      const rawClaims = asRecord(rawTriage.claims);
+      const rawTier1 = asRecord(rawTriage.tier1);
+      const rawTier2 = asRecord(rawTriage.tier2);
+      const rawBatches = Array.isArray(rawTriage.batches) ? rawTriage.batches.slice(0, 32) : [];
+      const batches: FactoryReviewTriageBatch[] = rawBatches.map((rawBatch) => {
+        const b = asRecord(rawBatch);
+        const category: FactoryReviewHunkCategory =
+          typeof b.category === "string" && (FACTORY_REVIEW_HUNK_CATEGORIES as readonly string[]).includes(b.category)
+            ? b.category as FactoryReviewHunkCategory
+            : "logic";
+        const route = b.route === "agent" || b.route === "clear" || b.route === "human" || b.route === "skip"
+          ? b.route
+          : "clear";
+        return {
+          category,
+          hunks: typeof b.hunks === "number" && Number.isFinite(b.hunks) ? Math.max(0, Math.floor(b.hunks)) : 0,
+          files: Array.isArray(b.files) ? b.files.filter((f): f is string => typeof f === "string").slice(0, 100) : [],
+          score: typeof b.score === "number" && Number.isFinite(b.score) ? Math.max(0, Math.min(1, b.score)) : null,
+          note: optionalText(b.note, 512) ?? "",
+          route,
+          alwaysHumanMatches: Array.isArray(b.alwaysHumanMatches)
+            ? b.alwaysHumanMatches.filter((f): f is string => typeof f === "string").slice(0, 100)
+            : [],
+        };
+      });
+      const rawFindings = Array.isArray(rawTriage.findings) ? rawTriage.findings.slice(0, 32) : [];
+      const findings: FactoryReviewTriageFinding[] = rawFindings.map((rawFinding, index) => {
+        const f = asRecord(rawFinding);
+        const batchCategory: FactoryReviewHunkCategory =
+          typeof f.batchCategory === "string" && (FACTORY_REVIEW_HUNK_CATEGORIES as readonly string[]).includes(f.batchCategory)
+            ? f.batchCategory as FactoryReviewHunkCategory
+            : "logic";
+        return {
+          id: optionalText(f.id, 128) ?? `finding-${index + 1}`,
+          batchCategory,
+          severity: f.severity === "block" ? "block" : "comment",
+          title: requireText(f.title, "finding title", 256),
+          location: optionalText(f.location, 256) ?? "",
+          body: optionalText(f.body, 2048) ?? "",
+          status: f.status === "running" ? "running" : "final",
+          ...(optionalText(f.hostLabel, 128) ? { hostLabel: optionalText(f.hostLabel, 128) } : {}),
+          ...(typeof f.remote === "boolean" ? { remote: f.remote } : {}),
+        };
+      });
+      const rawCommits = Array.isArray(rawTriage.commitsTable)
+        ? rawTriage.commitsTable.slice(-FACTORY_REVIEW_COMMIT_LEDGER_LIMIT)
+        : [];
+      const commitsTable = rawCommits.map((rawCommit) => {
+        const c = asRecord(rawCommit);
+        return {
+          oid: optionalOid(c.oid) ?? triageHeadOid,
+          message: optionalText(c.message, 200) ?? "",
+          scope: c.scope === "delta" ? "delta" as const : "full" as const,
+          tier1Usd: typeof c.tier1Usd === "number" && Number.isFinite(c.tier1Usd) ? Math.max(0, c.tier1Usd) : 0,
+          tier2Usd: typeof c.tier2Usd === "number" && Number.isFinite(c.tier2Usd) ? Math.max(0, c.tier2Usd) : 0,
+          verdict: optionalText(c.verdict, 64) ?? "cleared",
+          isHead: Boolean(c.isHead),
+          superseded: Boolean(c.superseded),
+          reviewedAt: typeof c.reviewedAt === "number" && Number.isFinite(c.reviewedAt) ? c.reviewedAt : Date.now(),
+        };
+      });
+      const triage: FactoryReviewTriageSnapshot = {
+        headOid: triageHeadOid,
+        ...(optionalOid(rawTriage.baseOid) ? { baseOid: optionalOid(rawTriage.baseOid) } : {}),
+        ...(optionalOid(rawTriage.lastReviewedHeadOid) ? { lastReviewedHeadOid: optionalOid(rawTriage.lastReviewedHeadOid) } : {}),
+        scope,
+        commitCount: typeof rawTriage.commitCount === "number" && Number.isFinite(rawTriage.commitCount)
+          ? Math.max(1, Math.floor(rawTriage.commitCount))
+          : 1,
+        unitMode: rawTriage.unitMode === "files" ? "files" : "hunks",
+        totalUnits: typeof rawTriage.totalUnits === "number" && Number.isFinite(rawTriage.totalUnits)
+          ? Math.max(0, Math.floor(rawTriage.totalUnits))
+          : 0,
+        threshold: typeof rawTriage.threshold === "number" && Number.isFinite(rawTriage.threshold)
+          ? Math.max(0, Math.min(1, rawTriage.threshold))
+          : 0.5,
+        protectedPaths: Array.isArray(rawTriage.protectedPaths)
+          ? rawTriage.protectedPaths.filter((p): p is string => typeof p === "string").slice(0, 100)
+          : [],
+        tier2SkippedClean: Boolean(rawTriage.tier2SkippedClean),
+        claims: {
+          intent: optionalText(rawClaims.intent, 512) ?? "",
+          statedRisk: optionalText(rawClaims.statedRisk, 512) ?? "",
+          touchedAreas: Array.isArray(rawClaims.touchedAreas)
+            ? rawClaims.touchedAreas.filter((a): a is string => typeof a === "string").slice(0, 20)
+            : [],
+        },
+        tier1: {
+          provider: rawTier1.provider === "local_clef" || rawTier1.provider === "typesafe_jev" || rawTier1.provider === "openai_decisions"
+            ? rawTier1.provider
+            : "heuristic",
+          modelLabel: optionalText(rawTier1.modelLabel, 64) ?? "Jev",
+          calls: typeof rawTier1.calls === "number" && Number.isFinite(rawTier1.calls) ? Math.max(0, Math.floor(rawTier1.calls)) : 0,
+          estimatedUsd: typeof rawTier1.estimatedUsd === "number" && Number.isFinite(rawTier1.estimatedUsd) ? Math.max(0, rawTier1.estimatedUsd) : 0,
+          durationMs: typeof rawTier1.durationMs === "number" && Number.isFinite(rawTier1.durationMs) ? Math.max(0, Math.floor(rawTier1.durationMs)) : 0,
+        },
+        tier2: {
+          batchesDispatched: typeof rawTier2.batchesDispatched === "number" && Number.isFinite(rawTier2.batchesDispatched)
+            ? Math.max(0, Math.floor(rawTier2.batchesDispatched))
+            : 0,
+          maxAgentBatches: typeof rawTier2.maxAgentBatches === "number" && Number.isFinite(rawTier2.maxAgentBatches)
+            ? Math.max(1, Math.min(8, Math.floor(rawTier2.maxAgentBatches)))
+            : 2,
+          estimatedUsd: typeof rawTier2.estimatedUsd === "number" && Number.isFinite(rawTier2.estimatedUsd) ? Math.max(0, rawTier2.estimatedUsd) : 0,
+          statusLabel: optionalText(rawTier2.statusLabel, 64) ?? "skipped",
+        },
+        batches,
+        findings,
+        verdict:
+          rawTriage.verdict === "clean"
+          || rawTriage.verdict === "flags_cleared_by_agent"
+          || rawTriage.verdict === "comment"
+          || rawTriage.verdict === "request_changes"
+          || rawTriage.verdict === "running"
+          || rawTriage.verdict === "waiting_ci"
+          || rawTriage.verdict === "offline"
+          || rawTriage.verdict === "human_required"
+          || rawTriage.verdict === "superseded"
+            ? rawTriage.verdict
+            : "comment",
+        commitsTable,
+        triagedAt: typeof rawTriage.triagedAt === "number" && Number.isFinite(rawTriage.triagedAt)
+          ? rawTriage.triagedAt
+          : Date.now(),
+      };
+      return {
+        action: "review_triage_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        triage,
+      };
+    }
     case "refresh_pr_details": {
       if (typeof input.prNumber !== "number" || !Number.isInteger(input.prNumber) || input.prNumber <= 0) {
         throw new Error("prNumber must be a positive integer.");
@@ -1379,6 +1528,18 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         }, guards);
         if (transition.changed) await options.onTransition?.(transition);
         return await buildSnapshot(parsed.projectKey);
+      }
+
+      case "review_triage_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "review_triage_completed",
+          headOid: parsed.headOid,
+          triage: parsed.triage,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
       }
 
       case "refresh_pr_details": {

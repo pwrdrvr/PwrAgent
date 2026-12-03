@@ -98,7 +98,16 @@ agent_approval_counts = true
       commands: ["pnpm typecheck", "pnpm lint:oxlint"],
       uiPaths: ["apps/desktop/src/renderer/**"],
     });
-    expect(policy.review).toEqual({ maxRounds: 3, laterRounds: "new_diff" });
+    expect(policy.review).toEqual({
+      maxRounds: 3,
+      laterRounds: "new_diff",
+      twoTierEnabled: true,
+      maxAgentBatches: 2,
+      threshold: 0.5,
+      concernThreshold: 0.6,
+      driftThreshold: 0.6,
+      tier1Provider: "auto",
+    });
     expect(policy.seats.byBand).toEqual({ low: 0, medium: 1, high: 2 });
     expect(policy.seats.agentApprovalCounts).toBe(false);
     expect(warnings.some((warning) => warning.includes("agent_approval_counts"))).toBe(true);

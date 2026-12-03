@@ -1,0 +1,508 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import { runGitCommand } from "../app-server/git-executable";
+import { createFactoryAutopilotSteward } from "../factory/factory-autopilot-steward";
+import {
+  createGitReviewTriagePort,
+  createHeuristicDecisionPort,
+  createSystemOneReviewDecisionPort,
+  resolveTier1DecisionPort,
+  runTwoTierReviewTriage,
+  type ReviewTriageDecisionPort,
+  type ReviewTriageTier2Port,
+} from "../factory/factory-review-triage-runtime";
+import { StateDb } from "../state/state-db";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+});
+
+async function initTempGitRepo(): Promise<{
+  dir: string;
+  baseOid: string;
+  firstHead: string;
+  linearSecondHead: string;
+  rebasedHead: string;
+}> {
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-review-triage-git-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const git = async (...args: string[]) => {
+    const res = await runGitCommand(dir, args, {
+      timeout: 5_000,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Aster Fixture",
+        GIT_AUTHOR_EMAIL: "aster@northwind.example",
+        GIT_COMMITTER_NAME: "Aster Fixture",
+        GIT_COMMITTER_EMAIL: "aster@northwind.example",
+      },
+    });
+    return res.stdout.trim();
+  };
+
+  await git("init", "-b", "main");
+  await writeFile(path.join(dir, "AGENTS.md"), "# Repo Rules\n- Keep retry loops bounded.\n");
+  await writeFile(path.join(dir, "retry.ts"), "export const MAX_RETRIES = 3;\n");
+  await git("add", ".");
+  await git("commit", "-m", "Initial baseline");
+  const baseOid = await git("rev-parse", "HEAD");
+
+  // Commit 1 on branch
+  await git("checkout", "-b", "feat/retry-policy");
+  await writeFile(path.join(dir, "retry.ts"), "export const MAX_RETRIES = 4;\nexport const JITTER_MS = 50;\n");
+  await git("add", "retry.ts");
+  await git("commit", "-m", "Add retry jitter constant");
+  const firstHead = await git("rev-parse", "HEAD");
+
+  // Commit 2 linear child of firstHead
+  await writeFile(path.join(dir, "retry.ts"), "export const MAX_RETRIES = 5;\nexport const JITTER_MS = 75;\n");
+  await git("add", "retry.ts");
+  await git("commit", "-m", "Tune retry jitter window");
+  const linearSecondHead = await git("rev-parse", "HEAD");
+
+  // Rebased/force-pushed branch off baseOid (firstHead is NOT an ancestor of rebasedHead)
+  await git("checkout", "-b", "feat/rebased", baseOid);
+  await writeFile(path.join(dir, "retry.ts"), "export const MAX_RETRIES = 6;\nexport const JITTER_MS = 100;\n");
+  await git("add", "retry.ts");
+  await git("commit", "-m", "Rebased retry jitter change");
+  const rebasedHead = await git("rev-parse", "HEAD");
+
+  return { dir, baseOid, firstHead, linearSecondHead, rebasedHead };
+}
+
+async function openTestEngine(overrides?: { alwaysHuman?: string[]; maxAgentBatches?: number; threshold?: number }) {
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-triage-db-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const base = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = {
+    ...base,
+    autopilot: { ...base.autopilot, mode: "enforce" as const },
+    review: {
+      ...base.review,
+      maxAgentBatches: overrides?.maxAgentBatches ?? 2,
+      threshold: overrides?.threshold ?? 0.5,
+    },
+    seats: {
+      ...base.seats,
+      alwaysHuman: overrides?.alwaysHuman ?? ["**/auth/**"],
+    },
+  };
+  return { engine, policy, nextClock: () => ++clock };
+}
+
+describe("factory review triage runtime", () => {
+  it("uses real Git ancestry to choose delta on linear push and full_fallback on force-push/rebase", async () => {
+    const repo = await initTempGitRepo();
+    const gitPort = createGitReviewTriagePort();
+
+    expect(await gitPort.isAncestor(repo.dir, repo.firstHead, repo.linearSecondHead)).toBe(true);
+    expect(await gitPort.isAncestor(repo.dir, repo.firstHead, repo.rebasedHead)).toBe(false);
+    expect(await gitPort.countCommits(repo.dir, repo.firstHead, repo.linearSecondHead)).toBe(1);
+
+    const { engine, policy, nextClock } = await openTestEngine();
+    const projectKey = `directory:${repo.dir}`;
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 282,
+      title: "Add retry jitter policy",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/282",
+      policy,
+      headOid: repo.firstHead,
+      baseOid: repo.baseOid,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+
+    // Round 1 on firstHead -> first_review
+    const r1 = await runTwoTierReviewTriage({
+      engine,
+      projectKey,
+      runId: attached.run.id,
+      projectDir: repo.dir,
+      headOid: repo.firstHead,
+      baseOid: repo.baseOid,
+      prTitle: "Add retry jitter policy",
+      git: gitPort,
+      decision: createHeuristicDecisionPort(),
+      now: nextClock,
+    });
+    expect(r1.snapshot.scope).toBe("first_review");
+    expect(r1.snapshot.headOid).toBe(repo.firstHead);
+
+    // Push linearSecondHead -> delta re-review (firstHead is ancestor)
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 282,
+      prUrl: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/282",
+      headOid: repo.linearSecondHead,
+      baseOid: repo.baseOid,
+      checksState: "passed",
+      at: nextClock(),
+    });
+    const r2 = await runTwoTierReviewTriage({
+      engine,
+      projectKey,
+      runId: attached.run.id,
+      projectDir: repo.dir,
+      headOid: repo.linearSecondHead,
+      baseOid: repo.baseOid,
+      prTitle: "Add retry jitter policy",
+      git: gitPort,
+      decision: createHeuristicDecisionPort(),
+      now: nextClock,
+    });
+    expect(r2.snapshot.scope).toBe("delta");
+    expect(r2.snapshot.lastReviewedHeadOid).toBe(repo.firstHead);
+    expect(r2.snapshot.commitCount).toBe(1);
+    expect(r2.snapshot.commitsTable.filter((c) => c.isHead)).toHaveLength(1);
+    expect(r2.snapshot.commitsTable.find((c) => c.oid === repo.firstHead)?.superseded).toBe(true);
+
+    // Force-push / rebase to rebasedHead -> full_fallback even with 1 commit!
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 282,
+      prUrl: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/282",
+      headOid: repo.rebasedHead,
+      baseOid: repo.baseOid,
+      checksState: "passed",
+      at: nextClock(),
+    });
+    const r3 = await runTwoTierReviewTriage({
+      engine,
+      projectKey,
+      runId: attached.run.id,
+      projectDir: repo.dir,
+      headOid: repo.rebasedHead,
+      baseOid: repo.baseOid,
+      prTitle: "Add retry jitter policy",
+      git: gitPort,
+      decision: createHeuristicDecisionPort(),
+      now: nextClock,
+    });
+    expect(r3.snapshot.scope).toBe("full_fallback");
+    expect(r3.snapshot.lastReviewedHeadOid).toBe(repo.linearSecondHead);
+  });
+
+  it("caps Tier-2 agent dispatches at maxAgentBatches and caps findings at 3 per batch", async () => {
+    const { engine, policy, nextClock } = await openTestEngine({ maxAgentBatches: 2, threshold: 0.5 });
+    const projectKey = "directory:/aster";
+    const head = "b".repeat(40);
+    const base = "a".repeat(40);
+
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 301,
+      title: "Refactor API, DB, and UI handlers",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/301",
+      policy,
+      headOid: head,
+      baseOid: base,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+
+    const multiCategoryDiff = [
+      "diff --git a/src/api/routes.ts b/src/api/routes.ts",
+      "--- a/src/api/routes.ts",
+      "+++ b/src/api/routes.ts",
+      "@@ -1,1 +1,2 @@",
+      " export const api = 1;",
+      "+export const apiV2 = 2;",
+      "diff --git a/src/db/migration.sql b/src/db/migration.sql",
+      "--- a/src/db/migration.sql",
+      "+++ b/src/db/migration.sql",
+      "@@ -1,1 +1,2 @@",
+      " SELECT 1;",
+      "+ALTER TABLE jobs ADD COLUMN retries INTEGER;",
+      "diff --git a/src/ui/Panel.tsx b/src/ui/Panel.tsx",
+      "--- a/src/ui/Panel.tsx",
+      "+++ b/src/ui/Panel.tsx",
+      "@@ -1,1 +1,2 @@",
+      " export const Panel = () => null;",
+      "+export const Badge = () => null;",
+    ].join("\n");
+
+    const decision: ReviewTriageDecisionPort = {
+      provider: "typesafe_jev",
+      modelLabel: "Jev",
+      estimateCallUsd: 0.0003,
+      async tagUnit(unit) {
+        if (unit.path.includes("/api/")) return "API";
+        if (unit.path.includes("/db/")) return "database";
+        return "UI";
+      },
+      async scoreBatch({ category }) {
+        const scores: Record<string, number> = { database: 0.91, API: 0.78, UI: 0.62 };
+        const s = scores[category] ?? 0.5;
+        return {
+          concernScore: s,
+          driftScore: 0.3,
+          riskScore: s,
+          categoryConcernScore: s,
+          repoRuleScore: 0.2,
+          note: `Scored ${category} at ${s.toFixed(2)}`,
+        };
+      },
+    };
+
+    const tier2Spy = vi.fn<ReviewTriageTier2Port["reviewBatch"]>(async ({ batch }) => ({
+      estimatedUsd: 0.09,
+      statusLabel: "done",
+      findings: [1, 2, 3, 4, 5].map((n) => ({
+        id: `${batch.category}-${n}`,
+        batchCategory: batch.category,
+        severity: n === 1 ? "block" : "comment",
+        title: `Finding ${n}`,
+        location: `${batch.files[0] ?? "file.ts"}:${n * 10}`,
+        body: `Detail ${n}`,
+        status: "final" as const,
+      })),
+    }));
+
+    const result = await runTwoTierReviewTriage({
+      engine,
+      projectKey,
+      runId: attached.run.id,
+      projectDir: "/aster",
+      headOid: head,
+      baseOid: base,
+      prTitle: "Refactor API, DB, and UI handlers",
+      git: {
+        isAncestor: async () => true,
+        countCommits: async () => 1,
+        readCommitSubject: async () => "Refactor API, DB, and UI handlers",
+        readDiff: async () => multiCategoryDiff,
+        readRepoRules: async () => undefined,
+      },
+      decision,
+      tier2: { reviewBatch: tier2Spy },
+      now: nextClock,
+    });
+
+    // Only top 2 batches (database 0.91, API 0.78) dispatched; UI 0.62 capped!
+    expect(tier2Spy).toHaveBeenCalledTimes(2);
+    expect(result.snapshot.tier2.batchesDispatched).toBe(2);
+    expect(result.snapshot.tier2.maxAgentBatches).toBe(2);
+    // Max 3 findings per batch -> 2 batches * 3 = 6 findings total.
+    expect(result.snapshot.findings).toHaveLength(6);
+    expect(result.snapshot.verdict).toBe("request_changes");
+  });
+
+  it("wires System One HTTP responses for Local Clef and TypeSafe Jev and falls back cleanly on error", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        answers: {
+          category: { choice: "database" },
+          general_concern: { noul: 0.84 },
+          claim_drift: { noul: 0.42 },
+          overall_risk: { noul: 0.79 },
+          category_concern: { noul: 0.81 },
+          repo_rule_violation: { noul: 0.15 },
+        },
+      }),
+    })) as unknown as typeof globalThis.fetch;
+
+    const port = createSystemOneReviewDecisionPort({
+      provider: "typesafe_jev",
+      modelLabel: "Jev",
+      target: { endpoint: "https://jev.example/v1/decide", apiKey: "test-key", model: "jev-fast" },
+      estimateCallUsd: 0.0003,
+      fetchImpl: fetchMock,
+    });
+
+    const tagged = await port.tagUnit({
+      id: "u1",
+      path: "src/db/schema.sql",
+      header: "@@ -1,1 +1,2 @@",
+      diff: "+ALTER TABLE t ADD COLUMN x INT;",
+      additions: 1,
+      deletions: 0,
+      kind: "hunk",
+    });
+    expect(tagged).toBe("database");
+
+    const scored = await port.scoreBatch({
+      category: "database",
+      files: ["src/db/schema.sql"],
+      hunks: 1,
+      diffExcerpt: "+ALTER TABLE t ADD COLUMN x INT;",
+      claims: { intent: "Add column", statedRisk: "Medium", touchedAreas: ["database"] },
+      alwaysHumanMatches: [],
+    });
+    expect(scored.concernScore).toBeCloseTo(0.84, 2);
+    expect(scored.riskScore).toBeCloseTo(0.79, 2);
+    expect(scored.driftScore).toBeCloseTo(0.42, 2);
+
+    // Fallback to heuristic when no System One provider is enabled in settings.
+    const resolved = await resolveTier1DecisionPort({
+      settings: {
+        resolveDecisionModelSettings: () => ({
+          defaultProvider: "local",
+          local: { enabled: false, endpoint: "", model: "" },
+          jev: { enabled: false, endpoint: "", model: "" },
+        }),
+        resolveOpenAIDecisionsSettings: () => ({ enabled: false }),
+        getSecret: async () => undefined,
+      } as unknown as Parameters<typeof resolveTier1DecisionPort>[0]["settings"],
+      preference: "auto",
+    });
+    expect(resolved.provider).toBe("heuristic");
+  });
+
+  it("steward skips full review when Tier-1 triage clears a clean non-protected PR, and falls back to full diff on rebase", async () => {
+    const { engine, policy, nextClock } = await openTestEngine({ alwaysHuman: ["**/auth/**"] });
+    const projectKey = "directory:/aster";
+    const head1 = "c".repeat(40);
+    const head2 = "d".repeat(40);
+    const base = "a".repeat(40);
+
+    const attached = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 404,
+      title: "Docs typo fix",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/404",
+      policy,
+      headOid: head1,
+      baseOid: base,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+
+    const startPinnedReview = vi.fn(
+      async (_input: { run: unknown; scope: { triageScope: string; diffScope: string } }) => ({ reviewId: "rev-1" }),
+    );
+    const steward = createFactoryAutopilotSteward(engine, {
+      checkCommitAncestor: async () => false,
+      runReviewTriage: async ({ headOid }) => ({
+        headOid,
+        baseOid: base,
+        scope: "first_review",
+        commitCount: 1,
+        unitMode: "hunks",
+        totalUnits: 1,
+        threshold: 0.5,
+        protectedPaths: [],
+        tier2SkippedClean: true,
+        claims: { intent: "Fix docs typo", statedRisk: "Low", touchedAreas: ["docs"] },
+        tier1: { provider: "local_clef", modelLabel: "Clef (local)", calls: 1, estimatedUsd: 0, durationMs: 300 },
+        tier2: { batchesDispatched: 0, maxAgentBatches: 2, estimatedUsd: 0, statusLabel: "skipped" },
+        batches: [{
+          category: "docs",
+          hunks: 1,
+          files: ["docs/readme.md"],
+          score: 0.08,
+          note: "Typo only.",
+          route: "clear",
+          alwaysHumanMatches: [],
+        }],
+        findings: [],
+        verdict: "clean",
+        commitsTable: [{
+          oid: headOid,
+          message: "Docs typo fix",
+          scope: "full",
+          tier1Usd: 0,
+          tier2Usd: 0,
+          verdict: "clean",
+          isHead: true,
+          superseded: false,
+          reviewedAt: nextClock(),
+        }],
+        triagedAt: nextClock(),
+      }),
+      startPinnedReview,
+      dispatchStewardFix: async () => undefined,
+      now: nextClock,
+    });
+
+    await steward.handleTransition(attached);
+    // Clean Tier-1 skip short-circuited launching a heavy coding-agent review!
+    expect(startPinnedReview).not.toHaveBeenCalled();
+
+    // Now test rebase fallback when Tier-1 does NOT skip:
+    const attached2 = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster-Factory-Fixture",
+      repositoryId: "R_aster",
+      prNumber: 405,
+      title: "Rebased auth fix",
+      url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/405",
+      policy,
+      headOid: head1,
+      baseOid: base,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+    engine.applyEvent(projectKey, attached2.run.id, {
+      kind: "review_completed",
+      headOid: head1,
+      reviewId: "rev-old",
+      findings: [{ path: "src/a.ts", line: 1, severity: "blocker", summary: "Fix" }],
+      at: nextClock(),
+    });
+    engine.applyEvent(projectKey, attached2.run.id, {
+      kind: "steward_pushed",
+      previousHeadOid: head1,
+      headOid: head2,
+      summary: "Rebased fix",
+      at: nextClock(),
+    });
+    const observed = engine.applyEvent(projectKey, attached2.run.id, {
+      kind: "pr_observed",
+      prNumber: 405,
+      prUrl: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/405",
+      headOid: head2,
+      baseOid: base,
+      checksState: "passed",
+      at: nextClock(),
+    });
+
+    const stewardNoSkip = createFactoryAutopilotSteward(engine, {
+      checkCommitAncestor: async () => false,
+      startPinnedReview,
+      dispatchStewardFix: async () => undefined,
+      now: nextClock,
+    });
+    await stewardNoSkip.handleTransition(observed);
+    expect(startPinnedReview).toHaveBeenCalledTimes(1);
+    const callScope = startPinnedReview.mock.calls[0]?.[0]?.scope;
+    expect(callScope?.triageScope).toBe("full_fallback");
+    expect(callScope?.diffScope).toBe("full_diff");
+  });
+});
