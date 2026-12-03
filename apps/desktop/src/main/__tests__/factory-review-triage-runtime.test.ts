@@ -5,6 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
+import {
+  FACTORY_REVIEW_MAX_FILES_PER_BATCH,
+  FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT,
+} from "@pwragent/shared/factory-review-triage";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { runGitCommand } from "../app-server/git-executable";
 import { createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
@@ -807,5 +811,223 @@ describe("factory review triage runtime", () => {
     expect(saved?.batches[0]?.concernScore).toBeCloseTo(0.82, 2);
     expect(saved?.batches[0]?.driftScore).toBeCloseTo(0.41, 2);
     expect(saved?.batches[0]?.riskScore).toBeCloseTo(0.77, 2);
+  });
+
+  it("caps Tier-1 tagUnit calls at 60 and bounds batch.files on 61-file and 240-file diffs while preserving alwaysHuman", async () => {
+    for (const regularFileCount of [61, 240]) {
+      const { engine, policy, nextClock } = await openTestEngine();
+      const projectKey = `directory:/aster-scale-${regularFileCount}`;
+      const head = "d".repeat(40);
+      const base = "c".repeat(40);
+
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind-labs/Aster-Factory-Fixture",
+        repositoryId: "R_aster",
+        prNumber: 700 + regularFileCount,
+        title: `Large refactor (${regularFileCount} files)`,
+        url: `https://github.com/northwind-labs/Aster-Factory-Fixture/pull/${700 + regularFileCount}`,
+        policy,
+        headOid: head,
+        baseOid: base,
+        draft: false,
+        firstParty: true,
+        lifecycle: "open",
+        checksState: "passed",
+      });
+
+      const diffLines: string[] = [];
+      for (let i = 0; i < regularFileCount; i += 1) {
+        const file = `src/mod_${i % 4}/file_${i}.ts`;
+        diffLines.push(
+          `diff --git a/${file} b/${file}`,
+          `--- a/${file}`,
+          `+++ b/${file}`,
+          "@@ -1,1 +1,2 @@",
+          `+export const v_${i} = ${i};`,
+        );
+      }
+      diffLines.push(
+        "diff --git a/AGENTS.md b/AGENTS.md",
+        "--- a/AGENTS.md",
+        "+++ b/AGENTS.md",
+        "@@ -1,1 +1,2 @@",
+        "+Keep review calls bounded.",
+      );
+      const diff = diffLines.join("\n");
+
+      let tagCalls = 0;
+      let scoreCalls = 0;
+      const decision: ReviewTriageDecisionPort = {
+        provider: "typesafe_jev",
+        modelLabel: "Jev",
+        estimateCallUsd: 0.0003,
+        async tagUnit() {
+          tagCalls += 1;
+          return "logic";
+        },
+        async scoreBatch() {
+          scoreCalls += 1;
+          return {
+            concernScore: 0.1,
+            driftScore: 0.1,
+            riskScore: 0.1,
+            categoryConcernScore: 0.1,
+            repoRuleScore: 0.1,
+          };
+        },
+      };
+
+      const result = await runTwoTierReviewTriage({
+        engine,
+        projectKey,
+        runId: attached.run.id,
+        projectDir: "/aster-scale",
+        headOid: head,
+        baseOid: base,
+        git: {
+          isAncestor: async () => true,
+          countCommits: async () => 1,
+          readCommitSubject: async () => "Large refactor",
+          readDiff: async () => diff,
+          readRepoRules: async () => undefined,
+        },
+        decision,
+        now: nextClock,
+      });
+
+      expect(result.snapshot.unitMode).toBe("files");
+      expect(result.snapshot.totalUnits).toBe(regularFileCount + 1);
+      expect(tagCalls).toBeLessThanOrEqual(FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT);
+      expect(scoreCalls).toBeLessThanOrEqual(8);
+      expect(result.snapshot.protectedPaths).toContain("AGENTS.md");
+      expect(result.snapshot.tier2SkippedClean).toBe(false);
+      expect(result.snapshot.verdict).toBe("human_required");
+      for (const batch of result.snapshot.batches) {
+        expect(batch.files.length).toBeLessThanOrEqual(FACTORY_REVIEW_MAX_FILES_PER_BATCH);
+      }
+    }
+  });
+
+  it("avoids redundant Git subprocess calls on Round 2+ delta, rebase fallback, full_diff, and steward handoff", async () => {
+    const base = "1".repeat(40);
+    const prevHead = "2".repeat(40);
+    const nextHead = "3".repeat(40);
+    const smallDiff = [
+      "diff --git a/src/retry.ts b/src/retry.ts",
+      "--- a/src/retry.ts",
+      "+++ b/src/retry.ts",
+      "@@ -1,1 +1,2 @@",
+      "+export const retries = 3;",
+    ].join("\n");
+
+    const runCase = async (opts: {
+      laterRounds: "new_diff" | "full_diff";
+      isAncestor: boolean;
+      flagBatch: boolean;
+    }) => {
+      const { engine, policy: basePolicy, nextClock } = await openTestEngine();
+      const policy = {
+        ...basePolicy,
+        review: { ...basePolicy.review, laterRounds: opts.laterRounds },
+      };
+      const projectKey = "directory:/aster-git-budget";
+      const attached = engine.attachOrUpdateManualPr({
+        projectKey,
+        repository: "northwind-labs/Aster-Factory-Fixture",
+        repositoryId: "R_aster",
+        prNumber: 750,
+        title: "Delta git budget",
+        url: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/750",
+        policy,
+        headOid: prevHead,
+        baseOid: base,
+        draft: false,
+        firstParty: true,
+        lifecycle: "open",
+        checksState: "passed",
+      });
+      // Settle round 1 on prevHead so round 2 has lastReviewedHeadOid = prevHead.
+      engine.applyEvent(projectKey, attached.run.id, {
+        kind: "review_completed",
+        headOid: prevHead,
+        reviewId: "rev-r1",
+        findings: [],
+        at: nextClock(),
+      });
+      const moved = engine.applyEvent(projectKey, attached.run.id, {
+        kind: "pr_observed",
+        prNumber: 750,
+        prUrl: "https://github.com/northwind-labs/Aster-Factory-Fixture/pull/750",
+        headOid: nextHead,
+        baseOid: base,
+        checksState: "passed",
+        at: nextClock(),
+      });
+
+      const gitOps: string[] = [];
+      const pinnedScopes: Array<"full_diff" | "new_diff"> = [];
+      const steward = createFactoryAutopilotSteward(engine, {
+        checkCommitAncestor: async () => {
+          gitOps.push("steward:checkCommitAncestor");
+          return opts.isAncestor;
+        },
+        runReviewTriage: async ({ run, headOid }) =>
+          await runTwoTierReviewTriage({
+            engine,
+            projectKey: run.projectKey,
+            runId: run.id,
+            projectDir: "/aster-git-budget",
+            headOid,
+            baseOid: run.baseOid,
+            git: {
+              isAncestor: async () => { gitOps.push("triage:isAncestor"); return opts.isAncestor; },
+              countCommits: async (_dir, from) => {
+                gitOps.push(from === base ? "triage:countBase" : "triage:countDelta");
+                return 2;
+              },
+              readCommitSubject: async () => { gitOps.push("triage:subject"); return "fix: retry"; },
+              readDiff: async () => { gitOps.push("triage:diff"); return smallDiff; },
+              readRepoRules: async () => undefined,
+            },
+            decision: {
+              provider: "typesafe_jev",
+              modelLabel: "Jev",
+              estimateCallUsd: 0.0003,
+              tagUnit: async () => "logic",
+              scoreBatch: async () => {
+                const s = opts.flagBatch ? 0.85 : 0.1;
+                return { concernScore: s, driftScore: s, riskScore: s, categoryConcernScore: s, repoRuleScore: 0 };
+              },
+            },
+            now: nextClock,
+          }),
+        startPinnedReview: async ({ scope }) => {
+          pinnedScopes.push(scope.diffScope);
+          return { reviewId: "rev-r2" };
+        },
+        dispatchStewardFix: async () => undefined,
+        now: nextClock,
+      });
+
+      await steward.handleTransition(moved);
+      return { gitOps, pinnedScopes };
+    };
+
+    const deltaClean = await runCase({ laterRounds: "new_diff", isAncestor: true, flagBatch: false });
+    expect(deltaClean.gitOps).toEqual(["triage:isAncestor", "triage:countDelta", "triage:diff", "triage:subject"]);
+    expect(deltaClean.pinnedScopes).toEqual([]);
+
+    const deltaFlagged = await runCase({ laterRounds: "new_diff", isAncestor: true, flagBatch: true });
+    expect(deltaFlagged.gitOps).toEqual(["triage:isAncestor", "triage:countDelta", "triage:diff", "triage:subject"]);
+    expect(deltaFlagged.pinnedScopes).toEqual(["new_diff"]);
+
+    const rebaseFallback = await runCase({ laterRounds: "new_diff", isAncestor: false, flagBatch: true });
+    expect(rebaseFallback.gitOps).toEqual(["triage:isAncestor", "triage:countBase", "triage:diff", "triage:subject"]);
+    expect(rebaseFallback.pinnedScopes).toEqual(["full_diff"]);
+
+    const forcedFull = await runCase({ laterRounds: "full_diff", isAncestor: true, flagBatch: false });
+    expect(forcedFull.gitOps).toEqual(["triage:countBase", "triage:diff", "triage:subject"]);
+    expect(forcedFull.pinnedScopes).toEqual([]);
   });
 });

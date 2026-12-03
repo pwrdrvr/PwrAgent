@@ -22,6 +22,7 @@ import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import {
   FACTORY_REVIEW_HUNK_CATEGORIES,
   FACTORY_REVIEW_MAX_FINDINGS_PER_BATCH,
+  FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT,
   resolveEffectiveReviewPolicy,
   type FactoryReviewClaims,
   type FactoryReviewHunkCategory,
@@ -515,15 +516,22 @@ export async function runTwoTierReviewTriage(
   const lastReviewedHeadOid = run.review.lastReviewedHeadOid?.trim().toLowerCase();
 
   // 1. Ancestry & scope resolution (fail closed to full_fallback on rebase/force-push).
+  // Skip ancestry/delta Git commands when policy forces full_diff, and skip totalPrCommits
+  // when delta mode is active and will not use it.
   let lastReviewedIsAncestor: boolean | undefined;
   let commitsSinceLastReview: number | undefined;
-  if (lastReviewedHeadOid && lastReviewedHeadOid !== headOid) {
+  if (reviewPolicy.laterRounds === "new_diff" && lastReviewedHeadOid && lastReviewedHeadOid !== headOid) {
     lastReviewedIsAncestor = await git.isAncestor(input.projectDir, lastReviewedHeadOid, headOid);
     if (lastReviewedIsAncestor) {
       commitsSinceLastReview = await git.countCommits(input.projectDir, lastReviewedHeadOid, headOid);
     }
   }
-  const totalPrCommits = baseOid
+  const willUseDelta =
+    reviewPolicy.laterRounds === "new_diff"
+    && Boolean(lastReviewedHeadOid)
+    && lastReviewedHeadOid !== headOid
+    && lastReviewedIsAncestor === true;
+  const totalPrCommits = !willUseDelta && baseOid
     ? await git.countCommits(input.projectDir, baseOid, headOid)
     : 1;
 
@@ -574,17 +582,55 @@ export async function runTwoTierReviewTriage(
     });
   }
 
-  // 4. Tag every diff unit in parallel with bounded concurrency.
-  const taggedUnits = await mapBounded(
-    parsedDiff.units,
-    MAX_CONCURRENT_TIER1_CALLS,
-    async (unit) => {
-      tier1Calls += 1;
-      const modelCategory = await decision.tagUnit(unit).catch(() => undefined);
-      const category = modelCategory ?? classifyUnitCategoryHeuristic(unit.path, unit.diff);
-      return { unit, category };
-    },
-  );
+  // 4. Tag diff units in parallel with bounded concurrency and a hard O(1) model
+  // call cap (`FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT` = 60). Large multi-file PRs
+  // beyond 60 files refine the highest-priority ambiguous/largest units via Tier-1
+  // and classify remaining files deterministically so Tier-1 HTTP calls stay bounded.
+  const maxTagModelCalls = FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT;
+  let taggedUnits: Array<{ unit: FactoryDiffUnit; category: FactoryReviewHunkCategory }>;
+  if (parsedDiff.units.length <= maxTagModelCalls) {
+    taggedUnits = await mapBounded(
+      parsedDiff.units,
+      MAX_CONCURRENT_TIER1_CALLS,
+      async (unit) => {
+        tier1Calls += 1;
+        const modelCategory = await decision.tagUnit(unit).catch(() => undefined);
+        const category = modelCategory ?? classifyUnitCategoryHeuristic(unit.path, unit.diff);
+        return { unit, category };
+      },
+    );
+  } else {
+    const preclassified = parsedDiff.units.map((unit, index) => ({
+      index,
+      unit,
+      category: classifyUnitCategoryHeuristic(unit.path, unit.diff),
+    }));
+    const modelPriorityIndices = [...preclassified]
+      .sort((left, right) => {
+        const leftAmbiguous = left.category === "logic" ? 0 : 1;
+        const rightAmbiguous = right.category === "logic" ? 0 : 1;
+        if (leftAmbiguous !== rightAmbiguous) return leftAmbiguous - rightAmbiguous;
+        const sizeDiff = (right.unit.additions + right.unit.deletions) - (left.unit.additions + left.unit.deletions);
+        if (sizeDiff !== 0) return sizeDiff;
+        return left.index - right.index;
+      })
+      .slice(0, maxTagModelCalls)
+      .map((entry) => entry.index);
+    const refinedCategories = await mapBounded(
+      modelPriorityIndices,
+      MAX_CONCURRENT_TIER1_CALLS,
+      async (unitIndex) => {
+        tier1Calls += 1;
+        const entry = preclassified[unitIndex]!;
+        const modelCategory = await decision.tagUnit(entry.unit).catch(() => undefined);
+        return { unitIndex, category: modelCategory ?? entry.category };
+      },
+    );
+    for (const { unitIndex, category } of refinedCategories) {
+      preclassified[unitIndex]!.category = category;
+    }
+    taggedUnits = preclassified.map(({ unit, category }) => ({ unit, category }));
+  }
 
   // Group tagged units into category batches.
   const grouped = new Map<FactoryReviewHunkCategory, { units: FactoryDiffUnit[]; files: Set<string> }>();
@@ -595,14 +641,17 @@ export async function runTwoTierReviewTriage(
     grouped.set(category, bucket);
   }
 
+  // Pre-compute protected-path matches once for all changed files instead of per batch.
+  const protectedFileSet = new Set(matchAlwaysHumanPaths(allChangedFiles, run.policy));
+
   // 5. Score category batches in parallel against claims, AGENTS.md rules, and alwaysHuman paths.
   const scoredCandidates = await mapBounded(
     [...grouped.entries()],
     MAX_CONCURRENT_TIER1_CALLS,
     async ([category, bucket]): Promise<BatchScoreCandidate> => {
       const files = [...bucket.files];
-      const alwaysHumanMatches = matchAlwaysHumanPaths(files, run.policy);
-      const diffExcerpt = bucket.units.map((unit) => `${unit.path}\n${unit.diff}`).join("\n\n").slice(0, 6_000);
+      const alwaysHumanMatches = files.filter((file) => protectedFileSet.has(file));
+      const diffExcerpt = buildBoundedDiffExcerpt(bucket.units, 6_000);
       tier1Calls += 1;
       let scored: Awaited<ReturnType<ReviewTriageDecisionPort["scoreBatch"]>>;
       try {
@@ -691,9 +740,7 @@ export async function runTwoTierReviewTriage(
     const tier2Results = await Promise.all(
       routing.agentBatches.map(async (batch) => {
         const bucket = grouped.get(batch.category);
-        const diffExcerpt = bucket
-          ? bucket.units.map((unit) => `${unit.path}\n${unit.diff}`).join("\n\n").slice(0, 12_000)
-          : "";
+        const diffExcerpt = bucket ? buildBoundedDiffExcerpt(bucket.units, 12_000) : "";
         return await input.tier2!.reviewBatch({
           run,
           headOid,
@@ -781,6 +828,26 @@ function summarizeBatchReason(
     return `Elevated ${category} risk flagged for independent agent review.`;
   }
   return "Matches stated PR intent with low estimated risk.";
+}
+
+function buildBoundedDiffExcerpt(units: readonly FactoryDiffUnit[], maxChars: number): string {
+  if (units.length === 0 || maxChars <= 0) return "";
+  const parts: string[] = [];
+  let used = 0;
+  for (const unit of units) {
+    const sep = parts.length > 0 ? "\n\n" : "";
+    const remaining = maxChars - used - sep.length;
+    if (remaining <= 0) break;
+    const chunk = `${unit.path}\n${unit.diff}`;
+    if (chunk.length <= remaining) {
+      parts.push(sep + chunk);
+      used += sep.length + chunk.length;
+    } else {
+      parts.push(sep + chunk.slice(0, remaining));
+      break;
+    }
+  }
+  return parts.join("");
 }
 
 function isValidCategory(value: string | undefined): value is FactoryReviewHunkCategory {

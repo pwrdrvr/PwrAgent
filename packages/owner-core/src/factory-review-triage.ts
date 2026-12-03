@@ -2,6 +2,7 @@ import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import {
   FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
   FACTORY_REVIEW_HUNK_CATEGORIES,
+  FACTORY_REVIEW_MAX_FILES_PER_BATCH,
   FACTORY_REVIEW_MAX_FINDINGS_PER_BATCH,
   FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT,
   resolveEffectiveReviewPolicy,
@@ -123,6 +124,9 @@ export interface ParsedUnifiedDiffUnits {
   files: string[];
 }
 
+const MAX_HUNK_DIFF_CHARS = 4_000;
+const MAX_FILE_DIFF_CHARS = 6_000;
+
 /**
  * Splits a unified Git diff into numbered hunk units. Past 60 hunks
  * (`FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT`), collapses automatically to one
@@ -136,22 +140,49 @@ export function parseUnifiedDiffToUnits(
     return { unitMode: "hunks", units: [], rawHunkCount: 0, files: [] };
   }
 
-  const fileBlocks = splitDiffByFile(diffText);
+  const fileBlocks = splitDiffByFile(diffText, maxHunks);
   const files: string[] = [];
-  const hunkUnits: FactoryDiffUnit[] = [];
-  const fileUnits: FactoryDiffUnit[] = [];
-
+  let rawHunkCount = 0;
   for (const block of fileBlocks) {
     if (!block.path) continue;
     files.push(block.path);
-    let fileAdditions = 0;
-    let fileDeletions = 0;
+    rawHunkCount += Math.max(1, block.hunkCount);
+  }
+
+  const unitMode: "hunks" | "files" = rawHunkCount > maxHunks ? "files" : "hunks";
+  const units: FactoryDiffUnit[] = [];
+
+  for (const block of fileBlocks) {
+    if (!block.path) continue;
+    if (unitMode === "files") {
+      units.push({
+        id: `file-${units.length + 1}`,
+        path: block.path,
+        header: block.header,
+        diff: block.rawDiff,
+        additions: block.additions,
+        deletions: block.deletions,
+        kind: "file",
+      });
+      continue;
+    }
+
+    if (block.hunks.length === 0) {
+      units.push({
+        id: `hunk-${units.length + 1}`,
+        path: block.path,
+        header: block.header,
+        diff: block.rawDiff,
+        additions: 0,
+        deletions: 0,
+        kind: "hunk",
+      });
+      continue;
+    }
 
     for (const hunk of block.hunks) {
-      fileAdditions += hunk.additions;
-      fileDeletions += hunk.deletions;
-      hunkUnits.push({
-        id: `hunk-${hunkUnits.length + 1}`,
+      units.push({
+        id: `hunk-${units.length + 1}`,
         path: block.path,
         header: hunk.header,
         diff: hunk.diff,
@@ -160,43 +191,11 @@ export function parseUnifiedDiffToUnits(
         kind: "hunk",
       });
     }
-
-    if (block.hunks.length === 0) {
-      hunkUnits.push({
-        id: `hunk-${hunkUnits.length + 1}`,
-        path: block.path,
-        header: block.header,
-        diff: block.rawDiff,
-        additions: 0,
-        deletions: 0,
-        kind: "hunk",
-      });
-    }
-
-    fileUnits.push({
-      id: `file-${fileUnits.length + 1}`,
-      path: block.path,
-      header: block.header,
-      diff: block.rawDiff.slice(0, 6_000),
-      additions: fileAdditions,
-      deletions: fileDeletions,
-      kind: "file",
-    });
-  }
-
-  const rawHunkCount = hunkUnits.length;
-  if (rawHunkCount > maxHunks) {
-    return {
-      unitMode: "files",
-      units: fileUnits,
-      rawHunkCount,
-      files: dedupeStrings(files),
-    };
   }
 
   return {
-    unitMode: "hunks",
-    units: hunkUnits,
+    unitMode,
+    units,
     rawHunkCount,
     files: dedupeStrings(files),
   };
@@ -206,41 +205,75 @@ interface ParsedFileDiffBlock {
   path: string;
   header: string;
   rawDiff: string;
+  additions: number;
+  deletions: number;
+  hunkCount: number;
   hunks: Array<{ header: string; diff: string; additions: number; deletions: number }>;
 }
 
-function splitDiffByFile(diffText: string): ParsedFileDiffBlock[] {
+function splitDiffByFile(diffText: string, maxHunks: number): ParsedFileDiffBlock[] {
   const lines = diffText.split(/\r?\n/);
   const blocks: ParsedFileDiffBlock[] = [];
+  let totalHunksSeen = 0;
   let currentPath = "";
   let currentHeader = "";
   let currentLines: string[] = [];
+  let currentChars = 0;
+  let currentAdditions = 0;
+  let currentDeletions = 0;
+  let currentHunkCount = 0;
   let currentHunks: ParsedFileDiffBlock["hunks"] = [];
-  let activeHunk: { header: string; lines: string[]; additions: number; deletions: number } | undefined;
+  let activeHunk:
+    | { header: string; lines: string[]; chars: number; additions: number; deletions: number }
+    | undefined;
+
+  const pushBoundedLine = (target: string[], currentLen: number, line: string, limit: number): number => {
+    if (currentLen >= limit) return currentLen;
+    target.push(line);
+    return currentLen + line.length + 1;
+  };
 
   const flushHunk = () => {
     if (!activeHunk) return;
-    currentHunks.push({
-      header: activeHunk.header,
-      diff: activeHunk.lines.join("\n").slice(0, 4_000),
-      additions: activeHunk.additions,
-      deletions: activeHunk.deletions,
-    });
+    currentHunkCount += 1;
+    totalHunksSeen += 1;
+    currentAdditions += activeHunk.additions;
+    currentDeletions += activeHunk.deletions;
+    // Once totalHunksSeen exceeds maxHunks, parseUnifiedDiffToUnits will emit
+    // per-file units, so skip allocating individual hunk strings.
+    if (totalHunksSeen <= maxHunks) {
+      currentHunks.push({
+        header: activeHunk.header,
+        diff: activeHunk.lines.join("\n").slice(0, MAX_HUNK_DIFF_CHARS),
+        additions: activeHunk.additions,
+        deletions: activeHunk.deletions,
+      });
+    }
     activeHunk = undefined;
   };
 
   const flushFile = () => {
     flushHunk();
     if (!currentPath) return;
+    if (currentHunkCount === 0) {
+      totalHunksSeen += 1;
+    }
     blocks.push({
       path: currentPath,
       header: currentHeader,
-      rawDiff: currentLines.join("\n"),
+      rawDiff: currentLines.join("\n").slice(0, MAX_FILE_DIFF_CHARS),
+      additions: currentAdditions,
+      deletions: currentDeletions,
+      hunkCount: currentHunkCount,
       hunks: currentHunks,
     });
     currentPath = "";
     currentHeader = "";
     currentLines = [];
+    currentChars = 0;
+    currentAdditions = 0;
+    currentDeletions = 0;
+    currentHunkCount = 0;
     currentHunks = [];
   };
 
@@ -249,30 +282,39 @@ function splitDiffByFile(diffText: string): ParsedFileDiffBlock[] {
       flushFile();
       currentHeader = line;
       currentLines = [line];
+      currentChars = line.length + 1;
       currentPath = extractDiffGitPath(line);
       continue;
     }
     if (line.startsWith("+++ b/")) {
       const candidate = normalizePath(line.slice("+++ b/".length));
       if (candidate) currentPath = candidate;
-      currentLines.push(line);
+      currentChars = pushBoundedLine(currentLines, currentChars, line, MAX_FILE_DIFF_CHARS);
       continue;
     }
     if (line.startsWith("--- a/") && !currentPath) {
       const candidate = normalizePath(line.slice("--- a/".length));
       if (candidate) currentPath = candidate;
-      currentLines.push(line);
+      currentChars = pushBoundedLine(currentLines, currentChars, line, MAX_FILE_DIFF_CHARS);
       continue;
     }
     if (line.startsWith("@@ ")) {
       flushHunk();
-      activeHunk = { header: line, lines: [line], additions: 0, deletions: 0 };
-      currentLines.push(line);
+      activeHunk = {
+        header: line,
+        lines: totalHunksSeen < maxHunks ? [line] : [],
+        chars: line.length + 1,
+        additions: 0,
+        deletions: 0,
+      };
+      currentChars = pushBoundedLine(currentLines, currentChars, line, MAX_FILE_DIFF_CHARS);
       continue;
     }
-    currentLines.push(line);
+    currentChars = pushBoundedLine(currentLines, currentChars, line, MAX_FILE_DIFF_CHARS);
     if (activeHunk) {
-      activeHunk.lines.push(line);
+      if (totalHunksSeen < maxHunks) {
+        activeHunk.chars = pushBoundedLine(activeHunk.lines, activeHunk.chars, line, MAX_HUNK_DIFF_CHARS);
+      }
       if (line.startsWith("+") && !line.startsWith("+++")) activeHunk.additions += 1;
       else if (line.startsWith("-") && !line.startsWith("---")) activeHunk.deletions += 1;
     }
@@ -567,6 +609,7 @@ export function routeReviewBatches(input: {
     ...input.candidates.flatMap((candidate) => candidate.files),
   ]);
   const protectedPaths = dedupeStrings(matchAlwaysHumanPaths(allFiles, input.policy));
+  const protectedSet = new Set(protectedPaths);
 
   interface EvaluatedCandidate {
     candidate: BatchScoreCandidate;
@@ -576,7 +619,7 @@ export function routeReviewBatches(input: {
   }
 
   const evaluated: EvaluatedCandidate[] = input.candidates.map((candidate) => {
-    const matches = dedupeStrings(matchAlwaysHumanPaths(candidate.files, input.policy));
+    const matches = dedupeStrings(candidate.files).filter((file) => protectedSet.has(file));
     if (candidate.skippedInDelta && matches.length === 0) {
       return {
         candidate,
@@ -670,10 +713,18 @@ export function routeReviewBatches(input: {
       }
     }
 
+    const dedupedFiles = dedupeStrings(candidate.files);
+    const boundedFiles = dedupedFiles.length <= FACTORY_REVIEW_MAX_FILES_PER_BATCH
+      ? dedupedFiles
+      : [
+          ...alwaysHumanMatches,
+          ...dedupedFiles.filter((file) => !protectedSet.has(file)),
+        ].slice(0, Math.max(FACTORY_REVIEW_MAX_FILES_PER_BATCH, alwaysHumanMatches.length));
+
     return {
       category: candidate.category,
       hunks: Math.max(0, Math.floor(candidate.hunks)),
-      files: dedupeStrings(candidate.files),
+      files: boundedFiles,
       score: route === "skip" ? null : clamp01(compositeScore ?? 0),
       ...(candidate.concernScore !== undefined ? { concernScore: clamp01(candidate.concernScore) } : {}),
       ...(candidate.driftScore !== undefined ? { driftScore: clamp01(candidate.driftScore) } : {}),

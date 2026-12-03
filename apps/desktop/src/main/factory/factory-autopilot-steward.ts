@@ -138,6 +138,7 @@ export function createFactoryAutopilotSteward(
       if (startedReviews.has(dedupKey)) return;
       startedReviews.add(dedupKey);
 
+      let triageAncestry: boolean | undefined;
       if (ports.runReviewTriage && run.policy.review.twoTierEnabled !== false) {
         try {
           const triageResult = await ports.runReviewTriage({
@@ -160,6 +161,17 @@ export function createFactoryAutopilotSteward(
               await ports.onTransition?.(transition);
             }
             const persistedTriage = transition.run.review.triage ?? snapshot;
+            if (
+              run.review.lastReviewedHeadOid
+              && persistedTriage.headOid.toLowerCase() === effect.headOid.toLowerCase()
+              && persistedTriage.lastReviewedHeadOid?.toLowerCase() === run.review.lastReviewedHeadOid.toLowerCase()
+            ) {
+              if (persistedTriage.scope === "delta") {
+                triageAncestry = true;
+              } else if (persistedTriage.scope === "full_fallback") {
+                triageAncestry = false;
+              }
+            }
             const hasProtected =
               persistedTriage.protectedPaths.length > 0
               || persistedTriage.batches.some((batch) => batch.route === "human" || batch.alwaysHumanMatches.length > 0);
@@ -183,7 +195,9 @@ export function createFactoryAutopilotSteward(
       }
 
       let scopeOptions: { lastReviewedIsAncestor?: boolean } | undefined;
-      if (
+      if (triageAncestry !== undefined) {
+        scopeOptions = { lastReviewedIsAncestor: triageAncestry };
+      } else if (
         effect.round > 1
         && run.review.lastReviewedHeadOid
         && run.review.lastReviewedHeadOid !== effect.headOid

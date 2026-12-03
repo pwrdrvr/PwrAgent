@@ -1,6 +1,6 @@
 import {
+  createFactoryGlobMatcher,
   FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
-  matchesFactoryGlob,
   type FactoryApprovalRecord,
   type FactoryAutopilotMode,
   type FactoryPolicy,
@@ -251,17 +251,15 @@ export function parseFactoryPolicy(
 }
 
 export function matchAlwaysHumanPaths(files: readonly string[], policy: FactoryPolicy): string[] {
-  const patterns = new Set<string>([
+  if (files.length === 0) return [];
+  const matcher = createFactoryGlobMatcher([
     ...FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS,
     ...policy.seats.alwaysHuman,
   ]);
   const matches: string[] = [];
   for (const file of files) {
-    for (const pattern of patterns) {
-      if (matchesFactoryGlob(file, pattern)) {
-        matches.push(file);
-        break;
-      }
+    if (matcher(file)) {
+      matches.push(file);
     }
   }
   return matches;

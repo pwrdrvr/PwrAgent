@@ -1,13 +1,16 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type {
-  FactoryObserveEntry,
-  FactoryPolicy,
-  FactoryRun,
+import {
+  createFactoryGlobMatcher,
+  matchesFactoryGlob,
+  type FactoryObserveEntry,
+  type FactoryPolicy,
+  type FactoryRun,
 } from "@pwragent/shared/factory-autopilot";
 import {
   FACTORY_REVIEW_HUNK_CATEGORIES,
   FACTORY_REVIEW_MAX_AGENT_BATCHES_LIMIT,
+  FACTORY_REVIEW_MAX_FILES_PER_BATCH,
   FACTORY_REVIEW_MAX_FINDINGS_PER_BATCH,
   FACTORY_REVIEW_MAX_HUNKS_PER_UNIT_SPLIT,
   type FactoryReviewHunkCategory,
@@ -970,6 +973,82 @@ describe("factory review triage properties & MBT", () => {
       });
       expect(dup.changed).toBe(false);
       expect(dup.run.spendUsd).toBeCloseTo(2.14, 3);
+    });
+
+    it("avoids exponential multi-globstar backtracking and matches compiled glob matcher to single-pattern glob", () => {
+      // Counterexample from scaling audit: 8 ** wildcards on a 40-segment miss path
+      // previously triggered C(40, 8) recursive backtracking; iterative matching finishes in O(N*M).
+      const deepMissPath = `${Array.from({ length: 40 }, () => "a").join("/")}/miss.ts`;
+      const multiGlobstarPattern = `${Array.from({ length: 8 }, () => "a/**").join("/")}/target.ts`;
+      expect(matchesFactoryGlob(deepMissPath, multiGlobstarPattern)).toBe(false);
+      expect(createFactoryGlobMatcher([multiGlobstarPattern])(deepMissPath)).toBe(false);
+
+      const pathSeg = fc.constantFrom("a", "b", "auth", "AGENTS.md", "foo.ts");
+      const patSeg = fc.constantFrom("**", "*", "a", "b", "*.ts", "AGENTS.md");
+      fc.assert(
+        fc.property(
+          fc.array(pathSeg, { minLength: 1, maxLength: 5 }),
+          fc.array(patSeg, { minLength: 1, maxLength: 5 }),
+          (pArr, qArr) => {
+            const file = pArr.join("/");
+            const pattern = qArr.join("/");
+            expect(createFactoryGlobMatcher([pattern])(file)).toBe(matchesFactoryGlob(file, pattern));
+          },
+        ),
+        { numRuns: MBT_RUNS },
+      );
+    });
+
+    it("bounds stored batch.files on large multi-file diffs while preserving every protected path", () => {
+      const files = [
+        ...Array.from({ length: 249 }, (_, index) => `src/mod/file_${index}.ts`),
+        "AGENTS.md",
+      ];
+      const routing = routeReviewBatches({
+        candidates: [{
+          category: "logic",
+          hunks: files.length,
+          files,
+          score: 0.12,
+          note: "Bulk refactor",
+        }],
+        allChangedFiles: files,
+        policy: makePolicy({ alwaysHuman: [] }),
+      });
+
+      expect(routing.tier2SkippedClean).toBe(false);
+      expect(routing.protectedPaths).toContain("AGENTS.md");
+      expect(routing.batches).toHaveLength(1);
+      expect(routing.batches[0]!.route).toBe("human");
+      expect(routing.batches[0]!.hunks).toBe(250);
+      expect(routing.batches[0]!.files.length).toBeLessThanOrEqual(FACTORY_REVIEW_MAX_FILES_PER_BATCH);
+      expect(routing.batches[0]!.files).toContain("AGENTS.md");
+      expect(routing.batches[0]!.alwaysHumanMatches).toEqual(["AGENTS.md"]);
+    });
+
+    it("parses large multi-file and long-file diffs with bounded excerpts and exact line counts", () => {
+      const longLines = Array.from({ length: 300 }, (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`).join("\n");
+      const diffParts = [
+        "diff --git a/src/large.ts b/src/large.ts",
+        "--- a/src/large.ts",
+        "+++ b/src/large.ts",
+        "@@ -1,1 +1,300 @@",
+        longLines,
+        ...Array.from({ length: 80 }, (_, i) => [
+          `diff --git a/src/f_${i}.ts b/src/f_${i}.ts`,
+          `--- a/src/f_${i}.ts`,
+          `+++ b/src/f_${i}.ts`,
+          "@@ -1,1 +1,2 @@",
+          `+export const f_${i} = ${i};`,
+        ].join("\n")),
+      ].join("\n");
+
+      const parsed = parseUnifiedDiffToUnits(diffParts);
+      expect(parsed.unitMode).toBe("files");
+      expect(parsed.units).toHaveLength(81);
+      expect(parsed.rawHunkCount).toBe(81);
+      expect(parsed.units[0]!.additions).toBe(300);
+      expect(parsed.units[0]!.diff.length).toBeLessThanOrEqual(6_000);
     });
   });
 });
