@@ -6,6 +6,7 @@ import { Select } from "../../components/Select";
 import { RefreshIcon } from "../../icons";
 import { ProjectPicker } from "../composer/ProjectPicker";
 import { FactoryObservationTime } from "./FactoryObservationTime";
+import type { FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 
@@ -29,6 +30,10 @@ export function FactoryProjectBar(props: {
   adding?: AddProjectState;
   /** When the pull request inventory on the board was read from GitHub. */
   observedAt?: number;
+  /** When the selected project is Linear-connected, offer Board | Policy | Delivery loop. */
+  showSurfaceSwitch?: boolean;
+  surface?: FactorySurfaceMode;
+  onSelectSurface?: (surface: FactorySurfaceMode) => void;
 }) {
   const directories = props.projects.map((project) => ({
     key: project.key, kind: "directory" as const, label: project.label, path: project.path,
@@ -56,6 +61,34 @@ export function FactoryProjectBar(props: {
         <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
       ) : null}
       <span className="factory-project-bar__spacer" />
+      {props.showSurfaceSwitch && props.onSelectSurface ? (
+        <div className="factory-view-switch" role="group" aria-label="Factory surface">
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={(props.surface ?? "board") === "board"}
+            onClick={() => props.onSelectSurface!("board")}
+          >
+            Board
+          </button>
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={props.surface === "policy"}
+            onClick={() => props.onSelectSurface!("policy")}
+          >
+            Policy
+          </button>
+          <button
+            type="button"
+            className="factory-view-switch__button"
+            aria-pressed={props.surface === "delivery_loop"}
+            onClick={() => props.onSelectSurface!("delivery_loop")}
+          >
+            Delivery loop
+          </button>
+        </div>
+      ) : null}
       {/* A read reports itself inside this row, never as a banner above the
           board: the slot always holds the label's width, so refreshing or
           selecting a card cannot reflow or re-wrap the toolbar. It is mounted

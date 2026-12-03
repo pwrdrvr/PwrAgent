@@ -7,6 +7,7 @@ import {
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
+  FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
@@ -24,6 +25,7 @@ const channels = [
   FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
+  FACTORY_DELIVERY_LOOP_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
@@ -49,6 +51,7 @@ export function registerFactoryIpcHandlers(
   admission?: Pick<FactoryAdmission, "command">,
   landing?: false | ((request: unknown) => Promise<unknown>),
   autopilot?: false | ((request: unknown) => Promise<unknown>),
+  deliveryLoop?: false | ((request: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
@@ -72,6 +75,14 @@ export function registerFactoryIpcHandlers(
     }
     if (!autopilot) throw new Error("Factory Autopilot requires an active owner profile.");
     return autopilot(request);
+  });
+  ipcMain.handle(FACTORY_DELIVERY_LOOP_CHANNEL, (event, request: unknown) => {
+    if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
+      || (!isLocalMainWindowWebContents(event.sender) && !isFactoryWindowWebContents(event.sender))) {
+      throw new Error("Factory delivery loop is available to this profile's local operator.");
+    }
+    if (!deliveryLoop) throw new Error("Factory delivery loop requires an active owner profile.");
+    return deliveryLoop(request);
   });
   ipcMain.handle(FACTORY_LANDING_CHANNEL, (event, request: unknown) => {
     if (!isTopFrame(event) || federationTargetForChannelSubscriber(event.sender)
