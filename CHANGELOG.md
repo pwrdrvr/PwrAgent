@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.2 - 2026-12-03
+
+- Factory - Review pull requests in a reorganized Decision Drawer with incremental triage. Opt in to the Linear delivery loop with failure limits and safeguards for reviewer assignments.
+- Threads and Launchpad - Keep new threads visible in expanded directories and preserve the chosen directory when submitting from the launchpad.
+- Composer - Keep short dictation messages readable and dismiss the no-speech notice automatically. Close the environment menu and Agent picker by clicking outside them.
+- Streaming - Batch small updates before sending them to the desktop UI and Federation peers to reduce message traffic.
+
 ## v1.6.1 - 2026-12-02
 
 - Dictation - Use on-device Apple Speech for composer dictation on supported Macs.
