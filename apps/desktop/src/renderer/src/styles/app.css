@@ -60025,6 +60025,24 @@ select.composer__review-input {
     padding: 0 7px;
     font-size: 11px;
   }
+
+  /* Below 380px, placing the relative age beside a queued 6+ digit PR chip
+     starves `.pr-chip__label` and clips `#number`. Move the age under the
+     title/status block so the chip owns the full width beside the input. */
+  .review-pr-picker__row {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 6px;
+  }
+
+  .review-pr-picker__age {
+    grid-column: 2;
+    grid-row: 3;
+    justify-self: start;
+    max-width: 100%;
+    overflow: hidden;
+    line-height: 14px;
+    text-overflow: ellipsis;
+  }
 }
 
 /* Same chip language as the footer's Stop/Send/Queue pills

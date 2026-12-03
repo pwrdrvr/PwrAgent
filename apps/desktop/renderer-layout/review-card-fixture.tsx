@@ -638,9 +638,23 @@ window.measureReviewCardLayout = () => {
     if (chipEl && ageEl && isVisible(chipEl) && isVisible(ageEl)) {
       const chipRect = chipEl.getBoundingClientRect();
       const ageRect = ageEl.getBoundingClientRect();
-      if (ageRect.top > chipRect.bottom + TOLERANCE || ageRect.left < chipRect.right - TOLERANCE) {
+      const textRect = textCol?.getBoundingClientRect();
+      const inlineRightOfChip =
+        ageRect.top <= chipRect.bottom + TOLERANCE
+        && ageRect.left >= chipRect.right - TOLERANCE;
+      const stackedBelowText = Boolean(
+        textRect
+        && ageRect.top >= textRect.bottom - TOLERANCE
+        && ageRect.left >= chipRect.left - TOLERANCE,
+      );
+      if (!inlineRightOfChip && !stackedBelowText) {
         findings.push(
           `PR row age misplaced relative to chip (chip ${chipRect.left.toFixed(0)}–${chipRect.right.toFixed(0)} y=${chipRect.top.toFixed(0)}, age ${ageRect.left.toFixed(0)}–${ageRect.right.toFixed(0)} y=${ageRect.top.toFixed(0)})`,
+        );
+      }
+      if (ageEl.scrollWidth > ageEl.clientWidth + TOLERANCE) {
+        findings.push(
+          `PR row age clipped: "${ageEl.textContent}" (scrollWidth ${ageEl.scrollWidth}px > clientWidth ${ageEl.clientWidth}px)`,
         );
       }
     }
@@ -648,8 +662,8 @@ window.measureReviewCardLayout = () => {
     if (chipLabel) {
       const text = chipLabel.textContent ?? "";
       const match = text.match(/#\d+/);
-      if (match && chipLabel.scrollWidth > chipLabel.clientWidth + TOLERANCE) {
-        // Check if the #number itself is clipped
+      if (match) {
+        // Check that the #number text itself is never clipped by the label or picker.
         const range = document.createRange();
         const walker = document.createTreeWalker(chipLabel, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -661,6 +675,8 @@ window.measureReviewCardLayout = () => {
           const labelEdges = clippingEdges(chipLabel);
           if (horizontalOverflow(numRect, labelEdges) > TOLERANCE) {
             findings.push(`PR chip number ${match[0]} clipped in review picker`);
+          } else if (picker && horizontalOverflow(numRect, clippingEdges(picker)) > TOLERANCE) {
+            findings.push(`PR chip number ${match[0]} clipped by picker container`);
           }
         }
       }

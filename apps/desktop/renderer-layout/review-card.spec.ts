@@ -284,6 +284,40 @@ const shortWindowMultiPrBatchScenario: ReviewCardScenario = {
   autoFixSupported: true,
 };
 
+/**
+ * Caught `.review-pr-picker__row` clipping a six-digit queued PR number (#123456)
+ * at 280x540 with Antigravity (seed 1326235340) because placing `.review-pr-picker__age`
+ * beside `.pr-chip` starved `.pr-chip__label` down to ~39px.
+ */
+const ultraNarrowSixDigitQueuedPrScenario: ReviewCardScenario = {
+  paneWidth: 280,
+  paneHeight: 540,
+  withContextRail: false,
+  theme: "light",
+  threadBackend: "acp:antigravity",
+  todoTitle: longPrTitle,
+  projectCount: 2,
+  longPaths: true,
+  prs: [
+    {
+      number: 123456,
+      title: "Handle case-colliding remote refs in bulk fetch and safe pull",
+      org: "very-long-organization-name",
+      repo: "PwrGit",
+      headRefName: "feat/very-long-branch-name-without-any-spaces-or-natural-wrap-points-at-all",
+      baseRefName: "release/v2026-long-base-branch",
+      lifecycleState: "open",
+      state: "failing",
+      mergeQueue: true,
+    },
+  ],
+  selectTarget: "pullRequest",
+  selectPrCount: 1,
+  divergedBranch: false,
+  autoFixSupported: true,
+  explicitRunModeSupported: false,
+};
+
 let pageErrors: string[] = [];
 
 async function expectUnclippedMenu(
@@ -401,6 +435,41 @@ test("fits to-do origin and Claude effort levels at the 280px narrow floor", asy
 test("keeps Start review and the composer footer reachable in a 640px window", async ({ page }) => {
   const result = await runScenario(page, shortWindowMultiPrBatchScenario);
   expect(result.findings).toEqual([]);
+});
+
+test("preserves six-digit and repo-prefixed PR numbers in the compact review PR picker", async ({ page }) => {
+  const singleQueued = await runScenario(page, ultraNarrowSixDigitQueuedPrScenario);
+  expect(singleQueued.findings, "280x540 single queued 6-digit PR").toEqual([]);
+
+  const multiRepoPrs = [
+    ...ultraNarrowSixDigitQueuedPrScenario.prs,
+    {
+      number: 123456789,
+      title: longPrTitle,
+      org: "pwrdrvr",
+      repo: "another-repository-with-a-long-name",
+      headRefName: "feat/targeted-bulk-sync-fetch",
+      baseRefName: "main",
+      lifecycleState: "open" as const,
+      state: "passing" as const,
+      mergeQueue: true,
+    },
+  ];
+  const multiRepoQueued = await runScenario(page, {
+    ...ultraNarrowSixDigitQueuedPrScenario,
+    theme: "dark",
+    prs: multiRepoPrs,
+    selectPrCount: 2,
+  });
+  expect(multiRepoQueued.findings, "280x540 multi-repo queued 6- and 9-digit PRs").toEqual([]);
+
+  const thresholdResult = await runScenario(page, {
+    ...ultraNarrowSixDigitQueuedPrScenario,
+    paneWidth: 412,
+    prs: multiRepoPrs,
+    selectPrCount: 2,
+  });
+  expect(thresholdResult.findings, "412x540 multi-repo queued 6- and 9-digit PRs").toEqual([]);
 });
 
 test("scrolls baseBranch and commit fields without overlapping Reviewer in a tight pane", async ({ page }) => {
