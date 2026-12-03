@@ -3340,7 +3340,7 @@ class DesktopAppServerService {
           threadId: thread.threadId,
         });
       }
-      await this.publishPrWatchesUpdated([...threads.values()]);
+      await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix candidate change", {
         error: error instanceof Error ? error.message : String(error),
@@ -3360,7 +3360,7 @@ class DesktopAppServerService {
       await this.publishPrWatchesUpdated(holders.map((holder) => ({
         backend: holder.backend,
         threadId: holder.threadId,
-      })));
+      })), { ciWatchMarksChanged: false });
     })().catch((error: unknown) => {
       appServerLog.warn("failed to publish Auto-fix PR end", {
         error: error instanceof Error ? error.message : String(error),
@@ -5825,12 +5825,13 @@ class DesktopAppServerService {
       const ref = parseThreadIdentityKey(key);
       if (ref) threads.set(key, ref);
     }
-    await this.publishPrWatchesUpdated([...threads.values()]);
+    await this.publishPrWatchesUpdated([...threads.values()], { ciWatchMarksChanged: false });
   }
 
   /** Tell windows a thread's PR watches changed; they re-list them. */
   private async publishPrWatchesUpdated(
     threads: Array<{ backend: AppServerBackendKind; threadId: string; prKey?: string }>,
+    options?: { ciWatchMarksChanged: false },
   ): Promise<void> {
     for (const thread of threads) {
       await getDesktopBackendRegistry().publishLocalEvent({
@@ -5841,6 +5842,7 @@ class DesktopAppServerService {
             backend: thread.backend,
             threadId: thread.threadId,
             ...(thread.prKey ? { prKey: thread.prKey } : {}),
+            ...options,
           },
         },
       });
@@ -8091,9 +8093,9 @@ class DesktopAppServerService {
     try {
       await this.applyThreadPrAutoDispatchPreferences(requests);
     } finally {
-      // A toggle can move the election to or from another thread, so every
-      // window re-lists the Auto-fix rows.
-      await this.publishPrWatchesUpdated(requests);
+      // The registry already published the preference change. This notice
+      // refreshes the Auto-fix projection after the election is updated.
+      await this.publishPrWatchesUpdated(requests, { ciWatchMarksChanged: false });
     }
   }
 

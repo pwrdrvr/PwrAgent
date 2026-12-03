@@ -610,7 +610,7 @@ export function useStarMapThreads(params: {
       const target = event.federationTarget;
       if (
         target?.scope !== "remote"
-        || !navigationQueryEventRequiresRefresh(event.notification.method)
+        || !navigationQueryEventRequiresRefresh(event.notification.method, event.notification.params)
       ) return;
       const instanceId = target.instanceId;
       const timers = eventRefreshTimersRef.current;
