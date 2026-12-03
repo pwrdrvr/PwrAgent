@@ -27,17 +27,23 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+type ClockMode = "frozen" | "ticking";
+
 /**
- * Stops the wall clock, so every live row carries the same stamp. Placement
- * that consults time instead of observed order then shows up as a wrong
- * order on every run, not on the runs where two events share a millisecond.
+ * Replaces the wall clock with a deterministic one. A frozen clock gives every
+ * live row the same stamp, so placement that consults time instead of observed
+ * order shows up as a wrong order on every run, not on the runs where two
+ * events share a millisecond. A ticking clock keeps the stamps distinct and
+ * increasing, as a live turn usually sees them.
  */
-function freezeClock(): void {
-  const frozenAt = Date.now();
-  vi.spyOn(Date, "now").mockReturnValue(frozenAt);
+function installClock(mode: ClockMode): number {
+  const startedAt = 1_800_000_000_000;
+  let now = startedAt;
+  vi.spyOn(Date, "now").mockImplementation(() => (mode === "ticking" ? (now += 1) : now));
+  return startedAt;
 }
 
-type Step = "tool" | "reply" | "spanningTool" | "steer";
+type Step = "tool" | "reply" | "spanningTool" | "steer" | "startedSteer";
 
 const threadId = "long-turn";
 const turnId = "turn-1";
@@ -63,7 +69,8 @@ function notification(method: string, params: Record<string, unknown>): AgentEve
 /**
  * Streams one running turn: a prompt, then each step as a command that starts
  * and completes, an assistant message that streams and completes, a command
- * that runs while a message streams, or a user message sent mid-turn.
+ * that runs while a message streams, or a user message sent mid-turn, either
+ * completed at once or started first.
  * Returns the item ids in the order they began.
  */
 function turnEvents(steps: Step[]): { events: AgentEvent[]; itemOrder: string[] } {
@@ -102,8 +109,15 @@ function turnEvents(steps: Step[]): { events: AgentEvent[]; itemOrder: string[] 
           item: { id, type: "commandExecution", command: "ls", status: "completed", aggregatedOutput: "" },
         }),
       );
-    } else if (step === "steer") {
+    } else if (step === "steer" || step === "startedSteer") {
       // A user message the operator sent while the turn was running.
+      if (step === "startedSteer") {
+        events.push(
+          notification("item/started", {
+            item: { id, type: "userMessage", text: `Steer ${id}`, content: [] },
+          }),
+        );
+      }
       events.push(
         notification("item/completed", {
           item: { id, type: "userMessage", text: `Steer ${id}`, content: [] },
@@ -191,15 +205,16 @@ async function displayedOrderOf(steps: Step[]): Promise<{ displayed: string[]; i
 }
 
 it("shows a live turn's items in the order they began", async () => {
-  freezeClock();
   await fc.assert(
     fc.asyncProperty(
-      fc.array(fc.constantFrom<Step>("tool", "reply", "spanningTool", "steer"), {
+      fc.constantFrom<ClockMode>("frozen", "ticking"),
+      fc.array(fc.constantFrom<Step>("tool", "reply", "spanningTool", "steer", "startedSteer"), {
         minLength: 1,
         maxLength: 40,
         size: "max",
       }),
-      async (steps) => {
+      async (clock, steps) => {
+        installClock(clock);
         const { displayed, itemOrder } = await displayedOrderOf(steps);
         expect(displayed).toEqual(itemOrder);
       },
@@ -211,7 +226,33 @@ it("shows a live turn's items in the order they began", async () => {
 it("keeps a steer below the command that ran before it", async () => {
   // Counterexample: a Codex steer arrives as a plain user item, so it was
   // placed by its wall-clock stamp and rose above the command before it.
-  freezeClock();
+  installClock("frozen");
   const { displayed } = await displayedOrderOf(["tool", "steer", "tool"]);
   expect(displayed).toEqual(["user:prompt", "tool-0", "steer-1", "tool-2"]);
+});
+
+it("keeps a late opening prompt above a marked steer and the work after it", async () => {
+  // A marked steer can land before the opening prompt's echo. It did not
+  // open the turn, so the late prompt still goes above the turn by its
+  // earlier send time instead of taking a fresh live sequence.
+  const startedAt = installClock("frozen");
+  const { hook, emit } = await mountIdleThread();
+  try {
+    emit(notification("turn/started", { turn: { id: turnId, status: "in_progress", startedAt: 1 } }));
+    emit(notification("item/completed", {
+      item: { id: "steer", type: "userMessage", text: "Steer", content: [], steered: true },
+    }));
+    emit(notification("item/started", {
+      item: { id: "tool", type: "commandExecution", command: "ls", status: "inProgress" },
+    }));
+    emit(notification("item/completed", {
+      item: { id: "tool", type: "commandExecution", command: "ls", status: "completed", aggregatedOutput: "" },
+    }));
+    emit(notification("item/completed", {
+      item: { id: "prompt", type: "userMessage", text: "Go", content: [], createdAt: startedAt - 60_000 },
+    }));
+    expect(displayedItemOrder(hook.result.current.entries)).toEqual(["prompt", "steer", "tool"]);
+  } finally {
+    hook.unmount();
+  }
 });

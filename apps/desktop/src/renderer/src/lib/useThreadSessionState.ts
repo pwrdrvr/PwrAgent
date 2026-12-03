@@ -8893,10 +8893,12 @@ export function useThreadSessionState(params: {
               )
             );
             // Only a turn's first user message opens it. Once the turn shows
-            // another acknowledged user message, this one was sent mid-turn,
-            // whether or not it carries the steered marker: Codex publishes a
-            // steer as a plain user item. A pending copy is not evidence,
-            // since it may be this very prompt's own echo.
+            // an acknowledged user message that could have opened it, this
+            // one was sent mid-turn, whether or not it carries the steered
+            // marker: Codex and Claude publish a steer as a plain user item.
+            // A pending copy is not evidence, since it may be this very
+            // prompt's own echo, and neither is a marked steer: a snapshot can
+            // hold one before the opening prompt's echo arrives.
             const followsSameTurnUserMessage = Boolean(
               mergedUserMessageEntry.turn?.id
               && current.response?.replay.entries.some(
@@ -8904,6 +8906,7 @@ export function useThreadSessionState(params: {
                   && entry.role === "user"
                   && entry.id !== mergedUserMessageEntry.id
                   && !isPendingEntryId(entry.id)
+                  && !isSteeredMessage(entry)
                   && entry.turn?.id === mergedUserMessageEntry.turn?.id,
               )
             );
