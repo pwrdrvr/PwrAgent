@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   DECISION_JEV_DEFAULT_MODEL,
   DECISION_JEV_ENDPOINT,
@@ -263,9 +263,61 @@ function modelGroup(provider: DecisionProviderId, option: DecisionModelOption): 
 }
 
 /**
+ * Announces each read of the local server's model list, so the Settings nav
+ * dot follows what the Local decision model screen just saw. The detail is a
+ * `DecisionModelListing`.
+ */
+export const DECISION_LOCAL_LISTING_EVENT = "pwragent:decision-local-listing";
+
+/**
+ * The local decision server's latest model-list read, for the Settings nav
+ * dot: read when Settings opens and when the address, key or Enabled switch
+ * changes, then kept current by the screen's own reads. Undefined until read,
+ * while the provider is off, or when this build cannot ask.
+ */
+export function useLocalDecisionServerListing(
+  desktopApi: DesktopApi | undefined,
+  snapshot: DesktopSettingsSnapshot | undefined,
+): DecisionModelListing | undefined {
+  const [listing, setListing] = useState<DecisionModelListing>();
+  const list = desktopApi?.listDecisionModels;
+  const settings = snapshot ? decisionSettings(snapshot) : undefined;
+  const resolved = resolveDecisionModelSettings(settings);
+  const enabled = Boolean(snapshot) && resolved.enabled.local;
+  const key = enabled
+    ? `${resolved.localEndpoint}:${settings?.local?.apiKeyId ?? ""}:${snapshot ? decisionSecrets(snapshot).localApiKey.configured : false}`
+    : undefined;
+  useEffect(() => {
+    setListing(undefined);
+    if (!list || key === undefined) return;
+    let current = true;
+    // A read the screen announced is at least as new as this probe, so a
+    // probe that answers later must not replace it.
+    let heard = false;
+    void list({ provider: "local" })
+      .catch((): DecisionModelListing => ({ ok: false, detail: "PwrAgent could not ask for the model list." }))
+      .then((next) => {
+        if (current && !heard) setListing(next);
+      });
+    const onRead = (event: Event) => {
+      const next = (event as CustomEvent<DecisionModelListing>).detail;
+      if (!next) return;
+      heard = true;
+      setListing(next);
+    };
+    window.addEventListener(DECISION_LOCAL_LISTING_EVENT, onRead);
+    return () => {
+      current = false;
+      window.removeEventListener(DECISION_LOCAL_LISTING_EVENT, onRead);
+    };
+  }, [list, key]);
+  return key === undefined ? undefined : listing;
+}
+
+/**
  * What a provider's model list says, read when the screen opens and again
  * when the endpoint or key changes. Undefined while it is being read, or
- * when this build cannot ask.
+ * when this build cannot ask. Each local read is announced for the nav dot.
  */
 function useDecisionModelListing(
   provider: DecisionProviderId,
@@ -281,7 +333,11 @@ function useDecisionModelListing(
     void list({ provider })
       .catch((): DecisionModelListing => ({ ok: false, detail: "PwrAgent could not ask for the model list." }))
       .then((listing) => {
-        if (current) setState({ key, listing });
+        if (!current) return;
+        setState({ key, listing });
+        if (provider === "local") {
+          window.dispatchEvent(new CustomEvent(DECISION_LOCAL_LISTING_EVENT, { detail: listing }));
+        }
       });
     return () => { current = false; };
   }, [list, provider, key]);
@@ -299,14 +355,13 @@ function DecisionModelField(props: {
   resolvedModel: string;
   defaultModel: string;
   sub: ReactNode;
-  desktopApi?: DesktopApi;
-  /** Changes when the endpoint or key does, so the list is read again. */
-  refreshKey: string;
+  listing: DecisionModelListing | undefined;
+  loading: boolean;
   saving: boolean;
   onSave: (model: string | undefined) => Promise<unknown>;
 }) {
   const [typing, setTyping] = useState(false);
-  const { listing, loading } = useDecisionModelListing(props.provider, props.desktopApi, props.refreshKey);
+  const { listing, loading } = props;
   const options = decisionModelOptions({
     provider: props.provider,
     saved: props.saved,
@@ -400,8 +455,25 @@ export function DecisionProviderScreen(props: {
   const name = DECISION_PROVIDER_NAMES[props.provider];
   const inUse = resolved.model === props.provider;
   const enabled = resolved.enabled[props.provider];
-  const chip = enabled ? inUse ? "In use" : undefined : "Disabled";
-  const chipKind = inUse ? "ok" : "muted";
+  // Count key selection changes and connection tests so the model list is read again.
+  const [keySaves, setKeySaves] = useState(0);
+  const refreshKey = props.provider === "local"
+    ? `${resolved.localEndpoint}:${settings.local?.apiKeyId ?? ""}:${secrets.localApiKey.configured}:${keySaves}`
+    : `${settings.jev?.apiKeyId ?? ""}:${secrets.jevApiKey.configured}:${secrets.jevApiKey.source}:${keySaves}`;
+  const { listing, loading } = useDecisionModelListing(props.provider, props.desktopApi, refreshKey);
+  // Settings that look right say nothing about whether a server is running.
+  const offline = props.provider === "local" && listing?.ok === false && listing.unreachable === true;
+  const chip = !enabled ? "Disabled" : offline ? "Offline" : inUse ? "In use" : undefined;
+  const chipKind = inUse && !offline ? "ok" : "muted";
+  // The test block reports the saved result when it mounts, and again on any
+  // render; only each test run after mounting reads the model list again, so
+  // the screen and nav catch up.
+  const lastTestRead = useRef(Date.now());
+  const onLocalTest = useCallback((result: { testedAt: number } | undefined) => {
+    if (!result || result.testedAt <= lastTestRead.current) return;
+    lastTestRead.current = result.testedAt;
+    setKeySaves((count) => count + 1);
+  }, []);
   const [originUnboundNotice, setOriginUnboundNotice] = useState<string>();
   const saveLocal = (local: NonNullable<DesktopDecisionModelSettings["local"]>) => {
     const nextMerged = { ...settings.local, ...local };
@@ -421,8 +493,6 @@ export function DecisionProviderScreen(props: {
   };
   const saveJev = (jev: NonNullable<DesktopDecisionModelSettings["jev"]>) =>
     props.onSave({ ...settings, jev: providerSection({ ...settings.jev, ...jev }) });
-  // Count key selection changes so the model list is refreshed when switching keys.
-  const [keySaves, setKeySaves] = useState(0);
   const clearSecret = async (secret: DesktopSettingsSecretName) => {
     const cleared = await props.onClearSecret(secret);
     if (cleared) setKeySaves((count) => count + 1);
@@ -476,8 +546,8 @@ export function DecisionProviderScreen(props: {
               resolvedModel={resolved.localModel}
               defaultModel={DECISION_LOCAL_DEFAULT_MODEL}
               sub={`${decisionImageCapabilityLabel(decisionImageCapabilities("local", resolved.localModel))}.`}
-              desktopApi={props.desktopApi}
-              refreshKey={`${resolved.localEndpoint}:${settings.local?.apiKeyId ?? ""}:${secrets.localApiKey.configured}:${keySaves}`}
+              listing={listing}
+              loading={loading}
               saving={props.saving}
               onSave={async (model) => await saveLocal({ model })}
             />
@@ -509,6 +579,7 @@ export function DecisionProviderScreen(props: {
                   icon={<span aria-hidden="true">D</span>}
                   defaultName={resolved.localEndpoint}
                   defaultSub="GET /v1/models"
+                  onResult={onLocalTest}
                 />
               }
             />
@@ -568,8 +639,8 @@ export function DecisionProviderScreen(props: {
             resolvedModel={resolved.jevModel}
             defaultModel={DECISION_JEV_DEFAULT_MODEL}
             sub={`${decisionImageCapabilityLabel(decisionImageCapabilities("jev", resolved.jevModel))}.`}
-            desktopApi={props.desktopApi}
-            refreshKey={`${settings.jev?.apiKeyId ?? ""}:${secrets.jevApiKey.configured}:${secrets.jevApiKey.source}:${keySaves}`}
+            listing={listing}
+            loading={loading}
             saving={props.saving}
             onSave={async (model) => await saveJev({ model })}
           />
