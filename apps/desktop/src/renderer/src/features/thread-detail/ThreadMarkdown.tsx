@@ -137,8 +137,12 @@ import {
 } from "./markdown-html-sanitize";
 import { TranscriptDisclosureEntry, TranscriptDisclosures } from "./transcript-disclosure-state";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
+import type { AssistantTextStream } from "../../lib/assistant-text-stream";
+import { remarkTextOrigin, rehypeTextOrigin } from "./markdown-text-origin";
+import { MarkdownParagraph, MarkdownStreamContext } from "./MarkdownParagraph";
 
 type ThreadMarkdownProps = {
+  stream?: AssistantTextStream;
   allowHtml?: boolean;
   applications?: DesktopApplicationsSnapshot;
   className?: string;
@@ -1020,13 +1024,7 @@ const markdownComponents: Components = {
       </ol>
     );
   },
-  p(paragraphProps) {
-    return (
-      <p className="transcript-message__paragraph" dir="auto">
-        {paragraphProps.children}
-      </p>
-    );
-  },
+  p: MarkdownParagraph,
   pre: MarkdownPre,
   summary(summaryProps) {
     return (
@@ -1225,11 +1223,13 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
   IncrementalRenderer: ReturnType<typeof useIncrementalMarkdownRenderer>;
 }) {
   const { IncrementalRenderer } = props;
+  const trackOrigin = Boolean(useContext(MarkdownStreamContext));
   const { catalog: emojiCatalog, requestCatalog: requestEmojiCatalog } =
     useDeferredEmojiShortcodeCatalog();
   const remarkPlugins = useMemo<Options["remarkPlugins"]>(() => [
+    ...(trackOrigin ? [remarkTextOrigin] : []),
     ...(props.mathRuntime?.remarkPlugins ?? []),
-    // First transformer: it may replace the parsed tree with a re-parse.
+    // May replace the parsed tree after its literal token was recorded.
     remarkBareAutolinkProseBoundary,
     remarkBreaks,
     [remarkGfm, { singleTilde: false }],
@@ -1243,16 +1243,12 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     ],
     remarkTableProfile,
     ...(props.allowHtml ? [remarkDetailsBlocks] : []),
-  ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog]);
-  const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => {
-    const mathPlugins = props.mathRuntime?.rehypePlugins;
-    if (!props.allowHtml) {
-      return mathPlugins;
-    }
-    return mathPlugins?.length
-      ? [...markdownHtmlRehypePlugins, ...mathPlugins]
-      : markdownHtmlRehypePlugins;
-  }, [props.allowHtml, props.mathRuntime]);
+  ], [emojiCatalog, props.allowHtml, props.mathRuntime, requestEmojiCatalog, trackOrigin]);
+  const rehypePlugins = useMemo<Options["rehypePlugins"]>(() => [
+    ...(props.allowHtml ? markdownHtmlRehypePlugins : []),
+    ...(props.mathRuntime?.rehypePlugins ?? []),
+    ...(trackOrigin ? [rehypeTextOrigin] : []),
+  ], [props.allowHtml, props.mathRuntime, trackOrigin]);
   const components = useMemo(() => ({
     ...markdownComponents, ...props.mathRuntime?.components,
   }), [props.mathRuntime]);
@@ -1579,11 +1575,13 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           <MarkdownCodeApiContext.Provider value={props.desktopApi}>
             <MarkdownFragmentLinkContext.Provider value={openFragmentLink}>
               <MathClipboardApiContext.Provider value={props.desktopApi}>
-                <MarkdownDocument
-                  allowHtml={props.allowHtml !== false}
-                  text={markdownText}
-                  mathRuntime={mathRuntime}
-                />
+                <MarkdownStreamContext.Provider value={props.stream?.source === markdownText ? props.stream.lineage : undefined}>
+                  <MarkdownDocument
+                    allowHtml={props.allowHtml !== false}
+                    text={markdownText}
+                    mathRuntime={mathRuntime}
+                  />
+                </MarkdownStreamContext.Provider>
               </MathClipboardApiContext.Provider>
             </MarkdownFragmentLinkContext.Provider>
           </MarkdownCodeApiContext.Provider>

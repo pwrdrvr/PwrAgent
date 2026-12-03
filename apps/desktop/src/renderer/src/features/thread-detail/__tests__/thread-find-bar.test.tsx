@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import fc from "fast-check";
+import { appendAssistantText } from "../../../lib/assistant-text-stream";
 import { useRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
@@ -21,10 +22,10 @@ const scrollIntoView = vi.fn();
 
 beforeEach(() => {
   const globals = globalThis as unknown as HighlightGlobals;
-  globals.Highlight = class {
-    ranges: Range[];
+  globals.Highlight = class extends Set<Range> {
+    get ranges() { return Array.from(this); }
     constructor(...ranges: Range[]) {
-      this.ranges = ranges;
+      super(ranges);
     }
   };
   globals.CSS = {
@@ -680,6 +681,41 @@ it("keeps transcript-wide match counts without revisiting history on window slid
   }
 });
 
+it("cancels a detached batch before restarting Find on a different query", async () => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 90 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: i === 2 ? "**new**" : "old",
+  }));
+  function Harness({ open }: { open: boolean }) {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      {open && <ThreadFindBar containerRef={ref} onClose={() => {}} />}
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false}
+        onLoadOlder={async () => {}} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  const view = render(<Harness open />);
+  try {
+    typeQuery("old");
+    typeQuery("new");
+    view.rerender(<Harness open={false} />);
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(CSS.highlights.size).toBe(0);
+    view.rerender(<Harness open />);
+    typeQuery("new");
+    for (let i = 0; i < 10; i++) await act(() => vi.advanceTimersByTimeAsync(32));
+    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+    const active = Array.from(CSS.highlights.get("thread-find-active")!)[0] as Range;
+    expect(active.toString()).toBe("new");
+    expect(active.startContainer.parentElement?.closest("[data-entry-id]")?.id).toBe(
+      transcriptWindowIn(view.container)!.rows.find(row => row.entryId === "2")!.id,
+    );
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
 type FindOperation = "next" | "previous" | "stream" | "expand" | "collapse" | "prepend" | "commit";
 
 async function replayVirtualFind(operations: FindOperation[]) {
@@ -831,4 +867,85 @@ it("keeps the selected hit as earlier deferred text changes its ordinal", async 
   await waitFor(() => expect(screen.getByText("3 of 3")).toBeInTheDocument());
   expect(activeRow()).toBe("98");
   expect(onLoadOlder).not.toHaveBeenCalled();
+});
+
+it.each([
+  { query: "missing", initial: "start", chunk: "\n\n" + "a".repeat(62), hits: 0 },
+  { query: "nomatch", initial: "prose", chunk: " words, (x). #no & more!".repeat(3).slice(0, 64), hits: 0 },
+  { query: "absent", initial: "start", chunk: "a".repeat(64), hits: 0 },
+  { query: "aaa", initial: "**bold** aaa start", chunk: "a".repeat(64), hits: 1 },
+])("bounds search and highlight work for $query in a growing Markdown text node", async ({ query, initial, chunk, hits }) => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 50 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: "history",
+  }));
+  const message = { type: "message", id: "answer", role: "assistant", text: "" } as const;
+  let pending = appendAssistantText(message, undefined, initial);
+  function HarnessWithPreview() {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} onClose={() => {}} />
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false}
+        pendingAssistantMessage={pending}
+        onLoadOlder={async () => {}} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(4500);
+  const view = render(<HarnessWithPreview />);
+  try {
+    typeQuery(query);
+    const tick = async () => {
+      await act(() => vi.advanceTimersByTimeAsync(105));
+      await act(() => vi.advanceTimersByTimeAsync(20));
+    };
+    await tick();
+    // Typing a matching query detaches bottom-follow. Settle that window
+    // transition on the first admitted preview before measuring the stream.
+    pending = appendAssistantText(message, pending, "x");
+    view.rerender(<HarnessWithPreview />);
+    await tick();
+    const node = view.container.querySelector('[data-entry-id="answer"] p')!.lastChild!;
+    const base = node.textContent!;
+    let characters = 0;
+    const matchAll = String.prototype.matchAll;
+    vi.spyOn(String.prototype, "matchAll").mockImplementation(function (this: string, pattern) {
+      if (pattern instanceof RegExp && pattern.source === query) characters += this.length;
+      return matchAll.call(this, pattern);
+    });
+    const paints = vi.spyOn(CSS.highlights, "set");
+    const cleared = vi.spyOn(CSS.highlights, "delete");
+    const overlay = CSS.highlights.get("thread-find")!;
+    const added = vi.spyOn(overlay, "add");
+    const removed = vi.spyOn(overlay, "delete");
+    const created = vi.spyOn(document, "createRange");
+    const updates = Number(process.env.FIND_PROBE_UPDATES ?? 8);
+    for (let i = 1; i <= updates; i++) {
+      pending = appendAssistantText(message, pending, chunk);
+      view.rerender(<HarnessWithPreview />);
+      await tick();
+      if (chunk.startsWith("\n")) {
+        expect(node.nodeValue).toBe(base);
+        expect(node.parentElement?.parentElement?.lastElementChild?.textContent).toBe(chunk.trim());
+      } else {
+        expect(node.nodeValue).toBe(base + chunk.repeat(i));
+      }
+      expect(node.isConnected).toBe(true);
+      const expected = hits ? Math.floor(i * chunk.length / query.length) : 0;
+      expect(overlay.size).toBe(expected + hits);
+      expect(added.mock.calls.length).toBe(expected);
+      expect(removed.mock.calls.length).toBe(0);
+      expect(created.mock.calls.length).toBe(expected);
+      expect(characters).toBeLessThanOrEqual(i * (64 + 2 * query.length));
+      if (process.env.FIND_PROBE_UPDATES && [32, 64, 128].includes(i)) {
+        console.info({ query, updates: i, characters, ranges: expected, paints: paints.mock.calls.length });
+      }
+    }
+    expect(paints.mock.calls.length).toBe(0);
+    expect(cleared.mock.calls.length).toBe(0);
+  } finally {
+    vi.restoreAllMocks();
+    view.unmount();
+    vi.useRealTimers();
+  }
 });

@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { appendAssistantText, assistantTextStream } from "../../../lib/assistant-text-stream";
 import { StrictMode } from "react";
 import ReactMarkdown from "react-markdown";
 import { cleanup, render, waitFor } from "@testing-library/react";
@@ -441,4 +442,31 @@ it("keeps incremental parsing linear and skips re-rendering frozen details block
   } finally {
     spy.mockRestore();
   }
+});
+
+it("preserves the source origin of a growing text node after splicing frozen Markdown blocks", () => {
+  const message = { id: "live", type: "message", role: "assistant" } as const;
+  let pending = appendAssistantText(message, undefined, "First block.\n\nSecond block.\n\n**bold** tail");
+  const draw = () => (
+    <MarkdownRenderingOptionsProvider mathEnabled={false} incrementalEnabled>
+      <ProductionThreadMarkdown text={pending.text} stream={assistantTextStream(pending)} />
+    </MarkdownRenderingOptionsProvider>
+  );
+  const view = render(draw());
+  const tail = view.container.querySelector("p:last-child")!.lastChild!;
+  const append = vi.spyOn(tail as Text, "appendData");
+  for (let i = 1; i <= 4; i++) {
+    pending = appendAssistantText(message, pending, " growing");
+    view.rerender(draw());
+    expect(tail.textContent).toBe(" tail" + " growing".repeat(i));
+    expect(append).toHaveBeenCalledTimes(i);
+    expect(append).toHaveBeenLastCalledWith(" growing");
+  }
+  const shared = pending;
+  pending = appendAssistantText(message, shared, " left");
+  view.rerender(draw());
+  pending = appendAssistantText(message, shared, " replacement");
+  view.rerender(draw());
+  expect(tail.textContent).toBe(" tail" + " growing".repeat(4) + " replacement");
+  expect(append).toHaveBeenCalledTimes(5);
 });

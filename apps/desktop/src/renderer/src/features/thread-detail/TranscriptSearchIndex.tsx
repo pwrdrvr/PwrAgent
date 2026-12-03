@@ -2,38 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElemen
 import { createPortal } from "react-dom";
 import { TranscriptPrefixIndex } from "./transcript-height-index";
 import type { TranscriptSearchPresentation, TranscriptWindowRow, TranscriptWindowSearch } from "./transcript-window-navigation";
-
-export function transcriptMatchRanges(container: Element, query: string): Range[] {
-  const needle = literalPattern(query);
-  const ranges: Range[] = [];
-  if (!query) return ranges;
-  visitText(container, (text, node) => {
-    forEachMatch(text, needle, (at, length) => {
-      const range = container.ownerDocument.createRange();
-      range.setStart(node, at);
-      range.setEnd(node, at + length);
-      ranges.push(range);
-    });
-  });
-  return ranges;
-}
-
-function visitText(container: Element, visit: (text: string, node: Node) => void) {
-  const walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.parentElement?.matches("script, style")) visit(node.nodeValue ?? "", node);
-  }
-}
-
-// Match against the original string so Range offsets remain UTF-16 offsets
-// even for characters whose lowercase mapping changes length.
-function literalPattern(query: string) {
-  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
-}
-
-function forEachMatch(text: string, pattern: RegExp, visit: (at: number, length: number) => void) {
-  for (const match of text.matchAll(pattern)) visit(match.index, match[0].length);
-}
+import { literalPattern, MountedTranscriptSearch, transcriptTextNodes } from "./mounted-transcript-search";
 
 // A search needs the text the operator would see (including markdown labels
 // and folded disclosures). Index unmounted rows in small detached batches
@@ -120,6 +89,9 @@ export function TranscriptSearchIndex(props: {
           const i = positions.get(rowId);
           return i !== undefined && occurrence < counts[i]! ? index.offset(i) + occurrence : undefined;
         },
+        range: (id, ordinal) => mounted.range(id, ordinal),
+        tailCount: mounted.count(""),
+        tailRange: ordinal => mounted.range("", ordinal),
         at(ordinal) {
           if (ordinal < 0 || ordinal >= length) return undefined;
           const i = index.rowAt(ordinal);
@@ -141,32 +113,74 @@ export function TranscriptSearchIndex(props: {
         missing.push(i);
       }
     };
+    const content = props.contentRef.current!;
+    const liveRow = (i: number) => {
+      const row = content.ownerDocument.getElementById(rows[i]!.id);
+      return row && content.contains(row) ? row : undefined;
+    };
     const needle = literalPattern(props.request.query);
-    const record = (i: number, element?: Element) => {
+    const hydrationMarker = "[data-transcript-search-pending]";
+    const awaitingPayload = new Set<number>();
+    const record = (i: number, detached?: Element, checkHydration = true) => {
       const row = rows[i]!;
-      let indexed = cache.current.get(row.id);
-      if (element) {
-        if (element.querySelector("[data-transcript-search-pending]")) return false;
-        const text: string[] = [];
-        visitText(element, value => text.push(value));
-        indexed = { identity: row.searchIdentity, context, text };
-        cache.current.set(row.id, indexed);
-      }
-      if (!indexed || indexed.identity !== row.searchIdentity || indexed.context !== context) return false;
       let count = 0;
-      for (const text of indexed.text) forEachMatch(text, needle, () => count++);
+      const live = liveRow(i);
+      if (live && checkHydration) {
+        if (live.querySelector(hydrationMarker)) awaitingPayload.add(i);
+        else awaitingPayload.delete(i);
+      }
+      if (live && !awaitingPayload.has(i)) {
+        count = mounted.count(row.id);
+        cache.current.delete(row.id);
+      } else {
+        let indexed = cache.current.get(row.id);
+        if (detached) {
+          if (detached.querySelector(hydrationMarker)) return false;
+          const text = Array.from(transcriptTextNodes(detached), node => node.data);
+          indexed = { identity: row.searchIdentity, context, text };
+          cache.current.set(row.id, indexed);
+        }
+        if (!indexed || indexed.identity !== row.searchIdentity || indexed.context !== context) return false;
+        for (const text of indexed.text) {
+          for (const _hit of text.matchAll(needle)) count++;
+        }
+      }
       counts[i] = count;
       prefix?.measure(i, count);
       return true;
     };
-    props.rows.forEach((row, i) => {
-      const live = props.contentRef.current?.ownerDocument.getElementById(row.id);
-      if (!record(i, live ?? undefined)) enqueue(i);
+    const mounted = new MountedTranscriptSearch(props.request.container ?? content, props.request.query,
+      props.request.highlight, node => {
+        const row = node.parentElement?.closest(".transcript-list__item[id]");
+        return row && positions.has(row.id) ? row.id : "";
+      }, (ids, records) => {
+        const changed = new Set<number>();
+        for (const id of ids) {
+          const i = positions.get(id);
+          if (i !== undefined && liveRow(i)) changed.add(i);
+        }
+        // A character edit cannot introduce a loading disclosure. Inspect
+        // only newly inserted subtrees until a payload actually is pending.
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (!(node instanceof Element)) continue;
+            const i = positions.get(node.id);
+            if (i !== undefined) changed.add(i);
+            if (node.matches(hydrationMarker) || node.querySelector(hydrationMarker)) {
+              const row = node.closest(".transcript-list__item[id]");
+              const pendingIndex = row && positions.get(row.id);
+              if (typeof pendingIndex === "number") awaitingPayload.add(pendingIndex);
+            }
+          }
+        }
+        refreshRows(changed, false);
+      });
+    props.rows.forEach((_row, i) => {
+      if (!record(i)) enqueue(i);
     });
     for (const id of cache.current.keys()) {
       if (!positions.has(id)) cache.current.delete(id);
     }
-    const content = props.contentRef.current;
     let frame: number | undefined;
     const scheduleReport = () => {
       if (!finished || frame !== undefined) return;
@@ -191,10 +205,9 @@ export function TranscriptSearchIndex(props: {
       for (const i of slice) queued.delete(i);
       setBatch([...new Set([...waiting.keys(), ...slice])]);
     };
-    const refreshRows = (indices: Set<number>) => {
+    const refreshRows = (indices: Set<number>, checkHydration = true) => {
       for (const i of indices) {
-        const live = content?.ownerDocument.getElementById(rows[i]!.id);
-        if (!live || !record(i, live)) enqueue(i);
+        if (!record(i, undefined, checkHydration || awaitingPayload.has(i))) enqueue(i);
       }
       if (finished && next < missing.length) {
         finished = false;
@@ -204,31 +217,19 @@ export function TranscriptSearchIndex(props: {
       }
     };
     changedRows.current = refreshRows;
-    const mutatedRows = (records: MutationRecord[]) => {
-      const changed = new Set<number>();
-      const include = (row: Element | null | undefined) => {
-        const i = row && positions.get(row.id);
-        if (typeof i === "number") changed.add(i);
-      };
-      for (const mutation of records) {
-        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-        include(target?.closest(".transcript-list__item[id]"));
-        if (target === content) {
-          for (const node of mutation.addedNodes) {
-            if (node instanceof Element) include(node);
-          }
-        }
-      }
-      return changed;
-    };
-    const observer = new MutationObserver(records => refreshRows(mutatedRows(records)));
-    if (content) observer.observe(content, { childList: true, characterData: true, subtree: true });
     // Keep just the unresolved owners mounted while subsequent batches run.
     // Their reads can finish independently and change the ordinals of later hits.
     const hydration = new MutationObserver(records => {
       if (!waiting.size) return;
       let resolved = false;
-      for (const i of mutatedRows(records)) {
+      const changed = new Set<number>();
+      for (const mutation of records) {
+        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        const row = target?.closest(".transcript-list__item[id]");
+        const i = row && positions.get(row.id);
+        if (typeof i === "number") changed.add(i);
+      }
+      for (const i of changed) {
         const element = waiting.get(i);
         if (element && record(i, element)) {
           waiting.delete(i);
@@ -244,8 +245,7 @@ export function TranscriptSearchIndex(props: {
       for (const [offset, element] of Array.from(host.children).entries()) {
         const i = indices[offset]!;
         if (rows[i]?.id !== element.id || waiting.get(i) === element) continue;
-        const live = content?.ownerDocument.getElementById(element.id);
-        if ((live && record(i, live)) || record(i, element)) waiting.delete(i);
+        if (record(i, element)) waiting.delete(i);
         else waiting.set(i, element);
       }
       if (waiting.size && !finished) report();
@@ -254,7 +254,7 @@ export function TranscriptSearchIndex(props: {
     advance();
     return () => {
       hydration.disconnect();
-      observer.disconnect();
+      mounted.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
       collect.current = undefined;

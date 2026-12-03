@@ -52,7 +52,8 @@ export function protectComposerHyphenListItems(markdown: string): string {
   const lines = markdown.split("\n");
   let fence: { marker: "`" | "~"; length: number } | undefined;
 
-  return lines
+  let changed = false;
+  const protectedLines = lines
     .map((line) => {
       const fenceLine = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
       if (fenceLine) {
@@ -80,9 +81,10 @@ export function protectComposerHyphenListItems(markdown: string): string {
         return line;
       }
 
+      changed = true;
       return `${hyphenOnlyListItem[1]}- \\${hyphenOnlyListItem[2]}${hyphenOnlyListItem[3]}`;
-    })
-    .join("\n");
+    });
+  return changed ? protectedLines.join("\n") : markdown;
 }
 
 export function repairNestedLanguageFences(markdown: string): string {

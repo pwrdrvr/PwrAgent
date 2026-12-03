@@ -947,3 +947,71 @@ test("restores the same reading row after losing measured heights on remount", a
   await page.evaluate(() => window.transcriptLayout.reopen());
   await expect.poll(readingPosition).toEqual(before);
 });
+
+test("keeps Find counts and native highlights equal to rendered text through streamed Markdown edits", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    window.transcriptLayout.renderEntries(Array.from({ length: 50 }, (_, i) => ({
+      id: String(i), type: "message", role: "user", text: i === 2 ? "**offscreen** aba" : "history",
+    })));
+    window.transcriptLayout.editReply("**bold** aba");
+    window.transcriptLayout.find(true);
+  });
+  const input = page.getByRole("textbox", { name: "Find in thread" });
+  const status = page.locator(".thread-find__count");
+  const preview = page.locator('[data-entry-id="search-preview"] .thread-markdown');
+  async function check(query: string) {
+    const expected = await page.evaluate(q => window.transcriptLayout.renderedFindOracle(q), query);
+    await expect.poll(async () => page.evaluate(({ query, total }) => {
+      const pattern = new RegExp(query, "giu");
+      const root = document.querySelector(".transcript-panel")!;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const oracle = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const hit of (node.nodeValue ?? "").matchAll(pattern)) {
+          oracle.push({ node, start: hit.index, end: hit.index + hit[0].length });
+        }
+      }
+      const actual = Array.from(CSS.highlights.get("thread-find") ?? []);
+      return {
+        count: document.querySelector(".thread-find__count")?.textContent?.split(" of ").at(-1),
+        expected: total ? String(total) : "No matches",
+        exact: actual.length === oracle.length && oracle.every(hit => actual.some(range =>
+          range.startContainer === hit.node && range.endContainer === hit.node
+          && range.startOffset === hit.start && range.endOffset === hit.end)),
+      };
+    }, { query, total: expected.length }).then(result => result.exact && result.count === result.expected)).toBe(true);
+  }
+  await input.fill("aba");
+  await check("aba");
+  await expect(status).toHaveText("1 of 2");
+  const ordered = await page.evaluate(() => window.transcriptLayout.renderedFindOracle("aba"));
+  const activeEntry = () => page.evaluate(() => Array.from(CSS.highlights.get("thread-find-active") ?? [])[0]
+    ?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id"));
+  await expect.poll(activeEntry).toBe(ordered[0]);
+  await page.getByRole("button", { name: "Next match" }).click();
+  await expect(status).toHaveText("2 of 2");
+  await expect.poll(activeEntry).toBe(ordered[1]);
+  for (const edit of [
+    { text: "baba", visible: "abababa" },
+    { text: "earlier replacement **aba** and ab", replace: true, visible: "and ab" },
+    { text: "a", visible: "and aba" },
+    { text: "[aba][aba] then aba", replace: true, visible: "[aba][aba]" },
+    { text: "\n\n[aba]: /target", visible: "then aba" },
+  ]) {
+    await page.evaluate(edit => window.transcriptLayout.editReply(edit.text, edit.replace), edit);
+    await expect(preview).toContainText(edit.visible);
+    if (edit.text.includes("/target")) await expect(preview.locator("a")).toHaveText("aba");
+    await check("aba");
+  }
+  await page.evaluate(() => window.transcriptLayout.editReply("KkKkK", true));
+  await expect(preview).toHaveText("KkKkK");
+  await input.fill("kk");
+  await check("kk");
+  await input.fill("offscreen");
+  await page.getByRole("button", { name: "Close find" }).click();
+  await expect.poll(() => page.evaluate(() => CSS.highlights.has("thread-find"))).toBe(false);
+  await page.evaluate(() => window.transcriptLayout.find(true));
+  await input.fill("kk");
+  await check("kk");
+});

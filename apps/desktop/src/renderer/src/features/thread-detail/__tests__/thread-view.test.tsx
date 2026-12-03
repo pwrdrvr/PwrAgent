@@ -235,10 +235,9 @@ beforeEach(() => {
     configurable: true,
     value: () => emptyRect,
   });
-  vi.stubGlobal("Highlight", class {
-    ranges: Range[];
+  vi.stubGlobal("Highlight", class extends Set<Range> {
     constructor(...ranges: Range[]) {
-      this.ranges = ranges;
+      super(ranges);
     }
   });
   vi.stubGlobal("CSS", {

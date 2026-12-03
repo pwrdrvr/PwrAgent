@@ -1,6 +1,7 @@
+import { createRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadEntry, AppServerThreadMessageEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadViewportState } from "../src/renderer/src/lib/useThreadSessionState";
 import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
@@ -9,6 +10,13 @@ import { collectThreadImageGallery } from "../src/renderer/src/features/thread-d
 import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
 
+import { appendAssistantText } from "../src/renderer/src/lib/assistant-text-stream";
+import { ThreadMarkdown } from "../src/renderer/src/features/thread-detail/ThreadMarkdown";
+import { ThreadFindBar } from "../src/renderer/src/features/thread-detail/ThreadFindBar";
+
+const panel = createRef<HTMLElement>();
+let findOpen = false;
+let pending: AppServerThreadMessageEntry | undefined;
 const root = createRoot(document.getElementById("root")!);
 const turn = { id: "capture", status: "completed", startedAt: 100, completedAt: 10_000 } as const;
 
@@ -89,9 +97,11 @@ function saveViewport(viewport?: ThreadViewportState) {
 function draw() {
   flushSync(() => root.render(
     <>
-      <section className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
+      {findOpen && <ThreadFindBar containerRef={panel} onClose={() => { findOpen = false; draw(); }} />}
+      <section ref={panel} className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
         <TranscriptList
           {...transcript}
+          pendingAssistantMessage={pending}
           threadId={threadId}
           onViewportChange={saveViewport}
           parentThreadBackend="codex"
@@ -123,8 +133,40 @@ const fixtureEntries = {
 };
 
 const transcriptLayout = {
+  find(open: boolean) {
+    findOpen = open;
+    draw();
+  },
+  renderedFindOracle(query: string) {
+    const host = document.createElement("div");
+    const reference = createRoot(host);
+    const entries = pending ? [...transcript.entries, pending] : transcript.entries;
+    try {
+      flushSync(() => reference.render(entries.map(entry => entry.type === "message" && (
+        <div key={entry.id} data-oracle-entry={entry.id}><ThreadMarkdown text={entry.text} /></div>
+      ))));
+      const hits: string[] = [];
+      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const _hit of (node.nodeValue ?? "").matchAll(pattern)) {
+          hits.push(node.parentElement!.closest<HTMLElement>("[data-oracle-entry]")!.dataset.oracleEntry!);
+        }
+      }
+      return hits;
+    } finally {
+      flushSync(() => reference.unmount());
+    }
+  },
+  editReply(text: string, replace = false) {
+    const message = { type: "message", id: "search-preview", role: "assistant", text } as const;
+    pending = replace ? message : appendAssistantText(message, pending, text);
+    draw();
+  },
   reset(identified = true, contents: keyof typeof fixtureEntries = "gallery") {
     flushSync(() => root.render(null));
+    findOpen = false;
+    pending = undefined;
     panelHeight = 240;
     threadId = identified ? "codex:fixture" : undefined;
     const entries = fixtureEntries[contents];
@@ -142,6 +184,8 @@ const transcriptLayout = {
     } = {},
   ) {
     flushSync(() => root.render(null));
+    findOpen = false;
+    pending = undefined;
     if (options.theme) {
       document.documentElement.dataset.theme = options.theme;
     } else {
