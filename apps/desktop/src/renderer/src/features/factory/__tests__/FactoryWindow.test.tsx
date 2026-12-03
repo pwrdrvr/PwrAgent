@@ -9,6 +9,8 @@ import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { readFactoryHandoffs, rememberFactoryHandoff } from "../factory-handoffs";
 import { FactoryDecisionInbox } from "../FactoryDecisionInbox";
 import { FactoryPolicyPanel, semiAutoPolicyPrPrompt } from "../FactoryPolicyPanel";
+import { factoryRows } from "../factory-board";
+import { FactoryKanbanView } from "../FactoryKanbanView";
 import { boardPreparationItems, FactoryPreparation } from "../FactoryPreparation";
 import { FactoryProjectBrief, projectBriefMessage } from "../FactoryProjectBrief";
 import { assessmentMessage, preparationMessage } from "../prepare-for-merge";
@@ -1276,6 +1278,23 @@ it("anchors the selected card's own Kanban column beside the open drawer in ever
   } finally {
     Reflect.deleteProperty(Element.prototype, "scrollIntoView");
   }
+});
+
+it("keeps the Snoozed / Intake shelf open for a shelf card selected without a click, so the closed drawer can return focus to it", () => {
+  const model = list(2);
+  model.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false,
+  };
+  const rows = factoryRows(model, undefined, new Map());
+  const snoozed = rows.find((row) => row.pr?.number === 2)!;
+  // A voice or UI command selects the snoozed row: no card was clicked.
+  const view = render(<FactoryKanbanView rows={rows} selectedKey={snoozed.key} drawerOpen onSelect={() => {}} />);
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 2\b/ })).toBeVisible();
+
+  view.rerender(<FactoryKanbanView rows={rows} onSelect={() => {}} />);
+  expect(screen.getByRole("button", { name: /Snoozed \/ Intake/ })).toHaveAttribute("aria-expanded", "true");
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 2\b/ })).toBeVisible();
 });
 
 it("persists Kanban / List view selection across remounts", async () => {

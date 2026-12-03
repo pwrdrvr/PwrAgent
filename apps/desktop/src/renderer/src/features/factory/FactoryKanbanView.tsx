@@ -55,12 +55,10 @@ export function FactoryKanbanView(props: {
     otherCount > 0 ? `${otherCount} other` : "",
   ].filter(Boolean).join(" · ");
 
-  // Selecting a shelf card keeps the shelf open, so closing the drawer can
-  // return focus to that card on the restored board.
-  const select = (row: FactoryRow) => {
-    if (snoozedRows.includes(row)) setSnoozedOverride(true);
-    props.onSelect(row);
-  };
+  // A rail anchored on a selected shelf card keeps the shelf open, however the
+  // card was selected, so closing the drawer can return focus to it.
+  const railOnShelfCard = railColumn === "Snoozed / Intake" && snoozedRows.some((row) => row.key === selectedKey);
+  if (railOnShelfCard && snoozedOverride !== true) setSnoozedOverride(true);
 
   // The switcher and column header stick to the top of the pane; the header
   // sits below the switcher, which wraps to more lines in a narrow rail.
@@ -143,7 +141,7 @@ export function FactoryKanbanView(props: {
             rows={columns[column]}
             selectedKey={selectedKey}
             preparedPrUrls={props.preparedPrUrls}
-            onSelect={select}
+            onSelect={props.onSelect}
             id={railColumn ? "factory-kanban-rail-column" : undefined}
           />
         ))}
@@ -186,7 +184,7 @@ export function FactoryKanbanView(props: {
                         column="Snoozed / Intake"
                         selected={selectedKey === row.key}
                         prepared={Boolean(row.pr?.url && props.preparedPrUrls?.has(normalizeFactoryPrUrl(row.pr.url) ?? row.pr.url.toLowerCase()))}
-                        onSelect={select}
+                        onSelect={props.onSelect}
                       />
                     </li>
                   ))}

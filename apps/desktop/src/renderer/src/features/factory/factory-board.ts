@@ -720,7 +720,8 @@ export function factoryKanbanRailColumns(
 /**
  * The one column the board shows beside an open detail drawer.
  *
- * - An operator's explicit choice holds only for the selection it was made on.
+ * - An operator's explicit choice holds only for the selection it was made on,
+ *   and only while the switcher still offers that column.
  * - Otherwise the rail is the selected row's own column, so the selected card
  *   and its column header stay beside the drawer.
  * - A selection outside every column falls back to the first column with rows.
@@ -730,7 +731,9 @@ export function factoryKanbanRailColumn(
   selectedKey: string | undefined,
   choice?: { selectedKey: string | undefined; column: FactoryKanbanColumn },
 ): FactoryKanbanColumn {
-  if (choice && choice.selectedKey === selectedKey) return choice.column;
+  if (choice && choice.selectedKey === selectedKey && factoryKanbanRailColumns(columns).includes(choice.column)) {
+    return choice.column;
+  }
   const owner = selectedKey === undefined
     ? undefined
     : FACTORY_KANBAN_COLUMNS.find((column) => columns[column].some((row) => row.key === selectedKey));

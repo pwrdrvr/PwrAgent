@@ -1174,7 +1174,7 @@ function FactoryBoard(props: {
                     rows={rows}
                     selectedKey={selected?.key}
                     preparedPrUrls={preparedPrUrls}
-                    drawerOpen={open}
+                    drawerOpen={boardRail}
                     onSelect={select}
                   />
                 ) : (

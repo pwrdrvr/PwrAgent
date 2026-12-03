@@ -360,7 +360,7 @@ describe("Factory Kanban rail beside the detail drawer", () => {
         expect(switcher.slice(0, FACTORY_PRIMARY_KANBAN_COLUMNS.length)).toEqual([...FACTORY_PRIMARY_KANBAN_COLUMNS]);
         expect(switcher.includes("Snoozed / Intake")).toBe(columns["Snoozed / Intake"].length > 0);
 
-        if (choice && choice.selectedKey === selectedKey) {
+        if (choice && choice.selectedKey === selectedKey && switcher.includes(choice.column)) {
           expect(rail).toBe(choice.column);
         } else if (selected) {
           // The rail holds the selected card, so it and its column header sit beside the drawer.
