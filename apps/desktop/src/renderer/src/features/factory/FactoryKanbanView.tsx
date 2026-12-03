@@ -327,7 +327,7 @@ function FactoryKanbanCard(props: {
       <span className="factory-card-details" id={detailsId}>
         <span className="factory-card-badges">
           {row.pr ? (
-            <FactoryPrChip url={row.pr.url} number={row.pr.number} fallback={factoryPrSummary(row.pr, row.evidence)} />
+            <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
           ) : (
             <span className="factory-card-ref">{cardReferenceBadge(row)}</span>
           )}{" "}

@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FactoryRow } from "../factory-board";
-import { factoryPrSummaries } from "../factory-pr-summary";
+import { factoryPrSummaries, factoryPrSummary } from "../factory-pr-summary";
 import { FactoryKanbanView } from "../FactoryKanbanView";
 import { FactoryPreparation, boardPreparationItems } from "../FactoryPreparation";
 import { FactoryPrChip, FactoryPrSummariesContext } from "../FactoryPrChip";
@@ -58,6 +58,17 @@ describe("FactoryPrChip", () => {
     expect(screen.getByRole("button", { name: "Open northwind-labs/Aster#7 (status unknown) in browser" }))
       .toHaveClass("pr-chip--unknown");
     expect(screen.getByText("#8")).toHaveClass("factory-pr-ref");
+  });
+
+  it("lets a surface's own status win over the board's, so the chip agrees with the rest of that surface", () => {
+    const rows = [failingRow({ pr: { ...failingRow().pr!, activity: { checks: "pending" } } })];
+    const ownRead = factoryPrSummary(failingRow().pr!)!;
+    render(
+      <FactoryPrSummariesContext.Provider value={factoryPrSummaries(rows)}>
+        <FactoryPrChip url={URL} number={5022} summary={ownRead} />
+      </FactoryPrSummariesContext.Provider>,
+    );
+    expect(screen.getByRole("button", { name: /^Open northwind-labs\/Aster#5022 / })).toHaveClass("pr-chip--failing");
   });
 });
 

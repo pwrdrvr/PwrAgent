@@ -235,7 +235,7 @@ function DeliveryLoopIssueCard(props: {
             url={issue.pr.url}
             number={issue.pr.number}
             title={issue.pr.title}
-            fallback={deliveryLoopPrSummary(issue.pr)}
+            summary={deliveryLoopPrSummary(issue.pr)}
           />
         ) : null}
       </span>

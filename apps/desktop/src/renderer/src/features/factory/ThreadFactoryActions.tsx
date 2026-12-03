@@ -7,6 +7,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { rollupPassedAtHead } from "./factory-board";
 import { rememberFactoryHandoffs } from "./factory-handoffs";
 import { FactoryDispatchAction } from "./FactoryDispatchAction";
+import { formatFactoryHostLabel } from "./FactoryPrimitives";
 import {
   FACTORY_INSPECT_COPY,
   assessmentMessage,
@@ -150,7 +151,14 @@ export function ThreadFactoryActions({
     ...(remoteInstanceId ? { federationTarget: { scope: "remote" as const, instanceId: remoteInstanceId } } : {}),
   };
   // This card belongs to the thread the actions message.
-  const dispatchTarget: FactoryDispatchTarget = { kind: "thread", self: true, ...(hostLabel ? { hostLabel } : {}) };
+  const dispatchTarget: FactoryDispatchTarget = {
+    kind: "thread",
+    self: true,
+    // A raw instance id reads as "Peer" in the effect line.
+    ...(remoteInstanceId
+      ? { hostLabel: formatFactoryHostLabel({ instanceId: remoteInstanceId, instanceLabel: thread.federation?.instanceLabel }) }
+      : {}),
+  };
   const delivery = deliveryByKey[identityKey] ?? {};
   const inspection = inspectionByKey[identityKey];
   const feedback = feedbackByPrKey[activePrKey] ?? "";

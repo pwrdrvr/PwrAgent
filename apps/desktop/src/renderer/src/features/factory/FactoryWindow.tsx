@@ -1516,7 +1516,7 @@ function FactoryLaneRow(props: { row: FactoryRow; selected: boolean; onSelect: (
         <span className="factory-context" id={detailsId}>
           {row.pr ? (
             <>
-              <FactoryPrChip url={row.pr.url} number={row.pr.number} fallback={factoryPrSummary(row.pr, row.evidence)} />
+              <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={factoryPrSummary(row.pr, row.evidence)} />
               {contextKind ? ` · ${contextKind}` : null}
             </>
           ) : row.context}

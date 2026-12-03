@@ -32,6 +32,7 @@ import {
   FactoryChip,
   FactoryHarnessLabel,
   FactoryHostBadge,
+  formatFactoryHostLabel,
   FactoryScanner,
   FactoryStatusGlyph,
   FactoryTabs,
@@ -178,7 +179,8 @@ export function FactoryDecisionDrawer(props: {
   const candidateTarget = candidateOffline ? undefined : parseFactoryThreadTarget(candidateRef);
   const createdTarget = parseFactoryThreadTarget(prepReceipt?.threadRef);
   const effectiveTarget = candidateTarget ?? createdTarget;
-  const effectiveHostLabel = candidateThread?.instanceLabel ?? candidateThread?.hostLabel;
+  // Already formatted: a raw instance id reads as "Peer", never as a UUID.
+  const effectiveHostLabel = candidateThread?.hostLabel;
   const currentHeadOid = revision?.headOid ?? row.pr?.revision?.headOid;
   const alreadyPreparedForHead = Boolean(
     prepReceipt && !prepReceipt.error && prepReceipt.action === "prepare" && prepReceipt.headOid === currentHeadOid,
@@ -194,7 +196,7 @@ export function FactoryDecisionDrawer(props: {
   );
   // Where the drawer's agent actions go, so their labels can say so.
   const remoteHost = effectiveTarget?.federationTarget?.scope === "remote"
-    ? (effectiveHostLabel ?? effectiveTarget.federationTarget.instanceId)
+    ? (effectiveHostLabel ?? formatFactoryHostLabel({ instanceId: effectiveTarget.federationTarget.instanceId }))
     : undefined;
   const dispatchTarget: FactoryDispatchTarget | undefined = effectiveTarget
     ? { kind: "thread", ...(remoteHost ? { hostLabel: remoteHost } : {}) }
@@ -523,7 +525,7 @@ function DrawerContextBar(props: {
             {contextInfo.repoSlug ? <span>{contextInfo.repoSlug}</span> : null}
             {contextInfo.repoSlug && contextInfo.prNumber !== undefined ? " · " : null}
             {contextInfo.prNumber !== undefined ? (
-              <FactoryPrChip url={contextInfo.prUrl} number={contextInfo.prNumber} fallback={props.prSummary} />
+              <FactoryPrChip url={contextInfo.prUrl} number={contextInfo.prNumber} summary={props.prSummary} />
             ) : null}
             {contextInfo.issueKey ? <>{" · "}<code>{contextInfo.issueKey}</code></> : null}
           </>

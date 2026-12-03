@@ -631,6 +631,31 @@ describe("FactoryDecisionDrawer actions say what they do", () => {
     expect(drawer.getByRole("button", { name: "Read-only review on Mac Studio" })).toBeVisible();
   });
 
+  it("never puts a raw peer instance id in an action label", () => {
+    const row = makeFixtureRow();
+    const rawPeer = "3f2a9c1e-7b4d-4e8a-9c21-5d6e7f8a9b0c";
+    const peerRef = `pwragent://thread/${UUID_OWNER}?backend=codex&instanceId=${rawPeer}`;
+    const remote: FactoryRow = {
+      ...row,
+      linkedThread: { ...row.linkedThread!, threadRef: peerRef },
+      pr: {
+        ...row.pr!,
+        localState: {
+          ...row.pr!.localState!,
+          threads: [{
+            threadRef: peerRef, running: false, snoozed: false, settled: false,
+            instanceId: rawPeer, instanceLabel: rawPeer, peerStatus: "connected", title: "Fix streaming queue deadlock",
+          }],
+        },
+      },
+    };
+    renderDrawer(remote, { submitPreparation: vi.fn() as never });
+    const drawer = within(screen.getByRole("complementary"));
+    expect(drawer.getByRole("button", { name: "Make merge-ready on Peer" }))
+      .toHaveAccessibleDescription(/^Messages its thread · Peer;/);
+    expect(drawer.queryByText(new RegExp(rawPeer))).toBeNull();
+  });
+
   it("puts the PR chip in the context bar: it opens the PR without closing or reselecting anything", () => {
     const open = vi.spyOn(window, "open").mockImplementation(() => null);
     const onClose = vi.fn();

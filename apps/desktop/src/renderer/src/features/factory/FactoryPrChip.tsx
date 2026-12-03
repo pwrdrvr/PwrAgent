@@ -14,10 +14,12 @@ const NO_SUMMARIES: ReadonlyMap<string, PrSummary> = new Map();
 export const FactoryPrSummariesContext = createContext<ReadonlyMap<string, PrSummary>>(NO_SUMMARIES);
 
 /**
- * The shared PR chip, for a Factory surface. The board's summary wins; a
- * surface with its own read (the delivery loop) passes `fallback`; a PR known
- * only by URL still opens, with its status unknown. An unparseable URL keeps
- * the plain number.
+ * The shared PR chip, for a Factory surface. A surface that holds the PR's
+ * status (a board row, the drawer's evidence, the delivery loop's own read,
+ * the thread's PR) passes it as `summary`, so the chip agrees with the rest of
+ * that surface. A surface that knows only a URL (to-dos, handoffs, the agent
+ * strip) gets the board's summary; failing that the chip still opens the PR,
+ * with its status unknown. An unparseable URL keeps the plain number.
  *
  * The chip is its own control: it opens the PR, shows its status card on
  * hover and focus, and opens the PR menu on right-click, without selecting the
@@ -27,14 +29,14 @@ export function FactoryPrChip(props: {
   url: string | undefined;
   number?: number;
   title?: string;
-  fallback?: PrSummary;
+  summary?: PrSummary;
   /** The pointer moved onto or off the chip: a row with its own hover card yields to the PR card. */
   onHoverChange?: (hovered: boolean) => void;
 }) {
   const summaries = useContext(FactoryPrSummariesContext);
   const key = factoryPrKey(props.url);
-  const pr = (key ? summaries.get(key) : undefined)
-    ?? props.fallback
+  const pr = props.summary
+    ?? (key ? summaries.get(key) : undefined)
     ?? (props.url ? factoryPrSummaryFromUrl(props.url, props.title) : undefined);
   if (!pr) {
     return props.number !== undefined ? <span className="factory-pr-ref">#{props.number}</span> : null;

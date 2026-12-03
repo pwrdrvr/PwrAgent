@@ -648,7 +648,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
           <FactoryPrChip
             url={prUrl}
             number={prNumber}
-            fallback={item.row.pr ? factoryPrSummary(item.row.pr, item.row.evidence) : undefined}
+            summary={item.row.pr ? factoryPrSummary(item.row.pr, item.row.evidence) : undefined}
             onHoverChange={(chipHovered) => {
               if (rowRef.current) onChipHover(item, rowRef.current, chipHovered);
             }}

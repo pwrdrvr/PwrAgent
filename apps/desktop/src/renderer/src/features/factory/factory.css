@@ -2338,7 +2338,9 @@
   color: var(--text-muted);
   font-size: 12px;
   min-width: 0;
-  overflow: hidden;
+  /* Ellipsizes, but leaves room for the PR chip's focus ring. */
+  overflow: clip;
+  overflow-clip-margin: 4px;
   text-overflow: ellipsis;
   white-space: nowrap;
   margin-right: auto;
@@ -4699,7 +4701,6 @@
   color: var(--text-muted);
 }
 
-.factory-timeline__pr-code,
 .factory-timeline__mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
