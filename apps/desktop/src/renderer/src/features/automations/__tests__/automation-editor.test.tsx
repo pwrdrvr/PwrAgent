@@ -1852,6 +1852,33 @@ describe("AutomationEditor", () => {
     expect(screen.getByRole("option", { name: /Ordinary work/ })).toBeInTheDocument();
   });
 
+  it("closes the Agent picker on a press outside it, and keeps it for one inside", () => {
+    render(
+      <AutomationEditor
+        mode={{ kind: "create" }}
+        threads={[]}
+        onCancel={() => undefined}
+        onSubmit={vi.fn(async () => undefined)}
+      />,
+    );
+    const press = (target: Element) => {
+      fireEvent.pointerDown(target);
+      fireEvent.click(target);
+    };
+
+    press(screen.getByLabelText("Agent"));
+    press(screen.getByRole("tab", { name: "Threads" }));
+    expect(screen.getByRole("tab", { name: "Threads" })).toBeInTheDocument();
+    // It used to stay open over the form until an option or the trigger
+    // was pressed.
+    press(screen.getByLabelText("Name"));
+    expect(screen.queryByRole("tab", { name: "Threads" })).not.toBeInTheDocument();
+    press(screen.getByLabelText("Agent"));
+    expect(screen.getByRole("tab", { name: "Threads" })).toBeInTheDocument();
+    press(screen.getByLabelText("Agent"));
+    expect(screen.queryByRole("tab", { name: "Threads" })).not.toBeInTheDocument();
+  });
+
   it("explains Agents and supports deferring Agent setup while drafting", async () => {
     const onSubmit = vi.fn(async () => undefined);
 

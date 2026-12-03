@@ -52,6 +52,7 @@ import { buildThreadIdentityKey, parseThreadIdentityKey } from "@pwragent/shared
 import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { MessagingSurfacePicker } from "../../components/MessagingSurfacePicker";
 import { Select, type SelectOption } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
@@ -286,6 +287,9 @@ export function AutomationEditor(props: AutomationEditorProps) {
     [],
   );
   const [agentPickerOpen, setAgentPickerOpen] = useState(false);
+  const agentPickerRef = useRef<HTMLDivElement>(null);
+  const closeAgentPicker = useCallback(() => setAgentPickerOpen(false), []);
+  useDismissOnOutsidePointer(agentPickerOpen, agentPickerRef, closeAgentPicker);
   const [agentPickerTab, setAgentPickerTab] = useState<AgentPickerTab>("agents");
   const [agentQuery, setAgentQuery] = useState("");
   // Sidebar rows are a retained viewport, not the owner's Agent inventory.
@@ -2943,7 +2947,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
                         look up data.
                       </div>
                     ) : null}
-                    <div className="automation-agent-picker">
+                    <div className="automation-agent-picker" ref={agentPickerRef}>
                       <button
                         aria-expanded={agentPickerOpen}
                         aria-haspopup="listbox"
