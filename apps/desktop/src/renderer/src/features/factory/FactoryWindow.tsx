@@ -226,10 +226,10 @@ export function FactoryWindow() {
     return () => window.removeEventListener("focus", relist);
   }, [list]);
 
-  const [added, setAdded] = useState<string>();
+  const [added, setAdded] = useState<{ key: string }>();
   const adding = useAddProject((key) => {
     recordFactoryRecent(key);
-    setAdded(key);
+    setAdded({ key });
     refreshProjects();
   });
 
@@ -381,8 +381,8 @@ function FactoryBoard(props: {
   openThread: (reference: string) => Promise<void>;
   listError: boolean;
   adding?: AddProjectState;
-  /** A project the operator just added, to select once it is listed. */
-  added?: string;
+  /** Each successful pick has its own identity, even when two pins resolve to the same checkout. */
+  added?: { key: string };
   showPolicy: boolean;
   onTogglePolicy: (show: boolean) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
@@ -394,7 +394,7 @@ function FactoryBoard(props: {
   const { error, pending, readPr, readScope } = reads;
   const [recents, setRecents] = useState(readFactoryRecents);
   // Opens on the project last read here, so the board is never a blank form.
-  const [projectKey, setProjectKey] = useState(() => props.projects.find((project) => project.key === props.added)?.key
+  const [selectedKey, setSelectedKey] = useState(() => props.projects.find((project) => project.key === props.added?.key)?.key
     ?? [...recents].sort((left, right) => right[1] - left[1])
       .map(([key]) => props.projects.find((project) => project.key === key && project.origin))
       .find(Boolean)?.key);
@@ -411,9 +411,11 @@ function FactoryBoard(props: {
   const [selectedTodoId, setSelectedTodoId] = useState<string>();
   const [handoffs, setHandoffs] = useState(readFactoryHandoffs);
   const [briefDraft, setBriefDraft] = useState<{ text: string; nonce: number }>();
+  const project = props.projects.find((candidate) => candidate.key === selectedKey);
+  const projectKey = project?.key;
+  if (selectedKey !== undefined && !project) setSelectedKey(undefined);
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
-  const project = props.projects.find((candidate) => candidate.key === projectKey);
   const scope = useMemo(() => project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined, [project]);
   const label = props.projects.find((candidate) => candidate.key === reads.board?.scope.projectKey)?.label;
   const board = label === undefined ? undefined : reads.board;
@@ -517,11 +519,12 @@ function FactoryBoard(props: {
     void readScope(scope, undefined, shouldRefreshOnReturn(recents.get(scope.projectKey)));
     setRecents(recordFactoryRecent(scope.projectKey));
   }, [online, readScope, scope, recents]);
-  const handled = useRef(props.added);
+  const handled = useRef(projectKey === props.added?.key ? props.added : undefined);
   useEffect(() => {
-    const next = props.projects.find((project) => project.key === props.added);
-    if (!next || handled.current === next.key) return;
-    handled.current = next.key;
+    if (!props.added || handled.current === props.added) return;
+    const next = props.projects.find((project) => project.key === props.added?.key);
+    if (!next) return;
+    handled.current = props.added;
     selectProject(next);
   });
   useEffect(() => {
@@ -1259,7 +1262,7 @@ function FactoryBoard(props: {
   }
 
   function selectProject(next: FactoryProjectOption) {
-    setProjectKey(next.key);
+    setSelectedKey(next.key);
     setTask(undefined);
     setBriefDraft(undefined);
     setAutopilotSnapshot(undefined);

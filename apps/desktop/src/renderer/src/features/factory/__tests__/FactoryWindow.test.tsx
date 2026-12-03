@@ -614,6 +614,46 @@ it("registers a pinned project only when selected and opens its board after regi
   expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
 });
 
+it("clears the active project when only its pin survives a relist", async () => {
+  const pin = { ...aster, requiresRegistration: true };
+  const projects = vi.fn().mockResolvedValueOnce([pin]).mockResolvedValueOnce([aster]).mockResolvedValue([pin]);
+  const autopilot = vi.fn().mockResolvedValue(undefined);
+  const publish = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: projects, readFactoryProject: async () => list(2), openFactoryThread: vi.fn(),
+    pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: async () => ({ ok: true, directoryKey: projectKey }),
+    factoryAutopilot: autopilot, publishOperatorFocus: publish,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBe(projectKey));
+  autopilot.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await click(await screen.findByRole("button", { name: "Choose a project" }));
+  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
+  expect(autopilot).not.toHaveBeenCalled();
+  await waitFor(() => expect(publish.mock.lastCall?.[0]?.factory.projectKey).toBeUndefined());
+});
+
+it("selects the canonical checkout on each successful pick of a pinned subfolder", async () => {
+  const cedar = { key: "directory:/example/cedar", path: "/example/cedar", label: "Cedar" };
+  const pin = { key: projectKey + "/docs", path: aster.path + "/docs", label: "Docs", requiresRegistration: true };
+  const register = vi.fn().mockResolvedValue({ ok: true, directoryKey: projectKey });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, cedar, pin], readFactoryProject: async () => list(2),
+    openFactoryThread: vi.fn(), pickDirectoryFromDisk: vi.fn(), registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Aster" }));
+  await click(await screen.findByRole("option", { name: /^Cedar\b/ }));
+  await click(await screen.findByRole("button", { name: "Project: Cedar" }));
+  await click(await screen.findByRole("option", { name: /^Docs\b/ }));
+  expect(register).toHaveBeenCalledTimes(2);
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+});
+
 it("adds a project from the first run and opens the board on it", async () => {
   const read = vi.fn(async () => list(2));
   const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);
