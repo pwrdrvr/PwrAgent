@@ -13172,9 +13172,9 @@ function useComposerController(props: ComposerProps) {
       if (!command) return;
       const action = key === "Enter" ? immediateSlashAction(command) : undefined;
       if (action) {
-        // A description hit is visible for discovery. Running it requires a
-        // name or alias prefix, or an explicit choice in this listbox.
-        const typedNamePrefix = slashTrigger?.query
+        // A description-only hit is visible for discovery. Bare "/" and any
+        // name or alias prefix, or an explicit choice in this listbox, run it.
+        const typedNamePrefix = slashTrigger
           && slashCommandMatchesText(command, `/${slashTrigger.query.toLowerCase()}`, "prefix");
         if (selectedSlashIndex >= 0 || typedNamePrefix) {
           void action();
