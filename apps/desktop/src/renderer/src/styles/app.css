@@ -11139,14 +11139,10 @@ button.stack-display__thread,
   box-sizing: border-box;
 }
 
-.thread-factory-actions__primary {
-  display: grid;
-}
-
-.thread-factory-actions__secondary {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 6px;
+/* Each Factory action is a full-width button with its effect line under it
+   (`FactoryDispatchAction`, styled in factory-actions.css). */
+.thread-factory-actions .factory-dispatch {
+  justify-items: stretch;
 }
 
 .thread-factory-actions__btn {

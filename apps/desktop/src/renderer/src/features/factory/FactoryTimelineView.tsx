@@ -24,6 +24,8 @@ import {
 } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FactoryRow } from "./factory-board";
+import { factoryPrSummary } from "./factory-pr-summary";
+import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
 import {
   classifyTimelineGroup,
   createCiDurationTracker,
@@ -205,6 +207,15 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
     }
   }, [hideTooltip]);
 
+  // Resting on a row's PR chip shows the PR card in place of the row's card.
+  const handleChipHover = useCallback((item: FactoryTimelineRow, target: HTMLElement, hovered: boolean) => {
+    if (hovered) {
+      hideTooltip();
+    } else if (pointerHoveredKeyRef.current === item.row.key) {
+      showTooltip(target, <TimelineHoverCard item={item} />);
+    }
+  }, [hideTooltip, showTooltip]);
+
   const handleRowFocus = useCallback((item: FactoryTimelineRow, target: HTMLElement) => {
     setFocusedKey(item.row.key);
     showTooltip(target, <TimelineHoverCard item={item} />);
@@ -323,6 +334,7 @@ export function FactoryTimelineView(props: FactoryTimelineViewProps) {
                       onPointerLeave={handleRowPointerLeave}
                       onFocusRow={handleRowFocus}
                       onBlurRow={handleRowBlur}
+                      onChipHover={handleChipHover}
                     />
                   );
                 }) : null}
@@ -450,28 +462,31 @@ const ActiveAgentsStrip = memo(function ActiveAgentsStrip(props: {
               : `${agent.role} on ${hostName}`;
             return (
               <li key={agent.key} className="factory-timeline__agent-item">
-                <button
-                  type="button"
+                {/* The open button covers the title band; the PR chip is a sibling control. */}
+                <div
                   className="factory-timeline__agent-card"
                   title={tooltipTitle}
-                  onClick={() => onActivate(agent)}
+                  onClick={(event) => {
+                    if (!isFactoryCardControlClick(event)) onActivate(agent);
+                  }}
                 >
                   <FactoryScanner remote={agent.remote} label={scannerLabel} />
-                  <span className="factory-timeline__agent-title">{agent.title}</span>{" "}
+                  <button type="button" className="factory-timeline__agent-open" onClick={() => onActivate(agent)}>
+                    <span className="factory-timeline__agent-title">{agent.title}</span>
+                  </button>{" "}
+                  {agent.prNumber !== undefined ? (
+                    <FactoryPrChip url={agent.prUrl} number={agent.prNumber} />
+                  ) : null}
                   <span className="factory-timeline__agent-meta">
                     <FactoryHostBadge
                       instanceId={agent.instanceId}
                       instanceLabel={agent.instanceLabel}
                       peerStatus={agent.peerStatus}
                     />{" "}
-                    {agent.prNumber !== undefined ? (
-                      <code className="factory-timeline__pr-code">#{agent.prNumber}</code>
-                    ) : (
-                      <span>{agent.role}</span>
-                    )}{" "}
+                    <span>{agent.role}</span>{" "}
                     <span className="factory-timeline__mono">{agent.elapsedLabel}</span>
                   </span>
-                </button>
+                </div>
               </li>
             );
           })}
@@ -569,6 +584,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
   onPointerLeave: (rowKey: string) => void;
   onFocusRow: (item: FactoryTimelineRow, target: HTMLElement) => void;
   onBlurRow: (rowKey: string) => void;
+  onChipHover: (item: FactoryTimelineRow, target: HTMLElement, hovered: boolean) => void;
 }) {
   const {
     item,
@@ -580,39 +596,63 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
     onPointerLeave,
     onFocusRow,
     onBlurRow,
+    onChipHover,
   } = props;
+  const rowRef = useRef<HTMLDivElement>(null);
   const prNumber = item.row.pr?.number ?? item.row.run?.prNumber;
+  const prUrl = item.row.pr?.url ?? item.row.run?.prUrl;
   const trailingMeta = item.runningChecksCount > 0
     ? `${item.runningChecksCount} running`
     : (item.issueKey ?? "");
 
+  // The select button covers the title band only: the PR chip in the meta
+  // line is its own control (a button inside a button is invalid and
+  // unoperable), and other clicks on the 58px row select it. The row, not the
+  // button, carries the hover card, so it shows anywhere on the row and yields
+  // to the PR card while the pointer rests on the chip.
   return (
-    <button
-      type="button"
+    <div
+      ref={rowRef}
       className="factory-timeline__row"
-      data-row-key={item.row.key}
-      data-pr-number={prNumber}
       data-hover={hovered ? "true" : undefined}
-      aria-expanded={selected}
-      aria-controls={selected ? "factory-drawer" : undefined}
-      aria-current={selected ? "true" : undefined}
-      aria-describedby={tooltipId}
-      onClick={() => onSelect(item.row)}
+      data-current={selected ? "true" : undefined}
+      onClick={(event) => {
+        if (!isFactoryCardControlClick(event)) onSelect(item.row);
+      }}
       onMouseEnter={(event) => onPointerEnter(item, event.currentTarget)}
       onMouseLeave={() => onPointerLeave(item.row.key)}
-      onFocus={(event) => onFocusRow(item, event.currentTarget)}
-      onBlur={() => onBlurRow(item.row.key)}
     >
       <PullRequestIcon size={14} className="factory-timeline__row-icon" />
-      <span className="factory-timeline__row-title" title={item.row.title}>
-        {item.row.title}
-      </span>{" "}
+      <button
+        type="button"
+        className="factory-timeline__row-open"
+        data-row-key={item.row.key}
+        data-pr-number={prNumber}
+        aria-expanded={selected}
+        aria-controls={selected ? "factory-drawer" : undefined}
+        aria-current={selected ? "true" : undefined}
+        aria-describedby={tooltipId}
+        onClick={() => onSelect(item.row)}
+        onFocus={() => onFocusRow(item, rowRef.current!)}
+        onBlur={() => onBlurRow(item.row.key)}
+      >
+        <span className="factory-timeline__row-title" title={item.row.title}>
+          {item.row.title}
+        </span>
+      </button>{" "}
       <span className="factory-timeline__row-status" data-tone={item.statusTone}>
         {item.statusLabel}
       </span>{" "}
       <span className="factory-timeline__row-meta">
         {prNumber !== undefined ? (
-          <code className="factory-timeline__pr-code">#{prNumber}</code>
+          <FactoryPrChip
+            url={prUrl}
+            number={prNumber}
+            fallback={item.row.pr ? factoryPrSummary(item.row.pr, item.row.evidence) : undefined}
+            onHoverChange={(chipHovered) => {
+              if (rowRef.current) onChipHover(item, rowRef.current, chipHovered);
+            }}
+          />
         ) : (
           <span>{item.row.branch ? "Branch" : "Run"}</span>
         )}{" "}
@@ -626,7 +666,7 @@ const TimelineRowLeft = memo(function TimelineRowLeft(props: {
           <>{" "}<span className="factory-timeline__row-meta-end">{trailingMeta}</span></>
         ) : null}
       </span>
-    </button>
+    </div>
   );
 });
 

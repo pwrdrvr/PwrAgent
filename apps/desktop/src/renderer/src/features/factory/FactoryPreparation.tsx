@@ -1,8 +1,10 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { canonicalRepositoryKeyFromPrUrl } from "@pwragent/shared/factory-federation";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { Select } from "../../components/Select";
+import { NewThreadIcon, ServerIcon, ThreadIcon } from "../../icons";
 import { factoryCardStatus, type FactoryCardTone, type FactoryRow } from "./factory-board";
 import type { factoryTaskStarter } from "./factory-start-task";
 import {
@@ -10,7 +12,12 @@ import {
   type FactoryHandoffDelivery,
   type FactoryPrHandoffInput,
 } from "./factory-handoffs";
+import { factoryPrSummary } from "./factory-pr-summary";
+import { FactoryEffectLine } from "./FactoryDispatchAction";
+import { FactoryPrChip } from "./FactoryPrChip";
 import {
+  FACTORY_NEW_THREAD_TARGET_LABEL,
+  factoryBatchDispatchCopy,
   factoryThreadTargetUrl,
   formatFactoryError,
   formatFactoryThreadTargetLabel,
@@ -18,6 +25,7 @@ import {
   parseFactoryThreadTarget,
   prepareForFinalMerge,
   preparationMessage,
+  type FactoryDispatchTarget,
   type FactoryThreadTarget,
   type SubmitPreparation,
 } from "./prepare-for-merge";
@@ -49,6 +57,8 @@ export interface PreparationItem {
   revisionKey?: string;
   projectKey?: string;
   pr: { number: number; url: string; title: string };
+  /** The PR's status for its chip, when the caller has it. */
+  prSummary?: PrSummary;
   target?: FactoryThreadTarget;
   threadOptions?: PreparationThreadOption[];
   hostLabel?: string;
@@ -136,10 +146,10 @@ export function boardPreparationItems(rows: FactoryRow[], canStart: boolean, pro
       : undefined;
     const ownerSummary = targetThread ?? singleThread ?? threads[0];
     const targetLabel = createThread
-      ? "New worktree"
+      ? FACTORY_NEW_THREAD_TARGET_LABEL
       : ownerSummary
         ? formatFactoryThreadTargetLabel(ownerSummary)
-        : defaultOption?.hostLabel ? `Existing thread · ${defaultOption.hostLabel}` : "Existing thread";
+        : `Messages its thread · ${defaultOption?.hostLabel ?? "this machine"}`;
     const hostLabel = ownerSummary
       ? (ownerSummary.instanceLabel ?? ownerSummary.instanceId)
       : defaultOption?.hostLabel;
@@ -149,6 +159,7 @@ export function boardPreparationItems(rows: FactoryRow[], canStart: boolean, pro
       key: prKey,
       revisionKey: JSON.stringify([prKey, pr.revision?.headOid]),
       pr,
+      prSummary: factoryPrSummary(pr, row.evidence),
       target,
       ...(hasPicker ? { threadOptions: onlineOptions } : {}),
       ...(hostLabel ? { hostLabel } : {}),
@@ -164,6 +175,18 @@ export function boardPreparationItems(rows: FactoryRow[], canStart: boolean, pro
   });
 }
 
+/** Where preparing this item sends it, for the batch effect line. */
+function dispatchTargetOf(item: {
+  createThread?: boolean;
+  entry?: Entry;
+  resolvedTarget?: FactoryThreadTarget;
+  resolvedHostLabel?: string;
+}): FactoryDispatchTarget {
+  if (item.createThread && !item.entry?.createdTarget) return { kind: "new_thread" };
+  const remote = item.resolvedTarget?.federationTarget?.scope === "remote";
+  return { kind: "thread", ...(remote && item.resolvedHostLabel ? { hostLabel: item.resolvedHostLabel } : {}) };
+}
+
 export function FactoryPreparation(props: {
   items: PreparationItem[];
   submit: SubmitPreparation;
@@ -177,6 +200,7 @@ export function FactoryPreparation(props: {
     ? Object.fromEntries(props.items.filter((item) => !item.reason).map(({ key }) => [key, { selected: true }]))
     : {});
   const sending = useRef(false);
+  const rowIdPrefix = useId();
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number }>();
   const [outcome, setOutcome] = useState<BatchOutcome>();
@@ -201,6 +225,8 @@ export function FactoryPreparation(props: {
   const failedSelected = selected.filter((item) => Boolean(item.entry?.error));
   const allDefaultSelected = defaultBatch.length > 0 && defaultBatch.every((item) => Boolean(item.entry?.selected));
   const allEligibleSelected = eligible.length > 0 && selected.length === eligible.length;
+  const batchCopy = factoryBatchDispatchCopy(selected.map(dispatchTargetOf));
+  const batchEffectsId = useId();
 
   function update(key: string, patch: Entry) {
     setEntries((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }));
@@ -331,7 +357,7 @@ export function FactoryPreparation(props: {
   return (
     <section className="factory-preparation" aria-label="Prepare pull requests">
       <p className="factory-preparation-intro">
-        Select pull requests to prepare for your final merge decision. Each agent addresses your feedback, runs checks, obtains independent review, and assesses risk — then raises a card in Project to-dos without merging.
+        Each selected pull request goes to an agent: its own thread when it has one, otherwise a new thread in a new worktree on this machine. The agent may commit and push fixes to the PR branch, runs checks and an independent review, then raises a merge to-do in Project to-dos. Nothing merges until you merge it.
       </p>
       {outcome ? (
         <div
@@ -399,11 +425,12 @@ export function FactoryPreparation(props: {
             className="button button--primary"
             type="button"
             disabled={!selected.length}
+            aria-describedby={batchEffectsId}
             onClick={() => void dispatch()}
           >
             {busy
               ? progress ? `Sending ${progress.done} of ${progress.total}…` : "Sending…"
-              : `Prepare ${selected.length} for final merge`}
+              : selected.length ? batchCopy.label : "Make merge-ready"}
           </button>
           {skippedDefault.length > 0 && recommended.length > 0 ? (
             <span className="factory-context factory-preparation-hint">
@@ -411,9 +438,10 @@ export function FactoryPreparation(props: {
             </span>
           ) : null}
         </div>
+        <FactoryEffectLine id={batchEffectsId} effects={batchCopy.effects} />
         <div className="factory-preparation-list">
           {items.map(({
-            key, reason, pr, entry, createThread, accepted, status, statusLabel, statusTone,
+            key, reason, pr, prSummary, entry, createThread, accepted, status, statusLabel, statusTone,
             threadOptions, resolvedThreadRef, resolvedHostLabel, targetLabel,
           }) => {
             const checked = Boolean(entry?.selected && !accepted);
@@ -429,16 +457,19 @@ export function FactoryPreparation(props: {
               >
                 <div className="factory-preparation-row">
                   <div className="factory-preparation-pr">
-                    <label className="factory-preparation-label">
+                    {/* The chip sits beside the label, not in it: a click on it opens the PR and never toggles the checkbox. */}
+                    <div className="factory-preparation-label">
                       <input
+                        id={`${rowIdPrefix}-${key}`}
                         type="checkbox"
+                        aria-label={`#${pr.number} ${pr.title}`}
                         checked={checked}
                         disabled={Boolean(reason || accepted)}
                         onChange={(event) => update(key, { selected: event.target.checked, error: undefined })}
                       />
-                      <span className="factory-preparation-num">#{pr.number}</span>
-                      <span className="factory-preparation-title">{pr.title}</span>
-                    </label>
+                      <FactoryPrChip url={pr.url} number={pr.number} title={pr.title} fallback={prSummary} />
+                      <label className="factory-preparation-title" htmlFor={`${rowIdPrefix}-${key}`}>{pr.title}</label>
+                    </div>
                     <div className="factory-preparation-meta">
                       {statusLabel && !reason ? (
                         <span className="factory-card-pill" data-tone={statusTone ?? "neutral"}>{statusLabel}</span>
@@ -458,10 +489,14 @@ export function FactoryPreparation(props: {
                         />
                       </div>
                     ) : createThread && !accepted ? (
-                      <span className="factory-preparation-target">New worktree</span>
+                      <span className="factory-preparation-target">
+                        <NewThreadIcon size={12} aria-hidden="true" />
+                        {FACTORY_NEW_THREAD_TARGET_LABEL}
+                      </span>
                     ) : !reason && !accepted ? (
                       <span className="factory-preparation-target">
-                        {targetLabel ?? (resolvedHostLabel ? `Existing thread · ${resolvedHostLabel}` : "Existing thread")}
+                        {resolvedHostLabel ? <ServerIcon size={12} aria-hidden="true" /> : <ThreadIcon size={12} aria-hidden="true" />}
+                        {targetLabel ?? `Messages its thread · ${resolvedHostLabel ?? "this machine"}`}
                       </span>
                     ) : null}
                     {accepted ? (

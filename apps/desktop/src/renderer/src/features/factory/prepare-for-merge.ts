@@ -42,14 +42,21 @@ export function isFactoryThreadOffline(thread: Pick<FactoryLinkedThreadSummary, 
   return Boolean(thread.instanceId && thread.peerStatus && thread.peerStatus !== "connected");
 }
 
+/**
+ * Where preparing a PR sends it, said as the action: the thread that owns it
+ * and the machine it runs on, with `running` when the message will queue
+ * behind a live turn.
+ */
 export function formatFactoryThreadTargetLabel(
   thread: Pick<FactoryLinkedThreadSummary, "running" | "instanceId" | "instanceLabel" | "peerStatus">,
 ): string {
   const host = thread.instanceLabel ?? thread.instanceId;
-  if (!host) return thread.running ? "Running locally" : "Existing thread";
-  if (isFactoryThreadOffline(thread)) return `Offline · ${host}`;
-  return thread.running ? `Running on ${host}` : `Existing thread · ${host}`;
+  if (host && isFactoryThreadOffline(thread)) return `Offline · ${host}`;
+  return `Messages its thread · ${host ?? "this machine"}${thread.running ? " · running" : ""}`;
 }
+
+/** The label for a PR Factory prepares in a new thread. */
+export const FACTORY_NEW_THREAD_TARGET_LABEL = "New thread · new worktree";
 
 export function attachedPrProjectKey(thread: NavigationThreadSummary, pr: PrSummary): string | undefined {
   const projectKey = thread.homeProject?.directoryKey ?? thread.checkoutProject?.key;
@@ -82,6 +89,103 @@ export function assessmentMessage(prUrl: string) {
     "Check the latest head and target. Reuse an independent managed review if it covers this revision, or obtain a new one. Inspect post-review CI and compare the evidence to the intended outcome.",
     "Run decisions_invoke with definition.preset=factory_pr_review_v1 on that evidence; if no Decisions provider is configured or reachable, do not retry other providers or block on provider setup — note it and give your own concise risk assessment. Report the reviewed commit, findings, required checks, regression risk and missing proof in this thread. Raise one project to-do with a stable key only if there is a specific decision or follow-up for me.",
   ].join("\n\n");
+}
+
+/** The two agent actions Factory can send for a pull request. */
+export type FactoryDispatchAction = "prepare" | "assess";
+
+/**
+ * Where a Factory action goes: a thread that already owns the PR (on this
+ * machine, or on a Federation peer named by `hostLabel`), or a new thread
+ * Factory starts in a new worktree on this machine. `self` is the thread the
+ * operator is looking at (its PR hover card).
+ */
+export type FactoryDispatchTarget =
+  | { kind: "thread"; hostLabel?: string; self?: boolean }
+  | { kind: "new_thread" };
+
+export type FactoryDispatchEffectKind = "target" | "writes" | "read_only" | "outcome" | "never_merges";
+export type FactoryDispatchEffectIcon = "thread" | "peer" | "new_thread" | "edits" | "read_only" | "todo" | "review" | "ban";
+export type FactoryDispatchEffect = { kind: FactoryDispatchEffectKind; icon: FactoryDispatchEffectIcon; text: string };
+export type FactoryDispatchCopy = { label: string; effects: FactoryDispatchEffect[] };
+
+const NEVER_MERGES: FactoryDispatchEffect = { kind: "never_merges", icon: "ban", text: "Never merges" };
+
+function dispatchTargetEffect(target: FactoryDispatchTarget): FactoryDispatchEffect {
+  if (target.kind === "new_thread") {
+    return { kind: "target", icon: "new_thread", text: "Starts a new thread · new worktree · this machine" };
+  }
+  return {
+    kind: "target",
+    icon: target.hostLabel ? "peer" : "thread",
+    text: `${target.self ? "Messages this thread" : "Messages its thread"} · ${target.hostLabel ?? "this machine"}`,
+  };
+}
+
+/**
+ * The button label and effect line for one action. The effects restate what
+ * `preparationMessage` and `assessmentMessage` tell the agent — where the
+ * message goes, whether the agent may push, what it leaves behind — and that
+ * neither ever merges. Tests hold the two in step.
+ */
+export function factoryDispatchCopy(action: FactoryDispatchAction, target: FactoryDispatchTarget): FactoryDispatchCopy {
+  const where = target.kind === "new_thread"
+    ? "in new thread"
+    : target.self ? "in this thread" : target.hostLabel ? `on ${target.hostLabel}` : "in thread";
+  if (action === "prepare") {
+    return {
+      label: `Make merge-ready ${where}`,
+      effects: [
+        dispatchTargetEffect(target),
+        { kind: "writes", icon: "edits", text: "May commit & push to the PR branch" },
+        { kind: "outcome", icon: "todo", text: "Raises a merge to-do" },
+        NEVER_MERGES,
+      ],
+    };
+  }
+  return {
+    label: `Read-only review ${where}`,
+    effects: [
+      dispatchTargetEffect(target),
+      { kind: "read_only", icon: "read_only", text: "Read-only · no commits" },
+      { kind: "outcome", icon: "review", text: "Reports risk in the thread" },
+      NEVER_MERGES,
+    ],
+  };
+}
+
+/**
+ * Reading a PR's checks and landing risk from Factory evidence, on this
+ * machine. No agent runs and nothing changes.
+ */
+export const FACTORY_INSPECT_COPY: FactoryDispatchCopy = {
+  label: "Read checks & risk here",
+  effects: [
+    { kind: "read_only", icon: "read_only", text: "No agent · reads Factory evidence" },
+    { kind: "never_merges", icon: "ban", text: "Changes nothing" },
+  ],
+};
+
+/** The label and effect line for preparing several PRs at once. */
+export function factoryBatchDispatchCopy(targets: readonly FactoryDispatchTarget[]): FactoryDispatchCopy {
+  const existing = targets.filter((target) => target.kind === "thread");
+  const remote = existing.filter((target) => target.kind === "thread" && target.hostLabel).length;
+  const created = targets.length - existing.length;
+  const where = [
+    existing.length > 0
+      ? `${existing.length} existing ${existing.length === 1 ? "thread" : "threads"}${remote > 0 ? ` (${remote} on ${remote === 1 ? "a peer" : "peers"})` : ""}`
+      : "",
+    created > 0 ? `${created} new ${created === 1 ? "thread · new worktree" : "threads · new worktrees"}` : "",
+  ].filter(Boolean).join(" · ");
+  return {
+    label: `Make ${targets.length} merge-ready`,
+    effects: [
+      ...(where ? [{ kind: "target" as const, icon: created > 0 && existing.length === 0 ? "new_thread" as const : "thread" as const, text: where }] : []),
+      { kind: "writes", icon: "edits", text: "May commit & push to PR branches" },
+      { kind: "outcome", icon: "todo", text: "Raises merge to-dos" },
+      NEVER_MERGES,
+    ],
+  };
 }
 
 export function formatFactoryError(cause: unknown, fallback: string): string {

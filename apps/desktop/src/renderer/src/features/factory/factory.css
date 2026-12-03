@@ -349,18 +349,47 @@
   background: var(--bg-panel-hover);
 }
 
-.factory-row[aria-expanded="true"] {
+.factory-row[data-selected] {
   border-inline-start-color: var(--accent);
   background: var(--bg-row-active);
 }
 
-.factory-row:focus-visible {
+/* The select button covers the title only; the ring goes on the row. */
+.factory-row:has(.factory-row__open:focus-visible) {
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.factory-row__open {
+  display: block;
+  width: 100%;
+  /* A 24px hit band (WCAG 2.5.8) that does not move the title. */
+  min-height: 24px;
+  margin: -3px 0;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-row__open:focus-visible {
+  outline: none;
+}
+
+.factory-row-text .factory-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 
 .factory-row-text {
   display: grid;
-  gap: 3px;
+  /* Room between the title band's 24px hit area and the PR chip below it. */
+  gap: 6px;
   overflow-wrap: anywhere;
 }
 
@@ -1246,7 +1275,8 @@
   top: var(--factory-rail-switcher, 0px);
 }
 
-.factory-kanban-grid[data-layout="rail"] .factory-card {
+.factory-kanban-grid[data-layout="rail"] .factory-card,
+.factory-kanban-grid[data-layout="rail"] .factory-card__open {
   scroll-margin-block: calc(var(--factory-rail-switcher, 0px) + var(--factory-rail-header, 0px) + 8px) 8px;
 }
 
@@ -1333,20 +1363,48 @@
   cursor: pointer;
 }
 
-.factory-card:hover:not([aria-expanded="true"]) {
+.factory-card:hover:not([data-selected]) {
   border-color: var(--border-strong);
   background: var(--surface-overlay-hover);
 }
 
-.factory-card[aria-expanded="true"] {
+.factory-card[data-selected] {
   border-color: var(--accent-border);
   background: var(--bg-row-active);
   box-shadow: inset 2px 0 0 0 var(--accent);
 }
 
-.factory-card:focus-visible {
+/* The select button covers the title band only (the PR chip below it is its
+   own control), so its focus ring is drawn on the whole card. */
+.factory-card:has(> .factory-card__open:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.factory-card__open {
+  display: block;
+  width: 100%;
+  /* A 24px hit band (WCAG 2.5.8) that does not move the title. */
+  min-height: 24px;
+  margin: -3px 0;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-card__open:focus-visible {
+  outline: none;
+}
+
+.factory-card-details {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
 }
 
 .factory-card-title {
@@ -2056,7 +2114,6 @@
 }
 
 .factory-drawer-receipt {
-  margin-top: 8px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2749,6 +2806,16 @@
   flex-wrap: wrap;
 }
 
+/* Evidence reads (Refresh, Compare) sit below the agent actions, smaller,
+   so the card's buttons read in order of consequence. */
+.factory-decision__evidence-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .factory-seats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
@@ -2863,6 +2930,13 @@
 
 .factory-fold[open] > summary svg {
   transform: rotate(90deg);
+}
+
+/* The feedback fold inside the decision card rides on the action above it,
+   so it drops the section divider a standalone fold carries. */
+.factory-fold--inline {
+  border-top: 0;
+  padding-top: 0;
 }
 
 .factory-fold__body {
@@ -3436,20 +3510,40 @@
   min-width: 0;
 }
 
-.factory-dl-issue:hover:not([aria-pressed="true"]) {
+.factory-dl-issue:hover:not([data-selected]) {
   border-color: var(--border-strong);
   background: var(--surface-overlay-hover);
 }
 
-.factory-dl-issue[aria-pressed="true"] {
+.factory-dl-issue[data-selected] {
   border-color: var(--accent-border);
   background: var(--bg-row-active);
   box-shadow: inset 2px 0 0 0 var(--accent);
 }
 
-.factory-dl-issue:focus-visible {
+/* The select button covers the title only; the ring goes on the card. */
+.factory-dl-issue:has(> .factory-dl-issue__open:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+.factory-dl-issue__open {
+  display: block;
+  min-width: 0;
+  /* A 24px hit band (WCAG 2.5.8) that does not move the title. */
+  min-height: 24px;
+  margin: -3px 0;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-dl-issue__open:focus-visible {
+  outline: none;
 }
 
 .factory-dl-issue__id {
@@ -4509,11 +4603,12 @@
 
 .factory-timeline__agent-card {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 1px 8px;
+  /* Scanner, title, PR chip; the meta line spans under title and chip. */
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 1px 6px;
   align-items: center;
   width: 232px;
-  height: 40px;
+  height: 44px;
   padding: 4px 9px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -4529,9 +4624,44 @@
   background: var(--surface-overlay-hover);
 }
 
-.factory-timeline__agent-card:focus-visible {
+.factory-timeline__agent-card:has(> .factory-timeline__agent-open:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+.factory-timeline__agent-open {
+  display: block;
+  min-width: 0;
+  /* A 24px hit band (WCAG 2.5.8) that does not move the title. */
+  min-height: 24px;
+  margin: -3px 0;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-timeline__agent-open:focus-visible {
+  outline: none;
+}
+
+.factory-timeline__agent-open .factory-timeline__agent-title {
+  display: block;
+}
+
+/* The 44px card holds a title line and a meta line, so the PR chip on the
+   title line is drawn 18px tall; everything else about it is the shared
+   chip. Its 24px spacing circle stays inside the card's padding and the meta
+   text below, which holds no target. */
+.factory-timeline__agent-card .factory-pr-chip .pr-chip {
+  height: 18px;
+}
+
+.factory-timeline__agent-meta {
+  grid-column: 2 / -1;
 }
 
 .factory-timeline__agent-card .factory-scanner {
@@ -4553,7 +4683,8 @@
   gap: 6px;
   font-size: 11px;
   color: var(--text-muted);
-  overflow: hidden;
+  overflow: clip;
+  overflow-clip-margin: 4px;
   white-space: nowrap;
   min-width: 0;
 }
@@ -4921,7 +5052,8 @@
 .factory-timeline__row {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;
-  gap: 1px 8px;
+  /* Room between the title band's 24px hit area and the meta line's PR chip. */
+  gap: 5px 8px;
   align-items: center;
   width: 100%;
   height: 58px;
@@ -4935,13 +5067,13 @@
   cursor: pointer;
 }
 
-.factory-timeline__row:hover:not([aria-current="true"]),
-.factory-timeline__row[data-hover="true"]:not([aria-current="true"]),
+.factory-timeline__row:hover:not([data-current]),
+.factory-timeline__row[data-hover="true"]:not([data-current]),
 .factory-timeline__lane[data-hover="true"]:not([aria-current="true"]) {
   background: var(--surface-overlay-hover);
 }
 
-.factory-timeline__row[aria-current="true"] {
+.factory-timeline__row[data-current] {
   background: var(--bg-row-active);
   box-shadow: inset 2px 0 0 0 var(--accent);
 }
@@ -4950,9 +5082,33 @@
   background: var(--bg-row-active);
 }
 
-.factory-timeline__row:focus-visible {
+/* The select button covers the title band only; the ring goes on the row. */
+.factory-timeline__row:has(> .factory-timeline__row-open:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
+}
+
+.factory-timeline__row-open {
+  display: block;
+  min-width: 0;
+  /* A 24px hit band (WCAG 2.5.8) that does not move the title. */
+  min-height: 24px;
+  margin: -3px 0;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.factory-timeline__row-open:focus-visible {
+  outline: none;
+}
+
+.factory-timeline__row-open .factory-timeline__row-title {
+  display: block;
 }
 
 .factory-timeline__row-icon {
@@ -5007,7 +5163,9 @@
   font-size: 11px;
   color: var(--text-muted);
   min-width: 0;
-  overflow: hidden;
+  /* Clips the nowrap line but leaves room for the PR chip's focus ring. */
+  overflow: clip;
+  overflow-clip-margin: 4px;
   white-space: nowrap;
 }
 

@@ -134,7 +134,7 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
       federationTarget: { scope: "remote", instanceId: "peer-b" },
     });
     expect(item!.hostLabel).toBe("Host B");
-    expect(item!.targetLabel).toBe("Existing thread · Host B");
+    expect(item!.targetLabel).toBe("Messages its thread · Host B");
   });
 
   // Pinned counterexample: a reconnected peer with 0 open to-dos must clear stale cards and
@@ -276,9 +276,9 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
   });
 
   // Pinned counterexample (Bug 3): adding a second offline thread in sidebarPreparationItems
-  // must NOT overwrite an online active thread's "Running on <host>" label, and preferring an online
+  // must NOT overwrite an online active thread's running "<host>" target label, and preferring an online
   // thread over an earlier offline thread must update projectKey to the online thread's project.
-  it("pinned: sidebarPreparationItems preserves Running on <host> across offline siblings and adopts online thread projectKey", () => {
+  it("pinned: sidebarPreparationItems keeps the running online host target across offline siblings and adopts online thread projectKey", () => {
     const pr = {
       provider: "github.com",
       org: "northwind",
@@ -329,7 +329,7 @@ describe("Factory Federation multi-scenario MBT & 2D scaling audit", () => {
 
     const activePlusOffline = sidebarPreparationItems([runningRemote, offlineRemote]);
     expect(activePlusOffline).toHaveLength(1);
-    expect(activePlusOffline[0]!.targetLabel).toBe("Running on Mac Studio");
+    expect(activePlusOffline[0]!.targetLabel).toBe("Messages its thread · Mac Studio · running");
 
     const offlineThenLocal = sidebarPreparationItems([offlineRemote, idleLocal]);
     expect(offlineThenLocal).toHaveLength(1);

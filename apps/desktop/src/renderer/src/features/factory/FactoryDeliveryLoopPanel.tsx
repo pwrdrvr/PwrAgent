@@ -22,6 +22,8 @@ import {
   UserIcon,
 } from "../../icons";
 import { useSettingsDraft } from "../settings/useSettingsDraft";
+import { deliveryLoopPrSummary } from "./factory-pr-summary";
+import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
 
 interface CapDescriptor {
   key: keyof Pick<
@@ -216,18 +218,36 @@ function DeliveryLoopIssueCard(props: {
   const disarmed = Boolean(issue.autoMergeDisarmed || planned?.disarmAutoMerge);
   const escalated = issue.state === "requires_human";
 
+  // The select button covers the title; the PR chip above it is its own
+  // control, and other clicks on the card select it.
   return (
-    <button
-      type="button"
+    <div
       className="factory-dl-issue"
-      aria-pressed={props.selected}
-      onClick={() => props.onSelect(issue.id)}
+      data-selected={props.selected || undefined}
+      onClick={(event) => {
+        if (!isFactoryCardControlClick(event)) props.onSelect(issue.id);
+      }}
     >
       <span className="factory-dl-issue__id">
         <span>{issue.key}</span>
-        {issue.pr ? <span>· #{issue.pr.number}</span> : null}
+        {issue.pr ? (
+          <FactoryPrChip
+            url={issue.pr.url}
+            number={issue.pr.number}
+            title={issue.pr.title}
+            fallback={deliveryLoopPrSummary(issue.pr)}
+          />
+        ) : null}
       </span>
-      <span className="factory-dl-issue__title">{issue.title}</span>
+      <button
+        type="button"
+        className="factory-dl-issue__open"
+        aria-pressed={props.selected}
+        aria-label={`${issue.key} ${issue.title}`}
+        onClick={() => props.onSelect(issue.id)}
+      >
+        <span className="factory-dl-issue__title">{issue.title}</span>
+      </button>
       {preflight || openBlockers.length > 0 || disarmed || escalated || planned?.cycleDetected ? (
         <span className="factory-dl-issue__chips">
           {preflight ? (
@@ -265,7 +285,7 @@ function DeliveryLoopIssueCard(props: {
       <span className="factory-dl-issue__next">
         {formatIssueNextLine(issue, planned, props.dryRun)}
       </span>
-    </button>
+    </div>
   );
 }
 

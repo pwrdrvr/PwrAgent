@@ -1,0 +1,80 @@
+/* Factory agent actions and PR chips, shared by the Factory window, the
+   thread menu's preparation dialog, and a thread's PR hover card. Imported by
+   `FactoryDispatchAction.tsx` and `FactoryPrChip.tsx`, so it loads wherever
+   they render, not only in the Factory window. Tokens only. */
+
+/* An agent action: the button, then its effect line right below it. */
+.factory-dispatch {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.factory-dispatch-list {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* What an action does, in one always-visible line: where it goes, whether
+   the agent may push, what it leaves behind, and that it never merges. */
+.factory-effects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 10px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.factory-effects__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The two facts an operator checks before clicking read one step louder. */
+.factory-effects__item[data-kind="writes"],
+.factory-effects__item[data-kind="read_only"],
+.factory-effects__item[data-kind="never_merges"] {
+  color: var(--text-secondary);
+}
+
+.factory-effects__icon {
+  display: inline-flex;
+  flex: none;
+}
+
+/* Screen readers hear the facts as separate clauses. */
+.factory-effects__sep {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The shared PR chip on a Factory surface. The wrapper only places it; the
+   chip's own rules (app.css `.pr-chip`) draw it. */
+.factory-pr-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.factory-pr-ref {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
