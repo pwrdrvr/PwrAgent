@@ -291,14 +291,19 @@ export function useLocalDecisionServerListing(
     setListing(undefined);
     if (!list || key === undefined) return;
     let current = true;
+    // A read the screen announced is at least as new as this probe, so a
+    // probe that answers later must not replace it.
+    let heard = false;
     void list({ provider: "local" })
       .catch((): DecisionModelListing => ({ ok: false, detail: "PwrAgent could not ask for the model list." }))
       .then((next) => {
-        if (current) setListing(next);
+        if (current && !heard) setListing(next);
       });
     const onRead = (event: Event) => {
       const next = (event as CustomEvent<DecisionModelListing>).detail;
-      if (next) setListing(next);
+      if (!next) return;
+      heard = true;
+      setListing(next);
     };
     window.addEventListener(DECISION_LOCAL_LISTING_EVENT, onRead);
     return () => {

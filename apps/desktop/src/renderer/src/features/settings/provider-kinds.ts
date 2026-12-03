@@ -103,13 +103,19 @@ function navState(
 /**
  * The local decision model is green only once a server answered at its
  * address, as a harness is green only once it is installed. Valid settings
- * say nothing about whether anything is running there.
+ * say nothing about whether anything is running there. A server that lists
+ * models but not the chosen one is flagged, as the Model field flags it.
  */
 function localServerNav(
   listing: DecisionModelListing | undefined,
+  model: string,
 ): ModelServiceEntry["nav"] {
   if (!listing) return {};
-  if (listing.ok) return { dot: "ok" };
+  if (listing.ok) {
+    return listing.models.length > 0 && !listing.models.some((listed) => listed.id === model)
+      ? { dot: "bad", chip: "no model" }
+      : { dot: "ok" };
+  }
   return listing.unreachable
     ? { dot: "off", chip: "offline" }
     : { dot: "bad", chip: "error" };
@@ -135,7 +141,7 @@ export function modelServiceEntries(
       kind: DECISION_PROVIDER_KIND[provider],
       keyReady,
       nav: !decision.enabled[provider] ? OFF_NAV
-        : provider === "local" && settingsNav.dot === "ok" ? localServerNav(localDecisionListing)
+        : provider === "local" && settingsNav.dot === "ok" ? localServerNav(localDecisionListing, decision.localModel)
           : settingsNav,
       decisionProvider: provider,
     };
