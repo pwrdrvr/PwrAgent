@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { projectNavigationLaunchpadProviderSettings, hasAgentDraftMcpSelection, parseRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
 import { SCRATCH_WORKSPACE_LABEL } from "@pwragent/shared/directory-navigation";
@@ -176,7 +177,7 @@ export async function resetLaunchpadAfterMaterialize(params: {
     if (current?.registeredAt !== undefined) return {
       ...current,
       prompt: "",
-      draftEditId: undefined,
+      draftEditId: randomUUID(),
       pendingModelPreference: undefined,
       imageAttachments: [],
       fileAttachments: [],
@@ -218,6 +219,7 @@ export async function resetLaunchpadAfterMaterialize(params: {
       createdAt: now,
       updatedAt: now,
       hiddenFromDirectoryList: hiddenAtRelease,
+      draftEditId: randomUUID(),
     };
   });
   const initial = await reset();
@@ -233,16 +235,16 @@ export async function restoreReleasedLaunchpad(
 ): Promise<void> {
   if (!release.consumed) return;
   await store.mutateDirectoryLaunchpad(submitted.directoryKey, (current) => {
-    if (current && release.released) {
-      const changedAt = current.updatedAt !== release.released.updatedAt && current.updatedAt !== current.registeredAt;
-      if (changedAt || !sameDraftContents(current, release.released)) return current;
-    } else if (current) {
-      // A registration can create an empty row while startup is pending.
-      // Any other replacement, including an Agent-only draft, owns the composer.
-      if (current.draftEditId || current.registeredAt === undefined
-        || current.createdAt !== current.registeredAt || current.updatedAt !== current.registeredAt
-        || !isEmptyDirectoryLaunchpadDraft(current) || current.fileAttachments?.length
-        || current.editorDocument || current.agent || current.agentPresetId) return current;
+    if (current) {
+      // An ensure may refresh defaults on the released row or create a fresh
+      // registration after removal. Only an owner edit takes the composer.
+      const sameRelease = release.released?.draftEditId !== undefined
+        && current.draftEditId === release.released.draftEditId
+        && current.settingsTouchedAt === release.released.settingsTouchedAt;
+      const registrationOnly = !current.draftEditId && current.registeredAt !== undefined
+        && current.createdAt === current.registeredAt && current.settingsTouchedAt === undefined;
+      if ((!sameRelease && !registrationOnly) || current.prompt || current.imageAttachments?.length
+        || current.fileAttachments?.length || current.editorDocument || current.agent || current.agentPresetId) return current;
     }
     const hiddenFromDirectoryList = current ? current.hiddenFromDirectoryList
       : release.hiddenAtRelease || (release.released?.registeredAt !== undefined ? true : undefined);

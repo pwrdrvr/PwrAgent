@@ -255,6 +255,27 @@ describe("DesktopBackendRegistry", () => {
       overlayStore: ReturnType<typeof createOverlayStoreMock>,
     ) => (await overlayStore.getDirectoryLaunchpad({ directoryKey }))?.prompt ?? "";
 
+    it.each([[false, 1], [true, 1], [true, 2]] as const)("restores the submitted prompt after removal=%s and %i registration requests during failed setup", async (remove, requests) => {
+      const db = StateDb.open(":memory:");
+      const store = new SqliteOverlayStore(db);
+      const { overlayStore, registry } = createRegistry(async () => {
+        if (remove) await store.removeDirectoryRegistration({ directoryKey });
+        for (let i = 0; i < requests; i++) await registry.ensureDirectoryLaunchpad({ ...submitted, registeredAt: 5000 + i });
+        throw new Error("workspace unavailable");
+      });
+      onTestFinished(async () => { await registry.close(); db.close(); });
+      vi.spyOn(overlayStore, "getDirectoryLaunchpad").mockImplementation((request) => store.getDirectoryLaunchpad(request));
+      vi.spyOn(overlayStore, "mutateDirectoryLaunchpad").mockImplementation((...args) => store.mutateDirectoryLaunchpad(...args));
+      const registered = { ...submitted, createdAt: 1, registeredAt: 1000 };
+      await store.upsertDirectoryLaunchpad(registered);
+      await expect(registry.materializeDirectoryLaunchpad({
+        directoryKey, launchpad: registered, releaseLaunchpadOnSubmit: true,
+      })).rejects.toThrow("workspace unavailable");
+      expect(await store.getDirectoryLaunchpad({ directoryKey })).toMatchObject({
+        prompt: submitted.prompt, registeredAt: remove ? 5000 : 1000,
+      });
+    });
+
     it("clears the draft before the workspace is prepared", async () => {
       let promptDuringSetup: string | undefined;
       const { overlayStore, registry } = createRegistry(async (store) => {
