@@ -45,6 +45,18 @@ export interface FactoryDeliveryLoopLinearClient {
     projectId?: string;
     signal: AbortSignal;
   }): Promise<HydratedLinearIssue[]>;
+  /**
+   * Fetches team issues and workflow statuses in a single MCP session so cold
+   * syncs do not open two bridges or run tools/list twice.
+   */
+  fetchTeamSyncData?(input: {
+    teamKey: string;
+    projectId?: string;
+    signal: AbortSignal;
+  }): Promise<{
+    issues: HydratedLinearIssue[];
+    teamStatuses: LinearWorkflowStatus[];
+  }>;
   fetchTeamStatuses?(input: {
     teamKey: string;
     signal: AbortSignal;
@@ -560,6 +572,32 @@ export function createFactoryDeliveryLoopLinearClient(
       });
     },
 
+    async fetchTeamSyncData({ teamKey, projectId, signal }): Promise<{
+      issues: HydratedLinearIssue[];
+      teamStatuses: LinearWorkflowStatus[];
+    }> {
+      return await withLinearSession(signal, async (session, toolNames) => {
+        const listTool = findMatchingTool(toolNames, [
+          "list_issues",
+          "search_issues",
+          "get_issues",
+        ]);
+        if (!listTool) {
+          throw new Error("Connected Linear MCP server does not expose an issue listing tool.");
+        }
+        const args: Record<string, unknown> = {
+          team: teamKey,
+          limit: MAX_LINEAR_ISSUES_PER_TEAM,
+          includeArchived: false,
+          ...(projectId ? { project: projectId } : {}),
+        };
+        const raw = extractMcpToolJson(await session.callTool(listTool, args));
+        const issues = parseLinearIssuesPayload(raw);
+        const teamStatuses = await loadTeamStatuses(session, toolNames, teamKey);
+        return { issues, teamStatuses };
+      });
+    },
+
     async fetchTeamStatuses({ teamKey, signal }): Promise<LinearWorkflowStatus[]> {
       const cached = statusCache.get(teamKey);
       if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
@@ -571,6 +609,18 @@ export function createFactoryDeliveryLoopLinearClient(
     },
 
     async transitionIssueState({ issueId, issueKey, teamKey, previousState, nextState, signal }): Promise<void> {
+      // Short-circuit before opening an MCP session when cached team statuses already
+      // show that previousState and nextState map to the exact same Linear workflow state.
+      if (previousState && teamKey) {
+        const cached = statusCache.get(teamKey);
+        if (cached && now() - cached.fetchedAt < STATUS_CACHE_TTL_MS) {
+          const resolvedPrev = resolveLinearTargetState(previousState, cached.statuses);
+          const resolvedNext = resolveLinearTargetState(nextState, cached.statuses);
+          if ((resolvedPrev.id ?? resolvedPrev.name) === (resolvedNext.id ?? resolvedNext.name)) {
+            return;
+          }
+        }
+      }
       await withLinearSession(signal, async (session, toolNames) => {
         const updateTool = findMatchingTool(toolNames, [
           "save_issue",

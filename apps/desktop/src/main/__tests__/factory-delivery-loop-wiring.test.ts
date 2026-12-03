@@ -829,4 +829,96 @@ describe("factory-delivery-loop live wiring, scheduler, and MBT", () => {
     expect(dispatched).toEqual(["iss-1"]);
     expect(store.listIssues(projectKey)).toHaveLength(0);
   });
+
+  it("keeps PR hydration O(I + P) and avoids redundant Linear MCP sessions on sync and no-op fallback transitions", async () => {
+    const issueCount = 100;
+    const prCount = 60;
+    let headBranchReads = 0;
+    const prs = Array.from({ length: prCount }, (_, idx) => {
+      const branch = `factory/ast-${1000 + idx}`;
+      return {
+        number: idx + 1,
+        url: `https://github.com/acme/aster/pull/${idx + 1}`,
+        title: `PR ${idx + 1}`,
+        state: "open" as const,
+        get headBranch() {
+          headBranchReads += 1;
+          return branch;
+        },
+        headOid: "a".repeat(40),
+        mergeableState: "clean" as const,
+        autoMergeArmed: false,
+        checks: [],
+        reviews: [],
+        reviewThreads: [],
+      };
+    });
+    const linearIssues: HydratedLinearIssue[] = Array.from({ length: issueCount }, (_, idx) => ({
+      id: `iss-${idx}`,
+      key: `AST-${1000 + idx}`,
+      title: `Issue ${idx}`,
+      state: "todo",
+      labels: [],
+      updatedAt: 1_790_000_000_000,
+      blockedBy: [],
+    }));
+    const hydrated = mergeHydratedDeliveryLoopIssues({
+      linearIssues,
+      pullRequests: prs,
+      persistedIssues: [],
+      now: 1_790_000_000_000,
+    });
+    // Linear O(P) branch scan (60 reads) instead of O(I * P) (6,000 reads).
+    expect(headBranchReads).toBeLessThanOrEqual(prCount);
+    expect(hydrated.filter((item) => item.pr !== undefined)).toHaveLength(prCount);
+
+    // Cold sync opens 1 Linear MCP session (issues + team statuses together), and
+    // repeated no-op fallback transitions open 0 sessions once statuses are cached.
+    let sessionsOpened = 0;
+    const linearClient = createFactoryDeliveryLoopLinearClient({
+      listConnections: async () => [makeLinearConnection({ id: "lin-1" })],
+      openSession: async () => {
+        sessionsOpened += 1;
+        return {
+          listToolNames: async () => ["list_issues", "list_issue_statuses", "save_issue"],
+          callTool: async (name: string) => {
+            if (name === "list_issues") return mcpJson({ issues: [] });
+            if (name === "list_issue_statuses") {
+              return mcpJson({ statuses: [{ id: "st-prog", name: "In Progress", type: "started" }] });
+            }
+            return mcpJson({ ok: true });
+          },
+          close: () => undefined,
+        };
+      },
+    });
+    const wiring = createFactoryDeliveryLoopOwnerWiring({
+      linearClient,
+      githubClient: {
+        fetchPullRequests: async () => [],
+        disarmAutoMerge: async () => undefined,
+        armAutoMerge: async () => undefined,
+      },
+      dispatchThread: async () => ({ threadId: "t-1" }),
+    });
+    await wiring.syncProjectIssues({
+      projectKey: "directory:/example/aster",
+      config: { ...defaultFactoryDeliveryLoopConfig("directory:/example/aster"), enrolled: true, linearTeamKey: "AST" },
+      persistedIssues: [],
+      signal: new AbortController().signal,
+    });
+    expect(sessionsOpened).toBe(1);
+
+    for (let i = 0; i < 10; i += 1) {
+      await linearClient.transitionIssueState({
+        issueId: `iss-${i}`,
+        issueKey: `AST-${1000 + i}`,
+        teamKey: "AST",
+        previousState: "in_progress",
+        nextState: "pending_ci",
+        signal: new AbortController().signal,
+      });
+    }
+    expect(sessionsOpened).toBe(1);
+  });
 });

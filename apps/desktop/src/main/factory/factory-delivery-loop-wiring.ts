@@ -184,12 +184,23 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
     }
 
     let linearIssues;
+    let teamStatuses: LinearWorkflowStatus[] | undefined;
     try {
-      linearIssues = await deps.linearClient.fetchTeamIssues({
-        teamKey: input.config.linearTeamKey,
-        projectId: input.config.linearProjectId,
-        signal: input.signal,
-      });
+      if (deps.linearClient.fetchTeamSyncData) {
+        const syncData = await deps.linearClient.fetchTeamSyncData({
+          teamKey: input.config.linearTeamKey,
+          projectId: input.config.linearProjectId,
+          signal: input.signal,
+        });
+        linearIssues = syncData.issues;
+        teamStatuses = syncData.teamStatuses;
+      } else {
+        linearIssues = await deps.linearClient.fetchTeamIssues({
+          teamKey: input.config.linearTeamKey,
+          projectId: input.config.linearProjectId,
+          signal: input.signal,
+        });
+      }
     } catch (error) {
       if (input.signal.aborted) throw error;
       warnings.push(`Linear sync failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -201,8 +212,7 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       throw abortError;
     }
 
-    let teamStatuses: LinearWorkflowStatus[] | undefined;
-    if (deps.linearClient.fetchTeamStatuses) {
+    if (!teamStatuses && deps.linearClient.fetchTeamStatuses) {
       try {
         teamStatuses = await deps.linearClient.fetchTeamStatuses({
           teamKey: input.config.linearTeamKey,

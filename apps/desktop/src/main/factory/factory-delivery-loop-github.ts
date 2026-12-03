@@ -1,4 +1,4 @@
-import { matchPullRequestForIssue } from "@pwragent/owner-core/factory-delivery-loop";
+import { createPullRequestMatcher } from "@pwragent/owner-core/factory-delivery-loop";
 import {
   createEmptyDeliveryLoopAttempts,
   type FactoryDeliveryLoopCheckRun,
@@ -460,13 +460,14 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   for (const issue of input.persistedIssues) {
     persistedById.set(issue.id, issue);
   }
+  const matchPr = createPullRequestMatcher(input.pullRequests);
 
   return input.linearIssues.map((linear) => {
     const prev = persistedById.get(linear.id);
-    const matchedPr = matchPullRequestForIssue(
-      { key: linear.key, branchName: linear.branchName ?? prev?.branchName },
-      input.pullRequests,
-    );
+    const matchedPr = matchPr({
+      key: linear.key,
+      branchName: linear.branchName ?? prev?.branchName,
+    });
 
     let liveTask: FactoryDeliveryLoopLiveTask | undefined = prev?.liveTask;
     let lastCompletedTask: FactoryDeliveryLoopLiveTask | undefined = prev?.lastCompletedTask;
@@ -544,13 +545,15 @@ export function mergeHydratedDeliveryLoopIssues(input: {
     );
     const resolvedState = preserveFallbackSubstate && prev ? prev.state : linear.state;
 
-    // Keep updatedAt deterministic for zero-commit idle ticks.
-    const prChanged = JSON.stringify(matchedPr) !== JSON.stringify(prev?.pr);
-    const taskChanged = JSON.stringify(liveTask) !== JSON.stringify(prev?.liveTask)
-      || JSON.stringify(lastCompletedTask) !== JSON.stringify(prev?.lastCompletedTask);
+    // Keep updatedAt deterministic for zero-commit idle ticks without redundant
+    // JSON serialization on new issues or when timestamps already advanced.
     const linearUpdatedAt = linear.updatedAt || prev?.updatedAt || input.now;
     const updatedAt = prev
-      ? (prChanged || taskChanged || linearUpdatedAt > prev.updatedAt
+      ? (linearUpdatedAt > prev.updatedAt
+        || (liveTask !== prev.liveTask && JSON.stringify(liveTask) !== JSON.stringify(prev.liveTask))
+        || (lastCompletedTask !== prev.lastCompletedTask
+          && JSON.stringify(lastCompletedTask) !== JSON.stringify(prev.lastCompletedTask))
+        || (matchedPr !== prev.pr && JSON.stringify(matchedPr) !== JSON.stringify(prev.pr))
         ? Math.max(linearUpdatedAt, prev.updatedAt)
         : prev.updatedAt)
       : linearUpdatedAt;
@@ -580,6 +583,8 @@ export function mergeHydratedDeliveryLoopIssues(input: {
   });
 }
 
+const MAX_PR_NODE_ID_CACHE_ENTRIES = 500;
+
 export function createFactoryDeliveryLoopGithubClient(
   options: FactoryDeliveryLoopGithubClientOptions,
 ): FactoryDeliveryLoopGithubClient {
@@ -587,6 +592,17 @@ export function createFactoryDeliveryLoopGithubClient(
 
   function cacheKey(projectKey: string, prNumber: number): string {
     return `${projectKey}#${prNumber}`;
+  }
+
+  function rememberPrNodeId(projectKey: string, prNumber: number, nodeId: string): void {
+    const key = cacheKey(projectKey, prNumber);
+    prNodeIdCache.delete(key);
+    prNodeIdCache.set(key, nodeId);
+    while (prNodeIdCache.size > MAX_PR_NODE_ID_CACHE_ENTRIES) {
+      const oldest = prNodeIdCache.keys().next().value;
+      if (oldest === undefined) break;
+      prNodeIdCache.delete(oldest);
+    }
   }
 
   async function requireRepo(projectKey: string): Promise<ForgeRepository> {
@@ -626,7 +642,7 @@ export function createFactoryDeliveryLoopGithubClient(
     if (!id) {
       throw new Error(`GitHub pull request #${prNumber} was not found in ${repo.owner}/${repo.repo}.`);
     }
-    prNodeIdCache.set(cacheKey(projectKey, prNumber), id);
+    rememberPrNodeId(projectKey, prNumber, id);
     return id;
   }
 
@@ -649,7 +665,7 @@ export function createFactoryDeliveryLoopGithubClient(
       assertGraphqlSuccess(raw, "pullRequests hydration");
       const { pullRequests, nodeIdsByNumber } = parseDeliveryLoopPullRequests(raw);
       for (const [prNumber, nodeId] of nodeIdsByNumber) {
-        prNodeIdCache.set(cacheKey(projectKey, prNumber), nodeId);
+        rememberPrNodeId(projectKey, prNumber, nodeId);
       }
       return pullRequests;
     },

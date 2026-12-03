@@ -13,7 +13,7 @@ import {
   observeThreadAsDeliveryLoopTaskStatus,
   projectDirFromKey,
 } from "./factory/factory-delivery-loop-wiring";
-import { readCurrentGitHubOrigin } from "./pr-status/git-remote";
+import { resolveGitHubRepoForDirectory } from "./pr-status/git-remote";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import {
   createFactoryAutopilotLanding,
@@ -73,7 +73,7 @@ import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
 import { resetSharedCommandDiscovery } from "./settings/command-discovery";
-import { closeForgeHostDiscovery, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
+import { closeForgeHostDiscovery, getForgeHostRegistry, resetForgeHostDiscovery } from "./pr-status/forge-host-registry";
 import { disposeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { disposeDesktopFederationRuntime, getExistingDesktopFederationRuntime } from "./federation/federation-runtime";
 import { disposeRuntimeMessagingLeaseCoordinator, getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
@@ -1925,8 +1925,15 @@ wireOwnerRendererEvents();
       resolveRepository: async (projectKey) => {
         const projectDir = projectDirFromKey(projectKey);
         if (!projectDir) return undefined;
-        const origin = await readCurrentGitHubOrigin(projectDir);
+        const origin = await resolveGitHubRepoForDirectory(projectDir);
         if (!origin) return undefined;
+        const forgeHosts = getForgeHostRegistry();
+        if (
+          forgeHosts.resolveHostKind(origin.host) !== "github"
+          || !forgeHosts.isHostEnabled("github", origin.host)
+        ) {
+          return undefined;
+        }
         return {
           provider: "github",
           host: origin.host,
@@ -1964,6 +1971,11 @@ wireOwnerRendererEvents();
         };
       },
       readTaskStatus: async (taskId) => {
+        // O(1) in-memory active-turn check avoids replaying full thread transcripts
+        // on every tick while a builder, fixer, reviewer, or pre-flight turn is running.
+        if (registry.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: taskId })) {
+          return { taskId, status: "running" };
+        }
         const response = await registry.readThread({
           backend: "codex",
           threadId: taskId,

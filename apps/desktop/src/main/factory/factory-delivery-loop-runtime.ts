@@ -785,12 +785,6 @@ export function createFactoryDeliveryLoopRuntime(
     const runSignal = abortController.signal;
     const initialResolved = await resolveConfig(input.projectKey);
     const persistedIssues = input.issues ? undefined : store.listIssues(input.projectKey);
-    const persistedById = new Map<string, string>();
-    if (persistedIssues) {
-      for (const item of persistedIssues) {
-        persistedById.set(item.id, JSON.stringify(item));
-      }
-    }
 
     let currentIssues: FactoryDeliveryLoopIssueInput[];
     let syncWarnings: string[] = [];
@@ -875,6 +869,15 @@ export function createFactoryDeliveryLoopRuntime(
         snapshot: buildSnapshot(input.projectKey, config, linearConnected, currentIssues, tick),
         tick,
       };
+    }
+
+    // Build persisted JSON diff index lazily ONLY in live mode so dry-run and degraded
+    // ticks perform zero issue serialization work.
+    const persistedById = new Map<string, string>();
+    if (hydratedFromSync && persistedIssues) {
+      for (const item of persistedIssues) {
+        persistedById.set(item.id, JSON.stringify(item));
+      }
     }
 
     const actionByIssueId = new Map<string, FactoryDeliveryLoopPlannedAction>();

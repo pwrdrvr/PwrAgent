@@ -442,21 +442,94 @@ export function detectBlockingCycles(
   return { cycleGroups, cycleByKey };
 }
 
+const SIMPLE_ALNUM_KEY_RE = /^[A-Za-z0-9]+$/;
+const HYPHEN_PAIR_KEY_RE = /^[A-Za-z0-9]+-[A-Za-z0-9]+$/;
+const ALNUM_SPAN_RE = /[A-Za-z0-9]+/g;
+
+const AMBIGUOUS_PR_MATCH = Symbol("AMBIGUOUS_PR_MATCH");
+type IndexedPrEntry = FactoryDeliveryLoopPullRequest | typeof AMBIGUOUS_PR_MATCH;
+
+function recordIndexedPr(
+  map: Map<string, IndexedPrEntry>,
+  key: string,
+  pr: FactoryDeliveryLoopPullRequest,
+): void {
+  const existing = map.get(key);
+  if (existing === undefined) {
+    map.set(key, pr);
+  } else if (existing !== pr) {
+    map.set(key, AMBIGUOUS_PR_MATCH);
+  }
+}
+
+/**
+ * Pre-indexes active PRs in O(P) so matching I issues takes O(I + P) instead of O(I * P),
+ * while preserving exact parity with {@link matchPullRequestForIssue}.
+ */
+export function createPullRequestMatcher(
+  pullRequests: readonly FactoryDeliveryLoopPullRequest[],
+): (issue: Pick<FactoryDeliveryLoopIssueInput, "key" | "branchName">) => FactoryDeliveryLoopPullRequest | undefined {
+  const active: Array<{ pr: FactoryDeliveryLoopPullRequest; branch: string }> = [];
+  const byExactBranch = new Map<string, IndexedPrEntry>();
+  const byTokenLower = new Map<string, IndexedPrEntry>();
+  const byHyphenPairLower = new Map<string, IndexedPrEntry>();
+
+  for (const pr of pullRequests) {
+    if (pr.state !== "open" && pr.state !== "merged") continue;
+    const branch = pr.headBranch;
+    active.push({ pr, branch });
+    recordIndexedPr(byExactBranch, branch, pr);
+
+    let prevToken: { lower: string; end: number } | undefined;
+    ALNUM_SPAN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ALNUM_SPAN_RE.exec(branch)) !== null) {
+      const lower = match[0].toLowerCase();
+      const start = match.index;
+      const end = start + match[0].length;
+      recordIndexedPr(byTokenLower, lower, pr);
+      if (prevToken && start === prevToken.end + 1 && branch.charCodeAt(prevToken.end) === 45) {
+        recordIndexedPr(byHyphenPairLower, `${prevToken.lower}-${lower}`, pr);
+      }
+      prevToken = { lower, end };
+    }
+  }
+
+  return (issue) => {
+    const targetBranch = issue.branchName?.trim();
+    if (targetBranch) {
+      const exact = byExactBranch.get(targetBranch);
+      if (exact === AMBIGUOUS_PR_MATCH) return undefined;
+      if (exact !== undefined) return exact;
+    }
+
+    const key = issue.key;
+    if (HYPHEN_PAIR_KEY_RE.test(key)) {
+      const matched = byHyphenPairLower.get(key.toLowerCase());
+      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
+    }
+    if (SIMPLE_ALNUM_KEY_RE.test(key)) {
+      const matched = byTokenLower.get(key.toLowerCase());
+      return matched === AMBIGUOUS_PR_MATCH ? undefined : matched;
+    }
+
+    const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wholeWord = new RegExp(`(?<![A-Za-z0-9])${escapedKey}(?![A-Za-z0-9])`, "i");
+    let found: FactoryDeliveryLoopPullRequest | undefined;
+    for (const entry of active) {
+      if (!wholeWord.test(entry.branch)) continue;
+      if (found) return undefined;
+      found = entry.pr;
+    }
+    return found;
+  };
+}
+
 export function matchPullRequestForIssue(
   issue: Pick<FactoryDeliveryLoopIssueInput, "key" | "branchName">,
   pullRequests: readonly FactoryDeliveryLoopPullRequest[],
 ): FactoryDeliveryLoopPullRequest | undefined {
-  const active = pullRequests.filter((pr) => pr.state === "open" || pr.state === "merged");
-  if (issue.branchName?.trim()) {
-    const targetBranch = issue.branchName.trim();
-    const exact = active.filter((pr) => pr.headBranch === targetBranch);
-    if (exact.length === 1) return exact[0];
-    if (exact.length > 1) return undefined;
-  }
-  const escapedKey = issue.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const wholeWord = new RegExp(`(?<![A-Za-z0-9])${escapedKey}(?![A-Za-z0-9])`, "i");
-  const byKey = active.filter((pr) => wholeWord.test(pr.headBranch));
-  return byKey.length === 1 ? byKey[0] : undefined;
+  return createPullRequestMatcher(pullRequests)(issue);
 }
 
 interface EvaluatedChecks {

@@ -20,6 +20,7 @@ import {
 import {
   applyCompletedTaskClassification,
   classifyDeliveryFailure,
+  createPullRequestMatcher,
   detectBlockingCycles,
   evaluateDeliveryLoopTick,
   evaluateTrustedReviewsAndThreads,
@@ -1359,6 +1360,58 @@ describe("factory-delivery-loop property and MBT invariants", () => {
         const rev = evaluateTrustedReviewsAndThreads(makePr(), makeConfig());
         expect(rev.trustedApproved).toBe(false);
       }),
+      { numRuns: NUM_RUNS },
+    );
+  });
+
+  it("matches PRs via O(I + P) createPullRequestMatcher with exact parity to naive regex oracle", () => {
+    const naiveMatch = (
+      issue: Pick<FactoryDeliveryLoopIssueInput, "key" | "branchName">,
+      prs: readonly FactoryDeliveryLoopPullRequest[],
+    ): FactoryDeliveryLoopPullRequest | undefined => {
+      const active = prs.filter((pr) => pr.state === "open" || pr.state === "merged");
+      if (issue.branchName?.trim()) {
+        const target = issue.branchName.trim();
+        const exact = active.filter((pr) => pr.headBranch === target);
+        if (exact.length === 1) return exact[0];
+        if (exact.length > 1) return undefined;
+      }
+      const escaped = issue.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, "i");
+      const matched = active.filter((pr) => re.test(pr.headBranch));
+      return matched.length === 1 ? matched[0] : undefined;
+    };
+
+    const keyArb = fc.oneof(
+      fc.tuple(fc.constantFrom("AST", "PWR", "ENG"), fc.integer({ min: 1, max: 30 })).map(([p, n]) => `${p}-${n}`),
+      fc.constantFrom("SINGLE", "A-B-C", "FOO_1"),
+    );
+    const branchArb = fc.oneof(
+      fc.tuple(fc.constantFrom("feat/", "fix/", "factory/", ""), keyArb, fc.constantFrom("", "-fix", "/v2", "0"))
+        .map(([pre, key, suf]) => `${pre}${key.toLowerCase()}${suf}`),
+      fc.constantFrom("main", "feat/unrelated", "feat/ast-1-and-ast-2"),
+    );
+    const prArb = fc.record({
+      number: fc.integer({ min: 1, max: 500 }),
+      state: fc.constantFrom<"open" | "merged" | "closed">("open", "merged", "closed"),
+      headBranch: branchArb,
+    }).map((rec) => makePr(rec));
+    const issueArb = fc.record({
+      key: keyArb,
+      branchName: fc.option(branchArb, { nil: undefined }),
+    });
+
+    fc.assert(
+      fc.property(
+        fc.array(prArb, { minLength: 0, maxLength: 12 }),
+        fc.array(issueArb, { minLength: 1, maxLength: 12 }),
+        (prs, issues) => {
+          const matcher = createPullRequestMatcher(prs);
+          for (const issue of issues) {
+            expect(matcher(issue)).toBe(naiveMatch(issue, prs));
+          }
+        },
+      ),
       { numRuns: NUM_RUNS },
     );
   });
