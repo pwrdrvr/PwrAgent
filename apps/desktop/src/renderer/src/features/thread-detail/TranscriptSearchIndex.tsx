@@ -121,6 +121,30 @@ export function TranscriptSearchIndex(props: {
     const needle = literalPattern(props.request.query);
     const hydrationMarker = "[data-transcript-search-pending]";
     const awaitingPayload = new Set<number>();
+    const mountedRows = new Map<number, Element>();
+    const cacheText = (i: number, element: Element) => {
+      if (element.querySelector(hydrationMarker)) return undefined;
+      const row = rows[i]!;
+      const text = Array.from(transcriptTextNodes(element), node => node.data);
+      const indexed = { identity: row.searchIdentity, context, text };
+      cache.current.set(row.id, indexed);
+      return indexed;
+    };
+    // The removed row still owns its subtree. Freeze its rendered text once
+    // on eviction; live edits use the mounted index until then.
+    const cacheDepartures = (records: MutationRecord[]) => {
+      for (const record of records) {
+        if (record.target !== content) continue;
+        for (const node of record.removedNodes) {
+          if (!(node instanceof Element) || content.contains(node)) continue;
+          const i = positions.get(node.id);
+          if (i !== undefined && mountedRows.get(i) === node) {
+            mountedRows.delete(i);
+            cacheText(i, node);
+          }
+        }
+      }
+    };
     const record = (i: number, detached?: Element, checkHydration = true) => {
       const row = rows[i]!;
       let count = 0;
@@ -130,16 +154,12 @@ export function TranscriptSearchIndex(props: {
         else awaitingPayload.delete(i);
       }
       if (live && !awaitingPayload.has(i)) {
+        mountedRows.set(i, live);
         count = mounted.count(row.id);
         cache.current.delete(row.id);
       } else {
-        let indexed = cache.current.get(row.id);
-        if (detached) {
-          if (detached.querySelector(hydrationMarker)) return false;
-          const text = Array.from(transcriptTextNodes(detached), node => node.data);
-          indexed = { identity: row.searchIdentity, context, text };
-          cache.current.set(row.id, indexed);
-        }
+        mountedRows.delete(i);
+        const indexed = detached ? cacheText(i, detached) : cache.current.get(row.id);
         if (!indexed || indexed.identity !== row.searchIdentity || indexed.context !== context) return false;
         for (const text of indexed.text) {
           for (const _hit of text.matchAll(needle)) count++;
@@ -154,14 +174,22 @@ export function TranscriptSearchIndex(props: {
         const row = node.parentElement?.closest(".transcript-list__item[id]");
         return row && positions.has(row.id) ? row.id : "";
       }, (ids, records) => {
+        cacheDepartures(records);
         const changed = new Set<number>();
         for (const id of ids) {
           const i = positions.get(id);
           if (i !== undefined && liveRow(i)) changed.add(i);
         }
-        // A character edit cannot introduce a loading disclosure. Inspect
-        // only newly inserted subtrees until a payload actually is pending.
         for (const record of records) {
+          // A final edit and eviction can share a delivery. Recount the
+          // saved snapshot only if the departed row was also edited.
+          if (!record.target.isConnected) {
+            const element = record.target instanceof Element ? record.target : record.target.parentElement;
+            const row = element?.closest(".transcript-list__item[id]");
+            const i = row && positions.get(row.id);
+            if (typeof i === "number") changed.add(i);
+          }
+          // Only inserted subtrees can introduce a loading disclosure.
           for (const node of record.addedNodes) {
             if (!(node instanceof Element)) continue;
             const i = positions.get(node.id);
@@ -254,7 +282,9 @@ export function TranscriptSearchIndex(props: {
     advance();
     return () => {
       hydration.disconnect();
-      mounted.disconnect();
+      // A query change and a window slide can commit together, before
+      // MutationObserver delivers the evictions to this query.
+      cacheDepartures(mounted.disconnect());
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
       collect.current = undefined;

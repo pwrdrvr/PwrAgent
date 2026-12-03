@@ -128,8 +128,10 @@ export class MountedTranscriptSearch {
   }
 
   disconnect() {
+    const pending = this.observer.takeRecords();
     this.observer.disconnect();
     this.highlight?.clear();
+    return pending;
   }
 
   private insert(node: Text) {

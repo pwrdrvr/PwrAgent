@@ -1004,6 +1004,15 @@ test("keeps Find counts and native highlights equal to rendered text through str
     if (edit.text.includes("/target")) await expect(preview.locator("a")).toHaveText("aba");
     await check("aba");
   }
+  await page.evaluate(() => window.transcriptLayout.editReply("**b**", true));
+  await expect(preview).toHaveText("b");
+  await input.fill("https");
+  for (const [delta, visible] of [["(", "b("], ["https", "b(https"], ["://example.com)", "b(https://example.com)"]] as const) {
+    await page.evaluate(delta => window.transcriptLayout.editReply(delta), delta);
+    await expect(preview).toHaveText(visible);
+    await check("https");
+  }
+  await expect(preview.getByRole("link")).toHaveText("https://example.com");
   await page.evaluate(() => window.transcriptLayout.editReply("KkKkK", true));
   await expect(preview).toHaveText("KkKkK");
   await input.fill("kk");

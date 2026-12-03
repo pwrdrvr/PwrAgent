@@ -470,3 +470,21 @@ it("preserves the source origin of a growing text node after splicing frozen Mar
   expect(tail.textContent).toBe(" tail" + " growing".repeat(4) + " replacement");
   expect(append).toHaveBeenCalledTimes(5);
 });
+
+it.each([false, true])("matches a fresh render when appended prose splits into an autolink (incremental=%s)", incrementalEnabled => {
+  const entry = { id: "live", type: "message", role: "assistant" } as const;
+  let pending = appendAssistantText(entry, undefined, "**b**(");
+  const draw = () => (
+    <MarkdownRenderingOptionsProvider mathEnabled={false} incrementalEnabled={incrementalEnabled}>
+      <ProductionThreadMarkdown text={pending.text} stream={assistantTextStream(pending)} />
+    </MarkdownRenderingOptionsProvider>
+  );
+  const view = render(draw());
+  for (const delta of ["https", "://example.com)", " next"]) {
+    pending = appendAssistantText(entry, pending, delta);
+    view.rerender(draw());
+    const reference = render(<ProductionThreadMarkdown text={pending.text} />);
+    expect(view.container.querySelector("p")?.innerHTML).toBe(reference.container.querySelector("p")?.innerHTML);
+    reference.unmount();
+  }
+});
