@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { setLocalThreadSettled, settleLocalDirectoryUnpinned } from "../app-server/thread-settle-service";
 import { undoLocalThreadPlacement } from "../app-server/thread-placement-undo";
 import { setSettledThreadsReleaser } from "../app-server/settled-thread-release";
@@ -143,7 +144,9 @@ it("revokes messaging bindings for every thread settled by Settle Unpinned", asy
 
   const first = (await fixture.registry.startThread({ backend: "codex", cwd: fixture.workspace })).threadId;
   const second = (await fixture.registry.startThread({ backend: "codex", cwd: fixture.workspace })).threadId;
-  const directoryKey = `directory:${fixture.workspace}`;
+  // Directory keys use forward slashes on every platform; a raw Windows
+  // workspace path names no directory.
+  const directoryKey = `directory:${canonicalizeNavigationPath(fixture.workspace)}`;
 
   const preview = await settleLocalDirectoryUnpinned({ directoryKey });
   expect(preview.candidates.map((c) => c.threadId).sort()).toEqual([first, second].sort());
