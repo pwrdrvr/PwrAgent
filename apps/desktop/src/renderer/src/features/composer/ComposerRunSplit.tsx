@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { ChevronDownIcon, FileCodeIcon, PencilIcon, PlayIcon } from "../../icons";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { startMenuAtEnd } from "./composer-menu-start-at-end";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
@@ -48,13 +49,17 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
+  const close = useCallback(() => setOpen(false), []);
   useMenuNavigation({
     open,
     menuRef,
     triggerRef,
-    onClose: () => setOpen(false),
+    onClose: close,
     includeAriaDisabled: true,
   });
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else, the Run half included, closes.
+  useDismissOnOutsidePointer(open, menuRef, close, triggerRef);
   const menuStyle = useComposerPopoverClamp(open, menuRef);
   // The menu opens up, so its commands sit at its end, beside the trigger.
   // Past its height cap it scrolls, and `useMenuNavigation` (whose effect
@@ -69,7 +74,6 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
   const hasEnvironment = Boolean(environment);
   const environmentName = environment?.name ?? "No environment";
   const runLabel = selectedCommand ? `Run ${selectedCommand.name}` : "Run command";
-  const close = () => setOpen(false);
 
   return (
     <div

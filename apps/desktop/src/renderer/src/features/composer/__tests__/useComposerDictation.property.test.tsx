@@ -5,9 +5,12 @@ import type { DictationEvent } from "../../../../../shared/audio-transcription";
 import { startDictationCapture } from "../dictation-capture";
 import {
   LIVE_MICROPHONE_PEAK,
+  NO_SPEECH_NOTICE,
+  NO_SPEECH_NOTICE_MS,
   READY_TONE_FALLBACK_BATCHES,
   READY_TONE_LIVE_BATCHES,
   useComposerDictation,
+  type ScheduleDictationTimer,
 } from "../useComposerDictation";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
@@ -180,5 +183,160 @@ it("tracks committed delta and replaceable volatile tail accurately across mixed
         hook.unmount();
       }
     },
+  ), { numRuns: 5 });
+});
+
+// "No speech was transcribed." is a notice: it leaves after a few seconds on
+// its own. Every other error stays until the operator acts, and nothing the
+// notice's timer does may erase what replaced the notice. The model is the
+// notice the operator should see: what the last dictation left, unless a
+// thread switch or a cancel cleared it, and the empty-dictation notice only
+// until NO_SPEECH_NOTICE_MS after it appeared.
+type NoticeCommand =
+  | { kind: "empty dictation" | "spoken dictation" | "failed dictation" | "cancelled dictation" }
+  | { kind: "switch thread" | "rerender" }
+  | { kind: "wait"; ms: number };
+
+const PROVIDER_ERROR = "OpenAI closed the transcription session.";
+
+function manualClock() {
+  let now = 0;
+  let nextId = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const schedule: ScheduleDictationTimer = (run, ms) => {
+    const id = ++nextId;
+    timers.set(id, { at: now + ms, run });
+    return () => { timers.delete(id); };
+  };
+  const advance = (ms: number) => {
+    const end = now + ms;
+    for (;;) {
+      const due = [...timers].filter(([, timer]) => timer.at <= end).sort(([a, x], [b, y]) => x.at - y.at || a - b)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].run();
+    }
+    now = end;
+  };
+  return { schedule, advance, now: () => now };
+}
+
+async function replayNoticeCommands(commands: NoticeCommand[]): Promise<void> {
+  vi.mocked(startDictationCapture).mockReset().mockImplementation(async (_signal, onAudio) => {
+    onAudio(new Uint8Array([1, 0]));
+    return { finish: async () => {}, playReadyTone: vi.fn() };
+  });
+  let receive: ((event: DictationEvent) => void) | undefined;
+  let transcript = "";
+  const api = {
+    start: vi.fn(async (_id: string) => {}),
+    audio: vi.fn(async () => {}),
+    finish: vi.fn(async () => transcript),
+    cancel: vi.fn(async () => {}),
+    onEvent: (listener: (event: DictationEvent) => void) => {
+      receive = listener;
+      return () => {};
+    },
+  };
+  const clock = manualClock();
+  // A new scheduler on every render, as an inline caller would pass: a
+  // rerender must not restart the notice's time.
+  const hook = renderHook(
+    ({ scope }) => useComposerDictation(api, scope, () => true, (run, ms) => clock.schedule(run, ms)),
+    { initialProps: { scope: "thread-1" } },
+  );
+  let scope = 1;
+  let notice: { text: string; until?: number } | undefined;
+  const startListening = async () => {
+    await act(async () => { void hook.result.current.toggle(); });
+    expect(hook.result.current.phase).toBe("listening");
+  };
+  try {
+    for (const [step, command] of commands.entries()) {
+      if (command.kind === "wait") {
+        await act(async () => { clock.advance(command.ms); });
+      } else if (command.kind === "switch thread") {
+        scope++;
+        hook.rerender({ scope: `thread-${scope}` });
+        notice = undefined;
+      } else if (command.kind === "rerender") {
+        hook.rerender({ scope: `thread-${scope}` });
+      } else if (command.kind === "cancelled dictation") {
+        await startListening();
+        await act(async () => { hook.result.current.cancel(); });
+        notice = undefined;
+      } else if (command.kind === "failed dictation") {
+        await startListening();
+        const id = api.start.mock.lastCall![0];
+        await act(async () => { receive?.({ id, kind: "error", message: PROVIDER_ERROR }); });
+        notice = { text: PROVIDER_ERROR };
+      } else {
+        transcript = command.kind === "spoken dictation" ? "hello" : "";
+        await startListening();
+        await act(async () => { await hook.result.current.toggle(); });
+        notice = transcript ? undefined : { text: NO_SPEECH_NOTICE, until: clock.now() + NO_SPEECH_NOTICE_MS };
+      }
+      if (notice?.until !== undefined && clock.now() >= notice.until) notice = undefined;
+      expect({ step, phase: hook.result.current.phase, error: hook.result.current.error })
+        .toEqual({ step, phase: "idle", error: notice?.text });
+    }
+  } finally {
+    hook.unmount();
+  }
+}
+
+const noticeCommand: fc.Arbitrary<NoticeCommand> = fc.oneof(
+  fc.record({
+    kind: fc.constantFrom(
+      "empty dictation" as const,
+      "spoken dictation" as const,
+      "failed dictation" as const,
+      "cancelled dictation" as const,
+      "switch thread" as const,
+      "rerender" as const,
+    ),
+  }),
+  // Waits around the notice's lifetime, so runs land on both sides of it.
+  fc.record({
+    kind: fc.constant("wait" as const),
+    ms: fc.oneof(
+      fc.integer({ min: 0, max: NO_SPEECH_NOTICE_MS + 1_000 }),
+      fc.constantFrom(NO_SPEECH_NOTICE_MS - 1, NO_SPEECH_NOTICE_MS),
+    ),
+  }),
+);
+
+it("dismisses the empty-dictation notice after its time, never leaving it forever", () =>
+  replayNoticeCommands([{ kind: "empty dictation" }, { kind: "wait", ms: NO_SPEECH_NOTICE_MS }]));
+
+it("keeps an error that replaced the notice past the notice's time", () =>
+  replayNoticeCommands([
+    { kind: "empty dictation" },
+    { kind: "wait", ms: 1_000 },
+    { kind: "failed dictation" },
+    { kind: "wait", ms: NO_SPEECH_NOTICE_MS },
+  ]));
+
+it("dismisses the notice on time while the composer rerenders", () =>
+  replayNoticeCommands([
+    { kind: "empty dictation" },
+    { kind: "wait", ms: NO_SPEECH_NOTICE_MS - 1_000 },
+    { kind: "rerender" },
+    { kind: "wait", ms: 1_000 },
+  ]));
+
+it("gives a repeated notice its full time", () =>
+  replayNoticeCommands([
+    { kind: "empty dictation" },
+    { kind: "wait", ms: NO_SPEECH_NOTICE_MS - 1_000 },
+    { kind: "empty dictation" },
+    { kind: "wait", ms: NO_SPEECH_NOTICE_MS - 1 },
+  ]));
+
+it("shows the empty-dictation notice only for its time, whatever follows it", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(noticeCommand, { minLength: 1, maxLength: 12 }),
+    replayNoticeCommands,
   ), { numRuns: 5 });
 });

@@ -8781,7 +8781,7 @@ describe("useThreadNavigation", () => {
     expect(updateDirectoryLaunchpad).toHaveBeenCalledWith({
       federationTarget: otherPeer,
       directoryKey: project.key,
-      patch: { prompt: "for the other peer" },
+      patch: { prompt: "for the other peer", draftEditId: expect.any(String) },
       stickySettingsChanged: undefined,
     });
     await act(async () => {
@@ -8793,7 +8793,7 @@ describe("useThreadNavigation", () => {
     });
     expect(updateDirectoryLaunchpad).toHaveBeenLastCalledWith({
       directoryKey: project.key,
-      patch: { prompt: "for this machine" },
+      patch: { prompt: "for this machine", draftEditId: expect.any(String) },
       stickySettingsChanged: undefined,
     });
     expect(result.current.selectedLaunchpad).toMatchObject({
@@ -8909,6 +8909,9 @@ describe("useThreadNavigation", () => {
       );
     });
 
+    const draftEditId = updateDirectoryLaunchpad.mock.calls[0][0].patch.draftEditId;
+    expect(result.current.selectedLaunchpad?.draftEditId).toBe(draftEditId);
+
     await act(async () => {
       stickyUpdate.resolve({
         defaults: {
@@ -8918,6 +8921,7 @@ describe("useThreadNavigation", () => {
         launchpad: {
           ...launchpad,
           workMode: "worktree",
+          draftEditId,
           settingsTouchedAt: 123_456,
           updatedAt: 2,
         },
@@ -8933,6 +8937,7 @@ describe("useThreadNavigation", () => {
       directoryKey: launchpad.directoryKey,
       patch: {
         workMode: "worktree",
+        draftEditId: expect.any(String),
       },
       stickySettingsChanged: true,
     });
@@ -11224,7 +11229,8 @@ describe("useThreadNavigation", () => {
         result.current.detachSubthreadLaunchpad(directoryKey);
       });
 
-      const patch = updateDirectoryLaunchpad.mock.calls.at(-1)![0].patch;
+      const { draftEditId, ...patch } = updateDirectoryLaunchpad.mock.calls.at(-1)![0].patch;
+      expect(draftEditId).toEqual(expect.any(String));
       expect(Object.keys(patch).sort()).toEqual([
         "parentThreadBackend",
         "parentThreadId",

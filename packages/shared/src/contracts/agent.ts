@@ -1223,6 +1223,7 @@ export type UpdateDirectoryLaunchpadRequest = {
   patch: Partial<
     Pick<
       NavigationLaunchpadDraft,
+      | "draftEditId"
       | "imageAttachments"
       | "fileAttachments"
       | "mcpConnectionIds"

@@ -206,6 +206,84 @@ describe("ComposerRunSplit", () => {
   });
 });
 
+type DismissStep = "trigger" | "inside" | "run" | "outside" | "escape";
+
+/**
+ * Replays presses against the split beside an unrelated control and checks
+ * the menu against a model of when it should be open: the trigger toggles
+ * it, a press inside it keeps it, and a press anywhere else (the split's own
+ * Run half included) or Escape closes it. A press is a pointerdown followed by a click, as a mouse sends them.
+ */
+function replayDismiss(steps: readonly DismissStep[]): void {
+  render(
+    <div>
+      <button type="button">Elsewhere</button>
+      <ComposerRunSplit
+        environmentId="demo"
+        environments={[{ id: "demo", name: "Demo" }]}
+        commands={[{ id: "work", name: "Work" }]}
+        selectedCommandId="work"
+        onRun={vi.fn()}
+        onSelectCommand={vi.fn()}
+        onSelectEnvironment={vi.fn()}
+      />
+    </div>,
+  );
+  try {
+    let open = false;
+    const press = (target: Element) => {
+      fireEvent.pointerDown(target);
+      fireEvent.click(target);
+    };
+    for (const [index, step] of steps.entries()) {
+      const menu = screen.queryByRole("menu", { name: "Environment and commands" });
+      if (step === "trigger") {
+        press(screen.getByRole("button", { name: /^Environment:/ }));
+        open = !open;
+      } else if (step === "inside") {
+        // The section heading: inside the menu, but not a row that acts.
+        if (menu === null) continue;
+        press(within(menu).getByText("Environment", { selector: ".composer-thread-options__section" }));
+      } else if (step === "run") {
+        press(screen.getByRole("button", { name: "Run Work" }));
+        open = false;
+      } else if (step === "outside") {
+        press(screen.getByRole("button", { name: "Elsewhere" }));
+        open = false;
+      } else {
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+        open = false;
+      }
+      expect({
+        step: `${index}: ${step}`,
+        open: screen.queryByRole("menu", { name: "Environment and commands" }) !== null,
+      }).toEqual({ step: `${index}: ${step}`, open });
+    }
+  } finally {
+    cleanup();
+  }
+}
+
+describe("ComposerRunSplit dismissal", () => {
+  // The reported bug: clicks outside the open menu never closed it.
+  it("closes on a press outside the menu", () => replayDismiss(["trigger", "outside"]));
+
+  it("stays open for a press inside the menu, then closes on one outside", () =>
+    replayDismiss(["trigger", "inside", "outside"]));
+
+  it("closes on a press on the split's Run half", () => replayDismiss(["trigger", "run"]));
+
+  it("toggles closed from its own trigger rather than reopening", () =>
+    replayDismiss(["trigger", "trigger", "trigger"]));
+
+  it("agrees with the open/closed model for any sequence of presses", () => {
+    const step = fc.constantFrom<DismissStep>("trigger", "inside", "run", "outside", "escape");
+    fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 12 }), replayDismiss), {
+      numRuns: 5,
+    });
+  });
+});
+
 describe("ComposerWhere", () => {
   it.each([
     { mode: "local" as const, directoryCount: 1, count: null },

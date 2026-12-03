@@ -129,6 +129,13 @@ in-memory IPC bridge that records the PTY grid and emits terminal events.
   xterm rows, the IPC error row, and the ended bar against their clipping
   bounds, checks grip hit targets and resize distances, and compares the
   painted grid with the PTY size after fitting.
+- The composer band model mounts the real dictation feedback in the thread
+  composer's band, and short and tall rows in both that band and the Star
+  Map chat card's band, which shares its overflow fades. It runs three fixed
+  regressions and five generated cases, and checks that a band scrolls only
+  as far as its rows overflow, fades only the edges with rows past them,
+  and that a live transcript scrolls only past six lines. Set `MBT_RUNS` to
+  widen the generated search.
 
 Set `PWRAGENT_TERMINAL_LAYOUT_SEARCH=1` to also run five generated terminal
 sequences of at most five transitions with a fresh seed. A failure identifies
