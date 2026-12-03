@@ -265,6 +265,14 @@
   --warning-surface: color-mix(in srgb, var(--status-warning) 8%, transparent);
   --warning-border: color-mix(in srgb, var(--status-warning) 36%, transparent);
 
+  /* Factory Timeline dwell buckets (PWR-280). Status hues only; the accent is
+     reserved for "Needs you", the one bucket requiring operator action. */
+  --dwell-agent: var(--status-ok);
+  --dwell-ci: var(--info-text);
+  --dwell-review: var(--text-secondary);
+  --dwell-you: var(--accent);
+  --dwell-blocked: var(--text-muted);
+
   /* Danger base — distinct hue from --status-error. Foundation for
      --danger-soft (24%) and per-usage variants. */
   --danger-base: #b94232;
