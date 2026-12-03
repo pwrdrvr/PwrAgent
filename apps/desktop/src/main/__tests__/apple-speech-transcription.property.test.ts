@@ -9,7 +9,10 @@ import type {
   DesktopAppleSpeechAvailability,
   DesktopAudioTranscriptionProvider,
 } from "@pwragent/shared/contracts/settings";
-import { resolveActiveDictationProvider } from "../../shared/audio-transcription";
+import {
+  describeAudioTranscriptionIndexRow,
+  resolveActiveDictationProvider,
+} from "../../shared/audio-transcription";
 import {
   AppleSpeechDictationSession,
   AppleSpeechStatusCache,
@@ -101,6 +104,58 @@ describe("resolveActiveDictationProvider", () => {
           expect(active).toBe("openai");
         } else {
           expect(active).toBeUndefined();
+        }
+      },
+    ), { numRuns: 100 });
+  });
+
+  it("describes the Audio transcription settings row accurately for every provider and availability state", () => {
+    fc.assert(fc.property(
+      fc.option(fc.boolean(), { nil: undefined }),
+      fc.option(fc.constantFrom<DesktopAudioTranscriptionProvider>("auto", "apple", "openai"), { nil: undefined }),
+      fc.option(
+        fc.constantFrom<DesktopAppleSpeechAvailability>(
+          "ready",
+          "assets-missing",
+          "needs-macos-26",
+          "unsupported",
+          "unavailable",
+        ),
+        { nil: undefined },
+      ),
+      fc.option(fc.boolean(), { nil: undefined }),
+      (enabled, provider, appleAvailability, hasOpenAiKey) => {
+        const row = describeAudioTranscriptionIndexRow({
+          enabled,
+          provider,
+          appleAvailability,
+          hasOpenAiKey,
+        });
+        const active = resolveActiveDictationProvider({
+          enabled,
+          provider,
+          appleAvailability,
+          hasOpenAiKey,
+        });
+        expect(row.chipKind).toBe(active ? "ok" : "muted");
+        if (enabled === false) {
+          expect(row.chip).toBe("Disabled");
+          return;
+        }
+        if (provider === "openai" && !hasOpenAiKey) {
+          expect(row.chip).toBe("No API key");
+          expect(row.meta).toContain("gpt-live-transcribe");
+        }
+        if (provider === "apple") {
+          expect(row.meta).toContain("Apple Speech");
+          expect(row.meta).not.toContain("gpt-live-transcribe");
+          if (appleAvailability === "needs-macos-26") {
+            expect(row.chip).toBe("Requires macOS 26+");
+          } else if (appleAvailability === "assets-missing") {
+            expect(row.chip).toBe("Model needed");
+          } else if (appleAvailability !== "ready") {
+            expect(row.chip).toBe("Unavailable");
+          }
         }
       },
     ), { numRuns: 100 });
@@ -302,6 +357,55 @@ describe("AppleSpeechDictationSession", () => {
     expect(batchedSlices[400] / Math.max(1, batchedSlices[100])).toBeLessThan(6);
   });
 
+  it("preserves multi-byte UTF-8 transcripts split across single-byte stdout chunks", async () => {
+    let helper!: FakeHelperProcess;
+    const deltas: string[] = [];
+    const volatiles: string[] = [];
+    const session = new AppleSpeechDictationSession(
+      "/fixture/speech-transcriber",
+      {
+        delta: (text) => deltas.push(text),
+        volatile: (text) => volatiles.push(text),
+        close: vi.fn(),
+      },
+      {
+        spawnProcess: () => {
+          helper = new FakeHelperProcess();
+          return helper;
+        },
+      },
+    );
+    helper.emitLine({ kind: "ready", locale: "en_US" });
+    await session.waitUntilReady();
+    session.append(new Uint8Array(4_800));
+
+    const multiByteFinal = "Café — “日本語” 🚀";
+    const multiByteVolatile = " über naïve — テスト";
+    const fullFinal = `${multiByteFinal}${multiByteVolatile}`;
+    const wire = Buffer.from(
+      `${JSON.stringify({ kind: "final", text: multiByteFinal })}\n`
+      + `${JSON.stringify({ kind: "volatile", text: multiByteVolatile })}\n`,
+      "utf8",
+    );
+    // Feed 1 byte at a time so every multi-byte UTF-8 character is split across chunks.
+    for (let i = 0; i < wire.length; i++) {
+      helper.stdout.write(wire.subarray(i, i + 1));
+    }
+    const finishing = session.finish();
+    const doneWire = Buffer.from(JSON.stringify({ kind: "done", text: fullFinal }), "utf8");
+    for (let i = 0; i < doneWire.length; i++) {
+      helper.stdout.write(doneWire.subarray(i, i + 1));
+    }
+    helper.stdout.end();
+    helper.emit("close", 0, null);
+
+    expect(await finishing).toBe(fullFinal);
+    expect(deltas).toEqual([multiByteFinal]);
+    expect(volatiles).toEqual([multiByteVolatile]);
+    expect(deltas.join("")).not.toContain("\uFFFD");
+    expect(volatiles.join("")).not.toContain("\uFFFD");
+  });
+
   it("settles startup and finish when canceled before ready", async () => {
     let helper!: FakeHelperProcess;
     const session = new AppleSpeechDictationSession(
@@ -438,6 +542,75 @@ describe("probeAppleSpeechStatus and AppleSpeechStatusCache", () => {
     // Once ready, ensureStatus reuses the cached status without re-probing.
     expect(await cache.ensureStatus()).toEqual(READY);
     expect(probes).toBe(2);
+  });
+
+  it("does not block or reject ensureStatus/refresh while a background install fails", async () => {
+    const MISSING = { availability: "assets-missing" as const, locales: [], supportedLocales: ["en_US"] };
+    const installDeferred = Promise.withResolvers<typeof MISSING>();
+    const cache = new AppleSpeechStatusCache(
+      async () => MISSING,
+      () => installDeferred.promise,
+      "darwin",
+    );
+    await cache.refresh();
+
+    const installPromise = cache.installAssets();
+    // Must resolve immediately with cached status so auto dictation falls back to OpenAI.
+    await expect(cache.ensureStatus()).resolves.toEqual(MISSING);
+    await expect(cache.refresh()).resolves.toEqual(MISSING);
+
+    installDeferred.reject(new Error("download failed"));
+    await expect(installPromise).rejects.toThrow("download failed");
+    await expect(cache.ensureStatus()).resolves.toEqual(MISSING);
+  });
+
+  it("re-probes cached unavailable and assets-missing states after cooldown without spamming probes", async () => {
+    const UNAVAILABLE = { availability: "unavailable" as const, locales: [], supportedLocales: [] };
+    const MISSING = { availability: "assets-missing" as const, locales: [], supportedLocales: ["en_US"] };
+    const READY = { availability: "ready" as const, locales: ["en_US"], supportedLocales: ["en_US"] };
+    let now = 1_000;
+    let probes = 0;
+    const responses = [UNAVAILABLE, MISSING, READY];
+    const cache = new AppleSpeechStatusCache(
+      async () => responses[Math.min(probes++, responses.length - 1)],
+      async () => READY,
+      "darwin",
+      () => now,
+      30_000,
+    );
+
+    // Initial cold read triggers one probe -> unavailable.
+    cache.getStatus({ canRefresh: true });
+    await new Promise((r) => setImmediate(r));
+    expect(cache.getStatus().availability).toBe("unavailable");
+    expect(probes).toBe(1);
+
+    // Within cooldown, repeated UI reads do not spawn additional probes.
+    now += 10_000;
+    cache.getStatus({ canRefresh: true });
+    cache.getStatus({ canRefresh: true });
+    await new Promise((r) => setImmediate(r));
+    expect(probes).toBe(1);
+
+    // After cooldown, unavailable recovers to assets-missing.
+    now += 25_000;
+    cache.getStatus({ canRefresh: true });
+    await new Promise((r) => setImmediate(r));
+    expect(cache.getStatus().availability).toBe("assets-missing");
+    expect(probes).toBe(2);
+
+    // After another cooldown, assets-missing detects externally installed models -> ready.
+    now += 35_000;
+    cache.getStatus({ canRefresh: true });
+    await new Promise((r) => setImmediate(r));
+    expect(cache.getStatus().availability).toBe("ready");
+    expect(probes).toBe(3);
+
+    // Once ready, cooldown expiry never spawns further background probes.
+    now += 120_000;
+    cache.getStatus({ canRefresh: true });
+    await new Promise((r) => setImmediate(r));
+    expect(probes).toBe(3);
   });
 });
 

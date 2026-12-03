@@ -257,6 +257,31 @@ private func runStatus() async {
 }
 
 @available(macOS 26.0, *)
+private func installModuleAssets(module: any SpeechModule, locale: Locale) async {
+  do {
+    let initialStatus = await AssetInventory.status(forModules: [module])
+    if initialStatus == .installed {
+      writeLine(InstallResponse(status: "already-installed", locale: locale.identifier))
+      return
+    }
+    if initialStatus == .unsupported {
+      fail("unsupported")
+    }
+    guard let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) else {
+      fail("failed")
+    }
+    try await request.downloadAndInstall()
+    let finalStatus = await AssetInventory.status(forModules: [module])
+    guard finalStatus == .installed else {
+      fail("failed")
+    }
+    writeLine(InstallResponse(status: "installed", locale: locale.identifier))
+  } catch {
+    fail("failed")
+  }
+}
+
+@available(macOS 26.0, *)
 private func runInstallAssets(preferredLocale: String?) async {
   let dictationSupported = await DictationTranscriber.supportedLocales
   if let locale = await chooseSupportedLocale(
@@ -271,20 +296,8 @@ private func runInstallAssets(preferredLocale: String?) async {
       reportingOptions: [.volatileResults, .frequentFinalization],
       attributeOptions: []
     )
-    do {
-      let status = await AssetInventory.status(forModules: [module])
-      if status == .installed {
-        writeLine(InstallResponse(status: "already-installed", locale: locale.identifier))
-        return
-      }
-      if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
-        try await request.downloadAndInstall()
-      }
-      writeLine(InstallResponse(status: "installed", locale: locale.identifier))
-      return
-    } catch {
-      fail("failed")
-    }
+    await installModuleAssets(module: module, locale: locale)
+    return
   }
   if SpeechTranscriber.isAvailable {
     let speechSupported = await SpeechTranscriber.supportedLocales
@@ -299,20 +312,8 @@ private func runInstallAssets(preferredLocale: String?) async {
         reportingOptions: [.volatileResults, .fastResults],
         attributeOptions: []
       )
-      do {
-        let status = await AssetInventory.status(forModules: [module])
-        if status == .installed {
-          writeLine(InstallResponse(status: "already-installed", locale: locale.identifier))
-          return
-        }
-        if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
-          try await request.downloadAndInstall()
-        }
-        writeLine(InstallResponse(status: "installed", locale: locale.identifier))
-        return
-      } catch {
-        fail("failed")
-      }
+      await installModuleAssets(module: module, locale: locale)
+      return
     }
   }
   fail("unsupported")
@@ -425,7 +426,7 @@ private func runStream(preferredLocale: String?, sampleRate: Int) async {
     let analyzer = SpeechAnalyzer(modules: modules)
     try await analyzer.prepareToAnalyze(in: targetFormat)
 
-    let collectTask = Task { () throws -> String in
+    let collectTask = Task { () -> String in
       var committed = ""
       var volatile = ""
       func handleResult(text: AttributedString, isFinal: Bool) {
@@ -443,14 +444,20 @@ private func runStream(preferredLocale: String?, sampleRate: Int) async {
           writeLine(StreamVolatileEvent(text: delta))
         }
       }
-      if let dictationModule {
-        for try await result in dictationModule.results {
-          handleResult(text: result.text, isFinal: result.isFinal)
+      do {
+        if let dictationModule {
+          for try await result in dictationModule.results {
+            handleResult(text: result.text, isFinal: result.isFinal)
+          }
+        } else if let speechModule {
+          for try await result in speechModule.results {
+            handleResult(text: result.text, isFinal: result.isFinal)
+          }
         }
-      } else if let speechModule {
-        for try await result in speechModule.results {
-          handleResult(text: result.text, isFinal: result.isFinal)
-        }
+      } catch {
+        // Propagate mid-session recognizer errors immediately instead of waiting for stdin EOF.
+        continuation.finish()
+        fail("failed", asStreamEvent: true)
       }
       if !volatile.isEmpty {
         committed.append(volatile)
@@ -500,7 +507,7 @@ private func runStream(preferredLocale: String?, sampleRate: Int) async {
     }
 
     try await analyzer.finalizeAndFinishThroughEndOfInput()
-    let finalText = try await collectTask.value
+    let finalText = await collectTask.value
     writeLine(StreamDoneEvent(text: finalText.trimmingCharacters(in: .whitespacesAndNewlines)))
   } catch {
     continuation.finish()

@@ -124,7 +124,7 @@ import {
 import { SettingsSwitch } from "./SettingsSwitch";
 import {
   DICTATION_PRICE,
-  resolveActiveDictationProvider,
+  describeAudioTranscriptionIndexRow,
 } from "../../../../shared/audio-transcription";
 import { API_KEYS_FOCUS, ApiKeysScreen, apiKeysNavSummary } from "./ApiKeysSettings";
 import { ApiKeyPicker } from "./ApiKeyPicker";
@@ -1432,34 +1432,18 @@ function ModelServiceIndexRow(props: {
     const enabled = props.snapshot.models.audioTranscriptionEnabled?.value ?? true;
     const provider = props.snapshot.models.audioTranscriptionProvider?.value ?? "auto";
     const appleStatus = props.snapshot.models.audioTranscriptionAppleStatus;
-    const activeProvider = resolveActiveDictationProvider({
+    const { meta, chip, chipKind } = describeAudioTranscriptionIndexRow({
       enabled,
       provider,
       appleAvailability: appleStatus?.availability,
       hasOpenAiKey: service.keyReady,
     });
-    const meta = activeProvider === "apple"
-      ? "On-device composer dictation with Apple Speech"
-      : activeProvider === "openai"
-        ? "Live composer dictation with gpt-live-transcribe"
-        : appleStatus?.availability === "assets-missing" && provider !== "openai"
-          ? "On-device Apple Speech (model needed) or OpenAI"
-          : "Live composer dictation with gpt-live-transcribe";
-    const chip = !enabled
-      ? "Disabled"
-      : activeProvider === "apple"
-        ? "On-device"
-        : activeProvider === "openai"
-          ? "Enabled"
-          : provider === "apple" || appleStatus?.availability === "assets-missing"
-            ? "Model needed"
-            : "No API key";
     return (
       <SettingsIndexRow
         name={service.name}
         meta={meta}
         chip={chip}
-        chipKind={activeProvider ? "ok" : "muted"}
+        chipKind={chipKind}
         off={!enabled}
         onOpen={props.onOpen}
       />

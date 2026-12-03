@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import type {
   DesktopAppleSpeechAvailability,
@@ -13,6 +14,7 @@ import { applicationHost as app } from "./owner-host";
 const CONNECT_TIMEOUT_MS = 15_000;
 const FINAL_TIMEOUT_MS = 12_000;
 const STATUS_TIMEOUT_MS = 8_000;
+const STATUS_RETRY_COOLDOWN_MS = 30_000;
 const INSTALL_TIMEOUT_MS = 300_000;
 const MIN_PCM_BYTES = DICTATION_RATE * 2 / 10;
 const MAX_STDIN_BACKLOG = DICTATION_RATE * 2 * 4;
@@ -230,6 +232,7 @@ export class AppleSpeechDictationSession implements DictationSession {
   private timeout: ReturnType<typeof setTimeout>;
   private state: "connecting" | "listening" | "finishing" | "closed" = "connecting";
   private bytes = 0;
+  private readonly stdoutDecoder = new StringDecoder("utf8");
   private stdoutBuffer = "";
   private readonly committedParts: string[] = [];
   private volatileText = "";
@@ -268,8 +271,8 @@ export class AppleSpeechDictationSession implements DictationSession {
       }
     });
     this.child.stdout.on("data", (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      this.onStdout(text);
+      const text = typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk);
+      if (text) this.onStdout(text);
     });
     this.child.stderr.on("data", () => {
       // Fixed error codes are emitted on stdout stream events; ignore raw stderr.
@@ -282,6 +285,10 @@ export class AppleSpeechDictationSession implements DictationSession {
       );
     });
     this.child.once("close", (code, signal) => {
+      if (!this.isClosed()) {
+        const remaining = this.stdoutDecoder.end();
+        if (remaining) this.onStdout(remaining);
+      }
       if (!this.isClosed() && this.stdoutBuffer.length > 0) {
         const trailing = this.stdoutBuffer.trim();
         this.stdoutBuffer = "";
@@ -471,6 +478,7 @@ export class AppleSpeechDictationSession implements DictationSession {
 
 export class AppleSpeechStatusCache {
   private cached: DesktopAppleSpeechStatus | undefined;
+  private cachedAt = 0;
   private inflight: Promise<DesktopAppleSpeechStatus> | undefined;
   private installInflight: Promise<DesktopAppleSpeechStatus> | undefined;
   private generation = 0;
@@ -480,20 +488,40 @@ export class AppleSpeechStatusCache {
     private readonly probeFn: () => Promise<DesktopAppleSpeechStatus> = () => probeAppleSpeechStatus(),
     private readonly installFn: () => Promise<DesktopAppleSpeechStatus> = () => installAppleSpeechAssets(),
     private readonly platform: NodeJS.Platform = process.platform,
+    private readonly now: () => number = Date.now,
+    private readonly retryCooldownMs: number = STATUS_RETRY_COOLDOWN_MS,
   ) {}
+
+  private shouldRetryCached(): boolean {
+    if (!this.cached) return true;
+    if (
+      this.cached.availability !== "unavailable"
+      && this.cached.availability !== "assets-missing"
+    ) {
+      return false;
+    }
+    return this.now() - this.cachedAt >= this.retryCooldownMs;
+  }
 
   getStatus(options?: { canRefresh?: boolean }): DesktopAppleSpeechStatus {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
-    if (this.cached) return this.cached;
-    if (options?.canRefresh && !this.inflight && !this.installInflight) {
+    if (
+      options?.canRefresh
+      && !this.inflight
+      && !this.installInflight
+      && this.shouldRetryCached()
+    ) {
       void this.refresh();
     }
-    return UNAVAILABLE_STATUS;
+    return this.cached ?? UNAVAILABLE_STATUS;
   }
 
   async ensureStatus(): Promise<DesktopAppleSpeechStatus> {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
-    if (this.installInflight) return await this.installInflight;
+    // Never stall or fail dictation startup on a background model download:
+    // return the current cached status immediately so `auto` can fall back to
+    // OpenAI while the download runs (or if it fails).
+    if (this.installInflight) return this.cached ?? UNAVAILABLE_STATUS;
     if (
       this.cached
       && this.cached.availability !== "unavailable"
@@ -506,7 +534,8 @@ export class AppleSpeechStatusCache {
 
   async refresh(): Promise<DesktopAppleSpeechStatus> {
     if (this.platform !== "darwin") return UNSUPPORTED_STATUS;
-    if (this.installInflight) return await this.installInflight;
+    // Never propagate background install rejections from status refresh.
+    if (this.installInflight) return this.cached ?? UNAVAILABLE_STATUS;
     if (this.inflight) return await this.inflight;
     const startGeneration = this.generation;
     const run = this.probeFn()
@@ -519,6 +548,7 @@ export class AppleSpeechStatusCache {
         }
         const changed = JSON.stringify(this.cached) !== JSON.stringify(next);
         this.cached = next;
+        this.cachedAt = this.now();
         if (changed) this.notify();
         return next;
       });
@@ -534,6 +564,7 @@ export class AppleSpeechStatusCache {
         this.inflight = undefined;
         const changed = JSON.stringify(this.cached) !== JSON.stringify(next);
         this.cached = next;
+        this.cachedAt = this.now();
         if (changed) this.notify();
         return next;
       })
