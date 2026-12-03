@@ -18,6 +18,8 @@ import {
 } from "./syntax-highlight";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
+import { mergeDiffResponses, peekTranscriptDiff, readTranscriptDiff } from "./transcript-diff-reads";
+
 type DiffViewMode = "unified" | "split";
 
 type TranscriptDiffProps = {
@@ -39,7 +41,7 @@ type TranscriptDiffProps = {
 export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiffProps) {
   const [viewMode, setViewMode] = useState<DiffViewMode>("unified");
   const [fetchedDiff, setFetchedDiff] = useState<{
-    refKey?: string;
+    refs?: typeof diffRefs;
     diff?: string;
     omittedReason?: string;
     loading: boolean;
@@ -51,13 +53,16 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     () => diff?.diffRefs ?? (diff?.diffRef ? [diff.diffRef] : []),
     [diff?.diffRef, diff?.diffRefs],
   );
-  const diffRefKey = diffRefs.map((ref) => ref.key).join("|");
   const inlineDiffText = diff?.omittedReason ? "" : diff?.diff ?? "";
   const shouldFetchDiff = Boolean(
     diffRefs.length > 0 && !diff?.diff && !diff?.omittedReason,
   );
-  const diffText = shouldFetchDiff ? fetchedDiff.diff ?? "" : inlineDiffText;
-  const omittedReason = diff?.omittedReason ?? fetchedDiff.omittedReason;
+  const cached = useMemo(() => shouldFetchDiff
+    ? peekTranscriptDiff(desktopApi?.getThreadFileDiff, diffRefs)
+    : undefined, [desktopApi, diffRefs, shouldFetchDiff]);
+  const resolved = cached ?? (shouldFetchDiff && fetchedDiff.refs === diffRefs ? fetchedDiff : undefined);
+  const diffText = shouldFetchDiff ? resolved?.diff ?? "" : inlineDiffText;
+  const omittedReason = diff?.omittedReason ?? resolved?.omittedReason;
   const rows = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
   const intralineMap = useMemo(() => computeDiffIntralineMap(rows), [rows]);
 
@@ -83,9 +88,9 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   );
 
   useEffect(() => {
-    if (diffRefs.length === 0 || !shouldFetchDiff) {
+    if (cached || !shouldFetchDiff) {
       setFetchedDiff((current) =>
-        !current.loading && !current.refKey && !current.diff && !current.omittedReason
+        !current.loading && !current.refs && !current.diff && !current.omittedReason
           ? current
           : { loading: false },
       );
@@ -95,7 +100,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     const getThreadFileDiff = desktopApi?.getThreadFileDiff;
     if (!getThreadFileDiff) {
       setFetchedDiff({
-        refKey: diffRefKey,
+        refs: diffRefs,
         loading: false,
         omittedReason: "Diff is unavailable in this renderer.",
       });
@@ -103,22 +108,15 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     }
 
     let active = true;
-    setFetchedDiff({ refKey: diffRefKey, loading: true });
-    void Promise.all(diffRefs.map((ref) => getThreadFileDiff({ ref })))
+    setFetchedDiff({ refs: diffRefs, loading: true });
+    void Promise.all(diffRefs.map((ref) => readTranscriptDiff(getThreadFileDiff, ref)))
       .then((responses) => {
         if (!active) {
           return;
         }
-        const omitted = responses.find((response) => response.omittedReason);
         setFetchedDiff({
-          refKey: diffRefKey,
-          diff: omitted
-            ? undefined
-            : responses
-                .map((response) => response.diff)
-                .filter((value): value is string => Boolean(value))
-                .join("\n"),
-          omittedReason: omitted?.omittedReason,
+          refs: diffRefs,
+          ...mergeDiffResponses(responses),
           loading: false,
         });
       })
@@ -127,7 +125,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
           return;
         }
         setFetchedDiff({
-          refKey: diffRefKey,
+          refs: diffRefs,
           loading: false,
           omittedReason: "Diff is unavailable for this thread entry.",
         });
@@ -136,7 +134,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     return () => {
       active = false;
     };
-  }, [desktopApi, diffRefKey, diffRefs, shouldFetchDiff]);
+  }, [cached, desktopApi, diffRefs, shouldFetchDiff]);
 
   // The rows mount only once the diff has loaded.
   useTranscriptScrollportHeight(
@@ -144,7 +142,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     Boolean(
       diff
         && !omittedReason
-        && !(shouldFetchDiff && fetchedDiff.loading)
+        && !(!cached && shouldFetchDiff && fetchedDiff.loading)
         && rows.length > 0,
     ),
   );
@@ -172,7 +170,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     );
   }
 
-  if (fetchedDiff.loading && fetchedDiff.refKey === diffRefKey) {
+  if (!cached && fetchedDiff.loading && fetchedDiff.refs === diffRefs) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
         {displayPath && !hideHeader ? (

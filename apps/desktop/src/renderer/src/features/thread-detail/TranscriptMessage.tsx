@@ -1,3 +1,4 @@
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import {
   memo,
   useMemo,
@@ -230,8 +231,8 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
     }),
     [contentParts, linearPaste],
   );
-  const [monitorExpanded, setMonitorExpanded] = useState(false);
-  const [voiceContextExpanded, setVoiceContextExpanded] = useState(false);
+  const [monitorExpanded, setMonitorExpanded] = useTranscriptDisclosure(`monitor:${props.message.id}`);
+  const [voiceContextExpanded, setVoiceContextExpanded] = useTranscriptDisclosure(`voice:${props.message.id}`);
   const [monitorDetailsOpen, setMonitorDetailsOpen] = useState(false);
   const monitorOrigin = props.message.origin?.subAgent;
   const prAutomationOrigin = props.message.origin?.prAutomation;

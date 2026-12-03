@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import type { AppServerThreadReasoningEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "./desktop-api";
+import { createTranscriptReadCache } from "./transcript-prefetch";
 
 type HydratedReasoningBody = {
   summary: string[];
   content: string[];
 };
+
+const bodies = createTranscriptReadCache<HydratedReasoningBody>();
 
 type ReasoningBodyState = {
   key?: string;
@@ -62,8 +65,43 @@ export function useTranscriptReasoningBody(params: {
     };
   }, [key]);
 
+  const readThread = params.desktopApi?.readThread;
+  const prefetch = useMemo(() => {
+    const { entry, instanceId } = current.current;
+    const bodyRef = entry.bodyDeferred ? entry.bodyRef : undefined;
+    if (!bodyRef || !readThread) return undefined;
+    return () => bodies.read(readThread, key, async () => {
+      const response = await readThread({
+        backend: bodyRef.backend,
+        threadId: bodyRef.threadId,
+        ...(instanceId ? { federationTarget: { scope: "remote", instanceId } as const } : {}),
+        display: {
+          resource: "reasoning",
+          reasoning: {
+            ...(bodyRef.turnId ? { turnId: bodyRef.turnId } : {}),
+            entryId: bodyRef.entryId,
+          },
+        },
+        viewOnly: true,
+      });
+      const full = response.replay.entries.find(
+        (item): item is AppServerThreadReasoningEntry =>
+          item.type === "reasoning"
+          && item.id === bodyRef.entryId
+          && (!bodyRef.turnId || !item.turn?.id || item.turn.id === bodyRef.turnId),
+      );
+      if (!full || full.bodyDeferred || !hasInlineReasoningBodyText(full)) {
+        throw new Error("Reasoning details are no longer available. Reload the thread.");
+      }
+      return {
+        summary: full.summary,
+        content: full.content,
+      };
+    });
+  }, [key, readThread]);
+
   const load = useCallback(async (): Promise<AppServerThreadReasoningEntry> => {
-    const { entry, desktopApi, instanceId } = current.current;
+    const { entry } = current.current;
     const bodyRef = entry.bodyDeferred ? entry.bodyRef : undefined;
     if (!bodyRef || !key) {
       return entry;
@@ -90,35 +128,8 @@ export function useTranscriptReasoningBody(params: {
     const promise = (async () => {
       await Promise.resolve();
       try {
-        if (!desktopApi?.readThread) {
-          throw new Error("Reasoning details are unavailable.");
-        }
-        const response = await desktopApi.readThread({
-          backend: bodyRef.backend,
-          threadId: bodyRef.threadId,
-          ...(instanceId ? { federationTarget: { scope: "remote", instanceId } as const } : {}),
-          display: {
-            resource: "reasoning",
-            reasoning: {
-              ...(bodyRef.turnId ? { turnId: bodyRef.turnId } : {}),
-              entryId: bodyRef.entryId,
-            },
-          },
-          viewOnly: true,
-        });
-        const full = response.replay.entries.find(
-          (item): item is AppServerThreadReasoningEntry =>
-            item.type === "reasoning"
-            && item.id === bodyRef.entryId
-            && (!bodyRef.turnId || !item.turn?.id || item.turn.id === bodyRef.turnId),
-        );
-        if (!full || full.bodyDeferred || !hasInlineReasoningBodyText(full)) {
-          throw new Error("Reasoning details are no longer available. Reload the thread.");
-        }
-        const body: HydratedReasoningBody = {
-          summary: full.summary,
-          content: full.content,
-        };
+        if (!prefetch) throw new Error("Reasoning details are unavailable.");
+        const body = await prefetch();
         loadedByKey.current.set(key, body);
         if (mountedKey.current === key && latestTokenByKey.current.get(key) === token) {
           setState({ key, body });
@@ -148,7 +159,7 @@ export function useTranscriptReasoningBody(params: {
       setState({ key, loading: true });
     }
     return promise;
-  }, [key]);
+  }, [key, prefetch]);
 
   useEffect(() => {
     if (params.expanded && hasDeferredBody) {
@@ -158,7 +169,7 @@ export function useTranscriptReasoningBody(params: {
 
   const activeState: ReasoningBodyState =
     hasDeferredBody && state.key === key ? state : {};
-  const cachedBody = hasDeferredBody ? (activeState.body ?? loadedByKey.current.get(key)) : undefined;
+  const cachedBody = hasDeferredBody ? (activeState.body ?? loadedByKey.current.get(key) ?? (params.expanded ? bodies.peek(readThread, key) : undefined)) : undefined;
   const hasPending = hasDeferredBody && pendingByKey.current.has(key);
   const resolvedEntry = useMemo(
     () => (cachedBody ? mergeHydratedReasoningBody(params.entry, cachedBody) : params.entry),
@@ -170,5 +181,6 @@ export function useTranscriptReasoningBody(params: {
     error: hasDeferredBody && !cachedBody && !hasPending ? activeState.error : undefined,
     entry: resolvedEntry,
     load,
+    prefetch,
   };
 }

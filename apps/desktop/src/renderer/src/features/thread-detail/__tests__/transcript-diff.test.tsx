@@ -374,3 +374,34 @@ describe("TranscriptDiff", () => {
     });
   });
 });
+
+it("shares each hovered edit chunk with the expanded diff and rereads a revised live ref", async () => {
+  const { EditedFileRow } = await import("../EditedFileGroupList");
+  const { act, cleanup } = await import("@testing-library/react");
+  const read = vi.fn(async () => ({ diff: "@@ -1 +1 @@\n-first\n+changed" }));
+  (window as Window & { pwragent?: unknown }).pwragent = { getThreadFileDiff: read };
+  vi.useFakeTimers();
+  try {
+    const live: AppServerThreadFileDiffRef = { source: "live", key: "a", entryId: "a", threadId: "thread", detailId: "d" };
+    const replay = { ...live, source: "thread" as const, key: "b" };
+    const detail = { ...DETAIL, fileDiff: { ...DETAIL.fileDiff, diff: "", diffRefs: [live, replay] } };
+    const view = render(<EditedFileRow detail={detail} />);
+    const toggle = view.container.querySelector("button")!;
+    fireEvent.pointerEnter(toggle);
+    await act(() => vi.advanceTimersByTimeAsync(80));
+    expect(read.mock.calls).toEqual([[{ ref: live }], [{ ref: replay }]]);
+    await act(async () => fireEvent.click(toggle));
+    expect(screen.getByRole("table")).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockResolvedValue({ diff: "@@ -1 +1 @@\n-first\n+revised" });
+    await act(async () => view.rerender(<EditedFileRow detail={{
+      ...detail, fileDiff: { ...detail.fileDiff, diffRefs: [{ ...live }, replay] },
+    }} />));
+    expect(screen.getByText("revised")).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(3);
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+    delete (window as Window & { pwragent?: unknown }).pwragent;
+  }
+});

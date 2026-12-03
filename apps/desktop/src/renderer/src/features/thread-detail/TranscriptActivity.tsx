@@ -1,4 +1,6 @@
-import { Fragment, memo, useId, useState } from "react";
+import { TranscriptDisclosureEntry, useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { Fragment, memo, useId } from "react";
+import { useDiffIntent } from "./transcript-diff-reads";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
 import type {
   AppServerSkillSummary,
@@ -61,7 +63,7 @@ type TranscriptActivityProps = {
 
 export const TranscriptActivity = memo(function TranscriptActivity(props: TranscriptActivityProps) {
   const detailsId = useId();
-  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useTranscriptDisclosure(`activity:${props.entry.id}`);
   const isExpanded = props.expanded ?? uncontrolledExpanded;
   const details = useTranscriptActivityDetails({ entry: props.entry, expanded: isExpanded, desktopApi: props.desktopApi, instanceId: props.threadLinkSource?.instanceId });
   const entry = details.entry;
@@ -79,6 +81,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
     props.directoryPaths,
     displaySummary,
   );
+  const intent = useDiffIntent(directDetail?.fileDiff, details.prefetch);
   const summaryPathParts = parseActivityPathLabel(
     displaySummary,
     entry.details,
@@ -171,6 +174,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
           isExpanded,
           props,
         })}
+        intent={intent}
         detailsId={detailsId}
         displaySummary={displaySummary}
         entry={entry}
@@ -195,6 +199,7 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
               type="button"
               className="transcript-activity__toggle"
               aria-controls={detailsId}
+              {...intent}
               aria-expanded={isExpanded}
               onClick={toggleExpanded}
             >
@@ -481,20 +486,22 @@ export const TranscriptActivityRun = memo(function TranscriptActivityRun(
   return (
     <aside className="transcript-activity transcript-activity--run">
       <ul className="transcript-activity__details">
-        {props.entries.flatMap((entry) =>
-          entry.details.map((detail) => (
-            <TranscriptActivityDetailRow
-              key={`${entry.id}:${detail.id}`}
-              applications={props.applications}
-              desktopApi={props.desktopApi}
-              detail={detail}
-              directoryPaths={props.directoryPaths}
-              fileViewerContext={props.fileViewerContext}
-              skills={props.skills}
-              threadLinkSource={props.threadLinkSource}
-            />
-          ))
-        )}
+        {props.entries.map(entry => (
+          <TranscriptDisclosureEntry.Provider key={entry.id} value={entry.id}>
+            {entry.details.map(detail => (
+              <TranscriptActivityDetailRow
+                key={detail.id}
+                applications={props.applications}
+                desktopApi={props.desktopApi}
+                detail={detail}
+                directoryPaths={props.directoryPaths}
+                fileViewerContext={props.fileViewerContext}
+                skills={props.skills}
+                threadLinkSource={props.threadLinkSource}
+              />
+            ))}
+          </TranscriptDisclosureEntry.Provider>
+        ))}
       </ul>
     </aside>
   );
@@ -512,8 +519,9 @@ function TranscriptActivityDetailRow(props: {
   threadLinkSource?: ThreadLinkSource;
 }) {
   const nestedId = useId();
-  const [isDetailExpanded, setDetailExpanded] = useState(false);
+  const [isDetailExpanded, setDetailExpanded] = useTranscriptDisclosure(`detail:${props.detail.id}`);
   const detail = props.detail;
+  const intent = useDiffIntent(detail.fileDiff);
   const hasNestedDetails = Boolean(detail.fileDiff || detail.command);
   const markdown = detail.markdown?.trim();
   const displayLabel = formatActivityText(
@@ -569,6 +577,7 @@ function TranscriptActivityDetailRow(props: {
               type="button"
               className="transcript-activity__detail-toggle"
               aria-controls={nestedId}
+              {...intent}
               aria-expanded={isDetailExpanded}
               onClick={() => {
                 setDetailExpanded((current) => !current);

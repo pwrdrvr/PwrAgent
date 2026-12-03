@@ -1,4 +1,5 @@
-import { Fragment, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { Fragment, useMemo, useRef, type CSSProperties } from "react";
 import { classifyExplorationLabel } from "@pwragent/shared/command-action-labels";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
@@ -520,7 +521,7 @@ function formatThreadToolMessageRole(role: string | undefined): string {
 }
 
 function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useTranscriptDisclosure(`command:${props.detail.id}`);
   const runInTerminal = useTranscriptRunInTerminal();
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);

@@ -1,4 +1,5 @@
-import { Fragment, memo, useCallback, useId, useMemo, useState } from "react";
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { Fragment, memo, useCallback, useId, useMemo } from "react";
 import type { AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopApplicationsSnapshot,
@@ -76,7 +77,7 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
     };
   }, [props.record, props.todo]);
   const detailsId = useId();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useTranscriptDisclosure(`launch:${record?.id}`);
   const threadLinks = useThreadLinks();
   const windowOwnerInstanceId = readRendererFederationTarget()?.instanceId;
 

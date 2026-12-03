@@ -1,3 +1,4 @@
+import { TranscriptDisclosureEntry } from "./transcript-disclosure-state";
 import { memo, useEffect, useId, useMemo, useState } from "react";
 import type {
   AppServerBackendKind,
@@ -119,26 +120,28 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
               threadLinkSource={props.threadLinkSource}
             />
           ) : (
-            renderEntry({
-              applications: props.applications,
-              continuesAssistantRun: continuesAssistantRun(
-                displayItems[index - 1],
-                item,
-                props.parentThreadBackend,
-              ),
-              directoryPaths: props.directoryPaths,
-              desktopApi: props.desktopApi,
-              entry: item.entry,
-              expandedActivityIds: props.expandedActivityIds,
-              fileViewerContext: props.fileViewerContext,
-              onActivityExpandedChange: props.onActivityExpandedChange,
-              onOpenImage: props.onOpenImage,
-              parentThreadId: props.parentThreadId ?? "",
-              parentThreadBackend: props.parentThreadBackend,
-              skills: props.skills,
-              subAgents: props.subAgents,
-              threadLinkSource: props.threadLinkSource,
-            })
+            <TranscriptDisclosureEntry.Provider key={item.entry.id} value={item.entry.id}>
+              {renderEntry({
+                applications: props.applications,
+                continuesAssistantRun: continuesAssistantRun(
+                  displayItems[index - 1],
+                  item,
+                  props.parentThreadBackend,
+                ),
+                directoryPaths: props.directoryPaths,
+                desktopApi: props.desktopApi,
+                entry: item.entry,
+                expandedActivityIds: props.expandedActivityIds,
+                fileViewerContext: props.fileViewerContext,
+                onActivityExpandedChange: props.onActivityExpandedChange,
+                onOpenImage: props.onOpenImage,
+                parentThreadId: props.parentThreadId ?? "",
+                parentThreadBackend: props.parentThreadBackend,
+                skills: props.skills,
+                subAgents: props.subAgents,
+                threadLinkSource: props.threadLinkSource,
+              })}
+            </TranscriptDisclosureEntry.Provider>
           ))}
         </div>
       ) : images.length > 0 ? (

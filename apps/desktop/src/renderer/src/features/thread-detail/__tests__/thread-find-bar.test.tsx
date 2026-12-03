@@ -597,3 +597,41 @@ describe("ThreadFindBar dismissal", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 });
+
+it("cycles through rendered markdown matches in unmounted rows, keeping CSS ranges on live nodes", async () => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 100 }, (_, i) => ({
+    type: "message", role: "user", id: String(i),
+    text: [2, 50, 98].includes(i) ? `**Needle** ${i}` : `Other message ${i}`,
+  }));
+  const loadOlder = vi.fn();
+  function VirtualFind() {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} onClose={() => {}} hasMoreHistory onLoadOlder={loadOlder} />
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false} onLoadOlder={loadOlder} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  const view = render(<VirtualFind />);
+  try {
+    typeQuery("needle");
+    // Each committed detached batch schedules the next browser task.
+    for (let i = 0; !screen.queryByText("1 of 3") && i < entries.length; i++) {
+      await act(() => vi.advanceTimersByTimeAsync(1));
+    }
+    const path = [[1, "2"], [2, "50"], [3, "98"], [1, "2"]] as const;
+    for (const [step, [count, id]] of path.entries()) {
+      if (step) await act(async () => fireEvent.click(screen.getByLabelText("Next match")));
+      expect(screen.getByText(`${count} of 3`)).toBeInTheDocument();
+      const highlights = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] } | undefined;
+      const node = highlights?.ranges[0]?.startContainer;
+      expect(node?.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id")).toBe(id);
+      expect(node?.isConnected).toBe(true);
+      expect(view.container.querySelectorAll("[data-entry-id]").length).toBeLessThan(40);
+    }
+    expect(loadOlder).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});

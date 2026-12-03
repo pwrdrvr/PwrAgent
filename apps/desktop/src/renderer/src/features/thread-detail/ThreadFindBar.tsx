@@ -8,6 +8,8 @@ import {
   type RefObject,
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
+import { transcriptMatchRanges as collectMatchRanges } from "./TranscriptSearchIndex";
+import { transcriptWindowIn } from "./transcript-window-navigation";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 const HIGHLIGHT_ALL = "thread-find";
@@ -80,52 +82,20 @@ function clearHighlights(): void {
   CSS.highlights.delete(HIGHLIGHT_ACTIVE);
 }
 
-function collectMatchRanges(container: HTMLElement, query: string): Range[] {
-  const needle = query.toLowerCase();
-  if (!needle) {
-    return [];
-  }
-  const ranges: Range[] = [];
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const value = node.nodeValue;
-      if (!value || !value.toLowerCase().includes(needle)) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      const parent = node.parentElement;
-      if (parent && (parent.tagName === "SCRIPT" || parent.tagName === "STYLE")) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-  let node = walker.nextNode();
-  while (node) {
-    const haystack = (node.nodeValue ?? "").toLowerCase();
-    let from = 0;
-    let index = haystack.indexOf(needle, from);
-    while (index !== -1) {
-      const range = document.createRange();
-      range.setStart(node, index);
-      range.setEnd(node, index + needle.length);
-      ranges.push(range);
-      from = index + needle.length;
-      index = haystack.indexOf(needle, from);
-    }
-    node = walker.nextNode();
-  }
-  return ranges;
-}
+type FindMatch = { range?: Range; rowId?: string; occurrence?: number };
 
 export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   const [query, setQuery] = useState("");
-  const [matches, setMatches] = useState<Range[]>([]);
+  const [{ matches, matchedQuery }, setMatches] = useState<{ matches: FindMatch[]; matchedQuery: string }>({
+    matches: [], matchedQuery: "",
+  });
   // Whether the deep-link target is on screen yet: the matched turn's
   // `data-turn-id` anchor has rendered, or a text match was found. Drives the
   // auto-load loop and the landing scroll so a turn that reflowed its snippet
   // text still stops paging and scrolls into view.
   const [targetFound, setTargetFound] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [searchRevision, setSearchRevision] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   // The search-seeded query we're auto-loading toward (deep-link), plus how
   // many older pages the current query has requested and whether the seeded
@@ -139,7 +109,8 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   // matches are re-collected on every transcript change (new messages, older
   // pages), and scrolling on that alone yanked the viewport back to a stale
   // match while the operator was reading elsewhere.
-  const scrollIntentRef = useRef(false);
+  const [scrollIntent, setScrollIntent] = useState<{ query: string; index: number }>();
+  const handledIntent = useRef<typeof scrollIntent>(undefined);
   // The query the current `matches` were collected for, so the recompute below
   // can tell "the operator retyped" from "the transcript moved under us".
   const collectedQueryRef = useRef(query);
@@ -199,67 +170,118 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
   useEffect(() => {
     const container = props.containerRef.current;
     if (!container || !highlightsSupported()) {
-      setMatches([]);
+      setMatches({ matches: [], matchedQuery: query });
       setTargetFound(false);
       targetFoundRef.current = false;
       return;
     }
-    const ranges = collectMatchRanges(container, query);
-    setMatches(ranges);
-    if (collectedQueryRef.current !== query) {
-      // A different query is a different search: start at its first hit. This
-      // reset lives here rather than in the input handler so it lands in the
-      // same commit as the matches it applies to — moving the index on its own
-      // would run the scroll effect against the PREVIOUS query's ranges and
-      // strand the operator at the old first match.
-      collectedQueryRef.current = query;
-      setActiveIndex(0);
-    } else {
-      // Same query, transcript churned (new messages, older pages): hold the
-      // operator's place, only clamping if their match went away.
-      setActiveIndex((current) => (current < ranges.length ? current : 0));
+    const navigation = transcriptWindowIn(container);
+    let indexed: ReadonlyMap<string, number> | undefined;
+    let live = true;
+    const refresh = () => {
+      if (!live) return;
+      const ranges = collectMatchRanges(container, query);
+      const result: FindMatch[] = [];
+      if (navigation && query) {
+        const byRow = new Map<string, Range[]>();
+        const tail: Range[] = [];
+        for (const range of ranges) {
+          const row = range.startContainer.parentElement?.closest(".transcript-list__item[id]");
+          if (row) {
+            const group = byRow.get(row.id) ?? [];
+            group.push(range);
+            byRow.set(row.id, group);
+          } else {
+            tail.push(range);
+          }
+        }
+        for (const row of (transcriptWindowIn(container) ?? navigation).rows) {
+          const hits = byRow.get(row.id);
+          const count = hits?.length ?? indexed?.get(row.id) ?? 0;
+          for (let i = 0; i < count; i++) result.push({ rowId: row.id, occurrence: i, range: hits?.[i] });
+        }
+        result.push(...tail.map(range => ({ range })));
+      } else {
+        for (const range of ranges) result.push({ range });
+      }
+      setMatches({ matches: result, matchedQuery: query });
+      if (collectedQueryRef.current !== query) {
+        collectedQueryRef.current = query;
+        setActiveIndex(0);
+      } else {
+        setActiveIndex(current => current < result.length ? current : 0);
+      }
+      const anchorPresent = props.turnId && query === seededRef.current && (
+        navigation?.rows.some(row => row.turnId === props.turnId)
+        || container.querySelector(`[data-turn-id="${CSS.escape(props.turnId)}"]`)
+      );
+      const found = Boolean(anchorPresent || result.length);
+      targetFoundRef.current = found;
+      setTargetFound(found);
+    };
+    if (!navigation || !query) {
+      refresh();
+      return;
     }
-    const anchorPresent = props.turnId && query === seededRef.current
-      ? container.querySelector(`[data-turn-id="${CSS.escape(props.turnId)}"]`) !==
-        null
-      : false;
-    const found = anchorPresent || ranges.length > 0;
-    targetFoundRef.current = found;
-    setTargetFound(found);
+    // Wait for all loaded rows before picking the first match or requesting
+    // older history. An unmounted match precedes the visible tail.
+    targetFoundRef.current = true;
+    navigation.search({ query, report: counts => {
+      const firstIndex = indexed === undefined;
+      indexed = counts;
+      refresh();
+      // A completed empty index must re-arm pagination even when the
+      // preceding query also had zero hits.
+      if (firstIndex && !targetFoundRef.current) setSearchRevision(n => n + 1);
+    } });
+    return () => {
+      live = false;
+      navigation.search();
+    };
   }, [query, props.refreshKey, props.containerRef, props.turnId]);
 
   // Paint the highlights, and scroll the active match into view only when the
   // operator asked for it. This effect re-runs on every transcript change —
   // `collectMatchRanges` hands back a fresh array each time — so an
   // unconditional scroll here is what made a live thread keep dragging the
-  // viewport back to a match nobody was looking at any more. The intent flag is
-  // consumed on every run (armed or not), so it can never leak into a later
-  // transcript update.
+  // viewport back to a match nobody was looking at any more. Consume an intent
+  // only when the matching query and ordinal have committed together.
   useEffect(() => {
     if (!highlightsSupported()) {
       return;
     }
-    const scrollRequested = scrollIntentRef.current;
-    scrollIntentRef.current = false;
-    CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches));
+    const scrollRequested = scrollIntent && scrollIntent !== handledIntent.current
+      && scrollIntent.query === matchedQuery && scrollIntent.index === activeIndex;
+    CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...matches.flatMap(match => match.range ? [match.range] : [])));
     const active = matches[activeIndex];
     if (!active) {
       CSS.highlights.delete(HIGHLIGHT_ACTIVE);
       return;
     }
-    CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(active));
-    if (!scrollRequested) {
-      return;
-    }
-    const anchor =
-      active.startContainer instanceof Element
-        ? active.startContainer
-        : active.startContainer.parentElement;
-    if (anchor) {
+    const resolveRange = (row: HTMLElement) => {
+      const current = active.range;
+      return current?.startContainer.nodeType === Node.TEXT_NODE && row.contains(current.startContainer)
+        ? current : collectMatchRanges(row, collectedQueryRef.current)[active.occurrence ?? 0];
+    };
+    const mounted = active.rowId ? document.getElementById(active.rowId) : undefined;
+    const range = active.rowId ? mounted && resolveRange(mounted) : active.range;
+    if (range) CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(range));
+    else CSS.highlights.delete(HIGHLIGHT_ACTIVE);
+    if (!scrollRequested) return;
+    handledIntent.current = scrollIntent;
+    const scroll = (match?: Range) => {
+      if (!match) return;
+      const anchor = match.startContainer.parentElement;
+      if (!anchor) return;
+      CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(match));
       detachTranscriptBottomGlue(anchor);
       anchor.scrollIntoView({ block: "center", behavior: "smooth" });
+    };
+    if (range) scroll(range);
+    else if (active.rowId) {
+      transcriptWindowIn(props.containerRef.current)?.reveal(active.rowId, row => scroll(resolveRange(row)));
     }
-  }, [matches, activeIndex]);
+  }, [matches, matchedQuery, activeIndex, scrollIntent, props.containerRef]);
 
   // Drop highlights when the bar unmounts (closed).
   useEffect(() => clearHighlights, []);
@@ -290,6 +312,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     props.refreshKey,
     query,
     searchOlderActive,
+    searchRevision,
     targetFound,
   ]);
 
@@ -320,15 +343,31 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
     // connected, re-resolving only if a re-render detaches the node.
     const turnId = props.turnId;
     const fallbackAnchor = ((): Element | null => {
-      const active = matches[activeIndex];
+      const active = matches[activeIndex]?.range;
       if (active?.startContainer instanceof Element) {
         return active.startContainer;
       }
       return active?.startContainer.parentElement ?? null;
     })();
+    const navigation = transcriptWindowIn(container);
+    const turnRows = turnId && navigation ? new Set(navigation.rows.filter(row => row.turnId === turnId).map(row => row.id)) : undefined;
+    const seedMatch = turnRows
+      ? matches.find(match => match.rowId && turnRows.has(match.rowId))
+      : matches[activeIndex];
+    const seedRowId = seedMatch?.rowId
+      ?? navigation?.rows.findLast(row => row.turnId === turnId)?.id;
+    let virtualAnchor: Element | null = null;
+    if (navigation && seedRowId) {
+      navigation.reveal(seedRowId, row => {
+        virtualAnchor = collectMatchRanges(row, seed)[seedMatch?.occurrence ?? 0]?.startContainer.parentElement
+          ?? row.firstElementChild ?? row;
+      });
+    }
     let cached: Element | null = null;
     let cachedIsMatch = false;
     const resolveTarget = (): Element | null => {
+      if (virtualAnchor?.isConnected) return virtualAnchor;
+      if (seedRowId && !virtualAnchor) return null;
       if (cached && cachedIsMatch && cached.isConnected) {
         return cached;
       }
@@ -359,7 +398,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       return cached;
     };
     const initialTarget = resolveTarget();
-    if (!initialTarget) {
+    if (!initialTarget && !seedRowId) {
       return;
     }
     landedSeedRef.current = seed;
@@ -423,18 +462,17 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       if (matches.length === 0) {
         return;
       }
-      scrollIntentRef.current = true;
-      setActiveIndex(
-        (current) => (current + delta + matches.length) % matches.length,
-      );
+      const index = (activeIndex + delta + matches.length) % matches.length;
+      setScrollIntent({ query, index });
+      setActiveIndex(index);
     },
-    [matches.length],
+    [activeIndex, matches.length, query],
   );
 
   // Typing is the operator asking to be taken to a match, so it arms the scroll.
   // The active index is reset where the new matches land (see above).
   const changeQuery = useCallback((next: string) => {
-    scrollIntentRef.current = true;
+    setScrollIntent({ query: next, index: 0 });
     autoLoadsRef.current = 0;
     setQuery(next);
   }, []);

@@ -99,6 +99,8 @@ import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
+import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
+import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
 import {
   installDisclosureAnchor,
@@ -766,15 +768,13 @@ export function TranscriptList(props: TranscriptListProps) {
     () => new Map<string, string>(JSON.parse(asyncQuestionReplyKey) as Array<[string, string]>),
     [asyncQuestionReplyKey],
   );
-  const alwaysVisibleTransientMessageIds = useMemo(
-    () =>
-      new Set(
-        (props.transientMessages ??
-          (props.transientMessage ? [props.transientMessage] : []))
-          .map((message) => message.id),
-      ),
-    [props.transientMessage, props.transientMessages],
-  );
+  const alwaysVisibleEntryIds = useMemo(() => {
+    const ids = new Set((props.transientMessages ?? (props.transientMessage ? [props.transientMessage] : []))
+      .map(message => message.id));
+    if (linkedMessageId) ids.add(linkedMessageId);
+    if (highlightedMessageId) ids.add(highlightedMessageId);
+    return ids;
+  }, [highlightedMessageId, linkedMessageId, props.transientMessage, props.transientMessages]);
   // `directoryPaths` is rebuilt by the caller on every render, so passing the
   // array itself would hand every transcript row and the pending approval card
   // a new prop on every streamed item.
@@ -815,7 +815,7 @@ export function TranscriptList(props: TranscriptListProps) {
       activeTurnStartedAt: props.activeTurnStartedAt,
       activeMessageId:
         props.transientMessage?.id ?? props.pendingAssistantMessage?.id,
-      alwaysVisibleEntryIds: alwaysVisibleTransientMessageIds,
+      alwaysVisibleEntryIds,
       now: renderNow,
     });
     return reconcileWorkPhaseRows(items, props.threadId, previousWorkPhaseRows.current);
@@ -826,7 +826,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.pendingAssistantMessage?.id,
     props.threadId,
     props.transientMessage?.id,
-    alwaysVisibleTransientMessageIds,
+    alwaysVisibleEntryIds,
     renderNow,
     transcriptEntries,
   ]);
@@ -891,10 +891,13 @@ export function TranscriptList(props: TranscriptListProps) {
     [transcriptRenderItems],
   );
   const workPhaseGroupByToggleKeyRef = useRef<Map<string, WorkPhaseGroupToggleDescriptor>>(new Map());
-  const workPhaseGroupByToggleKey = new Map<string, WorkPhaseGroupToggleDescriptor>();
-  for (const descriptor of workPhaseGroupDescriptors.values()) {
-    workPhaseGroupByToggleKey.set(workPhaseGroupToggleKey(descriptor), descriptor);
-  }
+  const workPhaseGroupByToggleKey = useMemo(() => {
+    const byKey = new Map<string, WorkPhaseGroupToggleDescriptor>();
+    for (const descriptor of workPhaseGroupDescriptors.values()) {
+      byKey.set(workPhaseGroupToggleKey(descriptor), descriptor);
+    }
+    return byKey;
+  }, [workPhaseGroupDescriptors]);
   workPhaseGroupByToggleKeyRef.current = workPhaseGroupByToggleKey;
   const toggleCommentaryGroup = useCallback((groupId?: string) => {
     if (!groupId) {
@@ -951,183 +954,180 @@ export function TranscriptList(props: TranscriptListProps) {
   const rewindUndo = undoableRewind ? props.rewindUndo : undefined;
   // A sidebar update or a pending request can change the surrounding view while
   // every history row stays the same. Keep its DOM anchor ids with the same rows.
-  const { rows: visibleRows, readingRowIds } = useMemo(() => {
-    const readingRowIds: string[] = [];
-    // A replay can repeat an entry id. React can strand the earlier row's DOM
-    // when it reconciles duplicate keys, including across a thread switch.
-    const rowOccurrences = new Map<string | number, number>();
-    const rows = transcriptRenderItems.map((item) => {
-      const entryKey =
-        item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
-      const occurrence = rowOccurrences.get(entryKey) ?? 0;
-      rowOccurrences.set(entryKey, occurrence + 1);
-      const rowKey = JSON.stringify([props.threadId, entryKey, occurrence]);
-      const readingRowId = readingRowPrefix + rowKey;
-      readingRowIds.push(readingRowId);
-      // Anchor each item to its turn so external surfaces (the edited-file
-      // group timestamps) can scroll the transcript to a turn's position —
-      // by turn id, with the turn's end/start time as a fallback for turns
-      // whose id isn't directly on a rendered item (work-phase grouping).
-      const itemTurn =
-        item.type === "workPhaseGroup"
-          ? item.entries[0]?.turn
-          : item.entry.turn;
-      const turnId = itemTurn?.id;
-      const turnTime = itemTurn?.completedAt ?? itemTurn?.startedAt;
-      const toggleDescriptor =
-        item.type === "workPhaseGroup"
-          ? workPhaseGroupDescriptors.get(item.id) ?? item
-          : undefined;
-      const body =
-        item.type === "workPhaseGroup" ? (
-          <TranscriptWorkPhaseGroup
-            active={item.active}
-            activeLabelSuffix={item.activeLabelSuffix}
-            activeStartedAt={item.activeStartedAt}
-            activeVerb={item.activeVerb}
-            applications={props.applications}
-            collapsible={item.collapsible}
-            directoryPaths={stableDirectoryPaths}
-            desktopApi={props.desktopApi}
-            entries={item.entries}
-            expanded={isWorkPhaseGroupExpanded(toggleDescriptor!, expandedCommentaryGroupIds)}
-            expandedActivityIds={controlledExpandedActivityIds}
-            fileViewerContext={props.fileViewerContext}
-            label={item.label}
-            parentThreadId={props.parentThreadId ?? ""}
-            parentThreadBackend={props.parentThreadBackend}
-            skills={skills}
-            subAgents={props.subAgents}
-            threadLinkSource={props.threadLinkSource}
-            toggleKey={workPhaseGroupToggleKey(toggleDescriptor!)}
-            onActivityExpandedChange={setActivityExpanded}
-            onOpenImage={props.onOpenImage}
-            onToggle={toggleCommentaryGroup}
-          />
-        ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
-          <TranscriptRewindMarker
-            label={item.entry.summary}
-            undo={rewindUndo && undoableRewind
-              && item.entry.id === `${REWIND_MARKER_ENTRY_PREFIX}${undoableRewind}`
-              ? {
-                  busy: rewindUndo.busyId === undoableRewind,
-                  disabledReason: rewindUndo.disabledReason,
-                  onUndo: () => rewindUndo.onUndo(undoableRewind),
-                }
-              : undefined}
-          />
-        ) : isLaunchedTodoEntry(item.entry)
-          && launchedRecordById.has(launchedTodoIdFromEntry(item.entry) ?? "") ? (
-          <TranscriptLaunchedTodo
-            applications={props.applications}
-            desktopApi={props.desktopApi}
-            fileViewerContext={props.fileViewerContext}
-            record={launchedRecordById.get(launchedTodoIdFromEntry(item.entry)!)!}
-            skills={skills}
-            threadLinkSource={props.threadLinkSource}
-            onOpenStartedThread={onOpenStartedThread}
-          />
-        ) : item.entry.type === "activity" ? (
-          <TranscriptActivity
-            applications={props.applications}
-            directoryPaths={stableDirectoryPaths}
-            desktopApi={props.desktopApi}
-            entry={item.entry}
-            expanded={controlledExpandedActivityIds?.has(item.entry.id)}
-            fileViewerContext={props.fileViewerContext}
-            onExpandedChange={setActivityExpanded}
-            onOpenImage={props.onOpenImage}
-            skills={skills}
-            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
-          />
-        ) : item.entry.type === "plan" ? (
-          <TranscriptPlan
-            applications={props.applications}
-            desktopApi={props.desktopApi}
-            entry={item.entry}
-            fileViewerContext={props.fileViewerContext}
-            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
-          />
-        ) : item.entry.type === "reasoning" ? (
-          <TranscriptReasoning
-            applications={props.applications}
-            desktopApi={props.desktopApi}
-            entry={item.entry}
-            expanded={controlledExpandedActivityIds?.has(item.entry.id)}
-            fileViewerContext={props.fileViewerContext}
-            instanceId={props.threadLinkSource?.instanceId}
-            onExpandedChange={setActivityExpanded}
-            skills={skills}
-            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
-          />
-        ) : item.entry.type === "review" ? (
-          <TranscriptReview
-            applications={props.applications}
-            directoryPaths={stableDirectoryPaths}
-            desktopApi={props.desktopApi}
-            entry={item.entry}
-            parentThreadId={props.parentThreadId}
-            parentThreadBackend={props.parentThreadBackend}
-            fileViewerContext={props.fileViewerContext}
-            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
-          />
-        ) : (
-          <TranscriptMessage
-            applications={props.applications}
-            desktopApi={props.desktopApi}
-            message={item.entry}
-            parentThreadId={props.parentThreadId ?? ""}
-            parentThreadBackend={props.parentThreadBackend}
-            fileViewerContext={props.fileViewerContext}
-            skills={skills}
-            subAgents={props.subAgents}
-            threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
-            onOpenImage={props.onOpenImage}
-            asyncQuestionReplies={asyncQuestionReplies}
-            asyncQuestionSentAnswers={props.sentAsyncQuestionAnswers}
-            asyncQuestionsDismissed={props.dismissedAsyncQuestionMessageIds?.has(item.entry.id)}
-            onAnswerAsyncQuestions={props.onAnswerAsyncQuestions}
-            onAsyncQuestionsDismissedChange={props.onAsyncQuestionsDismissedChange}
-            onRewind={
-              rewindMessageIds?.has(item.entry.id)
-                ? onOpenRewind
-                : undefined
-            }
-            rewindDisabledReason={rewindDisabledReason}
-            rewindOpen={openRewindMessageId === item.entry.id}
-          />
-        );
-      return (
-        <div
-          key={rowKey}
-          id={readingRowId}
-          className="transcript-list__item"
-          role="listitem"
-          data-entry-id={
-            item.type === "workPhaseGroup" ? undefined : item.entry.id
-          }
-          data-linked-message={
-            item.type !== "workPhaseGroup"
-            && item.entry.id === highlightedMessageId
-              ? "true"
+  const presentation = useMemo(() => ({ expandedCommentaryGroupIds, controlledExpandedActivityIds, stableDirectoryPaths, skills }),
+    [expandedCommentaryGroupIds, controlledExpandedActivityIds, stableDirectoryPaths, skills]);
+  const rows = useMemo(() => {
+    const occurrences = new Map<string | number, number>();
+    return transcriptRenderItems.map(item => {
+      const key = item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
+      const occurrence = occurrences.get(key) ?? 0;
+      occurrences.set(key, occurrence + 1);
+      const turn = item.type === "workPhaseGroup" ? item.entries[0]?.turn : item.entry.turn;
+      return {
+        id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
+        presentation,
+        searchIdentity: item.type === "entry" ? item.entry : item.entries,
+        entryId: item.type === "entry" ? item.entry.id : undefined,
+        turnId: turn?.id,
+        turnTime: turn?.completedAt ?? turn?.startedAt,
+      };
+    });
+  }, [presentation, props.threadId, readingRowPrefix, transcriptRenderItems]);
+  const renderRow = useCallback((index: number) => {
+    const item = transcriptRenderItems[index]!;
+    const { id: readingRowId, turnId, turnTime } = rows[index]!;
+    const toggleDescriptor =
+      item.type === "workPhaseGroup"
+        ? workPhaseGroupDescriptors.get(item.id) ?? item
+        : undefined;
+    const body =
+      item.type === "workPhaseGroup" ? (
+        <TranscriptWorkPhaseGroup
+          active={item.active}
+          activeLabelSuffix={item.activeLabelSuffix}
+          activeStartedAt={item.activeStartedAt}
+          activeVerb={item.activeVerb}
+          applications={props.applications}
+          collapsible={item.collapsible}
+          directoryPaths={stableDirectoryPaths}
+          desktopApi={props.desktopApi}
+          entries={item.entries}
+          expanded={isWorkPhaseGroupExpanded(toggleDescriptor!, expandedCommentaryGroupIds)}
+          expandedActivityIds={controlledExpandedActivityIds}
+          fileViewerContext={props.fileViewerContext}
+          label={item.label}
+          parentThreadId={props.parentThreadId ?? ""}
+          parentThreadBackend={props.parentThreadBackend}
+          skills={skills}
+          subAgents={props.subAgents}
+          threadLinkSource={props.threadLinkSource}
+          toggleKey={workPhaseGroupToggleKey(toggleDescriptor!)}
+          onActivityExpandedChange={setActivityExpanded}
+          onOpenImage={props.onOpenImage}
+          onToggle={toggleCommentaryGroup}
+        />
+      ) : isRewindMarkerEntry(item.entry) && item.entry.type === "activity" ? (
+        <TranscriptRewindMarker
+          label={item.entry.summary}
+          undo={rewindUndo && undoableRewind
+            && item.entry.id === `${REWIND_MARKER_ENTRY_PREFIX}${undoableRewind}`
+            ? {
+                busy: rewindUndo.busyId === undoableRewind,
+                disabledReason: rewindUndo.disabledReason,
+                onUndo: () => rewindUndo.onUndo(undoableRewind),
+              }
+            : undefined}
+        />
+      ) : isLaunchedTodoEntry(item.entry)
+        && launchedRecordById.has(launchedTodoIdFromEntry(item.entry) ?? "") ? (
+        <TranscriptLaunchedTodo
+          applications={props.applications}
+          desktopApi={props.desktopApi}
+          fileViewerContext={props.fileViewerContext}
+          record={launchedRecordById.get(launchedTodoIdFromEntry(item.entry)!)!}
+          skills={skills}
+          threadLinkSource={props.threadLinkSource}
+          onOpenStartedThread={onOpenStartedThread}
+        />
+      ) : item.entry.type === "activity" ? (
+        <TranscriptActivity
+          applications={props.applications}
+          directoryPaths={stableDirectoryPaths}
+          desktopApi={props.desktopApi}
+          entry={item.entry}
+          expanded={controlledExpandedActivityIds?.has(item.entry.id)}
+          fileViewerContext={props.fileViewerContext}
+          onExpandedChange={setActivityExpanded}
+          onOpenImage={props.onOpenImage}
+          skills={skills}
+          threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
+        />
+      ) : item.entry.type === "plan" ? (
+        <TranscriptPlan
+          applications={props.applications}
+          desktopApi={props.desktopApi}
+          entry={item.entry}
+          fileViewerContext={props.fileViewerContext}
+          threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
+        />
+      ) : item.entry.type === "reasoning" ? (
+        <TranscriptReasoning
+          applications={props.applications}
+          desktopApi={props.desktopApi}
+          entry={item.entry}
+          expanded={controlledExpandedActivityIds?.has(item.entry.id)}
+          fileViewerContext={props.fileViewerContext}
+          instanceId={props.threadLinkSource?.instanceId}
+          onExpandedChange={setActivityExpanded}
+          skills={skills}
+          threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
+        />
+      ) : item.entry.type === "review" ? (
+        <TranscriptReview
+          applications={props.applications}
+          directoryPaths={stableDirectoryPaths}
+          desktopApi={props.desktopApi}
+          entry={item.entry}
+          parentThreadId={props.parentThreadId}
+          parentThreadBackend={props.parentThreadBackend}
+          fileViewerContext={props.fileViewerContext}
+          threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
+        />
+      ) : (
+        <TranscriptMessage
+          applications={props.applications}
+          desktopApi={props.desktopApi}
+          message={item.entry}
+          parentThreadId={props.parentThreadId ?? ""}
+          parentThreadBackend={props.parentThreadBackend}
+          fileViewerContext={props.fileViewerContext}
+          skills={skills}
+          subAgents={props.subAgents}
+          threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
+          onOpenImage={props.onOpenImage}
+          asyncQuestionReplies={asyncQuestionReplies}
+          asyncQuestionSentAnswers={props.sentAsyncQuestionAnswers}
+          asyncQuestionsDismissed={props.dismissedAsyncQuestionMessageIds?.has(item.entry.id)}
+          onAnswerAsyncQuestions={props.onAnswerAsyncQuestions}
+          onAsyncQuestionsDismissedChange={props.onAsyncQuestionsDismissedChange}
+          onRewind={
+            rewindMessageIds?.has(item.entry.id)
+              ? onOpenRewind
               : undefined
           }
-          data-turn-id={turnId || undefined}
-          data-turn-time={
-            typeof turnTime === "number" ? turnTime : undefined
-          }
-        >
-          {body}
-          {item.type !== "workPhaseGroup"
-          && item.entry.id === openRewindMessageId
-            ? rewindConfirmation
-            : null}
-        </div>
+          rewindDisabledReason={rewindDisabledReason}
+          rewindOpen={openRewindMessageId === item.entry.id}
+        />
       );
-    });
-    return { rows, readingRowIds };
+    return (
+      <div
+        key={readingRowId}
+        id={readingRowId}
+        className="transcript-list__item"
+        role="listitem"
+        data-entry-id={
+          item.type === "workPhaseGroup" ? undefined : item.entry.id
+        }
+        data-linked-message={
+          item.type !== "workPhaseGroup"
+          && item.entry.id === highlightedMessageId
+            ? "true"
+            : undefined
+        }
+        data-turn-id={turnId || undefined}
+        data-turn-time={
+          typeof turnTime === "number" ? turnTime : undefined
+        }
+      >
+        {body}
+        {item.type !== "workPhaseGroup"
+        && item.entry.id === openRewindMessageId
+          ? rewindConfirmation
+          : null}
+      </div>
+    );
   }, [
-    transcriptRenderItems, props.threadId, readingRowPrefix, highlightedMessageId,
+    transcriptRenderItems, rows, workPhaseGroupDescriptors, highlightedMessageId,
     props.applications, stableDirectoryPaths, props.desktopApi, props.fileViewerContext,
     props.parentThreadId, props.parentThreadBackend, skills, props.subAgents, props.threadLinkSource,
     expandedCommentaryGroupIds, controlledExpandedActivityIds, setActivityExpanded, toggleCommentaryGroup,
@@ -1138,10 +1138,6 @@ export function TranscriptList(props: TranscriptListProps) {
     openRewindMessageId, rewindConfirmation,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
-  useLayoutEffect(() => {
-    committedReadingRowIds.current = readingRowIds;
-  }, [readingRowIds]);
-
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {
     const container = scrollContainerRef.current;
     if (!container) {
@@ -1222,6 +1218,14 @@ export function TranscriptList(props: TranscriptListProps) {
       });
     }
   }, [captureSnapshot, readingAnchor]);
+
+  const onWindowCommit = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || isGluedToBottomRef.current || isSidebarResizing()) return;
+    if (!readingAnchor.restore(container)) {
+      readingAnchor.capture(container, committedReadingRowIds.current, true);
+    }
+  }, [readingAnchor]);
 
   const scrollToBottom = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -1316,10 +1320,7 @@ export function TranscriptList(props: TranscriptListProps) {
     if (handledLinkedMessageRequestRef.current === requestKey) {
       return;
     }
-    const target = [...(scrollContentRef.current?.querySelectorAll<HTMLElement>(
-      "[data-entry-id]",
-    ) ?? [])].find((entry) => entry.dataset.entryId === messageId);
-    if (target) {
+    const landed = (target: HTMLElement) => {
       handledLinkedMessageRequestRef.current = requestKey;
       linkedMessageHistoryRequestRef.current = undefined;
       disableBottomGlue();
@@ -1327,6 +1328,18 @@ export function TranscriptList(props: TranscriptListProps) {
       transcriptItemBox(target).scrollIntoView({ behavior: "smooth", block: "center" });
       setHighlightedMessageId(messageId);
       onLinkedMessageHandled?.();
+    };
+    const window = transcriptWindowIn(scrollContainerRef.current);
+    const row = window?.rows.find(candidate => candidate.entryId === messageId);
+    if (window && row) {
+      window.reveal(row.id, landed);
+      return;
+    }
+    const target = [...(scrollContentRef.current?.querySelectorAll<HTMLElement>(
+      "[data-entry-id]",
+    ) ?? [])].find(entry => entry.dataset.entryId === messageId);
+    if (target) {
+      landed(target);
       return;
     }
     if (
@@ -1703,8 +1716,14 @@ export function TranscriptList(props: TranscriptListProps) {
           inner wrapper sits between the list role and its items in
           the a11y tree and the rule fails.
         */}
-        <div ref={scrollContentRef} className="transcript-list__content" role="presentation">
-          {visibleRows}
+        <TranscriptVirtualRows
+          contentRef={scrollContentRef}
+          rows={rows}
+          renderRow={renderRow}
+          mountedIds={committedReadingRowIds}
+          glued={isGluedToBottomRef}
+          onWindowCommit={onWindowCommit}
+        >
           {props.pendingStatusText || props.runningTurnUsageText ? (
             /*
               The thinking line is a live region (role="status"), and
@@ -1814,7 +1833,7 @@ export function TranscriptList(props: TranscriptListProps) {
               onRespond={props.onRespondToPendingRequest}
             />
           ) : null}
-        </div>
+        </TranscriptVirtualRows>
       </div>
 
       {/* Scroll-edge fade overlays (issue #240). Always rendered so

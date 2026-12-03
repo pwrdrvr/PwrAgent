@@ -187,3 +187,23 @@ describe("transcript bottom-glue detacher registry", () => {
     );
   });
 });
+
+it("lets End supersede a disclosure correction queued in the same frame", () => {
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => { frames.set(1, frame); return 1; });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+  const { control, scroller, state } = modelScroller(400, 200);
+  const uninstall = installDisclosureAnchor(scroller, () => {});
+  try {
+    control.click();
+    state.scrollHeight += 100;
+    scroller.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+    state.scrollTop = 9000;
+    frames.forEach(frame => frame(0));
+    expect(state.scrollTop).toBe(9000);
+  } finally {
+    uninstall();
+    scroller.remove();
+    vi.unstubAllGlobals();
+  }
+});
