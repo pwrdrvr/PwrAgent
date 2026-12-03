@@ -24,9 +24,20 @@ vi.mock("../../features/thread-detail/live-transcript-activity", async (importOr
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
-type Step = "tool" | "reply" | "spanningTool";
+/**
+ * Stops the wall clock, so every live row carries the same stamp. Placement
+ * that consults time instead of observed order then shows up as a wrong
+ * order on every run, not on the runs where two events share a millisecond.
+ */
+function freezeClock(): void {
+  const frozenAt = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(frozenAt);
+}
+
+type Step = "tool" | "reply" | "spanningTool" | "steer";
 
 const threadId = "long-turn";
 const turnId = "turn-1";
@@ -51,8 +62,8 @@ function notification(method: string, params: Record<string, unknown>): AgentEve
 
 /**
  * Streams one running turn: a prompt, then each step as a command that starts
- * and completes, an assistant message that streams and completes, or a
- * command that runs while a message streams.
+ * and completes, an assistant message that streams and completes, a command
+ * that runs while a message streams, or a user message sent mid-turn.
  * Returns the item ids in the order they began.
  */
 function turnEvents(steps: Step[]): { events: AgentEvent[]; itemOrder: string[] } {
@@ -89,6 +100,13 @@ function turnEvents(steps: Step[]): { events: AgentEvent[]; itemOrder: string[] 
         }),
         notification("item/completed", {
           item: { id, type: "commandExecution", command: "ls", status: "completed", aggregatedOutput: "" },
+        }),
+      );
+    } else if (step === "steer") {
+      // A user message the operator sent while the turn was running.
+      events.push(
+        notification("item/completed", {
+          item: { id, type: "userMessage", text: `Steer ${id}`, content: [] },
         }),
       );
     } else {
@@ -159,29 +177,41 @@ it("places a long turn's live rows with work linear in the turn per event", asyn
   expect(long / short).toBeLessThan(5);
 });
 
-// Steers are left out: a mid-turn user message is ordered by wall-clock time,
-// so its place among the turn's rows varies from run to run.
+async function displayedOrderOf(steps: Step[]): Promise<{ displayed: string[]; itemOrder: string[] }> {
+  const { hook, emit } = await mountIdleThread();
+  const { events, itemOrder } = turnEvents(steps);
+  try {
+    for (const event of events) {
+      emit(event);
+    }
+    return { displayed: displayedItemOrder(hook.result.current.entries), itemOrder };
+  } finally {
+    hook.unmount();
+  }
+}
+
 it("shows a live turn's items in the order they began", async () => {
+  freezeClock();
   await fc.assert(
     fc.asyncProperty(
-      fc.array(fc.constantFrom<Step>("tool", "reply", "spanningTool"), {
+      fc.array(fc.constantFrom<Step>("tool", "reply", "spanningTool", "steer"), {
         minLength: 1,
         maxLength: 40,
         size: "max",
       }),
       async (steps) => {
-        const { hook, emit } = await mountIdleThread();
-        const { events, itemOrder } = turnEvents(steps);
-        try {
-          for (const event of events) {
-            emit(event);
-          }
-          expect(displayedItemOrder(hook.result.current.entries)).toEqual(itemOrder);
-        } finally {
-          hook.unmount();
-        }
+        const { displayed, itemOrder } = await displayedOrderOf(steps);
+        expect(displayed).toEqual(itemOrder);
       },
     ),
     { numRuns: 5 },
   );
+});
+
+it("keeps a steer below the command that ran before it", async () => {
+  // Counterexample: a Codex steer arrives as a plain user item, so it was
+  // placed by its wall-clock stamp and rose above the command before it.
+  freezeClock();
+  const { displayed } = await displayedOrderOf(["tool", "steer", "tool"]);
+  expect(displayed).toEqual(["user:prompt", "tool-0", "steer-1", "tool-2"]);
 });

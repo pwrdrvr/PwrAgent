@@ -8892,13 +8892,30 @@ export function useThreadSessionState(params: {
                 || current.pendingAssistantMessage?.turn?.id === mergedUserMessageEntry.turn?.id
               )
             );
-            // A late-arriving non-steered opening prompt may reach the window
-            // after the agent's first reply. Only allocate a new live sequence
-            // for steered messages or turns with no prior live entries so a
-            // late opening prompt can still place itself above that reply by
-            // its earlier send timestamp.
+            // Only a turn's first user message opens it. Once the turn shows
+            // another acknowledged user message, this one was sent mid-turn,
+            // whether or not it carries the steered marker: Codex publishes a
+            // steer as a plain user item. A pending copy is not evidence,
+            // since it may be this very prompt's own echo.
+            const followsSameTurnUserMessage = Boolean(
+              mergedUserMessageEntry.turn?.id
+              && current.response?.replay.entries.some(
+                (entry) => entry.type === "message"
+                  && entry.role === "user"
+                  && entry.id !== mergedUserMessageEntry.id
+                  && !isPendingEntryId(entry.id)
+                  && entry.turn?.id === mergedUserMessageEntry.turn?.id,
+              )
+            );
+            // A late-arriving opening prompt may reach the window after the
+            // agent's first reply. Only allocate a new live sequence for
+            // mid-turn messages or turns with no prior live entries so a late
+            // opening prompt can still place itself above that reply by its
+            // earlier send timestamp.
             const shouldAllocateUserSequence =
-              isSteeredMessage(mergedUserMessageEntry) || !hasExistingSameTurnEntries;
+              isSteeredMessage(mergedUserMessageEntry)
+              || followsSameTurnUserMessage
+              || !hasExistingSameTurnEntries;
             const userSequence =
               readRendererSequence(mergedUserMessageEntry)
               ?? readRendererSequence(existingUserEntry)
