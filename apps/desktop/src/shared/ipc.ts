@@ -829,6 +829,9 @@ export const NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL =
 /** Cover image for a PDF the owner retained when it was sent in a turn. */
 export const NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL =
   "navigation:render-transcript-pdf-cover";
+/** Open a retained sent PDF in the default app; never an arbitrary path. */
+export const NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL =
+  "navigation:open-transcript-pdf";
 /**
  * Recently referenced files for the reference picker's Files tab —
  * `list` reads the persisted most-recent-first list; `record` is a

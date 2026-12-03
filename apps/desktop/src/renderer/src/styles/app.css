@@ -35088,7 +35088,6 @@ a.transcript-message__messaging-origin:focus-visible {
   line-height: 1.25;
 }
 
-.transcript-message__file-chip--action,
 .transcript-file-card--action {
   color: inherit;
   font: inherit;
@@ -35096,12 +35095,10 @@ a.transcript-message__messaging-origin:focus-visible {
   cursor: pointer;
 }
 
-.transcript-message__file-chip--action:hover,
 .transcript-file-card--action:hover {
   border-color: var(--border-strong);
 }
 
-.transcript-message__file-chip--action:focus-visible,
 .transcript-file-card--action:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

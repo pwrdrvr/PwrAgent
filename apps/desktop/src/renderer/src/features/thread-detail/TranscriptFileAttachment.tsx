@@ -5,7 +5,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 
 export type TranscriptFileAttachmentApi = Pick<
   DesktopApi,
-  "openPath" | "renderTranscriptPdfCover"
+  "openTranscriptPdf" | "renderTranscriptPdfCover"
 >;
 
 type CoverState =
@@ -16,34 +16,51 @@ type CoverState =
 /**
  * A retained copy never changes, so its path names exactly one cover. Keep a
  * bounded set per window: a transcript remounts on search and thread switches,
- * and re-rendering page one through pdf.js each time would be wasted work.
+ * and asking main to re-render page one each time would be wasted work.
+ * Finished covers are also kept synchronously so a remount draws them at once.
  */
 const MAX_CACHED_COVERS = 48;
-const coverCache = new Map<string, Promise<RenderTranscriptPdfCoverResponse>>();
+const pendingCovers = new Map<string, Promise<RenderTranscriptPdfCoverResponse>>();
+const finishedCovers = new Map<string, RenderTranscriptPdfCoverResponse>();
+
+function rememberCover(filePath: string, cover: RenderTranscriptPdfCoverResponse): void {
+  finishedCovers.delete(filePath);
+  finishedCovers.set(filePath, cover);
+  while (finishedCovers.size > MAX_CACHED_COVERS) {
+    const oldest = finishedCovers.keys().next().value;
+    if (oldest === undefined) break;
+    finishedCovers.delete(oldest);
+  }
+}
 
 function loadCover(
   render: NonNullable<TranscriptFileAttachmentApi["renderTranscriptPdfCover"]>,
   filePath: string,
 ): Promise<RenderTranscriptPdfCoverResponse> {
-  const cached = coverCache.get(filePath);
-  if (cached) {
-    coverCache.delete(filePath);
-    coverCache.set(filePath, cached);
-    return cached;
+  const finished = finishedCovers.get(filePath);
+  if (finished) {
+    rememberCover(filePath, finished);
+    return Promise.resolve(finished);
   }
-  const pending = render({ path: filePath });
-  coverCache.set(filePath, pending);
-  while (coverCache.size > MAX_CACHED_COVERS) {
-    const oldest = coverCache.keys().next().value;
-    if (oldest === undefined) break;
-    coverCache.delete(oldest);
-  }
-  return pending;
+  const pending = pendingCovers.get(filePath);
+  if (pending) return pending;
+  // A failure is not remembered: the next mount asks again.
+  const request = render({ path: filePath }).then(
+    (cover) => {
+      rememberCover(filePath, cover);
+      return cover;
+    },
+  ).finally(() => {
+    pendingCovers.delete(filePath);
+  });
+  pendingCovers.set(filePath, request);
+  return request;
 }
 
 /** Test seam: covers are cached per window for the life of the renderer. */
 export function clearTranscriptPdfCoverCache(): void {
-  coverCache.clear();
+  pendingCovers.clear();
+  finishedCovers.clear();
 }
 
 export function isPdfFilePart(filePart: AppServerThreadFilePart): boolean {
@@ -70,6 +87,12 @@ function pageCountLabel(pageCount: number): string {
   return pageCount === 1 ? "1 page" : `${pageCount} pages`;
 }
 
+function initialCoverState(wantsCover: boolean, filePath: string | undefined): CoverState {
+  if (!wantsCover || !filePath) return { status: "unavailable" };
+  const finished = finishedCovers.get(filePath);
+  return finished ? { status: "ready", cover: finished } : { status: "loading" };
+}
+
 export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(props: {
   desktopApi?: TranscriptFileAttachmentApi;
   filePart: AppServerThreadFilePart;
@@ -78,14 +101,20 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
   const isPdf = isPdfFilePart(filePart);
   const filePath = filePart.path;
   const renderCover = desktopApi?.renderTranscriptPdfCover;
-  const openPath = desktopApi?.openPath;
+  const openPdf = desktopApi?.openTranscriptPdf;
   const wantsCover = isPdf && Boolean(filePath) && Boolean(renderCover);
   const [cover, setCover] = useState<CoverState>(() =>
-    wantsCover ? { status: "loading" } : { status: "unavailable" });
+    initialCoverState(wantsCover, filePath));
 
   useEffect(() => {
     if (!isPdf || !filePath || !renderCover) {
       setCover({ status: "unavailable" });
+      return;
+    }
+    const finished = finishedCovers.get(filePath);
+    if (finished) {
+      rememberCover(filePath, finished);
+      setCover({ status: "ready", cover: finished });
       return;
     }
     let current = true;
@@ -103,18 +132,13 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
     };
   }, [filePath, isPdf, renderCover]);
 
-  const open = filePath && openPath
-    ? () => {
-        void openPath({ path: filePath }).catch(() => undefined);
-      }
-    : undefined;
   const badge = isPdf ? "PDF" : "FILE";
   const size = formatAttachmentByteSize(filePart.sizeBytes);
 
   if (cover.status === "unavailable") {
     const meta = [filePart.mimeType, size].filter(Boolean).join(" | ");
-    const content = (
-      <>
+    return (
+      <div className="transcript-message__file-chip">
         <span className="transcript-message__file-badge" aria-hidden="true">
           {badge}
         </span>
@@ -122,22 +146,17 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
           <span className="transcript-message__file-name">{filePart.name}</span>
           <span className="transcript-message__file-meta">{meta}</span>
         </span>
-      </>
-    );
-    return open ? (
-      <button
-        type="button"
-        className="transcript-message__file-chip transcript-message__file-chip--action"
-        aria-label={`Open ${filePart.name}`}
-        onClick={open}
-      >
-        {content}
-      </button>
-    ) : (
-      <div className="transcript-message__file-chip">{content}</div>
+      </div>
     );
   }
 
+  // Only a cover the owner rendered proves the path is a retained PDF on this
+  // machine, so only then does the card open it.
+  const open = cover.status === "ready" && filePath && openPdf
+    ? () => {
+        void openPdf({ path: filePath }).catch(() => undefined);
+      }
+    : undefined;
   const meta = [
     badge,
     cover.status === "ready" ? pageCountLabel(cover.cover.pageCount) : undefined,
@@ -163,7 +182,12 @@ export const TranscriptFileAttachment = memo(function TranscriptFileAttachment(p
         {coverBody}
       </span>
       <span className="transcript-file-card__copy">
-        <span className="transcript-file-card__name">{filePart.name}</span>
+        <span
+          className="transcript-file-card__name tooltip-target"
+          data-tooltip={filePart.name}
+        >
+          {filePart.name}
+        </span>
         <span className="transcript-file-card__meta">{meta}</span>
       </span>
     </>

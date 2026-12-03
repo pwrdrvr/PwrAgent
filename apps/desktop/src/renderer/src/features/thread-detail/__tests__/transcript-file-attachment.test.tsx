@@ -23,23 +23,38 @@ afterEach(() => {
 describe("TranscriptFileAttachment", () => {
   it("shows a retained PDF's cover and page count, and opens the retained copy", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
-    const openPath = vi.fn(async () => ({ opened: true }));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
     const { container } = render(
       <TranscriptFileAttachment
-        desktopApi={{ openPath, renderTranscriptPdfCover }}
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
         filePart={pdfPart}
       />,
     );
 
     expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
     expect(container.querySelector("img")).toHaveAttribute("src", cover.dataUrl);
+    expect(screen.getByText("Resume.pdf")).toHaveAttribute("data-tooltip", "Resume.pdf");
     expect(renderTranscriptPdfCover).toHaveBeenCalledWith({ path: retainedPdf });
 
     fireEvent.click(screen.getByRole("button", { name: "Open Resume.pdf" }));
-    expect(openPath).toHaveBeenCalledWith({ path: retainedPdf });
+    expect(openTranscriptPdf).toHaveBeenCalledWith({ path: retainedPdf });
   });
 
-  it("renders each retained cover once across remounts", async () => {
+  it("does not offer to open a PDF before its cover proves the copy is local", () => {
+    const renderTranscriptPdfCover = vi.fn(() => new Promise<typeof cover>(() => undefined));
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
+    render(
+      <TranscriptFileAttachment
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={pdfPart}
+      />,
+    );
+
+    expect(screen.getByText("Resume.pdf")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("draws a cached cover on the first render after a remount, without asking main again", async () => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
     const first = render(
       <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
@@ -47,33 +62,48 @@ describe("TranscriptFileAttachment", () => {
     await screen.findByText("PDF · 3 pages · 270 KB");
     first.unmount();
 
-    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
-    await screen.findByText("PDF · 3 pages · 270 KB");
+    const second = render(
+      <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
+    );
+    expect(second.container.querySelector("img")).toHaveAttribute("src", cover.dataUrl);
     expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to the file chip when the owner cannot render the cover", async () => {
-    const renderTranscriptPdfCover = vi.fn(async () => {
-      throw new Error("Only attachments retained with a thread can be previewed.");
-    });
-    render(
+  it("falls back to a static chip on failure, and asks again on the next mount", async () => {
+    const renderTranscriptPdfCover = vi.fn()
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockResolvedValueOnce(cover);
+    const first = render(
       <TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />,
     );
-
     expect(await screen.findByText("application/pdf | 270 KB")).toBeInTheDocument();
-    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    first.unmount();
+
+    render(<TranscriptFileAttachment desktopApi={{ renderTranscriptPdfCover }} filePart={pdfPart} />);
+    expect(await screen.findByText("PDF · 3 pages · 270 KB")).toBeInTheDocument();
+    expect(renderTranscriptPdfCover).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a static chip for a file sent before paths were retained", () => {
+  it.each([
+    ["a file sent before paths were retained", { type: "file" as const, name: "notes.pdf" }],
+    ["a retained file that is not a PDF", {
+      type: "file" as const,
+      name: "deploy.command",
+      mimeType: "text/plain",
+      path: "/profiles/test/state/thread-assets/claude/t1/def/deploy.command",
+    }],
+  ])("keeps a static chip for %s", (_label, filePart) => {
     const renderTranscriptPdfCover = vi.fn(async () => cover);
+    const openTranscriptPdf = vi.fn(async () => ({ opened: true }));
     render(
       <TranscriptFileAttachment
-        desktopApi={{ renderTranscriptPdfCover }}
-        filePart={{ type: "file", name: "notes.pdf" }}
+        desktopApi={{ openTranscriptPdf, renderTranscriptPdfCover }}
+        filePart={filePart}
       />,
     );
 
-    expect(screen.getByText("notes.pdf")).toBeInTheDocument();
+    expect(screen.getByText(filePart.name)).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(renderTranscriptPdfCover).not.toHaveBeenCalled();
   });

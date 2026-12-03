@@ -165,6 +165,7 @@ type TranscriptListProps = {
     | "readMarkdownFile"
     | "onAgentEvent"
     | "readThread"
+    | "openTranscriptPdf"
     | "renderTranscriptPdfCover"
   > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload">>;
   directoryPaths?: string[];

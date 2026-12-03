@@ -1596,6 +1596,16 @@ export type RenderTranscriptPdfCoverResponse = {
   width: number;
 };
 
+/** Open a sent PDF's retained copy in the operating system's default app. */
+export type OpenTranscriptPdfRequest = {
+  path: string;
+};
+
+export type OpenTranscriptPdfResponse = {
+  opened: boolean;
+  error?: string;
+};
+
 /**
  * Recently referenced files for the composer's reference picker. The main
  * process persists a small most-recent-first list of paths (capped,

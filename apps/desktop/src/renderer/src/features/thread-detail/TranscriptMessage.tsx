@@ -87,6 +87,7 @@ type TranscriptMessageProps = {
     | "openPath"
     | "readMarkdownFile"
     | "readThread"
+    | "openTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
@@ -1363,6 +1364,7 @@ function renderMessageSegment(params: {
     | "openMarkdownFileViewer"
     | "openPath"
     | "readMarkdownFile"
+    | "openTranscriptPdf"
     | "renderTranscriptPdfCover"
   >;
   fileViewerContext?: MarkdownFileViewerContext;

@@ -346,6 +346,8 @@ import type {
   RenderComposerPdfPreviewResponse,
   RenderTranscriptPdfCoverRequest,
   RenderTranscriptPdfCoverResponse,
+  OpenTranscriptPdfRequest,
+  OpenTranscriptPdfResponse,
   ListModelSettingsRecentsRequest,
   ListModelSettingsRecentsResponse,
   ListRecentFileReferencesRequest,
@@ -1367,6 +1369,7 @@ import {
   NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL,
   NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL,
   NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
+  NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL,
   NAVIGATION_RECORD_MODEL_SETTINGS_RECENT_CHANNEL,
   NAVIGATION_RECORD_RECENT_FILE_REFERENCES_CHANNEL,
   NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
@@ -3912,6 +3915,10 @@ const desktopApi = Object.freeze({
       NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL,
       request,
     ),
+  openTranscriptPdf: async (
+    request: OpenTranscriptPdfRequest,
+  ): Promise<OpenTranscriptPdfResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL, request),
   listRecentFileReferences: async (
     request: ListRecentFileReferencesRequest = {},
   ): Promise<ListRecentFileReferencesResponse> =>

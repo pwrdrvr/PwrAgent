@@ -4,7 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { storeThreadAsset } from "../app-server/thread-assets";
-import { renderRetainedTranscriptPdfCover } from "../pdf/transcript-pdf-cover";
+import {
+  clearRetainedTranscriptPdfCoverCache,
+  renderRetainedTranscriptPdfCover,
+  resolveRetainedTranscriptPdf,
+} from "../pdf/transcript-pdf-cover";
 
 const jeepStickerPageFixture = fileURLToPath(
   new URL("./fixtures/pdf/jeep-sticker-page-size.pdf", import.meta.url),
@@ -20,6 +24,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  clearRetainedTranscriptPdfCoverCache();
   vi.unstubAllEnvs();
   await rm(testRoot, { recursive: true, force: true });
 });
@@ -59,9 +64,23 @@ describe("transcript PDF covers", () => {
     await expect(renderRetainedTranscriptPdfCover({ path: candidate })).rejects.toThrow();
   });
 
-  it("refuses a retained attachment that is not a PDF", async () => {
-    const retained = await storeThreadAsset(owner, Buffer.from("plain text"), "notes.pdf");
+  it("refuses a retained attachment that is not a PDF, for rendering and for opening", async () => {
+    const retained = await storeThreadAsset(owner, Buffer.from("#!/bin/sh\necho hi\n"), "deploy.command");
     await expect(renderRetainedTranscriptPdfCover({ path: retained }))
       .rejects.toThrow("not a PDF");
+    await expect(resolveRetainedTranscriptPdf({ path: retained }))
+      .rejects.toThrow("not a PDF");
+  });
+
+  it("resolves only a retained PDF for opening", async () => {
+    const retained = await storeThreadAsset(
+      owner,
+      await readFile(jeepStickerPageFixture),
+      "sticker.pdf",
+    );
+    await expect(resolveRetainedTranscriptPdf({ path: retained }))
+      .resolves.toMatch(/sticker\.pdf$/);
+    await expect(resolveRetainedTranscriptPdf({ path: "/Applications/Calculator.app" }))
+      .rejects.toThrow("Only attachments retained with a thread");
   });
 });
