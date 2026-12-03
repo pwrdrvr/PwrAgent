@@ -2087,6 +2087,38 @@ const replayActivityMatches = new WeakMap<
   AppServerThreadEntry[],
   WeakMap<AppServerThreadActivityEntry, boolean>
 >();
+const replayActivityExactMatches = new WeakMap<
+  AppServerThreadEntry[],
+  WeakMap<AppServerThreadActivityEntry, boolean>
+>();
+
+/**
+ * The replay holds this live row under its own ids. A command-text or diff
+ * match cannot settle a row the read could not have seen: the same command
+ * run again matches the text of its earlier run.
+ */
+function hasExactReplayActivity(
+  entries: AppServerThreadEntry[],
+  optimistic: AppServerThreadActivityEntry,
+): boolean {
+  let matches = replayActivityExactMatches.get(entries);
+  if (!matches) {
+    matches = new WeakMap();
+    replayActivityExactMatches.set(entries, matches);
+  }
+  const cached = matches.get(optimistic);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const index = getReplayActivityIndex(entries);
+  const matched = index.activityIds.has(optimistic.id)
+    || (
+      optimistic.details.length > 0
+      && optimistic.details.every((detail) => index.byDetailId.has(detail.id))
+    );
+  matches.set(optimistic, matched);
+  return matched;
+}
 
 function hasMatchingReplayActivity(
   entries: AppServerThreadEntry[],
@@ -2248,7 +2280,9 @@ function pruneOptimisticEntries(
         return false;
       }
 
-      return !hasMatchingReplayActivity(response.replay.entries, entry);
+      return seenAfterCapture
+        ? !hasExactReplayActivity(response.replay.entries, entry)
+        : !hasMatchingReplayActivity(response.replay.entries, entry);
     }
 
     return !getReplayActivityIndex(response.replay.entries).entryIds.has(entry.id);
