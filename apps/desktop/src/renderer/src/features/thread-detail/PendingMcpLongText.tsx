@@ -86,7 +86,7 @@ export function PendingMcpLongText(props: PendingMcpLongTextProps) {
         aria-label={`${props.label}, full text`}
         tabIndex={0}
       >
-        {preview ? <ThreadMarkdown allowHtml={false} text={props.value} variant="summary" /> : props.value}
+        {preview ? <ThreadMarkdown allowHtml={false} text={props.value} /> : props.value}
       </div>
     </div>
   );
