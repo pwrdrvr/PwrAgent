@@ -2,6 +2,8 @@ import {
   Fragment, useCallback, useLayoutEffect, useMemo, useReducer, useRef, useState,
   type ReactElement, type ReactNode, type RefObject,
 } from "react";
+import { ModalOwner } from "../../lib/useModalDialog";
+import { isRecordedTranscriptAppend } from "../../lib/transcript-append";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { isSidebarResizing, subscribeSidebarResizing } from "../../lib/sidebar-resize-signal";
 import { TranscriptDisclosures } from "./transcript-disclosure-state";
@@ -27,15 +29,42 @@ type Props = {
   children: ReactNode;
 };
 
+function TranscriptRowOwner({ id, retain, children }: {
+  id: string; retain: (id: string) => () => void; children: ReactNode;
+}) {
+  const retainOwner = useCallback(() => retain(id), [id, retain]);
+  return <ModalOwner.Provider value={retainOwner}>{children}</ModalOwner.Provider>;
+}
+
 export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searchPresentation, renderRow, mountedIds, glued, onWindowCommit, children }: Props) {
   const enabled = rows.length > TRANSCRIPT_WINDOW_THRESHOLD;
   const disclosures = useRef(new Map<string, Set<string>>());
   const heights = useRef(new Map<string, number>());
-  const model = useMemo(() => ({
-    positions: new Map(rows.map((row, i) => [row.id, i])),
-    index: new TranscriptHeightIndex(rows.map((row) => heights.current.get(row.id) ?? ESTIMATED_STRIDE)),
-  }), [rows]);
+  const committed = useRef<{ rows: readonly TranscriptWindowRow[]; index: TranscriptHeightIndex; positions: Map<string, number> }>(undefined);
+  const model = useMemo(() => {
+    const prior = committed.current;
+    const append = prior && prior.index.length === prior.rows.length && isRecordedTranscriptAppend(prior.rows, rows);
+    const positions = append ? prior.positions : new Map<string, number>();
+    const sizes: number[] = [];
+    for (let i = append ? prior.rows.length : 0; i < rows.length; i++) {
+      const id = rows[i]!.id;
+      positions.set(id, i);
+      const size = heights.current.get(id) ?? ESTIMATED_STRIDE;
+      if (append) prior.index.append(size);
+      else sizes.push(size);
+    }
+    // An old committed navigation closure can run while React prepares an
+    // append. Restrict its lookups to the length of its own snapshot.
+    const positionOf = (id: string) => {
+      const position = positions.get(id);
+      return position !== undefined && position < rows.length ? position : undefined;
+    };
+    const index = append ? prior.index : new TranscriptHeightIndex(sizes);
+    return { rows, positions, index, append, positionOf };
+  }, [rows]);
   useLayoutEffect(() => {
+    committed.current = model;
+    if (model.append) return;
     for (const id of disclosures.current.keys()) {
       if (!model.positions.has(id)) disclosures.current.delete(id);
     }
@@ -54,12 +83,24 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   const [search, setSearch] = useState<TranscriptWindowSearch>();
   const pending = useRef<{ id: string; landed: (row: HTMLElement) => void } | undefined>(undefined);
   const [, invalidateWindow] = useReducer((revision: number) => revision + 1, 0);
+  const [modalOwners, setModalOwners] = useState(() => new Map<string, number>());
+  const retainModalOwner = useCallback((id: string) => {
+    const update = (delta: number) => setModalOwners(current => {
+      const next = new Map(current);
+      const count = (next.get(id) ?? 0) + delta;
+      if (count) next.set(id, count);
+      else next.delete(id);
+      return next;
+    });
+    update(1);
+    return () => update(-1);
+  }, []);
   const viewport = anchor.current;
-  const position = viewport.id ? model.positions.get(viewport.id) : undefined;
+  const position = viewport.id ? model.positionOf(viewport.id) : undefined;
   const top = position === undefined || glued.current
     ? Math.max(0, model.index.offset(rows.length) - viewport.height)
     : model.index.offset(position) + viewport.within;
-  const [first, last] = enabled ? model.index.window(top, viewport.height) : [0, rows.length - 1];
+  const [first, last] = enabled ? model.index.window(top, viewport.height, rows.length) : [0, rows.length - 1];
   // Find observes live DOM mutations. Keep the single streaming row in its
   // index while reading elsewhere, so each delta updates just that row.
   const searchPin = search && pendingRowIndex;
@@ -69,17 +110,17 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     if (searchPin !== undefined && searchPin >= 0) indices.add(searchPin);
     // Native copy traverses the DOM between the two endpoints. Keep that
     // interval in document flow until the operator collapses the selection.
-    const start = selected.start === undefined ? undefined : model.positions.get(selected.start);
-    const end = selected.end === undefined ? undefined : model.positions.get(selected.end);
+    const start = selected.start === undefined ? undefined : model.positionOf(selected.start);
+    const end = selected.end === undefined ? undefined : model.positionOf(selected.end);
     if (start !== undefined && end !== undefined) {
       for (let i = start; i <= end; i++) indices.add(i);
     }
-    for (const id of pins) {
-      const index = model.positions.get(id);
+    for (const id of [...pins, ...modalOwners.keys()]) {
+      const index = model.positionOf(id);
       if (index !== undefined) indices.add(index);
     }
     return [...indices].sort((a, b) => a - b);
-  }, [first, last, model, pins, searchPin, selected]);
+  }, [first, last, model, modalOwners, pins, searchPin, selected]);
   const mounted = useMemo(() => visible.map(i => rows[i]!.id), [rows, visible]);
   const renderRememberedRow = useCallback((i: number) => {
     const { id } = rows[i]!;
@@ -88,8 +129,12 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
       state = new Set();
       disclosures.current.set(id, state);
     }
-    return <TranscriptDisclosures.Provider key={id} value={state}>{renderRow(i)}</TranscriptDisclosures.Provider>;
-  }, [renderRow, rows]);
+    return (
+      <TranscriptRowOwner key={id} id={id} retain={retainModalOwner}>
+        <TranscriptDisclosures.Provider value={state}>{renderRow(i)}</TranscriptDisclosures.Provider>
+      </TranscriptRowOwner>
+    );
+  }, [renderRow, retainModalOwner, rows]);
   const rendered = useMemo(() => visible.map(renderRememberedRow), [visible, renderRememberedRow]);
 
   const sync = useEventCallback(() => {
@@ -97,10 +142,10 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     if (!scroller || !enabled || isSidebarResizing()) return;
     const height = scroller.clientHeight || 600;
     const offset = scroller.scrollTop;
-    const index = model.index.rowAt(offset);
+    const index = model.index.rowAt(offset, rows.length);
     anchor.current = { id: rows[index]?.id, within: offset - model.index.offset(index), height };
     const windowTop = glued.current ? Math.max(0, model.index.offset(rows.length) - height) : offset;
-    const [start, end] = model.index.window(windowTop, height);
+    const [start, end] = model.index.window(windowTop, height, rows.length);
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();
     const pinned = new Set<string>();
@@ -139,7 +184,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     if (spanChanged) selectionSpan.current = { start: selectionStart, end: selectionEnd };
     // A clamped scroll can leave a navigation target outside the estimated
     // range. Mount it for the landing callback even at an unchanged offset.
-    const target = pending.current && model.positions.get(pending.current.id);
+    const target = pending.current && model.positionOf(pending.current.id);
     if (target !== undefined && (target < start || target > end)) pinned.add(rows[target]!.id);
     const ids = [...pinned];
     const pinsChanged = ids.length !== pinnedIds.current.length || ids.some((id, i) => id !== pinnedIds.current[i]);
@@ -152,7 +197,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   // A reveal can land after the rows were replaced. Apply synchronous restore
   // measurements and observer deliveries to the same committed height index.
   const measureRow = useEventCallback((id: string, height: number) => {
-    const index = model.positions.get(id);
+    const index = model.positionOf(id);
     const size = height + GAP;
     if (index === undefined || !model.index.measure(index, size)) return false;
     heights.current.set(id, size);
@@ -162,7 +207,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
   const reveal = useCallback((id: string, landed: (row: HTMLElement) => void) => {
     const content = contentRef.current;
     const scroller = content?.parentElement;
-    const index = model.positions.get(id);
+    const index = model.positionOf(id);
     if (!content || !scroller || index === undefined) return;
     detachTranscriptBottomGlue(content);
     const row = content.ownerDocument.getElementById(id);
@@ -189,7 +234,7 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
           if (!element) continue;
           const rect = element.getBoundingClientRect();
           if (rect.bottom < top + 32) continue;
-          const index = model.positions.get(id);
+          const index = model.positionOf(id);
           if (index !== undefined && rect.top < top + scroller.clientHeight) {
             return { key: rows[index]!.key, within: top - rect.top };
           }

@@ -108,11 +108,18 @@ export function TranscriptSearchIndex(props: {
     const positions = new Map(rows.map((row, index) => [row.id, index]));
     const turns = new Set(rows.map(row => row.turnId));
     let prefix: TranscriptPrefixIndex | undefined;
+    const waiting = new Map<number, Element>();
+    let finished = false;
     const report = () => {
       const index = prefix ??= new TranscriptPrefixIndex(counts);
       const length = index.offset(rows.length);
       props.request.report({
         length,
+        complete: finished && !waiting.size,
+        ordinalOf({ rowId, occurrence }) {
+          const i = positions.get(rowId);
+          return i !== undefined && occurrence < counts[i]! ? index.offset(i) + occurrence : undefined;
+        },
         at(ordinal) {
           if (ordinal < 0 || ordinal >= length) return undefined;
           const i = index.rowAt(ordinal);
@@ -161,7 +168,6 @@ export function TranscriptSearchIndex(props: {
     }
     const content = props.contentRef.current;
     let frame: number | undefined;
-    let finished = false;
     const scheduleReport = () => {
       if (!finished || frame !== undefined) return;
       frame = requestAnimationFrame(() => {
@@ -175,14 +181,15 @@ export function TranscriptSearchIndex(props: {
         next = 0;
         missing.length = 0;
         finished = true;
-        setBatch([]);
+        setBatch(current => current.length === waiting.size && current.every(i => waiting.has(i))
+          ? current : [...waiting.keys()]);
         report();
         return;
       }
       const slice = missing.slice(next, next + 16);
       next += slice.length;
       for (const i of slice) queued.delete(i);
-      setBatch(slice);
+      setBatch([...new Set([...waiting.keys(), ...slice])]);
     };
     const refreshRows = (indices: Set<number>) => {
       for (const i of indices) {
@@ -197,7 +204,7 @@ export function TranscriptSearchIndex(props: {
       }
     };
     changedRows.current = refreshRows;
-    const observer = new MutationObserver(records => {
+    const mutatedRows = (records: MutationRecord[]) => {
       const changed = new Set<number>();
       const include = (row: Element | null | undefined) => {
         const i = row && positions.get(row.id);
@@ -212,32 +219,41 @@ export function TranscriptSearchIndex(props: {
           }
         }
       }
-      refreshRows(changed);
-    });
+      return changed;
+    };
+    const observer = new MutationObserver(records => refreshRows(mutatedRows(records)));
     if (content) observer.observe(content, { childList: true, characterData: true, subtree: true });
-    let hydration: MutationObserver | undefined;
-    collect.current = (indices) => {
-      hydration?.disconnect();
-      if (host.querySelector("[data-transcript-search-pending]")) {
-        // The detached portal has its own mutation tree. Hold this batch until
-        // its expanded disclosures render either their payload or an error.
-        hydration = new MutationObserver(() => {
-          if (!host.querySelector("[data-transcript-search-pending]")) collect.current?.(indices);
-        });
-        hydration.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-transcript-search-pending"] });
-        return;
+    // Keep just the unresolved owners mounted while subsequent batches run.
+    // Their reads can finish independently and change the ordinals of later hits.
+    const hydration = new MutationObserver(records => {
+      if (!waiting.size) return;
+      let resolved = false;
+      for (const i of mutatedRows(records)) {
+        const element = waiting.get(i);
+        if (element && record(i, element)) {
+          waiting.delete(i);
+          resolved = true;
+        }
       }
-      for (const [i, element] of Array.from(host.children).entries()) {
-        const row = props.rows[indices[i]!];
-        if (!row || row.id !== element.id) continue;
-        const live = content?.ownerDocument.getElementById(row.id);
-        if (!live || !record(indices[i]!, live)) record(indices[i]!, element);
+      if (!resolved) return;
+      if (finished) advance();
+      else report();
+    });
+    hydration.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-transcript-search-pending"] });
+    collect.current = indices => {
+      for (const [offset, element] of Array.from(host.children).entries()) {
+        const i = indices[offset]!;
+        if (rows[i]?.id !== element.id || waiting.get(i) === element) continue;
+        const live = content?.ownerDocument.getElementById(element.id);
+        if ((live && record(i, live)) || record(i, element)) waiting.delete(i);
+        else waiting.set(i, element);
       }
-      timer = setTimeout(advance, 0);
+      if (waiting.size && !finished) report();
+      if (!finished) timer = setTimeout(advance, 0);
     };
     advance();
     return () => {
-      hydration?.disconnect();
+      hydration.disconnect();
       observer.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);

@@ -40,7 +40,10 @@ import type {
   ThreadTodo,
   ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { anchorTurnUsageEntries } from "@pwragent/shared/thread-usage-display";
+import { appendTranscriptSnapshot, isRecordedTranscriptAppend } from "../../lib/transcript-append";
+import { isTranscriptAppend } from "../../lib/segmented-transcript";
+import { projectTranscriptAppend, type TranscriptProjection } from "./transcript-projection";
+import { anchorTurnUsageEntries, turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
@@ -102,6 +105,7 @@ import { TranscriptReview } from "./TranscriptReview";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
 import type { AsyncQuestionDraft } from "./async-question-drafts";
+import type { TranscriptWindowRow } from "./transcript-window-navigation";
 import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
@@ -115,7 +119,6 @@ import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-e
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   asyncQuestionsOfEntry,
-  buildTranscriptRenderItems,
   resolveActiveTurnStartedAt,
   type TranscriptRenderItem,
 } from "./transcript-render-items";
@@ -418,8 +421,7 @@ type WorkPhaseRow = WorkPhaseGroup & { rowKey: number };
 type WorkPhaseRows = {
   threadId?: string;
   items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | WorkPhaseRow>;
-  byId: Map<string, WorkPhaseRow[]>;
-  byTail: Map<string, WorkPhaseRow | undefined>;
+  groups: WorkPhaseRow[];
   nextKey: number;
 };
 
@@ -432,35 +434,58 @@ function reconcileWorkPhaseRows(
   items: readonly TranscriptRenderItem[],
   threadId: string | undefined,
   previous: WorkPhaseRows | undefined,
+  appended?: TranscriptRenderItem[],
 ): WorkPhaseRows {
+  if (previous && appended) {
+    let nextKey = previous.nextKey;
+    const groups: WorkPhaseRow[] = [];
+    const added = appended.map(item => {
+      if (item.type === "entry") return item;
+      const row = { ...item, rowKey: nextKey++ };
+      groups.push(row);
+      return row;
+    });
+    return {
+      threadId, items: appendTranscriptSnapshot(previous.items, added),
+      groups: groups.length ? appendTranscriptSnapshot(previous.groups, groups) : previous.groups, nextKey,
+    };
+  }
   const prior = previous?.threadId === threadId ? previous : undefined;
   let nextKey = prior?.nextKey ?? 0;
   const byId = new Map<string, WorkPhaseRow[]>();
   const byTail = new Map<string, WorkPhaseRow | undefined>();
+  for (const row of prior?.groups ?? []) {
+    const sameId = byId.get(row.id) ?? [];
+    sameId.push(row);
+    byId.set(row.id, sameId);
+    const tail = workPhaseTail(row);
+    if (tail !== undefined) byTail.set(tail, byTail.has(tail) ? undefined : row);
+  }
+  const occurrences = new Map<string, number>();
+  const seenTails = new Set<string>();
   const ids = new Set<string>();
   for (const item of items) {
     if (item.type === "workPhaseGroup") ids.add(item.id);
   }
   const rows = items.map((item) => {
     if (item.type !== "workPhaseGroup") return item;
-    const sameId = byId.get(item.id) ?? [];
+    const occurrence = occurrences.get(item.id) ?? 0;
+    occurrences.set(item.id, occurrence + 1);
     const tail = workPhaseTail(item);
-    const priorTail = tail === undefined || byTail.has(tail) ? undefined : prior?.byTail.get(tail);
+    const priorTail = tail === undefined || seenTails.has(tail) ? undefined : byTail.get(tail);
     // Prepending history or backfilling work can rename a folded group by
     // changing its first entry. Keep its gallery mounted if the other end
     // still matches and the old group's exact identity has not survived.
-    const match = prior?.byId.get(item.id)?.[sameId.length]
+    const match = byId.get(item.id)?.[occurrence]
       ?? (priorTail && !ids.has(priorTail.id) ? priorTail : undefined);
     const entries = match?.entries.length === item.entries.length
       && match.entries.every((entry, index) => entry === item.entries[index])
       ? match.entries : item.entries;
     const row = { ...item, entries, rowKey: match?.rowKey ?? nextKey++ };
-    sameId.push(row);
-    byId.set(item.id, sameId);
-    if (tail !== undefined) byTail.set(tail, byTail.has(tail) ? undefined : row);
+    if (tail !== undefined) seenTails.add(tail);
     return row;
   });
-  return { threadId, items: rows, byId, byTail, nextKey };
+  return { threadId, items: rows, groups: rows.filter(item => item.type === "workPhaseGroup"), nextKey };
 }
 
 export function TranscriptList(props: TranscriptListProps) {
@@ -664,7 +689,61 @@ export function TranscriptList(props: TranscriptListProps) {
   );
   const launchedRecordById = preparedLaunched.byId;
 
+  const replayOnly = !props.pendingPlanEntry && !props.pendingActivityEntry
+    && !props.pendingProtocolActivityEntries?.length && !props.pendingUsageActivityEntry && !pendingPosition
+    && !props.transientMessages?.length && !props.transientMessage && !props.permissionTransitions?.length
+    && !props.messagingBindingTransitions?.length && !props.questionnaireActivities?.length
+    && !props.turnFailures?.length && !props.rewinds?.length && !preparedLaunched.syntheticEntries.length;
+  const replayRef = useRef<{
+    entries: AppServerThreadEntry[];
+    anchored?: AppServerThreadEntry[];
+    totalTurns: Set<string>;
+    replyPairs: Array<[string, string]>;
+  }>(undefined);
+  const replay = useMemo(() => {
+    const previous = replayRef.current;
+    if (previous?.entries === props.entries) {
+      if (!replayOnly || previous.anchored) return previous;
+      return { ...previous, anchored: previous.totalTurns.size ? anchorTurnUsageEntries(props.entries) : props.entries };
+    }
+    const append = previous && isTranscriptAppend(previous.entries, props.entries);
+    const changed = append ? props.entries.slice(previous.entries.length) : props.entries;
+    let totalTurns = append ? previous.totalTurns : new Set<string>();
+    const replies: Array<[string, string]> = [];
+    let needsAnchor = false;
+    for (const entry of changed) {
+      const total = turnUsageEntryTurnId(entry);
+      if (total !== undefined) {
+        if (!totalTurns.has(total)) {
+          if (totalTurns === previous?.totalTurns) totalTurns = new Set(totalTurns);
+          totalTurns.add(total);
+        }
+        needsAnchor = true;
+      }
+      if (entry.turn?.id && totalTurns.has(entry.turn.id)) needsAnchor = true;
+      if (entry.type === "message" && entry.role === "user") {
+        for (const reply of parseCodexAsyncQuestionReply(entry.text) ?? []) replies.push([reply.questionItemId, reply.answer]);
+      }
+    }
+    const replyPairs = append ? (replies.length ? previous.replyPairs.concat(replies) : previous.replyPairs) : replies;
+    let anchored: AppServerThreadEntry[] | undefined;
+    if (replayOnly) {
+      if (needsAnchor || (totalTurns.size && !previous?.anchored)) {
+        anchored = anchorTurnUsageEntries(props.entries);
+      } else if (append && previous.anchored && previous.anchored !== previous.entries) {
+        anchored = appendTranscriptSnapshot(previous.anchored, changed);
+      } else {
+        anchored = props.entries;
+      }
+    }
+    return { entries: props.entries, anchored, totalTurns, replyPairs };
+  }, [props.entries, replayOnly]);
+  useLayoutEffect(() => { replayRef.current = replay; }, [replay]);
+
   const transcriptEntries = useMemo(() => {
+    if (replayOnly && replay.anchored) {
+      return replay.anchored;
+    }
     const entries = [...props.entries];
     const transientMessageEntries: AppServerThreadMessageEntry[] =
       (props.transientMessages ??
@@ -713,6 +792,8 @@ export function TranscriptList(props: TranscriptListProps) {
   }, [
     canLoadOlder,
     preparedLaunched.syntheticEntries,
+    replayOnly,
+    replay.anchored,
     props.entries,
     props.pendingActivityEntry,
     props.pendingProtocolActivityEntries,
@@ -739,18 +820,7 @@ export function TranscriptList(props: TranscriptListProps) {
   // user messages rather than rescanning the entire transcript on every 100ms
   // streaming assistant preview delta.
   const asyncQuestionReplyKey = useMemo(() => {
-    const pairs: Array<[string, string]> = [];
-    for (const entry of props.entries) {
-      if (entry.type !== "message" || entry.role !== "user") {
-        continue;
-      }
-      const replies = parseCodexAsyncQuestionReply(entry.text);
-      if (replies) {
-        for (const reply of replies) {
-          pairs.push([reply.questionItemId, reply.answer]);
-        }
-      }
-    }
+    const pairs = [...replay.replyPairs];
     const transients =
       props.transientMessages ??
       (props.transientMessage ? [props.transientMessage] : []);
@@ -766,7 +836,7 @@ export function TranscriptList(props: TranscriptListProps) {
       }
     }
     return JSON.stringify(pairs);
-  }, [props.entries, props.transientMessage, props.transientMessages]);
+  }, [replay.replyPairs, props.transientMessage, props.transientMessages]);
   const asyncQuestionReplies = useMemo(
     () => new Map<string, string>(JSON.parse(asyncQuestionReplyKey) as Array<[string, string]>),
     [asyncQuestionReplyKey],
@@ -809,19 +879,20 @@ export function TranscriptList(props: TranscriptListProps) {
         : undefined,
     [pendingApprovalEntries, props.pendingRequest, stableDirectoryPaths],
   );
-  const previousWorkPhaseRows = useRef<WorkPhaseRows | undefined>(undefined);
-  const projectedRows = useMemo(() => {
-    const items = buildTranscriptRenderItems({
+  const committedProjection = useRef<{ projection: TranscriptProjection; rows: WorkPhaseRows }>(undefined);
+  const snapshot = useMemo(() => {
+    const previous = committedProjection.current;
+    const projection = projectTranscriptAppend({
       entries: transcriptEntries,
       backend: props.parentThreadBackend,
       activeTurnId: props.activeTurnId,
       activeTurnStartedAt: props.activeTurnStartedAt,
-      activeMessageId:
-        props.transientMessage?.id ?? props.pendingAssistantMessage?.id,
+      activeMessageId: props.transientMessage?.id ?? props.pendingAssistantMessage?.id,
       alwaysVisibleEntryIds,
       now: renderNow,
-    });
-    return reconcileWorkPhaseRows(items, props.threadId, previousWorkPhaseRows.current);
+    }, previous?.projection, props.threadId);
+    const rows = reconcileWorkPhaseRows(projection.items, props.threadId, previous?.rows, projection.appendedItems);
+    return { projection, rows };
   }, [
     props.activeTurnId,
     props.activeTurnStartedAt,
@@ -833,9 +904,8 @@ export function TranscriptList(props: TranscriptListProps) {
     renderNow,
     transcriptEntries,
   ]);
-  useLayoutEffect(() => {
-    previousWorkPhaseRows.current = projectedRows;
-  }, [projectedRows]);
+  useLayoutEffect(() => { committedProjection.current = snapshot; }, [snapshot]);
+  const projectedRows = snapshot.rows;
   const transcriptRenderItems = projectedRows.items;
   const pendingRowIndex = useMemo(() => pendingPosition && transcriptRenderItems.findIndex(item =>
     item.type === "entry" ? item.entry === pendingPosition : item.entries.includes(pendingPosition)),
@@ -892,24 +962,45 @@ export function TranscriptList(props: TranscriptListProps) {
   controlledExpandedCommentaryGroupIdsRef.current = controlledExpandedCommentaryGroupIds;
   const onExpandedWorkPhaseGroupIdsChangeRef = useRef(onExpandedWorkPhaseGroupIdsChange);
   onExpandedWorkPhaseGroupIdsChangeRef.current = onExpandedWorkPhaseGroupIdsChange;
-  const workPhaseGroupDescriptors = useMemo(
-    () => buildWorkPhaseGroupToggleDescriptors(transcriptRenderItems),
-    [transcriptRenderItems],
-  );
-  const workPhaseGroupByToggleKeyRef = useRef<Map<string, WorkPhaseGroupToggleDescriptor>>(new Map());
-  const workPhaseGroupByToggleKey = useMemo(() => {
-    const byKey = new Map<string, WorkPhaseGroupToggleDescriptor>();
-    for (const descriptor of workPhaseGroupDescriptors.values()) {
-      byKey.set(workPhaseGroupToggleKey(descriptor), descriptor);
+  const descriptorCache = useRef<{
+    groups: WorkPhaseRow[];
+    byId: Map<string, WorkPhaseGroupToggleDescriptor>;
+    byKey: Map<string, WorkPhaseGroupToggleDescriptor>;
+    slots: Map<string, number>;
+    length: number;
+  }>(undefined);
+  const descriptors = useMemo(() => {
+    const prior = descriptorCache.current;
+    const groups = projectedRows.groups;
+    if (prior && prior.length === prior.groups.length && isRecordedTranscriptAppend(prior.groups, groups)) {
+      const added = groups.slice(prior.length);
+      // Old renders can share the maps if all their existing lookups stay
+      // valid. A repeated ID or toggle key takes the full ordinal calculation.
+      if (added.every(group => !prior.byId.has(group.id))) {
+        prior.length = groups.length;
+        const suffix = buildWorkPhaseGroupToggleDescriptors(added, prior.slots);
+        if (![...suffix.values()].some(value => prior.byKey.has(workPhaseGroupToggleKey(value)))) {
+          for (const [id, descriptor] of suffix) {
+            prior.byId.set(id, descriptor);
+            prior.byKey.set(workPhaseGroupToggleKey(descriptor), descriptor);
+          }
+          return { ...prior, groups };
+        }
+      }
     }
-    return byKey;
-  }, [workPhaseGroupDescriptors]);
-  workPhaseGroupByToggleKeyRef.current = workPhaseGroupByToggleKey;
+    const slots = new Map<string, number>();
+    const byId = buildWorkPhaseGroupToggleDescriptors(groups, slots);
+    const byKey = new Map<string, WorkPhaseGroupToggleDescriptor>();
+    for (const value of byId.values()) byKey.set(workPhaseGroupToggleKey(value), value);
+    return { groups, byId, byKey, slots, length: groups.length };
+  }, [projectedRows.groups]);
+  useLayoutEffect(() => { descriptorCache.current = descriptors; }, [descriptors]);
+  const workPhaseGroupDescriptors = descriptors.byId;
   const toggleCommentaryGroup = useCallback((groupId?: string) => {
     if (!groupId) {
       return;
     }
-    const descriptor = workPhaseGroupByToggleKeyRef.current.get(groupId);
+    const descriptor = descriptorCache.current?.byKey.get(groupId);
     const toggle = (current: Set<string>): Set<string> => {
       if (descriptor) {
         return toggleWorkPhaseGroupKey(current, descriptor);
@@ -980,10 +1071,18 @@ export function TranscriptList(props: TranscriptListProps) {
     replies: asyncQuestionReplies, sentAnswers: props.sentAsyncQuestionAnswers, dismissed: props.dismissedAsyncQuestionMessageIds,
   }), [searchContext, disclosureKeys, expandedCommentaryGroupIds, controlledExpandedActivityIds,
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds]);
-  const rows = useMemo(() => {
-    const occurrences = new Map<string | number, number>();
-    const groupOccurrences = new Map<string, number>();
-    return transcriptRenderItems.map(item => {
+  const rowCache = useRef<{
+    items: WorkPhaseRows["items"];
+    rows: TranscriptWindowRow[];
+    counts: { occurrences: Map<string | number, number>; groupOccurrences: Map<string, number>; length: number };
+  }>(undefined);
+  const rowSnapshot = useMemo(() => {
+    const prior = rowCache.current;
+    const append = prior && prior.counts.length === prior.items.length && isRecordedTranscriptAppend(prior.items, transcriptRenderItems);
+    const counts = append ? prior.counts : { occurrences: new Map<string | number, number>(), groupOccurrences: new Map<string, number>(), length: 0 };
+    const { occurrences, groupOccurrences } = counts;
+    const changed = append ? transcriptRenderItems.slice(prior.items.length) : transcriptRenderItems;
+    const added = changed.map(item => {
       const key = item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);
@@ -994,13 +1093,17 @@ export function TranscriptList(props: TranscriptListProps) {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
         key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
           : JSON.stringify(["group", item.id, groupOccurrence]),
-        searchIdentity: item.type === "entry" ? item.entry : item.entries,
+        searchIdentity: item.type === "entry" ? item.entry : item,
         entryId: item.type === "entry" ? item.entry.id : undefined,
         turnId: turn?.id,
         turnTime: turn?.completedAt ?? turn?.startedAt,
       };
     });
+    counts.length = transcriptRenderItems.length;
+    return { items: transcriptRenderItems, counts, rows: append ? appendTranscriptSnapshot(prior.rows, added) : added };
   }, [props.threadId, readingRowPrefix, transcriptRenderItems]);
+  useLayoutEffect(() => { rowCache.current = rowSnapshot; }, [rowSnapshot]);
+  const rows = rowSnapshot.rows;
   const renderRow = useCallback((index: number) => {
     const item = transcriptRenderItems[index]!;
     const { id: readingRowId, turnId, turnTime } = rows[index]!;

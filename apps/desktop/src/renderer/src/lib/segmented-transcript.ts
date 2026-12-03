@@ -1,3 +1,4 @@
+import { isRecordedTranscriptAppend, transcriptArrayView } from "./transcript-append";
 import type {
   AppServerReadThreadResponse,
   AppServerThreadEntry,
@@ -19,6 +20,7 @@ import {
 } from "./transcript-review-presentation";
 
 export type TranscriptHistoryPage = {
+  ordinal: number;
   entries: AppServerThreadEntry[];
   entryCount: number;
   messageCount: number;
@@ -36,8 +38,6 @@ export type LoadedTranscriptHistory = {
   oldestPage?: TranscriptHistoryPage;
   newestPromptPage?: TranscriptHistoryPage;
   oldestPromptPage?: TranscriptHistoryPage;
-  previous?: LoadedTranscriptHistory;
-  appendedPage?: TranscriptHistoryPage;
   pagination: AppServerReadThreadResponse["replay"]["pagination"];
 };
 
@@ -71,7 +71,7 @@ export type TranscriptHistoryIndex = {
   correspondenceById: Map<string, AppServerThreadMessageEntry>;
   warmRevisionVersion: number;
   activityRevision: number;
-  promptsById: Map<string, AppServerThreadMessageEntry>;
+  promptsById: Map<string, { prompt: AppServerThreadMessageEntry; page: TranscriptHistoryPage }>;
   promptsByTurn: Map<string, AppServerThreadMessageEntry[]>;
   retainedEntryPlacements: Map<string, CachedRetainedEntryPlacement>;
   review: TranscriptReviewHistoryIndex;
@@ -220,9 +220,9 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
   let newestPage = params.history?.newestPage;
   let newestPromptPage = params.history?.newestPromptPage;
   let oldestPromptPage = params.history?.oldestPromptPage;
-  let appendedPage: TranscriptHistoryPage | undefined;
   if (entries.length > 0) {
     const page: TranscriptHistoryPage = {
+      ordinal: position === "newer" ? (newestPage?.ordinal ?? -1) + 1 : (oldestPage?.ordinal ?? 1) - 1,
       entries,
       entryCount: entries.length,
       messageCount: messages.length,
@@ -236,7 +236,6 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       if (newestPage) newestPage.newerPage = page;
       newestPage = page;
       oldestPage ??= page;
-      appendedPage = page;
     } else {
       page.newerPage = oldestPage;
       if (oldestPage) oldestPage.olderPage = page;
@@ -255,7 +254,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       }
       const promptsByTurn = new Map<string, AppServerThreadMessageEntry[]>();
       for (const prompt of prompts) {
-        params.index.promptsById.set(prompt.id, prompt);
+        params.index.promptsById.set(prompt.id, { prompt, page });
         if (!prompt.turn?.id) continue;
         const byTurn = promptsByTurn.get(prompt.turn.id) ?? [];
         byTurn.push(prompt);
@@ -294,7 +293,6 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
     oldestPage,
     newestPromptPage,
     oldestPromptPage,
-    ...(appendedPage ? { previous: params.history, appendedPage } : {}),
     pagination: position === "newer" && params.history ? params.history.pagination : params.page.replay.pagination,
   };
 }
@@ -496,13 +494,6 @@ function readSegmentedIndex<T extends { id: string }>(
   return undefined;
 }
 
-function isArrayIndex(property: PropertyKey): property is string {
-  return (
-    typeof property === "string"
-    && /^(?:0|[1-9]\d*)$/u.test(property)
-  );
-}
-
 /**
  * Presents linked pages as the array shape the rest of the renderer already
  * consumes. Length reads and newest-window slices stay lazy; an operation
@@ -517,130 +508,97 @@ function createSegmentedArray<T extends { id: string }>(
     - source.excludedHistoryIds.size
     + source.tail.length
     - (source.excludedTailIds?.size ?? 0);
-  const target = new Array<T>(length);
   let materialized: T[] | undefined;
   const materialize = (): T[] => {
     materialized ??= [...iterateSegmentedArray(source)];
     return materialized;
   };
 
-  const proxy = new Proxy(target, {
-    deleteProperty: () => false,
-    get: (_target, property) => {
-      if (property === Symbol.iterator || property === "values") {
-        return () => materialized?.values() ?? iterateSegmentedArray(source);
-      }
-      if (property === "entries") {
-        return function* entries(): Generator<[number, T]> {
-          let index = 0;
-          for (const item of iterateSegmentedArray(source)) {
-            yield [index, item];
-            index += 1;
-          }
-        };
-      }
-      if (property === "keys") {
-        return function* keys(): Generator<number> {
-          for (let index = 0; index < length; index += 1) {
-            yield index;
-          }
-        };
-      }
-      if (property === "slice") {
-        return (start?: number, end?: number) =>
-          materialized?.slice(start, end)
-          ?? segmentedSlice(source, length, start, end);
-      }
-      if (property === "at") {
-        return (index: number) => {
-          const normalizedIndex = index < 0
-            ? length + Math.trunc(index)
-            : Math.trunc(index);
-          return materialized?.at(normalizedIndex)
-            ?? readSegmentedIndex(source, normalizedIndex, length);
-        };
-      }
-      if (
-        property === "concat"
-        || property === "every"
-        || property === "filter"
-        || property === "find"
-        || property === "findIndex"
-        || property === "findLast"
-        || property === "findLastIndex"
-        || property === "flat"
-        || property === "flatMap"
-        || property === "forEach"
-        || property === "includes"
-        || property === "indexOf"
-        || property === "join"
-        || property === "lastIndexOf"
-        || property === "map"
-        || property === "reduce"
-        || property === "reduceRight"
-        || property === "some"
-        || property === "toLocaleString"
-        || property === "toString"
-      ) {
-        return (...args: unknown[]) => {
-          const method = Reflect.get(materialize(), property) as (
-            ...methodArgs: unknown[]
-          ) => unknown;
-          return method.apply(materialize(), args);
-        };
-      }
-      if (property === "toJSON") {
-        return () => materialize();
-      }
-      if (
-        property === "copyWithin"
-        || property === "fill"
-        || property === "pop"
-        || property === "push"
-        || property === "reverse"
-        || property === "shift"
-        || property === "sort"
-        || property === "splice"
-        || property === "unshift"
-      ) {
-        return () => {
-          throw new TypeError("Transcript entry views are read-only");
-        };
-      }
-      if (isArrayIndex(property)) {
-        // Existing renderer searches walk this array backwards with numeric
-        // indexing. Materialize on the first indexed read so that one scan is
-        // O(n) rather than traversing the page chain once per entry (O(n²)).
-        return materialize()[Number(property)];
-      }
-      return Reflect.get(target, property, proxy);
-    },
-    getOwnPropertyDescriptor: (_target, property) => {
-      if (isArrayIndex(property) && Number(property) < length) {
-        return {
-          configurable: true,
-          enumerable: true,
-          value: materialize()[Number(property)],
-          writable: false,
-        };
-      }
-      return Reflect.getOwnPropertyDescriptor(target, property);
-    },
-    has: (_target, property) =>
-      isArrayIndex(property)
-        ? Number(property) < length
-        : Reflect.has(target, property),
-    ownKeys: () => {
-      materialize();
-      return [
-        ...Array.from({ length }, (_value, index) => String(index)),
-        "length",
-      ];
-    },
-    set: () => false,
+  // Numeric scans materialize once instead of traversing the page chain for
+  // each index. Tail slices and iteration use the page-aware methods below.
+  return transcriptArrayView(length, index => materialize()[index], property => {
+    if (property === Symbol.iterator || property === "values") {
+      return () => materialized?.values() ?? iterateSegmentedArray(source);
+    }
+    if (property === "entries") {
+      return function* entries(): Generator<[number, T]> {
+        let index = 0;
+        for (const item of iterateSegmentedArray(source)) {
+          yield [index, item];
+          index += 1;
+        }
+      };
+    }
+    if (property === "keys") {
+      return function* keys(): Generator<number> {
+        for (let index = 0; index < length; index += 1) {
+          yield index;
+        }
+      };
+    }
+    if (property === "slice") {
+      return (start?: number, end?: number) =>
+        materialized?.slice(start, end)
+        ?? segmentedSlice(source, length, start, end);
+    }
+    if (property === "at") {
+      return (index: number) => {
+        const normalizedIndex = index < 0
+          ? length + Math.trunc(index)
+          : Math.trunc(index);
+        return materialized?.at(normalizedIndex)
+          ?? readSegmentedIndex(source, normalizedIndex, length);
+      };
+    }
+    if (
+      property === "concat"
+      || property === "every"
+      || property === "filter"
+      || property === "find"
+      || property === "findIndex"
+      || property === "findLast"
+      || property === "findLastIndex"
+      || property === "flat"
+      || property === "flatMap"
+      || property === "forEach"
+      || property === "includes"
+      || property === "indexOf"
+      || property === "join"
+      || property === "lastIndexOf"
+      || property === "map"
+      || property === "reduce"
+      || property === "reduceRight"
+      || property === "some"
+      || property === "toLocaleString"
+      || property === "toString"
+    ) {
+      return (...args: unknown[]) => {
+        const method = Reflect.get(materialize(), property) as (
+          ...methodArgs: unknown[]
+        ) => unknown;
+        return method.apply(materialize(), args);
+      };
+    }
+    if (property === "toJSON") {
+      return () => materialize();
+    }
+    if (
+      property === "copyWithin"
+      || property === "fill"
+      || property === "pop"
+      || property === "push"
+      || property === "reverse"
+      || property === "shift"
+      || property === "sort"
+      || property === "splice"
+      || property === "unshift"
+    ) {
+      return () => {
+        throw new TypeError("Transcript entry views are read-only");
+      };
+    }
+    return undefined;
   });
-
-  return proxy;
 }
 
 function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: ReadonlySet<string>) {
@@ -655,6 +613,7 @@ function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: Re
 }
 
 export type SegmentedTranscriptDisplay = {
+  appendSource?: HistoryAppendSource;
   history: LoadedTranscriptHistory;
   tail: readonly AppServerThreadEntry[];
   activityRevision: number;
@@ -670,6 +629,53 @@ const displaySegments = new WeakMap<readonly unknown[], SegmentedTranscriptDispl
 
 export function segmentedTranscriptDisplay(entries: readonly unknown[]): SegmentedTranscriptDisplay | undefined {
   return displaySegments.get(entries);
+}
+
+// Only clean history views participate. Review exclusions, retained artifacts,
+// and live overrides can all change the middle while the ends stay identical.
+type HistoryAppendSource = {
+  index: TranscriptHistoryIndex;
+  history: LoadedTranscriptHistory;
+  revision: number;
+  tail: readonly AppServerThreadEntry[];
+};
+
+// A render can skip several owner publications, including metadata-only pages.
+// Certify ancestry on the actual page chain and visit only the appended pages.
+export function appendedTranscriptPages(before: LoadedTranscriptHistory, after: LoadedTranscriptHistory) {
+  if (after.oldestPage !== before.oldestPage || after.entryCount < before.entryCount) return;
+  const pages: TranscriptHistoryPage[] = [];
+  let page = after.newestPage;
+  while (page !== before.newestPage) {
+    if (!page || (before.newestPage && page.ordinal <= before.newestPage.ordinal)) return;
+    pages.push(page);
+    page = page.olderPage;
+  }
+  return pages.reverse();
+}
+
+export function isTranscriptAppend(base: readonly unknown[], result: readonly unknown[]): boolean {
+  if (isRecordedTranscriptAppend(base, result)) return true;
+  if (result.length <= base.length) return false;
+  const before = segmentedTranscriptDisplay(base)?.appendSource;
+  const after = segmentedTranscriptDisplay(result)?.appendSource;
+  if (!before || !after || before.index !== after.index || before.revision !== after.revision) return false;
+  const pages = appendedTranscriptPages(before.history, after.history);
+  if (!pages) return false;
+  if (!pages.length && isRecordedTranscriptAppend(before.tail, after.tail)) return true;
+  // Promotion must preserve every old warm object, including rows that
+  // crossed different page boundaries or remained in the new warm tail.
+  let offset = 0;
+  for (const page of pages) {
+    for (const entry of page.entries) {
+      if (offset === before.tail.length) return true;
+      if (before.tail[offset++] !== entry) return false;
+    }
+  }
+  for (let i = offset; i < before.tail.length; i++) {
+    if (before.tail[i] !== after.tail[i - offset]) return false;
+  }
+  return true;
 }
 
 export function combineTranscriptEntries(
@@ -730,6 +736,9 @@ export function combineTranscriptEntries(
   };
   const entries = createSegmentedArray(source);
   const visibleTail = insertedEntryIds.size ? tail.filter((entry) => !insertedEntryIds.has(entry.id)) : tail;
+  const oldest = history.oldestPage.ordinal;
+  const newest = history.newestPage!.ordinal;
+  const includesPage = (page: TranscriptHistoryPage) => oldest <= page.ordinal && page.ordinal <= newest;
   const visiblePrompt = (prompt: AppServerThreadMessageEntry) => {
     if (excludedHistoryIds.has(prompt.id)) return undefined;
     const resolved = source.itemOverrides?.get(prompt.id) ?? prompt;
@@ -751,6 +760,8 @@ export function combineTranscriptEntries(
     return undefined;
   };
   displaySegments.set(entries, {
+    appendSource: !excludedHistoryIds.size && !insertedEntryIds.size && !revisions.size && !presentation?.historyEntryOverrides.size
+      ? { history, index, revision: warmRevisionVersion, tail: tailEntries } : undefined,
     history,
     tail: visibleTail,
     activityRevision: index.activityRevision,
@@ -766,6 +777,7 @@ export function combineTranscriptEntries(
       if (!turnId) return;
       const pages = index.turnPages.get(turnId) ?? [];
       for (const { page, entryIndexes } of pages) {
+        if (!includesPage(page)) continue;
         for (const position of entryIndexes) {
           const entry = page.entries[position]!;
           if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
@@ -780,11 +792,12 @@ export function combineTranscriptEntries(
     isFirstPrompt(id, allowUnbound) {
       const live = visibleTail.find((entry): entry is AppServerThreadMessageEntry => entry.id === id && isTranscriptPrompt(entry));
       const historical = index.promptsById.get(id);
-      const candidate = live ?? (historical && visiblePrompt(historical));
+      const candidate = live ?? (historical && includesPage(historical.page) && visiblePrompt(historical.prompt));
       if (!candidate) return false;
       const turnId = candidate.turn?.id;
       if (!turnId) return allowUnbound;
-      const firstHistorical = index.promptsByTurn.get(turnId)?.find((entry) => visiblePrompt(entry)?.turn?.id === turnId);
+      const firstHistorical = index.promptsByTurn.get(turnId)?.find(entry =>
+        includesPage(index.promptsById.get(entry.id)!.page) && visiblePrompt(entry)?.turn?.id === turnId);
       if (firstHistorical) return firstHistorical.id === id;
       return visibleTail.find((entry) => isTranscriptPrompt(entry) && entry.turn?.id === turnId)?.id === id;
     },

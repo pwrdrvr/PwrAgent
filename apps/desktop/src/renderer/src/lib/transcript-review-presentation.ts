@@ -559,7 +559,9 @@ type ReviewTail = { tailEntries: AppServerThreadEntry[]; tailMessages: AppServer
 
 function applyReviewRules(tail: ReviewTail, rules: ReviewRules, history?: ReviewRules): TranscriptReviewPresentation {
   const assistantTurnsById = new Map<string, string>();
-  const tailEntries = tail.tailEntries.flatMap((entry) => {
+  const hasEntryRules = rules.excludedTailEntryIds.size || rules.tailEntryOverrides.size
+    || rules.reviewTexts.size || history?.reviewTexts.size;
+  const tailEntries = !hasEntryRules ? tail.tailEntries : tail.tailEntries.flatMap((entry) => {
     if (entry.type === "message" && entry.role === "assistant" && entry.turn?.id) {
       assistantTurnsById.set(entry.id, entry.turn.id);
     }

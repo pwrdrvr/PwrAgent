@@ -135,6 +135,7 @@ import {
   markdownRemarkRehypeOptions,
   remarkDetailsBlocks,
 } from "./markdown-html-sanitize";
+import { TranscriptDisclosureEntry, TranscriptDisclosures } from "./transcript-disclosure-state";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 type ThreadMarkdownProps = {
@@ -798,6 +799,43 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
 
 // Component types must outlive snapshot updates. Recreating them replaces the
 // document's DOM, clearing selections and closing nested document viewers.
+const MarkdownDetails: NonNullable<Components["details"]> = function MarkdownDetails(props) {
+  const remembered = useContext(TranscriptDisclosures);
+  const entry = useContext(TranscriptDisclosureEntry);
+  const key = useRef<string>(undefined);
+  const bind = useCallback((node: HTMLDetailsElement | null) => {
+    key.current = undefined;
+    if (!node || !remembered) return;
+    const row = node.closest(".transcript-list__item");
+    if (!row) return;
+    // Several Markdown documents (and nested disclosures with identical
+    // summaries) can share one row. Its DOM path survives a virtual remount.
+    const path: number[] = [];
+    for (let element: Element = node; element !== row && element.parentElement; element = element.parentElement) {
+      let offset = 0;
+      for (let prev = element.previousElementSibling; prev; prev = prev.previousElementSibling) offset++;
+      path.push(offset);
+    }
+    key.current = JSON.stringify([entry, "markdown-details", path]);
+    if (remembered.has(key.current)) node.open = !props.open;
+  }, [entry, props.open, remembered]);
+  return (
+    <details
+      ref={bind}
+      className="thread-markdown__details"
+      dir={resolveMarkdownContainerDirection(props.node, props.children)}
+      open={props.open}
+      onToggle={event => {
+        if (event.target !== event.currentTarget || !key.current || !remembered) return;
+        if (event.currentTarget.open !== Boolean(props.open)) remembered.add(key.current);
+        else remembered.delete(key.current);
+      }}
+    >
+      {props.children}
+    </details>
+  );
+};
+
 const markdownComponents: Components = {
   a: function MarkdownAnchor(anchorProps) {
     const href = typeof anchorProps.href === "string" ? anchorProps.href : "";
@@ -862,21 +900,7 @@ const markdownComponents: Components = {
       </TranscriptCode>
     );
   },
-  details(detailsProps) {
-    const dir = resolveMarkdownContainerDirection(
-      detailsProps.node,
-      detailsProps.children,
-    );
-    return (
-      <details
-        className="thread-markdown__details"
-        dir={dir}
-        open={detailsProps.open}
-      >
-        {detailsProps.children}
-      </details>
-    );
-  },
+  details: MarkdownDetails,
   h1(headingProps) {
     return (
       <h1

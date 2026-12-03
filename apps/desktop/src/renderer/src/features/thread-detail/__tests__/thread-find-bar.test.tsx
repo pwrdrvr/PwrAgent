@@ -1,9 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { useRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadResponse, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { transcriptWindowIn } from "../transcript-window-navigation";
 import { ThreadFindBar } from "../ThreadFindBar";
 import { TranscriptList } from "../TranscriptList";
@@ -761,4 +761,74 @@ it("matches a linear find oracle through offscreen disclosures, live previews, p
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("reconnects a live query when a pending row crosses the virtual threshold in either direction", async () => {
+  const entries: AppServerThreadEntry[] = Array.from({ length: 24 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: i === 1 ? "needle" : "other",
+  }));
+  function Harness({ pending }: { pending: boolean }) {
+    const ref = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={ref} refreshKey={entries} onClose={() => {}} />
+      <div ref={ref}><TranscriptList entries={entries} loading={false} loadingMore={false} onLoadOlder={async () => {}}
+        pendingActivityEntry={pending ? { type: "activity", summary: "needle", id: "pending", details: [] } : undefined} /></div>
+    </>;
+  }
+  vi.useFakeTimers();
+  const view = render(<Harness pending={false} />);
+  try {
+    typeQuery("needle");
+    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+    view.rerender(<Harness pending />);
+    for (let i = 0; i < 5; i++) await act(() => vi.advanceTimersByTimeAsync(32));
+    expect(screen.getByText("1 of 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Next match"));
+    expect(screen.getByText("2 of 2")).toBeInTheDocument();
+    await act(async () => view.rerender(<Harness pending={false} />));
+    expect(screen.getByText("1 of 1")).toBeInTheDocument();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the selected hit as earlier deferred text changes its ordinal", async () => {
+  const ref = { backend: "codex" as const, threadId: "thread", turnId: "turn", entryId: "remote", revision: "r" };
+  const deferred: AppServerThreadEntry = {
+    type: "reasoning", id: "remote", summary: [], content: [], preview: "Preview", bodyDeferred: true, bodyRef: ref,
+  };
+  const entries: AppServerThreadEntry[] = [deferred, ...Array.from({ length: 99 }, (_, i) => ({
+    type: "message" as const, role: "user" as const, id: String(i), text: i >= 97 ? "needle" : "other",
+  }))];
+  let resolve!: (response: AppServerReadThreadResponse) => void;
+  const readThread = vi.fn(() => new Promise<AppServerReadThreadResponse>(done => { resolve = done; }));
+  const onLoadOlder = vi.fn();
+  function VirtualFind() {
+    const container = useRef<HTMLDivElement>(null);
+    return <>
+      <ThreadFindBar containerRef={container} onClose={() => {}} hasMoreHistory onLoadOlder={onLoadOlder} />
+      <div ref={container}><TranscriptList threadId="thread" entries={entries} loading={false} loadingMore={false}
+        onLoadOlder={onLoadOlder} expandedActivityIds={["remote"]} desktopApi={{ readThread }} /></div>
+    </>;
+  }
+  render(<VirtualFind />);
+  typeQuery("needle");
+  await screen.findByText("1 of 2");
+  fireEvent.click(screen.getByLabelText("Next match"));
+  expect(screen.getByText("2 of 2")).toBeInTheDocument();
+  const activeRow = () => {
+    const highlight = CSS.highlights.get("thread-find-active") as unknown as { ranges: Range[] };
+    return highlight.ranges[0]?.startContainer.parentElement?.closest("[data-entry-id]")?.getAttribute("data-entry-id");
+  };
+  expect(activeRow()).toBe("98");
+  await act(async () => resolve({
+    backend: "codex", threadId: "thread", fetchedAt: 1, replay: {
+      entries: [{ ...deferred, bodyDeferred: false, bodyRef: undefined, content: ["needle"] }],
+      messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+    },
+  }));
+  await waitFor(() => expect(screen.getByText("3 of 3")).toBeInTheDocument());
+  expect(activeRow()).toBe("98");
+  expect(onLoadOlder).not.toHaveBeenCalled();
 });

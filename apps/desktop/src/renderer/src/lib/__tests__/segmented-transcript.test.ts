@@ -12,6 +12,7 @@ import {
   combineTranscriptResponse,
   createTranscriptHistoryIndex,
   createTranscriptReviewPresentation,
+  isTranscriptAppend,
   prependTranscriptHistoryPage,
   segmentedTranscriptDisplay,
   type LoadedTranscriptHistory,
@@ -69,6 +70,108 @@ function historyPages(
 }
 
 describe("segmented transcript history", () => {
+  it("certifies a promoted tail but reconciles middle revisions, visibility changes and prepends", () => {
+    const index = createTranscriptHistoryIndex();
+    const retain = (history: LoadedTranscriptHistory | undefined, entries: AppServerThreadEntry[]) =>
+      appendTranscriptHistoryPage({ history, index, page: response(entries), tailEntries: [] });
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(id => message(id));
+    let history = retain(undefined, [a!, b!]);
+    const before = combineTranscriptEntries(history, index, [c!]);
+    history = retain(history, [c!]);
+    const promoted = combineTranscriptEntries(history, index, [d!]);
+    expect(isTranscriptAppend(before, promoted)).toBe(true);
+    const revised = message("b", "corrected");
+    history = retain(history, [revised, d!]);
+    const after = combineTranscriptEntries(history, index, [e!]);
+    expect(isTranscriptAppend(promoted, after)).toBe(false);
+    expect([...promoted]).toEqual([a, b, c, d]);
+    expect([...after]).toEqual([a, revised, c, d, e]);
+    const overlay = combineTranscriptEntries(history, index, [message("b", "live"), e!, message("f")]);
+    expect(isTranscriptAppend(after, overlay)).toBe(false);
+    const hidden = combineTranscriptEntries(history, index, [e!, message("f"), message("g")], {
+      excludedHistoryEntryIds: new Set(["b"]), historyEntryOverrides: new Map(),
+    });
+    expect(isTranscriptAppend(after, hidden)).toBe(false);
+    const older = prependTranscriptHistoryPage({ history, index, page: response([message("older")]), tailEntries: [] });
+    expect(isTranscriptAppend(after, combineTranscriptEntries(older, index, [e!]))).toBe(false);
+  });
+
+  it("checks every promoted warm row when several owner pages arrive between renders", () => {
+    const index = createTranscriptHistoryIndex();
+    let history: LoadedTranscriptHistory | undefined;
+    const page = (...entries: AppServerThreadEntry[]) => {
+      history = appendTranscriptHistoryPage({ history, index, page: response(entries), tailEntries: [] });
+    };
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(id => message(id));
+    page(a!);
+    const before = combineTranscriptEntries(history, index, [b!, c!, d!]);
+    const stale = combineTranscriptEntries(history, index, [b!, message("c", "stale"), d!]);
+    page(b!);
+    page();
+    page(c!);
+    const after = combineTranscriptEntries(history, index, [d!, e!]);
+    expect(isTranscriptAppend(before, after)).toBe(true);
+    expect(isTranscriptAppend(stale, after)).toBe(false);
+  });
+
+  it("keeps rewind prompts and pending-turn lookups scoped to their captured pages", () => {
+    const prompt = (id: string): AppServerThreadMessageEntry => ({
+      ...message(id), role: "user", turn: { id: "turn" },
+    });
+    const index = createTranscriptHistoryIndex();
+    let history = appendTranscriptHistoryPage({ history: undefined, index, page: response([prompt("first")]), tailEntries: [] });
+    const view = segmentedTranscriptDisplay(combineTranscriptEntries(history, index, []))!;
+    history = appendTranscriptHistoryPage({ history, index, page: response([prompt("newer")]), tailEntries: [] });
+    prependTranscriptHistoryPage({ history, index, page: response([prompt("older")]), tailEntries: [] });
+    expect({
+      turn: [...view.entriesForTurn("turn")].map(entry => entry.id),
+      first: ["older", "first", "newer"].map(id => view.isFirstPrompt(id, true)),
+    }).toEqual({ turn: ["first"], first: [false, true, false] });
+  });
+
+  it("keeps captured page reads equal to the flat replay across later owner updates", () => {
+    fc.assert(fc.property(fc.array(fc.record({
+      direction: fc.constantFrom("prepend", "append", "revise", "empty"),
+      turn: fc.integer({ min: 0, max: 2 }),
+      user: fc.boolean(),
+    }), { minLength: 3, maxLength: 18, size: "max" }), steps => {
+      const index = createTranscriptHistoryIndex();
+      let history: LoadedTranscriptHistory | undefined;
+      let flat: AppServerThreadEntry[] = [];
+      const snapshots = [];
+      for (const [i, step] of steps.entries()) {
+        const previous = flat.find(entry => entry.turn?.id === String(step.turn));
+        const revise = step.direction === "revise" && previous;
+        const entry: AppServerThreadMessageEntry = {
+          ...message(revise ? previous.id : String(i), `snapshot ${i}`),
+          turn: { id: String(step.turn) }, role: step.user ? "user" : "assistant",
+        };
+        // Keep the role of a revised message. Captured page indexes describe
+        // replayed prompts, while later text revisions belong to the next view.
+        if (revise && previous.type === "message") entry.role = previous.role;
+        const page = response(step.direction === "empty" ? [] : [entry]);
+        const prepend = step.direction === "prepend";
+        history = (prepend ? prependTranscriptHistoryPage : appendTranscriptHistoryPage)({ history, index, page, tailEntries: [] });
+        if (revise) flat = flat.map(old => old.id === entry.id ? entry : old);
+        else if (step.direction !== "empty") flat = prepend ? [entry, ...flat] : [...flat, entry];
+        const entries = combineTranscriptEntries(history, index, []);
+        if (flat.length) snapshots.push({ entries, flat });
+      }
+      for (const { entries, flat } of snapshots) {
+        const display = segmentedTranscriptDisplay(entries)!;
+        expect([...entries]).toEqual(flat);
+        const rewindable = collectRewindableMessageIds(flat, "codex");
+        for (const entry of flat) {
+          expect(display.isFirstPrompt(entry.id, false)).toBe(rewindable.has(entry.id));
+        }
+        for (const turn of ["0", "1", "2"]) {
+          const actual = [...display.entriesForTurn(turn)].map(entry => entry.id).sort();
+          expect(actual).toEqual(flat.filter(entry => entry.turn?.id === turn).map(entry => entry.id).sort());
+        }
+      }
+    }), { numRuns: 5 });
+  });
+
   it("finds the latest visible prompt and the first prompt per turn across page boundaries", () => {
     fc.assert(fc.property(
       fc.array(fc.oneof(fc.nat(7), fc.constant(undefined)), { minLength: 2, maxLength: 28 }),

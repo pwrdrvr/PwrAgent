@@ -18,6 +18,7 @@ import {
 } from "./syntax-highlight";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
+import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import { mergeDiffResponses, peekTranscriptDiff, readTranscriptDiff } from "./transcript-diff-reads";
 
 type DiffViewMode = "unified" | "split";
@@ -39,7 +40,7 @@ type TranscriptDiffProps = {
 };
 
 export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiffProps) {
-  const [viewMode, setViewMode] = useState<DiffViewMode>("unified");
+  const [split, setSplit] = useTranscriptDisclosure(`split-diff:${props.detail.id}`);
   const [fetchedDiff, setFetchedDiff] = useState<{
     refs?: typeof diffRefs;
     diff?: string;
@@ -68,7 +69,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
 
   // Separate old-side (context + removed) and new-side (context + added) code
   // streams so multi-line strings/comments highlight accurately across edits.
-  const effectiveViewMode: DiffViewMode = props.compact ? "unified" : viewMode;
+  const effectiveViewMode: DiffViewMode = !props.compact && split ? "split" : "unified";
   const syntaxLanguage = useMemo(
     () => inferSyntaxLanguageFromPath(props.detail.path),
     [props.detail.path],
@@ -235,7 +236,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
                 type="button"
                 className="transcript-diff__mode-button"
                 aria-pressed={effectiveViewMode === "unified"}
-                onClick={() => setViewMode("unified")}
+                onClick={() => setSplit(false)}
               >
                 Unified
               </button>
@@ -243,7 +244,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
                 type="button"
                 className="transcript-diff__mode-button"
                 aria-pressed={effectiveViewMode === "split"}
-                onClick={() => setViewMode("split")}
+                onClick={() => setSplit(true)}
               >
                 Split
               </button>

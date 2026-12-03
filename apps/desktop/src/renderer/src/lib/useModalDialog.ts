@@ -1,6 +1,9 @@
-import { useRef, type RefObject } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, type RefObject } from "react";
 import { useDismissableLayer } from "./useDismissableLayer";
 import { useFocusTrap } from "./useFocusTrap";
+
+// A virtualized owner can retain its row while a descendant dialog is portaled.
+export const ModalOwner = createContext<(() => () => void) | undefined>(undefined);
 
 /**
  * The keyboard contract of a modal dialog, in one call.
@@ -49,6 +52,8 @@ export function useModalDialog<T extends HTMLElement = HTMLDivElement>({
    */
   ownTabOrder?: boolean;
 }): RefObject<T | null> {
+  const retainOwner = useContext(ModalOwner);
+  useLayoutEffect(() => open ? retainOwner?.() : undefined, [open, retainOwner]);
   const dialogRef = useRef<T>(null);
   useDismissableLayer({ open, onDismiss: onClose, surfaceRef: dialogRef });
   useFocusTrap({
