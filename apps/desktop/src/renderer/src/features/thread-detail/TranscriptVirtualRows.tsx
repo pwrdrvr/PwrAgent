@@ -1,7 +1,8 @@
 import {
-  Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState,
+  Fragment, useCallback, useLayoutEffect, useMemo, useReducer, useRef, useState,
   type ReactElement, type ReactNode, type RefObject,
 } from "react";
+import { useEventCallback } from "../../lib/useEventCallback";
 import { isSidebarResizing, subscribeSidebarResizing } from "../../lib/sidebar-resize-signal";
 import { TranscriptDisclosures } from "./transcript-disclosure-state";
 import { TranscriptHeightIndex } from "./transcript-height-index";
@@ -41,15 +42,18 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     }
   }, [model]);
 
-  const [viewport, setViewport] = useState<{ id?: string; within: number; height: number }>({ within: 0, height: 600 });
-  const [pins, setPins] = useState<string[]>([]);
+  // The live reading offset is needed on prepend/remeasure, even when a
+  // scroll stays inside the current mounted window and requires no commit.
+  const anchor = useRef<{ id?: string; within: number; height: number }>({ within: 0, height: 600 });
+  const pinnedIds = useRef<string[]>([]);
+  const pins = pinnedIds.current;
   const [search, setSearch] = useState<TranscriptWindowSearch>();
   const pending = useRef<{ id: string; landed: (row: HTMLElement) => void } | undefined>(undefined);
-  const [, remeasure] = useState(0);
-  const total = model.index.offset(rows.length);
+  const [, invalidateWindow] = useReducer((revision: number) => revision + 1, 0);
+  const viewport = anchor.current;
   const position = viewport.id ? model.positions.get(viewport.id) : undefined;
   const top = position === undefined || glued.current
-    ? Math.max(0, total - viewport.height)
+    ? Math.max(0, model.index.offset(rows.length) - viewport.height)
     : model.index.offset(position) + viewport.within;
   const [first, last] = enabled ? model.index.window(top, viewport.height) : [0, rows.length - 1];
   const visible = useMemo(() => {
@@ -73,19 +77,15 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
   }, [renderRow, rows]);
   const rendered = useMemo(() => visible.map(renderRememberedRow), [visible, renderRememberedRow]);
 
-  const sync = useCallback(() => {
+  const sync = useEventCallback(() => {
     const scroller = contentRef.current?.parentElement;
     if (!scroller || !enabled || isSidebarResizing()) return;
     const height = scroller.clientHeight || 600;
-    const first = model.index.rowAt(scroller.scrollTop);
-    const id = rows[first]?.id;
-    const within = scroller.scrollTop - model.index.offset(first);
-    // Releasing bottom-follow changes which window is rendered even when a
-    // jump lands at the previously recorded scroll offset. Commit the reveal
-    // so its target mounts and receives the pending navigation callback.
-    const revealing = pending.current !== undefined;
-    setViewport(previous => !revealing && previous.id === id && previous.within === within && previous.height === height
-      ? previous : { id, within, height });
+    const offset = scroller.scrollTop;
+    const index = model.index.rowAt(offset);
+    anchor.current = { id: rows[index]?.id, within: offset - model.index.offset(index), height };
+    const windowTop = glued.current ? Math.max(0, model.index.offset(rows.length) - height) : offset;
+    const [start, end] = model.index.window(windowTop, height);
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();
     const pinned = new Set<string>();
@@ -101,7 +101,6 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
       // Preserve selected rows across streaming updates. Drag-selection can
       // cross arbitrarily many windows, so keep at most one extra window of
       // interior nodes in addition to its two native Range endpoints.
-      const [start, end] = model.index.window(scroller.scrollTop, height);
       const limit = pinned.size + end - start + 1;
       for (const id of mountedIds.current) {
         if (pinned.size >= limit) break;
@@ -109,9 +108,27 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
         if (row && selection.containsNode(row, true)) pinned.add(id);
       }
     }
+    // A clamped scroll can leave a navigation target outside the estimated
+    // range. Mount it for the landing callback even at an unchanged offset.
+    const target = pending.current && model.positions.get(pending.current.id);
+    if (target !== undefined && (target < start || target > end)) pinned.add(rows[target]!.id);
     const ids = [...pinned];
-    setPins(previous => previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids);
-  }, [contentRef, enabled, model, mountedIds, rows]);
+    const pinsChanged = ids.length !== pinnedIds.current.length || ids.some((id, i) => id !== pinnedIds.current[i]);
+    if (pinsChanged) pinnedIds.current = ids;
+    if (pinsChanged || first !== start || last !== end || viewport.height !== height) {
+      invalidateWindow();
+    }
+  });
+
+  // A reveal can land after the rows were replaced. Apply synchronous restore
+  // measurements and observer deliveries to the same committed height index.
+  const measureRow = useEventCallback((id: string, height: number) => {
+    const index = model.positions.get(id);
+    const size = height + GAP;
+    if (index === undefined || !model.index.measure(index, size)) return false;
+    heights.current.set(id, size);
+    return true;
+  });
 
   const reveal = useCallback((id: string, landed: (row: HTMLElement) => void) => {
     const content = contentRef.current;
@@ -158,15 +175,12 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
           // A cold window has only estimates. Measure the newly mounted
           // neighborhood before deriving its next window from the restored
           // offset, which may be deep inside a tall message.
+          let changed = false;
           for (const id of mountedIds.current) {
             const measured = content.ownerDocument.getElementById(id);
-            const index = model.positions.get(id);
-            if (measured && index !== undefined) {
-              const size = measured.getBoundingClientRect().height + GAP;
-              heights.current.set(id, size);
-              model.index.measure(index, size);
-            }
+            if (measured && measureRow(id, measured.getBoundingClientRect().height)) changed = true;
           }
+          if (changed) invalidateWindow();
           detachTranscriptBottomGlue(element);
           scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + position.within;
           onWindowCommit();
@@ -175,7 +189,7 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
         return true;
       },
     });
-  }, [contentRef, enabled, model, mountedIds, onWindowCommit, reveal, rows, sync]);
+  }, [contentRef, enabled, measureRow, model, mountedIds, onWindowCommit, reveal, rows, sync]);
 
   useLayoutEffect(() => {
     mountedIds.current = mounted;
@@ -205,52 +219,66 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     };
   }, [contentRef, enabled, sync]);
 
-  useLayoutEffect(() => {
-    const content = contentRef.current;
-    if (!enabled || !content || typeof ResizeObserver === "undefined") return;
-    const scroller = content.parentElement!;
-    const measure = (id: string, height: number) => {
-      const index = model.positions.get(id);
-      const size = height + GAP;
-      if (index === undefined || !model.index.measure(index, size)) return false;
-      heights.current.set(id, size);
-      return true;
-    };
-    const afterMeasurement = (changed: boolean) => {
-      if (changed) remeasure(n => n + 1);
-      if (glued.current) scroller.scrollTop = scroller.scrollHeight;
-      sync();
-    };
-    const observer = new ResizeObserver(entries => {
-      if (isSidebarResizing()) return;
-      let changed = false;
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const observedRows = useRef(new Map<string, Element>());
+  const measureRows = useEventCallback((entries?: readonly ResizeObserverEntry[]) => {
+    const scroller = contentRef.current?.parentElement;
+    if (!scroller || isSidebarResizing()) return;
+    let changed = false;
+    if (entries) {
       for (const entry of entries) {
-        if (entry.target === scroller) continue;
-        const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-        if (measure(entry.target.id, height)) changed = true;
+        if (observedRows.current.get(entry.target.id) === entry.target) {
+          const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+          if (measureRow(entry.target.id, height)) changed = true;
+        }
       }
-      afterMeasurement(changed);
-    });
-    const unsubscribe = subscribeSidebarResizing(active => {
-      if (active) return;
-      let changed = false;
-      for (const id of mounted) {
-        const row = content.ownerDocument.getElementById(id);
-        if (row && measure(id, row.getBoundingClientRect().height)) changed = true;
+    } else {
+      // The sidebar drag suppressed measurements until its final width.
+      for (const [id, row] of observedRows.current) {
+        if (measureRow(id, row.getBoundingClientRect().height)) changed = true;
       }
-      afterMeasurement(changed);
-    });
+    }
+    if (changed) invalidateWindow();
+    if (glued.current) scroller.scrollTop = scroller.scrollHeight;
+    sync();
+  });
+
+  useLayoutEffect(() => {
+    const scroller = contentRef.current?.parentElement;
+    if (!enabled || !scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(entries => measureRows(entries));
+    observerRef.current = observer;
     observer.observe(scroller);
+    const unsubscribe = subscribeSidebarResizing(active => { if (!active) measureRows(); });
+    return () => {
+      unsubscribe();
+      observer.disconnect();
+      observerRef.current = null;
+      observedRows.current.clear();
+    };
+  }, [contentRef, enabled, measureRows]);
+
+  useLayoutEffect(() => {
+    const observer = observerRef.current;
+    const content = contentRef.current;
+    if (!observer || !content) return;
+    const next = new Map<string, Element>();
     for (const id of mounted) {
       const row = content.ownerDocument.getElementById(id);
-      if (row) observer.observe(row);
+      if (row) next.set(id, row);
     }
-    return () => { observer.disconnect(); unsubscribe(); };
-  }, [contentRef, enabled, glued, model, mounted, sync]);
+    for (const [id, row] of observedRows.current) {
+      if (next.get(id) !== row) observer.unobserve(row);
+    }
+    for (const [id, row] of next) {
+      if (observedRows.current.get(id) !== row) observer.observe(row);
+    }
+    observedRows.current = next;
+  }, [contentRef, enabled, mounted, rendered]);
 
   function spacer(start: number, end: number) {
     if (start >= end) return null;
-    return <div aria-hidden="true" style={{ height: model.index.offset(end) - model.index.offset(start) - GAP }} />;
+    return <div aria-hidden="true" style={{ height: Math.max(0, model.index.offset(end) - model.index.offset(start) - GAP) }} />;
   }
   return (
     <div ref={contentRef} className="transcript-list__content" data-windowed={enabled || undefined} role="presentation">
