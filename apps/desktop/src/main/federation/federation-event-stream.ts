@@ -10,6 +10,8 @@ type Change =
   | { path: string[]; start: number; deleteCount: number; items: Json[] };
 
 export type FederationStreamPayload = AgentEvent & {
+  /** The owner has already applied its streaming deadline and lifecycle barriers. */
+  ownerFlushed?: true;
   stream?: FederationEventStreamCursor;
   accountingPatch?: { baseSequence: number; changes: Change[] };
 };

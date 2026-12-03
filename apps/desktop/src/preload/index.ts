@@ -1,3 +1,4 @@
+import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
 import type {
   UndoThreadPlacementRequest,
   UndoThreadPlacementResponse,
@@ -1629,7 +1630,7 @@ const isDevelopment = process.env.NODE_ENV !== "production";
 const subscribeToAgentEvent = createEventSubscriptionMultiplexer<AgentEvent>(
   (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: AgentEvent) =>
-      callback(payload);
+      deliverFileChangeDeltaParts(payload, callback);
     ipcRenderer.on(AGENT_EVENT_CHANNEL, listener);
     return () => {
       ipcRenderer.off(AGENT_EVENT_CHANNEL, listener);
