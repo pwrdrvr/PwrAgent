@@ -865,6 +865,32 @@ const unpinnedDirectory = () => new Map([["directory:project", { ...request(),
 const loadedThreads = (queries: NavigationWindowQueries) =>
   queries.getSnapshot().resources.get("directory:project")?.state.page?.entries.map(({ row }) => row.ref.threadId);
 
+it("checks an unchanged directory page at most once across repeated reveals", async () => {
+  const owned = { threads: threadNames(32), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let inspections = 0;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    const result = await serve(request);
+    for (const entry of result.entries) {
+      const ref = entry.row.ref;
+      entry.row = { ...entry.row, get ref() { inspections += 1; return ref; } };
+    }
+    return result;
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    inspections = 0;
+    serve.mockClear();
+    for (const id of ["thread-31", "thread-30", "thread-31", "thread-30"]) {
+      await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: id } });
+    }
+    expect(serve).not.toHaveBeenCalled();
+    expect(inspections).toBeLessThanOrEqual(owned.threads.length);
+  } finally { queries.dispose(); }
+});
+
 it.each(["already visible", "visible during invalidation", "newly started"] as const)("keeps new starts visible when the revealed directory root is %s", async (scenario) => {
   const owned = { threads: threadNames(25), revision: "initial" };
   const read = directoryOwner(owned);
@@ -893,6 +919,95 @@ it.each(["already visible", "visible during invalidation", "newly started"] as c
     // At the beginning of the section, the first page tracks the owner's newest roots.
     expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
     expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.rangeStart ?? 0).toBe(0);
+  } finally { queries.dispose(); }
+});
+
+it("shows both starts when the second invalidates the first thread's in-flight reveal", async () => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const dispatched = deferred<void>();
+  const delivery = deferred<void>();
+  let holdReveal = true;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    const reply = await serve(request);
+    if (request.anchor && holdReveal) {
+      holdReveal = false;
+      dispatched.resolve();
+      await delivery.promise;
+    }
+    return reply;
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    owned.threads.unshift("first-start");
+    owned.revision = "first";
+    const reveal = queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "first-start" } });
+    await dispatched.promise;
+    owned.threads.unshift("second-start");
+    owned.revision = "second";
+    queries.invalidate();
+    delivery.resolve();
+    await reveal;
+    await queries.refresh();
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+  } finally { queries.dispose(); }
+});
+
+it("preserves expanded directory depth when a new thread is revealed at the head", async () => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const onRangeReset = vi.fn();
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve }, undefined, { onRangeReset });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    expect(loadedThreads(queries)).toHaveLength(110);
+    owned.threads.unshift("new-start");
+    owned.revision = "start";
+    serve.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-start" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 110));
+    expect(onRangeReset).not.toHaveBeenCalled();
+    expect(serve).toHaveBeenCalledTimes(2);
+  } finally { queries.dispose(); }
+});
+
+it("seeks a missing older root without rereading the stale expanded range first", async () => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    serve.mockClear();
+    queries.invalidate();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-120" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(120));
+    expect(serve).toHaveBeenCalledTimes(1);
+  } finally { queries.dispose(); }
+});
+
+it.each(["byte limit", "read failure"])("keeps the selected root reachable when the opening page cannot supply it (%s)", async (reason) => {
+  const owned = { threads: threadNames(25), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let failHead = false;
+  const read = vi.fn(async (request: NavigationQueryRequest) => {
+    if (!request.anchor && failHead) throw new Error("Owner temporarily unavailable");
+    return serve(request.anchor ? request : { ...request, pageSize: 2 });
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    failHead = reason === "read failure";
+    read.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "thread-4" } });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(loadedThreads(queries)?.[0]).toBe("thread-4");
+    expect(queries.getSnapshot().resources.get("directory:project")?.state.page?.rangeStart).toBe(4);
   } finally { queries.dispose(); }
 });
 

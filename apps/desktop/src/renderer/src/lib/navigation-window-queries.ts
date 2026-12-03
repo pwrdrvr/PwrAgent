@@ -36,7 +36,8 @@ import {
   applyNavigationPage, beginNavigationPageRead, createNavigationPageState,
   failNavigationPageRead, isNavigationAnchorMissing, isNavigationContinuationInvalid,
   isNavigationCursorExpired, navigationAnchorsEqual,
-  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
+  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity,
+  navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
 } from "./navigation-query-state";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
@@ -1393,18 +1394,20 @@ export class NavigationWindowQueries {
   async rebaseline(id: string, anchor: NavigationQueryAnchor): Promise<void> {
     const resource = this.resources.get(id);
     if (!resource) return;
-    const { request, stale, error } = resource.value.state;
-    const directoryReveal = request.consumer === "main-sidebar" && request.query.kind === "directory" && anchor.kind === "thread";
-    // A start may already have invalidated this page. Give the current range
-    // its refresh before deciding whether the selected root needs a seek.
-    if (directoryReveal && stale && !error && !resource.pending) void this.read(resource, false);
+    const { request, page, stale, error } = resource.value.state;
+    const revealKey = request.consumer === "main-sidebar" && request.query.kind === "directory" && anchor.kind === "thread"
+      ? navigationIdentityKey(anchor.ref) : undefined;
+    // Refresh a stale, visible row in place. An off-page reveal can seek
+    // directly without fetching the old expanded range first.
+    if (revealKey && page && stale && !error && !resource.pending && navigationPageContainsIdentity(page, revealKey)) {
+      void this.read(resource, false);
+    }
     while (this.isCurrent(resource) && resource.pending) await resource.pending;
     if (!this.isCurrent(resource)) return;
     const state = resource.value.state;
     // A directory reveal can scroll to a loaded root in place. Seeking it
     // again would discard the preceding rows and the operator's loaded depth.
-    if (directoryReveal && !state.stale && !state.error
-      && state.page?.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, anchor.ref))) return;
+    if (revealKey && !state.stale && !state.error && state.page && navigationPageContainsIdentity(state.page, revealKey)) return;
     resource.anchor = anchor;
     resource.membershipUncertain = true;
     return this.read(resource, false, anchor);
@@ -1816,21 +1819,23 @@ export class NavigationWindowQueries {
         let page: NavigationQueryPage;
         // Only displayed rows bypass continuation limits. A persisted target
         // is expansion demand, and may exceed what the previous owner served.
-        const restoring = explicitAnchor || fromStart ? 0 : loadedRows(started.page);
-        if (explicitAnchor || fromStart) {
+        const seekingFromDirectoryHead = started.request.consumer === "main-sidebar" && started.request.query.kind === "directory"
+          && anchor?.kind === "thread" && !explicitLoadMore && !cursor && started.page && !started.page.rangeStart;
+        let restoring = explicitAnchor || fromStart ? 0 : loadedRows(started.page);
+        const resetExpansion = () => {
           resource.expandedRows = undefined;
-          const key = navigationResumeQueryKey(started.request);
-          this.sessionExpandedQueries.delete(key);
-          if (this.resume.loadedRowsByQuery?.[key] !== undefined) {
+          this.sessionExpandedQueries.delete(queryKey);
+          if (this.resume.loadedRowsByQuery?.[queryKey] !== undefined) {
             const loadedRows = { ...this.resume.loadedRowsByQuery };
-            delete loadedRows[key];
+            delete loadedRows[queryKey];
             this.resume.loadedRowsByQuery = loadedRows;
           }
-          this.resume.onRangeReset?.(key);
-        }
+          this.resume.onRangeReset?.(queryKey);
+        };
+        if (fromStart || (explicitAnchor && !seekingFromDirectoryHead)) resetExpansion();
         if (continuation) resource.expandedRows = restoring + LOAD_MORE_ROWS;
         const sessionExpanded = this.sessionExpandedQueries.has(queryKey);
-        const wanted = Math.max(restoring, resource.expandedRows ?? 0);
+        let wanted = Math.max(restoring, resource.expandedRows ?? 0);
         // A cursor read serves rows this window has already committed to: the
         // block an explicit click asked for, or the range a refresh must
         // restore. Neither is paced by the demand page size that bounds a
@@ -1871,9 +1876,38 @@ export class NavigationWindowQueries {
               && (anchor || !started.page?.complete || (started.page.rangeStart ?? 0) !== 0)
               ? navigationRetainedRange(started) : undefined,
           });
+          // Two starts can land before a reveal settles. If its row is now
+          // inside the opening page, prefer that page so both starts show.
+          // A byte-limited owner may cut the opening page short of the row.
+          if (seekingFromDirectoryHead && anchor?.kind === "thread"
+            && page.rangeStart && page.rangeStart < (started.request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS)
+            && !page.rangeUnchanged) {
+            const anchoredReply = lastReply;
+            const head = await readPage({ ...started.request, anchor: undefined, cursor: undefined,
+              retainedRange: undefined, completeBaselineRevision: undefined }).catch((error: unknown) => {
+                // The seek already succeeded. A failed optional head read must
+                // not hide that row, but an invalidation still fences both reads.
+                if (error === READ_OVERTAKEN) throw error;
+                return undefined;
+              });
+            if (head && navigationPageContainsIdentity(head, navigationIdentityKey(anchor.ref))) page = head;
+            else lastReply = anchoredReply;
+          }
           if (!this.isCurrent(resource) || resource.value.state.pendingSequence !== started.pendingSequence) return;
           const priorState = resource.value.state;
           next = this.retainableState(applyNavigationPage({ state: priorState, sequence: started.pendingSequence, page, cursor }));
+          if (seekingFromDirectoryHead) {
+            // A reveal only resets the loaded depth when it actually moves
+            // into another range. A start at the head is an ordinary refresh.
+            if (page.rangeStart) {
+              resetExpansion();
+              restoring = 0;
+              wanted = 0;
+            } else {
+              restoring = loadedRows(started.page);
+              wanted = Math.max(restoring, resource.expandedRows ?? 0);
+            }
+          }
           nextReply = lastReply;
         } catch (error) {
           if (!cursor || !isRecoverableCursorError(error)) throw error;
