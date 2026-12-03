@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.3 - 2026-12-03
+
+- Factory - Follow pull requests in a Timeline view, see active agents across hosts, and check how long work spends in each stage. The opt-in delivery loop can now run against connected Linear and GitHub accounts.
+- Transcripts - Render only the rows needed for the current view and preload expandable details. Preserve reading position, edits, selections, and search results as rows move in and out of view.
+- Composer and Dictation - Focus the composer after a Command-K jump and restore a draft with the caret at the end. Wait for Bluetooth audio to settle before playing the dictation ready tone.
+- Navigation and Status - Keep thread selection responsive while environment action logs load. Show the local decision model as available only when its server responds, and skip redundant Auto-fix and archive checks.
+
 ## v1.6.2 - 2026-12-03
 
 - Factory - Review pull requests in a reorganized Decision Drawer with incremental triage. Opt in to the Linear delivery loop with failure limits and safeguards for reviewer assignments.
