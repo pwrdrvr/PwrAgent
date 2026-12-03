@@ -117,9 +117,9 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
   };
   let navigation!: ReturnType<typeof useThreadNavigation>;
   let commits = 0;
-  let rowRenders = 0;
-  const rows = memoRenderObserver(ThreadRow, "ThreadRow");
-  rows.install(() => { rowRenders += 1; });
+  const renderedThreadIds: string[] = [];
+  const rows = memoRenderObserver<{ thread: NavigationThreadSummary }>(ThreadRow, "ThreadRow");
+  rows.install(({ thread }) => { renderedThreadIds.push(thread.id); });
   const publish = vi.spyOn(NavigationWindowQueries.prototype as unknown as { publish: () => void }, "publish");
   function Window() {
     navigation = useThreadNavigation(api, { scheduleNavigationRefresh: (task) => {
@@ -146,9 +146,10 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     }
     throw new Error("Action did not settle within its deterministic response budget");
   };
-  const reset = () => { read.mockClear(); publish.mockClear(); commits = 0; rowRenders = 0; gated = true; };
+  const reset = () => { read.mockClear(); publish.mockClear(); commits = 0; renderedThreadIds.length = 0; gated = true; };
   const budget = (action: string) => {
     const calls = read.mock.calls.map(([request]) => request);
+    const rowRenders = renderedThreadIds.length;
     console.info("navigation action budget", { action, groups, calls: calls.length, publications: publish.mock.calls.length, commits, rowRenders });
     expect(calls.filter((request) => request.query.kind === "children")).toHaveLength(action === "pr-discovery" ? 1 : 0);
     const affectedDirectory = directories[action === "pr-discovery" ? 1 : 0]!.key;
@@ -156,8 +157,9 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     const budgets: Record<string, { calls: number; publications: number; commits: number; rowRenders: number }> = {
       // The active row follows navigation in the same commit, with no later selection repaint.
       create: { calls: 1, publications: 3, commits: 7, rowRenders: 2 },
-      select: { calls: 3, publications: 7, commits: 12, rowRenders: 1 },
-      "submit-reply": { calls: 2, publications: 4, commits: 8, rowRenders: 5 },
+      // The new selection fits on the opening page alongside the original parent and child.
+      select: { calls: 3, publications: 6, commits: 11, rowRenders: 3 },
+      "submit-reply": { calls: 2, publications: 4, commits: 8, rowRenders: 7 },
       "pr-discovery": { calls: 5, publications: 7, commits: 12, rowRenders: 0 },
     };
     expect({ calls: calls.length, publications: publish.mock.calls.length, commits, rowRenders }).toEqual(budgets[action]);
@@ -181,7 +183,13 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
       });
       await drain(() => done);
       budget(action);
-      if (action === "select") expect(navigation.selectedThread?.id).toBe("off-page");
+      if (action === "select") {
+        expect(navigation.selectedThread?.id).toBe("off-page");
+        expect([...renderedThreadIds].sort()).toEqual(["child-0", "off-page", "parent-0"]);
+        const directoryReads = read.mock.calls.map(([request]) => request).filter(({ query }) => query.kind === "directory");
+        expect(directoryReads).toHaveLength(1);
+        expect(directoryReads[0]?.anchor).toBeUndefined();
+      }
     }
     reset();
     let discovered = false;
@@ -208,6 +216,7 @@ it.each([4, 8, 16])("bounds create, off-page select and submit reply work with %
     await act(async () => { returnMaterialized!(); });
     await drain(() => submitted);
     budget("submit-reply");
+    expect([...new Set(renderedThreadIds)].sort()).toEqual(["child-0", "created", "off-page", "parent-0"]);
     expect(navigation.selectedThread?.id).toBe("created");
     expect(navigation.threads.some((thread) => thread.id === "created")).toBe(true);
     expect(read.mock.calls.some(([request]) => request.diagnostic?.trigger === "action/materialize-launchpad")).toBe(true);

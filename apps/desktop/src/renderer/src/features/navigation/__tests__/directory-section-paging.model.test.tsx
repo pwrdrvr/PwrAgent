@@ -529,6 +529,33 @@ it("offers a way back from a terminal seeked Snoozed tail page", () => replay(te
 it("offers a way back from a terminal seeked Unpinned tail page", () => replay(terminalUnpinnedTail));
 it("offers a way back from a terminal seeked Unpinned tail page in a pinless project", () => replay(terminalUnpinnedNoPinsTail));
 
+it("shows the next started root above a revealed thread without a restart button", async () => {
+  const data = makeFixtureData({ pinned: 0, unpinned: 5, snoozed: 0, settled: 0 });
+  const api = makeDesktopApi(data);
+  const selected = data.rowsBySection.unpinned[1]!;
+  let controls!: HarnessControls;
+  render(<Harness data={data} desktopApi={api.desktopApi} initialSelected={selected.ref}
+    initialOpen={{ unpinned: true, snoozed: false, settled: false }} onControls={(next) => { controls = next; }} />);
+  await screen.findByRole("button", { name: selected.title });
+  await act(async () => { controls.reveal(); });
+
+  const started = makeRow("unpinned", -1);
+  data.rowsBySection.unpinned.unshift(started);
+  data.allRows = [started, ...data.allRows];
+  data.byId.set(started.id, started);
+  data.directory.counts.total = data.allRows.length;
+  data.directory.unpinnedRootCount = data.rowsBySection.unpinned.length;
+  data.directory.unpinnedThreadCount = data.rowsBySection.unpinned.length;
+  api.bumpGeneration();
+  await act(async () => { await controls.invalidateAndRefresh(); });
+  expect(controls.getResource(resourceIdFor("unpinned"))?.state.page?.entries.map(({ row }) => row.id))
+    .toEqual(data.rowsBySection.unpinned.slice(0, PAGE_SIZE).map((row) => row.id));
+  expect(screen.getByRole("button", { name: started.title })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: selected.title })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: BUTTON_LABELS.unpinned.fromStart })).toBeNull();
+  expect(screen.getByRole("button", { name: BUTTON_LABELS.unpinned.loadMore })).toBeInTheDocument();
+});
+
 it("never strands an open directory section on a partial slice", async () => {
   await fc.assert(fc.asyncProperty(scenarioArb, replay), {
     numRuns: 5,
