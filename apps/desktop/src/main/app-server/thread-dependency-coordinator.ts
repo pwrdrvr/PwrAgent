@@ -408,6 +408,47 @@ export class ThreadDependencyCoordinator {
   }
 
   /**
+   * Settle is the operator's judgement that a thread is finished, so it
+   * marks done every open `marked_done` prerequisite naming one of these
+   * threads on this machine, then evaluates each wait, which may deliver it.
+   * A milestone such as a PR merge keeps watching: settling a thread does
+   * not stop its PR.
+   */
+  markSettledPrerequisitesDone(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
+    const settled = new Set(threads.map(identity));
+    if (settled.size === 0) return Promise.resolve();
+    const settledPrerequisite = (condition: ThreadDependencyCondition) => condition.when === "marked_done"
+      && isThreadDependencyLocalThreadCondition(condition) && settled.has(identity(condition));
+    return this.serialize(async () => {
+      for (const listed of this.options.store.active()) {
+        if (!listed.conditions.some(settledPrerequisite)) continue;
+        const item = this.options.store.get(listed.backend, listed.threadId, listed.id);
+        if (!item || (item.status !== "waiting" && item.status !== "ready")) continue;
+        const observedAt = this.now();
+        let marked = false;
+        const evidence = [...item.evidence];
+        for (const condition of item.conditions) {
+          if (!settledPrerequisite(condition)) continue;
+          const key = JSON.stringify(condition);
+          const index = evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
+          if (evidence[index]?.state === "satisfied") continue;
+          const entry: ThreadDependencyEvidence = {
+            condition, state: "satisfied", reason: THREAD_DEPENDENCY_SETTLED_REASON, observedAt, markedDoneBy: "settle",
+          };
+          if (index < 0) evidence.push(entry);
+          else evidence[index] = entry;
+          marked = true;
+        }
+        if (!marked) continue;
+        // A lost compare-and-swap means another writer moved the wait; its own
+        // evaluation stands and the next Settle of this thread repeats nothing.
+        const saved = await this.save(item, { ...item, evidence });
+        if (saved) await this.evaluate(saved);
+      }
+    });
+  }
+
+  /**
    * Registration checks the run once, so a mistyped or unreadable run is
    * refused, and a run already at its milestone fires on the first evaluation.
    */
@@ -1436,6 +1477,9 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
       : `${condition.backend}:${condition.threadId}${condition.target ? ` on ${condition.target.instanceId}` : ""} (${condition.when})`).join(", ")}.`,
   ].join("\n");
 }
+
+/** The evidence a Settle leaves on a `marked_done` prerequisite it ends. */
+export const THREAD_DEPENDENCY_SETTLED_REASON = "Settled without being marked done; check its outcome before relying on it";
 
 const MET_PHRASES: Record<ThreadDependencyCondition["when"], string> = {
   turn_completed: "finished its turn",

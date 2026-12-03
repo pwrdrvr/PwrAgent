@@ -200,7 +200,24 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     already made. It does not validate attachments, refresh checkout status,
     or start polling or Auto-fix for the filed-away rows. Opening, expanding,
     or refreshing a specific thread can still read what that action needs.
-    An already registered PR watch still observes and can wake its thread.
+  - Settle stops what would start a turn on the thread or its tray and so
+    un-settle it: PR watches, Continue After waits, scheduled messages and
+    reviews, and Job Monitor wakes, each through its own cancel path. Undo
+    Settle does not bring them back. Settle already refused a queued send
+    and a running task, the released session ends a backend's own
+    schedules, and Auto-fix never runs on a settled thread. A wake
+    registered after Settle, or an operator's or agent's message, starts a
+    turn and un-settles as before.
+  - Settle is the operator's judgement that the thread is finished, so every
+    waiting `marked_done` prerequisite naming a thread in the settled tray on
+    this machine is marked done with `markedDoneBy: "settle"`, and the
+    waiting thread is told it was settled rather than marked done. A
+    milestone on that thread, such as its PR merging, keeps watching.
+    Settle Unpinned… and Undo of an Unsettle release the same way.
+  - A settled thread's checkout skips Hibernate idle checkouts' idle window
+    ten minutes after Settle, so the next sweep can hibernate it. Every other
+    hibernation protection still applies, and the restore-on-send setting
+    brings it back.
   - Settle releases the harness's live session when it is safe to do so.
     Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
     when the runtime can reload the session, one close at a time per worker

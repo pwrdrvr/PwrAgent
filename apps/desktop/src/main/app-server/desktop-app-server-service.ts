@@ -106,8 +106,10 @@ import { resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
+  stopSettledThreadWakes,
   stopThreadPendingWake,
   type ThreadPendingWakeReaders,
+  type ThreadPendingWakeStoppers,
 } from "../app-server/thread-pending-wakes";
 import { getScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import { evaluateCondition, isPrDependencyCondition, ThreadDependencyCoordinator, validateDependencyCreate, type DependencyThreadSnapshot } from "../app-server/thread-dependency-coordinator";
@@ -5767,43 +5769,82 @@ class DesktopAppServerService {
     if (request.action !== "stop" || typeof request.key !== "string") {
       return { ok: false, error: { code: "invalid_arguments", message: "key is required." } };
     }
-    const registry = getDesktopBackendRegistry();
     try {
-      return await stopThreadPendingWake({
-        cancelPrWatch: async (owner, watchId) => {
-          const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
-          return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
-        },
-        cancelDependency: async (owner, dependencyId) => {
-          await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
-        },
-        stopMonitor: async (owner, monitorId) => {
-          await registry.stopSubAgent({ ...owner, monitorId });
-        },
-        cancelScheduledAction: async (owner, actionId) => {
-          const service = getScheduledThreadActionService();
-          // Cancel takes a bare id; a stop names this thread's wake only.
-          if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
-            throw new Error("That scheduled action is no longer waiting on this thread.");
-          }
-          await service.cancel({ id: actionId });
-        },
-        stopBackendTask: async (owner, processId) => {
-          const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
-          if (!terminated) throw new Error("The task has already ended.");
-        },
-        discardHeldMessage: async (owner, entryId) => {
-          // The queue cancels by bare id; a stop names this thread's entry only.
-          // Cancelling a project-held entry also drops its stored copy.
-          if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
-            || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
-            throw new Error("That message is no longer held on this thread.");
-          }
-        },
-      }, thread, request.key);
+      return await stopThreadPendingWake(this.pendingWakeStoppers(), thread, request.key);
     } finally {
       this.pendingWakesCache.invalidate(thread);
     }
+  }
+
+  /**
+   * Settle files these threads away. Each one's own wakes stop through
+   * their sources' cancel paths, so nothing automatic starts a turn that
+   * would un-settle it. Then every wait that named one of them as a
+   * `marked_done` prerequisite is marked done, which may wake its thread.
+   * Undo Settle does not bring the stopped wakes back.
+   */
+  async releaseSettledThreads(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): Promise<void> {
+    if (!threads.length || !getAppStateMode()) return;
+    const readers = this.pendingWakeReaders();
+    const stoppers = this.pendingWakeStoppers();
+    for (const thread of threads) {
+      try {
+        // Read past the cache: a wake armed since its last read must stop too.
+        for (const failure of await stopSettledThreadWakes(readers, stoppers, thread)) {
+          appServerLog.warn("settle could not stop a pending wake", { ...thread, key: failure.key, error: failure.message });
+        }
+      } catch (error) {
+        appServerLog.warn("settle could not list pending wakes", {
+          ...thread, error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.pendingWakesCache.invalidate(thread);
+      }
+    }
+    try {
+      await this.threadDependencyCoordinator?.markSettledPrerequisitesDone(threads);
+    } catch (error) {
+      appServerLog.warn("settle could not mark its prerequisites done", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** Each wake source's own stop, for a thread this instance owns. */
+  private pendingWakeStoppers(): ThreadPendingWakeStoppers {
+    const registry = getDesktopBackendRegistry();
+    return {
+      cancelPrWatch: async (owner, watchId) => {
+        const response = await this.manageThreadPrWatches({ action: "cancel", ...owner, watchId });
+        return response.ok ? { ok: true } : { ok: false, code: response.error.code === "not_found" ? "not_found" : "failed", message: response.error.message };
+      },
+      cancelDependency: async (owner, dependencyId) => {
+        await this.manageThreadDependencies({ action: "cancel", ...owner, dependencyId });
+      },
+      stopMonitor: async (owner, monitorId) => {
+        await registry.stopSubAgent({ ...owner, monitorId });
+      },
+      cancelScheduledAction: async (owner, actionId) => {
+        const service = getScheduledThreadActionService();
+        // Cancel takes a bare id; a stop names this thread's wake only.
+        if (!getAppScheduledThreadActionStore().ownsPendingWake(owner, actionId)) {
+          throw new Error("That scheduled action is no longer waiting on this thread.");
+        }
+        await service.cancel({ id: actionId });
+      },
+      stopBackendTask: async (owner, processId) => {
+        const { terminated } = await registry.terminateBackgroundTerminal({ ...owner, processId });
+        if (!terminated) throw new Error("The task has already ended.");
+      },
+      discardHeldMessage: async (owner, entryId) => {
+        // The queue cancels by bare id; a stop names this thread's entry only.
+        // Cancelling a project-held entry also drops its stored copy.
+        if (!registry.listHeldThreadQueueEntries(owner).some((entry) => entry.entryId === entryId)
+          || !registry.cancelQueuedTurn(entryId, "Discarded from Waiting for.")) {
+          throw new Error("That message is no longer held on this thread.");
+        }
+      },
+    };
   }
 
   /**

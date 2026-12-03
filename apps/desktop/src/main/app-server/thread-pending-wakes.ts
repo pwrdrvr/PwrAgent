@@ -14,6 +14,7 @@ import {
   type ThreadPendingWake,
   type ThreadPendingWakeEnded,
   type ThreadPendingWakeHold,
+  type ThreadPendingWakeKind,
   type ThreadPendingWakesErrorCode,
   type ThreadPendingWakesList,
   type ThreadPendingWakesResponse,
@@ -557,6 +558,33 @@ export async function stopThreadPendingWake(
   } catch (error) {
     return failure("failed", error instanceof Error ? error.message : String(error));
   }
+}
+
+/**
+ * The wakes Settle stops. Settle refuses a thread with a queued or held
+ * send, or a running background task; a backend's own schedules end with
+ * the session Settle releases; Auto-fix never runs on a settled thread.
+ */
+const SETTLE_STOPPED_WAKE_KINDS: ReadonlySet<ThreadPendingWakeKind> = new Set(["pr_watch", "dependency", "scheduled_action", "monitor"]);
+
+/**
+ * Settle files the thread away, so every wake that would start a turn on it
+ * and un-settle it stops through its own source's cancel path. Returns the
+ * stops that failed; one already gone is not a failure.
+ */
+export async function stopSettledThreadWakes(
+  readers: ThreadPendingWakeReaders,
+  stoppers: ThreadPendingWakeStoppers,
+  thread: PendingWakeThread,
+): Promise<Array<{ key: string; message: string }>> {
+  const { wakes } = await buildThreadPendingWakes(readers, thread, { endedLimit: 0 });
+  const failed: Array<{ key: string; message: string }> = [];
+  for (const wake of wakes) {
+    if (!SETTLE_STOPPED_WAKE_KINDS.has(wake.kind)) continue;
+    const result = await stopThreadPendingWake(stoppers, thread, wake.key);
+    if (!result.ok && result.error.code !== "not_found") failed.push({ key: wake.key, message: result.error.message });
+  }
+  return failed;
 }
 
 /**

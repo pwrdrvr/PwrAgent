@@ -43,6 +43,7 @@ import {
   resolveLinkedThreadsForPrUrls,
 } from "./factory/factory-autopilot-live-pr";
 import { setLocalThreadSettled } from "./app-server/thread-settle-service";
+import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
@@ -2121,6 +2122,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   await closeResearchOwner();
   disposeOwnerRendererEvents();
   setNavigationDetailPendingWakesProjector(undefined);
+  setSettledThreadsReleaser(undefined);
   setBundledGitLfsAdvisory(undefined);
   unsubscribeWorkingStateEvents?.();
   unsubscribeWorkingStateEvents = undefined;
@@ -2380,6 +2382,7 @@ export function wireAppServerOwnerServices(): void {
     await appServerService.manageThreadDependenciesForPeer(request, requesterInstanceId, provenance));
   setNavigationDetailPendingWakesProjector(async (thread, activePrWatches) =>
     await appServerService.listThreadPendingWakes(thread, 0, activePrWatches));
+  setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
   getDesktopBackendRegistry().setThreadPrWatchesPeerHandler(async (request) => {
     // Envelope params are the viewer's; only the named fields reach the store.
     const owned = readFederationThreadPrWatchesRequest(request);

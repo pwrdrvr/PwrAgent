@@ -4,6 +4,7 @@ import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS, type UndoThreadPlacementResponse
 import { navigationThreadDescendantsResolver } from "@pwragent/owner-core/navigation-query-projection";
 import { getDesktopBackendRegistry } from "./backend-registry";
 import { loadLocalNavigationQueryIndex } from "./navigation-query-source";
+import { releaseSettledThreads } from "./settled-thread-release";
 import { getDesktopOverlayStore, type DesktopOwnerStorage, type ThreadPlacementChange } from "../storage/desktop-overlay-store";
 
 const MAX_RETAINED_CHANGES = 4_000;
@@ -92,6 +93,12 @@ export async function undoLocalThreadPlacement(tokens: readonly string[]): Promi
   // Save results before awaiting publication, so a lost reply or overlapping
   // request receives the committed outcome without rerunning the mutation.
   await announcePlacementRestore(restored);
+  // Undo of an Unsettle settles the tray again, so its wakes stop as Settle's do.
+  releaseSettledThreads(restored.flatMap(({ backend, threadId, before, after }) =>
+    before.settledAt === undefined && after.settledAt !== undefined
+      ? [{ backend, threadId }, ...(descendantsOf?.({ backend, threadId }) ?? [])
+        .flatMap((row) => row.federation ? [] : [{ backend: row.source, threadId: row.id }])]
+      : []));
   const ordered = uniqueTokens.map((token) => results.get(token)!);
   return {
     restored: ordered.flatMap((result) => result.restored),
