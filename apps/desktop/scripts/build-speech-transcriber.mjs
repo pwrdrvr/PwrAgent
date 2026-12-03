@@ -160,5 +160,12 @@ export function buildSpeechTranscriber(options = {}) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
-  process.exitCode = buildSpeechTranscriber();
+  try {
+    process.exitCode = buildSpeechTranscriber();
+  } catch (error) {
+    if (!process.argv.includes("--optional")) throw error;
+    // Settings reports Apple on-device Speech as unavailable without the
+    // helper; a missing Swift toolchain must not block development.
+    console.warn(`Apple on-device Speech is unavailable: ${error.message}`);
+  }
 }
