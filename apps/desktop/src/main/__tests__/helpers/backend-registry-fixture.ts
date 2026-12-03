@@ -1478,6 +1478,7 @@ export function createOverlayStoreMock(params?: {
       const nextLaunchpad = {
         ...launchpads.get(launchpad.directoryKey),
         ...launchpad,
+        draftEditId: launchpad.draftEditId,
       };
       launchpads.set(launchpad.directoryKey, nextLaunchpad);
       return nextLaunchpad;

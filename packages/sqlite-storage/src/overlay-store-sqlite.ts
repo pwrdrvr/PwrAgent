@@ -11926,7 +11926,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     launchpad: DirectoryLaunchpadOverlayState,
   ): Promise<DirectoryLaunchpadOverlayState> {
     return (await this.mutateDirectoryLaunchpad(launchpad.directoryKey, (current) => {
-      const next = { ...current, ...launchpad, createdAt: current?.createdAt ?? launchpad.createdAt };
+      const next = {
+        ...current,
+        ...launchpad,
+        // The edit identity belongs to the incoming snapshot, including older snapshots without one.
+        draftEditId: launchpad.draftEditId,
+        createdAt: current?.createdAt ?? launchpad.createdAt,
+      };
       if (next.registeredAt != null) delete next.hiddenFromDirectoryList;
       return next;
     }))!;
