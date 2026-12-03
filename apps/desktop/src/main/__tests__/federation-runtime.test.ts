@@ -57,7 +57,8 @@ import {
   SQLITE_WRITE_METRICS_ENV,
 } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents } from "../shell/renderer-agent-event-delivery";
 import {
   FEDERATION_PEER_UNAVAILABLE_ERROR_CODE,
   FederationPeerUnavailableError,
@@ -84,6 +85,8 @@ vi.mock("../acp/acp-instance-discovery", async (importOriginal) => ({
 }));
 
 type RuntimeHarness = {
+  localEventStream: { flush: () => void };
+  removeEventSubscriptionsForPeer: (peerId: string) => void;
   router?: FederationRouter;
   receiveEnvelope: (
     envelope: FederationProtocolEnvelope,
@@ -309,6 +312,78 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it("batches IPC and Federation output without SQLite writes and drains the old subscription before its replacement", async () => {
+    const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    owner.localInstanceId = "owner";
+    owner.router = new FederationRouter({ localInstanceId: "owner" });
+    const frames: FederationProtocolEnvelope[] = [];
+    owner.router.registerConnection(createConnection({ peerId: "viewer", capabilities: ["event_subscriptions", "thread_detail"],
+      sendEnvelope: (frame) => frames.push(frame) }));
+    function subscribe(fileChangeDeltaParts?: true) {
+      owner.applyEventSubscription({ id: "subscribe", kind: "notification", method: "federation.eventSubscription",
+        sourceInstanceId: "viewer", targetInstanceId: "owner", protocolVersion: 1, createdAt: 1,
+        params: { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: "s", fileChangeDeltaParts } },
+      }, "viewer");
+    }
+    const send = vi.fn();
+    const contents = { send, isDestroyed: () => false } as unknown as Electron.WebContents;
+    const base = { threadId: "thread", turnId: "turn", itemId: "item" };
+    const file = (delta: string): AgentEvent => ({ backend: "codex",
+      notification: { method: "item/fileChange/outputDelta", params: { ...base, delta } } });
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { dbPath, tempDir } = createTempStateDb("streaming-delta-");
+    const db = StateDb.open(dbPath);
+    const dbPort = vi.spyOn(appState, "getAppStateDb").mockReturnValue(db);
+    try {
+      subscribe();
+      frames.length = 0;
+      const { writes } = await measureSqliteWrites(() => {
+        for (let i = 0; i < 1024; i++) {
+          const event: AgentEvent = { backend: "codex",
+            notification: { method: "item/commandExecution/outputDelta", params: { ...base, delta: "x" } } };
+          owner.forwardLocalBackendEvent(event);
+          deliverRendererAgentEvent(contents, event, true);
+        }
+        const barrier: AgentEvent = { backend: "codex", notification: { method: "item/completed", params: {
+          threadId: base.threadId, turnId: base.turnId, item: { id: base.itemId, type: "commandExecution" },
+        } } };
+        owner.forwardLocalBackendEvent(barrier);
+        deliverRendererAgentEvent(contents, barrier, true);
+      });
+      expectSqliteWriteBudget({ scenario: "host-streaming-delta-burst", note: "1024 command chunks and completion across IPC and Federation", writes });
+      expect(writes).toMatchObject({ commits: 0, walCommits: 0, walBytes: 0, walSampleErrors: 0 });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(frames).toHaveLength(2);
+      expect(frames[0]).toMatchObject({ params: { stream: { sequence: 1 }, notification: { params: { delta: "x".repeat(1024) } } } });
+      frames.length = 0;
+
+      // The old viewer parses files per notification, even without newlines.
+      owner.forwardLocalBackendEvent(file("A one"));
+      owner.forwardLocalBackendEvent(file("D two"));
+      subscribe(true);
+      expect(frames.map((frame) => frame.kind === "notification" && frame.method)).toEqual([FEDERATION_BACKEND_EVENT_METHOD, FEDERATION_BACKEND_EVENT_METHOD, FEDERATION_EVENT_STREAM_METHOD]);
+      expect(frames[0]).toMatchObject({ params: { notification: file("A one").notification, stream: { sequence: 3 } } });
+      expect(frames[1]).toMatchObject({ params: { notification: file("D two").notification, stream: { sequence: 4 } } });
+      frames.length = 0;
+      owner.forwardLocalBackendEvent(file("A one"));
+      owner.forwardLocalBackendEvent(file("D two"));
+      // Removing a peer drains its last frame before its route is retired.
+      owner.removeEventSubscriptionsForPeer("viewer");
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({ params: { stream: { sequence: 1 },
+        notification: { params: { delta: "A oneD two", deltaLengths: [5, 5] } } } });
+      owner.forwardLocalBackendEvent(file("after disconnect"));
+      owner.localEventStream.flush();
+      expect(frames).toHaveLength(1);
+    } finally {
+      forgetRendererAgentEvents(contents);
+      dbPort.mockRestore();
+      db.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(["base", "v1.5.2"])("delivers the quota refresh and the next transcript delta through a %s gateway on one stream", (version) => {
     const runtime = (id: string) => {
       const instance = new DesktopFederationRuntime() as unknown as RuntimeHarness;
@@ -355,6 +430,7 @@ describe("DesktopFederationRuntime", () => {
     const delta: AgentEvent = { backend, notification: { method: "item/agentMessage/delta",
       params: { threadId, turnId: "turn", itemId: "item", delta: "next" } } };
     owner.forwardLocalBackendEvent(delta);
+    owner.localEventStream.flush();
     expect(received.at(-1)?.notification).toEqual(delta.notification);
     expect(invalidate).not.toHaveBeenCalled();
     expect(received.map(event => event.notification.method)).toEqual([
@@ -868,8 +944,9 @@ describe("DesktopFederationRuntime", () => {
     expect(viewer.rendererWantsRemoteEvent(9, "owner_one", "transcript", delta("one"))).toBe(false);
     owner.forwardLocalBackendEvent(delta("one"));
     owner.forwardLocalBackendEvent(delta("two"));
+    owner.localEventStream.flush();
     expect(resets()).toHaveLength(1);
-    expect(published.at(-1)?.notification).toEqual(delta("two").notification);
+    expect(published.at(-1)?.notification).toEqual(delta("onetwo").notification);
     const detailSelection = { kind: "threads" as const, threads: [{ backend: "codex" as const, threadId: "thread-1" }] };
     // Selecting a different sidebar target keeps the transcript interests and
     // sequence intact, through direct and relayed connections alike.
@@ -885,8 +962,9 @@ describe("DesktopFederationRuntime", () => {
       expect(resets()).toHaveLength(1);
     }
     owner.forwardLocalBackendEvent(delta("still-continuous"));
+    owner.localEventStream.flush();
     expect(published.at(-1)?.notification).toEqual(delta("still-continuous").notification);
-    expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 3 } } });
+    expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 2 } } });
     const duplicate = frames.at(-1)!;
     const beforeDuplicate = published.length;
     viewer.publishRemoteBackendEvent(duplicate, viaGateway ? "gateway_one" : "owner_one");
@@ -896,6 +974,7 @@ describe("DesktopFederationRuntime", () => {
       method: "navigation/invalidated", params: { sourceMethod: "thread/started" },
     } });
     owner.forwardLocalBackendEvent(delta("after-gap"));
+    owner.localEventStream.flush();
     expect(resets()).toHaveLength(2);
     expect(invalidate.mock.calls).toEqual([["owner_one"]]);
     expect(navigationListener).toHaveBeenLastCalledWith(resets()[1]);
@@ -904,6 +983,7 @@ describe("DesktopFederationRuntime", () => {
     expect(invalidate.mock.calls).toEqual([["owner_one"]]);
     expect(published.some((event) => "delta" in event.notification.params && event.notification.params.delta === "after-gap")).toBe(false);
     owner.forwardLocalBackendEvent(delta("recovered"));
+    owner.localEventStream.flush();
     expect(published.at(-1)?.notification).toEqual(delta("recovered").notification);
     expect(frames.at(-1)).toMatchObject({ params: { stream: { sequence: 1 } } });
     const pricing: AgentEvent = {
@@ -2509,7 +2589,7 @@ describe("DesktopFederationRuntime", () => {
     expect(sentToTwo.map((envelope) =>
       envelope.kind === "notification" ? envelope.params : undefined
     )).toEqual([
-      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String) } },
+      { eventClasses: ["transcript"], eventStream: { protocol: 1, subscriptionId: expect.any(String), fileChangeDeltaParts: true } },
       { eventClasses: [] },
     ]);
   });

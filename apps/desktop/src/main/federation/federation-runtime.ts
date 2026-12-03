@@ -1,3 +1,5 @@
+import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
+import { StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
@@ -901,11 +903,12 @@ type FederationEventSubscriptionNotification = {
     threadSelection?: FederationThreadSelection;
     eventClassSelections?: FederationEventSubscription["eventClassSelections"];
     starMapBootstrap?: FederationBootstrapCursor;
-    eventStream?: { protocol: 1; subscriptionId: string };
+    eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
   };
 };
 
 type IncomingEventSubscription = {
+  fileChangeDeltaParts?: boolean;
   stream?: { epoch: string; sequence: number; accounting: FederationAccountingStream };
   /** Lifetime of this Star Map interest, independent of other event classes. */
   starMapBootstrapToken?: object;
@@ -922,7 +925,7 @@ type DesiredEventSubscription = {
 };
 
 type RelayedEventSubscription = IncomingEventSubscription & {
-  eventStream?: { protocol: 1; subscriptionId: string };
+  eventStream?: { protocol: 1; subscriptionId: string; fileChangeDeltaParts?: true };
   starMapBootstrap?: FederationBootstrapCursor;
   sourceInstanceId: FederationInstanceId;
   subscriberInstanceId: FederationInstanceId;
@@ -1882,6 +1885,7 @@ export class DesktopFederationRuntime {
     string,
     RelayedEventSubscription
   >();
+  private readonly localEventStream = new StreamingDeltaCoalescer((event) => this.broadcastLocalBackendEvent(event));
   private unsubscribeLocalBackendEvents?: () => void;
   private restartPromise: Promise<void> | undefined;
   private restartRequested = false;
@@ -2279,6 +2283,7 @@ export class DesktopFederationRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.localEventStream.flush();
     this.blobLifetime.abort(new Error("Federation stopped."));
     this.parked = false;
     this.shortNames.dispose();
@@ -2308,6 +2313,7 @@ export class DesktopFederationRuntime {
     this.signInExpiryTimer = undefined;
     this.unsubscribeLocalBackendEvents?.();
     this.unsubscribeLocalBackendEvents = undefined;
+    this.localEventStream.flush();
     this.unsubscribeDurableTurnEvents?.();
     this.unsubscribeDurableTurnEvents = undefined;
     this.durableTurnRequests = undefined;
@@ -5533,6 +5539,7 @@ export class DesktopFederationRuntime {
     this.installEgressPolicy(client);
     this.client = client;
     this.checkoutRoster = undefined;
+    this.localEventStream.flush();
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
@@ -5855,6 +5862,7 @@ export class DesktopFederationRuntime {
     this.rpcByPeer.get(connection.peerId)?.rejectAll(new FederationPeerUnavailableError(connection.peerId));
     this.rpcByPeer.delete(connection.peerId);
     this.checkoutRoster = undefined;
+    this.localEventStream.flush();
     this.router?.registerConnection({
       peerId: connection.peerId,
       capabilities: connection.capabilities,
@@ -7428,7 +7436,7 @@ export class DesktopFederationRuntime {
         params: {
           eventClasses: [...subscription.eventClasses],
           ...(subscription.eventClasses.has("transcript")
-            ? { eventStream: { protocol: 1, subscriptionId } } : {}),
+            ? { eventStream: { protocol: 1, subscriptionId, fileChangeDeltaParts: true } } : {}),
           ...(eventClassSelections ? { eventClassSelections } : {}),
           ...(subscription.eventClasses.has("star_map") ? {
             starMapBootstrap: this.arrangementBootstrapCursors.get(sourceInstanceId) ?? { protocol: 1 },
@@ -7540,6 +7548,8 @@ export class DesktopFederationRuntime {
       return true;
     }
 
+    // Pending frames belong to the old selection and sequence epoch.
+    this.localEventStream.flush();
     const previous = this.incomingEventSubscriptions.get(subscriberInstanceId);
     const allowedClasses = subscriberInstanceId === sourcePeerId
       ? requestedClasses.filter((eventClass) =>
@@ -7566,6 +7576,7 @@ export class DesktopFederationRuntime {
       ? previous.stream : undefined;
     if (allowedClasses.length > 0) {
       this.incomingEventSubscriptions.set(subscriberInstanceId, {
+        fileChangeDeltaParts: eventStream?.fileChangeDeltaParts === true,
         ...(eventStream && allowedClasses.includes("transcript") ? {
           stream: retainedStream ?? { epoch: randomUUID(), sequence: 0, accounting: new FederationAccountingStream() },
         } : {}),
@@ -7677,6 +7688,7 @@ export class DesktopFederationRuntime {
   }
 
   private removeEventSubscriptionsForPeer(peerId: FederationInstanceId): void {
+    this.localEventStream.flush();
     for (const [subscriberInstanceId, subscription] of
       this.incomingEventSubscriptions) {
       if (
@@ -7833,6 +7845,10 @@ export class DesktopFederationRuntime {
   }
 
   private forwardLocalBackendEvent(event: AgentEvent): void {
+    if (this.router && this.incomingEventSubscriptions.size) this.localEventStream.push(event);
+  }
+
+  private broadcastLocalBackendEvent(event: AgentEvent): void {
     if (!this.router
       || event.notification.method === "thread/start/pending"
       || event.notification.method.startsWith("thread/goal/")) return;
@@ -7844,7 +7860,7 @@ export class DesktopFederationRuntime {
       } };
     }
     const invalidation = navigationInvalidationForLocalEvent(event);
-    if (invalidation) this.forwardLocalBackendEvent(invalidation);
+    if (invalidation) this.broadcastLocalBackendEvent(invalidation);
     const ownerInstanceId = this.ensureLocalInstanceId();
     const eventClass = federationEventClassForMethod(event.notification.method);
     let federatedEvent: AgentEvent | undefined;
@@ -7870,7 +7886,11 @@ export class DesktopFederationRuntime {
         continue;
       }
       federatedEvent ??= projectLocalEventForFederation(event, ownerInstanceId);
-      this.sendBackendEventToSubscriber(subscriberInstanceId, subscription, federatedEvent);
+      if (federatedEvent.notification.method === "item/fileChange/outputDelta" && !subscription.fileChangeDeltaParts) {
+        deliverFileChangeDeltaParts(federatedEvent, (part) => this.sendBackendEventToSubscriber(subscriberInstanceId, subscription, part));
+      } else {
+        this.sendBackendEventToSubscriber(subscriberInstanceId, subscription, federatedEvent);
+      }
     }
   }
 
@@ -8051,7 +8071,7 @@ export class DesktopFederationRuntime {
           && event.notification.params.navigationChanged === false))) {
       this.remoteThreadSummaryCache?.invalidate(sourceInstanceId, event);
     }
-    this.publishReceivedBackendEvent(event);
+    deliverFileChangeDeltaParts(event, (part) => this.publishReceivedBackendEvent(part));
     return true;
   }
 

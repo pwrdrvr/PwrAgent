@@ -1,3 +1,4 @@
+import { flushRendererAgentEvents, forgetRendererAgentEvents } from "./renderer-agent-event-delivery";
 import type { BrowserWindow, WebContents } from "electron";
 import type { FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 
@@ -81,13 +82,16 @@ export function registerWindowChannels(
   federationTarget?: FederationRemoteTarget,
 ): void {
   const webContents = window.webContents;
+  flushRendererAgentEvents(webContents);
   entries.set(webContents, {
     kind,
     channels: new Set(channels),
     webContents,
     ...(federationTarget ? { federationTarget } : {}),
   });
+  window.on("close", () => flushRendererAgentEvents(webContents));
   window.on("closed", () => {
+    forgetRendererAgentEvents(webContents);
     entries.delete(webContents);
   });
 }
@@ -161,5 +165,6 @@ export function debugListRegisteredWindows(): Array<{
 
 /** For tests only — drop all registrations. */
 export function _resetWindowChannelsForTests(): void {
+  for (const contents of entries.keys()) forgetRendererAgentEvents(contents);
   entries.clear();
 }

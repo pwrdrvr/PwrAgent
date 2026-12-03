@@ -1,3 +1,4 @@
+import { deliverRendererAgentEvent, drainRendererAgentEvents } from "../renderer-agent-event-delivery";
 import { randomUUID } from "node:crypto";
 import type {
   ListBackgroundTerminalsRequest,
@@ -450,36 +451,27 @@ export function broadcastAgentEvent(event: AgentEvent): void {
   for (const webContents of subscribersForChannel(AGENT_EVENT_CHANNEL)) {
     if (typeof webContents.send !== "function") continue;
     const windowTarget = federationTargetForChannelSubscriber(webContents);
-    if (
-      federationWindowsOnly
-      && !windowTarget
-    ) {
-      continue;
-    }
-    if (hydratedEvent.federationTarget?.scope === "remote") {
+    let subscribed = true;
+    if (federationWindowsOnly && !windowTarget) {
+      subscribed = false;
+    } else if (hydratedEvent.federationTarget?.scope === "remote") {
       // This process's connection state is window liveness, not thread data.
       // Deliver it even after disconnected-peer detail demand has been removed.
       const isWindowPeerStatus =
         hydratedEvent.notification.method === "federation/peerStatus/changed"
         && (!windowTarget
           || windowTarget.instanceId === hydratedEvent.federationTarget.instanceId);
-      if (
-        !isWindowPeerStatus
-        && !federationRuntime.rendererWantsRemoteEvent(
-          webContents.id,
-          hydratedEvent.federationTarget.instanceId,
-          federationEventClassForMethod(hydratedEvent.notification.method),
-          hydratedEvent,
-        )
-      ) {
-        continue;
-      }
-    } else if (windowTarget
-      && hydratedEvent.notification.method !== "federation/shutdown/changed"
-      && hydratedEvent.notification.method !== "federation/health/changed") {
-      continue;
+      subscribed = isWindowPeerStatus || federationRuntime.rendererWantsRemoteEvent(
+        webContents.id,
+        hydratedEvent.federationTarget.instanceId,
+        federationEventClassForMethod(hydratedEvent.notification.method),
+        hydratedEvent,
+      );
+    } else if (windowTarget) {
+      subscribed = hydratedEvent.notification.method === "federation/shutdown/changed"
+        || hydratedEvent.notification.method === "federation/health/changed";
     }
-    webContents.send(AGENT_EVENT_CHANNEL, rendererEvent);
+    deliverRendererAgentEvent(webContents, rendererEvent, subscribed);
   }
 }
 
@@ -1775,6 +1767,7 @@ export function registerAgentIpcHandlers(): void {
 }
 
 export function disposeAgentIpcHandlers(): void {
+  drainRendererAgentEvents();
   ipcMain.removeHandler(AGENT_CONTROL_THREAD_GOAL_CHANNEL);
   disposeResearchIpcHandlers();
   disposeDecisionsRailIpcHandlers();
