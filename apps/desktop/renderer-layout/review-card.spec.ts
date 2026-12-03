@@ -434,6 +434,12 @@ test("fits to-do origin and Claude effort levels at the 280px narrow floor", asy
 test("keeps a 7-digit queued PR number whole beside its age at the 280px floor", async ({ page }) => {
   const result = await runScenario(page, ultraNarrowSevenDigitQueuedPrScenario);
   expect(result.findings).toEqual([]);
+  // The age may wrap after its verb, but its date phrase stays on one line.
+  const dateLines = await page
+    .locator(".review-pr-picker__age-when")
+    .first()
+    .evaluate((when) => when.getClientRects().length);
+  expect(dateLines, "age date phrase line count").toBe(1);
 });
 
 test("keeps Start review and the composer footer reachable in a 640px window", async ({ page }) => {
