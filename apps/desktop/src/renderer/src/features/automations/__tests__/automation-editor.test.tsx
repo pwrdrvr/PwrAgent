@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AutomationDetail } from "@pwragent/shared/contracts/automations";
@@ -1852,7 +1853,11 @@ describe("AutomationEditor", () => {
     expect(screen.getByRole("option", { name: /Ordinary work/ })).toBeInTheDocument();
   });
 
-  it("closes the Agent picker on a press outside it, and keeps it for one inside", () => {
+  // The Agent picker floats over the form. It used to stay open there until
+  // an option or the trigger was pressed: outside presses and Escape did
+  // nothing. Each step is checked against a model of when it should be open.
+  type AgentPickerStep = "trigger" | "inside" | "outside" | "escape";
+  function replayAgentPicker(steps: readonly AgentPickerStep[]): void {
     render(
       <AutomationEditor
         mode={{ kind: "create" }}
@@ -1861,22 +1866,48 @@ describe("AutomationEditor", () => {
         onSubmit={vi.fn(async () => undefined)}
       />,
     );
-    const press = (target: Element) => {
-      fireEvent.pointerDown(target);
-      fireEvent.click(target);
-    };
+    try {
+      let open = false;
+      const press = (target: Element) => {
+        fireEvent.pointerDown(target);
+        fireEvent.click(target);
+      };
+      for (const [index, step] of steps.entries()) {
+        if (step === "trigger") {
+          press(screen.getByLabelText("Agent"));
+          open = !open;
+        } else if (step === "inside") {
+          // A tab switches the list but keeps the picker.
+          const tab = screen.queryByRole("tab", { name: "Threads" });
+          if (tab === null) continue;
+          press(tab);
+        } else if (step === "outside") {
+          press(screen.getByLabelText("Name"));
+          open = false;
+        } else {
+          fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+          open = false;
+        }
+        expect({
+          step: `${index}: ${step}`,
+          open: screen.queryByRole("tab", { name: "Threads" }) !== null,
+        }).toEqual({ step: `${index}: ${step}`, open });
+      }
+    } finally {
+      cleanup();
+    }
+  }
 
-    press(screen.getByLabelText("Agent"));
-    press(screen.getByRole("tab", { name: "Threads" }));
-    expect(screen.getByRole("tab", { name: "Threads" })).toBeInTheDocument();
-    // It used to stay open over the form until an option or the trigger
-    // was pressed.
-    press(screen.getByLabelText("Name"));
-    expect(screen.queryByRole("tab", { name: "Threads" })).not.toBeInTheDocument();
-    press(screen.getByLabelText("Agent"));
-    expect(screen.getByRole("tab", { name: "Threads" })).toBeInTheDocument();
-    press(screen.getByLabelText("Agent"));
-    expect(screen.queryByRole("tab", { name: "Threads" })).not.toBeInTheDocument();
+  it("closes the Agent picker on a press outside it, and keeps it for one inside", () =>
+    replayAgentPicker(["trigger", "inside", "outside", "trigger", "trigger"]));
+
+  it("closes the Agent picker on Escape", () => replayAgentPicker(["trigger", "escape"]));
+
+  it("agrees with the Agent picker's open/closed model for any sequence of presses", () => {
+    const step = fc.constantFrom<AgentPickerStep>("trigger", "inside", "outside", "escape");
+    fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), replayAgentPicker), {
+      numRuns: Number(process.env.MBT_RUNS ?? 5),
+    });
   });
 
   it("explains Agents and supports deferring Agent setup while drafting", async () => {

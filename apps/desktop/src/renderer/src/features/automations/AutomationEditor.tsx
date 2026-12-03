@@ -53,6 +53,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { MessagingSurfacePicker } from "../../components/MessagingSurfacePicker";
 import { Select, type SelectOption } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
@@ -290,6 +291,7 @@ export function AutomationEditor(props: AutomationEditorProps) {
   const agentPickerRef = useRef<HTMLDivElement>(null);
   const closeAgentPicker = useCallback(() => setAgentPickerOpen(false), []);
   useDismissOnOutsidePointer(agentPickerOpen, agentPickerRef, closeAgentPicker);
+  useDismissableLayer({ open: agentPickerOpen, onDismiss: closeAgentPicker, surfaceRef: agentPickerRef });
   const [agentPickerTab, setAgentPickerTab] = useState<AgentPickerTab>("agents");
   const [agentQuery, setAgentQuery] = useState("");
   // Sidebar rows are a retained viewport, not the owner's Agent inventory.

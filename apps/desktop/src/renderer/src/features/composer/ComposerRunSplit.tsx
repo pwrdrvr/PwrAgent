@@ -46,7 +46,6 @@ export type ComposerRunSplitProps = {
  */
 export function ComposerRunSplit(props: ComposerRunSplitProps) {
   const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
@@ -58,9 +57,9 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
     onClose: close,
     includeAriaDisabled: true,
   });
-  // `useMenuNavigation` owns the keyboard only. The root holds the trigger,
-  // so pressing it toggles the menu rather than closing and reopening it.
-  useDismissOnOutsidePointer(open, rootRef, close);
+  // `useMenuNavigation` owns the keyboard only. A press on the trigger is
+  // left to its toggle; one anywhere else, the Run half included, closes.
+  useDismissOnOutsidePointer(open, menuRef, close, triggerRef);
   const menuStyle = useComposerPopoverClamp(open, menuRef);
   // The menu opens up, so its commands sit at its end, beside the trigger.
   // Past its height cap it scrolls, and `useMenuNavigation` (whose effect
@@ -82,7 +81,6 @@ export function ComposerRunSplit(props: ComposerRunSplitProps) {
         "composer-run",
         open ? "is-open" : "",
       ].filter(Boolean).join(" ")}
-      ref={rootRef}
     >
       <div className="composer-run__pill">
         {hasEnvironment ? (

@@ -206,13 +206,13 @@ describe("ComposerRunSplit", () => {
   });
 });
 
-type DismissStep = "trigger" | "inside" | "outside" | "escape";
+type DismissStep = "trigger" | "inside" | "run" | "outside" | "escape";
 
 /**
  * Replays presses against the split beside an unrelated control and checks
  * the menu against a model of when it should be open: the trigger toggles
- * it, a press inside it keeps it, and a press anywhere else or Escape closes
- * it. A press is a pointerdown followed by a click, as a mouse sends them.
+ * it, a press inside it keeps it, and a press anywhere else (the split's own
+ * Run half included) or Escape closes it. A press is a pointerdown followed by a click, as a mouse sends them.
  */
 function replayDismiss(steps: readonly DismissStep[]): void {
   render(
@@ -244,6 +244,9 @@ function replayDismiss(steps: readonly DismissStep[]): void {
         // The section heading: inside the menu, but not a row that acts.
         if (menu === null) continue;
         press(within(menu).getByText("Environment", { selector: ".composer-thread-options__section" }));
+      } else if (step === "run") {
+        press(screen.getByRole("button", { name: "Run Work" }));
+        open = false;
       } else if (step === "outside") {
         press(screen.getByRole("button", { name: "Elsewhere" }));
         open = false;
@@ -268,11 +271,13 @@ describe("ComposerRunSplit dismissal", () => {
   it("stays open for a press inside the menu, then closes on one outside", () =>
     replayDismiss(["trigger", "inside", "outside"]));
 
+  it("closes on a press on the split's Run half", () => replayDismiss(["trigger", "run"]));
+
   it("toggles closed from its own trigger rather than reopening", () =>
     replayDismiss(["trigger", "trigger", "trigger"]));
 
   it("agrees with the open/closed model for any sequence of presses", () => {
-    const step = fc.constantFrom<DismissStep>("trigger", "inside", "outside", "escape");
+    const step = fc.constantFrom<DismissStep>("trigger", "inside", "run", "outside", "escape");
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 12 }), replayDismiss), {
       numRuns: Number(process.env.MBT_RUNS ?? 5),
     });
