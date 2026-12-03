@@ -83,10 +83,11 @@ export class SqliteFactoryDeliveryLoopStore implements FactoryDeliveryLoopStore 
   saveIssuesBatch(projectKey: string, issues: readonly FactoryDeliveryLoopIssueInput[]): number {
     if (issues.length === 0) return 0;
 
+    const issueIdsJson = JSON.stringify(issues.map((issue) => issue.id));
     const existingRows = this.state.raw.prepare(`
       SELECT issue_id, issue_json FROM factory_delivery_loop_issues
-      WHERE project_key = ?
-    `).all(projectKey) as Array<{ issue_id: string; issue_json: string }>;
+      WHERE project_key = ? AND issue_id IN (SELECT value FROM json_each(?))
+    `).all(projectKey, issueIdsJson) as Array<{ issue_id: string; issue_json: string }>;
     const existingById = new Map<string, string>();
     for (const row of existingRows) {
       existingById.set(row.issue_id, row.issue_json);

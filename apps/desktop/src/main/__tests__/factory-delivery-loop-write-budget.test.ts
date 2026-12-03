@@ -161,3 +161,63 @@ it("batches live delivery loop tick transitions and skips unchanged config or id
     writes,
   });
 });
+
+it("scopes live-tick SQLite diff reads and writes strictly to mutated issues (O(K) not O(N))", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-scaling-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  const projectKey = "directory:/example/aster";
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    ports: { dispatchTask: async () => undefined, transitionIssueState: async () => undefined },
+    now: () => 1_790_000_000_000,
+  });
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+  // Seed 50 issues where only issue 0 is released in todo (mutates); 49 stay idle in backlog.
+  const issues: FactoryDeliveryLoopIssueInput[] = Array.from({ length: 50 }, (_, idx) => makeIssue({
+    id: `iss-${idx}`,
+    key: `AST-${1000 + idx}`,
+    state: idx === 0 ? "todo" : "backlog",
+    preflightStatus: "posted",
+  }));
+  store.saveIssuesBatch(projectKey, issues);
+
+  let passedToSave = 0;
+  let rowsScannedDuringSave = 0;
+  const origPrepare = db.raw.prepare.bind(db.raw);
+  const origSave = store.saveIssuesBatch.bind(store);
+  let inSave = false;
+  (db.raw as unknown as { prepare: typeof db.raw.prepare }).prepare = ((sql: string) => {
+    const stmt = origPrepare(sql);
+    if (inSave && sql.includes("SELECT") && sql.includes("factory_delivery_loop_issues")) {
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = ((...args: unknown[]) => {
+        const rows = origAll(...args);
+        rowsScannedDuringSave += rows.length;
+        return rows;
+      }) as typeof stmt.all;
+    }
+    return stmt;
+  }) as typeof db.raw.prepare;
+  store.saveIssuesBatch = (pk, batch) => {
+    passedToSave += batch.length;
+    inSave = true;
+    try {
+      return origSave(pk, batch);
+    } finally {
+      inSave = false;
+    }
+  };
+
+  await runtime.evaluateTick({ projectKey });
+  expect(passedToSave).toBe(1);
+  expect(rowsScannedDuringSave).toBe(1);
+});

@@ -780,7 +780,7 @@ export function createFactoryDeliveryLoopRuntime(
 
     const ports = options.ports;
     const appliedByIssueId = new Map<string, FactoryDeliveryLoopIssueInput>();
-    let mutatedAny = false;
+    const mutatedIssues: FactoryDeliveryLoopIssueInput[] = [];
     try {
       for (const issue of currentIssues) {
         const planned = actionByIssueId.get(issue.id);
@@ -838,14 +838,13 @@ export function createFactoryDeliveryLoopRuntime(
           }
         }
         const applied = applyPlannedActionToIssue(issue, planned, evaluatedAt, dispatchMeta);
-        if (applied !== issue) mutatedAny = true;
+        if (applied !== issue) mutatedIssues.push(applied);
         appliedByIssueId.set(issue.id, applied);
       }
     } finally {
-      if (mutatedAny) {
-        const persistedIssues = currentIssues.map((issue) => appliedByIssueId.get(issue.id) ?? issue);
-        // Batches all successfully applied issue updates into 1 transaction; 0 commits when idle.
-        store.saveIssuesBatch(input.projectKey, persistedIssues);
+      if (mutatedIssues.length > 0) {
+        // Persist ONLY changed issues in 1 transaction (O(K) instead of O(N)); 0 commits when idle.
+        store.saveIssuesBatch(input.projectKey, mutatedIssues);
       }
     }
 

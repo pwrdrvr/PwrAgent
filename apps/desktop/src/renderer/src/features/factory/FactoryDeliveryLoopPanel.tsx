@@ -391,6 +391,17 @@ export function FactoryDeliveryLoopPanel(props: {
     return map;
   }, [lastTick?.actions]);
 
+  const issuesByColumn = useMemo(() => {
+    const map = new Map<string, FactoryDeliveryLoopIssueInput[]>();
+    for (const column of FACTORY_DELIVERY_LOOP_COLUMNS) {
+      map.set(column.key, []);
+    }
+    for (const item of issues) {
+      map.get(mapDeliveryStateToColumn(item.state))?.push(item);
+    }
+    return map;
+  }, [issues]);
+
   if (!config.enrolled) {
     return (
       <section className="factory-dl-shell" aria-label="Delivery loop">
@@ -442,7 +453,7 @@ export function FactoryDeliveryLoopPanel(props: {
   const latestUntrustedComment: FactoryDeliveryLoopQuotedComment | undefined = (
     selectedPlanned?.quotedUntrustedComments[0]
     ?? selectedIssue?.untrustedComments?.[0]
-    ?? lastTick?.actions.flatMap((item) => item.quotedUntrustedComments)[0]
+    ?? lastTick?.actions.find((item) => item.quotedUntrustedComments.length > 0)?.quotedUntrustedComments[0]
   );
 
   async function saveCaps() {
@@ -611,7 +622,7 @@ export function FactoryDeliveryLoopPanel(props: {
 
           <div className="factory-dl-flow" role="list" aria-label="Issues by state">
             {FACTORY_DELIVERY_LOOP_COLUMNS.map((column) => {
-              const items = issues.filter((item) => mapDeliveryStateToColumn(item.state) === column.key);
+              const items = issuesByColumn.get(column.key) ?? [];
               return (
                 <div className="factory-dl-flow__col" key={column.key} role="listitem">
                   <div className="factory-dl-flow__h" data-gate={column.gate ? "true" : "false"}>

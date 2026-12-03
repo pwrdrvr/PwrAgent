@@ -18,7 +18,12 @@ function createMemoryStore(): FactoryDeliveryLoopStore {
     },
     listIssues: (projectKey) => issues.get(projectKey) ?? [],
     saveIssuesBatch: (projectKey, next) => {
-      issues.set(projectKey, [...next]);
+      const existing = issues.get(projectKey) ?? [];
+      const byId = new Map(existing.map((item) => [item.id, item]));
+      for (const item of next) {
+        byId.set(item.id, item);
+      }
+      issues.set(projectKey, [...byId.values()]);
       return next.length;
     },
   };

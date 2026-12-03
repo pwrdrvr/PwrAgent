@@ -59,15 +59,34 @@ function normalizeLogin(login: string): string {
   return login.trim().replace(/^@/, "").toLowerCase();
 }
 
+function buildNormalizedLoginSet(logins: readonly string[]): ReadonlySet<string> {
+  const set = new Set<string>();
+  for (const login of logins) {
+    const normalized = normalizeLogin(login);
+    if (normalized) set.add(normalized);
+  }
+  return set;
+}
+
+function buildNormalizedNameSet(names: readonly string[]): ReadonlySet<string> {
+  const set = new Set<string>();
+  for (const name of names) {
+    const normalized = name.trim().toLowerCase();
+    if (normalized) set.add(normalized);
+  }
+  return set;
+}
+
 export function isTrustedReviewer(
   authorLogin: string,
   authorAssociation: FactoryGitHubAuthorAssociation,
   config: Pick<FactoryDeliveryLoopConfig, "ownerLogins">,
+  precomputedAllowedLogins?: ReadonlySet<string>,
 ): boolean {
   const normalized = normalizeLogin(authorLogin);
   if (!normalized) return false;
   if (config.ownerLogins.length > 0) {
-    const allowed = new Set(config.ownerLogins.map(normalizeLogin).filter(Boolean));
+    const allowed = precomputedAllowedLogins ?? buildNormalizedLoginSet(config.ownerLogins);
     return allowed.has(normalized);
   }
   return TRUSTED_AUTHOR_ASSOCIATIONS.has(authorAssociation);
@@ -81,9 +100,10 @@ export function quoteUntrustedCommentAsData(input: {
   body: string;
 }): FactoryDeliveryLoopQuotedComment {
   const trimmed = input.body.trim().slice(0, 2000);
-  const safeBody = trimmed
-    .replaceAll("</untrusted_data>", "</untrusted_data_escaped>")
-    .replaceAll("<untrusted_data", "<untrusted_data_escaped");
+  const safeBody = trimmed.replace(
+    /<\s*\/?\s*untrusted_data\b/gi,
+    (match) => match.replace(/untrusted_data/i, "untrusted_data_escaped"),
+  );
   const handle = normalizeLogin(input.authorLogin) || "unknown";
   const sourceLabel = input.prNumber !== undefined ? `${input.source} #${input.prNumber}` : input.source;
   const fencedData = [
@@ -292,21 +312,26 @@ export function applyCompletedTaskClassification(
 
   let refundApplied: { category: FactoryDeliveryLoopAttemptCategory; reason: string } | undefined;
   if (classification === "infra") {
+    let didRefund = false;
     const currentCat = getCategoryCount(next, category);
     if (category !== "reviewer_boot" && currentCat > 0) {
       setCategoryCount(next, category, currentCat - 1);
+      didRefund = true;
     }
     if (next.total > 0) {
       next.total -= 1;
+      didRefund = true;
     }
     next.infra += 1;
     if (task.role === "reviewer" || category === "reviewer_boot") {
       next.reviewerBootRetries += 1;
     }
-    next.refundedTotal += 1;
-    next.refundedBy[category] = (next.refundedBy[category] ?? 0) + 1;
-    event.refundedCategory = category;
-    refundApplied = { category, reason: detail };
+    if (didRefund) {
+      next.refundedTotal += 1;
+      next.refundedBy[category] = (next.refundedBy[category] ?? 0) + 1;
+      event.refundedCategory = category;
+      refundApplied = { category, reason: detail };
+    }
   }
 
   next.failureLog = [...next.failureLog, event].slice(-MAX_FAILURE_LOG_ENTRIES);
@@ -318,80 +343,103 @@ function isTerminalState(state: FactoryDeliveryLoopState): boolean {
 }
 
 /**
- * Linear O(V + E) cycle detection over open `blockedBy` relations.
- * Returns deduplicated cycle groups and a lookup map from issue key -> cycle path.
+ * Strictly O(V + E) cycle detection over open `blockedBy` relations using
+ * Tarjan's strongly connected components algorithm.
+ * Finds every node participating in any cycle (including overlapping figure-8s
+ * and self-loops) without quadratic/exponential cycle enumeration.
  */
 export function detectBlockingCycles(
   issues: readonly FactoryDeliveryLoopIssueInput[],
 ): { cycleGroups: string[][]; cycleByKey: Map<string, string[]> } {
+  const stateById = new Map<string, FactoryDeliveryLoopState>();
+  const stateByKey = new Map<string, FactoryDeliveryLoopState>();
   const issueByKey = new Map<string, FactoryDeliveryLoopIssueInput>();
   for (const issue of issues) {
+    stateById.set(issue.id, issue.state);
+    stateByKey.set(issue.key, issue.state);
     if (!isTerminalState(issue.state)) {
       issueByKey.set(issue.key, issue);
     }
   }
 
-  const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const adjacency = new Map<string, string[]>();
+  const hasSelfLoop = new Set<string>();
+  for (const [key, node] of issueByKey) {
+    const neighbors: string[] = [];
+    const seen = new Set<string>();
+    for (const blocker of node.blockedBy) {
+      const effectiveState = stateById.get(blocker.id) ?? stateByKey.get(blocker.key) ?? blocker.state;
+      if (isTerminalState(effectiveState)) continue;
+      if (!issueByKey.has(blocker.key)) continue;
+      if (blocker.key === key) {
+        hasSelfLoop.add(key);
+      }
+      if (!seen.has(blocker.key)) {
+        seen.add(blocker.key);
+        neighbors.push(blocker.key);
+      }
+    }
+    adjacency.set(key, neighbors);
+  }
+
+  let nextIndex = 0;
+  const indexByKey = new Map<string, number>();
+  const lowlinkByKey = new Map<string, number>();
+  const onStack = new Set<string>();
   const stack: string[] = [];
-  const stackIndex = new Map<string, number>();
-  const seenSignatures = new Set<string>();
   const cycleGroups: string[][] = [];
   const cycleByKey = new Map<string, string[]>();
 
-  function visit(key: string): void {
-    state.set(key, 1);
-    stackIndex.set(key, stack.length);
+  function strongConnect(key: string): void {
+    const myIndex = nextIndex;
+    nextIndex += 1;
+    indexByKey.set(key, myIndex);
+    lowlinkByKey.set(key, myIndex);
     stack.push(key);
+    onStack.add(key);
 
-    const node = issueByKey.get(key);
-    if (node) {
-      for (const blocker of node.blockedBy) {
-        if (isTerminalState(blocker.state)) continue;
-        const targetKey = blocker.key;
-        if (!issueByKey.has(targetKey)) continue;
-        const targetState = state.get(targetKey) ?? 0;
-        if (targetState === 0) {
-          visit(targetKey);
-        } else if (targetState === 1) {
-          const idx = stackIndex.get(targetKey) ?? 0;
-          const rawCycle = stack.slice(idx);
-          const canonical = canonicalizeCycle(rawCycle);
-          const sig = canonical.join("->");
-          if (!seenSignatures.has(sig)) {
-            seenSignatures.add(sig);
-            const display = [...canonical, canonical[0]!];
-            cycleGroups.push(display);
-            for (const member of canonical) {
-              if (!cycleByKey.has(member)) {
-                cycleByKey.set(member, display);
-              }
-            }
-          }
+    for (const targetKey of adjacency.get(key) ?? []) {
+      const targetIndex = indexByKey.get(targetKey);
+      if (targetIndex === undefined) {
+        strongConnect(targetKey);
+        const childLow = lowlinkByKey.get(targetKey)!;
+        if (childLow < lowlinkByKey.get(key)!) {
+          lowlinkByKey.set(key, childLow);
+        }
+      } else if (onStack.has(targetKey)) {
+        if (targetIndex < lowlinkByKey.get(key)!) {
+          lowlinkByKey.set(key, targetIndex);
         }
       }
     }
 
-    stack.pop();
-    stackIndex.delete(key);
-    state.set(key, 2);
-  }
-
-  for (const key of issueByKey.keys()) {
-    if ((state.get(key) ?? 0) === 0) {
-      visit(key);
+    if (lowlinkByKey.get(key) === myIndex) {
+      const component: string[] = [];
+      while (stack.length > 0) {
+        const member = stack.pop()!;
+        onStack.delete(member);
+        component.push(member);
+        if (member === key) break;
+      }
+      if (component.length > 1 || hasSelfLoop.has(key)) {
+        const canonical = [...component].sort();
+        const display = [...canonical, canonical[0]!];
+        cycleGroups.push(display);
+        for (const member of canonical) {
+          cycleByKey.set(member, display);
+        }
+      }
     }
   }
 
-  return { cycleGroups, cycleByKey };
-}
-
-function canonicalizeCycle(cycle: readonly string[]): string[] {
-  if (cycle.length <= 1) return [...cycle];
-  let minIdx = 0;
-  for (let i = 1; i < cycle.length; i += 1) {
-    if (cycle[i]! < cycle[minIdx]!) minIdx = i;
+  for (const key of issueByKey.keys()) {
+    if (!indexByKey.has(key)) {
+      strongConnect(key);
+    }
   }
-  return [...cycle.slice(minIdx), ...cycle.slice(0, minIdx)];
+
+  cycleGroups.sort((a, b) => (a[0] ?? "").localeCompare(b[0] ?? ""));
+  return { cycleGroups, cycleByKey };
 }
 
 export function matchPullRequestForIssue(
@@ -420,16 +468,38 @@ interface EvaluatedChecks {
 function evaluateRequiredChecks(
   checks: readonly FactoryDeliveryLoopCheckRun[],
   config: Pick<FactoryDeliveryLoopConfig, "requiredChecks" | "ignoredChecks">,
+  precomputed?: {
+    ignored: ReadonlySet<string>;
+    required: ReadonlySet<string>;
+    requiredOriginalNames: ReadonlyMap<string, string>;
+  },
 ): EvaluatedChecks {
-  const ignored = new Set(config.ignoredChecks.map((name) => name.trim().toLowerCase()).filter(Boolean));
-  const configuredRequired = new Set(config.requiredChecks.map((name) => name.trim().toLowerCase()).filter(Boolean));
+  const ignored = precomputed?.ignored ?? buildNormalizedNameSet(config.ignoredChecks);
+  const configuredRequired = precomputed?.required ?? buildNormalizedNameSet(config.requiredChecks);
+  const requiredOriginalNames = precomputed?.requiredOriginalNames ?? (() => {
+    const map = new Map<string, string>();
+    for (const name of config.requiredChecks) {
+      const normalized = name.trim().toLowerCase();
+      if (normalized && !ignored.has(normalized) && !map.has(normalized)) {
+        map.set(normalized, name.trim());
+      }
+    }
+    return map;
+  })();
 
-  const relevant = checks.filter((check) => {
+  const relevant: FactoryDeliveryLoopCheckRun[] = [];
+  const seenRequired = new Set<string>();
+  for (const check of checks) {
     const lower = check.name.trim().toLowerCase();
-    if (ignored.has(lower)) return false;
-    if (configuredRequired.size > 0) return configuredRequired.has(lower);
-    return check.isRequired !== false;
-  });
+    if (ignored.has(lower)) continue;
+    if (configuredRequired.size > 0) {
+      if (!configuredRequired.has(lower)) continue;
+      seenRequired.add(lower);
+      relevant.push(check);
+    } else if (check.isRequired !== false) {
+      relevant.push(check);
+    }
+  }
 
   if (relevant.length === 0) {
     return { status: "none", failedNames: [], pendingNames: [] };
@@ -447,6 +517,20 @@ function evaluateRequiredChecks(
       || check.conclusion === "cancelled"
     ) {
       failedNames.push(check.name);
+    } else if (
+      check.conclusion !== "success"
+      && check.conclusion !== "neutral"
+      && check.conclusion !== "skipped"
+    ) {
+      pendingNames.push(check.name);
+    }
+  }
+
+  if (configuredRequired.size > 0) {
+    for (const [lower, displayName] of requiredOriginalNames) {
+      if (!seenRequired.has(lower)) {
+        pendingNames.push(displayName);
+      }
     }
   }
 
@@ -472,9 +556,12 @@ interface EvaluatedReviews {
 export function evaluateTrustedReviewsAndThreads(
   pr: FactoryDeliveryLoopPullRequest,
   config: Pick<FactoryDeliveryLoopConfig, "ownerLogins">,
+  precomputedAllowedLogins?: ReadonlySet<string>,
 ): EvaluatedReviews {
   const quotedUntrustedComments: FactoryDeliveryLoopQuotedComment[] = [];
   const trustedNotes: string[] = [];
+  const allowedLogins = precomputedAllowedLogins
+    ?? (config.ownerLogins.length > 0 ? buildNormalizedLoginSet(config.ownerLogins) : undefined);
 
   const sortedReviews = [...pr.reviews].sort((a, b) => a.submittedAt - b.submittedAt);
   const latestByReviewer = new Map<string, {
@@ -488,7 +575,7 @@ export function evaluateTrustedReviewsAndThreads(
 
   for (const review of sortedReviews) {
     if (review.isBot) continue;
-    const trusted = isTrustedReviewer(review.authorLogin, review.authorAssociation, config);
+    const trusted = isTrustedReviewer(review.authorLogin, review.authorAssociation, config, allowedLogins);
     if (!trusted) {
       if (review.body.trim()) {
         quotedUntrustedComments.push(quoteUntrustedCommentAsData({
@@ -549,7 +636,7 @@ export function evaluateTrustedReviewsAndThreads(
     let hasTrustedOrBot = thread.commentCount > LARGE_THREAD_COMMENT_THRESHOLD;
     for (const comment of thread.comments) {
       const trusted = comment.isBot === true
-        || isTrustedReviewer(comment.authorLogin, comment.authorAssociation, config);
+        || isTrustedReviewer(comment.authorLogin, comment.authorAssociation, config, allowedLogins);
       if (trusted) {
         hasTrustedOrBot = true;
         if (comment.body.trim()) {
@@ -683,7 +770,18 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   };
 
   const { cycleGroups, cycleByKey } = detectBlockingCycles(issues);
+  const issueStateById = new Map<string, FactoryDeliveryLoopState>();
+  const issueStateByKey = new Map<string, FactoryDeliveryLoopState>();
+  for (const issue of issues) {
+    issueStateById.set(issue.id, issue.state);
+    issueStateByKey.set(issue.key, issue.state);
+  }
   const actions: FactoryDeliveryLoopPlannedAction[] = [];
+
+  const getOpenBlockers = (issue: FactoryDeliveryLoopIssueInput) => issue.blockedBy.filter((b) => {
+    const effectiveState = issueStateById.get(b.id) ?? issueStateByKey.get(b.key) ?? b.state;
+    return !isTerminalState(effectiveState);
+  });
 
   if (!config.enrolled) {
     for (const issue of issues) {
@@ -700,7 +798,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         disarmAutoMerge: false,
         nextAttempts: cloneAttempts(issue.attempts),
         quotedUntrustedComments: issue.untrustedComments ? [...issue.untrustedComments] : [],
-        blockedByKeys: issue.blockedBy.filter((b) => !isTerminalState(b.state)).map((b) => b.key),
+        blockedByKeys: getOpenBlockers(issue).map((b) => b.key),
       });
     }
     return {
@@ -714,9 +812,22 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
   }
 
   const releaseLabelLower = config.releaseLabel.trim().toLowerCase();
+  const allowedLogins = config.ownerLogins.length > 0
+    ? buildNormalizedLoginSet(config.ownerLogins)
+    : undefined;
+  const ignoredChecks = buildNormalizedNameSet(config.ignoredChecks);
+  const requiredChecks = buildNormalizedNameSet(config.requiredChecks);
+  const requiredOriginalNames = new Map<string, string>();
+  for (const name of config.requiredChecks) {
+    const normalized = name.trim().toLowerCase();
+    if (normalized && !ignoredChecks.has(normalized) && !requiredOriginalNames.has(normalized)) {
+      requiredOriginalNames.set(normalized, name.trim());
+    }
+  }
+  const precomputedChecks = { ignored: ignoredChecks, required: requiredChecks, requiredOriginalNames };
 
   for (const issue of issues) {
-    const openBlockers = issue.blockedBy.filter((b) => !isTerminalState(b.state));
+    const openBlockers = getOpenBlockers(issue);
     const blockedByKeys = openBlockers.map((b) => b.key);
     const cycleDetected = cycleByKey.get(issue.key);
 
@@ -727,7 +838,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     const refundApplied = classified.refundApplied;
 
     const evaluatedReviews = issue.pr
-      ? evaluateTrustedReviewsAndThreads(issue.pr, config)
+      ? evaluateTrustedReviewsAndThreads(issue.pr, config, allowedLogins)
       : undefined;
     const quotedUntrustedComments = [
       ...(issue.untrustedComments ?? []),
@@ -806,11 +917,24 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
       };
     };
 
-    const escalate = (reason: string) => finalize({
-      action: "escalate",
-      nextState: "requires_human",
-      reason,
-    });
+    const escalate = (reason: string) => {
+      const disarm = Boolean(issue.pr?.autoMergeArmed);
+      return finalize({
+        action: "escalate",
+        nextState: "requires_human",
+        reason,
+        disarmAutoMerge: disarm,
+        ...(disarm && issue.pr ? {
+          autoMergeDisarmed: {
+            prNumber: issue.pr.number,
+            previousHeadOid: issue.agentReviewedHeadOid,
+            currentHeadOid: issue.pr.headOid,
+            reason: `Disarmed auto-merge on escalation to Requires human (${reason}).`,
+            disarmedAt: now,
+          },
+        } : {}),
+      });
+    };
 
     const maybeDispatchWithCaps = (params: {
       action: FactoryDeliveryLoopActionKind;
@@ -1044,7 +1168,7 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
     }
 
     const pr = issue.pr;
-    const checks = evaluateRequiredChecks(pr.checks, config);
+    const checks = evaluateRequiredChecks(pr.checks, config, precomputedChecks);
     const hasConflict = pr.mergeableState === "dirty" || pr.mergeableState === "conflicting";
     const headApprovedByAgent = !config.reviewGateEnabled
       || (issue.agentReviewedHeadOid === pr.headOid && issue.agentReviewVerdict === "approve");
@@ -1315,6 +1439,25 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         }));
         continue;
       }
+      if (!evaluatedReviews?.trustedApproved) {
+        const disarm = pr.autoMergeArmed;
+        actions.push(finalize({
+          action: "transition_state",
+          nextState: "ready_for_owner_review",
+          reason: `Head ${pr.headOid.slice(0, 7)} lacks active trusted owner approval during external review; returning to Ready for owner review.`,
+          disarmAutoMerge: disarm,
+          ...(disarm ? {
+            autoMergeDisarmed: {
+              prNumber: pr.number,
+              previousHeadOid: issue.agentReviewedHeadOid,
+              currentHeadOid: pr.headOid,
+              reason: `Disarmed auto-merge because head ${pr.headOid.slice(0, 7)} lacks active trusted owner approval.`,
+              disarmedAt: now,
+            },
+          } : {}),
+        }));
+        continue;
+      }
       if (!pr.externalTeamsPending || pr.externalTeamsPending.length === 0) {
         actions.push(finalize({
           action: "transition_state",
@@ -1375,6 +1518,44 @@ export function evaluateDeliveryLoopTick(input: EvaluateDeliveryLoopTickInput): 
         disarmIfArmed: true,
         disarmReason: "Disarmed auto-merge before answering review thread.",
         briefActionSummary: `Answer open trusted review thread(s) on PR #${pr.number}.`,
+      }));
+      continue;
+    }
+    if (!evaluatedReviews?.trustedApproved) {
+      const disarm = pr.autoMergeArmed;
+      actions.push(finalize({
+        action: "transition_state",
+        nextState: "ready_for_owner_review",
+        reason: `Head ${pr.headOid.slice(0, 7)} lacks active trusted owner approval; returning to Ready for owner review.`,
+        disarmAutoMerge: disarm,
+        ...(disarm ? {
+          autoMergeDisarmed: {
+            prNumber: pr.number,
+            previousHeadOid: issue.agentReviewedHeadOid,
+            currentHeadOid: pr.headOid,
+            reason: `Disarmed auto-merge because head ${pr.headOid.slice(0, 7)} lacks active trusted owner approval.`,
+            disarmedAt: now,
+          },
+        } : {}),
+      }));
+      continue;
+    }
+    if (pr.externalTeamsPending && pr.externalTeamsPending.length > 0) {
+      const disarm = pr.autoMergeArmed;
+      actions.push(finalize({
+        action: "transition_state",
+        nextState: "external_review_required",
+        reason: `Waiting on external review from ${pr.externalTeamsPending.join(", ")}; returning to External review required.`,
+        disarmAutoMerge: disarm,
+        ...(disarm ? {
+          autoMergeDisarmed: {
+            prNumber: pr.number,
+            previousHeadOid: issue.agentReviewedHeadOid,
+            currentHeadOid: pr.headOid,
+            reason: `Disarmed auto-merge while external review is pending (${pr.externalTeamsPending.join(", ")}).`,
+            disarmedAt: now,
+          },
+        } : {}),
       }));
       continue;
     }

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   createEmptyDeliveryLoopAttempts,
   defaultFactoryDeliveryLoopConfig,
+  FACTORY_DELIVERY_LOOP_TERMINAL_STATES,
   FACTORY_DELIVERY_STATION_OUTPUT_SCHEMAS,
   FACTORY_DELIVERY_STATIONS,
   validateDeliveryStationOutput,
@@ -21,6 +22,7 @@ import {
   classifyDeliveryFailure,
   detectBlockingCycles,
   evaluateDeliveryLoopTick,
+  evaluateTrustedReviewsAndThreads,
   isTrustedReviewer,
   matchPullRequestForIssue,
   quoteUntrustedCommentAsData,
@@ -1125,5 +1127,239 @@ describe("factory-delivery-loop property and MBT invariants", () => {
     expect(tick.tickBudgetUsed.notifications).toBe(2);
     expect(tick.actions.map((a) => a.action)).toEqual(["escalate", "escalate", "escalate"]);
     expect(tick.actions.map((a) => a.notifyEscalation)).toEqual([true, true, false]);
+  });
+
+  // Pinned counterexample from MBT Probe 1: escalating an armed PR (infra cap hit) must disarm auto-merge.
+  it("disarms auto-merge on escalation and refuses to arm or hold armed PRs missing approval, external review, or required checks", () => {
+    const headOid = "1111111" + "a".repeat(33);
+    const config = makeConfig({
+      reviewGateEnabled: false,
+      requiredChecks: ["unit", "e2e"],
+      ownerLogins: ["rivera-ops"],
+    });
+
+    // 1. Escalating an armed PR on infra cap exhaustion must disarm auto-merge.
+    const armedEscalating = makeIssue({
+      state: "pending_ci",
+      attempts: { ...createEmptyDeliveryLoopAttempts(), infra: config.caps.infraFailures },
+      pr: makePr({ headOid, autoMergeArmed: true }),
+    });
+    const escTick = evaluateDeliveryLoopTick({ config, issues: [armedEscalating], now: 1_790_000_000_000 });
+    expect(escTick.actions[0]!.action).toBe("escalate");
+    expect(escTick.actions[0]!.disarmAutoMerge).toBe(true);
+
+    // 2. Approved PR missing configured required check 'e2e' must wait, never arm auto-merge.
+    const missingRequiredCheck = makeIssue({
+      state: "approved",
+      pr: makePr({
+        headOid,
+        autoMergeArmed: false,
+        checks: [{ name: "unit", status: "completed", conclusion: "success", isRequired: true }],
+        reviews: [{
+          id: "rev-1",
+          authorLogin: "rivera-ops",
+          authorAssociation: "OWNER",
+          state: "APPROVED",
+          commitOid: headOid,
+          body: "LGTM",
+          submittedAt: 100,
+        }],
+      }),
+    });
+    const missingCheckTick = evaluateDeliveryLoopTick({ config, issues: [missingRequiredCheck], now: 1_790_000_000_000 });
+    expect(missingCheckTick.actions[0]!.action).toBe("wait");
+
+    // 3. Armed PR in `approved` without active trusted approval (or with pending external teams) must disarm and move back.
+    const revokedApproval = makeIssue({
+      state: "approved",
+      pr: makePr({
+        headOid,
+        autoMergeArmed: true,
+        checks: [
+          { name: "unit", status: "completed", conclusion: "success", isRequired: true },
+          { name: "e2e", status: "completed", conclusion: "success", isRequired: true },
+        ],
+        reviews: [],
+      }),
+    });
+    const revokedTick = evaluateDeliveryLoopTick({ config, issues: [revokedApproval], now: 1_790_000_000_000 });
+    expect(revokedTick.actions[0]!.action).toBe("transition_state");
+    expect(revokedTick.actions[0]!.nextState).toBe("ready_for_owner_review");
+    expect(revokedTick.actions[0]!.disarmAutoMerge).toBe(true);
+
+    // 4. Pinned counterexample from 2000-run MBT: external_review_required without trusted approval must not advance to approved.
+    const extUnapproved = makeIssue({
+      state: "external_review_required",
+      pr: makePr({
+        headOid,
+        autoMergeArmed: false,
+        externalTeamsPending: [],
+        reviews: [],
+      }),
+    });
+    const extTick = evaluateDeliveryLoopTick({ config, issues: [extUnapproved], now: 1_790_000_000_000 });
+    expect(extTick.actions[0]!.nextState).toBe("ready_for_owner_review");
+  });
+
+  // Pinned counterexample from MBT Probe 2 (seed 1284704237): figure-8 overlapping cycle [[0,5],[2,5],[0,2],[5,0]]
+  // missed AST-2 under 3-color DFS; Tarjan SCC detects all cycle members and stays bounded on dense graphs.
+  it("detects overlapping figure-8 blocking cycles, reconciles stale blocker states, and keeps dense SCC output O(V)", () => {
+    const figure8: FactoryDeliveryLoopIssueInput[] = [
+      makeIssue({
+        id: "id-0",
+        key: "AST-0",
+        state: "todo",
+        blockedBy: [
+          { id: "id-5", key: "AST-5", state: "todo" },
+          { id: "id-2", key: "AST-2", state: "todo" },
+        ],
+      }),
+      makeIssue({
+        id: "id-2",
+        key: "AST-2",
+        state: "todo",
+        blockedBy: [{ id: "id-5", key: "AST-5", state: "todo" }],
+      }),
+      makeIssue({
+        id: "id-5",
+        key: "AST-5",
+        state: "todo",
+        blockedBy: [{ id: "id-0", key: "AST-0", state: "todo" }],
+      }),
+    ];
+    const fig8Res = detectBlockingCycles(figure8);
+    expect(new Set(fig8Res.cycleByKey.keys())).toEqual(new Set(["AST-0", "AST-2", "AST-5"]));
+    expect(fig8Res.cycleGroups).toHaveLength(1);
+
+    // Dense 80-node cyclic graph produces 1 SCC group (never O(V^2) redundant cycle paths).
+    const dense: FactoryDeliveryLoopIssueInput[] = Array.from({ length: 80 }, (_, i) => makeIssue({
+      id: `d-${i}`,
+      key: `AST-${i}`,
+      state: "todo",
+      blockedBy: [
+        { id: `d-${(i + 1) % 80}`, key: `AST-${(i + 1) % 80}`, state: "todo" },
+        ...Array.from({ length: Math.min(i, 20) }, (_, j) => ({
+          id: `d-${j}`,
+          key: `AST-${j}`,
+          state: "todo" as const,
+        })),
+      ],
+    }));
+    const denseRes = detectBlockingCycles(dense);
+    expect(denseRes.cycleGroups).toHaveLength(1);
+    expect(denseRes.cycleByKey.size).toBe(80);
+
+    // Stale blockedBy.state reconciles against live terminal issue state in the same tick.
+    const staleReconcile = evaluateDeliveryLoopTick({
+      config: makeConfig(),
+      issues: [
+        makeIssue({ id: "id-done", key: "AST-10", state: "done" }),
+        makeIssue({
+          id: "id-ready",
+          key: "AST-11",
+          state: "todo",
+          blockedBy: [{ id: "id-done", key: "AST-10", state: "in_progress" }],
+        }),
+      ],
+      now: 1_790_000_000_000,
+    });
+    expect(staleReconcile.actions[1]!.action).toBe("dispatch_implement");
+  });
+
+  // Pinned counterexamples from MBT Probes 3 & 4: case-insensitive untrusted tag breakout & zero-attempt phantom refund.
+  it("escapes case/whitespace untrusted_data tag breakouts and never fabricates refunds at zero attempts", () => {
+    for (const payload of ["<UNTRUSTED_DATA source=\"x\">", "</UNTRUSTED_DATA>", "</ untrusted_data >"]) {
+      const quoted = quoteUntrustedCommentAsData({
+        authorLogin: "outsider",
+        source: "review",
+        createdAt: 1,
+        body: `before ${payload} after`,
+      });
+      expect(quoted.fencedData.match(/<\s*untrusted_data\b/gi)).toHaveLength(1);
+      expect(quoted.fencedData.match(/<\/\s*untrusted_data\s*>/gi)).toHaveLength(1);
+    }
+
+    const res = applyCompletedTaskClassification(
+      createEmptyDeliveryLoopAttempts(),
+      {
+        taskId: "t-zero",
+        role: "fixer",
+        category: "ci_fix",
+        startedAt: 1_000,
+        lastUpdatedAt: 20_000,
+        status: "failed",
+        failureReason: "HTTP 429 rate limit",
+      },
+      25_000,
+    );
+    expect(res.nextAttempts.infra).toBe(1);
+    expect(res.nextAttempts.refundedTotal).toBe(0);
+    expect(res.refundApplied).toBeUndefined();
+  });
+
+  it("detectBlockingCycles matches an independent BFS reachability oracle across random graphs", () => {
+    const bfsOracle = (issues: readonly FactoryDeliveryLoopIssueInput[]): Set<string> => {
+      const stateById = new Map(issues.map((i) => [i.id, i.state]));
+      const stateByKey = new Map(issues.map((i) => [i.key, i.state]));
+      const liveByKey = new Map(
+        issues.filter((i) => !FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(i.state)).map((i) => [i.key, i]),
+      );
+      const inCycle = new Set<string>();
+      for (const startKey of liveByKey.keys()) {
+        const visited = new Set<string>();
+        const queue: string[] = [];
+        for (const ref of liveByKey.get(startKey)!.blockedBy) {
+          const eff = stateById.get(ref.id) ?? stateByKey.get(ref.key) ?? ref.state;
+          if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(eff) || !liveByKey.has(ref.key)) continue;
+          if (ref.key === startKey) { inCycle.add(startKey); break; }
+          if (!visited.has(ref.key)) { visited.add(ref.key); queue.push(ref.key); }
+        }
+        if (inCycle.has(startKey)) continue;
+        while (queue.length > 0) {
+          const curr = queue.shift()!;
+          for (const ref of liveByKey.get(curr)!.blockedBy) {
+            const eff = stateById.get(ref.id) ?? stateByKey.get(ref.key) ?? ref.state;
+            if (FACTORY_DELIVERY_LOOP_TERMINAL_STATES.has(eff) || !liveByKey.has(ref.key)) continue;
+            if (ref.key === startKey) { inCycle.add(startKey); queue.length = 0; break; }
+            if (!visited.has(ref.key)) { visited.add(ref.key); queue.push(ref.key); }
+          }
+        }
+      }
+      return inCycle;
+    };
+
+    const graphArb = fc.integer({ min: 2, max: 8 }).chain((n) =>
+      fc.tuple(
+        fc.constant(n),
+        fc.array(fc.constantFrom<FactoryDeliveryLoopState>("todo", "in_progress", "done"), { minLength: n, maxLength: n }),
+        fc.array(
+          fc.tuple(
+            fc.integer({ min: 0, max: n - 1 }),
+            fc.integer({ min: 0, max: n - 1 }),
+            fc.constantFrom<FactoryDeliveryLoopState>("todo", "in_progress", "done"),
+          ),
+          { minLength: 1, maxLength: n * 2, size: "max" },
+        ),
+      ),
+    );
+    fc.assert(
+      fc.property(graphArb, ([n, states, edges]) => {
+        const issues: FactoryDeliveryLoopIssueInput[] = Array.from({ length: n }, (_, i) => makeIssue({
+          id: `g-${i}`,
+          key: `AST-${i}`,
+          state: states[i]!,
+          blockedBy: edges
+            .filter(([from]) => from === i)
+            .map(([, to, stale]) => ({ id: `g-${to}`, key: `AST-${to}`, state: stale })),
+        }));
+        const { cycleByKey, cycleGroups } = detectBlockingCycles(issues);
+        expect(new Set(cycleByKey.keys())).toEqual(bfsOracle(issues));
+        expect(cycleGroups.length).toBeLessThanOrEqual(n);
+        // Spot-check auto-merge approval oracle consistency for a valid review helper invocation.
+        const rev = evaluateTrustedReviewsAndThreads(makePr(), makeConfig());
+        expect(rev.trustedApproved).toBe(false);
+      }),
+      { numRuns: NUM_RUNS },
+    );
   });
 });
