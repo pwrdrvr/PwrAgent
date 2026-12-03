@@ -51,7 +51,6 @@ const UNSTYLED_MODIFIER_HOOKS: ReadonlyMap<string, string> = new Map([
   ["star-map__anchor--overview", "star-map cluster chrome test checks the overview anchor"],
   ["status-dot--blink", "lib/status-pulse.ts pulses the dot from JS; status-pulse.test forbids a CSS animation"],
   ["thread-header--placeholder", "thread-view test and e2e specs exclude the placeholder header"],
-  ["thread-markdown--", "known gap: the summary variant is unstyled; to-do card thread-markdown-summary-variant decides"],
   ["thread-row__chip--binding", "thread-row chip tests find the binding chip"],
   ["thread-view--launchpad", "launchpad composer bounds e2e spec scopes to the launchpad view"],
   ["thread-view--pending", "app-shell test waits for the pending view"],

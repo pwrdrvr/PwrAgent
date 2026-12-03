@@ -3043,7 +3043,12 @@ export function isThreadLinkNavigationQuery(request: {
 }
 
 export type NavigationQueryPlacement =
-  | { kind: "root" }
+  | {
+      kind: "root";
+      /** Directory exact read for a root with a native parent. Nearest first,
+       * before filing splits the tray. Empty when the parent is outside this project. */
+      directoryAncestors?: NavigationIdentity[];
+    }
   | { kind: "child"; parent: NavigationIdentity };
 
 export type NavigationQueryEntry = {

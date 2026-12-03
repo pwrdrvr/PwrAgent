@@ -43,7 +43,7 @@ const ownerPage = fc.record({
     id: fc.uuid(),
     title: text,
     foreignOwner: fc.boolean(),
-    parent: fc.constantFrom("none", "own", "foreign"),
+    parent: fc.constantFrom("none", "own", "foreign", "detached"),
   }), { maxLength: 30 }),
   directories: fc.array(fc.record({
     key: fc.uuid(),
@@ -59,11 +59,14 @@ const ownerPage = fc.record({
     row: {
       id: entry.id, source: "codex", title: entry.title,
       ref: { backend: "codex", threadId: entry.id, ...(entry.foreignOwner ? { ownerInstanceId: "pwr_other" } : {}) },
+      ...(entry.parent === "detached" ? { parentThreadId: "owner-parent", settledAt: 1 } : {}),
       ...(entry.foreignOwner ? { federation: {
         instanceLabel: "Other", ref: { backend: "codex", threadId: entry.id, target: { scope: "remote", instanceId: "pwr_other" } },
       } } : {}),
     },
-    placement: entry.parent === "none" ? { kind: "root" } : { kind: "child", parent: {
+    placement: entry.parent === "none" ? { kind: "root" } : entry.parent === "detached" ? { kind: "root", directoryAncestors: [
+      { backend: "codex", threadId: "owner-parent" }, { backend: "claude", threadId: "foreign-parent", ownerInstanceId: "pwr_other" },
+    ] } : { kind: "child", parent: {
       backend: "codex", threadId: "parent", ...(entry.parent === "foreign" ? { ownerInstanceId: "pwr_other" } : {}),
     } },
   })),
@@ -136,6 +139,12 @@ it("fills every row the owner did not assign elsewhere, and leaves the others al
         // One array for the page, not a copy per row.
         expect(entry.row.federation?.capabilities).toBe(owner.capabilities);
         expect(entry.row.federation?.peerStatus).toBe(owner.peerStatus);
+      }
+      if (sent.placement.kind === "root" && sent.placement.directoryAncestors) {
+        expect(entry.placement).toEqual({ kind: "root", directoryAncestors: [
+          { backend: "codex", threadId: "owner-parent", ownerInstanceId: OWNER },
+          { backend: "claude", threadId: "foreign-parent", ownerInstanceId: "pwr_other" },
+        ] });
       }
       if (sent.placement.kind === "child" && entry.placement.kind === "child") {
         expect(entry.placement.parent.ownerInstanceId).toBe(sent.placement.parent.ownerInstanceId ?? OWNER);

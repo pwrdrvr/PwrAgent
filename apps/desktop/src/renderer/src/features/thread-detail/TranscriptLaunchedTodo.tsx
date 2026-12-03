@@ -288,7 +288,6 @@ export const TranscriptLaunchedTodo = memo(function TranscriptLaunchedTodo(
                 skills={props.skills}
                 text={presentation.prompt}
                 threadLinkSource={props.threadLinkSource}
-                variant="summary"
               />
             </section>
           ) : null}

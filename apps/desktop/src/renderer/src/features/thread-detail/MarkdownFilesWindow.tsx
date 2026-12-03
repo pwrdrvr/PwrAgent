@@ -282,7 +282,6 @@ export function MarkdownFilesWindow() {
                   desktopApi={viewerApi}
                   fileViewerContext={snapshot?.context}
                   text={loadState.content}
-                  variant="summary"
                 />
               )) : null}
             </div>
