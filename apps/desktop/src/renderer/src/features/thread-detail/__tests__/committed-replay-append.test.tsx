@@ -35,7 +35,7 @@ function Replay({ entries }: { entries: AppServerThreadEntry[] }) {
   return <TranscriptList entries={window.visibleEntries} loading={false} loadingMore={false} onLoadOlder={onLoadOlder} />;
 }
 
-it("extends the projected rows and measured height index within a one-entry-per-commit budget", () => {
+it.each([1, 2])("projects only appended rows when a render observes %i owner pages at once", pagesPerRender => {
   const size = 50;
   const index = createTranscriptHistoryIndex();
   let history: LoadedTranscriptHistory | undefined;
@@ -64,7 +64,10 @@ it("extends the projected rows and measured height index within a one-entry-per-
   const firstRow = transcriptWindowIn(view.container)!.rows[0];
   build.mockClear();
   oldRowReads = 0;
-  for (let step = 0; step < size; step++) view.rerender(<Replay entries={append(1)} />);
+  for (let step = 0; step < size; step += pagesPerRender) {
+    for (let i = 1; i < pagesPerRender; i++) append(1);
+    view.rerender(<Replay entries={append(1)} />);
+  }
   const projected = build.mock.calls.reduce((sum, [input]) => sum + input.entries.length, 0);
   expect(projected).toBeLessThanOrEqual(size);
   expect(oldRowReads).toBe(0);
@@ -88,4 +91,22 @@ it("anchors a usage-bearing replay once with its overlay and restores replay ord
   expect(calls.map(([input]) => input.length)).toEqual([3, 4]);
   view.rerender(<TranscriptList {...base} entries={appended} />);
   expect([...view.container.querySelectorAll("[data-entry-id]")].map(node => node.getAttribute("data-entry-id"))).toEqual(["prompt", "answer", "usage"]);
+});
+
+it("projects new commentary after an answer without revisiting earlier exchanges", () => {
+  const exchanges = (start: number, count: number) => Array.from({ length: count }, (_, i): AppServerThreadEntry[] => [
+    { type: "message", role: "assistant", phase: "commentary", id: `work-${start + i}`, text: "Checking" },
+    { type: "message", role: "assistant", phase: "final", id: `answer-${start + i}`, text: "Done" },
+  ]).flat();
+  const size = 24;
+  let entries = exchanges(0, size);
+  const view = render(<Replay entries={entries} />);
+  const build = vi.mocked(buildTranscriptRenderItems);
+  build.mockClear();
+  for (let i = size; i < 2 * size; i++) {
+    entries = recordTranscriptAppend(entries, entries.concat(exchanges(i, 1)));
+    view.rerender(<Replay entries={entries} />);
+  }
+  expect(build.mock.calls.reduce((sum, [input]) => sum + input.entries.length, 0)).toBeLessThanOrEqual(2 * size);
+  expect(transcriptWindowIn(view.container)!.rows).toHaveLength(4 * size);
 });

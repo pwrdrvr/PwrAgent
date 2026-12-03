@@ -20,6 +20,7 @@ import {
 } from "./transcript-review-presentation";
 
 export type TranscriptHistoryPage = {
+  ordinal: number;
   entries: AppServerThreadEntry[];
   entryCount: number;
   messageCount: number;
@@ -37,8 +38,6 @@ export type LoadedTranscriptHistory = {
   oldestPage?: TranscriptHistoryPage;
   newestPromptPage?: TranscriptHistoryPage;
   oldestPromptPage?: TranscriptHistoryPage;
-  previous?: LoadedTranscriptHistory;
-  appendedPage?: TranscriptHistoryPage;
   pagination: AppServerReadThreadResponse["replay"]["pagination"];
 };
 
@@ -72,7 +71,7 @@ export type TranscriptHistoryIndex = {
   correspondenceById: Map<string, AppServerThreadMessageEntry>;
   warmRevisionVersion: number;
   activityRevision: number;
-  promptsById: Map<string, AppServerThreadMessageEntry>;
+  promptsById: Map<string, { prompt: AppServerThreadMessageEntry; page: TranscriptHistoryPage }>;
   promptsByTurn: Map<string, AppServerThreadMessageEntry[]>;
   retainedEntryPlacements: Map<string, CachedRetainedEntryPlacement>;
   review: TranscriptReviewHistoryIndex;
@@ -221,9 +220,9 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
   let newestPage = params.history?.newestPage;
   let newestPromptPage = params.history?.newestPromptPage;
   let oldestPromptPage = params.history?.oldestPromptPage;
-  let appendedPage: TranscriptHistoryPage | undefined;
   if (entries.length > 0) {
     const page: TranscriptHistoryPage = {
+      ordinal: position === "newer" ? (newestPage?.ordinal ?? -1) + 1 : (oldestPage?.ordinal ?? 1) - 1,
       entries,
       entryCount: entries.length,
       messageCount: messages.length,
@@ -237,7 +236,6 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       if (newestPage) newestPage.newerPage = page;
       newestPage = page;
       oldestPage ??= page;
-      appendedPage = page;
     } else {
       page.newerPage = oldestPage;
       if (oldestPage) oldestPage.olderPage = page;
@@ -256,7 +254,7 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
       }
       const promptsByTurn = new Map<string, AppServerThreadMessageEntry[]>();
       for (const prompt of prompts) {
-        params.index.promptsById.set(prompt.id, prompt);
+        params.index.promptsById.set(prompt.id, { prompt, page });
         if (!prompt.turn?.id) continue;
         const byTurn = promptsByTurn.get(prompt.turn.id) ?? [];
         byTurn.push(prompt);
@@ -295,7 +293,6 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
     oldestPage,
     newestPromptPage,
     oldestPromptPage,
-    ...(appendedPage ? { previous: params.history, appendedPage } : {}),
     pagination: position === "newer" && params.history ? params.history.pagination : params.page.replay.pagination,
   };
 }
@@ -643,19 +640,42 @@ type HistoryAppendSource = {
   tail: readonly AppServerThreadEntry[];
 };
 
+// A render can skip several owner publications, including metadata-only pages.
+// Certify ancestry on the actual page chain and visit only the appended pages.
+export function appendedTranscriptPages(before: LoadedTranscriptHistory, after: LoadedTranscriptHistory) {
+  if (after.oldestPage !== before.oldestPage || after.entryCount < before.entryCount) return;
+  const pages: TranscriptHistoryPage[] = [];
+  let page = after.newestPage;
+  while (page !== before.newestPage) {
+    if (!page || (before.newestPage && page.ordinal <= before.newestPage.ordinal)) return;
+    pages.push(page);
+    page = page.olderPage;
+  }
+  return pages.reverse();
+}
+
 export function isTranscriptAppend(base: readonly unknown[], result: readonly unknown[]): boolean {
   if (isRecordedTranscriptAppend(base, result)) return true;
   if (result.length <= base.length) return false;
   const before = segmentedTranscriptDisplay(base)?.appendSource;
   const after = segmentedTranscriptDisplay(result)?.appendSource;
   if (!before || !after || before.index !== after.index || before.revision !== after.revision) return false;
-  const page = after.history === before.history ? undefined : after.history.appendedPage;
-  if (after.history !== before.history && (!page || after.history.previous !== before.history)) return false;
-  if (!page && isRecordedTranscriptAppend(before.tail, after.tail)) return true;
-  // The warm tail is bounded by the owner. A page promotion may have moved
-  // some of it into history. Compare those actual objects, including revisions.
-  return before.tail.every((entry, i) => entry === (page && i < page.entryCount
-    ? page.entries[i] : after.tail[i - (page?.entryCount ?? 0)]));
+  const pages = appendedTranscriptPages(before.history, after.history);
+  if (!pages) return false;
+  if (!pages.length && isRecordedTranscriptAppend(before.tail, after.tail)) return true;
+  // Promotion must preserve every old warm object, including rows that
+  // crossed different page boundaries or remained in the new warm tail.
+  let offset = 0;
+  for (const page of pages) {
+    for (const entry of page.entries) {
+      if (offset === before.tail.length) return true;
+      if (before.tail[offset++] !== entry) return false;
+    }
+  }
+  for (let i = offset; i < before.tail.length; i++) {
+    if (before.tail[i] !== after.tail[i - offset]) return false;
+  }
+  return true;
 }
 
 export function combineTranscriptEntries(
@@ -716,6 +736,9 @@ export function combineTranscriptEntries(
   };
   const entries = createSegmentedArray(source);
   const visibleTail = insertedEntryIds.size ? tail.filter((entry) => !insertedEntryIds.has(entry.id)) : tail;
+  const oldest = history.oldestPage.ordinal;
+  const newest = history.newestPage!.ordinal;
+  const includesPage = (page: TranscriptHistoryPage) => oldest <= page.ordinal && page.ordinal <= newest;
   const visiblePrompt = (prompt: AppServerThreadMessageEntry) => {
     if (excludedHistoryIds.has(prompt.id)) return undefined;
     const resolved = source.itemOverrides?.get(prompt.id) ?? prompt;
@@ -754,6 +777,7 @@ export function combineTranscriptEntries(
       if (!turnId) return;
       const pages = index.turnPages.get(turnId) ?? [];
       for (const { page, entryIndexes } of pages) {
+        if (!includesPage(page)) continue;
         for (const position of entryIndexes) {
           const entry = page.entries[position]!;
           if (!excludedHistoryIds.has(entry.id)) yield source.itemOverrides?.get(entry.id) ?? entry;
@@ -768,11 +792,12 @@ export function combineTranscriptEntries(
     isFirstPrompt(id, allowUnbound) {
       const live = visibleTail.find((entry): entry is AppServerThreadMessageEntry => entry.id === id && isTranscriptPrompt(entry));
       const historical = index.promptsById.get(id);
-      const candidate = live ?? (historical && visiblePrompt(historical));
+      const candidate = live ?? (historical && includesPage(historical.page) && visiblePrompt(historical.prompt));
       if (!candidate) return false;
       const turnId = candidate.turn?.id;
       if (!turnId) return allowUnbound;
-      const firstHistorical = index.promptsByTurn.get(turnId)?.find((entry) => visiblePrompt(entry)?.turn?.id === turnId);
+      const firstHistorical = index.promptsByTurn.get(turnId)?.find(entry =>
+        includesPage(index.promptsById.get(entry.id)!.page) && visiblePrompt(entry)?.turn?.id === turnId);
       if (firstHistorical) return firstHistorical.id === id;
       return visibleTail.find((entry) => isTranscriptPrompt(entry) && entry.turn?.id === turnId)?.id === id;
     },

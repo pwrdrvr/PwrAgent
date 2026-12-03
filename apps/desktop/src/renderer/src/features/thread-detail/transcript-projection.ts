@@ -89,7 +89,14 @@ function incrementalProjection(input: Input, prior: TranscriptProjection): Trans
   if (firstGroup >= 0) {
     // A new completed group removes earlier fallback commentary. Two fallback
     // runs can also join across the boundary, even across different turns.
-    if ((prefixHasGroups && prior.commentaryFallback) || new Set(suffix.map(entry => entry.id)).size !== suffix.length
+    if (prefixHasGroups && prior.commentaryFallback) {
+      // A user message or an answer ends the commentary run. The next
+      // fallback group can append independently across that boundary.
+      const last = before.entries.at(-1);
+      const first = suffix[0];
+      if (!fallback || ![last, first].some(entry => entry?.type === "message" && !isInterim(entry))) return;
+    }
+    if (new Set(suffix.map(entry => entry.id)).size !== suffix.length
       || projected.some(item => item.type === "workPhaseGroup" && (turns.firstGroup.get(item.id) ?? Infinity) < boundary.row)) return;
   }
   // Indexes are append-only accelerators. If React branches from an older
