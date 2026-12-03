@@ -1868,7 +1868,21 @@ export class NavigationWindowQueries {
         let next: RetainableState;
         let nextReply: ReplyDiagnostic | undefined;
         try {
-          page = await readAround({ ...started.request, cursor, anchor,
+          const openingSize = started.request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS;
+          const readOpeningPageWithAnchor = async (ref: NavigationIdentity) => {
+            const head = await readPage({ ...started.request, anchor: undefined, cursor: undefined,
+              retainedRange: undefined, completeBaselineRevision: undefined }).catch((error: unknown) => {
+                if (error === READ_OVERTAKEN) throw error;
+                return undefined;
+              });
+            return head && navigationPageContainsIdentity(head, navigationIdentityKey(ref)) ? head : undefined;
+          };
+          // If the previous opening page held the whole directory and had
+          // space left, a new root usually fits there in the same owner read.
+          const tryHeadFirst = explicitAnchor?.kind === "thread" && seekingFromDirectoryHead
+            && started.page?.complete && started.page.entries.length < openingSize;
+          const head = tryHeadFirst ? await readOpeningPageWithAnchor(explicitAnchor.ref) : undefined;
+          page = head ?? await readAround({ ...started.request, cursor, anchor,
             ...(cursor ? { pageSize: cursorPageSize(loadedRows(started.page)) }
               : (explicitLoadMore || (resuming && sessionExpanded)) ? { pageSize: loadMoreRebuildPageSize } : {}),
             completeBaselineRevision: !fromStart && !anchor && !cursor && !started.stale && started.page?.complete && (started.page.rangeStart ?? 0) === 0 ? started.page.countsRevision : undefined,
@@ -1879,18 +1893,12 @@ export class NavigationWindowQueries {
           // Two starts can land before a reveal settles. If its row is now
           // inside the opening page, prefer that page so both starts show.
           // A byte-limited owner may cut the opening page short of the row.
-          if (seekingFromDirectoryHead && anchor?.kind === "thread"
-            && page.rangeStart && page.rangeStart < (started.request.pageSize ?? NAVIGATION_QUERY_MAX_PAGE_ROWS)
+          if (!tryHeadFirst && seekingFromDirectoryHead && anchor?.kind === "thread"
+            && page.rangeStart && page.rangeStart < openingSize
             && !page.rangeUnchanged) {
             const anchoredReply = lastReply;
-            const head = await readPage({ ...started.request, anchor: undefined, cursor: undefined,
-              retainedRange: undefined, completeBaselineRevision: undefined }).catch((error: unknown) => {
-                // The seek already succeeded. A failed optional head read must
-                // not hide that row, but an invalidation still fences both reads.
-                if (error === READ_OVERTAKEN) throw error;
-                return undefined;
-              });
-            if (head && navigationPageContainsIdentity(head, navigationIdentityKey(anchor.ref))) page = head;
+            const openingPage = await readOpeningPageWithAnchor(anchor.ref);
+            if (openingPage) page = openingPage;
             else lastReply = anchoredReply;
           }
           if (!this.isCurrent(resource) || resource.value.state.pendingSequence !== started.pendingSequence) return;

@@ -990,6 +990,23 @@ it("seeks a missing older root without rereading the stale expanded range first"
   } finally { queries.dispose(); }
 });
 
+it("still seeks the selected root when a previously short directory outgrows its opening page", async () => {
+  const owned = { threads: threadNames(2), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    serve.mockClear();
+    owned.threads = threadNames(20);
+    owned.revision = "more-roots";
+    const anchor = { kind: "thread" as const, ref: { backend: "codex" as const, threadId: "thread-19" } };
+    await queries.rebaseline("directory:project", anchor);
+    expect(serve.mock.calls.map(([request]) => request.anchor)).toEqual([undefined, anchor]);
+    expect(loadedThreads(queries)).toEqual(["thread-19"]);
+  } finally { queries.dispose(); }
+});
+
 it.each(["byte limit", "read failure"])("keeps the selected root reachable when the opening page cannot supply it (%s)", async (reason) => {
   const owned = { threads: threadNames(25), revision: "initial" };
   const serve = directoryOwner(owned);
