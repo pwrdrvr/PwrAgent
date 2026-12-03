@@ -230,3 +230,52 @@ it("opens every thread with the caret at the end of its draft", async () => {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
 }, process.env.MBT_RUNS ? 0 : 20_000);
+
+function mountUnfocusedDraft(draft: string) {
+  function Harness(props: { focusRequest?: FocusRequest }) {
+    const draftStore = useComposerDraftStore();
+    if (!draftStore.get(buildThreadComposerScopeKey("codex", "thread-a"))) {
+      draftStore.set(buildThreadComposerScopeKey("codex", "thread-a"), {
+        draft,
+        skillTokens: [],
+        imageAttachments: [],
+      });
+    }
+    return (
+      <>
+        <button type="button">Jump origin</button>
+        <Composer
+          backends={[codexBackend]}
+          draftStore={draftStore}
+          skills={[{ name: "skill-one", path: "/skills/skill-one/SKILL.md" } as never]}
+          thread={threadSummary("thread-a")}
+          focusRequest={props.focusRequest}
+        />
+      </>
+    );
+  }
+  const view = render(<Harness />);
+  return {
+    focus: async () => {
+      const origin = screen.getByRole("button", { name: "Jump origin" });
+      act(() => origin.focus());
+      view.rerender(<Harness focusRequest={{ threadKey: "codex:thread-a", id: 1, origin }} />);
+      await settle();
+    },
+  };
+}
+
+// The caret used to move to the end when the editor mounted. The skill and
+// slash pickers read the caret, so a draft ending in a trigger opened its
+// menu on an editor nobody had focused. The caret moves on the focus handoff.
+it.each(["Use $sk", "/rev"])("leaves the %s draft's picker closed until the composer takes focus", async (draft) => {
+  const { focus } = mountUnfocusedDraft(draft);
+  await settle();
+  expect({
+    focused: document.activeElement === reply(),
+    listboxes: screen.queryAllByRole("listbox").length,
+  }).toEqual({ focused: false, listboxes: 0 });
+  await focus();
+  expect(reply()).toHaveFocus();
+  expect([reply().selectionStart, reply().selectionEnd]).toEqual([draft.length, draft.length]);
+});
