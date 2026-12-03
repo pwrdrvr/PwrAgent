@@ -974,6 +974,111 @@ it("preserves expanded directory depth when a new thread is revealed at the head
   } finally { queries.dispose(); }
 });
 
+it.each([10, 109])("rebuilds the displayed directory prefix for a reveal at offset %i", async (offset) => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  const onRangeReset = vi.fn();
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: serve }, undefined, { onRangeReset });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    const depth = loadedThreads(queries)!.length;
+    owned.threads.splice(offset, 0, "discovered");
+    owned.revision = "added";
+    serve.mockClear();
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "discovered" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, depth));
+    expect(onRangeReset).not.toHaveBeenCalled();
+    expect(serve.mock.calls.length).toBeLessThanOrEqual(3); // seek, then two bounded pages for 110 rows
+  } finally { queries.dispose(); }
+});
+
+it.each(["checking", "degraded"] as const)("retains a mid-list reveal while provider coverage is %s", async (partial) => {
+  const full = threadNames(30);
+  const owned = { threads: full, revision: "initial" };
+  let coverage: NavigationQueryPage["coverage"]["state"] = "complete";
+  const serve = directoryOwner(owned);
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) =>
+    ({ ...await serve(request), coverage: { state: coverage } }) });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    const ref = { backend: "codex" as const, threadId: full[15]! };
+    await queries.rebaseline("directory:project", { kind: "thread", ref });
+    for (const [state, threads] of [[partial, full.slice(15)], ["complete", full.slice(10)], ["complete", full]] as const) {
+      coverage = state;
+      owned.threads = threads;
+      owned.revision = String(threads.length);
+      queries.invalidate();
+      await queries.refresh();
+      const offset = owned.threads.indexOf(ref.threadId);
+      expect(loadedThreads(queries)).toEqual(owned.threads.slice(offset, offset + 10));
+    }
+  } finally { queries.dispose(); }
+});
+
+it.each(["expired cursor", "owner read failed"])("keeps a successful directory reveal retryable after %s during depth restoration", async (failure) => {
+  const owned = { threads: threadNames(125), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let failCursor = false;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    if (request.cursor && failCursor) {
+      throw new Error(failure === "expired cursor" ? "[navigation_cursor_expired] expired" : "Owner read failed");
+    }
+    return serve(request);
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    await queries.loadMore("directory:project");
+    const depth = loadedThreads(queries)!.length;
+    owned.threads.unshift("new-root");
+    owned.revision = "created";
+    failCursor = true;
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-root" } });
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    await queries.refresh(); // The cursor can still be unavailable on the next background refresh.
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, 10));
+    const state = queries.getSnapshot().resources.get("directory:project")!.state;
+    expect(state.rebaselineRequired).toBeFalsy();
+    failCursor = false;
+    await queries.refresh();
+    expect(loadedThreads(queries)).toEqual(owned.threads.slice(0, depth));
+  } finally { queries.dispose(); }
+});
+
+it.each(["complete", "degraded"] as const)("uses only a complete owner inventory to withdraw a just-revealed root (coverage %s)", async (coverage) => {
+  const owned = { threads: threadNames(20), revision: "initial" };
+  const serve = directoryOwner(owned);
+  let sought = false;
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: async (request) => {
+    if (sought && !request.anchor && !request.cursor) {
+      owned.threads = ["survivor"];
+      owned.revision = "after-seek";
+      return { ...await serve(request), counts: { total: 1, active: 0, unread: 0, review: 0 }, coverage: { state: coverage } };
+    }
+    if (request.anchor) sought = true;
+    return serve(request);
+  } });
+  try {
+    queries.setDemand(unpinnedDirectory());
+    await queries.refresh();
+    owned.threads.splice(1, 0, "new-root");
+    owned.revision = "at-seek";
+    await queries.rebaseline("directory:project", { kind: "thread", ref: { backend: "codex", threadId: "new-root" } });
+    const page = queries.getSnapshot().resources.get("directory:project")!.state.page!;
+    if (coverage === "complete") {
+      expect(loadedThreads(queries)).toEqual(owned.threads);
+      expect(page.countsRevision).toBe(owned.revision);
+      expect(page.counts.total).toBe(owned.threads.length);
+    } else {
+      expect(loadedThreads(queries)?.[0]).toBe("new-root");
+      expect(page.countsRevision).toBe("at-seek");
+    }
+  } finally { queries.dispose(); }
+});
+
 it("seeks a missing older root without rereading the stale expanded range first", async () => {
   const owned = { threads: threadNames(125), revision: "initial" };
   const serve = directoryOwner(owned);
