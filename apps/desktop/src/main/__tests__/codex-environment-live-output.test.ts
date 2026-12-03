@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import type { ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { describe, expect, it } from "vitest";
 import { CodexEnvironmentLiveOutput } from "../state/codex-environment-live-output";
@@ -20,6 +21,41 @@ function overlay(runs: Array<{ runId: string; status: "started" | "exited"; outp
 }
 
 describe("CodexEnvironmentLiveOutput", () => {
+  it("keeps reusable revisions scoped to the exact live tails after updates, drops, pruning and clears", () => {
+    const operation = fc.record({
+      kind: fc.constantFrom("set", "drop", "prune", "clear"), thread: fc.constantFrom("a", "b"),
+      run: fc.constantFrom("dev", "test"), output: fc.constantFrom("old", "new", ""),
+    });
+    fc.assert(fc.property(fc.array(operation, { minLength: 6, maxLength: 40 }), (commands) => {
+      const live = new CodexEnvironmentLiveOutput();
+      const models = { a: new Map<string, string>(), b: new Map<string, string>() };
+      const observed = new Map<string, string>();
+      for (const { kind, thread, run, output } of commands) {
+        const model = models[thread as keyof typeof models];
+        if (kind === "set") {
+          live.set(thread, run, output);
+          model.set(run, output);
+        } else if (kind === "drop") {
+          live.drop(thread, run);
+          model.delete(run);
+        } else if (kind === "prune") {
+          live.prune(thread, overlay([{ runId: run, status: "started" }]).codexEnvironmentRuntime);
+          for (const key of model.keys()) if (key !== run) model.delete(key);
+        } else {
+          live.clear();
+          models.a.clear();
+          models.b.clear();
+        }
+        for (const [key, entries] of Object.entries(models)) {
+          const stamp = `${key}:${live.revisionFor(key)}`;
+          const expected = JSON.stringify([...entries].sort());
+          if (observed.has(stamp)) expect(observed.get(stamp)).toBe(expected);
+          observed.set(stamp, expected);
+        }
+      }
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 5), seed: 5017 });
+  });
+
   it("overlays live output on running runs only", () => {
     const live = new CodexEnvironmentLiveOutput();
     live.set(THREAD_KEY, "running", "live tail");

@@ -7,7 +7,7 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "./desktop-api";
-import { applyNavigationSelectedDetail, selectNavigationIdentity } from "./navigation-query-state";
+import { applyNavigationSelectedDetail, hydrateSelectedCollections, selectNavigationIdentity } from "./navigation-query-state";
 
 let nextCollectionRead = 0;
 
@@ -92,7 +92,7 @@ export async function readNavigationActionDetail(params: {
       await params.api.releaseNavigationQuery?.(token).catch(() => undefined);
     }
   }
-  const hydratedThread = { ...detail.thread, ...values };
+  const hydratedThread = hydrateSelectedCollections(detail.thread, values);
   const thread = target?.scope === "remote" ? { ...hydratedThread, federation: {
     ...detail.thread.federation,
     instanceLabel: detail.thread.federation?.instanceLabel ?? params.thread.federation?.instanceLabel ?? target.instanceId,

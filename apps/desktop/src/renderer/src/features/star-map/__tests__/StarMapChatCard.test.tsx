@@ -4048,6 +4048,7 @@ describe("Star Map exact detail and FIFO authority", () => {
     const editor = screen.getByRole("textbox", { name: "Message Remote work" });
     expect(editor.getAttribute("contenteditable")).toBe("false");
     await act(async () => detail.resolve({ protocol: 2, ref, revision: "detail", readiness: "ready", identity: "present",
+      collections: [{ name: "environmentActionRuns", count: 10, revision: "logs" }],
       thread: remoteThread({ model: "owner-model" }),
     }));
     expect(editor.getAttribute("contenteditable")).toBe("false");
@@ -4055,6 +4056,7 @@ describe("Star Map exact detail and FIFO authority", () => {
     await act(async () => queue.resolve({ protocol: 2, ref, revision: "fifo", readiness: "ready", complete: true, entries: [] }));
     await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("true"));
     expect(modelSettingsPill().textContent).toContain("owner-model");
+    expect(vi.mocked(desktopApi.getNavigationSelectedDetail!).mock.calls.filter(([request]) => request.collection)).toHaveLength(0);
     await typeAndSend("Remote work", "ready now");
     await waitFor(() => expect(desktopApi.startTurn).toHaveBeenCalledTimes(1));
   });
