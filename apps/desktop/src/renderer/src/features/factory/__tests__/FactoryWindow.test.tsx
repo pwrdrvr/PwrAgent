@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { setConfiguredWorktreeFolder } from "@pwragent/shared/worktree-paths";
@@ -3594,4 +3595,75 @@ it("queues cold-open focus_factory_item commands arriving before listFactoryProj
       }),
     }));
   });
+});
+
+it("resets Delivery loop surface when switching to a non-Linear project and isolates panel state by projectKey", async () => {
+  const birchKey = "directory:/example/birch";
+  const cedarKey = "directory:/example/cedar";
+  const birch = { key: birchKey, label: "Birch", path: "/example/birch", origin: { owner: "northwind-labs", repository: "Birch" } };
+  const cedar = { key: cedarKey, label: "Cedar", path: "/example/cedar", origin: { owner: "northwind-labs", repository: "Cedar" } };
+  const factoryDeliveryLoop = vi.fn(async (req: { action: string; projectKey: string }) => {
+    if (req.projectKey === projectKey) {
+      return {
+        projectKey,
+        linearConnected: true,
+        liveExecutionAvailable: false,
+        config: { ...defaultFactoryDeliveryLoopConfig(projectKey, { linearTeamKey: "AST" }), enrolled: true },
+        issues: [],
+      };
+    }
+    if (req.projectKey === cedarKey) {
+      return {
+        projectKey: cedarKey,
+        linearConnected: true,
+        liveExecutionAvailable: false,
+        config: { ...defaultFactoryDeliveryLoopConfig(cedarKey, { linearTeamKey: "CDR" }), enrolled: true },
+        issues: [],
+      };
+    }
+    return {
+      projectKey: birchKey,
+      linearConnected: false,
+      liveExecutionAvailable: false,
+      config: defaultFactoryDeliveryLoopConfig(birchKey),
+      issues: [],
+    };
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, cedar, birch],
+    openFactoryThread: vi.fn(async () => {}),
+    readFactoryProject: vi.fn(async (req: FactoryProjectReadRequest) => ({
+      ...list(0),
+      projectKey: req.projectKey,
+    })),
+    factoryDeliveryLoop,
+  });
+
+  render(<FactoryWindow />);
+  // Pick Aster from the multi-project picker, then open Delivery loop.
+  fireEvent.click(await screen.findByRole("option", { name: /Aster/ }));
+  const dlBtn = await screen.findByRole("button", { name: "Delivery loop" });
+  fireEvent.click(dlBtn);
+  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team AST/ })).toBeVisible();
+
+  // Start editing caps on Aster.
+  fireEvent.click(screen.getByRole("button", { name: "Edit caps" }));
+  fireEvent.click(screen.getByRole("button", { name: "Raise CI fixes (failed checks, conflicts) cap" }));
+  expect(screen.getByRole("button", { name: "Save caps" })).toBeEnabled();
+
+  // Switch to another Linear-connected project (Cedar): panel remounts by projectKey so dirty Edit caps resets.
+  fireEvent.click(screen.getByRole("button", { name: "Project: Aster" }));
+  fireEvent.click(await screen.findByRole("option", { name: /Cedar/ }));
+  expect(await screen.findByRole("heading", { name: /Delivery loop · Linear team CDR/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Save caps" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Edit caps" })).toBeVisible();
+
+  // Switch to non-Linear project (Birch): showDeliveryLoop automatically resets back to the board.
+  fireEvent.click(screen.getByRole("button", { name: "Project: Cedar" }));
+  fireEvent.click(await screen.findByRole("option", { name: /Birch/ }));
+  await waitFor(() => {
+    expect(screen.queryByRole("region", { name: "Delivery loop" })).not.toBeInTheDocument();
+  });
+  expect(screen.queryByRole("button", { name: "Delivery loop" })).not.toBeInTheDocument();
 });

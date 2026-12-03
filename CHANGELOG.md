@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.1 - 2026-12-02
+
+- Dictation - Use on-device Apple Speech for composer dictation on supported Macs.
+- Factory - Use the Director Voice co-pilot and owner-backed Factory MCP tools. Pick pinned local projects, keep the selected card's column beside its detail drawer, and keep the board steady while evidence refreshes.
+- Transcripts - Preserve history across compaction for every backend. Keep live steering messages and repeated commands in place when history refreshes, and keep Claude tools in order during a running turn.
+- Composer and Sidebar - Run the highlighted slash command with Enter after typing a slash. Keep settled trays out of active lenses and selected remote mounts in their directory sections. Limit Git stack reads to what the current view needs.
+
 ## v1.6.0 - 2026-12-02
 
 - Factory - Prepare your morning pull request queue across Federation, track work in Kanban or List view, and walk through queued PR decisions and project to-dos. Open repository policy changes as PRs from Factory. Autopilot defaults to Observe. Live actions follow repository policy and approval gates.

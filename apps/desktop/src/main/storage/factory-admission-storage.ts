@@ -1,4 +1,5 @@
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
 import { SqliteFactoryStandingStore } from "@pwragent/sqlite-storage/factory-standing-store";
 import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-landing-store";
 import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory-branch-review-store";
@@ -29,5 +30,9 @@ export function createFactoryStandingStorage(): SqliteFactoryStandingStore {
 
 export function createFactoryAutopilotStorage(): SqliteFactoryAutopilotStore {
   return new SqliteFactoryAutopilotStore(getAppStateDb());
+}
+
+export function createFactoryDeliveryLoopStorage(): SqliteFactoryDeliveryLoopStore {
+  return new SqliteFactoryDeliveryLoopStore(getAppStateDb());
 }
 export type { FactoryStandingGrant, FactoryStandingJob } from "@pwragent/sqlite-storage/factory-standing-store";
