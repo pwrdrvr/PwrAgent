@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type {
-  FactoryAutopilotCommand,
-  FactoryAutopilotMode,
-  FactoryAutopilotProjectSnapshot,
-  FactoryAutopilotSyncPrInput,
-  FactoryWalkthroughQueueId,
-  FactoryWalkthroughReviewTiming,
-} from "@pwragent/shared/factory-autopilot";
+import type { FactoryAutopilotCommand, FactoryAutopilotMode, FactoryAutopilotProjectSnapshot, FactoryAutopilotSyncPrInput, FactoryWalkthroughQueueId, FactoryWalkthroughReviewTiming } from "@pwragent/shared/factory-autopilot";
+import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import {
   FACTORY_WALKTHROUGH_QUEUES,
   FACTORY_WALKTHROUGH_QUEUE_META,
@@ -49,6 +43,7 @@ import { FactoryProjectBrief } from "./FactoryProjectBrief";
 import { FactoryPreparation, boardPreparationItems } from "./FactoryPreparation";
 import type { SubmitPreparation } from "./prepare-for-merge";
 import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
+import { FactoryDeliveryLoopPanel, useFactoryDeliveryLoop, type FactorySurfaceMode } from "./FactoryDeliveryLoopPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryKanbanView } from "./FactoryKanbanView";
@@ -87,6 +82,7 @@ export function FactoryWindow() {
   const [listing, setListing] = useState(true);
   const [titlebarSnapshot, setTitlebarSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [showPolicy, setShowPolicy] = useState(false);
+  const [showDeliveryLoop, setShowDeliveryLoop] = useState(false);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
     view: "factory",
     factory: { mode: "board" },
@@ -245,6 +241,11 @@ export function FactoryWindow() {
               <span aria-hidden="true" className="activity-titlebar__separator">›</span>
               <span className="activity-titlebar__current">Policy &amp; observe</span>
             </>
+          ) : showDeliveryLoop ? (
+            <>
+              <span aria-hidden="true" className="activity-titlebar__separator">›</span>
+              <span className="activity-titlebar__current">Delivery loop</span>
+            </>
           ) : null}
         </div>
         <div className="activity-titlebar__spacer" />
@@ -258,7 +259,10 @@ export function FactoryWindow() {
               className="factory-mode-pill"
               data-mode={mode}
               aria-pressed={showPolicy}
-              onClick={() => setShowPolicy((value) => !value)}
+              onClick={() => {
+                setShowDeliveryLoop(false);
+                setShowPolicy((value) => !value);
+              }}
             >
               <span className="factory-mode-dot" aria-hidden="true" />
               Autopilot · {MODE_LABELS[mode]}
@@ -275,12 +279,21 @@ export function FactoryWindow() {
           read={api.readFactoryProject}
           submit={api.submitThreadReply}
           autopilot={api.factoryAutopilot}
+          deliveryLoop={api.factoryDeliveryLoop}
           openThread={api.openFactoryThread}
           listError={listError}
           adding={adding}
           added={added}
           showPolicy={showPolicy}
-          onTogglePolicy={setShowPolicy}
+          showDeliveryLoop={showDeliveryLoop}
+          onTogglePolicy={(show) => {
+            if (show) setShowDeliveryLoop(false);
+            setShowPolicy(show);
+          }}
+          onToggleDeliveryLoop={(show) => {
+            if (show) setShowPolicy(false);
+            setShowDeliveryLoop(show);
+          }}
           onAutopilotSnapshot={setTitlebarSnapshot}
           onFactoryFocusChange={setFactoryFocus}
           onRegisterCommandRunner={registerBoardCommandRunner}
@@ -375,13 +388,16 @@ function FactoryBoard(props: {
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   submit?: SubmitPreparation;
   autopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
+  deliveryLoop?: (request: FactoryDeliveryLoopCommand) => Promise<FactoryDeliveryLoopSnapshot>;
   openThread: (reference: string) => Promise<void>;
   listError: boolean;
   adding?: AddProjectState;
   /** A project the operator just added, to select once it is listed. */
   added?: string;
   showPolicy: boolean;
+  showDeliveryLoop: boolean;
   onTogglePolicy: (show: boolean) => void;
+  onToggleDeliveryLoop: (show: boolean) => void;
   onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
@@ -431,6 +447,33 @@ function FactoryBoard(props: {
   const matchedAutopilotSnapshot = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
     ? autopilotSnapshot
     : undefined;
+  const deliveryLoopState = useFactoryDeliveryLoop({
+    command: props.deliveryLoop,
+    projectKey,
+    linearTeamKey: matchedAutopilotSnapshot?.policy.intake.linearTeam,
+    refreshNonce: autopilotRefreshNonce,
+  });
+  const linearConnected = Boolean(
+    matchedAutopilotSnapshot?.policy.intake.linearTeam
+    || deliveryLoopState.snapshot?.linearConnected
+    || deliveryLoopState.snapshot?.config.linearTeamKey,
+  );
+  const activeSurface: FactorySurfaceMode = props.showDeliveryLoop
+    ? "delivery_loop"
+    : props.showPolicy
+      ? "policy"
+      : "board";
+  const { onTogglePolicy: togglePolicy, onToggleDeliveryLoop: toggleDeliveryLoop } = props;
+  const selectSurface = useCallback((next: FactorySurfaceMode) => {
+    if (next === "policy") {
+      togglePolicy(true);
+    } else if (next === "delivery_loop") {
+      toggleDeliveryLoop(true);
+    } else {
+      togglePolicy(false);
+      toggleDeliveryLoop(false);
+    }
+  }, [toggleDeliveryLoop, togglePolicy]);
 
   useEffect(() => {
     onAutopilotSnapshot(matchedAutopilotSnapshot);
@@ -644,7 +687,7 @@ function FactoryBoard(props: {
     ? workItem : undefined;
   const trackedDetail = trackedPr && trackedPr.repositoryId === repositoryId
     ? board?.details.get(trackedPr.number) : undefined;
-  const open = Boolean(selected) && !props.showPolicy;
+  const open = Boolean(selected) && !props.showPolicy && !props.showDeliveryLoop;
   const activeWalkthroughRow = walkthroughQueue ? walkthroughPartition.queues[walkthroughQueue][0]?.row : undefined;
   const currentMode = resolveFactoryMode({
     showPolicy: props.showPolicy,
@@ -793,13 +836,20 @@ function FactoryBoard(props: {
           title is for assistive technology only. */}
       <header className="factory-heading">
         <h1 className="factory-sr">
-          {!props.showPolicy && task ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task] : "Factory board"}
+          {props.showDeliveryLoop
+            ? "Delivery loop"
+            : !props.showPolicy && task
+              ? { prepare: "Prepare pull requests", brief: "New project brief", decisions: "Project to-dos" }[task]
+              : "Factory board"}
         </h1>
         <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
           confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
           online={online}
           adding={props.adding}
           observedAt={board?.inventory?.authority.observedAt}
+          showSurfaceSwitch={linearConnected}
+          surface={activeSurface}
+          onSelectSurface={selectSurface}
           onSelect={selectProject}
           onRefresh={() => {
             syncedInventoryAt.current = undefined;
@@ -814,7 +864,29 @@ function FactoryBoard(props: {
       {autopilotNotice ? <p className="factory-banner" role="status">{autopilotNotice}</p> : null}
       {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
-      {props.showPolicy ? (
+      {props.showDeliveryLoop ? (
+        deliveryLoopState.snapshot ? (
+          <FactoryDeliveryLoopPanel
+            projectLabel={project?.label ?? "this project"}
+            snapshot={deliveryLoopState.snapshot}
+            busy={deliveryLoopState.busy}
+            error={deliveryLoopState.error}
+            onCommand={deliveryLoopState.runCommand}
+          />
+        ) : (
+          <section className="factory-policy-panel" aria-label="Delivery loop">
+            <div className="factory-policy-header">
+              <div>
+                <h2>Delivery loop</h2>
+                <p className="factory-context">Loading delivery loop…</p>
+              </div>
+              <button className="button button--secondary" type="button" onClick={() => props.onToggleDeliveryLoop(false)}>
+                Back to board
+              </button>
+            </div>
+          </section>
+        )
+      ) : props.showPolicy ? (
         matchedAutopilotSnapshot ? (
           <FactoryPolicyPanel
             origin={project?.origin}

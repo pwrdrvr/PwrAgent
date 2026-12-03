@@ -1,0 +1,156 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, expect, it } from "vitest";
+import {
+  createEmptyDeliveryLoopAttempts,
+  type FactoryDeliveryLoopIssueInput,
+} from "@pwragent/shared/factory-delivery-loop";
+import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
+import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+});
+
+function makeIssue(overrides: Partial<FactoryDeliveryLoopIssueInput> & { id: string; key: string }): FactoryDeliveryLoopIssueInput {
+  return {
+    title: `Deliver ${overrides.key}`,
+    state: "todo",
+    labels: [],
+    updatedAt: 1_790_000_000_000,
+    blockedBy: [],
+    preflightStatus: "posted",
+    attempts: createEmptyDeliveryLoopAttempts(),
+    ...overrides,
+  };
+}
+
+it("makes zero SQLite commits on dry-run ticks, snapshots, and idle live ticks", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-idle-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+  });
+
+  const projectKey = "directory:/example/aster";
+  // Setup outside measurement: enroll in dry run and seed issues.
+  await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+  const seededIssues: FactoryDeliveryLoopIssueInput[] = [
+    makeIssue({
+      id: "iss-1",
+      key: "AST-237",
+      state: "todo",
+    }),
+    makeIssue({
+      id: "iss-2",
+      key: "AST-236",
+      state: "todo",
+      blockedBy: [{ id: "iss-3", key: "AST-233", state: "pending_ci" }],
+    }),
+    makeIssue({
+      id: "iss-4",
+      key: "AST-225",
+      state: "requires_human",
+    }),
+  ];
+  store.saveIssuesBatch(projectKey, seededIssues);
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 10 repeated dry-run ticks and snapshot reads must produce zero SQLite commits.
+    for (let i = 0; i < 10; i += 1) {
+      const tick = await runtime.evaluateTick({ projectKey, dryRunOverride: true });
+      expect(tick.tick.dryRun).toBe(true);
+      expect(tick.tick.actions).toHaveLength(3);
+      await runtime.command({ action: "snapshot", projectKey });
+    }
+  });
+
+  expect(writes.commits).toBe(0);
+  expect(writes.statements).toBe(0);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-dry-run-idle",
+    note: "Zero SQLite commits across 10 dry-run ticks and snapshot reads on enrolled issues.",
+    writes,
+  });
+});
+
+it("batches live delivery loop tick transitions and skips unchanged config or idle live ticks", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-delivery-loop-live-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryDeliveryLoopStore(db);
+  let clock = 1_790_000_000_000;
+  const runtime = createFactoryDeliveryLoopRuntime({
+    store,
+    leaseHeld: () => true,
+    now: () => ++clock,
+  });
+
+  const projectKey = "directory:/example/aster";
+  const seededIssues: FactoryDeliveryLoopIssueInput[] = [
+    makeIssue({ id: "iss-1", key: "AST-237", state: "todo" }),
+    makeIssue({ id: "iss-2", key: "AST-238", state: "todo" }),
+    makeIssue({ id: "iss-3", key: "AST-241", state: "backlog", preflightStatus: "none" }),
+  ];
+  store.saveIssuesBatch(projectKey, seededIssues);
+
+  const { writes } = await measureSqliteWrites(async () => {
+    // 1. Enroll in dry run (1 commit); duplicate enroll writes nothing (0 commits).
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+    await runtime.command({ action: "enroll", projectKey, linearTeamKey: "AST" });
+
+    // 2. Switch to live mode (1 commit); duplicate live switch writes nothing (0 commits).
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+    await runtime.command({ action: "set_mode", projectKey, mode: "live" });
+
+    // 3. Explicit cap save (1 commit); unchanged cap save writes nothing (0 commits).
+    await runtime.command({ action: "update_caps", projectKey, caps: { ciFix: 4 } });
+    await runtime.command({ action: "update_caps", projectKey, caps: { ciFix: 4 } });
+
+    // 4. Live tick mutating 3 issues batches into 1 transaction (1 commit).
+    const activeTick = await runtime.evaluateTick({ projectKey });
+    expect(activeTick.tick.dryRun).toBe(false);
+    expect(activeTick.tick.actions.filter((a) => a.action.startsWith("dispatch_"))).toHaveLength(3);
+
+    // 5. Follow-up idle live tick on backlog issue (preflightStatus already running) writes nothing (0 commits).
+    const backlogOnly = store.listIssues(projectKey).filter((item) => item.state === "backlog");
+    const idleTick = await runtime.evaluateTick({ projectKey, issues: backlogOnly });
+    expect(idleTick.tick.actions[0]?.action).toBe("wait");
+  });
+
+  expect(writes.commits).toBe(4);
+  expectSqliteWriteBudget({
+    scenario: "factory-delivery-loop-lifecycle",
+    note: "One commit each for enroll, switch to live, cap update, and batched 3-issue live tick; zero commits for duplicate config updates and idle live ticks.",
+    writes,
+  });
+});
