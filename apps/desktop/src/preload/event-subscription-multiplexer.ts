@@ -1,3 +1,5 @@
+import { deliverToAll } from "@pwragent/shared/deliver-to-all";
+
 export type EventSubscription<T> = (
   callback: (event: T) => void,
 ) => () => void;
@@ -13,9 +15,7 @@ export function createEventSubscriptionMultiplexer<T>(
   let unsubscribeFromSource: (() => void) | undefined;
 
   const fanOut = (event: T): void => {
-    for (const consumer of [...consumers]) {
-      consumer.callback(event);
-    }
+    deliverToAll([...consumers], (consumer) => consumer.callback(event));
   };
 
   return (callback) => {

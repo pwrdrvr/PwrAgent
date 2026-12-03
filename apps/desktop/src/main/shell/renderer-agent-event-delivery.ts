@@ -7,7 +7,7 @@ import { StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer
 // window cannot inherit a pending run addressed to another WebContents.
 const streams = new Map<WebContents, StreamingDeltaCoalescer>();
 
-export function deliverRendererAgentEvent(contents: WebContents, event: AgentEvent, subscribed: boolean): void {
+export function deliverRendererAgentEvent(contents: WebContents, event: AgentEvent, subscribed: boolean, ownerFlushed = false): void {
   let stream = streams.get(contents);
   if (!stream) {
     if (!subscribed) return;
@@ -16,7 +16,7 @@ export function deliverRendererAgentEvent(contents: WebContents, event: AgentEve
     });
     streams.set(contents, stream);
   }
-  stream.push(event, subscribed);
+  stream.push(event, subscribed, ownerFlushed);
 }
 
 export function flushRendererAgentEvents(contents: WebContents): void {

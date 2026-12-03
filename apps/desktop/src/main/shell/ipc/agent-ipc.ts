@@ -433,7 +433,7 @@ function remotePrStatusEventIsSupersededLocally(event: AgentEvent): boolean {
   return getDesktopBackendRegistry().isPullRequestLocallyMonitored(prKey);
 }
 
-export function broadcastAgentEvent(event: AgentEvent): void {
+export function broadcastAgentEvent(event: AgentEvent, ownerFlushed = false): void {
   const federationRuntime = getDesktopFederationRuntime();
   const hydratedEvent = federationRuntime.hydrateLiveThreadMessageOrigin(event);
   const eventSummary = summarizeAgentEvent(hydratedEvent);
@@ -471,7 +471,7 @@ export function broadcastAgentEvent(event: AgentEvent): void {
       subscribed = hydratedEvent.notification.method === "federation/shutdown/changed"
         || hydratedEvent.notification.method === "federation/health/changed";
     }
-    deliverRendererAgentEvent(webContents, rendererEvent, subscribed);
+    deliverRendererAgentEvent(webContents, rendererEvent, subscribed, ownerFlushed);
   }
 }
 

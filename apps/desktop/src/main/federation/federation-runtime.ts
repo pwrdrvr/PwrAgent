@@ -1,5 +1,5 @@
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
-import { StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
+import { isStreamingDeltaMethod, StreamingDeltaCoalescer } from "../app-server/streaming-delta-coalescer";
 import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
 import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
@@ -15,7 +15,7 @@ import {
 } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
-import { applicationHost as app, getOwnerHostServices } from "../owner-host";
+import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
 import {
@@ -1826,7 +1826,7 @@ export class DesktopFederationRuntime {
       unavailableReason?: string;
     }
   >();
-  private publishAgentEvent?: (event: AgentEvent) => void;
+  private publishAgentEvent?: RendererEventSink["agentEvent"];
   private publishEnvironmentSetupProgress?: (
     event: CodexEnvironmentSetupProgressEvent,
   ) => void;
@@ -1885,6 +1885,7 @@ export class DesktopFederationRuntime {
     string,
     RelayedEventSubscription
   >();
+  private incomingTranscriptDemand?: FederationThreadSelection;
   private readonly localEventStream = new StreamingDeltaCoalescer((event) => this.broadcastLocalBackendEvent(event));
   private unsubscribeLocalBackendEvents?: () => void;
   private restartPromise: Promise<void> | undefined;
@@ -1930,7 +1931,7 @@ export class DesktopFederationRuntime {
   private readonly activityLedger = new FederationActivityLedger();
   private gatewayListenerError?: string;
 
-  setAgentEventPublisher(publisher: (event: AgentEvent) => void): void {
+  setAgentEventPublisher(publisher: RendererEventSink["agentEvent"]): void {
     this.publishAgentEvent = publisher;
   }
 
@@ -2359,6 +2360,7 @@ export class DesktopFederationRuntime {
     invalidatePeerActiveDependencies(this);
     this.publishedPeerStatuses.clear();
     this.incomingEventSubscriptions.clear();
+    this.incomingTranscriptDemand = undefined;
     this.syncDirectorySetWatchers();
     this.sentNavigationSubscriptions.clear();
     // Desired subscriptions outlive a restart and are re-sent; so do watches.
@@ -7591,6 +7593,7 @@ export class DesktopFederationRuntime {
     } else {
       this.incomingEventSubscriptions.delete(subscriberInstanceId);
     }
+    this.updateIncomingTranscriptDemand();
     const stream = this.incomingEventSubscriptions.get(subscriberInstanceId)?.stream;
     if (stream && eventStream) {
       // A different transcript interest starts a fresh epoch. Name the last
@@ -7698,6 +7701,7 @@ export class DesktopFederationRuntime {
         this.incomingEventSubscriptions.delete(subscriberInstanceId);
       }
     }
+    this.updateIncomingTranscriptDemand();
     this.syncDirectorySetWatchers();
     for (const [key, subscription] of this.relayedEventSubscriptions) {
       if (subscription.subscriberInstanceId === peerId) {
@@ -7845,7 +7849,10 @@ export class DesktopFederationRuntime {
   }
 
   private forwardLocalBackendEvent(event: AgentEvent): void {
-    if (this.router && this.incomingEventSubscriptions.size) this.localEventStream.push(event);
+    if (!this.router || !this.incomingEventSubscriptions.size) return;
+    if (isStreamingDeltaMethod(event.notification.method) && (!this.incomingTranscriptDemand
+      || !eventMatchesThreadSelection(event, "transcript", this.incomingTranscriptDemand))) return;
+    this.localEventStream.push(event);
   }
 
   private broadcastLocalBackendEvent(event: AgentEvent): void {
@@ -7912,7 +7919,7 @@ export class DesktopFederationRuntime {
         id,
         kind: "notification",
         method: FEDERATION_BACKEND_EVENT_METHOD,
-        params: payload,
+        params: isStreamingDeltaMethod(event.notification.method) ? { ...payload, ownerFlushed: true } : payload,
         protocolVersion: FEDERATION_PROTOCOL_VERSION,
         sourceInstanceId: owner,
         targetInstanceId: subscriberInstanceId,
@@ -7923,6 +7930,22 @@ export class DesktopFederationRuntime {
       // Connection teardown clears the subscription. A route that vanished
       // between iteration and send simply misses this live notification.
     }
+  }
+
+  // Build the union on subscription changes. The streaming path looks up one
+  // thread in the same indexed selection used by the per-peer delivery filter.
+  private updateIncomingTranscriptDemand(): void {
+    const threads: Extract<FederationThreadSelection, { kind: "threads" }>["threads"] = [];
+    for (const subscription of this.incomingEventSubscriptions.values()) {
+      if (!subscription.eventClasses.has("transcript")) continue;
+      const selection = selectionForEventClass(subscription, "transcript");
+      if (selection.kind === "all") {
+        this.incomingTranscriptDemand = selection;
+        return;
+      }
+      for (const thread of selection.threads) threads.push(thread);
+    }
+    this.incomingTranscriptDemand = threads.length ? { kind: "threads", threads } : undefined;
   }
 
   /** Viewers watching this owner's directory set keep its announcer running. */
@@ -8071,11 +8094,12 @@ export class DesktopFederationRuntime {
           && event.notification.params.navigationChanged === false))) {
       this.remoteThreadSummaryCache?.invalidate(sourceInstanceId, event);
     }
-    deliverFileChangeDeltaParts(event, (part) => this.publishReceivedBackendEvent(part));
+    const ownerFlushed = notification.params.ownerFlushed === true && isStreamingDeltaMethod(event.notification.method);
+    this.publishReceivedBackendEvent(event, ownerFlushed);
     return true;
   }
 
-  private publishReceivedBackendEvent(event: AgentEvent): void {
+  private publishReceivedBackendEvent(event: AgentEvent, ownerFlushed = false): void {
     if (event.federationTarget?.scope === "remote"
       && (event.notification.method === "thread/dependencies/updated"
         || (event.notification.method === "navigation/invalidated"
@@ -8083,8 +8107,10 @@ export class DesktopFederationRuntime {
         || event.notification.method === "federation/eventStream/changed")) {
       invalidatePeerActiveDependencies(this, event.federationTarget.instanceId);
     }
-    this.publishAgentEvent?.(event);
-    this.notifyRemoteBackendEventListeners(event);
+    this.publishAgentEvent?.(event, ownerFlushed);
+    if (this.remoteBackendEventListeners.size) {
+      deliverFileChangeDeltaParts(event, (part) => this.notifyRemoteBackendEventListeners(part));
+    }
   }
 
   private notifyRemoteBackendEventListeners(event: AgentEvent): void {

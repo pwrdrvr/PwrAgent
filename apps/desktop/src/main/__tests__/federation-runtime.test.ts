@@ -85,7 +85,7 @@ vi.mock("../acp/acp-instance-discovery", async (importOriginal) => ({
 }));
 
 type RuntimeHarness = {
-  localEventStream: { flush: () => void };
+  localEventStream: { flush: () => void; push(event: AgentEvent): void };
   removeEventSubscriptionsForPeer: (peerId: string) => void;
   router?: FederationRouter;
   receiveEnvelope: (
@@ -312,6 +312,40 @@ function applyEventSubscription(params: {
 }
 
 describe("DesktopFederationRuntime", () => {
+  it("admits streaming work only while a subscriber selects the emitting thread", () => {
+    const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
+    owner.localInstanceId = "owner";
+    owner.router = new FederationRouter({ localInstanceId: "owner" });
+    const subscribe = (peer: string, classes: FederationEventClass[], id?: string) => {
+      owner.router!.registerConnection(createConnection({ peerId: peer,
+        capabilities: ["event_subscriptions", "thread_navigation", "thread_detail"] }));
+      applyEventSubscription({ runtime: owner, sourceInstanceId: "owner", subscriberInstanceId: peer, eventClasses: classes,
+        threadSelection: id ? { kind: "threads", threads: [{ backend: "codex", threadId: id }] } : { kind: "all" } });
+    };
+    const emit = (id: string) => owner.forwardLocalBackendEvent({ backend: "codex", notification: {
+      method: "item/agentMessage/delta", params: { threadId: id, itemId: "item", delta: "x" },
+    } });
+    subscribe("nav", ["navigation"]);
+    const push = vi.spyOn(owner.localEventStream, "push");
+    try {
+      for (let n = 0; n < 1024; n++) emit("quiet");
+      expect(push).not.toHaveBeenCalled();
+      subscribe("detail", ["transcript"], "A");
+      subscribe("second", ["transcript"], "B");
+      emit("A"); emit("B"); emit("quiet");
+      expect(push).toHaveBeenCalledTimes(2);
+      subscribe("detail", ["navigation"]);
+      owner.removeEventSubscriptionsForPeer("second");
+      emit("A"); emit("B");
+      expect(push).toHaveBeenCalledTimes(2);
+      subscribe("all", ["transcript"]);
+      emit("quiet");
+      expect(push).toHaveBeenCalledTimes(3);
+    } finally {
+      owner.localEventStream.flush();
+    }
+  });
+
   it("batches IPC and Federation output without SQLite writes and drains the old subscription before its replacement", async () => {
     const owner = new DesktopFederationRuntime() as unknown as RuntimeHarness;
     owner.localInstanceId = "owner";

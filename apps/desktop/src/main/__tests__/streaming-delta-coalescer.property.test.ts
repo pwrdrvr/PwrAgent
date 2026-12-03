@@ -191,3 +191,26 @@ it("drains a replacement item when its subscriber disconnects during delivery of
   subject.flush();
   expect(frames).toEqual([delta(methods[0], "old", 1)]);
 });
+
+it("keeps other owners' bursts pending across visible and filtered owner-wide barriers", () => {
+  fc.assert(fc.property(fc.array(fc.boolean(), { minLength: 1, maxLength: 32, size: "max" }), (visibility) => {
+    const time = clock();
+    const frames: AgentEvent[] = [];
+    const subject = new StreamingDeltaCoalescer((frame) => frames.push(frame), time.schedule);
+    const a = { scope: "remote", instanceId: "a" } as const;
+    const b = { scope: "remote", instanceId: "b" } as const;
+    for (const subscribed of visibility) {
+      for (const owner of [undefined, a, b]) subject.push({ ...delta(methods[0], "x"), federationTarget: owner });
+      subject.push({ backend: "codex", federationTarget: a,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/started" } } }, subscribed);
+      expect(frames.every((frame) => frame.federationTarget === a)).toBe(true);
+      expect(time.timers.size).toBe(2);
+    }
+    subject.push({ backend: "codex", notification: { method: "federation/shutdown/changed", params: { notices: [] } } });
+    expect(time.timers.size).toBe(0);
+    for (const owner of [undefined, b]) {
+      expect(frames.filter((frame) => frame.notification.method === methods[0] && frame.federationTarget === owner))
+        .toEqual([{ ...delta(methods[0], "x".repeat(visibility.length)), federationTarget: owner }]);
+    }
+  }));
+});

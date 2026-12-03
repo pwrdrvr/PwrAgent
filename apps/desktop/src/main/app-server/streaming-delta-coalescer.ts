@@ -13,6 +13,10 @@ const deltaFields = new Set([
   "threadId", "turnId", "itemId", "item", "delta", "phase", "stream", "bytes", "contentIndex", "summaryIndex",
 ]);
 
+export function isStreamingDeltaMethod(method: string): boolean {
+  return methods.has(method);
+}
+
 type Pending = {
   event: AgentEvent;
   identity: string;
@@ -30,7 +34,7 @@ function schedule(flush: () => void, ms: number): () => void {
 type Delta = { identity: string; text: string; bytes?: number };
 
 function readDelta(event: AgentEvent, params: Record<string, unknown>): Delta | undefined {
-  if (!methods.has(event.notification.method) || typeof params.delta !== "string"
+  if (!isStreamingDeltaMethod(event.notification.method) || typeof params.delta !== "string"
     || !params.delta.length || params.delta.length > MAX_CHARS
     || Object.keys(params).some((key) => !deltaFields.has(key))
     || Object.keys(event).some((key) => key !== "notification" && key !== "backend" && key !== "federationTarget")) return;
@@ -52,7 +56,7 @@ function readDelta(event: AgentEvent, params: Record<string, unknown>): Delta | 
 /** One contiguous run per owner/backend/thread. The first chunk starts the
  * deadline; subsequent chunks never postpone it. All effects are injected. */
 export class StreamingDeltaCoalescer {
-  private readonly pending = new Map<string, Pending>();
+  private readonly owners = new Map<string | undefined, Map<string, Pending>>();
 
   constructor(
     private readonly emit: (event: AgentEvent) => void,
@@ -61,21 +65,28 @@ export class StreamingDeltaCoalescer {
 
   // An invisible event can still end a visible run (e.g. a transcript-only
   // subscriber receiving output on both sides of an approval).
-  push(event: AgentEvent, subscribed = true): void {
-    if (!subscribed && !this.pending.size) return;
+  push(event: AgentEvent, subscribed = true, ownerFlushed = false): void {
+    const owner = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined;
+    let pending = this.owners.get(owner);
+    if (!subscribed && !this.owners.size) return;
     const params = event.notification.params as Record<string, unknown> | undefined;
     if (!params || typeof params.threadId !== "string" || Array.isArray(params.threadIds) || event.errorNoticeContext) {
-      // Owner-wide, batched and nested-identity barriers may concern any run.
-      this.flush();
+      // Only the local process's shutdown and health notices span owners.
+      if (owner === undefined && (event.notification.method === "federation/shutdown/changed"
+        || event.notification.method === "federation/health/changed")) {
+        this.flush();
+      } else if (pending) {
+        this.flushOwner(owner, pending);
+      }
       if (subscribed) this.emit(event);
       return;
     }
-    const key = JSON.stringify([event.backend, event.federationTarget?.scope ?? "local",
-      event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined, params.threadId]);
-    const delta = subscribed ? readDelta(event, params) : undefined;
-    const previous = this.pending.get(key);
+    if (!subscribed && !pending) return;
+    const key = JSON.stringify([event.backend, params.threadId]);
+    const delta = subscribed && !ownerFlushed ? readDelta(event, params) : undefined;
+    const previous = pending?.get(key);
     if (!delta) {
-      if (previous) this.finish(key, previous);
+      if (previous) this.finish(owner, key, previous);
       if (subscribed) this.emit(event);
       return;
     }
@@ -95,26 +106,39 @@ export class StreamingDeltaCoalescer {
       chars: text.length,
       bytes,
       cancel: this.scheduleFlush(() => {
-        if (this.pending.get(key) === run) this.finish(key, run);
+        if (this.owners.get(owner)?.get(key) === run) this.finish(owner, key, run);
       }, WINDOW_MS),
     };
-    this.pending.set(key, run);
+    if (!pending) {
+      pending = new Map();
+      this.owners.set(owner, pending);
+    }
+    pending.set(key, run);
     // Delivery can synchronously close the subscriber. Install the new timer
     // first so teardown also sees the chunk that ended the preceding run.
     if (previous) this.emitRun(previous);
   }
 
   flush(): void {
-    for (const [key, run] of this.pending) this.finish(key, run);
+    for (const [owner, pending] of this.owners) this.flushOwner(owner, pending);
   }
 
   clear(): void {
-    for (const run of this.pending.values()) run.cancel();
-    this.pending.clear();
+    for (const pending of this.owners.values()) {
+      for (const run of pending.values()) run.cancel();
+      pending.clear();
+    }
+    this.owners.clear();
   }
 
-  private finish(key: string, run: Pending): void {
-    this.pending.delete(key);
+  private flushOwner(owner: string | undefined, pending: Map<string, Pending>): void {
+    for (const [key, run] of pending) this.finish(owner, key, run);
+  }
+
+  private finish(owner: string | undefined, key: string, run: Pending): void {
+    const pending = this.owners.get(owner)!;
+    pending.delete(key);
+    if (pending.size === 0) this.owners.delete(owner);
     this.emitRun(run);
   }
 
