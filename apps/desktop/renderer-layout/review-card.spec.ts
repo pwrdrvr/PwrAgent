@@ -284,6 +284,39 @@ const shortWindowMultiPrBatchScenario: ReviewCardScenario = {
   autoFixSupported: true,
 };
 
+/**
+ * Seed 2103762317, shrunk: at the 280px floor a 7-digit number with a
+ * repo prefix and merge-queue badge clipped to `#12345` because the
+ * `opened Nov 26` age column kept its one-line width ahead of the chip.
+ */
+const ultraNarrowSevenDigitQueuedPrScenario: ReviewCardScenario = {
+  paneWidth: 280,
+  paneHeight: 900,
+  withContextRail: false,
+  theme: "light",
+  threadBackend: "acp:antigravity",
+  projectCount: 2,
+  longPaths: true,
+  prs: [
+    {
+      number: 123456,
+      title: longPrTitle,
+      org: "very-long-organization-name",
+      repo: "PwrGit",
+      headRefName: "feat/targeted-bulk-sync-fetch",
+      baseRefName: "release/v2026-long-base-branch",
+      lifecycleState: "open",
+      state: "failing",
+      mergeQueue: true,
+    },
+  ],
+  selectTarget: "pullRequest",
+  selectPrCount: 1,
+  divergedBranch: true,
+  autoFixSupported: false,
+  explicitRunModeSupported: true,
+};
+
 let pageErrors: string[] = [];
 
 async function expectUnclippedMenu(
@@ -395,6 +428,11 @@ test("keeps PR titles readable next to long repo-prefixed queued chips", async (
 
 test("fits to-do origin and Claude effort levels at the 280px narrow floor", async ({ page }) => {
   const result = await runScenario(page, ultraNarrowClaudeEffortScenario);
+  expect(result.findings).toEqual([]);
+});
+
+test("keeps a 7-digit queued PR number whole beside its age at the 280px floor", async ({ page }) => {
+  const result = await runScenario(page, ultraNarrowSevenDigitQueuedPrScenario);
   expect(result.findings).toEqual([]);
 });
 

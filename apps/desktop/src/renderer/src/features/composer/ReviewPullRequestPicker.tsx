@@ -124,6 +124,8 @@ function ReviewPullRequestRow(props: {
   const statusId = useId();
   const title = pr.title ?? "Untitled pull request";
   const stackTime = prStackTimeLabel(pr);
+  // A narrow row wraps the age after its verb, never inside the date.
+  const stackTimeBreak = stackTime?.indexOf(" ") ?? -1;
   return (
     <div className={`review-pr-picker__row${props.checked ? " is-checked" : ""}`}>
       <input
@@ -157,7 +159,14 @@ function ReviewPullRequestRow(props: {
       </label>
       {stackTime ? (
         <label htmlFor={inputId} className="review-pr-picker__age">
-          {stackTime}
+          {stackTimeBreak > 0 ? (
+            <>
+              {stackTime.slice(0, stackTimeBreak)}{" "}
+              <span className="review-pr-picker__age-when">
+                {stackTime.slice(stackTimeBreak + 1)}
+              </span>
+            </>
+          ) : stackTime}
         </label>
       ) : null}
     </div>
