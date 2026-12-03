@@ -35,7 +35,7 @@ export interface RendererEventTarget {
 export interface RendererEventSink {
   /** Preserve subscriber order and synchronous delivery, including thrown errors. */
   subscribers(channel: string): RendererEventTarget[];
-  agentEvent(event: AgentEvent): void;
+  agentEvent(event: AgentEvent, ownerFlushed?: boolean): void;
   environmentSetupProgress(event: CodexEnvironmentSetupProgressEvent): void;
   inboundPreview(message: InboundPreviewMessage): void;
   managedRuntimeProgress(event: ManagedRuntimeProgress): void;

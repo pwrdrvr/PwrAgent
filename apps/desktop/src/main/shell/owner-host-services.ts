@@ -54,7 +54,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       trashItem: (path) => shell.trashItem(path),
     },
     images: { createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer) },
-    renderer: { subscribers: subscribersForChannel, agentEvent: (event) => broadcastAgentEvent(event), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
+    renderer: { subscribers: subscribersForChannel, agentEvent: (...args) => broadcastAgentEvent(...args), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
     threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
     notifications: {

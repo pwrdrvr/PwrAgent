@@ -347,13 +347,27 @@ for (const theme of themes) {
       await expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
       await expect(queue.getByRole("region", { name: "Snoozed / Intake", exact: true }).locator('[data-pr-number="409"]')).toBeVisible();
 
-      // Open PR #407 in the Decision Drawer, verify linked thread section, then close with Escape.
+      // Open PR #407 in the Decision Drawer, verify tabbed IA, 0px tab-strip shift, and close button / Escape.
       const readyCard = queue.locator('[data-pr-number="407"]');
       await readyCard.click();
       const drawer = factory.getByRole("complementary");
       await expect(drawer.getByRole("heading", { name: "Add live Kanban column view to Factory window", exact: true })).toBeFocused();
+      await expect(drawer.getByRole("button", { name: "Open thread", exact: true })).toHaveCount(1);
+      const tablist = drawer.getByRole("tablist", { name: "Decision detail", exact: true });
+      const initialTabTop = await tablist.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+      const overviewTab = drawer.getByRole("tab", { name: "Overview", exact: true });
+      const evidenceTab = drawer.getByRole("tab", { name: /^Evidence & CI/ });
+      const timelineTab = drawer.getByRole("tab", { name: /^Timeline & Threads/ });
+      await overviewTab.focus();
+      await factory.keyboard.press("ArrowRight");
+      await expect(evidenceTab).toHaveAttribute("aria-selected", "true");
+      expect(await tablist.evaluate((el) => Math.round(el.getBoundingClientRect().top))).toBe(initialTabTop);
+      await factory.keyboard.press("ArrowRight");
+      await expect(timelineTab).toHaveAttribute("aria-selected", "true");
+      expect(await tablist.evaluate((el) => Math.round(el.getBoundingClientRect().top))).toBe(initialTabTop);
       await expect(drawer.getByRole("region", { name: "Linked PwrAgent threads", exact: true })).toBeVisible();
-      await factory.keyboard.press("Escape");
+      await expect(drawer.getByText("owner · opened above", { exact: true })).toBeVisible();
+      await drawer.getByRole("button", { name: "Close and return to the board", exact: true }).click();
       await expect(readyCard).toBeFocused();
 
       // Switch to List view (for before/after parity) and back to Kanban.

@@ -2330,7 +2330,7 @@ export function wireOwnerRendererEvents(): void {
   const registry = getDesktopBackendRegistry();
   const host = getOwnerHostServices();
   unsubscribeRegistryEvents?.();
-  getDesktopFederationRuntime().setAgentEventPublisher((event) => host.renderer.agentEvent(event));
+  getDesktopFederationRuntime().setAgentEventPublisher((...args) => host.renderer.agentEvent(...args));
   getDesktopFederationRuntime().setEnvironmentSetupProgressPublisher(
     (event) => host.renderer.environmentSetupProgress(event),
   );
