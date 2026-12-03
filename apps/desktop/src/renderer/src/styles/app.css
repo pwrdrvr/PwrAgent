@@ -50719,9 +50719,15 @@ button.details-row {
    lies past it.
 
    The band is a scroll-state container and its own ::before / ::after are
-   the fades: sticky to the scrollport edges, zero net height (each pulls
-   back its own height plus the band's gap), and shown by a scroll-state
-   query. The query is re-evaluated on every layout, so a band that drains
+   the fades: sticky to the scrollport edges, shown by a scroll-state query,
+   and boxes of zero height (each margin pulls back only the band's gap).
+   Each paints its 24px gradient outside that box with `border-image-outset`,
+   which is ink overflow and never scrollable. A fade that was a 24px box
+   reached past a band holding one 17px line, such as a dictation message,
+   so the band scrolled by 4px, its bottom fade came on, and the line was
+   cut. `renderer-layout/composer-band.spec.ts` checks this in real layout.
+
+   The query is re-evaluated on every layout, so a band that drains
    below its cap while scrolled to the end drops the fade with it. A
    scroll-driven `animation-timeline: scroll(self)` mask was tried first and
    does not: Chromium holds the last value of a timeline that goes inactive,
@@ -50746,7 +50752,9 @@ button.details-row {
   position: sticky;
   z-index: 2;
   flex-shrink: 0;
-  height: 24px;
+  height: 0;
+  border-image-slice: 0 fill;
+  border-image-width: 0;
   pointer-events: none;
   opacity: 0;
   transition: opacity 140ms ease;
@@ -50755,23 +50763,25 @@ button.details-row {
 .composer__band::before,
 .star-map-chat-card__band::before {
   top: 0;
-  margin-bottom: calc(-24px - var(--rail-band-gap));
-  background: linear-gradient(
+  margin-bottom: calc(-1 * var(--rail-band-gap));
+  border-image-source: linear-gradient(
     to bottom,
     var(--rail-band-fade-color) 0%,
     transparent 100%
   );
+  border-image-outset: 0 0 24px;
 }
 
 .composer__band::after,
 .star-map-chat-card__band::after {
   bottom: 0;
-  margin-top: calc(-24px - var(--rail-band-gap));
-  background: linear-gradient(
+  margin-top: calc(-1 * var(--rail-band-gap));
+  border-image-source: linear-gradient(
     to top,
     var(--rail-band-fade-color) 0%,
     transparent 100%
   );
+  border-image-outset: 24px 0 0;
 }
 
 @container scroll-state(scrollable: top) {
