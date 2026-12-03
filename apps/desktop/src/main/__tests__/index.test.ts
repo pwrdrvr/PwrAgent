@@ -2690,15 +2690,21 @@ describe("bootstrapApp", async () => {
     // The renderer's initial navigation snapshot is pull-based. A later
     // owner event must still cross the subscription gate into this window.
     broadcastAgentEvent(liveEvent);
+    const { flushRendererAgentEvents } = await import("../shell/renderer-agent-event-delivery");
+    flushRendererAgentEvents(remoteWindow.webContents as never);
 
     expect(remoteWindowSend).toHaveBeenCalledWith(
       AGENT_EVENT_CHANNEL,
       liveEvent,
     );
 
+    broadcastAgentEvent(liveEvent);
+    remoteWindowSend.mockClear();
     for (const handler of remoteWindowHandlers.get("closed") ?? []) {
       handler();
     }
+    flushRendererAgentEvents(remoteWindow.webContents as never);
+    expect(remoteWindowSend).not.toHaveBeenCalled();
     expect(clearRendererEventSubscriptionsMock).toHaveBeenCalledWith(
       remoteWindow.webContents.id,
       "remote-window",

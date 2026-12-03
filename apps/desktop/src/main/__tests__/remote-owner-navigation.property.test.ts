@@ -15,6 +15,7 @@ import { attachRemoteThreadsToLocalDirectories } from "../app-server/navigation-
 import { DesktopDirectoryGitStatus } from "../app-server/desktop-directory-git-status";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { deliverRendererAgentEvent, forgetRendererAgentEvents } from "../shell/renderer-agent-event-delivery";
 import { FederationRouter } from "../federation/federation-router";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
@@ -73,13 +74,14 @@ function demand(groups: number) {
 type WireEndpoint = {
   localInstanceId: string;
   router: FederationRouter;
+  localEventStream: { flush(): void };
   applyEventSubscription(envelope: FederationProtocolEnvelope, source: string): boolean;
   publishRemoteBackendEvent(envelope: FederationProtocolEnvelope, source: string): boolean;
   forwardLocalBackendEvent(event: AgentEvent): void;
   remoteThreadSummaryCache: { invalidate: ReturnType<typeof vi.fn> };
 };
 
-function connect(publish: (event: AgentEvent) => void, cache?: RemoteThreadSummaryCache) {
+function connect(publish: (event: AgentEvent, ownerFlushed?: boolean) => void, cache?: RemoteThreadSummaryCache) {
   const makeRuntime = (id: string) => {
     const runtime = new DesktopFederationRuntime();
     const wire = runtime as unknown as WireEndpoint;
@@ -103,6 +105,8 @@ function connect(publish: (event: AgentEvent) => void, cache?: RemoteThreadSumma
   viewer.runtime.setEventSubscriptions("navigation", [{ sourceInstanceId: target.instanceId,
     eventClasses: ["navigation"], threadSelection: { kind: "all" } }]);
   return {
+    flush: () => owner.wire.localEventStream.flush(),
+    listen: (callback: (event: AgentEvent) => void) => viewer.runtime.onRemoteBackendEvent(callback),
     emit: (event: AgentEvent) => owner.wire.forwardLocalBackendEvent(event),
     dropNext: () => { dropNext = true; },
     invalidateSummary,
@@ -434,6 +438,56 @@ it("keeps a large owner row on its original page when the optional proof does no
   expect(page.entries.map(({ row }) => row.id)).toEqual([data.threads[0]!.id]);
 });
 
+it.each([256, 512, 1024])("routes one owner-flushed file frame for %i records and delivers text frames immediately", (records) => {
+  const send = vi.fn();
+  const targetWindow = { send, isDestroyed: () => false } as unknown as Electron.WebContents;
+  const route = vi.fn((event: AgentEvent, ownerFlushed?: boolean) => deliverRendererAgentEvent(targetWindow, event, true, ownerFlushed));
+  const wire = connect(route);
+  wire.select("selected");
+  const listener = vi.fn();
+  const off = wire.listen(listener);
+  try {
+    route.mockClear();
+    send.mockClear();
+    for (let i = 0; i < records; i++) {
+      wire.emit({ backend: "codex", notification: { method: "item/fileChange/outputDelta",
+        params: { threadId: "selected", itemId: "f", delta: "M file" } } });
+    }
+    wire.flush();
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1].notification.params.deltaLengths).toHaveLength(records);
+    expect(listener).toHaveBeenCalledTimes(records);
+    expect(listener.mock.calls[0]?.[0].notification.params).toEqual({ threadId: "selected", itemId: "f", delta: "M file" });
+    for (let i = 0; i < 2; i++) {
+      wire.emit(delta("selected"));
+      wire.flush();
+      expect(send).toHaveBeenCalledTimes(2 + i);
+      expect(send.mock.lastCall?.[1].notification).toEqual(delta("selected").notification);
+    }
+  } finally {
+    off();
+    forgetRendererAgentEvents(targetWindow);
+  }
+});
+
+it("delivers each federated file record to later listeners when an earlier listener throws synchronously", () => {
+  const wire = connect(() => {});
+  wire.select("selected");
+  const offBad = wire.listen(() => { throw new Error("file observer failed"); });
+  const records: string[] = [];
+  const offGood = wire.listen((event) => records.push((event.notification.params as { delta: string }).delta));
+  try {
+    for (const delta of ["first", "second"]) wire.emit({ backend: "codex", notification: {
+      method: "item/fileChange/outputDelta", params: { threadId: "selected", itemId: "file", delta },
+    } });
+    wire.flush();
+    expect(records).toEqual(["first", "second"]);
+  } finally {
+    offGood();
+    offBad();
+  }
+});
+
 it("delivers transcript acknowledgements without reopening a continuous navigation subscription", () => {
   fc.assert(fc.property(fc.array(fc.boolean(), { minLength: 1, maxLength: 15 }), (dropBeforeSelection) => {
     const events: AgentEvent[] = [];
@@ -452,6 +506,7 @@ it("delivers transcript acknowledgements without reopening a continuous navigati
       expect(navigationQueryEventRequiresRefresh(method, params)).toBe(drop);
       expect(wire.invalidateSummary).toHaveBeenCalledTimes(Number(drop));
       wire.emit(delta(`thread-${selected}`));
+      wire.flush();
       expect(events.at(-1)?.notification).toEqual(delta(`thread-${selected}`).notification);
     }
   }), { numRuns: 25 });
