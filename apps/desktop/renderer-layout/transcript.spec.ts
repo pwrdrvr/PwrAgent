@@ -864,3 +864,31 @@ test("bounds the mounted window across replay sizes and preserves selected text 
     await expect(first).toBeInViewport();
   }
 });
+
+test("restores the same reading row after losing measured heights on remount", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.renderEntries(Array.from({ length: 80 }, (_, i) => ({
+    type: "message", role: "user", id: String(i), text: `Message ${i}\n\n${"more text ".repeat(i % 7 * 20)}`,
+  })), { height: 360 }));
+  const list = page.locator(".transcript-list__items");
+  await list.evaluate(el => {
+    el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    el.scrollTop = el.scrollHeight / 2;
+  });
+  function readingPosition() {
+    return list.evaluate(el => {
+      const top = el.getBoundingClientRect().top + 32;
+      const row = Array.from(el.querySelectorAll<HTMLElement>("[data-entry-id]")).find(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.bottom >= top;
+      });
+      return { id: row?.dataset.entryId, offset: row && Math.round(row.getBoundingClientRect().top - top) };
+    });
+  }
+  await expect.poll(async () => (await readingPosition()).id).toMatch(/^4\d$|^3\d$/);
+  // Settle initial measurements before leaving the thread.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const before = await readingPosition();
+  await page.evaluate(() => window.transcriptLayout.reopen());
+  await expect.poll(readingPosition).toEqual(before);
+});

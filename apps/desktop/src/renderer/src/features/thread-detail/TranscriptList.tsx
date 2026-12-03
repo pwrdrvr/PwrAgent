@@ -89,7 +89,7 @@ import {
 } from "../../lib/sidebar-resize-signal";
 import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
-import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
+import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
@@ -117,12 +117,6 @@ import {
 } from "./transcript-render-items";
 import { readRendererSequence } from "./live-transcript-activity";
 import { usePendingMarkdownPreview } from "./usePendingMarkdownPreview";
-
-type TranscriptViewport = {
-  distanceFromBottom: number;
-  isGluedToBottom?: boolean;
-  scrollTop: number;
-};
 
 type TranscriptListProps = {
   prContextThread?: NavigationThreadSummary;
@@ -214,7 +208,7 @@ type TranscriptListProps = {
   messagingBindingTransitions?: ThreadMessagingBindingTransition[];
   questionnaireActivities?: ThreadQuestionnaireActivity[];
   turnFailures?: ThreadTurnFailure[];
-  restoredViewport?: TranscriptViewport;
+  restoredViewport?: ThreadViewportState;
   reglueRequestKey?: number;
   threadId?: string;
   threadLinkSource?: ThreadLinkSource;
@@ -231,7 +225,7 @@ type TranscriptListProps = {
   sentAsyncQuestionAnswers?: ReadonlyMap<string, string>;
   onAsyncQuestionsDismissedChange?: (messageId: string, dismissed: boolean) => void;
   onExpandedWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
-  onViewportChange?: (viewport?: TranscriptViewport) => void;
+  onViewportChange?: (viewport?: ThreadViewportState) => void;
   onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<void>;
   onPendingMcpInteractionChange?: (state: PendingMcpInteractionState) => void;
   onSubmitPendingMcpInteraction?: (
@@ -482,7 +476,7 @@ export function TranscriptList(props: TranscriptListProps) {
   const [readingAnchor] = useState(createTranscriptReadingAnchor);
   const bottomFollowFrameRef = useRef<number | undefined>(undefined);
   const snapshotRef = useRef<ScrollSnapshot | undefined>(undefined);
-  const savedViewportsRef = useRef(new Map<string, TranscriptViewport>());
+  const savedViewportsRef = useRef(new Map<string, ThreadViewportState>());
   // A remount can restore a reading position after an earlier send. Only a
   // request issued while this transcript is mounted should override it.
   const appliedReglueRequestKeyRef = useRef(props.reglueRequestKey);
@@ -958,13 +952,18 @@ export function TranscriptList(props: TranscriptListProps) {
     [expandedCommentaryGroupIds, controlledExpandedActivityIds, stableDirectoryPaths, skills]);
   const rows = useMemo(() => {
     const occurrences = new Map<string | number, number>();
+    const groupOccurrences = new Map<string, number>();
     return transcriptRenderItems.map(item => {
       const key = item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);
+      const groupOccurrence = item.type === "workPhaseGroup" ? groupOccurrences.get(item.id) ?? 0 : 0;
+      if (item.type === "workPhaseGroup") groupOccurrences.set(item.id, groupOccurrence + 1);
       const turn = item.type === "workPhaseGroup" ? item.entries[0]?.turn : item.entry.turn;
       return {
         id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
+        key: item.type === "entry" ? JSON.stringify(["entry", item.entry.id, occurrence])
+          : JSON.stringify(["group", item.id, groupOccurrence]),
         presentation,
         searchIdentity: item.type === "entry" ? item.entry : item.entries,
         entryId: item.type === "entry" ? item.entry.id : undefined,
@@ -1212,6 +1211,7 @@ export function TranscriptList(props: TranscriptListProps) {
     setIsAtTop(Boolean(snapshot && snapshot.scrollTop <= 0));
     if (snapshot?.threadId) {
       savedViewportsRef.current.set(snapshot.threadId, {
+        row: isGluedToBottomRef.current ? undefined : transcriptWindowIn(scrollContainerRef.current)?.capture(),
         distanceFromBottom: snapshot.distanceFromBottom,
         isGluedToBottom: isGluedToBottomRef.current,
         scrollTop: snapshot.scrollTop,
@@ -1221,11 +1221,14 @@ export function TranscriptList(props: TranscriptListProps) {
 
   const onWindowCommit = useCallback(() => {
     const container = scrollContainerRef.current;
-    if (!container || isGluedToBottomRef.current || isSidebarResizing()) return;
-    if (!readingAnchor.restore(container)) {
-      readingAnchor.capture(container, committedReadingRowIds.current, true);
-    }
-  }, [readingAnchor]);
+    if (!container || isGluedToBottomRef.current || isSidebarResizing()
+      || !snapshotRef.current || snapshotRef.current.threadId !== props.threadId) return;
+    if (!readingAnchor.restore(container)) readingAnchor.capture(container, committedReadingRowIds.current, true);
+    // The native scroll event can precede the window commit. Save its newly
+    // mounted anchor without replacing the parent's pre-prepend snapshot.
+    const saved = props.threadId && savedViewportsRef.current.get(props.threadId);
+    if (saved) saved.row = transcriptWindowIn(container)?.capture();
+  }, [props.threadId, readingAnchor]);
 
   const scrollToBottom = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -1290,6 +1293,7 @@ export function TranscriptList(props: TranscriptListProps) {
     const snapshot = snapshotRef.current;
     if (snapshot?.threadId) {
       savedViewportsRef.current.set(snapshot.threadId, {
+        row: transcriptWindowIn(scrollContainerRef.current)?.capture(),
         distanceFromBottom: snapshot.distanceFromBottom,
         isGluedToBottom: false,
         scrollTop: snapshot.scrollTop,
@@ -1431,10 +1435,13 @@ export function TranscriptList(props: TranscriptListProps) {
           scrollToBottom();
         } else {
           isGluedToBottomRef.current = false;
-          container.scrollTop = Math.min(
-            Math.max(0, restoredViewport.scrollTop),
-            Math.max(container.scrollHeight - container.clientHeight, 0)
-          );
+          const restored = restoredViewport.row && transcriptWindowIn(container)?.restore(restoredViewport.row);
+          if (!restored) {
+            container.scrollTop = Math.min(
+              Math.max(0, restoredViewport.scrollTop),
+              Math.max(container.scrollHeight - container.clientHeight, 0),
+            );
+          }
           syncScrollState();
         }
         return;

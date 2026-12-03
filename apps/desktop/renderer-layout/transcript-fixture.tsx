@@ -1,6 +1,7 @@
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadViewportState } from "../src/renderer/src/lib/useThreadSessionState";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
 import { ImageGalleryLayer, openImageGallery } from "../src/renderer/src/features/thread-detail/ImageGalleryLayer";
 import { collectThreadImageGallery } from "../src/renderer/src/features/thread-detail/thread-image-gallery";
@@ -72,13 +73,17 @@ const defaultTranscript = {
   loading: false,
   loadingMore: false,
   runningTurnUsageText: undefined as string | undefined,
-  restoredViewport: undefined as { scrollTop: number; distanceFromBottom: number; isGluedToBottom: boolean } | undefined,
+  restoredViewport: undefined as ThreadViewportState | undefined,
   pendingStatusText: "Working",
   prependAnchorId: "intro",
 };
 let transcript = defaultTranscript;
 let threadId: string | undefined;
 let panelHeight = 240;
+let savedViewport: ThreadViewportState | undefined;
+function saveViewport(viewport?: ThreadViewportState) {
+  savedViewport = viewport;
+}
 
 function draw() {
   flushSync(() => root.render(
@@ -87,6 +92,7 @@ function draw() {
         <TranscriptList
           {...transcript}
           threadId={threadId}
+          onViewportChange={saveViewport}
           parentThreadBackend="codex"
           onOpenImage={(image) => {
             const gallery = collectThreadImageGallery(transcript.entries);
@@ -150,6 +156,11 @@ const transcriptLayout = {
       pendingStatusText: options.pendingStatusText ?? (options.activeTurnId ? "Thinking…" : ""),
       prependAnchorId: entries[0]?.id ?? "start",
     };
+    draw();
+  },
+  reopen() {
+    flushSync(() => root.render(null));
+    transcript = { ...transcript, restoredViewport: savedViewport };
     draw();
   },
   appendReply() {

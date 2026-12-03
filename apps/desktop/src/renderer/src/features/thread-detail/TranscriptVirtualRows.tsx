@@ -9,7 +9,7 @@ import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import { registerTranscriptWindow, type TranscriptWindowRow, type TranscriptWindowSearch } from "./transcript-window-navigation";
 import { TranscriptSearchIndex } from "./TranscriptSearchIndex";
 
-export const TRANSCRIPT_WINDOW_THRESHOLD = 24;
+const TRANSCRIPT_WINDOW_THRESHOLD = 24;
 const ESTIMATED_STRIDE = 88;
 // Matches the flex gap of .transcript-list__content.
 const GAP = 8;
@@ -84,11 +84,28 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
       ? previous : { id, within, height });
     const doc = scroller.ownerDocument;
     const selection = doc.getSelection();
-    const ids = mountedIds.current.filter(id => {
-      const row = doc.getElementById(id);
-      return row && (row.contains(doc.activeElement)
-        || (selection && !selection.isCollapsed && selection.containsNode(row, true)));
-    });
+    const pinned = new Set<string>();
+    const pin = (node: Node | null | undefined) => {
+      const element = node instanceof Element ? node : node?.parentElement;
+      const row = element?.closest(".transcript-list__item[id]");
+      if (row && contentRef.current?.contains(row)) pinned.add(row.id);
+    };
+    pin(doc.activeElement);
+    if (selection && !selection.isCollapsed) {
+      pin(selection.anchorNode);
+      pin(selection.focusNode);
+      // Preserve selected rows across streaming updates. Drag-selection can
+      // cross arbitrarily many windows, so keep at most one extra window of
+      // interior nodes in addition to its two native Range endpoints.
+      const [start, end] = model.index.window(scroller.scrollTop, height);
+      const limit = pinned.size + end - start + 1;
+      for (const id of mountedIds.current) {
+        if (pinned.size >= limit) break;
+        const row = doc.getElementById(id);
+        if (row && selection.containsNode(row, true)) pinned.add(id);
+      }
+    }
+    const ids = [...pinned];
     setPins(previous => previous.length === ids.length && previous.every((id, i) => id === ids[i]) ? previous : ids);
   }, [contentRef, enabled, model, mountedIds, rows]);
 
@@ -112,8 +129,49 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
   useLayoutEffect(() => {
     const content = contentRef.current;
     if (!enabled || !content) return;
-    return registerTranscriptWindow(content, { rows, reveal, search: setSearch });
-  }, [contentRef, enabled, reveal, rows]);
+    const scroller = content.parentElement!;
+    return registerTranscriptWindow(content, {
+      rows, reveal, search: setSearch,
+      capture() {
+        const top = scroller.getBoundingClientRect().top;
+        for (const id of mountedIds.current) {
+          const element = content.ownerDocument.getElementById(id);
+          if (!element) continue;
+          const rect = element.getBoundingClientRect();
+          if (rect.bottom < top + 32) continue;
+          const index = model.positions.get(id);
+          if (index !== undefined && rect.top < top + scroller.clientHeight) {
+            return { key: rows[index]!.key, within: top - rect.top };
+          }
+          break;
+        }
+        return undefined;
+      },
+      restore(position) {
+        const row = rows.find(candidate => candidate.key === position.key);
+        if (!row) return false;
+        reveal(row.id, element => {
+          // A cold window has only estimates. Measure the newly mounted
+          // neighborhood before deriving its next window from the restored
+          // offset, which may be deep inside a tall message.
+          for (const id of mountedIds.current) {
+            const measured = content.ownerDocument.getElementById(id);
+            const index = model.positions.get(id);
+            if (measured && index !== undefined) {
+              const size = measured.getBoundingClientRect().height + GAP;
+              heights.current.set(id, size);
+              model.index.measure(index, size);
+            }
+          }
+          detachTranscriptBottomGlue(element);
+          scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + position.within;
+          onWindowCommit();
+          sync();
+        });
+        return true;
+      },
+    });
+  }, [contentRef, enabled, model, mountedIds, onWindowCommit, reveal, rows, sync]);
 
   useLayoutEffect(() => {
     mountedIds.current = mounted;
@@ -132,7 +190,6 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     const content = contentRef.current;
     const scroller = content?.parentElement;
     if (!enabled || !scroller || !content) return;
-    const onResizeEnd = subscribeSidebarResizing(active => { if (!active) sync(); });
     scroller.addEventListener("scroll", sync, { passive: true });
     content.ownerDocument.addEventListener("selectionchange", sync);
     // Parent layout effects own initial restoration and bottom-follow.
@@ -141,7 +198,6 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
       cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", sync);
       content.ownerDocument.removeEventListener("selectionchange", sync);
-      onResizeEnd();
     };
   }, [contentRef, enabled, sync]);
 
@@ -149,27 +205,43 @@ export function TranscriptVirtualRows({ contentRef, rows, renderRow, mountedIds,
     const content = contentRef.current;
     if (!enabled || !content || typeof ResizeObserver === "undefined") return;
     const scroller = content.parentElement!;
+    const measure = (id: string, height: number) => {
+      const index = model.positions.get(id);
+      const size = height + GAP;
+      if (index === undefined || !model.index.measure(index, size)) return false;
+      heights.current.set(id, size);
+      return true;
+    };
+    const afterMeasurement = (changed: boolean) => {
+      if (changed) remeasure(n => n + 1);
+      if (glued.current) scroller.scrollTop = scroller.scrollHeight;
+      sync();
+    };
     const observer = new ResizeObserver(entries => {
+      if (isSidebarResizing()) return;
       let changed = false;
       for (const entry of entries) {
-        const position = model.positions.get(entry.target.id);
-        if (position === undefined) continue;
-        const size = (entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height) + GAP;
-        if (model.index.measure(position, size)) {
-          heights.current.set(entry.target.id, size);
-          changed = true;
-        }
+        if (entry.target === scroller) continue;
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+        if (measure(entry.target.id, height)) changed = true;
       }
-      if (changed) remeasure(n => n + 1);
-      if (glued.current && !isSidebarResizing()) scroller.scrollTop = scroller.scrollHeight;
-      sync();
+      afterMeasurement(changed);
+    });
+    const unsubscribe = subscribeSidebarResizing(active => {
+      if (active) return;
+      let changed = false;
+      for (const id of mounted) {
+        const row = content.ownerDocument.getElementById(id);
+        if (row && measure(id, row.getBoundingClientRect().height)) changed = true;
+      }
+      afterMeasurement(changed);
     });
     observer.observe(scroller);
     for (const id of mounted) {
       const row = content.ownerDocument.getElementById(id);
       if (row) observer.observe(row);
     }
-    return () => observer.disconnect();
+    return () => { observer.disconnect(); unsubscribe(); };
   }, [contentRef, enabled, glued, model, mounted, sync]);
 
   function spacer(start: number, end: number) {

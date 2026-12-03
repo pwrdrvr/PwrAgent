@@ -1,5 +1,8 @@
+import type { TranscriptRowPosition } from "../../lib/useThreadSessionState";
+
 export type TranscriptWindowRow = {
   id: string;
+  key: string;
   presentation: object;
   searchIdentity: unknown;
   entryId?: string;
@@ -16,6 +19,8 @@ export type TranscriptWindowSearch = {
 export type TranscriptWindowNavigation = {
   rows: readonly TranscriptWindowRow[];
   reveal: (id: string, landed: (row: HTMLElement) => void) => void;
+  capture: () => TranscriptRowPosition | undefined;
+  restore: (position: TranscriptRowPosition) => boolean;
   search: (request?: TranscriptWindowSearch) => void;
 };
 const windows = new WeakMap<Element, TranscriptWindowNavigation>();

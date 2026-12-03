@@ -145,7 +145,7 @@ import type {
   IntegratedTerminalPaneRemote,
   IntegratedTerminalsController,
 } from "../../lib/useIntegratedTerminals";
-import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
+import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
 import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
@@ -1138,11 +1138,7 @@ export type ThreadViewProps = {
     snapshotRef: string,
     worktreePath: string
   ) => Promise<void>;
-  onTranscriptViewportChange?: (viewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  }) => void;
+  onTranscriptViewportChange?: (viewport?: ThreadViewportState) => void;
   onExpandedTranscriptActivityIdsChange?: (activityIds: string[]) => void;
   onExpandedTranscriptWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onRenderedTranscriptEntryLimitChange?: (limit: number) => void;
@@ -1173,11 +1169,7 @@ export type ThreadViewProps = {
     options?: { stickySettingsChanged?: boolean; explicitModelSelection?: boolean; owner?: FederationTarget }
   ) => Promise<void>;
   removeOptimisticMessage: (id: string) => void;
-  transcriptViewport?: {
-    distanceFromBottom: number;
-    isGluedToBottom?: boolean;
-    scrollTop: number;
-  };
+  transcriptViewport?: ThreadViewportState;
 };
 
 type BranchDriftDialogState = {

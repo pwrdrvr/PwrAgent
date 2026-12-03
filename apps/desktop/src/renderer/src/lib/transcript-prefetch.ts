@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useLayoutEffect, useMemo } from "react";
 
 type Read = () => Promise<unknown>;
 
@@ -46,7 +46,7 @@ export function createTranscriptIntent(reads: readonly Read[]) {
 
 export function useTranscriptIntent(reads: readonly Read[]) {
   const intent = useMemo(() => createTranscriptIntent(reads), [reads]);
-  useEffect(() => intent.onBlur, [intent]);
+  useLayoutEffect(() => intent.onBlur, [intent]);
   return intent;
 }
 
