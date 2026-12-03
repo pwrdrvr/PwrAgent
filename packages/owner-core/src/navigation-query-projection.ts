@@ -3049,6 +3049,20 @@ export function projectNavigationQuery(params: {
     const siblingOrder = siblingOrders.get(identity);
     const attentionRank = params.attentionOrder?.members.get(navigationAttentionIdentity(thread))?.rank;
     const placement: NavigationQueryEntry["placement"] = placementParent ? { kind: "child", parent: placementParent } : { kind: "root" };
+    if (placement.kind === "root" && thread.parentThreadId && query.kind === "exact"
+      && query.includeAncestry && directoryParentOf) {
+      const ancestors: NavigationIdentity[] = [];
+      const visited = new Set([thread]);
+      let ancestor = directoryParentOf(thread);
+      while (ancestor && ancestors.length < 32) {
+        const summary = threadsByIdentity.get(identityKey(ancestor));
+        if (!summary || visited.has(summary)) break;
+        ancestors.push(ancestor);
+        visited.add(summary);
+        ancestor = directoryParentOf(summary);
+      }
+      placement.directoryAncestors = ancestors;
+    }
     const entry = old && old.row === row && old.orderKey === orderKey && old.siblingOrder === siblingOrder
       && old.attentionRank === attentionRank && isDeepStrictEqual(old.placement, placement) ? old : {
         row, orderKey,
