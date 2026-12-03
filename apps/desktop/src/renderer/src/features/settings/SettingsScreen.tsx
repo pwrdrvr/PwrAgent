@@ -46,6 +46,7 @@ import {
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
 import { ModelsSettings } from "./ModelsSettings";
 import { API_KEYS_FOCUS, apiKeysNavSummary } from "./ApiKeysSettings";
+import { useLocalDecisionServerListing } from "./DecisionModelSettings";
 import { modelServiceEntries, providerKindLabel } from "./provider-kinds";
 import { ProfilesSettings } from "./ProfilesSettings";
 import { PricingSettings } from "./PricingSettings";
@@ -545,6 +546,8 @@ export function SettingsScreen(props: {
     [],
   );
   const desktopApi = props.desktopApi;
+  // Whether a local decision server answers, for its nav dot.
+  const localDecisionListing = useLocalDecisionServerListing(desktopApi, snapshot);
   // Reads main's cached download state; starts nothing.
   const managedCodexProgress = useManagedRuntimeProgress(desktopApi, "codex");
   const enabledForges = FORGE_KINDS.filter((kind) =>
@@ -625,12 +628,12 @@ export function SettingsScreen(props: {
       // kind headings, so the nav says they exist. Before, they were
       // reachable only from the end of the AI Providers page.
       const services = snapshot
-        ? modelServiceEntries(snapshot).map((entry): SettingsNavChild => ({
+        ? modelServiceEntries(snapshot, localDecisionListing).map((entry): SettingsNavChild => ({
             key: entry.focus,
             label: entry.name,
             sub: entry.focus,
             group: providerKindLabel(entry.kind),
-            dot: entry.nav.dot,
+            ...(entry.nav.dot ? { dot: entry.nav.dot } : {}),
             ...(entry.nav.chip ? { chip: entry.nav.chip } : {}),
           }))
         : [];

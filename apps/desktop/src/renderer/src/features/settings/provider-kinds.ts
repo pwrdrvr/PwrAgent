@@ -2,6 +2,7 @@ import {
   DECISION_PROVIDER_IDS,
   decisionLocalEndpointProblem,
   resolveDecisionModelSettings,
+  type DecisionModelListing,
   type DecisionProviderId,
 } from "@pwragent/shared/decision-models";
 import { type DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
@@ -80,8 +81,9 @@ export type ModelServiceEntry = {
   /** False only when the provider needs an API key and has none. */
   keyReady: boolean;
   /** What a nav row shows without opening the screen. The dot is
-   *  `aria-hidden`, so every state but "ok" also carries a chip word. */
-  nav: { dot: "ok" | "off" | "bad"; chip?: string };
+   *  `aria-hidden`, so every state but "ok" also carries a chip word. No
+   *  dot means not known yet: a local server not asked yet. */
+  nav: { dot?: "ok" | "off" | "bad"; chip?: string };
   decisionProvider?: DecisionProviderId;
 };
 
@@ -98,25 +100,43 @@ function navState(
   return { dot: "ok" };
 }
 
+/**
+ * The local decision model is green only once a server answered at its
+ * address, as a harness is green only once it is installed. Valid settings
+ * say nothing about whether anything is running there.
+ */
+function localServerNav(
+  listing: DecisionModelListing | undefined,
+): ModelServiceEntry["nav"] {
+  if (!listing) return {};
+  if (listing.ok) return { dot: "ok" };
+  return listing.unreachable
+    ? { dot: "off", chip: "offline" }
+    : { dot: "bad", chip: "error" };
+}
+
 /** Every non-harness provider, in display order. The nav and the AI
  *  Providers page both read this list, so one cannot gain a row the other
- *  lacks. */
+ *  lacks. `localDecisionListing` is the local server's latest model-list
+ *  read, undefined until it has been asked. */
 export function modelServiceEntries(
   snapshot: DesktopSettingsSnapshot,
+  localDecisionListing?: DecisionModelListing,
 ): ModelServiceEntry[] {
   const decision = resolveDecisionModelSettings(snapshot.models.decisionModels);
   const localEndpointProblem = decisionLocalEndpointProblem(decision.localEndpoint);
   const decisions = DECISION_PROVIDER_IDS.map((provider): ModelServiceEntry => {
     const keyReady =
       provider === "local" || decisionSecrets(snapshot).jevApiKey.configured;
+    const settingsNav = navState(keyReady, provider === "local" ? localEndpointProblem : undefined);
     return {
       focus: DECISION_PROVIDER_FOCUS[provider],
       name: DECISION_PROVIDER_NAMES[provider],
       kind: DECISION_PROVIDER_KIND[provider],
       keyReady,
-      nav: decision.enabled[provider]
-        ? navState(keyReady, provider === "local" ? localEndpointProblem : undefined)
-        : OFF_NAV,
+      nav: !decision.enabled[provider] ? OFF_NAV
+        : provider === "local" && settingsNav.dot === "ok" ? localServerNav(localDecisionListing)
+          : settingsNav,
       decisionProvider: provider,
     };
   });

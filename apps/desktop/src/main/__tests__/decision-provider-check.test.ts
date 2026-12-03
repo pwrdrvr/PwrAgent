@@ -90,7 +90,8 @@ describe("decision model listing", () => {
       .resolves.toEqual({ ok: false, detail: "TypeSafe rejected the API key." });
     await expect(listDecisionModels("local", { settings: {}, fetch: vi.fn(async () => reply(500)) }))
       .resolves.toEqual({ ok: false, detail: "http://127.0.0.1:8787 returned HTTP 500 for its model list." });
+    // Only silence is unreachable; the nav shows that as offline, not as an error.
     await expect(listDecisionModels("local", { settings: {}, fetch: vi.fn(async () => { throw new TypeError("fetch failed"); }) }))
-      .resolves.toEqual({ ok: false, detail: "Nothing answered at http://127.0.0.1:8787." });
+      .resolves.toEqual({ ok: false, detail: "Nothing answered at http://127.0.0.1:8787.", unreachable: true });
   });
 });
