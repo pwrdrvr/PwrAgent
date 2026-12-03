@@ -11188,6 +11188,8 @@ export class CodexAppServerClient {
 
   async listArchiveCleanupThreadsPage(params: {
     archived: boolean;
+    /** Exact provider cwd for a scoped archived-owner check. */
+    cwd?: string;
     cursor?: string;
     limit: number;
     checkpoint: () => Promise<void>;
@@ -11214,6 +11216,7 @@ export class CodexAppServerClient {
       // an incomplete safety inventory, even if the provider accepts it.
       payloads: [{
         archived: params.archived, cursor: params.cursor, limit: params.limit,
+        ...(params.cwd ? { cwd: params.cwd } : {}),
         // Title/turn updates must not move an existing checkout user across
         // the cursor while the paced safety inventory is being read.
         sortKey: params.sortKey ?? "created_at", sourceKinds: CODEX_WORKTREE_SAFETY_SOURCE_KINDS, useStateDbOnly: true,

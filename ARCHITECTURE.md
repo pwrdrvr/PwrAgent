@@ -456,6 +456,11 @@ discovery for one checkout is shared until a row it covers changes or a row is
 written near it. Otherwise scoped Git observations stay job-local. Broad repair
 discovers candidates across all archived workspaces with one complete,
 uncached read, then processes that candidate list through queued removals.
+The serial empty-container pass retains its fleet index between candidates.
+When admission reuses the index, it rechecks the candidate's archived
+membership. Codex uses one archived page scoped to the provider cwd. If that
+page has more results and does not contain the owner, admission reads the
+complete fleet again. Claude and ACP recheck the owner by identity.
 Adapters without paged archive discovery keep their aggregate read contract.
 The fleet index is the only inventory shared within a batch.
 
@@ -494,7 +499,8 @@ What the reservation serializes, and what it cannot:
   read, and direct filesystem or Git use of the checkout by something that is not a
   thread. The archive service still rechecks Git's lock immediately before
   removal. An unreported provider removal keeps the checkout protected until
-  the next batch reads the fleet.
+  the next batch reads the fleet. The empty-container pass also detects a
+  missing archived owner during its membership check and keeps the container.
 
 Archive snapshot preparation and the final lock recheck resolve only the
 target's Git admin directory. The checkout's `.git` file, the admin entry's
@@ -517,8 +523,9 @@ the original checkout when its directory identity still matches and the
 destination is vacant. Recovery uses each owner's PID and process start
 signature so a reused PID does not keep old entries indefinitely.
 
-A bulk archive beyond the queue's 256 slots waits as an intent and is
-admitted as slots free. Quit checkpoints it.
+A bulk archive or startup checkpoint replay beyond the queue's 256 slots
+waits as intents and refills the queue as slots free. Quit checkpoints waiting
+intents, including recovered claims whose deferred references are still loading.
 Waiting references are indexed by blocker, checkout and supplied path, so a
 release or a freed slot touches only its rows. The checkpoint stores one SQLite
 row per intent and writes only rows that changed. A reference boundary writes

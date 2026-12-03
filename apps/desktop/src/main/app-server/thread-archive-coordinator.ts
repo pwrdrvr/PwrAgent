@@ -23,7 +23,7 @@ import {
 } from "@pwragent/shared/thread-archive-policy";
 import type { CodexBackgroundTerminal } from "@pwragent/shared/contracts/background-terminals";
 import { ArchiveCleanupReadPool } from "./archive-cleanup-read-pool";
-import { ArchiveCleanupQueue, ArchiveCleanupCancelledError, ARCHIVE_CLEANUP_SLICE_SIZE, ARCHIVE_CLEANUP_QUEUE_LIMIT, type ArchiveCleanupContext } from "./archive-cleanup-queue";
+import { ArchiveCleanupQueue, ArchiveCleanupCancelledError, ARCHIVE_CLEANUP_SLICE_SIZE, type ArchiveCleanupContext } from "./archive-cleanup-queue";
 import type { ArchiveCleanupCheckpointStorage, ArchiveCleanupIntent } from "../storage/desktop-runtime-storage";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { randomUUID } from "node:crypto";
@@ -392,17 +392,13 @@ export class ThreadArchiveCoordinator {
   private readonly archiveCleanupQueue = new ArchiveCleanupQueue<ArchiveThreadResponse>(undefined, () => {
     this.drainArchiveCleanupOverflow();
     this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents());
-    // A drained queue ends its batch; the next batch reads the fleet afresh.
-    if (this.isArchiveCleanupIdle()) {
-      this.cleanupInventory.clearBatch();
-      this.purgeArchiveDependencyTrash();
-    }
+    this.finishArchiveCleanupBatchIfIdle();
   }, () => {
     if (this.context.lifecycle.closed) return;
     // The physical queue also paces audits, hourly repair and recovery. Only
     // newly requested archives belong in the archive action progress notice.
     const progress = this.archiveCleanupQueue.progress(true);
-    const overflow = [...this.archiveCleanupOverflow.values()].filter((job) => !job.resuming).length;
+    const overflow = this.archiveCleanupForegroundOverflowCount;
     const params = {
       batchId: `${this.host().runtimeInstanceId}:${progress.batch}`,
       active: progress.active.flatMap(({ key, worktreePath }) => {
@@ -437,10 +433,14 @@ export class ThreadArchiveCoordinator {
     resolve: (response: ArchiveThreadResponse) => void; reject: (error: unknown) => void;
     promise: Promise<ArchiveThreadResponse>;
   }>();
+  private archiveCleanupForegroundOverflowCount = 0;
 
   private readonly archiveRepairOwners = new Map<string, string>();
 
   private readonly archiveCleanupCheckpointStore?: ArchiveCleanupCheckpointStorage;
+
+  /** Claimed intents whose deferred references are still being restored. */
+  private readonly archiveCleanupRecoveryClaims = new Map<string, ArchiveCleanupIntent>();
 
   private readonly archiveWorktreeReferences = new ArchiveWorktreeReferences();
 
@@ -480,7 +480,7 @@ export class ThreadArchiveCoordinator {
   private readonly archiveRestoreAdmissions = new PerKeyAsyncLock();
   private readonly threadArchiveOperations = new Map<string, Promise<ArchiveThreadResponse>>();
 
-  private readonly archiveCleanupCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
+  private readonly archiveRequestCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
 
   private readonly cancelledArchiveCleanupKeys = new Set<string>();
 
@@ -1770,7 +1770,7 @@ export class ThreadArchiveCoordinator {
       await this.cancelAndWaitArchiveCleanups(key);
       await previous?.catch(() => {});
     }
-    const queued = this.archiveCleanupCompletions.get(key);
+    const queued = this.archiveRequestCompletions.get(key);
     if (queued && request.backgroundCleanup) {
       accepted();
       return { backend: request.backend ?? "codex", threadId: request.threadId, archivedAt: queued.archivedAt, cleanup: [], cleanupPending: true };
@@ -1848,7 +1848,7 @@ export class ThreadArchiveCoordinator {
         preserveWorktrees: request.preserveWorktrees, messagingCleanup });
       finishMutation?.(true);
       return await this.observeArchiveCleanupCompletion(completion, {
-        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+        backend, threadId: request.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, trackArchiveRequest: true,
       });
     }
     if (isAcpBackendId(backend)) {
@@ -1915,17 +1915,21 @@ export class ThreadArchiveCoordinator {
     finishMutation?.(codexRolloutMissing ? undefined : true);
     await this.observeReleasedArchiveReference(backend, result.threadId, true);
     return await this.observeArchiveCleanupCompletion(completion, {
-      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup, mustComplete: codexRolloutMissing,
+      backend, threadId: result.threadId, archivedAt, backgroundCleanup: request.backgroundCleanup,
+      mustComplete: codexRolloutMissing, trackArchiveRequest: true,
     });
   }
 
   getArchiveCleanupCountForQuit(): number {
-    return new Set([...this.pendingArchiveCleanupIntents.keys(), ...this.archiveCleanupQueue.pendingKeys(), ...this.archiveCleanupOverflow.keys()]).size;
+    return new Set([...this.archiveCleanupRecoveryClaims.keys(), ...this.pendingArchiveCleanupIntents.keys(),
+      ...this.archiveCleanupQueue.pendingKeys(), ...this.archiveCleanupOverflow.keys()]).size;
   }
 
   checkpointArchiveCleanupsForQuit(): void {
     const intents = new Map(this.archiveCleanupRetryIntents);
     for (const intent of this.archiveWorktreeReferences.intents()) intents.set(buildThreadIdentityKey(intent.backend, intent.threadId), intent);
+    // A quit during reference restoration must persist the whole claim.
+    for (const [key, intent] of this.archiveCleanupRecoveryClaims) intents.set(key, intent);
     for (const [key, intent] of this.pendingArchiveCleanupIntents) {
       const deferred = intents.get(key)?.deferredWorktrees;
       intents.set(key, intent.deferredWorktrees && deferred ? { ...intent, deferredWorktrees: deferred } : intent);
@@ -1954,7 +1958,9 @@ export class ThreadArchiveCoordinator {
   }
 
   private cancelArchiveCleanups(key: string): void {
-    const scheduled = this.pendingArchiveCleanupIntents.get(key) ?? this.archiveCleanupRetryIntents.get(key);
+    const scheduled = this.pendingArchiveCleanupIntents.get(key) ?? this.archiveCleanupRetryIntents.get(key)
+      ?? this.archiveCleanupRecoveryClaims.get(key);
+    this.archiveCleanupRecoveryClaims.delete(key);
     this.archiveCleanupRetryIntents.delete(key);
     this.archiveWorktreeReferences.forgetOwner(key, scheduled?.deferredWorktrees);
     this.cancelArchiveCleanupOverflow(key);
@@ -1964,6 +1970,12 @@ export class ThreadArchiveCoordinator {
   }
 
   private async cancelAndWaitArchiveCleanups(key: string): Promise<void> {
+    const claim = this.archiveCleanupRecoveryClaims.get(key);
+    if (claim) {
+      this.archiveCleanupRecoveryClaims.delete(key);
+      this.archiveWorktreeReferences.forgetOwner(key, claim.deferredWorktrees);
+      if (claim.deferredWorktrees?.length) this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents());
+    }
     this.cancelArchiveCleanupOverflow(key);
     await Promise.all([key, ...[...this.archiveRepairOwners].filter(([, owner]) => owner === key).map(([job]) => job)]
       .map(async (job) => { await this.archiveCleanupQueue.cancelAndWait(job); }));
@@ -1974,6 +1986,7 @@ export class ThreadArchiveCoordinator {
     for (const [key, waiting] of this.archiveCleanupOverflow) {
       if (this.context.lifecycle.closed || this.archiveCleanupQueue.availableSlots <= 0) return;
       this.archiveCleanupOverflow.delete(key);
+      if (!waiting.resuming) this.archiveCleanupForegroundOverflowCount -= 1;
       this.enqueueArchiveCleanup(waiting.intent, waiting.resuming).then(waiting.resolve, waiting.reject);
     }
   }
@@ -1982,6 +1995,7 @@ export class ThreadArchiveCoordinator {
     const waiting = this.archiveCleanupOverflow.get(key);
     if (!waiting) return;
     this.archiveCleanupOverflow.delete(key);
+    if (!waiting.resuming) this.archiveCleanupForegroundOverflowCount -= 1;
     waiting.reject(new ArchiveCleanupCancelledError());
   }
 
@@ -2004,6 +2018,7 @@ export class ThreadArchiveCoordinator {
       const promise = new Promise<ArchiveThreadResponse>((accept, fail) => { resolve = accept; reject = fail; });
       this.pendingArchiveCleanupIntents.set(key, intent);
       this.archiveCleanupOverflow.set(key, { intent, resuming, resolve, reject, promise });
+      if (!resuming) this.archiveCleanupForegroundOverflowCount += 1;
       backendRegistryLog.info("archive cleanup waiting for queue capacity", {
         backend: intent.backend, threadId: intent.threadId, runtimeInstanceId: this.host().runtimeInstanceId, waiting: this.archiveCleanupOverflow.size,
       });
@@ -2019,6 +2034,7 @@ export class ThreadArchiveCoordinator {
     // Released and recovered intents are already durable; a fresh archive is not.
     if (!resuming && this.pendingArchiveCleanupIntents.get(key) !== intent) this.archiveCleanupIntentAdditions += 1;
     this.pendingArchiveCleanupIntents.set(key, intent);
+    if (resuming) this.archiveWorktreeReferences.scheduled(intent);
     let startedAt: number | undefined;
     let metadataUnavailable = false;
     const completion = this.archiveCleanupQueue.enqueue(key, async (context) => {
@@ -2078,38 +2094,56 @@ export class ThreadArchiveCoordinator {
     }
     this.archiveCleanupResumeStarted = true;
     const recovered = this.archiveCleanupCheckpointStore.recover(this.host().runtimeInstanceId, this.host().resolveLiveProfileRuntimeInstanceIdsFn);
-    const candidates = [...new Map(recovered.map((intent) => [buildThreadIdentityKey(intent.backend, intent.threadId), intent])).values()]
-      .filter((intent) => !this.pendingArchiveCleanupIntents.has(buildThreadIdentityKey(intent.backend, intent.threadId)));
-    for (const intent of candidates) for (const worktree of intent.deferredWorktrees ?? []) await this.archiveWorktreeReferences.retain(intent, worktree);
-    const remaining = [...candidates.filter((intent) => !intent.deferredWorktrees), ...this.archiveWorktreeReferences.recoveryIntents()];
-    for (const intent of remaining) this.pendingArchiveCleanupIntents.set(buildThreadIdentityKey(intent.backend, intent.threadId), intent);
-    while (remaining.length > 0 && !this.context.lifecycle.closed) {
-      const keys = this.archiveCleanupQueue.pendingKeys();
-      const room = ARCHIVE_CLEANUP_QUEUE_LIMIT - keys.length;
-      if (room <= 0) {
-        await Promise.race(keys.map((key) => this.archiveCleanupQueue.pending(key)!.catch(() => {})));
-        continue;
-      }
-      await Promise.allSettled(remaining.splice(0, room).map((intent) => {
-        this.archiveWorktreeReferences.scheduled(intent);
-        const completion = this.enqueueArchiveCleanup(intent, true);
-        return this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
-      }));
-      // Background acknowledgements do not drain the bounded queue. Wait for
-      // admitted jobs before taking another chunk of the durable backlog.
-      await Promise.allSettled(this.archiveCleanupQueue.pendingKeys().map((key) => this.archiveCleanupQueue.pending(key)!));
+    const claims = this.archiveCleanupRecoveryClaims;
+    for (const intent of recovered) {
+      const key = buildThreadIdentityKey(intent.backend, intent.threadId);
+      if (!this.pendingArchiveCleanupIntents.has(key)) claims.set(key, intent);
     }
-    // Recovery claims every saved intent before dispatch. Retire completed
-    // claims once the batch drains, even when none retained a reference row;
-    // otherwise a crash before clean quit replays those terminal outcomes.
-    if (!this.context.lifecycle.closed) {
-      this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
-      this.purgeArchiveDependencyTrash();
+    for (const [key, intent] of claims) {
+      const isCurrent = () => !this.context.lifecycle.closed && claims.has(key);
+      for (const worktree of intent.deferredWorktrees ?? []) {
+        if (!isCurrent()) break;
+        await this.archiveWorktreeReferences.retain(intent, worktree, isCurrent);
+      }
+      if (this.context.lifecycle.closed) return;
+    }
+    if (this.context.lifecycle.closed) return;
+    const remaining = [...[...claims.values()].filter((intent) => !intent.deferredWorktrees), ...this.archiveWorktreeReferences.recoveryIntents()];
+    claims.clear();
+    await this.withArchiveCleanupBatch(async () => {
+      const completions: Promise<ArchiveThreadResponse>[] = [];
+      for (const intent of remaining) {
+        const key = buildThreadIdentityKey(intent.backend, intent.threadId);
+        if (this.pendingArchiveCleanupIntents.has(key)) continue;
+        // The existing overflow keeps waiting intents checkpointable and
+        // admits each as a physical slot frees up.
+        const completion = this.enqueueArchiveCleanup(intent, true);
+        completions.push(completion);
+        void this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
+      }
+      await Promise.allSettled(completions);
+      // Retire completed claims even when none retained a reference row.
+      if (!this.context.lifecycle.closed) this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
+    });
+  }
+
+  private async withArchiveCleanupBatch<T>(work: () => Promise<T>): Promise<T> {
+    const release = this.archiveCleanupQueue.retainBatch();
+    try { return await work(); }
+    finally {
+      release();
+      this.finishArchiveCleanupBatchIfIdle();
     }
   }
 
+  private finishArchiveCleanupBatchIfIdle(): void {
+    if (!this.isArchiveCleanupIdle()) return;
+    this.cleanupInventory.clearBatch();
+    if (!this.context.lifecycle.closed) this.purgeArchiveDependencyTrash();
+  }
+
   private isArchiveCleanupIdle(): boolean {
-    return !this.archiveCleanupQueue.pendingKeys().length && !this.archiveCleanupOverflow.size;
+    return this.archiveCleanupQueue.isIdle && !this.archiveCleanupOverflow.size;
   }
 
   private purgeArchiveDependencyTrash(): void {
@@ -2119,7 +2153,7 @@ export class ThreadArchiveCoordinator {
 
   private async observeArchiveCleanupCompletion(completion: Promise<ArchiveThreadResponse>, params: {
     backend: AppServerBackendKind; threadId: string; archivedAt: number; backgroundCleanup?: boolean; mustComplete?: boolean;
-    reporting?: "background";
+    reporting?: "background"; trackArchiveRequest?: boolean;
   }): Promise<ArchiveThreadResponse> {
     const { backend, threadId, archivedAt } = params;
     // Register the result/error observer before returning a background ack.
@@ -2133,11 +2167,13 @@ export class ThreadArchiveCoordinator {
       }
       throw error;
     });
-    const key = buildThreadIdentityKey(backend, threadId);
-    this.archiveCleanupCompletions.set(key, { promise: observed, archivedAt });
-    void observed.then(() => {}, () => {}).finally(() => {
-      if (this.archiveCleanupCompletions.get(key)?.promise === observed) this.archiveCleanupCompletions.delete(key);
-    });
+    if (params.trackArchiveRequest) {
+      const key = buildThreadIdentityKey(backend, threadId);
+      this.archiveRequestCompletions.set(key, { promise: observed, archivedAt });
+      void observed.then(() => {}, () => {}).finally(() => {
+        if (this.archiveRequestCompletions.get(key)?.promise === observed) this.archiveRequestCompletions.delete(key);
+      });
+    }
     if (!params.backgroundCleanup) return await observed;
     void observed.then(async (response) => {
       if (this.context.lifecycle.closed) return;
@@ -2552,7 +2588,7 @@ export class ThreadArchiveCoordinator {
     const completion = this.enqueueArchiveCleanup({ backend: params.backend, threadId: params.threadId, archivedAt, codexRolloutMissing: false,
       preserveWorktrees: params.preserveWorktrees, messagingCleanup: {} });
     finishMutation?.(true);
-    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt });
+    return await this.observeArchiveCleanupCompletion(completion, { ...params, archivedAt, trackArchiveRequest: true });
   }
 
   private async restoreAcpThread(params: {
@@ -3710,57 +3746,22 @@ export class ThreadArchiveCoordinator {
       }
       options.onProgress?.(++completed, total, report);
     });
-    for (const candidate of report.emptyContainerCandidates) {
-      assertCurrent();
-      if (options.stopped?.()) break;
-      const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
-      const completion = this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
-        const containerPath = await this.worktreeContainerService.containerPath(candidate.worktreePath);
-        if (!containerPath) throw new Error("Selected worktree root is unavailable; the container was kept.");
-        context.setWorktreePath?.(candidate.worktreePath);
-        const prune = async () => {
-          const admission = { ...candidate, containerPath };
-          const scope = new ArchiveWorkspaceAdmission(key, containerPath);
-          const scopedAdmission = { ...admission, scope };
-          this.archiveWorktreeRemovalAdmissions.add(scopedAdmission);
-          this.archiveWorkspaceOwnership.beginAdmission(scope);
-          try {
-            const current = await this.cleanupInventory.findThreadForArchiveCleanup({ ...candidate, context, ownershipScope: containerPath, removalAdmission: scope });
-            await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
-            scope.reserve(this.archiveWorkspaceMutations());
-            const ownedPaths = [current.thread.projectKey, ...current.thread.linkedDirectories.map(linkedDirectoryWorktreePath)];
-            const canonical = canonicalWorktreePaths();
-            const candidateKey = await canonical(candidate.worktreePath);
-            const ownedKeys = await Promise.all(ownedPaths.filter((value): value is string => Boolean(value)).map(canonical));
-            if (!ownedKeys.includes(candidateKey)) {
-              throw new Error("Archived thread no longer owns the container; it was kept.");
-            }
-            if (this.isWorktreeContainerProtected(containerPath, current)) {
-              report.containerCleanup.push({ ...candidate, containerPath, removed: false, skippedReason: "Container has an active or external owner." });
-            } else {
-              const result = await this.worktreeContainerService.prune(candidate.worktreePath, () => {
-                context.assertCurrent();
-                scope.assertCurrent(this.archiveWorkspaceMutations());
-              }, candidate.containerIdentity);
-              if (result) report.containerCleanup.push(result);
-            }
-            return { backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(), cleanup: [] };
-          } finally {
-            this.archiveWorktreeRemovalAdmissions.delete(scopedAdmission);
-          }
-        };
-        return context.withWorktree ? await context.withWorktree(containerPath, prune) : await prune();
-      });
-      try {
-        await this.observeArchiveCleanupCompletion(completion, { ...candidate, archivedAt: Date.now() });
-      } catch (error) {
+    if (report.emptyContainerCandidates.length) await this.withArchiveCleanupBatch(async () => {
+      for (const candidate of report.emptyContainerCandidates) {
         assertCurrent();
-        report.containerCleanup.push({ worktreePath: candidate.worktreePath,
-          containerPath: path.dirname(candidate.worktreePath), removed: false,
-          error: error instanceof Error ? error.message : String(error) });
+        if (options.stopped?.()) break;
+        const completion = this.enqueueArchiveContainerRepair(candidate, report);
+        try {
+          await this.observeArchiveCleanupCompletion(completion, { ...candidate, archivedAt: Date.now() });
+        } catch (error) {
+          assertCurrent();
+          report.containerCleanup.push({ worktreePath: candidate.worktreePath,
+            containerPath: path.dirname(candidate.worktreePath), removed: false,
+            error: error instanceof Error ? error.message : String(error) });
+        }
+        options.onProgress?.(++completed, total, report);
       }
-      options.onProgress?.(++completed, total, report);
-    }
+    });
     assertCurrent();
     backendRegistryLog.info("archived worktree repair completed", {
       candidates: report.candidates.length, removed: report.cleanup.filter((item) => item.removedWorktree).length,
@@ -3769,6 +3770,52 @@ export class ThreadArchiveCoordinator {
     });
     this.tryCheckpointArchiveCleanupsForQuit("reference-change");
     return report;
+  }
+
+  private enqueueArchiveContainerRepair(
+    candidate: ArchivedWorktreeRepairReport["emptyContainerCandidates"][number],
+    report: ArchivedWorktreeRepairReport,
+  ): Promise<ArchiveThreadResponse> {
+    const key = buildThreadIdentityKey(candidate.backend, candidate.threadId);
+    return this.enqueueArchiveRepair(key, candidate.worktreePath, async (context) => {
+      const containerPath = await this.worktreeContainerService.containerPath(candidate.worktreePath);
+      if (!containerPath) throw new Error("Selected worktree root is unavailable; the container was kept.");
+      context.setWorktreePath?.(candidate.worktreePath);
+      const prune = async () => {
+        const admission = { ...candidate, containerPath };
+        const scope = new ArchiveWorkspaceAdmission(key, containerPath);
+        const scopedAdmission = { ...admission, scope };
+        this.archiveWorktreeRemovalAdmissions.add(scopedAdmission);
+        this.archiveWorkspaceOwnership.beginAdmission(scope);
+        try {
+          const current = await this.cleanupInventory.findThreadForArchiveCleanup({
+            ...candidate, context, ownershipScope: containerPath, removalAdmission: scope, verifyArchivedTarget: true,
+          });
+          await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
+          scope.reserve(this.archiveWorkspaceMutations());
+          const ownedPaths = [current.thread.projectKey, ...current.thread.linkedDirectories.map(linkedDirectoryWorktreePath)];
+          const canonical = canonicalWorktreePaths();
+          const candidateKey = await canonical(candidate.worktreePath);
+          const ownedKeys = await Promise.all(ownedPaths.filter((value): value is string => Boolean(value)).map(canonical));
+          if (!ownedKeys.includes(candidateKey)) {
+            throw new Error("Archived thread no longer owns the container; it was kept.");
+          }
+          if (this.isWorktreeContainerProtected(containerPath, current)) {
+            report.containerCleanup.push({ ...candidate, containerPath, removed: false, skippedReason: "Container has an active or external owner." });
+          } else {
+            const result = await this.worktreeContainerService.prune(candidate.worktreePath, () => {
+              context.assertCurrent();
+              scope.assertCurrent(this.archiveWorkspaceMutations());
+            }, candidate.containerIdentity);
+            if (result) report.containerCleanup.push(result);
+          }
+          return { backend: candidate.backend, threadId: candidate.threadId, archivedAt: Date.now(), cleanup: [] };
+        } finally {
+          this.archiveWorktreeRemovalAdmissions.delete(scopedAdmission);
+        }
+      };
+      return context.withWorktree ? await context.withWorktree(containerPath, prune) : await prune();
+    });
   }
 
   private isWorktreeContainerProtected(containerPath: string, inventory: Pick<ArchiveCleanupMetadata, "activeThreads" | "worktreeEvidence">): boolean {
@@ -4351,7 +4398,6 @@ export class ThreadArchiveCoordinator {
       if (this.archiveCleanupQueue.availableSlots === 0) break;
       const key = buildThreadIdentityKey(intent.backend, intent.threadId);
       if (this.archiveCleanupQueue.pending(key) || this.archiveCleanupOverflow.has(key)) continue;
-      this.archiveWorktreeReferences.scheduled(intent);
       const completion = this.enqueueArchiveCleanup(intent, true);
       void this.observeArchiveCleanupCompletion(completion, { ...intent, backgroundCleanup: true, reporting: "background" });
     }
@@ -5064,6 +5110,6 @@ export class ThreadArchiveCoordinator {
 
   private isAcknowledgedArchiveCleanupNotification(backend: AppServerBackendKind, notification: AppServerNotification): boolean {
     return notification.method === "thread/archived"
-      && this.archiveCleanupCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
+      && this.archiveRequestCompletions.has(buildThreadIdentityKey(backend, notification.params.threadId));
   }
 }
