@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AppServerThreadReplayPagination } from "@pwragent/shared/contracts/normalized-app-server";
-import { segmentedTranscriptDisplay } from "../../lib/segmented-transcript";
+import { appendTranscriptSnapshot } from "../../lib/transcript-append";
+import { isTranscriptAppend, segmentedTranscriptDisplay } from "../../lib/segmented-transcript";
 import {
   DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT,
   THREAD_HISTORY_PAGE_LIMIT,
@@ -92,8 +93,17 @@ export function useTranscriptWindow<Entry>(params: {
       ?? DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT
     : DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT;
 
+  const previous = useRef<{ source: readonly Entry[]; visible: Entry[] }>(undefined);
   const entryWindow = useMemo(() => {
     const windowStart = Math.max(0, entries.length - limit);
+    if (windowStart === 0) {
+      const prior = previous.current;
+      const visibleEntries = prior && prior.source.length === prior.visible.length
+        && isTranscriptAppend(prior.source, entries)
+        ? appendTranscriptSnapshot(prior.visible, entries.slice(prior.source.length))
+        : entries.slice();
+      return { visibleEntries, contiguousStartEntry: visibleEntries[0], pinnedEntryCount: 0 };
+    }
     const newestEntries = entries.slice(windowStart);
     const segments = segmentedTranscriptDisplay(entries);
     const latestPrompt = segments?.latestPrompt() as Entry | undefined;
@@ -119,6 +129,9 @@ export function useTranscriptWindow<Entry>(params: {
     pinnedEntryCount,
     visibleEntries,
   } = entryWindow;
+  useLayoutEffect(() => {
+    previous.current = { source: entries, visible: visibleEntries };
+  }, [entries, visibleEntries]);
   const entryCount = entries.length;
   const hiddenCount = entryCount - visibleEntries.length;
   const canLoadFromServer = Boolean(

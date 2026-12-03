@@ -1,3 +1,4 @@
+import { recordTranscriptAppend } from "./transcript-append";
 import type { AppServerThreadTurnRecoveryStatus } from "@pwragent/shared/turn-recovery";
 import {
   hydrationLifecycleChanged,
@@ -584,6 +585,7 @@ function mergeTranscriptEntries(
   responseEntries: AppServerThreadEntry[],
   optimisticEntries: AppServerThreadEntry[]
 ): AppServerThreadEntry[] {
+  if (optimisticEntries.length === 0) return anchorTurnUsageEntries(responseEntries);
   const optimisticTurnUsageIds = new Set(
     optimisticEntries
       .filter(
@@ -604,6 +606,7 @@ function mergeTranscriptEntries(
       );
     }
   );
+  let unchangedPrefix = merged.length === responseEntries.length;
   const mergedEntryIds = new Set<string>();
   let mergedEntryIndexById = new Map<string, number>();
   const retainedReviewIds = new Set<string>();
@@ -690,6 +693,7 @@ function mergeTranscriptEntries(
   };
   const insertIndexedEntry = (index: number, entry: AppServerThreadEntry): void => {
     timedScanResume = undefined;
+    if (index < responseEntries.length) unchangedPrefix = false;
     merged.splice(index, 0, entry);
     recordEntryMetadata(entry, entry.id, index === merged.length - 1);
     indexMapsDirty = true;
@@ -737,6 +741,7 @@ function mergeTranscriptEntries(
           merged[existingIndex]!,
           optimisticEntry,
         );
+        if (existingIndex < responseEntries.length) unchangedPrefix = false;
         merged[existingIndex] = replaced;
         timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, existingIndex === merged.length - 1);
@@ -763,6 +768,7 @@ function mergeTranscriptEntries(
           merged[matchingReviewIndex]!,
           optimisticEntry,
         );
+        if (matchingReviewIndex < responseEntries.length) unchangedPrefix = false;
         merged[matchingReviewIndex] = replaced;
         timedScanResume = undefined;
         recordEntryMetadata(replaced, replaced.id, matchingReviewIndex === merged.length - 1);
@@ -1062,7 +1068,10 @@ function mergeTranscriptEntries(
   // turn total wherever its clock happened to land. A total's place is the
   // end of its own turn, so every merged list ends there.
   if (retainedReviewIds.size === 0) {
-    return anchorTurnUsageEntries(merged);
+    const anchored = anchorTurnUsageEntries(merged);
+    return unchangedPrefix && anchored === merged && merged.length > responseEntries.length
+      ? recordTranscriptAppend(responseEntries, merged)
+      : anchored;
   }
   const retainedReviews: AppServerThreadEntry[] = [];
   const authoritativeEntries: AppServerThreadEntry[] = [];

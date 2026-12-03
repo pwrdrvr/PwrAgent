@@ -2,6 +2,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadViewportState } from "../src/renderer/src/lib/useThreadSessionState";
+import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
 import { ImageGalleryLayer, openImageGallery } from "../src/renderer/src/features/thread-detail/ImageGalleryLayer";
 import { collectThreadImageGallery } from "../src/renderer/src/features/thread-detail/thread-image-gallery";
@@ -166,7 +167,7 @@ const transcriptLayout = {
   appendReply() {
     transcript = {
       ...transcript,
-      entries: [...transcript.entries, reply],
+      entries: recordTranscriptAppend(transcript.entries, [...transcript.entries, reply]),
     };
     draw();
   },

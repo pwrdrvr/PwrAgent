@@ -18,9 +18,9 @@ const COMPLETED_GROUP_KIND_RE = /^(work|commentary):.+:complete(?::\d+)?$/;
  */
 export function buildWorkPhaseGroupToggleDescriptors(
   items: readonly TranscriptRenderItem[],
+  completedTurnGroupCounts = new Map<string, number>(),
 ): Map<string, WorkPhaseGroupToggleDescriptor> {
   const descriptors = new Map<string, WorkPhaseGroupToggleDescriptor>();
-  const completedTurnGroupCounts = new Map<string, number>();
 
   for (const item of items) {
     if (item.type !== "workPhaseGroup") {

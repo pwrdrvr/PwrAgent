@@ -7,12 +7,18 @@ it("matches a linear layout after expanding, collapsing, jumping to a row and fo
     fc.array(fc.integer({ min: 8, max: 3000 }), { minLength: 1, maxLength: 100 }),
     fc.array(fc.record({
       row: fc.nat(1000), size: fc.integer({ min: 8, max: 4000 }),
-      follow: fc.boolean(), height: fc.integer({ min: 100, max: 1200 }),
+      append: fc.boolean(), follow: fc.boolean(), height: fc.integer({ min: 100, max: 1200 }),
     }), { minLength: 1, maxLength: 20 }),
     (initial, operations) => {
       const sizes = initial.slice();
       const index = new TranscriptHeightIndex(initial);
       for (const op of operations) {
+        const oldLength = sizes.length;
+        if (op.append) {
+          index.append(op.size);
+          sizes.push(op.size);
+          expect(index.rowAt(Infinity, oldLength)).toBe(oldLength - 1);
+        }
         const row = op.row % sizes.length;
         const measure = (end: number) => sizes.slice(0, end).reduce((sum, value) => sum + value, 0);
         sizes[row] = op.size;

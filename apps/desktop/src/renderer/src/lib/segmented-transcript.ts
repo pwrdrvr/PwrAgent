@@ -1,3 +1,4 @@
+import { isRecordedTranscriptAppend, transcriptArrayView } from "./transcript-append";
 import type {
   AppServerReadThreadResponse,
   AppServerThreadEntry,
@@ -496,13 +497,6 @@ function readSegmentedIndex<T extends { id: string }>(
   return undefined;
 }
 
-function isArrayIndex(property: PropertyKey): property is string {
-  return (
-    typeof property === "string"
-    && /^(?:0|[1-9]\d*)$/u.test(property)
-  );
-}
-
 /**
  * Presents linked pages as the array shape the rest of the renderer already
  * consumes. Length reads and newest-window slices stay lazy; an operation
@@ -517,130 +511,97 @@ function createSegmentedArray<T extends { id: string }>(
     - source.excludedHistoryIds.size
     + source.tail.length
     - (source.excludedTailIds?.size ?? 0);
-  const target = new Array<T>(length);
   let materialized: T[] | undefined;
   const materialize = (): T[] => {
     materialized ??= [...iterateSegmentedArray(source)];
     return materialized;
   };
 
-  const proxy = new Proxy(target, {
-    deleteProperty: () => false,
-    get: (_target, property) => {
-      if (property === Symbol.iterator || property === "values") {
-        return () => materialized?.values() ?? iterateSegmentedArray(source);
-      }
-      if (property === "entries") {
-        return function* entries(): Generator<[number, T]> {
-          let index = 0;
-          for (const item of iterateSegmentedArray(source)) {
-            yield [index, item];
-            index += 1;
-          }
-        };
-      }
-      if (property === "keys") {
-        return function* keys(): Generator<number> {
-          for (let index = 0; index < length; index += 1) {
-            yield index;
-          }
-        };
-      }
-      if (property === "slice") {
-        return (start?: number, end?: number) =>
-          materialized?.slice(start, end)
-          ?? segmentedSlice(source, length, start, end);
-      }
-      if (property === "at") {
-        return (index: number) => {
-          const normalizedIndex = index < 0
-            ? length + Math.trunc(index)
-            : Math.trunc(index);
-          return materialized?.at(normalizedIndex)
-            ?? readSegmentedIndex(source, normalizedIndex, length);
-        };
-      }
-      if (
-        property === "concat"
-        || property === "every"
-        || property === "filter"
-        || property === "find"
-        || property === "findIndex"
-        || property === "findLast"
-        || property === "findLastIndex"
-        || property === "flat"
-        || property === "flatMap"
-        || property === "forEach"
-        || property === "includes"
-        || property === "indexOf"
-        || property === "join"
-        || property === "lastIndexOf"
-        || property === "map"
-        || property === "reduce"
-        || property === "reduceRight"
-        || property === "some"
-        || property === "toLocaleString"
-        || property === "toString"
-      ) {
-        return (...args: unknown[]) => {
-          const method = Reflect.get(materialize(), property) as (
-            ...methodArgs: unknown[]
-          ) => unknown;
-          return method.apply(materialize(), args);
-        };
-      }
-      if (property === "toJSON") {
-        return () => materialize();
-      }
-      if (
-        property === "copyWithin"
-        || property === "fill"
-        || property === "pop"
-        || property === "push"
-        || property === "reverse"
-        || property === "shift"
-        || property === "sort"
-        || property === "splice"
-        || property === "unshift"
-      ) {
-        return () => {
-          throw new TypeError("Transcript entry views are read-only");
-        };
-      }
-      if (isArrayIndex(property)) {
-        // Existing renderer searches walk this array backwards with numeric
-        // indexing. Materialize on the first indexed read so that one scan is
-        // O(n) rather than traversing the page chain once per entry (O(n²)).
-        return materialize()[Number(property)];
-      }
-      return Reflect.get(target, property, proxy);
-    },
-    getOwnPropertyDescriptor: (_target, property) => {
-      if (isArrayIndex(property) && Number(property) < length) {
-        return {
-          configurable: true,
-          enumerable: true,
-          value: materialize()[Number(property)],
-          writable: false,
-        };
-      }
-      return Reflect.getOwnPropertyDescriptor(target, property);
-    },
-    has: (_target, property) =>
-      isArrayIndex(property)
-        ? Number(property) < length
-        : Reflect.has(target, property),
-    ownKeys: () => {
-      materialize();
-      return [
-        ...Array.from({ length }, (_value, index) => String(index)),
-        "length",
-      ];
-    },
-    set: () => false,
+  // Numeric scans materialize once instead of traversing the page chain for
+  // each index. Tail slices and iteration use the page-aware methods below.
+  return transcriptArrayView(length, index => materialize()[index], property => {
+    if (property === Symbol.iterator || property === "values") {
+      return () => materialized?.values() ?? iterateSegmentedArray(source);
+    }
+    if (property === "entries") {
+      return function* entries(): Generator<[number, T]> {
+        let index = 0;
+        for (const item of iterateSegmentedArray(source)) {
+          yield [index, item];
+          index += 1;
+        }
+      };
+    }
+    if (property === "keys") {
+      return function* keys(): Generator<number> {
+        for (let index = 0; index < length; index += 1) {
+          yield index;
+        }
+      };
+    }
+    if (property === "slice") {
+      return (start?: number, end?: number) =>
+        materialized?.slice(start, end)
+        ?? segmentedSlice(source, length, start, end);
+    }
+    if (property === "at") {
+      return (index: number) => {
+        const normalizedIndex = index < 0
+          ? length + Math.trunc(index)
+          : Math.trunc(index);
+        return materialized?.at(normalizedIndex)
+          ?? readSegmentedIndex(source, normalizedIndex, length);
+      };
+    }
+    if (
+      property === "concat"
+      || property === "every"
+      || property === "filter"
+      || property === "find"
+      || property === "findIndex"
+      || property === "findLast"
+      || property === "findLastIndex"
+      || property === "flat"
+      || property === "flatMap"
+      || property === "forEach"
+      || property === "includes"
+      || property === "indexOf"
+      || property === "join"
+      || property === "lastIndexOf"
+      || property === "map"
+      || property === "reduce"
+      || property === "reduceRight"
+      || property === "some"
+      || property === "toLocaleString"
+      || property === "toString"
+    ) {
+      return (...args: unknown[]) => {
+        const method = Reflect.get(materialize(), property) as (
+          ...methodArgs: unknown[]
+        ) => unknown;
+        return method.apply(materialize(), args);
+      };
+    }
+    if (property === "toJSON") {
+      return () => materialize();
+    }
+    if (
+      property === "copyWithin"
+      || property === "fill"
+      || property === "pop"
+      || property === "push"
+      || property === "reverse"
+      || property === "shift"
+      || property === "sort"
+      || property === "splice"
+      || property === "unshift"
+    ) {
+      return () => {
+        throw new TypeError("Transcript entry views are read-only");
+      };
+    }
+    return undefined;
   });
-
-  return proxy;
 }
 
 function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: ReadonlySet<string>) {
@@ -655,6 +616,7 @@ function separateWarmRevisions<T extends { id: string }>(items: T[], warmIds: Re
 }
 
 export type SegmentedTranscriptDisplay = {
+  appendSource?: HistoryAppendSource;
   history: LoadedTranscriptHistory;
   tail: readonly AppServerThreadEntry[];
   activityRevision: number;
@@ -670,6 +632,30 @@ const displaySegments = new WeakMap<readonly unknown[], SegmentedTranscriptDispl
 
 export function segmentedTranscriptDisplay(entries: readonly unknown[]): SegmentedTranscriptDisplay | undefined {
   return displaySegments.get(entries);
+}
+
+// Only clean history views participate. Review exclusions, retained artifacts,
+// and live overrides can all change the middle while the ends stay identical.
+type HistoryAppendSource = {
+  index: TranscriptHistoryIndex;
+  history: LoadedTranscriptHistory;
+  revision: number;
+  tail: readonly AppServerThreadEntry[];
+};
+
+export function isTranscriptAppend(base: readonly unknown[], result: readonly unknown[]): boolean {
+  if (isRecordedTranscriptAppend(base, result)) return true;
+  if (result.length <= base.length) return false;
+  const before = segmentedTranscriptDisplay(base)?.appendSource;
+  const after = segmentedTranscriptDisplay(result)?.appendSource;
+  if (!before || !after || before.index !== after.index || before.revision !== after.revision) return false;
+  const page = after.history === before.history ? undefined : after.history.appendedPage;
+  if (after.history !== before.history && (!page || after.history.previous !== before.history)) return false;
+  if (!page && isRecordedTranscriptAppend(before.tail, after.tail)) return true;
+  // The warm tail is bounded by the owner. A page promotion may have moved
+  // some of it into history. Compare those actual objects, including revisions.
+  return before.tail.every((entry, i) => entry === (page && i < page.entryCount
+    ? page.entries[i] : after.tail[i - (page?.entryCount ?? 0)]));
 }
 
 export function combineTranscriptEntries(
@@ -751,6 +737,8 @@ export function combineTranscriptEntries(
     return undefined;
   };
   displaySegments.set(entries, {
+    appendSource: !excludedHistoryIds.size && !insertedEntryIds.size && !revisions.size && !presentation?.historyEntryOverrides.size
+      ? { history, index, revision: warmRevisionVersion, tail: tailEntries } : undefined,
     history,
     tail: visibleTail,
     activityRevision: index.activityRevision,

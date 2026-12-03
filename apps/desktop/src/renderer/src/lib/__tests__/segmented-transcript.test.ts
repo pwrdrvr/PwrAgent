@@ -12,6 +12,7 @@ import {
   combineTranscriptResponse,
   createTranscriptHistoryIndex,
   createTranscriptReviewPresentation,
+  isTranscriptAppend,
   prependTranscriptHistoryPage,
   segmentedTranscriptDisplay,
   type LoadedTranscriptHistory,
@@ -69,6 +70,32 @@ function historyPages(
 }
 
 describe("segmented transcript history", () => {
+  it("certifies a promoted tail but reconciles middle revisions, visibility changes and prepends", () => {
+    const index = createTranscriptHistoryIndex();
+    const retain = (history: LoadedTranscriptHistory | undefined, entries: AppServerThreadEntry[]) =>
+      appendTranscriptHistoryPage({ history, index, page: response(entries), tailEntries: [] });
+    const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(id => message(id));
+    let history = retain(undefined, [a!, b!]);
+    const before = combineTranscriptEntries(history, index, [c!]);
+    history = retain(history, [c!]);
+    const promoted = combineTranscriptEntries(history, index, [d!]);
+    expect(isTranscriptAppend(before, promoted)).toBe(true);
+    const revised = message("b", "corrected");
+    history = retain(history, [revised, d!]);
+    const after = combineTranscriptEntries(history, index, [e!]);
+    expect(isTranscriptAppend(promoted, after)).toBe(false);
+    expect([...promoted]).toEqual([a, b, c, d]);
+    expect([...after]).toEqual([a, revised, c, d, e]);
+    const overlay = combineTranscriptEntries(history, index, [message("b", "live"), e!, message("f")]);
+    expect(isTranscriptAppend(after, overlay)).toBe(false);
+    const hidden = combineTranscriptEntries(history, index, [e!, message("f"), message("g")], {
+      excludedHistoryEntryIds: new Set(["b"]), historyEntryOverrides: new Map(),
+    });
+    expect(isTranscriptAppend(after, hidden)).toBe(false);
+    const older = prependTranscriptHistoryPage({ history, index, page: response([message("older")]), tailEntries: [] });
+    expect(isTranscriptAppend(after, combineTranscriptEntries(older, index, [e!]))).toBe(false);
+  });
+
   it("finds the latest visible prompt and the first prompt per turn across page boundaries", () => {
     fc.assert(fc.property(
       fc.array(fc.oneof(fc.nat(7), fc.constant(undefined)), { minLength: 2, maxLength: 28 }),

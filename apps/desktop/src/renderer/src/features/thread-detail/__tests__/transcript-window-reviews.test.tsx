@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { codexAsyncQuestionItemId } from "@pwragent/shared/codex-async-questions";
 import type { AppServerThreadActivityDetail, AppServerThreadEntry, AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import { recordTranscriptAppend } from "../../../lib/transcript-append";
 import { TranscriptList } from "../TranscriptList";
 import { transcriptWindowIn, type TranscriptSearchResults } from "../transcript-window-navigation";
 
@@ -149,3 +150,24 @@ it.each(["activity", "reasoning", "nested diff"] as const)(
     expect(view.container.querySelector('[data-entry-id="deferred"]')).toBeNull();
   },
 );
+
+it("keeps Find ordinals current across a committed append and an offscreen middle replacement", async () => {
+  const match: AppServerThreadEntry = { type: "message", role: "user", text: "findword", id: "match" };
+  const base = [...history];
+  base[3] = match;
+  const view = render(<TranscriptList {...defaults} entries={base} />);
+  let results: TranscriptSearchResults | undefined;
+  act(() => transcriptWindowIn(view.container)!.search({ query: "findword", report: next => { results = next; } }));
+  await waitFor(() => expect(results?.length).toBe(1));
+  const original = results!.at(0);
+  const appended = recordTranscriptAppend(base, [...base, { ...match, id: "match-2" }]);
+  view.rerender(<TranscriptList {...defaults} entries={appended} />);
+  await waitFor(() => expect(results?.length).toBe(2));
+  expect(results!.at(0)).toEqual(original);
+  const last = results!.at(1);
+  const replaced = appended.slice();
+  replaced[3] = { ...match, text: "Revised" };
+  view.rerender(<TranscriptList {...defaults} entries={[...replaced, history[0]!]} />);
+  await waitFor(() => expect(results?.length).toBe(1));
+  expect(results!.at(0)).toEqual(last);
+});

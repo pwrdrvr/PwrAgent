@@ -46,6 +46,9 @@ export function buildTranscriptRenderItems(params: {
   activeMessageId?: string;
   alwaysVisibleEntryIds?: ReadonlySet<string>;
   now?: number;
+}, prefix?: {
+  hasTurnGroups: boolean;
+  onCommentaryFallback: () => void;
 }): TranscriptRenderItem[] {
   const entries = params.backend === "acp:antigravity"
     ? groupAntigravityEdits(params.entries, params.alwaysVisibleEntryIds)
@@ -124,6 +127,7 @@ export function buildTranscriptRenderItems(params: {
     return renderWithGroups(entries, completedGroups);
   }
 
+  if (prefix?.hasTurnGroups) return entries.map(entry => ({ type: "entry", entry }));
   const fallbackGroups = buildCommentaryOnlyGroups(
     entries,
     params.alwaysVisibleEntryIds,
@@ -132,6 +136,7 @@ export function buildTranscriptRenderItems(params: {
     return entries.map((entry) => ({ type: "entry", entry }));
   }
 
+  prefix?.onCommentaryFallback();
   return renderWithGroups(entries, fallbackGroups);
 }
 
